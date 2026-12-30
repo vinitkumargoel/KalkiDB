@@ -4,7 +4,6 @@ use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::storage::store::{Coll, Data, Db};
 use crate::commands::users;
-use std::sync::atomic::Ordering::*;
 use super::listing::colls;
 
 /// Bytes on disk: documents with their record headers.
@@ -72,7 +71,7 @@ pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
     o.i32("freeStorageSize", 0);
     o.bool("capped", true);
     o.i32("max", 0);
-    o.int("maxSize", db.oplog.load(Relaxed) as i64 / scale);
+    o.int("maxSize", db.oplog_size() as i64 / scale);
     o.i32("nindexes", 0);
     o.doc("indexDetails", EMPTY);
     o.raw(ARRAY, b"indexBuilds", EMPTY);

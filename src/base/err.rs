@@ -58,6 +58,10 @@ pub fn missing<T>(at: &str) -> Res<T> {
 pub fn unknown_field<T>(at: &str) -> Res<T> {
     err(40415, format!("BSON field '{at}' is an unknown field."))
 }
+/// Does this error end a whole command, and not just one of its statements?
+pub fn ends_all(e: &Err) -> bool {
+    matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED | WRITE_CONFLICT | NOT_PRIMARY | LOCK_TIMEOUT | SNAPSHOT_UNAVAILABLE)
+}
 /// The codeName of a reply: codes without a name are called by their number.
 pub fn code_text(code: i32) -> std::borrow::Cow<'static, str> {
     match code_name(code) {
@@ -106,7 +110,6 @@ pub const INVALID_LENGTH: i32 = 16;
 pub const PROTOCOL_ERROR: i32 = 17;
 pub const AUTHENTICATION_FAILED: i32 = 18;
 pub const ILLEGAL_OPERATION: i32 = 20;
-#[cfg(feature = "embed")]
 pub const INVALID_BSON: i32 = 22;
 pub const ALREADY_INITIALIZED: i32 = 23;
 pub const LOCK_TIMEOUT: i32 = 24;
@@ -149,6 +152,7 @@ pub const NOT_YET_INITIALIZED: i32 = 94;
 pub const OPERATION_FAILED: i32 = 96;
 pub const UNSATISFIABLE_WRITE_CONCERN: i32 = 100;
 pub const NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE: i32 = 103;
+pub const INCONSISTENT_REPLICA_SET_NAMES: i32 = 108;
 pub const CONFIGURATION_IN_PROGRESS: i32 = 109;
 pub const NOT_EXACT_VALUE_FIELD: i32 = 111;
 pub const WRITE_CONFLICT: i32 = 112;
@@ -183,7 +187,6 @@ pub const CLIENT_METADATA_MISSING_FIELD: i32 = 183;
 pub const CLIENT_METADATA_APP_NAME_TOO_LARGE: i32 = 184;
 pub const CLIENT_METADATA_DOCUMENT_TOO_LARGE: i32 = 185;
 pub const CLIENT_METADATA_CANNOT_BE_MUTATED: i32 = 186;
-pub const FAIL_POINT_ENABLED: i32 = 192;
 pub const INVALID_INDEX_SPECIFICATION_OPTION: i32 = 197;
 pub const CANNOT_BUILD_INDEX_KEYS: i32 = 201;
 pub const CLUSTER_TIME_FAILS_RATE_LIMITER: i32 = 205;

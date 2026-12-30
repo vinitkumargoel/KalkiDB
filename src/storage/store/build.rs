@@ -1,8 +1,20 @@
 //! Building indexes, over all there is at once or a few records per lock.
-use super::*;
+use super::ident::{dup, id_def};
+use super::{Coll, Data, SMALL, Step};
 use crate::base::crew::{Makers, Pace, beside};
-use crate::storage::index::Gather;
+use crate::base::err::*;
+use crate::base::events::{Event, note};
+use crate::base::lock::Mutex;
+use crate::base::waits;
+use crate::base::work;
+use crate::storage::index::{Gather, Def, Index, Keys, NO_RID};
+use crate::storage::log::Log;
 use crate::storage::sorted::{self, Gathered, Plan, Run};
+use crate::types::bson::*;
+use crate::types::collation;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 /// Documents that a thread takes at a time.
 const CHUNK: u32 = 1024;
@@ -354,10 +366,10 @@ impl Coll {
         let _work;
         loop {
             let mut d = self.write();
-            if self.drop.load(Acquire) {
+            if self.is_dropped() {
                 return err(crate::base::err::MOVED, "");
             }
-            let mut wait = self.promised.load(Acquire) > 0;
+            let mut wait = self.has_promised();
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {
@@ -373,21 +385,21 @@ impl Coll {
                     let i = d.build(log, def, &self.ns, tick).map_err(failed)?;
                     note(Event::KeysSorted, i.tree.len as u64);
                     note(Event::BytesSorted, i.tree.mem() as u64);
-                    d.idx.push(i);
+                    d.0.idx.push(i);
                     self.note(&d);
                     return Ok(true);
                 }
-                d.idx.push(Index { upto: 0, ..Index::new(def) });
+                d.0.idx.push(Index { upto: 0, ..Index::new(def) });
                 break;
             }
             drop(d);
             tick()?;
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let pick: Pick = |d, n| d.idx.iter_mut().find(|i| i.def.name == n);
+        let pick: Pick = |d, n| d.0.idx.iter_mut().find(|i| i.def.name == n);
         let r = self.fill(log, &name, pick, tick).map_err(failed);
         if r.is_err() {
-            self.write().idx.retain(|i| i.def.name != name || i.done());
+            self.write().0.idx.retain(|i| i.def.name != name || i.done());
         }
         r.map(|_| true)
     }
@@ -399,16 +411,16 @@ impl Coll {
                 Some(i) if i.done() => return Ok(()),
                 Some(_) => {}
                 None if d.ids.count <= SMALL.0 && d.bytes <= SMALL.1 => {
-                    d.by_id = Some(Box::new(d.build(log, d.id_def(), "", tick)?));
+                    d.0.by_id = Some(Box::new(d.build(log, d.id_def(), "", tick)?));
                     return Ok(());
                 }
                 None => {
                     let def = d.id_def();
-                    d.by_id = Some(Box::new(Index { upto: 0, ..Index::new(def) }));
+                    d.0.by_id = Some(Box::new(Index { upto: 0, ..Index::new(def) }));
                     drop(d);
-                    let r = self.fill(log, "_id_", |d, _| d.by_id.as_deref_mut(), tick);
+                    let r = self.fill(log, "_id_", |d, _| d.0.by_id.as_deref_mut(), tick);
                     if r.is_err() {
-                        self.write().by_id = None;
+                        self.write().0.by_id = None;
                     }
                     return r;
                 }

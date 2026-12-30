@@ -1,13 +1,13 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
-use crate::pipeline::agg::{Env, Sink, Stage, Step};
+pub use crate::language::context::{ask, asking, known, knowing, set_known_meta as set_known};
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
-use crate::language::expr::{Ex, SortSpec};
-use crate::storage::index::Def;
+use crate::language::expr::Ex;
+use crate::language::joint::least_values;
+use crate::language::sort_key::{over_array, sort_value};
 use crate::language::query::{M, Path};
-use crate::base::work::Mem;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 pub const SCORE: u8 = 1;
 pub const DETAILS: u8 = 2;
@@ -31,39 +31,13 @@ const MARK: u8 = 0;
 const FOREIGN: &[u8] = b"foreign";
 
 thread_local! {
-    /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all.
+    /// What is known of the document now going through the stages: `{score, scoreDetails}`, or no bytes at all. Stages hand on documents
+    /// alone, and most of them know nothing of this. Only `with` changes it.
     static NOW: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
-    /// What the stages parsed so far tell the next one.
-    static KNOWN: Cell<u8> = const { Cell::new(0) };
-    /// What the parts parsed so far ask for.
-    static ASKED: Cell<u8> = const { Cell::new(0) };
 }
 
 // ---- parsing ----
 
-pub fn known() -> u8 {
-    KNOWN.get()
-}
-pub fn set_known(what: u8) {
-    KNOWN.set(what);
-}
-/// Parses a part whose documents carry only what `what` says.
-pub fn knowing<T>(what: u8, f: impl FnOnce() -> T) -> T {
-    let was = KNOWN.replace(what);
-    let t = f();
-    KNOWN.set(was);
-    t
-}
-/// Gives also what the part it parses asks for.
-pub fn asking<T>(f: impl FnOnce() -> Res<T>) -> Res<(T, u8)> {
-    let was = ASKED.replace(0);
-    let t = f();
-    let asked = ASKED.replace(was);
-    Ok((t?, asked))
-}
-pub fn ask(what: u8) {
-    ASKED.set(ASKED.get() | what);
-}
 fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
@@ -118,7 +92,7 @@ pub fn sort_path(m: &El) -> Res<Path> {
         Some("geoNearDistance") => missing("$geoNear distance"),
         // no document has such a number, so they are all the same
         Some("randVal") => by("\0randVal"),
-        _ => err(31138, format!("Illegal $meta sort: {}", crate::pipeline::stage::shown_field(m))),
+        _ => err(31138, format!("Illegal $meta sort: {}", crate::language::args::shown_field(m))),
     }
 }
 
@@ -159,10 +133,14 @@ pub fn now() -> Vec<u8> {
 }
 /// Runs the stages that follow on a document that these things are known of.
 pub fn with<T>(meta: Vec<u8>, f: impl FnOnce() -> T) -> T {
-    let was = NOW.replace(meta);
-    let t = f();
-    NOW.set(was);
-    t
+    struct Back(Vec<u8>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NOW.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _back = Back(NOW.replace(meta));
+    f()
 }
 /// Writes what is known after the document it belongs to, for a stage that holds documents back.
 pub fn keep(o: &mut Vec<u8>) {
@@ -241,9 +219,8 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
     // fields inside one array are compared item by item, together, and an item an array gives by its place whole
     let fields: Vec<_> = sort.iter().filter(|s| s.0.segs.first().is_none_or(|s| sorted_by(s).is_none())).cloned().collect();
     let mut joint = None;
-    if fields.len() > 1 && crate::engine::exec::over_array(doc, &fields) || fields.iter().any(|(p, _)| p.placed()) {
-        let def = Def { key: fields, rule: collation::current(), ..Default::default() };
-        joint = def.keys(doc)?.v.into_iter().min().and_then(|k| def.values_of(doc, &k));
+    if fields.len() > 1 && over_array(doc, &fields) || fields.iter().any(|(p, _)| p.placed()) {
+        joint = Some(least_values(doc, &fields)?);
     }
     let mut joint = joint.as_deref().map(iter);
     let a = o.begin_el(ARRAY, b"sortKey");
@@ -257,7 +234,7 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
                 let v = match joint.as_mut().and_then(Iterator::next) {
                     Some(e) if e.t == MISSING => V::null(),
                     Some(e) => V::of(e).owned(),
-                    None => crate::engine::exec::sort_value(doc, one),
+                    None => sort_value(doc, one),
                 };
                 match collation::current() {
                     Some(c) => collated(c, i.to_string().as_bytes(), &v.el(), o),
@@ -270,80 +247,7 @@ pub fn sort_values(doc: &[u8], sort: &[(Path, bool)], o: &mut Vec<u8>) -> Res<()
     Ok(())
 }
 
-/// The first of a pipeline's stages when others ask for things that only the query knows.
-#[derive(Clone)]
-pub struct Asks(pub u8);
-impl Step for Asks {
-    fn copy(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
-        sink(doc, env)
-    }
-    fn asks(&self) -> u8 {
-        self.0
-    }
-}
 /// Marks a document of a `$unionWith`, which has no scores to give.
 pub fn foreign(o: &mut Vec<u8>) {
     o.bool("foreign", true);
-}
-/// Comes last in the pipeline of a `$unionWith`.
-#[derive(Clone)]
-struct Foreign;
-impl Step for Foreign {
-    fn copy(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
-        also(foreign, || sink(doc, env))
-    }
-}
-/// Follows a sort when a later stage asks for its key.
-#[derive(Clone)]
-struct SortKey(SortSpec);
-impl Step for SortKey {
-    fn copy(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
-        let mut key = vec![];
-        sort_values(doc, &self.0, &mut key)?;
-        also(|o| o.extend_from_slice(&key), || sink(doc, env))
-    }
-}
-/// Puts these stages in place.
-pub fn place(v: &mut Vec<Stage>, asked: u8) {
-    let near = matches!(v.first(), Some(Stage::GeoNear(_)));
-    for s in v.iter_mut() {
-        let Stage::Union(_, pipe, far) = s else { continue };
-        far.iter_mut().for_each(|f| f.2 = asked & (RECORD | INDEX | GEO | TEXT));
-        place(pipe, asked & (RECORD | INDEX));
-        if asked & (GEO | TEXT) != 0 {
-            pipe.push(Stage::Step(Box::new(Foreign)));
-        }
-    }
-    // the first sort that MongoDB's query engine makes stays, and that of $geoNear is one
-    if asked & SORT != 0 && !near {
-        let mut i = 0;
-        while i < v.len() {
-            if let Stage::Sort(s) | Stage::Window { by: Ex::Const(_), sort: s, .. } = &v[i] {
-                let key = SortKey(s.clone());
-                i += 1;
-                while matches!(v.get(i), Some(Stage::Limit(_) | Stage::Skip(_))) {
-                    i += 1;
-                }
-                v.insert(i, Stage::Step(Box::new(key)));
-            }
-            i += 1;
-        }
-    }
-    if asked & (GEO | SORT) != 0
-        && let Some(Stage::GeoNear(g)) = v.first_mut()
-    {
-        g.tell = true;
-    }
-    if asked & (RECORD | INDEX | TEXT) != 0 && !v.first().is_some_and(Stage::source) {
-        v.insert(0, Stage::Step(Box::new(Asks(asked & (RECORD | INDEX | TEXT)))));
-    }
 }

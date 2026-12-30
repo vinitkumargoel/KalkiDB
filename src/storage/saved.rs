@@ -140,7 +140,7 @@ fn write(c: &Coll, log: &Log, to: &Path, busy: bool) -> io::Result<Option<Kept>>
     let file = crate::base::sys::private_to_write(to)?;
     let mut o = Out { file, sum: 0, b: Vec::with_capacity(PIECE * 5 / 4), fresh: busy.then_some(0) };
     o.file.write_all(MAGIC)?;
-    let look = || Some(c.read()).filter(|_| !c.drop.load(Acquire));
+    let look = || Some(c.read()).filter(|_| !c.is_dropped());
     let b = o.begin(b'H');
     let Some(d) = look() else { return Ok(None) };
     // Whoever writes to the log about this collection has it locked until what is in memory says the same.
@@ -349,19 +349,19 @@ impl Found {
             return None;
         }
         if self.key == *hash_key(None) {
-            d.ids.begin(good.n + changed.len());
+            d.0.ids.begin(good.n + changed.len());
         }
         let r = self.read(d, log, defs, &good, &changed, points.end).and_then(|r| if tested(d, log, &r.0) { Ok(r) } else { Err("a test found other keys") });
         let (all, lacks) = match r {
             Ok(r) => r,
             Err(why) => {
                 eprintln!("{} is not used: {why}. Building the indexes of {} again", self.path.display(), c.ns);
-                d.ids.unlink();
+                d.0.ids.unlink();
                 return None;
             }
         };
         let have = if all.len() == defs.iter().filter(|d| steady(d)).count() { shapes(defs.iter().map(|d| d.to_doc()).collect::<Vec<_>>().iter().map(|x| &x[..])) } else { 0 };
-        *d.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None, pages: None, tables: None };
+        *d.0.kept.get_mut().unwrap() = Kept { mark: Some(d.changes().wrapping_sub(lacks as u64)), seq: points.end.seq, defs: have, at: None, pages: None, tables: None };
         Some(all)
     }
     /// Returns the indexes, and how many documents the file knew nothing of, or too much.
@@ -392,7 +392,7 @@ impl Found {
                         if good.has(d.ids.place(rid)) {
                             kept += 1;
                             if same {
-                                d.ids.entry(h, rid);
+                                d.0.ids.entry(h, rid);
                             }
                         } else {
                             stale += 1;
@@ -423,7 +423,7 @@ impl Found {
         if kept != good.n {
             return Err("it lacks documents");
         }
-        if same { d.ids.end(log, changed) } else { d.ids.join(d.ids.table(log)) }
+        if same { d.0.ids.end(log, changed) } else { d.0.ids.join(d.ids.table(log)) }
         Ok((all, changed.len().max(stale)))
     }
 }

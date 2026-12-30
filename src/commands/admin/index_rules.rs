@@ -43,7 +43,7 @@ pub(super) fn series_index(d: &Def, t: &options::Series, collated: bool) -> Res<
                 format!(
                     "BadValue: Invalid index spec for time-series collection: {k}. Indexes on {}: {}",
                     if e.key == t.time.as_bytes() { "the time field must be ascending or descending (numbers only)" } else { "measurement fields must be ascending or descending (numbers only), or '2dsphere'" },
-                    crate::pipeline::stage::shown_field(&e)
+                    crate::language::args::shown_field(&e)
                 ),
             );
         }

@@ -303,7 +303,7 @@ pub fn scrub(msg: &str, names: &HashSet<&str>, texts: &[&str], numbers: bool) ->
 mod tests {
     use super::*;
     fn body(s: &str) -> Vec<u8> {
-        crate::language::ejson::read_document(s.as_bytes()).unwrap()
+        crate::types::ejson::read_document(s.as_bytes()).unwrap()
     }
     fn shaped(s: &str) -> String {
         let mut o = String::new();

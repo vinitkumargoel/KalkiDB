@@ -1,4 +1,31 @@
-pub mod archive;
-pub mod backup;
+//! Backups. There are two commands that make them, and both begin with the same copy of the database (`snapshot`):
+//!
+//! - `createBackup` leaves it in a directory (`backup`).
+//! - `--backupTo` keeps an archive elsewhere up to date (`keeper`): full backups (`full`), and the changes between them (`changes`),
+//!   written by one member of a replica set at a time (`writer`). `archive` says what is there, and `vault` how it is written.
+//!
+//! `kalkidb backup` looks at an archive (`tool`, `common`). `kalkidb restore` makes a data directory out of either (`restore`).
+use crate::commands::table::{ADMIN, Command, Need, row};
+
+mod archive;
+mod backup;
+mod changes;
+mod cluster;
+#[cfg(not(feature = "embed"))]
+mod common;
+mod files;
+mod forward;
+mod from_archive;
+mod from_copies;
+mod full;
+pub mod keeper;
+mod moment;
 pub mod restore;
+mod snapshot;
+#[cfg(not(feature = "embed"))]
+pub mod tool;
 pub mod vault;
+mod writer;
+
+/// The commands of this folder.
+pub const COMMANDS: &[Command] = &[row("createBackup", backup::create, Need::Cluster("fsync")).pooled().options(&["backupDir"]).with(ADMIN)];

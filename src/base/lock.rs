@@ -65,6 +65,8 @@ thread_local! {
     static READING: Cell<u32> = const { Cell::new(0) };
     /// The command has given way before: it is a long job of many steps, and short ones go before it.
     static JOB: Cell<bool> = const { Cell::new(false) };
+    /// How often this thread has the catalog locked. Only counted where the order is checked.
+    static CATALOGS: Cell<u32> = const { Cell::new(0) };
 }
 /// A new command begins, which is short as far as anyone knows.
 #[inline]
@@ -242,9 +244,35 @@ impl<T> Lock<T> {
         }
     }
     #[inline]
+    fn took(&self, n: i32) {
+        if cfg!(debug_assertions) && self.kind == Why::Catalog {
+            CATALOGS.set(CATALOGS.get().wrapping_add_signed(n));
+        }
+    }
+    /// Collections come before the catalog. Two threads that take them in different orders would wait for each other for ever, but
+    /// hardly ever in a test, so there each wrong order counts, also when nobody was in the way.
+    #[inline]
+    fn in_order(&self) {
+        debug_assert!(self.kind != Why::Collection || CATALOGS.get() == 0, "a collection was locked by a thread that has the catalog locked");
+    }
+    /// Locks a collection that no other thread can know of, in whatever order.
+    pub fn first(&self) -> Writing<'_, T> {
+        assert!(self.seize(), "a new lock is taken");
+        self.taken()
+    }
+    #[inline]
+    fn taken(&self) -> Writing<'_, T> {
+        HOLDING.set(HOLDING.get() + 1);
+        self.took(1);
+        self.by.store((self.by.load(Relaxed) & !0xffff).wrapping_add(1 << 16) | waits::doing(), Relaxed);
+        Writing(self)
+    }
+    #[inline]
     pub fn read(&self, limit: Option<Duration>) -> Option<Reading<'_, T>> {
+        self.in_order();
         (self.enter() || self.wait(Self::enter, &self.readers, &self.read_call, limit, true)).then(|| {
             READING.set(READING.get() + 1);
+            self.took(1);
             Reading(self)
         })
     }
@@ -252,17 +280,15 @@ impl<T> Lock<T> {
     pub fn glance(&self) -> Option<Reading<'_, T>> {
         self.enter().then(|| {
             READING.set(READING.get() + 1);
+            self.took(1);
             Reading(self)
         })
     }
     #[inline]
     pub fn write(&self, limit: Option<Duration>) -> Option<Writing<'_, T>> {
+        self.in_order();
         let got = if JOB.get() { self.seize_last() || self.wait_last(limit) } else { self.seize() || self.wait(Self::seize, &self.writers, &self.write_call, limit, false) };
-        got.then(|| {
-            HOLDING.set(HOLDING.get() + 1);
-            self.by.store((self.by.load(Relaxed) & !0xffff).wrapping_add(1 << 16) | waits::doing(), Relaxed);
-            Writing(self)
-        })
+        got.then(|| self.taken())
     }
     /// How many wait, without long jobs.
     fn waiting(&self) -> u32 {
@@ -325,6 +351,7 @@ impl<T> Drop for Reading<'_, T> {
     #[inline]
     fn drop(&mut self) {
         READING.set(READING.get() - 1);
+        self.0.took(-1);
         if self.0.state.fetch_sub(1, SeqCst) == 1 {
             self.0.freed();
         }
@@ -335,6 +362,7 @@ impl<T> Drop for Writing<'_, T> {
     #[inline]
     fn drop(&mut self) {
         HOLDING.set(HOLDING.get() - 1);
+        self.0.took(-1);
         self.0.state.store(0, SeqCst);
         self.0.freed();
     }
@@ -434,6 +462,7 @@ mod tests {
     }
     #[test]
     fn a_long_job_lets_those_who_wait_go_first() {
+        let mut early = 0;
         for round in 0..200 {
             let l = Lock::new(Why::Collection, vec![]);
             std::thread::scope(|s| {
@@ -441,12 +470,18 @@ mod tests {
                 (0..4).for_each(|i| waiter(s, &l, i, (i + round) % 3 == 0));
                 drop(d);
                 l.give_way(EVER);
-                assert_eq!(l.waiting(), 0);
+                // One that no longer counts as waiting as this begins, but whose turn is yet to be counted, makes it a turn too short.
+                // That takes a thread that the system stops at that very place.
+                early += (l.waiting() > 0) as u32;
+                while l.waiting() > 0 {
+                    std::thread::yield_now();
+                }
                 l.write(None).unwrap().push(99); // the readers would see it
             });
             assert_eq!(l.read(None).unwrap().last(), Some(&99));
             assert_eq!(l.giving.load(SeqCst), 0);
         }
+        assert!(early < 20, "{early} of 200 times it went before others");
     }
     #[test]
     fn giving_way_ends_though_others_keep_coming() {

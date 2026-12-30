@@ -728,43 +728,7 @@ pub fn unpack_to(z: &[u8], sum: Sum, dict: Option<&Dict>, enough: usize, out: &m
     b.bytes(&mut same)?;
     b.nums(others, &mut tmp, &mut other)?;
     b.bytes(&mut names)?;
-    let column = |parent, kind, name| Column { parent, kind, name, next: [NONE; 2], bytes: vec![], nums: vec![], at: 0, num: 0 };
-    let mut cols = vec![column(NONE, 0, (0, 0))];
-    let mut n = In(&names);
-    for _ in 1..nodes {
-        let (parent, kind) = (n.var()? as u32, n.byte()?);
-        let at = names.len() - n.0.len();
-        let len = n.0.iter().position(|b| *b == 0)? + 1;
-        n.take(len)?;
-        let mut c = column(parent, kind, (at, at + len));
-        match kind {
-            1 | 9 | 16 | 17 | 18 => {
-                let n = b.index.var()?;
-                b.nums(n, &mut tmp, &mut c.nums)?;
-            }
-            7 => {
-                let n = b.index.var()?;
-                let (mut secs, mut count, mut five) = (vec![], vec![], vec![]);
-                b.nums(n, &mut tmp, &mut secs)?;
-                b.nums(n, &mut tmp, &mut count)?;
-                b.bytes(&mut five)?;
-                c.bytes.reserve(12 * n);
-                for ((s, k), f) in secs.iter().zip(&count).zip(five.chunks_exact(5)) {
-                    c.bytes.extend_from_slice(&(*s as u32).to_be_bytes());
-                    c.bytes.extend_from_slice(f);
-                    c.bytes.extend_from_slice(&(*k as u32).to_be_bytes()[1..]);
-                }
-            }
-            2 | 8 | 13 | 14 | 19 => b.bytes(&mut c.bytes)?,
-            3 | 4 | 6 | 10 | 127 | 255 => {}
-            _ => {
-                let n = b.index.var()?;
-                b.nums(n, &mut tmp, &mut c.nums)?;
-                b.bytes(&mut c.bytes)?;
-            }
-        }
-        cols.push(c);
-    }
+    let cols = columns(&mut b, &names, nodes, &mut tmp)?;
     if kinds.len() != records || first.len() != lead {
         return None;
     }
@@ -812,6 +776,47 @@ pub fn unpack_to(z: &[u8], sum: Sum, dict: Option<&Dict>, enough: usize, out: &m
     }
     out.extend_from_slice(&last);
     (out.len() - start == size).then_some(())
+}
+/// The tree of fields that the documents had, by their names, and each one's values.
+fn columns(b: &mut Back, names: &[u8], nodes: usize, tmp: &mut Vec<u8>) -> Option<Vec<Column>> {
+    let column = |parent, kind, name| Column { parent, kind, name, next: [NONE; 2], bytes: vec![], nums: vec![], at: 0, num: 0 };
+    let mut cols = vec![column(NONE, 0, (0, 0))];
+    let mut n = In(names);
+    for _ in 1..nodes {
+        let (parent, kind) = (n.var()? as u32, n.byte()?);
+        let at = names.len() - n.0.len();
+        let len = n.0.iter().position(|b| *b == 0)? + 1;
+        n.take(len)?;
+        let mut c = column(parent, kind, (at, at + len));
+        match kind {
+            1 | 9 | 16 | 17 | 18 => {
+                let n = b.index.var()?;
+                b.nums(n, tmp, &mut c.nums)?;
+            }
+            7 => {
+                let n = b.index.var()?;
+                let (mut secs, mut count, mut five) = (vec![], vec![], vec![]);
+                b.nums(n, tmp, &mut secs)?;
+                b.nums(n, tmp, &mut count)?;
+                b.bytes(&mut five)?;
+                c.bytes.reserve(12 * n);
+                for ((s, k), f) in secs.iter().zip(&count).zip(five.chunks_exact(5)) {
+                    c.bytes.extend_from_slice(&(*s as u32).to_be_bytes());
+                    c.bytes.extend_from_slice(f);
+                    c.bytes.extend_from_slice(&(*k as u32).to_be_bytes()[1..]);
+                }
+            }
+            2 | 8 | 13 | 14 | 19 => b.bytes(&mut c.bytes)?,
+            3 | 4 | 6 | 10 | 127 | 255 => {}
+            _ => {
+                let n = b.index.var()?;
+                b.nums(n, tmp, &mut c.nums)?;
+                b.bytes(&mut c.bytes)?;
+            }
+        }
+        cols.push(c);
+    }
+    Some(cols)
 }
 /// What says whether a packed block is as it was written.
 pub fn seal(z: &[u8]) -> u64 {

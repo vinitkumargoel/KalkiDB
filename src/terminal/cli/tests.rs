@@ -1,4 +1,9 @@
 use super::*;
+use crate::types::ejson;
+use crate::terminal::cli::look::note;
+use crate::terminal::cli::manage::index_name;
+use crate::terminal::cli::output::documents;
+use std::collections::HashSet;
 
 fn d(s: &str) -> Vec<u8> {
     ejson::read_document(s.as_bytes()).unwrap_or_else(|e| panic!("{s}: {}", e.msg))

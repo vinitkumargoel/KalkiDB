@@ -191,7 +191,7 @@ fn best(field: &str, name: &str, op: Op, a: &El) -> Res<AccDef> {
 fn order(e: &El) -> Res<SortSpec> {
     match e.t {
         DOC | ARRAY if is_empty(e.v) => err(9657900, "Value for 'sortBy' must be a non-empty object"),
-        DOC | ARRAY => crate::pipeline::stage::sort_spec(&El { t: DOC, ..*e }),
+        DOC | ARRAY => crate::language::args::sort_spec(&El { t: DOC, ..*e }),
         _ => err(10065, "invalid parameter: expected an object (sortBy)"),
     }
 }
@@ -249,7 +249,7 @@ pub fn fixed(x: &Ex) -> bool {
 }
 /// The fractions $percentile is asked for.
 pub fn ranks(v: &V) -> Res<Vec<f64>> {
-    let why = |code: i32, e: &El| fault(code, format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::language::acc::show(e)));
+    let why = |code: i32, e: &El| fault(code, format!("The $percentile 'p' field must be an array of numbers from [0.0, 1.0], but found: {}", crate::types::show::computed(e)));
     if v.t != ARRAY || is_empty(&v.b) {
         return Err(why(7750301, &v.el()));
     }

@@ -1,5 +1,10 @@
 //! What of the data files is in memory, and reading ahead what will be needed from them.
-use super::*;
+use crate::base::sys;
+use crate::types::bson::{hash_bytes, rd32};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::time::{Duration, Instant};
+use super::{Log, RHDR, SEG, Want, packed};
+use super::map::MAPPED;
 pub(super) use sys::can_wait;
 use sys::PAGE;
 

@@ -1,0 +1,114 @@
+//! Who may do what: the rights of the users who have signed in on the connection.
+use crate::base::cluster_part::{self, Part};
+use crate::base::err::*;
+use crate::commands::{admin, auth, guard, users};
+use crate::commands::cmd::aggregate::may_run;
+use crate::commands::cmd::connection::roles_of;
+use crate::commands::cmd::context::{Cx, shown};
+use crate::commands::rights::{self, On};
+use crate::commands::table::Need;
+use crate::language::expr;
+use crate::pipeline::parse::{self, At};
+use crate::types::show;
+use crate::types::bson::*;
+use std::sync::Arc;
+impl<'a> Cx<'a> {
+    /// Works the signed-in users' rights out again after any change to users or roles.
+    pub fn refresh(&mut self) -> Res<()> {
+        let v = self.srv.db.people_version();
+        if self.sess.ver != v {
+            if self.sess.ids.iter().any(auth::is_member) {
+                (self.sess.privs, self.sess.ver) = (rights::all(), v);
+                return Ok(());
+            }
+            let cat = self.srv.db.catalog()?;
+            let s = &mut *self.sess;
+            if s.ids != [auth::BY_CERT] {
+                s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
+                s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            }
+            let roles = roles_of(&cat, s);
+            s.privs = rights::privileges(&cat, &roles);
+            s.roles = Some(Arc::new(users::listed(&rights::closure(&cat, &roles))));
+            self.sess.ver = v;
+        }
+        expr::set_roles(self.sess.roles.clone());
+        Ok(())
+    }
+    /// Nobody but the server itself changes the trail of what agents did, and only who may see agents reads it.
+    pub(super) fn trail(&self, on: &On, act: &str) -> bool {
+        let On::Ns(db, coll) = on else { return true };
+        !crate::commands::trail::is_trail(db, coll) || self.own_server() || matches!(act, "find" | "listIndexes" | "collStats" | "indexStats" | "validate") && self.may(&On::Db("$external"), "viewUser")
+    }
+    pub(super) fn own_server(&self) -> bool {
+        !self.srv.auth || self.sess.ids.iter().any(auth::is_member)
+    }
+    /// For what reaches a collection by another way than its name.
+    pub fn untouched(&mut self, ns: &str) -> Res<()> {
+        let on = ns.split_once('.').filter(|(db, coll)| crate::commands::trail::is_trail(db, coll) && !self.own_server());
+        on.map_or(Ok(()), |(db, coll)| self.need(On::Ns(db, coll), "update"))
+    }
+    pub fn may(&self, on: &On, act: &str) -> bool {
+        if !self.trail(on, act) {
+            return false;
+        }
+        !self.srv.auth || rights::action(act).is_some_and(|a| rights::allows(&self.sess.privs, on, a)) || users::nobody(self) && matches!(act, "grantRole" | "listDatabases" | "replSetConfigure" | "replSetGetStatus")
+    }
+    /// The roles given to the signed-in users.
+    pub fn roles(&self) -> Res<Vec<(String, String)>> {
+        Ok(roles_of(&*self.srv.db.catalog()?, self.sess))
+    }
+    pub fn need(&mut self, on: On, act: &str) -> Res<()> {
+        if self.may(&on, act) {
+            return Ok(());
+        }
+        if self.sess.users.is_empty() {
+            return err(UNAUTHORIZED, format!("Command {} requires authentication", self.name));
+        }
+        err(UNAUTHORIZED, format!("not authorized on {} to execute command {}", self.db, show::json(&El { t: DOC, key: b"", v: &shown(self.command, self.body) })))
+    }
+    /// Who has no right to it learns that first, and not whether this member would do it.
+    pub(super) fn unsigned(&mut self, e: Err) -> Err {
+        if self.srv.auth && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) {
+            // these look into their rights by themselves
+            let r = match self.name {
+                "listCollections" => admin::sees_own(self).map(|_| ()),
+                "aggregate" => {
+                    let at = At { db: self.db, coll: self.arg.as_str() };
+                    let p = get(self.body, b"pipeline").unwrap_or(El::MISSING);
+                    parse::parse(&p, &at).and_then(|s| may_run(self, &s, &at))
+                }
+                _ => users::may(self),
+            };
+            if let Err(e) = r
+                && e.code == UNAUTHORIZED
+            {
+                return e;
+            }
+        }
+        if self.srv.auth && self.sess.users.is_empty() && matches!(e.code, NOT_PRIMARY | NOT_PRIMARY_NO_SECONDARY_OK | NOT_READY) && !users::nobody(self) {
+            return Err { code: UNAUTHORIZED, msg: format!("Command {} requires authentication", self.name), extra: vec![] };
+        }
+        e
+    }
+    pub fn allowed(&mut self, n: Need) -> Res<()> {
+        if !self.srv.auth {
+            return Ok(());
+        }
+        guard::restore(self);
+        self.refresh()?;
+        if cluster_part::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
+            guard::act_as(self)?;
+        }
+        let c = self.arg.as_str().unwrap_or("");
+        match n {
+            Need::None => Ok(()),
+            Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::Signed => Ok(()),
+            Need::Ns(a) => self.need(On::Ns(self.db, c), a),
+            Need::Db(a) => self.need(On::Db(self.db), a),
+            Need::Cluster(a) => self.need(On::Cluster, a),
+            Need::Of(a) => self.need(c.split_once('.').map_or(On::Db(c), |(d, c)| On::Ns(d, c)), a),
+        }
+    }
+}

@@ -1,5 +1,26 @@
 //! The writing side of a query: finding what a command is to change, and changing it under the collection's lock.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::engine::exec::cursor::Cursor;
+use crate::engine::exec::find::{check_live, matches, single_id};
+use crate::engine::exec::planning::{aim, plan_again, used};
+use crate::engine::exec::query::Query;
+use crate::engine::exec::rules::allowed;
+use crate::engine::exec::run::Run;
+use crate::engine::exec::scan::{Scan, TRIES};
+use crate::engine::plan::{self, Access, Choice, Plan, Want};
+use crate::engine::search;
+use crate::language::meta;
+use crate::language::query::M;
+use crate::storage::index::NO_RID;
+use crate::storage::mvcc::{Overlay, Seen, View};
+use crate::storage::spec::Kind;
+use crate::storage::store::{Coll, Data, Db, Step};
+use crate::types::bson::*;
+use crate::types::collation;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 
 /// A collection's data on its way to be changed: for good, or as part of a transaction.
 pub struct Target<'a> {
@@ -20,7 +41,7 @@ impl<'a> Target<'a> {
         if self.view.is_some() && self.c.series {
             return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
         }
-        if self.view.is_some_and(|v| self.c.drop.load(Acquire) || self.c.altered.load(Acquire) > v.snap.ts) {
+        if self.view.is_some_and(|v| self.c.is_dropped() || self.c.altered() > v.snap.ts) {
             return err(crate::base::err::WRITE_CONFLICT, format!("Caused by :: Unable to write to collection '{}' due to catalog changes; please retry the operation :: Please retry your operation or multi-document transaction.", self.c.ns));
         }
         Ok(())
@@ -47,9 +68,9 @@ impl<'a> Target<'a> {
         }
     }
     /// Carries out an update by changing the document in place, if it can be done that way. Says whether something changed.
-    /// None: nothing was done.
+    /// None: nothing was done. Not for a shard, where a change may move the document to another.
     pub fn tweak(&mut self, rid: u32, old: &[u8], u: &crate::language::update::Update) -> Res<Option<bool>> {
-        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.choosy.load(Acquire) || crate::sharding::shard::on() {
+        if old.len() < crate::storage::log::LEAST || self.view.is_some() || self.c.is_choosy() {
             return Ok(None);
         }
         let told = self.db.log.replicated();
@@ -96,10 +117,10 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             drop(d);
             break;
         }
-        run.plan.clear();
-        run.plan.push_str("IDHACK");
+        run.planned.summary.clear();
+        run.planned.summary.push_str("IDHACK");
         check_live(c)?;
-        if tries < TRIES && d.lacks_id(&db.log, &id, &mut run.cold) {
+        if tries < TRIES && d.lacks_id(&db.log, &id, &mut run.limits.cold) {
             // others need not wait for the disk
             tries += 1;
             drop(d);
@@ -107,8 +128,8 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             continue;
         }
         let Some(rid) = d.find_id(&db.log, &id) else { return Ok(None) };
-        run.keys += 1;
-        run.docs += 1;
+        run.count.keys += 1;
+        run.count.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
         if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {
             return Ok(None);
@@ -121,7 +142,7 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
             tries = TRIES; // it has just been read
             continue;
         }
-        run.changes += 1;
+        run.writes.changes += 1;
         return r.map(Some);
     }
     change_first(db, c, q, run, f)
@@ -167,7 +188,7 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             db.wait()?;
             continue;
         }
-        run.changes += 1;
+        run.writes.changes += 1;
         return r.map(Some);
     }
 }
@@ -191,7 +212,7 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
     run.free(&c.ns)?;
     let r = meta::with(what, || f(&mut Target::new(&mut d, db, c, Some(v)), hit, &doc))?;
-    run.changes += 1;
+    run.writes.changes += 1;
     Ok(Some(r))
 }
 /// Before a long change locks the collection for its next records: has them in memory, so that nobody has to wait for the disk
@@ -207,7 +228,7 @@ pub fn warm(db: &Db, c: &Coll, rids: &[u32], ready: &mut usize, run: &mut Run) -
         size < 4 << 20 || size == d.usual()
     });
     let n = next.fold(0, |n, r| {
-        d.lacks(&db.log, [*r].into_iter(), &mut run.cold);
+        d.lacks(&db.log, [*r].into_iter(), &mut run.limits.cold);
         n + 1
     });
     drop(d);
@@ -229,11 +250,11 @@ fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passe
     // (when documents may have left memory, all but the first to change would be waited for right here, however small the collection)
     let small = run.pooled() || single_id(&q.filter).is_some() && !c.series || !db.log.is_cold() && c.look()?.ids.count <= LARGE;
     if !small {
-        if run.changes == 0 && run.view.is_none() && !work::claims() {
-            run.trying = true;
+        if run.writes.changes == 0 && run.view.is_none() && !work::claims() {
+            run.planned.trying = true;
             work::hurry();
             let r = find_few(db, c, q, run, few, passed);
-            run.trying = false;
+            run.planned.trying = false;
             if let Some(v) = r? {
                 return Ok((v, true));
             }
@@ -266,7 +287,7 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
         return Ok(None);
     }
     let (mut rids, mut size, mut fits) = (vec![], 0, true);
-    let budget = std::mem::replace(&mut run.budget, FEW_LOOKED);
+    let budget = std::mem::replace(&mut run.limits.budget, FEW_LOOKED);
     cu.scan.most = FEW_LOOKED / 2;
     let r = cu.each(db, run, &mut |rid, doc| {
         rids.push(rid);
@@ -275,7 +296,7 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
         fits = rids.len() <= few && size <= FEW_BYTES;
         Ok(fits)
     });
-    run.budget = budget;
+    run.limits.budget = budget;
     match r {
         Err(e) if e.code == QUERY_PLAN_KILLED => return Ok(None), // the pool makes another plan
         r => r?,
@@ -322,7 +343,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
             check_live(c)?;
         }
         if quick {
-            used(&d, &run.plan_detail.as_ref().unwrap().access);
+            used(&d, &run.planned.detail.as_ref().unwrap().access);
         }
         let (mut n, start, mut wait, mut step, mut size) = (0, work::done(), false, Step::new(), 0);
         // (a network thread shall not have to wait for the lock again)
@@ -334,7 +355,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
                 size = doc.len();
                 run.free(&c.ns)?;
                 f(&mut Target::new(&mut d, db, c, Some(v)), rid, &doc)?;
-                run.changes += 1;
+                run.writes.changes += 1;
                 continue;
             }
             let Some(doc) = d.doc(&db.log, rid) else { continue };
@@ -350,7 +371,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
                 }
                 r => r?,
             }
-            run.changes += 1;
+            run.writes.changes += 1;
         }
         drop(d);
         left = &left[n..];
@@ -387,7 +408,7 @@ fn list_passed(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, passed: &mut Pa
             r => r?,
         }
         // a small collection is read through, but others shall see the changes in the order in which MongoDB makes them
-        if db.log.replicated() && q.hint.is_none() && run.plan.starts_with("COLLSCAN") && plan::along_id(&q.filter) {
+        if db.log.replicated() && q.hint.is_none() && run.planned.summary.starts_with("COLLSCAN") && plan::along_id(&q.filter) {
             let d = c.look()?;
             let key = |x: &[u8]| get(x, b"_id").map(|e| crate::storage::mvcc::id_key_of(&e));
             rids.sort_by_cached_key(|r| match &run.view {
@@ -411,7 +432,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
         let mut d = c.change()?;
         check_live(c)?;
         if quick {
-            used(&d, &run.plan_detail.as_ref().unwrap().access);
+            used(&d, &run.planned.detail.as_ref().unwrap().access);
         }
         let (start, mut wait, mut step) = (work::done(), false, Step::new());
         for _ in 0..8 {
@@ -436,7 +457,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
                     r => r?,
                 }
                 *n += some.len() as i64;
-                run.changes += some.len() as u64;
+                run.writes.changes += some.len() as u64;
             }
             left = &left[at..];
             if work::done() - start > 100_000 || step.over(usize::MAX) {
@@ -466,8 +487,8 @@ pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> R
     }
     // through the same index: one with gaps would otherwise see less than this does, and the upsert would never end
     let hint = q.hint.as_ref().and_then(|h| get(h, b""));
-    let only = state::allowed(c, q, run);
-    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.0[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false };
+    let only = allowed(c, q, run);
+    let w = Want { filter: m, sort: &[], limit: 1, hint: hint.as_ref(), fields: None, only: only.as_ref().map(|o| &o.indexes[..]), nulls: false, bounds: None, scored: false, skips: true, leads: false };
     let p = match plan::choose(d, &w)? {
         Choice::Ready(p) => p,
         Choice::NeedById => Plan::new(Access::Scan { back: false }, true),

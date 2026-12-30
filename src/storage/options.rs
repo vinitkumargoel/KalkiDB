@@ -393,8 +393,8 @@ fn shown(on: &str) -> Res<String> {
     }
     Ok(on.into())
 }
-/// The stages of a view, checked for those a view cannot have.
-pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
+/// The stages of a view, checked for those a view cannot have. `stages` checks what each of them says, which is not known here.
+pub fn pipeline(cmd: &str, e: &El, ns: &str, stages: impl Fn(&El, &str) -> Res<()>) -> Res<Vec<u8>> {
     if e.t != ARRAY {
         return wrong(cmd, "pipeline", e, "array");
     }
@@ -411,7 +411,7 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
                     format!("Invalid pipeline for view {ns} :: caused by :: The aggregation stage {k} in location {i} of the pipeline cannot be used in the view definition of {ns} because it writes to disk"),
                 );
             }
-            if x.key == b"$changeStream" && crate::replication::repl::in_a_set() {
+            if x.key == b"$changeStream" && crate::base::own::in_a_set() {
                 return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("Invalid pipeline for view {ns} :: caused by :: $changeStream cannot be used in a view definition"));
             }
         }
@@ -420,8 +420,7 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str) -> Res<Vec<u8>> {
     let kept = V::array(e.items().filter(|x| x.t != NULL).map(V::of));
     let e = &kept.el();
     writes(ns, e)?;
-    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    crate::pipeline::stage::parse(e, &crate::pipeline::stage::At { db, coll: Some(name) }).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
+    stages(e, ns).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
     Ok(e.v.to_vec())
 }
 /// Checks the options of a storage engine, here or as defaults for indexes. MongoDB hands them to WiredTiger.
@@ -612,7 +611,7 @@ fn encrypted(b: &[u8], e: &El) -> Res<()> {
         if id.t != BIN {
             return wrong(AT, "keyId", &id, "binData");
         }
-        crate::commands::session::check_uuid(&id, &format!("{AT}.keyId"))?;
+        uuid_checked(&id, &format!("{AT}.keyId"))?;
         let kind = part("bsonType").map(|t| text(AT, "bsonType", &t)).transpose()?;
         match path {
             "" => return err(6316402, "Encrypted field must have a non-empty path"),
@@ -640,8 +639,12 @@ impl Options {
     pub fn choosy(&self) -> bool {
         self.check.is_some() || self.series.is_some() || self.images
     }
-    /// Reads the options of a create command, or what the catalog kept of them.
-    pub fn parse(b: &[u8], ns: &str) -> Res<Options> {
+    /// Those of a collection that is there already, whose view had its stages checked when it was made.
+    pub fn stored(b: &[u8], ns: &str) -> Res<Options> {
+        Options::parse(b, ns, |_, _| Ok(()))
+    }
+    /// Those that a command gives. `stages` checks the pipeline of a view on this namespace.
+    pub fn parse(b: &[u8], ns: &str, stages: impl Fn(&El, &str) -> Res<()>) -> Res<Options> {
         const C: &str = "create";
         let mut o = Options::default();
         let has = |k: &str| get(b, k.as_bytes()).filter(|e| e.t != NULL);
@@ -670,7 +673,7 @@ impl Options {
                 b"validationLevel" => o.level = Some(level(C, &e)?),
                 b"validationAction" => o.action = Some(action(C, &e)?),
                 b"viewOn" => on = Some(shown(text(C, "viewOn", &e)?)?),
-                b"pipeline" => pipe = Some(pipeline(C, &e, ns)?),
+                b"pipeline" => pipe = Some(pipeline(C, &e, ns, &stages)?),
                 b"timeseries" => o.series = Some(Series::parse(object(C, "timeseries", &e)?, ns)?),
                 b"clusteredIndex" if (e.t == BOOL || e.is_num()) && !e.truthy() => {}
                 b"clusteredIndex" => o.clustered = Some(clustered(&e)?),
@@ -729,25 +732,30 @@ impl Options {
         if pipe.is_some() {
             return invalid("'pipeline' requires 'viewOn' to also be specified");
         }
-        if o.series.is_some() {
+        o.agree(ns)?;
+        Ok(o)
+    }
+    /// Refuses options that do not go together.
+    fn agree(&self, ns: &str) -> Res<()> {
+        if self.series.is_some() {
             let clash = [
-                ("capped", o.capped.is_some()),
-                ("viewOn", o.view.is_some()),
-                ("validator", o.check.is_some()),
-                ("validationLevel", o.level.is_some()),
-                ("validationAction", o.action.is_some()),
-                ("clusteredIndex", o.clustered.is_some()),
-                ("changeStreamPreAndPostImages", o.images),
+                ("capped", self.capped.is_some()),
+                ("viewOn", self.view.is_some()),
+                ("validator", self.check.is_some()),
+                ("validationLevel", self.level.is_some()),
+                ("validationAction", self.action.is_some()),
+                ("clusteredIndex", self.clustered.is_some()),
+                ("changeStreamPreAndPostImages", self.images),
             ];
             if let Some((k, _)) = clash.iter().find(|x| x.1) {
                 return invalid(format!("{ns}: 'timeseries' is not allowed with '{k}'"));
             }
         }
-        o.veiled()?;
-        if o.expire.is_some() && o.series.is_none() && o.clustered.is_none() {
+        self.veiled()?;
+        if self.expire.is_some() && self.series.is_none() && self.clustered.is_none() {
             return invalid("'expireAfterSeconds' is only supported on time-series collections or when the 'clusteredIndex' option is specified");
         }
-        Ok(o)
+        Ok(())
     }
     /// A validator that asks for encrypted values has to be a strict one: what it let through would be stored unencrypted.
     pub fn veiled(&self) -> Res<()> {
@@ -838,7 +846,7 @@ impl Options {
         let Some(c) = &self.check else { return Ok(()) };
         let level = self.level.unwrap_or(Level::Strict);
         let fits = || match collation::under(self.rule, || c.m.check(doc)) {
-            Err(e) if !crate::commands::cmd::ends_all(&e) => Ok(false),
+            Err(e) if !ends_all(&e) => Ok(false),
             r => r,
         };
         if level == Level::Off || fits()? {

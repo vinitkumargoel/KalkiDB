@@ -1,6 +1,21 @@
 //! The catalog's file, what a change of the catalog writes to the log, and what is read back from them.
+use super::files::{sealed, write_doc};
+use super::{Coll, Db};
+use crate::base::err::*;
+use crate::base::fail;
+use crate::base::lock::Writing;
+use crate::base::waits;
+use crate::storage::gate;
+use crate::storage::log::{LOCAL, NOTE, RESTORE, rec_size};
+use crate::storage::oplog;
+use crate::storage::people::{Role, User};
+use crate::types::bson::*;
 use crate::types::bson::doc;
-use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
 
 /// The catalog as its file and the log describe it, before anything is made of it.
 #[derive(Default)]
@@ -89,6 +104,22 @@ fn all_of(e: &[Vec<u8>]) -> u64 {
     e.iter().fold(e.len() as u64, |h, x| hash_bytes(h, x))
 }
 impl Db {
+    pub fn change_catalog(&self) -> Editing<'_> {
+        loop {
+            let cat = self.cat.write(None).unwrap();
+            if gate::pass(false) {
+                return Editing { db: self, cat };
+            }
+            drop(cat);
+            let _ = gate::wait(false);
+        }
+    }
+    /// Has the users and roles that the config servers have, on a router. They are not stored.
+    pub fn set_people(&self, users: Vec<User>, roles: Vec<Role>) {
+        let mut cat = self.change_catalog();
+        (cat.users, cat.roles) = (users, roles);
+        self.version.fetch_add(1, Release);
+    }
     pub fn export_past(&self) -> Vec<u8> {
         past_doc(&self.past.lock().unwrap())
     }
@@ -112,7 +143,7 @@ impl Db {
     pub(super) fn shown(&self, ns: &str, version: u64) -> Option<Arc<Coll>> {
         let s = self.shown.lock().unwrap();
         let i = s.colls.binary_search_by(|c| c.ns.as_str().cmp(ns)).ok().filter(|_| s.version == version)?;
-        Some(s.colls[i].clone()).filter(|c| !c.drop.load(Acquire))
+        Some(s.colls[i].clone()).filter(|c| !c.is_dropped())
     }
     /// What differs between a catalog and the last one asked about, as Stored::apply takes it. None: nothing other members care for.
     pub(super) fn changed(&self, cat: &Catalog, all: bool) -> Option<Vec<u8>> {
@@ -339,4 +370,86 @@ impl Db {
         self.up_to_date() && c.filed.load(Acquire) == hash_bytes(1, &c.entry()) | 1
     }
 
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    pub colls: BTreeMap<String, Arc<Coll>>,
+    pub users: Vec<User>,
+    pub roles: Vec<Role>,
+    pub next: u32,
+    /// The next id for a collection that is not replicated.
+    pub(super) next_local: u32,
+    pub(super) secret: std::sync::OnceLock<[u8; 32]>,
+}
+impl Catalog {
+    /// A key made anew in each process, for answers about users that do not exist.
+    pub fn secret(&self) -> [u8; 32] {
+        *self.secret.get_or_init(random_bytes)
+    }
+    /// Refuses the name of a collection whose database would be new, but for another one spelled with other capitals.
+    pub(super) fn other_case(&self, ns: &str) -> Res<()> {
+        let db = ns.split_once('.').map_or(ns, |x| x.0);
+        let there = |n: &String| n.starts_with(db) && n.as_bytes().get(db.len()) == Some(&b'.');
+        if !self.colls.range(format!("{db}.")..).next().is_some_and(|(n, _)| there(n))
+            && let Some(d) = self.colls.values().map(|c| c.db_name()).find(|d| d.eq_ignore_ascii_case(db))
+        {
+            return err(DATABASE_DIFFER_CASE, format!("db already exists with different case already have: [{d}] trying to create [{db}]"));
+        }
+        Ok(())
+    }
+}
+/// The collections as the last finished change to the catalog left them, for who looks one up while the next change waits for the
+/// disk with the catalog locked. They see what a thread sees that has looked it up before.
+#[derive(Default)]
+pub(super) struct Shown {
+    /// Nobody may use it when the catalog's version is another one.
+    pub(super) version: u64,
+    /// In the order of their names.
+    pub(super) colls: Vec<Arc<Coll>>,
+    /// Hash of the users and roles, begun with a number that nobody knows.
+    pub(super) people: u64,
+}
+/// The catalog, locked for a change. At the end the change is shown to everyone.
+pub struct Editing<'a> {
+    db: &'a Db,
+    cat: Writing<'a, Catalog>,
+}
+impl std::ops::Deref for Editing<'_> {
+    type Target = Catalog;
+    fn deref(&self) -> &Catalog {
+        &self.cat
+    }
+}
+impl std::ops::DerefMut for Editing<'_> {
+    fn deref_mut(&mut self) -> &mut Catalog {
+        &mut self.cat
+    }
+}
+impl Drop for Editing<'_> {
+    fn drop(&mut self) {
+        self.db.show(&self.cat); // and then the lock goes
+    }
+}
+/// Adds a list of documents.
+pub fn put_list(o: &mut Vec<u8>, key: &str, entries: impl Iterator<Item = Vec<u8>>) {
+    let a = o.begin_el(ARRAY, key.as_bytes());
+    entries.enumerate().for_each(|(i, e)| o.raw(DOC, &idx(i), &e));
+    o.end(a);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists() {
+        let mut o = vec![];
+        put_list(&mut o, "l", [doc(|_| {}), doc(|_| {})].into_iter());
+        let inner = doc(|a| {
+            a.doc("0", EMPTY);
+            a.doc("1", EMPTY);
+        });
+        assert_eq!(o, [&[ARRAY, b'l', 0][..], &inner].concat());
+    }
 }

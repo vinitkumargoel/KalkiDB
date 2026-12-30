@@ -1,6 +1,60 @@
 //! What a transaction claimed and wrote: finding its collections, and making its changes real at commit.
-use super::*;
+use super::{LOCK_WAIT, SessionPart, TXN};
+use crate::base::err::*;
+use crate::base::{fail, work};
+use crate::storage::log::{NOTE, rec_size};
+use crate::storage::mvcc::{Change, Changes, Op};
+use crate::storage::oplog;
+use crate::storage::store::{Catalog, Changing, Coll, Data, Db};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
+/// As good as forever, for a wait.
+const LIFE: Duration = Duration::from_secs(3600);
+/// Size at which a transaction's oplog entry ends and another begins.
+const ENTRY: usize = 15 << 20;
+
+/// An index that is being built has not been asked about a new document yet. One that would refuse it goes, and its build fails.
+fn stop_builds(d: &mut Data, op: &Op) {
+    let (Change::Insert(doc) | Change::Replace(doc)) = &op.kind else { return };
+    let bad = |i: &crate::storage::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.unique && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
+    d.0.idx.retain(|i| !bad(i));
+}
+/// Puts the collections a transaction has made into the catalog. Returns what the log has to say of that.
+fn announce(db: &Db, cat: &mut Catalog, made: &[Arc<Coll>], begun: &HashMap<u32, (usize, usize)>) -> Res<Vec<u8>> {
+    if let Some(m) = made.iter().find(|m| cat.colls.contains_key(&m.ns)) {
+        return err(WRITE_CONFLICT, format!("Caused by :: Collection namespace '{}' is already in use. :: Please retry your operation or multi-document transaction.", m.ns));
+    }
+    for m in made {
+        cat.colls.insert(m.ns.clone(), m.clone());
+        oplog::after_writes(begun.get(&m.id).map_or(0, |x| x.0));
+        oplog::created(m);
+        m.read_defs().iter().for_each(|d| oplog::indexed(m, d));
+    }
+    oplog::after_writes(0);
+    Ok(db.note(cat).unwrap_or_default())
+}
+/// The size of all records of a transaction, how many entries of the oplog they make, and in which of those each change is. `note`:
+/// the size of what comes before them.
+fn sizes(ops: &[Op], note: usize, who: &SessionPart) -> (u64, u32, Vec<u32>) {
+    let (mut size, mut entries, mut fill) = (rec_size(note + who.len() + 24), 1u32, note);
+    let mut entry = vec![];
+    for op in ops.iter() {
+        let n = match &op.kind {
+            Change::Insert(d) | Change::Replace(d) => d.len(),
+            Change::Remove(d) => d.len(),
+        } + op.extras.len();
+        size += rec_size(n + 24);
+        if fill > 0 && fill + n + 200 > ENTRY {
+            (entries, fill) = (entries + 1, 0);
+        }
+        fill += n + 200;
+        entry.push(entries - 1);
+    }
+    (size, entries, entry)
+}
 impl Changes {
     /// Finds a collection for the transaction, which keeps it from being dropped until the end.
     pub fn coll(&self, db: &Db, ns: &str, ts: u64) -> Res<Option<Arc<Coll>>> {
@@ -10,14 +64,14 @@ impl Changes {
         let mut patience = None;
         loop {
             let Some(c) = db.coll_at(ns, ts)? else { return Ok(None) };
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 return Ok(Some(c)); // as it was
             }
             if self.used.lock().unwrap().contains_key(&c.id) {
                 return Ok(Some(c));
             }
             let _still = c.look()?;
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 continue;
             }
             if c.wanted.load(Acquire) > 0 {
@@ -31,7 +85,7 @@ impl Changes {
                 db.wait()?;
                 continue;
             }
-            c.users.fetch_add(1, AcqRel);
+            c.pin();
             self.used.lock().unwrap().insert(c.id, c.clone());
             return Ok(Some(c.clone()));
         }
@@ -45,6 +99,11 @@ impl Changes {
         b.insert(c.id, (self.ops.lock().unwrap().len(), n));
         Ok(c)
     }
+    /// The collections it has changed.
+    pub fn changed(&self) -> Vec<Arc<Coll>> {
+        let over = self.over.lock().unwrap();
+        self.used.lock().unwrap().values().filter(|c| over.contains_key(&c.id)).cloned().collect()
+    }
     /// Lets go of everything the transaction has claimed.
     pub fn settle(&self, db: &Db) {
         let used = std::mem::take(&mut *self.used.lock().unwrap());
@@ -57,18 +116,17 @@ impl Changes {
         self.free(db, &used);
     }
     fn unclaim(&self, d: &mut Changing, db: &Db) {
-        if let Some(x) = &mut d.extra {
+        if let Some(x) = &mut d.0.extra {
             x.claims.retain(|_, t| *t != self.id);
             x.keys.retain(|_, t| t.0 != self.id);
             d.trim(&db.log);
         }
     }
     fn free(&self, db: &Db, used: &HashMap<u32, Arc<Coll>>) {
-        used.values().for_each(|c| _ = c.users.fetch_sub(1, AcqRel));
+        used.values().for_each(|c| _ = c.unpin());
         self.ops.lock().unwrap().clear();
         *self.held.lock().unwrap() = Default::default();
-        *db.settled.lock().unwrap() += 1;
-        db.ended.notify_all();
+        db.one_ended();
     }
     /// Makes the changes real, all at one optime. Nothing has changed when it fails.
     /// `at`: the time all shards agreed on. This transaction has promised that nothing here would be in the way.
@@ -90,56 +148,28 @@ impl Changes {
         let mut data: Vec<(u32, Changing)> = vec![];
         for c in &colls {
             data.push((c.id, c.change()?));
-            if c.drop.load(Acquire) {
+            if c.is_dropped() {
                 return err(WRITE_CONFLICT, format!("collection {} was dropped", c.ns));
             }
-            if at.is_none() && c.altered.load(Acquire) > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
+            if at.is_none() && c.altered() > ts && !self.made.lock().unwrap().contains_key(&c.ns) {
                 return err(WRITE_CONFLICT, format!("Caused by :: the indexes of {} have changed :: Please retry your operation or multi-document transaction.", c.ns));
             }
         }
         let place: HashMap<u32, usize> = colls.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
         let ops = self.ops.lock().unwrap();
-        // indexes being built now have not been asked about these documents yet
         for op in ops.iter() {
-            if let Change::Insert(doc) | Change::Replace(doc) = &op.kind {
-                let d = &mut data[place[&op.coll]].1;
-                let bad = |i: &crate::storage::index::Index| !i.done() && i.keys(doc).map_or(true, |k| i.def.unique && k.v.iter().any(|k| i.holders(k).iter().any(|r| *r != op.rid)));
-                d.idx.retain(|i| !bad(i)); // the build notices and fails
-            }
+            stop_builds(&mut data[place[&op.coll]].1, op);
         }
         work::check()?; // here nothing is to be taken back yet
         let mut cat = None;
         let mut note = vec![];
         if !made.is_empty() {
             let mut c = db.change_catalog();
-            if let Some(m) = made.iter().find(|m| c.colls.contains_key(&m.ns)) {
-                return err(WRITE_CONFLICT, format!("Caused by :: Collection namespace '{}' is already in use. :: Please retry your operation or multi-document transaction.", m.ns));
-            }
-            for m in &made {
-                c.colls.insert(m.ns.clone(), m.clone());
-                oplog::after_writes(begun.get(&m.id).map_or(0, |x| x.0));
-                oplog::created(m);
-                m.read_defs().iter().for_each(|d| oplog::indexed(m, d));
-            }
-            oplog::after_writes(0);
-            note = db.note(&c).unwrap_or_default();
+            note = announce(db, &mut c, &made, &begun)?;
             cat = Some(c);
         }
         // Sizes first: once the first record is written there is no way back.
-        let (mut size, mut entries, mut fill) = (rec_size(note.len() + who.len() + 24), 1u32, note.len());
-        let mut entry = vec![];
-        for op in ops.iter() {
-            let n = match &op.kind {
-                Change::Insert(d) | Change::Replace(d) => d.len(),
-                Change::Remove(d) => d.len(),
-            } + op.extras.len();
-            size += rec_size(n + 24);
-            if fill > 0 && fill + n + 200 > ENTRY {
-                (entries, fill) = (entries + 1, 0);
-            }
-            fill += n + 200;
-            entry.push(entries - 1);
-        }
+        let (size, entries, entry) = sizes(&ops, note.len(), who);
         let mut g = match db.log.group(size, entries) {
             Ok(g) => g,
             Err(e) => {
@@ -168,7 +198,7 @@ impl Changes {
             };
             match &op.kind {
                 Change::Insert(doc) => {
-                    let place = at.and_then(|_| d.ids.next_rid(at));
+                    let place = at.and_then(|_| d.0.ids.next_rid(at));
                     let r = sure(d.insert_by(&db.log, c, doc, self.id, place, &mut put));
                     real.insert((op.coll, op.rid), r);
                 }
@@ -178,7 +208,7 @@ impl Changes {
         }
         drop(g);
         if let Some(c) = cat {
-            made.iter().for_each(|m| m.born.store(ts, Release));
+            made.iter().for_each(|m| m.set_born(ts));
             db.checkpoint(&c, &note, ts);
         }
         drop(ops);

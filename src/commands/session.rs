@@ -1,4 +1,5 @@
 //! What a command may say about sessions, read concerns and write concerns, and the commands that end sessions.
+use crate::commands::table::{READS};
 use crate::types::show;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
@@ -26,25 +27,6 @@ fn provenance(of: &str, e: &El) -> Res<()> {
     }
 }
 
-/// Commands that write, and so take a write concern.
-pub fn writes(name: &str) -> bool {
-    if crate::base::cluster_part::part() != crate::base::cluster_part::Part::None && (name.starts_with('_') || crate::sharding::cluster::theirs(name)) {
-        // the other members get their records with these: if one waited until they had them, none would come
-        return !matches!(name, "_pullRecords" | "_commonRecord" | "_copyData" | "_isSelf");
-    }
-    matches!(
-        name,
-        "insert" | "update" | "delete" | "findAndModify" | "findandmodify" | "bulkWrite" | "aggregate" | "applyOps" | "appendOplogNote"
-            | "create" | "createIndexes" | "drop" | "dropDatabase" | "dropIndexes" | "deleteIndexes" | "collMod" | "renameCollection"
-            | "cloneCollectionAsCapped" | "convertToCapped" | "createSearchIndexes" | "updateSearchIndex" | "analyze"
-            | "createUser" | "updateUser" | "dropUser" | "dropAllUsersFromDatabase" | "grantRolesToUser" | "revokeRolesFromUser"
-            | "createRole" | "updateRole" | "dropRole" | "dropAllRolesFromDatabase" | "grantRolesToRole" | "revokeRolesFromRole"
-            | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "_mergeAuthzCollections" | "commitTransaction" | "abortTransaction"
-            | "setDefaultRWConcern" | "setFeatureCompatibilityVersion" | "setClusterParameter" | "setUserWriteBlockMode"
-            | "setQuerySettings" | "removeQuerySettings" | "configureQueryAnalyzer" | "setIndexCommitQuorum" | "cleanupOrphaned"
-    )
-}
-
 /// Checks the session a command belongs to.
 pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
     // what every driver sends: one id, 16 bytes
@@ -61,7 +43,7 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         match x.key {
             b"id" | b"txnUUID" | b"uid" if x.t != BIN => return wrong(&field(&key), &x, "binData"),
             b"id" | b"txnUUID" => {
-                check_uuid(&x, &field(&key))?;
+                uuid_checked(&x, &field(&key))?;
                 *(if x.key == b"id" { &mut id } else { &mut inner }) = true;
             }
             b"uid" => check_uid(&x, &field(&key))?,
@@ -77,21 +59,6 @@ pub fn check_own(cx: &Cx, e: &El) -> Res<()> {
         return err(INVALID_OPTIONS, "Internal sessions are not supported outside of transactions");
     }
     Ok(())
-}
-fn subtype(t: u8) -> &'static str {
-    match t {
-        0 => "general",
-        1 => "function",
-        2 => "byte(deprecated)",
-        3 => "UUID(deprecated)",
-        5 => "MD5",
-        6 => "encrypt",
-        7 => "column",
-        8 => "sensitive",
-        9 => "vector",
-        128.. => "Custom",
-        _ => "invalid",
-    }
 }
 /// Checks a required name.
 fn named_by(d: &El, k: &str, at: &str) -> Res<()> {
@@ -111,14 +78,6 @@ fn check_uid(e: &El, at: &str) -> Res<()> {
     }
     if e.v.len() != 37 { err(UNSUPPORTED_FORMAT, format!("Unsupported SHA256Block hash length: {}", e.v.len() - 5)) } else { Ok(()) }
 }
-/// Checks binary data that has to be a UUID.
-pub fn check_uuid(e: &El, at: &str) -> Res<()> {
-    if e.v[4] != 4 {
-        return err(TYPE, format!("BSON field '{at}' is the wrong binData type '{}', expected type 'UUID'", subtype(e.v[4])));
-    }
-    if e.v.len() != 21 { err(INVALID_UUID, "uuid must be a 16-byte binary field with UUID (4) subtype") } else { Ok(()) }
-}
-
 /// Checks the cluster time a client passes along. 
 pub fn cluster_time(name: &str, e: &El) -> Res<()> {
     if e.is_nullish() {
@@ -158,7 +117,7 @@ pub fn check_id(e: &El, at: &str) -> Res<()> {
     if id.t != BIN {
         return err(TYPE, format!("BSON field '{at}.id' is the wrong type '{}', expected type 'binData'", type_name(id.t)));
     }
-    check_uuid(&id, &format!("{at}.id"))
+    uuid_checked(&id, &format!("{at}.id"))
 }
 
 // ---- write concerns ----
@@ -232,9 +191,6 @@ impl Concern {
         if fsync && c.j {
             return err(PARSE, "fsync and j options cannot be used together");
         }
-        if !writes(cmd) || cmd == "setClusterParameter" {
-            return err(INVALID_OPTIONS, "Command does not support writeConcern");
-        }
         c.j |= fsync;
         Ok(c)
     }
@@ -287,10 +243,6 @@ impl Concern {
 
 // ---- read concerns ----
 
-/// Commands that read, and so take a read concern other than "local".
-pub fn reads(name: &str) -> bool {
-    matches!(name, "find" | "count" | "distinct" | "aggregate" | "explain" | "getMore" | "dbHash")
-}
 /// Checks a readConcern as far as that needs nothing but the command.
 pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
     if e.is_nullish() {
@@ -348,17 +300,17 @@ pub fn read_concern(cx: &Cx, e: &El) -> Res<()> {
         }
         shown
     };
-    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !reads(name) || snapshot && name == "count") {
-        let what = if reads(name) { "read concern snapshot not supported" } else { "read concern not supported" };
+    if !free && name != "setDefaultRWConcern" && (level != "local" && !(name == "mapReduce" && level == "available") && !cx.command.has(READS) || snapshot && name == "count") {
+        let what = if cx.command.has(READS) { "read concern snapshot not supported" } else { "read concern not supported" };
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {what}", shown()));
     }
     if level != "local"
-        && let Some(s) = crate::pipeline::stage::local_only(cx.body).filter(|_| name == "aggregate")
+        && let Some(s) = crate::pipeline::parse::local_only(cx.body).filter(|_| name == "aggregate")
     {
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: Aggregation stage {s} cannot run with a readConcern other than 'local'. Current readConcern: {level}", shown()));
     }
     if level == "linearizable"
-        && let Some(s) = crate::pipeline::stage::stores(cx.body).filter(|_| name == "aggregate")
+        && let Some(s) = crate::pipeline::parse::stores(cx.body).filter(|_| name == "aggregate")
     {
         return err(INVALID_OPTIONS, format!("Command {name} does not support {{ readConcern: {} }} :: caused by :: {s} cannot be used with a 'linearizable' read concern level", shown()));
     }
@@ -407,10 +359,8 @@ fn uuid_of(id: &[u8]) -> &[u8] {
 }
 /// Stops what sessions are doing: running commands, cursors, transactions.
 fn stop(cx: &Cx, cursor: &dyn Fn(&[(String, String)], &[u8]) -> bool, open: &dyn Fn(&Key) -> bool) {
-    for op in cx.srv.ops.lock().unwrap().values() {
-        if op.conn != cx.sess.id && get(opt_doc(&op.command, "lsid"), b"id").is_some_and(|i| cursor(&op.users, i.v)) {
-            op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+    for op in cx.srv.ops.those(|op| op.conn != cx.sess.id && get(opt_doc(&op.command, "lsid"), b"id").is_some_and(|i| cursor(&op.users, i.v))) {
+        op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     cx.srv.cursors.lock().unwrap().retain(|_, c| !c.session.as_ref().is_some_and(|s| cursor(&c.owner, s)));
     cx.srv.db.sessions.kill(&cx.srv.db, Some(open));
@@ -422,7 +372,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let mut keys = vec![];
     for s in &all {
         check_id(s, of)?;
-        keys.push(txn::key(cx, s.v)?);
+        keys.push(txn::key(&cx.sess.users, s.v)?);
     }
     let me = cx.sess.users.clone();
     if all.is_empty() {

@@ -4,8 +4,10 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::storage::log::{DEL, Log, NOTE, Rec};
 use crate::storage::store::Coll;
+use crate::language::query::Path;
 use crate::language::update::{Adds, Touched, Update, seg_cmp};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 // The low byte of a trailer's flags is the operation, as the letter the oplog uses.
 pub const INSERT: u8 = b'i';
@@ -82,6 +84,8 @@ struct Note {
     diff: Vec<u8>,
     before: Vec<u8>,
     key: Vec<u8>,
+    /// The collection the command is for, if it is sharded, and the fields of its shard key.
+    sharded: Option<(String, Arc<[(Path, bool)]>)>,
     images: bool,
     /// Commands the next change of the catalog stands for.
     commands: Vec<Command>,
@@ -122,11 +126,32 @@ pub fn given(yes: bool) {
 pub fn hidden(yes: bool) {
     NOW.with_borrow_mut(|n| n.hidden = yes);
 }
+/// The changes to come are to this collection, which has a shard key with these fields. None: to one without.
+pub fn sharded(by: Option<(String, Arc<[(Path, bool)]>)>) {
+    NOW.with_borrow_mut(|n| n.sharded = by);
+}
+/// What names a document in a sharded collection: the fields of the shard key, as far as it has them, and _id.
+pub fn document_key(fields: &[(Path, bool)], d: &[u8]) -> Vec<u8> {
+    doc(|o| {
+        for (p, _) in fields {
+            let mut at = El { t: DOC, key: b"", v: d };
+            let there = p.s.split('.').all(|k| at.t == DOC && get(at.v, k.as_bytes()).map(|e| at = e).is_some());
+            if there {
+                o.raw(at.t, p.s.as_bytes(), at.v);
+            }
+        }
+        if let Some(id) = get(d, b"_id").filter(|_| !fields.iter().any(|(p, _)| *p.s == *"_id")) {
+            o.el(&id);
+        }
+    })
+}
 /// Describes the change about to be written. `images`: change streams may ask how the document was before and after it.
 pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) {
-    let key = old.or(new).and_then(|d| crate::sharding::shard::document_key(&c.ns, d)).unwrap_or_default();
     NOW.with_borrow_mut(|n| {
-        n.key = key;
+        n.key = match (&n.sharded, old.or(new)) {
+            (Some((ns, fields)), Some(d)) if *ns == c.ns => document_key(fields, d),
+            _ => vec![],
+        };
         n.diff.clear();
         n.before.clear();
         n.images = images;
@@ -150,7 +175,7 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
 }
 /// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
 pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
-    if NOW.with_borrow(|n| n.replacement || n.hidden || n.marks & MODIFY != 0) || c.images() || crate::sharding::shard::on() {
+    if NOW.with_borrow(|n| n.replacement || n.hidden || n.sharded.is_some() || n.marks & MODIFY != 0) || c.images() {
         return false;
     }
     let touched = u.touched();
@@ -434,7 +459,7 @@ pub fn created(c: &Coll) {
         }
         x.put(o);
         if x.view.is_none() && x.clustered.is_none() && x.series.is_none() {
-            o.doc("idIndex", &crate::commands::admin::id_spec(c.rule));
+            o.doc("idIndex", &crate::storage::store::id_spec(c.rule));
         }
     });
 }

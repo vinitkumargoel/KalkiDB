@@ -30,7 +30,7 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
     let d = c.look()?;
     let whole = matches!(filter, M::True);
     let (i, ranges) = match &plan.access {
-        Access::Scan { .. } if whole && run.settings.is_none() && !run.filtered && d.clustered.is_none() => {
+        Access::Scan { .. } if whole && run.settings.is_none() && !run.planned.filtered && d.clustered.is_none() => {
             let good = |i: &&Index| fits(i) && !numbered(i) && !i.def.hidden && i.def.partial.is_none() && place(i) == Some(0);
             match d.idx.iter().filter(good).min_by_key(|i| i.def.key.len()) {
                 Some(i) => (i, vec![(vec![], vec![255; 8])]),
@@ -52,11 +52,11 @@ pub fn leap(c: &Coll, plan: &Plan, filter: &M, key: &str, run: &mut Run) -> Res<
     let first = |m: &M| matches!(m, M::Path(p, _) if p.s == i.def.key[0].0.s);
     let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: all.iter().all(first) };
     let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
-    run.plan = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
+    run.planned.summary = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);
     let p = Plan::new(access, true);
-    run.plan_detail = Some(p.clone());
+    run.planned.detail = Some(p.clone());
     if matches!(plan.access, Access::Scan { .. }) {
-        run.scans = run.scans.saturating_sub(1);
+        run.count.scans = run.count.scans.saturating_sub(1);
         i.uses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(Some((l, p)))
@@ -92,14 +92,14 @@ impl Leap {
         let mut r = 0;
         let mut at = self.ranges.first().map_or(vec![], |r| r.0.clone());
         while r < self.ranges.len() {
-            let looked = run.keys + run.docs;
+            let looked = run.count.keys + run.count.docs;
             {
                 let d = c.look()?;
                 if !self.some(db, &d, m, run, (&mut r, &mut at), f)? {
                     return Ok(());
                 }
             }
-            run.tick((run.keys + run.docs - looked) as i64)?;
+            run.tick((run.count.keys + run.count.docs - looked) as i64)?;
         }
         Ok(())
     }
@@ -120,7 +120,7 @@ impl Leap {
                 more = t.read(p, &mut key);
                 continue;
             }
-            run.keys += 1;
+            run.count.keys += 1;
             let rid = key.len() - 4;
             let mut doc = None;
             let id = u32::from_be_bytes(key[rid..].try_into().unwrap());
@@ -133,7 +133,7 @@ impl Leap {
             };
             let met = self.exact || m.matches(fetch());
             let same = if met { Some(self.read(i, &key[..rid], &mut val, &mut fetch).map_or_else(|| err(QUERY_PLAN_KILLED, "query plan killed :: a key that its document does not have"), Ok)?) } else { None };
-            run.docs += docs;
+            run.count.docs += docs;
             if same.is_some() {
                 let e = El { t: val[0], key: b"", v: &val[2..] };
                 // an array inside of an array counts as its items

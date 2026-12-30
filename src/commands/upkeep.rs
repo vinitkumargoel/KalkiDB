@@ -1,41 +1,32 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, READS, WRITES};
 use crate::types::bson::*;
 use crate::types::collation;
-use crate::commands::cmd::{Cx, Need, Spec};
+use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::engine::exec::check_live;
 use crate::base::hash::{Md5, hex};
-use crate::storage::index::{Def, Index};
+use crate::storage::index::Index;
 use crate::storage::options::{Action, Check, Level, Options};
 use crate::commands::rights::On;
 use crate::storage::store::{Coll, Data, valid_ns};
 use std::sync::Arc;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "dataSize" | "datasize" => Spec(data_size, Signed, true),
-        "reIndex" => Spec(re_index, Ns("reIndex"), true),
-        "convertToCapped" => Spec(convert, Ns("convertToCapped"), true),
-        "cloneCollectionAsCapped" => Spec(clone, Ns("find"), true),
-        "dbHash" | "dbhash" => Spec(db_hash, Db("dbHash"), true),
-        "filemd5" => Spec(file_md5, Signed, true),
-        "validateDBMetadata" => Spec(metadata, Signed, true),
-        "dbCheck" => Spec(db_check, Signed, true),
-        "autoCompact" => Spec(auto_compact, Cluster("compact"), false),
-        _ => return Option::None,
-    })
-}
-/// The options of these commands, for the check of unknown ones. The others take any.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "dataSize" | "datasize" => &["keyPattern", "min", "max", "estimate", "maxSize", "maxObjects"],
-        "validateDBMetadata" => &["apiParameters", "db", "collection"],
-        "autoCompact" => &["freeSpaceTargetMB", "runOnce"],
-        _ => return None,
-    })
-}
-
+pub const COMMANDS: &[Command] = &[
+    row("dataSize", data_size, Need::Signed)
+        .alias(&["datasize"])
+        .pooled()
+        .options(&["keyPattern", "min", "max", "estimate", "maxSize", "maxObjects"])
+        .router(AtRouter::AsksShards),
+    row("reIndex", re_index, Need::Ns("reIndex")).pooled().usage(9),
+    row("convertToCapped", convert, Need::Ns("convertToCapped")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
+    row("cloneCollectionAsCapped", clone, Need::Ns("find")).pooled().with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
+    row("dbHash", db_hash, Need::Db("dbHash")).alias(&["dbhash"]).pooled().with(READS),
+    row("filemd5", file_md5, Need::Signed).pooled(),
+    row("validateDBMetadata", metadata, Need::Signed).pooled().options(&["apiParameters", "db", "collection"]),
+    row("dbCheck", db_check, Need::Signed).pooled().secondary(OnSecondary::Refuses),
+    row("autoCompact", auto_compact, Need::Cluster("compact")).options(&["freeSpaceTargetMB", "runOnce"]),
+];
 // ---- size of a range ----
 
 fn data_size(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -146,7 +137,7 @@ fn re_index(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// The indexes of a collection. Clustered and time series ones have none on _id.
 fn specs(c: &Coll, d: &Data) -> Vec<Vec<u8>> {
-    let own = (d.clustered.is_none() && !d.loose).then(|| crate::commands::admin::id_spec(c.rule));
+    let own = (d.clustered.is_none() && !d.loose).then(|| crate::storage::store::id_spec(c.rule));
     own.into_iter().chain(d.ready().map(|i| i.def.to_doc())).collect()
 }
 /// Builds the indexes of a collection again from its documents.
@@ -157,10 +148,7 @@ fn rebuild(cx: &mut Cx, c: &Coll) -> Res<()> {
     if let Some(i) = d.idx.iter().find(|i| !i.done()) {
         return err(BACKGROUND_OPERATION_IN_PROGRESS_FOR_DATABASE, format!("cannot perform operation: an index build is currently running: {}", i.def.name));
     }
-    let new = d.idx.iter().map(|i| d.build(log, Def::parse(&i.def.to_doc())?, &c.ns, &mut || cx.run.tick(0))).collect::<Res<Vec<_>>>()?;
-    d.idx = new;
-    d.by_id = None;
-    c.altered.store(log.last().ts, std::sync::atomic::Ordering::Release);
+    c.rebuild(log, &mut d, &mut || cx.run.tick(0))?;
     drop(d);
     // what is saved may have the fault that made someone ask for this
     cx.srv.db.unsave(c);
@@ -328,7 +316,7 @@ fn file_md5(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(_) => return err(INVALID_NAMESPACE, "'root' must be of type String"),
     };
     let name = format!("{root}.chunks");
-    crate::pipeline::stage::named("filemd5", &name, &crate::pipeline::stage::At { db: cx.db, coll: None })?;
+    crate::pipeline::parse::named("filemd5", &name, &crate::pipeline::parse::At { db: cx.db, coll: None })?;
     cx.need(On::Ns(cx.db, &name), "find")?;
     let (mut m, mut n) = (Md5::new(), 0);
     if let Some(s) = get(cx.body, b"md5state") {
@@ -525,28 +513,42 @@ fn misfits(cx: &mut Cx, d: &Data, k: &Check) -> Res<i32> {
     }
     Ok(n)
 }
+/// How validate is to look at a collection.
+struct Validation {
+    /// Only at what the catalog says of it.
+    meta: bool,
+    repair: bool,
+    multikey: bool,
+}
+impl Validation {
+    fn read(cx: &Cx) -> Res<Validation> {
+        let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
+        let clash = |what: &str| err(INVALID_OPTIONS, format!("Running the validate command with both {what} is not supported."));
+        if background && fast {
+            return clash("{ background: true } and { enforceFastCount: true } or { enforceFastSize: true }");
+        }
+        if bson && repair {
+            return clash("{ checkBSONConformance: true } and { repair: true }");
+        }
+        if background && full {
+            return clash("{ background: true } and { full: true }");
+        }
+        if background && repair {
+            return clash("{ background: true } and { repair: true }");
+        }
+        if meta && (full || repair || multikey || fast || bson || background) {
+            return err(INVALID_OPTIONS, "Running the validate command with { metadata: true } is not supported with any other options");
+        }
+        if background && cx.srv.repl.is_none() {
+            return err(COMMAND_NOT_SUPPORTED, "Running the validate command with { background: true } is not supported in standalone mode");
+        }
+        Ok(Validation { meta, repair, multikey })
+    }
+}
 /// validate: checks a collection and reports.
 pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
-    let [full, meta, background, repair, multikey, fast, bson] = ["full", "metadata", "background", "repair", "fixMultikey", "enforceFastCount", "checkBSONConformance"].map(|k| opt_bool(cx.body, k, false));
-    if background && fast {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { enforceFastCount: true } or { enforceFastSize: true } is not supported.");
-    }
-    if bson && repair {
-        return err(INVALID_OPTIONS, "Running the validate command with both { checkBSONConformance: true } and { repair: true } is not supported.");
-    }
-    if background && full {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { full: true } is not supported.");
-    }
-    if background && repair {
-        return err(INVALID_OPTIONS, "Running the validate command with both { background: true } and { repair: true } is not supported.");
-    }
-    if meta && (full || repair || multikey || fast || bson || background) {
-        return err(INVALID_OPTIONS, "Running the validate command with { metadata: true } is not supported with any other options");
-    }
-    if background && cx.srv.repl.is_none() {
-        return err(COMMAND_NOT_SUPPORTED, "Running the validate command with { background: true } is not supported in standalone mode");
-    }
+    let Validation { meta, repair, multikey } = Validation::read(cx)?;
     let c = the(cx, NS_NOT_FOUND, |n| format!("Collection '{n}' does not exist to validate."))?;
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();

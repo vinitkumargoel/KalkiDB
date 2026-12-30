@@ -6,7 +6,17 @@
 //! it can be deleted at any time, nobody waits for it to be on disk, older versions don't look at it, and where one is damaged the
 //! segment is read. At its end, behind what packed.rs knows of: u64 chain of the segment, u64 hash over that and the sequence number.
 use super::packed::Pack;
-use super::*;
+use super::recover::header;
+use super::{Log, SEG, SLOTS, pack, packed};
+use crate::base::fail;
+use crate::base::sys::{self, FileExt, private};
+use crate::types::bson::{hash_bytes, rd32, rd64};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
 const TINY: bool = cfg!(feature = "tiny-segments");
 const PAUSE: Duration = Duration::from_millis(if TINY { 20 } else { 500 });
@@ -159,7 +169,7 @@ impl Log {
         // all at once: piece by piece the arm would leave in between
         (0..SEG).step_by(1 << 20).for_each(|at| sys::read_soon(&file, at, 1 << 20));
         let out = private(&new)?;
-        let done = packed::write(&file, &out, || self.stop.load(Relaxed) || self.gone(), threads, one, &self.packs.last, false);
+        let done = pack::write(&file, &out, || self.stop.load(Relaxed) || self.gone(), threads, one, &self.packs.last, false);
         let chain = self.segs[slot].chain.load(Relaxed);
         let done = done.and_then(|p| if let Some(p) = &p { out.write_all_at(&seal(seq, chain), p.size).map(|()| true) } else { Ok(false) });
         if !matches!(done, Ok(true)) {

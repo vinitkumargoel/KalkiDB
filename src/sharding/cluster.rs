@@ -2,22 +2,21 @@
 //! change to that. Their primary alone makes changes, one at a time for each namespace, in the same steps: it notes the change,
 //! tells the shards that have the data, has the data copied while writes go on, has writes and then reads held back, and
 //! commits. Who takes over after a failure undoes a change that was not committed simply by asking (see `routing`).
-use crate::base::cluster_part;
-use crate::base::cluster_part::Part;
-use crate::pipeline::agg;
-use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Server, Spec};
 use crate::base::err::*;
-use crate::types::show::json;
 use crate::base::hash::hex;
+use crate::base::work;
+use crate::commands::cmd::{Cx, Server};
+use crate::commands::table::{AtRouter, CONFIG, Command, Handler, Need, WRITES, row};
+use crate::commands::state;
+use crate::language::query;
+use crate::pipeline::stage::Stage;
+use crate::sharding::balance;
 use crate::sharding::mesh::{self, Mesh, Set};
 use crate::sharding::moving;
-use crate::storage::oplog;
-use crate::language::query;
-use crate::sharding::route::{Key, Route, Table};
+use crate::sharding::route::{Route, Table};
 use crate::sharding::shard::{self, put_majority};
-use crate::storage::store::internal_db;
-use crate::{commands::state, base::work};
+use crate::storage::oplog;
+use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -27,140 +26,115 @@ mod collections;
 mod moves;
 mod shards;
 mod zones;
-use chunks::*;
-use collections::*;
-use moves::*;
-use shards::*;
-use zones::*;
 pub use chunks::{divide, give, join, middle, named};
 pub use collections::{check_key, listed_uuid, prefixes, serves};
+use chunks::{merge, move_chunk, split};
+use collections::{refine, shard_collection};
+use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
+use shards::{add_shard, create_database, enable_sharding, list_shards, remove_shard, shard_map};
+use zones::{add_zone, check, remove_zone, zone_range};
 
 const LONG: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(20);
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    if cluster_part::part() != Part::Config {
-        return Option::None;
-    }
-    Some(match name {
-        "_users" => Spec(crate::commands::guard::users_of, Cluster("internal"), false),
-        "_pace" => Spec(crate::commands::follow::pace, Cluster("internal"), false),
-        "_routing" => Spec(routing, Cluster("internal"), false),
-        "_createDatabase" => Spec(create_database, Cluster("internal"), true),
-        "_drop" => Spec(drop_collection, Cluster("internal"), true),
-        "_dropDatabase" => Spec(drop_database, Cluster("internal"), true),
-        "_rename" => Spec(rename, Cluster("internal"), true),
-        "addShard" => Spec(add_shard, Cluster("addShard"), true),
-        "removeShard" => Spec(remove_shard, Cluster("removeShard"), true),
-        "listShards" => Spec(list_shards, Cluster("listShards"), true),
-        "getShardMap" => Spec(shard_map, Cluster("getShardMap"), true),
-        "enableSharding" => Spec(enable_sharding, Of("enableSharding"), true),
-        "shardCollection" => Spec(shard_collection, Of("enableSharding"), true),
-        "refineCollectionShardKey" => Spec(refine, Of("refineCollectionShardKey"), true),
-        "split" => Spec(split, Of("splitChunk"), true),
-        "mergeChunks" => Spec(merge, Of("splitChunk"), true),
-        "moveChunk" | "moveRange" => Spec(move_chunk, Of("moveChunk"), true),
-        "movePrimary" => Spec(move_primary, Of("moveChunk"), true),
-        "reshardCollection" => Spec(reshard, Of("reshardCollection"), true),
-        "unshardCollection" => Spec(unshard, Of("unshardCollection"), true),
-        "moveCollection" => Spec(move_collection, Of("moveCollection"), true),
-        "addShardToZone" => Spec(add_zone, Cluster("enableSharding"), true),
-        "removeShardFromZone" => Spec(remove_zone, Cluster("enableSharding"), true),
-        "updateZoneKeyRange" => Spec(zone_range, Cluster("enableSharding"), true),
-        "balancerStart" | "balancerStop" => Spec(crate::sharding::balance::switch, Cluster("enableSharding"), true),
-        "configureCollectionBalancing" => Spec(crate::sharding::balance::configure, Of("enableSharding"), true),
-        "checkMetadataConsistency" => Spec(check, Cluster("checkMetadataConsistency"), true),
-        "clearJumboFlag" => Spec(crate::sharding::balance::clear_flag, Of("clearJumboFlag"), true),
-        "mergeAllChunksOnShard" => Spec(crate::sharding::balance::merge_all, Of("splitChunk"), true),
-        "balancerStatus" => Spec(crate::sharding::balance::status, Cluster("enableSharding"), true),
-        "balancerCollectionStatus" => Spec(crate::sharding::balance::compliant, Of("enableSharding"), true),
-        _ => return Option::None,
-    })
+/// A command about the cluster, which routers hand on to the config servers. All take a write
+/// concern, as most of them change what those servers keep.
+const fn of_cluster(name: &'static str, run: Handler, need: Need, options: &'static [&'static str]) -> Command {
+    row(name, run, need).pooled().options(options).with(WRITES).only_at(CONFIG).router(AtRouter::AsksConfig)
 }
-/// What the commands take besides their first field. The router checks the same.
-pub fn options(name: &str) -> Option<&'static [&'static str]> {
-    Some(match name {
-        "addShard" => &["name", "maxSize"],
-        "removeShard" | "listShards" | "getShardMap" | "balancerCollectionStatus" | "balancerStatus" | "flushRouterConfig" | "isdbgrid" | "netstat" => &[],
-        "enableSharding" => &["primaryShard"],
-        "shardCollection" => &["key", "unique", "numInitialChunks", "presplitHashedZones", "collation", "timeseries", "implicitlyCreateIndex", "enforceUniquenessCheck", "dataShard", "unsplittable"],
-        "refineCollectionShardKey" => &["key", "enforceUniquenessCheck"],
-        "split" => &["find", "bounds", "middle"],
-        "mergeChunks" => &["bounds"],
-        "moveChunk" => &["find", "bounds", "to", "forceJumbo", "secondaryThrottle", "_secondaryThrottle", "waitForDelete", "_waitForDelete", "maxChunkSizeBytes"],
-        "moveRange" => &["min", "max", "toShard", "forceJumbo", "secondaryThrottle", "waitForDelete"],
-        "movePrimary" => &["to"],
-        "reshardCollection" => {
-            &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"]
-        }
-        "unshardCollection" | "moveCollection" => &["toShard"],
-        "addShardToZone" | "removeShardFromZone" => &["zone"],
-        "configureCollectionBalancing" => &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"],
-        "checkMetadataConsistency" => &["cursor", "checkIndexes"],
-        "clearJumboFlag" => &["find", "bounds", "middle"],
-        "mergeAllChunksOnShard" => &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"],
-        "updateZoneKeyRange" => &["min", "max", "zone"],
-        "balancerStart" | "balancerStop" => &["maxTimeMS"],
-        _ => return None,
-    })
+/// One that only other servers of the cluster send.
+const fn for_members(name: &'static str, run: Handler) -> Command {
+    row(name, run, Need::Cluster("internal")).with(WRITES).only_at(CONFIG)
 }
-/// Commands about the cluster that a router hands on to the config servers.
-pub fn theirs(name: &str) -> bool {
-    options(name).is_some() && !matches!(name, "flushRouterConfig" | "isdbgrid" | "netstat")
-}
+/// What config servers have beside the commands of every server.
+pub const COMMANDS: &[Command] = &[
+    for_members("_users", super::permit::users_of),
+    for_members("_routing", routing),
+    for_members("_createDatabase", create_database).pooled(),
+    for_members("_drop", drop_collection).pooled(),
+    for_members("_dropDatabase", drop_database).pooled(),
+    for_members("_rename", rename).pooled(),
+    of_cluster("addShard", add_shard, Need::Cluster("addShard"), &["name", "maxSize"]),
+    of_cluster("removeShard", remove_shard, Need::Cluster("removeShard"), &[]),
+    of_cluster("listShards", list_shards, Need::Cluster("listShards"), &[]),
+    of_cluster("getShardMap", shard_map, Need::Cluster("getShardMap"), &[]),
+    of_cluster("enableSharding", enable_sharding, Need::Of("enableSharding"), &["primaryShard"]),
+    of_cluster("shardCollection", shard_collection, Need::Of("enableSharding"), &["key", "unique", "numInitialChunks", "presplitHashedZones", "collation", "timeseries", "implicitlyCreateIndex", "enforceUniquenessCheck", "dataShard", "unsplittable"]),
+    of_cluster("refineCollectionShardKey", refine, Need::Of("refineCollectionShardKey"), &["key", "enforceUniquenessCheck"]),
+    of_cluster("split", split, Need::Of("splitChunk"), &["find", "bounds", "middle"]),
+    of_cluster("mergeChunks", merge, Need::Of("splitChunk"), &["bounds"]),
+    of_cluster("moveChunk", move_chunk, Need::Of("moveChunk"), &["find", "bounds", "to", "forceJumbo", "secondaryThrottle", "_secondaryThrottle", "waitForDelete", "_waitForDelete", "maxChunkSizeBytes"]),
+    of_cluster("moveRange", move_chunk, Need::Of("moveChunk"), &["min", "max", "toShard", "forceJumbo", "secondaryThrottle", "waitForDelete"]),
+    of_cluster("movePrimary", move_primary, Need::Of("moveChunk"), &["to"]),
+    of_cluster("reshardCollection", reshard, Need::Of("reshardCollection"), &["key", "unique", "numInitialChunks", "zones", "collation", "forceRedistribution", "presetReshardedChunks", "reshardingUUID", "shardDistribution", "relaxed", "demoMode", "implicitlyCreateIndex"]),
+    of_cluster("unshardCollection", unshard, Need::Of("unshardCollection"), &["toShard"]),
+    of_cluster("moveCollection", move_collection, Need::Of("moveCollection"), &["toShard"]),
+    of_cluster("addShardToZone", add_zone, Need::Cluster("enableSharding"), &["zone"]),
+    of_cluster("removeShardFromZone", remove_zone, Need::Cluster("enableSharding"), &["zone"]),
+    of_cluster("updateZoneKeyRange", zone_range, Need::Cluster("enableSharding"), &["min", "max", "zone"]),
+    of_cluster("balancerStart", balance::switch, Need::Cluster("enableSharding"), &["maxTimeMS"]),
+    of_cluster("balancerStop", balance::switch, Need::Cluster("enableSharding"), &["maxTimeMS"]),
+    of_cluster("configureCollectionBalancing", balance::configure, Need::Of("enableSharding"), &["chunkSize", "defragmentCollection", "enableAutoMerger", "enableBalancing"]),
+    of_cluster("checkMetadataConsistency", check, Need::Cluster("checkMetadataConsistency"), &["cursor", "checkIndexes"]),
+    of_cluster("clearJumboFlag", balance::clear_flag, Need::Of("clearJumboFlag"), &["find", "bounds", "middle"]),
+    of_cluster("mergeAllChunksOnShard", balance::merge_all, Need::Of("splitChunk"), &["shard", "maxNumberOfChunksToMerge", "maxTimeProcessingChunksMS"]),
+    of_cluster("balancerStatus", balance::status, Need::Cluster("enableSharding"), &[]),
+    of_cluster("balancerCollectionStatus", balance::compliant, Need::Of("enableSharding"), &[]),
+];
 
 // ---- one change at a time ----
 
 /// What is held, and by how many that share it. 0: by one alone.
-static BUSY: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
-static IDLE: Condvar = Condvar::new();
+#[derive(Default)]
+pub struct Holds {
+    busy: Mutex<HashMap<String, usize>>,
+    idle: Condvar,
+}
 /// The right to change a namespace.
-pub struct Hold(String);
-impl Hold {
+pub struct Hold<'a>(&'a Holds, String);
+impl<'a> Hold<'a> {
     /// What was decided about the namespace before has been carried out by then: until that, a shard may have the old
     /// collection under the name, and a copy of that would lose what the others have.
-    pub fn new(ns: &str) -> Res<Hold> {
-        let one = Hold::get(ns, false)?;
-        finish(|d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
+    pub fn new(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
+        let one = Hold::get(srv, ns, false)?;
+        finish(srv, |d| waits_for(d, ns) || !ns.contains('.') && opt_str(d, "ns").is_some_and(|n| n.split('.').next() == Some(ns)))?;
         Ok(one)
     }
     /// Keeps a database where it is while one of its collections changes. Others may do the same. Comes before the hold on
     /// the collection.
-    pub fn share(ns: &str) -> Res<Hold> {
+    pub fn share(srv: &'a Server, ns: &str) -> Res<Hold<'a>> {
         let db = ns.split('.').next().unwrap();
-        let one = Hold::get(db, true)?;
-        finish(|d| waits_for(d, db))?;
+        let one = Hold::get(srv, db, true)?;
+        finish(srv, |d| waits_for(d, db))?;
         Ok(one)
     }
-    fn get(ns: &str, share: bool) -> Res<Hold> {
-        let mut b = BUSY.lock().unwrap();
+    fn get(srv: &'a Server, ns: &str, share: bool) -> Res<Hold<'a>> {
+        let holds = &srv.cluster().holds;
+        let mut all = holds.busy.lock().unwrap();
         loop {
-            let all = b.get_or_insert_default();
             match all.get_mut(ns) {
                 None => _ = all.insert(ns.into(), share as usize),
                 Some(n) if share && *n > 0 => *n += 1,
                 Some(_) => {
-                    drop(IDLE.wait_timeout(b, Duration::from_millis(50)).unwrap());
+                    drop(holds.idle.wait_timeout(all, Duration::from_millis(50)).unwrap());
                     work::look()?;
-                    b = BUSY.lock().unwrap();
+                    all = holds.busy.lock().unwrap();
                     continue;
                 }
             }
-            return Ok(Hold(ns.into()));
+            return Ok(Hold(holds, ns.into()));
         }
     }
 }
-impl Drop for Hold {
+impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        let mut b = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        let all = b.get_or_insert_default();
-        match all.get_mut(&self.0) {
+        let mut all = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        match all.get_mut(&self.1) {
             Some(n) if *n > 1 => *n -= 1,
-            _ => _ = all.remove(&self.0),
+            _ => _ = all.remove(&self.1),
         }
-        drop(b);
-        IDLE.notify_all();
+        drop(all);
+        self.0.idle.notify_all();
     }
 }
 
@@ -168,8 +142,7 @@ fn waits_for(d: &[u8], ns: &str) -> bool {
     get(d, b"wait").iter().flat_map(|a| a.items()).any(|e| e.as_str() == Some(ns))
 }
 /// Carries out what has been decided, as far as it is still to be done.
-fn finish(which: impl Fn(&[u8]) -> bool) -> Res<()> {
-    let srv = mesh::srv().unwrap();
+fn finish(srv: &Server, which: impl Fn(&[u8]) -> bool) -> Res<()> {
     for d in rows(srv, "ddl", EMPTY)?.iter().filter(|d| which(d)) {
         carry_out(&Boss::new(srv)?, d)?;
     }
@@ -224,7 +197,7 @@ fn now_ts(srv: &Server) -> u64 {
 
 /// The primary of the config servers at work.
 pub struct Boss<'a> {
-    srv: &'a Server,
+    pub srv: &'a Server,
     m: &'a Mesh,
     own: Arc<Set>,
 }
@@ -233,7 +206,7 @@ impl<'a> Boss<'a> {
         if !srv.db.log.can_write() {
             return err(NOT_PRIMARY, "not primary");
         }
-        let b = Boss { srv, m: srv.mesh.as_ref().unwrap(), own: shard::own_set(srv)? };
+        let b = Boss { srv, m: srv.cluster(), own: shard::own_set(srv)? };
         b.m.learn(&b.shards()?)?;
         Ok(b)
     }
@@ -243,7 +216,7 @@ impl<'a> Boss<'a> {
             put_majority(o);
             o.str("$db", "config");
         });
-        self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+        self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
     }
     pub fn write(&self, w: &Edit) -> Res<i64> {
         self.run(|o| w.put(o)).map(|d| opt_int(&d, "n", 0))
@@ -336,7 +309,7 @@ impl<'a> Boss<'a> {
                 }
                 o.str("$db", if end { "admin" } else { "config" });
             });
-            self.own.ask(&d, SHORT).and_then(|d| shard::no_write_error(d.clone()).map(|_| d))
+            self.own.ask(&d, SHORT).and_then(|d| mesh::no_write_error(d.clone()).map(|_| d))
         };
         if let Some((ns, id)) = guard {
             let q = doc(|o| {
@@ -366,7 +339,7 @@ impl Edit {
     }
 }
 fn rows(srv: &Server, coll: &str, filter: &[u8]) -> Res<Vec<Vec<u8>>> {
-    state::rows(srv, &format!("config.{coll}"), vec![agg::Stage::Match(query::parse(filter)?)])
+    state::rows(srv, &format!("config.{coll}"), vec![Stage::Match(query::parse(filter)?)])
 }
 
 /// A change of a namespace that is going on.
@@ -717,9 +690,9 @@ pub fn run(srv: &Arc<Server>) {
             let names: Vec<String> = get(&d, b"wait").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).chain(opt_str(&d, "ns").map(str::to_string)).collect();
             {
                 // whoever decided it may be at it; a copy bears the name of what it is a copy of
-                let b = BUSY.lock().unwrap();
+                let all = srv.cluster().holds.busy.lock().unwrap();
                 let own = opt_str(&d, "ns").and_then(|n| n.split_once(".system.resharding.")).map(|x| format!("{}.", x.0));
-                if b.as_ref().is_some_and(|b| b.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o)))) {
+                if all.keys().any(|h| names.contains(h) || own.as_ref().is_some_and(|o| h.starts_with(o))) {
                     continue;
                 }
             }
@@ -729,4 +702,3 @@ pub fn run(srv: &Arc<Server>) {
         }
     }
 }
-

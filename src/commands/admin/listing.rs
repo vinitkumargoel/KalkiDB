@@ -6,10 +6,9 @@ use crate::types::collation;
 use crate::storage::options::Options;
 use crate::language::query;
 use crate::commands::rights::{self, On};
-use crate::storage::store::{Coll, Db, id_key};
+use crate::storage::store::{Coll, Db, id_key, id_spec};
 use crate::commands::users;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
 use super::collections::need_coll;
 use super::sizes::{disk, id_index, index_sizes, view_stats};
 
@@ -143,7 +142,7 @@ pub(super) fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             x.str("type", "collection");
             if !name_only {
                 let log = n == "oplog.rs";
-                let kept = Options { capped: log.then(|| (cx.srv.db.oplog.load(Relaxed) as i64, 0)), ..Default::default() };
+                let kept = Options { capped: log.then(|| (cx.srv.db.oplog_size() as i64, 0)), ..Default::default() };
                 let d = x.begin_el(DOC, b"options");
                 kept.put(&mut x);
                 if log {
@@ -166,18 +165,7 @@ pub(super) fn list_collections(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     open_cursor(cx, Kind::List(v, 0), format!("{}.$cmd.listCollections", cx.db), batch, false, true, o)
 }
-pub fn id_spec(rule: collation::Rule) -> Vec<u8> {
-    let mut o = Vec::new();
-    let d = o.begin();
-    o.i32("v", 2);
-    o.doc("key", &id_key());
-    o.str("name", "_id_");
-    if let Some(c) = rule {
-        o.doc("collation", &c.to_doc());
-    }
-    o.end(d);
-    o
-}
+
 pub(super) fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     let wrap = opt_bool(cx.body, "includeIndexBuildInfo", false);

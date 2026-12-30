@@ -1,5 +1,20 @@
 //! An aggregation over several shards: what they do, and what is left to do here.
-use super::*;
+use crate::base::err::*;
+use crate::base::work;
+use crate::commands::cmd;
+use crate::language::expr::SortSpec;
+use crate::language::meta;
+use crate::language::query::{M, Path};
+use crate::pipeline::agg::Agg;
+use crate::pipeline::memo;
+use crate::pipeline::parse::{self, At};
+use crate::pipeline::stage::{self, Stage};
+use crate::sharding::mesh::{self, Mesh};
+use crate::types::bson::*;
+use crate::types::collation;
+use super::merge::{By, HERE, open, put_asks};
+use super::send::{placed, repeat, rule_at};
+use super::session::{options, options_of};
 
 // ---- pipelines ----
 
@@ -8,7 +23,7 @@ pub(super) fn stage_of(s: &[u8]) -> (&str, El<'_>) {
 }
 pub(super) fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
     // the whole was checked before it was cut, so a part may ask for anything
-    meta::knowing(!0, || stage::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+    meta::knowing(!0, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
 }
 /// What these stages ask for with `$meta`.
 pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
@@ -16,7 +31,7 @@ pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
         return Ok(0);
     }
     let p = V::array(p.iter().map(|s| V::new(DOC, s)));
-    meta::asking(|| meta::knowing(!0, || stage::parse_in(&p.el(), &At { db, coll: Some(coll) }, stage::In::Top))).map(|x| x.1)
+    meta::asking(|| meta::knowing(!0, || parse::parse_in(&p.el(), &At { db, coll: Some(coll) }, parse::In::Top))).map(|x| x.1)
 }
 /// Stages that look at one document at a time and read nothing else.
 pub(super) fn alone(name: &str) -> bool {
@@ -255,7 +270,7 @@ pub(super) fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
 /// A pipeline on a collection of the cluster, or on a view. `rest`: the command's other fields; `vars`: variables that the
 /// stages may use.
 pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &[u8], vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
-    let m = srv.mesh.as_ref().unwrap();
+    let m = srv.cluster();
     let safe = options_of("autocommit").is_none();
     let named = coll.to_string();
     let mut rest = std::borrow::Cow::Borrowed(rest);
@@ -267,7 +282,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
         let ns = format!("{db}.{coll}");
         let raw = V::array(p.iter().map(|s| V::new(DOC, s)));
         let mut names = vec![];
-        crate::sharding::shard::others(&raw.el(), &mut names);
+        crate::pipeline::elsewhere::others(&raw.el(), &mut names);
         let others: Vec<String> = names.iter().map(|n| format!("{db}.{n}")).collect();
         let mut all: Vec<&str> = others.iter().map(|s| &s[..]).collect();
         all.push(&ns);
@@ -289,7 +304,7 @@ pub fn far(srv: &cmd::Server, db: &str, coll: &str, mut p: Vec<Vec<u8>>, rest: &
                             rest = doc(|o| iter(&rest).filter(|e| e.key != c.key).chain([c]).for_each(|e| o.el(&e))).into();
                         }
                         let mut all: Vec<Vec<u8>> = get(v.v, b"pipeline").iter().flat_map(|a| a.items()).map(|e| e.v.to_vec()).collect();
-                        if all.iter().any(|s| agg::fickle(s)) {
+                        if all.iter().any(|s| memo::fickle(s)) {
                             work::vary();
                         }
                         all.append(&mut p);
@@ -309,14 +324,12 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     collation::set(named.unwrap_or(r.rule()));
     if r.home.is_none() {
         let mut s = parsed(db, coll, p)?;
-        agg::bind(&mut s, vars);
+        stage::bind(&mut s, vars);
         return Ok(Agg::over(vec![], s));
     }
     let lets = |o: &mut Vec<u8>| {
         copy_rest(o, rest, vars);
-        for e in OPTIONS.with_borrow(|v| elements(v).filter(|e| e.key != b"writeConcern").map(|e| (e.t, e.key.to_vec(), e.v.to_vec())).collect::<Vec<_>>()) {
-            o.raw(e.0, &e.1, &e.2);
-        }
+        elements(&options()).filter(|e| e.key != b"writeConcern").for_each(|e| o.el(&e));
         mesh::put_left(o);
     };
     let asks = asks | wants(db, coll, p)?;
@@ -328,7 +341,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
             put_asks(o, asks);
             lets(o);
             r.stamp(o);
-            put_common(o, db);
+            m.put_common(o, db);
         })
     };
     let to: Vec<String> = match r.sharded() {
@@ -355,12 +368,12 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
         }
         if all {
             let g = open(m, &[(&to[0], body(p))], By { asks: asks & !HERE, ..By::default() }, 0, 0, false)?;
-            return Ok(Agg::follow(Tap::Far(Box::new(g)), vec![])?.leading(true));
+            return Ok(Agg::follow(Box::new(g), vec![])?.leading(true));
         }
     }
     let cut = || -> Res<Split> {
         let (there, sort, mut here) = if stage_of(p.first().map_or(EMPTY, |s| s)).0.ends_with("Stats") { (p[..1].to_vec(), vec![], parsed(db, coll, &p[1..])?) } else { split(db, coll, p)? };
-        agg::bind(&mut here, vars);
+        stage::bind(&mut here, vars);
         Ok((there, sort, here))
     };
     let (mut there, sort, mut here) = cut()?;
@@ -393,7 +406,7 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
     }
     // MongoDB has a shard do the last half of these, which orders the fields of the answer in another way
     let lead = p.iter().any(|s| matches!(stage_of(s).0, "$out" | "$merge" | "$unionWith"));
-    Ok(Agg::follow(Tap::Far(Box::new(g)), here)?.leading(lead))
+    Ok(Agg::follow(Box::new(g), here)?.leading(lead))
 }
 /// The options of an aggregate, with variables as constants.
 pub(super) fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static>)]) {
@@ -418,7 +431,7 @@ pub(super) fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static
     }
 }
 /// What a stage such as $lookup reads of another collection: by the collation of the pipeline, not that one's own.
-pub fn other(db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
+pub fn other(srv: &cmd::Server, db: &str, coll: &str, p: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
     let rest = doc(|o| o.doc("collation", &collation::spelled(collation::current())));
-    far(mesh::srv().unwrap(), db, coll, p, &rest, vars, asks)
+    far(srv, db, coll, p, &rest, vars, asks)
 }

@@ -1,10 +1,11 @@
 //! Operators that take arrays as sets, in which each value counts once and its place does not matter.
+use crate::types::build::EMPTY_ARRAY;
 use crate::base::hash::ByHash;
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, failed};
-use crate::language::ops::{Call, EMPTY_ARRAY, List, MANY, Op, joined, list};
+use crate::language::ops::{Call, List, MANY, Op, joined, list};
 use crate::base::work;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;

@@ -1,12 +1,15 @@
 //! Commands about the data as a whole and those who use it: which there are and who may send them. Each file of admin/ is one task.
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Need, Spec};
+use crate::commands::cmd::Cx;
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, NO_SESSION, QUIET, RAW, SECRET, STABLE, UNPROFILED, URGENT, UUID, UUID_FIRST, WRITES};
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::commands::seen;
 use crate::commands::state;
 use crate::commands::users;
-use crate::{replication::member, replication::pull, replication::repl, commands::session};
+use crate::commands::session;
+use crate::storage::store::Coll;
+use std::sync::Arc;
 
 /// The MongoDB release whose behaviour clients may expect.
 pub const VERSION: &str = "9.0.9";
@@ -22,13 +25,13 @@ mod index_rules;
 mod indexes;
 mod listing;
 mod operations;
-mod profile;
+pub(super) mod profile;
 mod signin;
 mod sizes;
 mod views;
 pub use profile::{profile, profile_bulk, profile_part, record};
 pub use collections::may_rename;
-pub use listing::{catalog_doc, colls, id_spec, sees_own};
+pub use listing::{catalog_doc, colls, sees_own};
 pub use signin::put_users;
 pub use sizes::{log_stats, scale, stats_of, view_stats};
 use collections::{create, drop_coll, drop_database, rename};
@@ -42,70 +45,114 @@ use signin::{authenticate, connection_status, logout, rotate_certificates, sasl_
 use sizes::{coll_stats, db_stats};
 use profile::set_profile;
 
-pub fn spec(name: &str) -> Option<Spec> {
-    use Need::*;
-    Some(match name {
-        "hello" | "isMaster" | "ismaster" => Spec(hello, None, false),
-        "ping" => Spec(ping, None, false),
-        "refreshSessions" => Spec(session::refresh, Signed, false),
-        "startSession" => Spec(start_session, Signed, false),
-        "endSessions" | "killSessions" => Spec(session::end, Signed, false),
-        "killAllSessions" | "killAllSessionsByPattern" => Spec(session::end_all, Cluster("killAnySession"), false),
-        "saslStart" => Spec(sasl_start, None, false),
-        "saslContinue" => Spec(sasl_continue, None, false),
-        "authenticate" => Spec(authenticate, None, false),
-        "rotateCertificates" => Spec(rotate_certificates, Cluster("rotateCertificates"), true),
-        "logout" => Spec(logout, Signed, false),
-        "whatsmyuri" => Spec(whatsmyuri, Signed, false),
-        "connectionStatus" => Spec(connection_status, None, false),
-        "replSetGetStatus" => Spec(repl::status, Cluster("replSetGetStatus"), false),
-        "replSetInitiate" => Spec(repl::initiate, Cluster("replSetConfigure"), true),
-        "replSetReconfig" => Spec(repl::reconfig, Cluster("replSetConfigure"), true),
-        "replSetGetConfig" => Spec(repl::get_config, Cluster("replSetGetConfig"), false),
-        "replSetStepDown" => Spec(repl::stepdown, Cluster("replSetStateChange"), true),
-        "replSetStepUp" => Spec(repl::stepup, Cluster("replSetStateChange"), true),
-        "replSetFreeze" => Spec(repl::freeze, Cluster("replSetStateChange"), false),
-        "replSetMaintenance" => Spec(repl::maintenance, Cluster("replSetStateChange"), false),
-        "replSetSyncFrom" => Spec(repl::sync_from, Cluster("replSetStateChange"), false),
-        "replSetAbortPrimaryCatchUp" => Spec(repl::abort_catch_up, Cluster("replSetStateChange"), false),
-        "replSetResizeOplog" => Spec(repl::resize_oplog, Cluster("replSetResizeOplog"), false),
-        "replSetGetRBID" => Spec(repl::rollback_id, Cluster("internal"), false),
-        "replSetHeartbeat" => Spec(member::heartbeat, Cluster("internal"), false),
-        "replSetRequestVotes" => Spec(member::request_votes, Cluster("internal"), false),
-        "replSetUpdatePosition" => Spec(member::update_position, Cluster("internal"), false),
-        "_pullRecords" => Spec(pull::pull, Cluster("internal"), false),
-        "_commonRecord" => Spec(pull::common, Cluster("internal"), true),
-        "_copyData" => Spec(pull::copy, Cluster("internal"), true),
-        "appendOplogNote" => Spec(repl::note, Cluster("appendOplogNote"), true),
-        "_isSelf" => Spec(repl::is_self, None, false),
-        "listDatabases" => Spec(list_databases, Signed, true),
-        "listCollections" => Spec(list_collections, Signed, false),
-        "listIndexes" => Spec(list_indexes, Ns("listIndexes"), false),
-        "collStats" | "collstats" => Spec(coll_stats, Ns("collStats"), true),
-        "dbStats" | "dbstats" => Spec(db_stats, Db("dbStats"), true),
-        "create" => Spec(create, Signed, true),
-        "drop" => Spec(drop_coll, Ns("dropCollection"), true),
-        "dropDatabase" => Spec(drop_database, Db("dropDatabase"), true),
-        "createIndexes" => Spec(create_indexes, Ns("createIndex"), true),
-        "dropIndexes" | "deleteIndexes" => Spec(drop_indexes, Ns("dropIndex"), true),
-        "collMod" => Spec(coll_mod, Ns("collMod"), true),
-        "renameCollection" => Spec(rename, Signed, true),
-        "validate" => Spec(crate::commands::upkeep::validate_coll, Ns("validate"), true),
-        "setIndexCommitQuorum" => Spec(set_quorum, Ns("createIndex"), true),
-        "compact" => Spec(compact, Ns("compact"), true),
-        "fsync" => Spec(fsync, Cluster("fsync"), true),
-        "manageApiKeys" => Spec(crate::doors::apps::command, Signed, true),
-        "createBackup" => Spec(crate::backups::backup::create, Cluster("fsync"), true),
-        "fsyncUnlock" => Spec(fsync_unlock, Cluster("unlock"), false),
-        "profile" => Spec(set_profile, Signed, true),
-        "currentOp" => Spec(current_op, Signed, true),
-        "killOp" => Spec(kill_op, Signed, false),
-        _ => return Option::None,
-    })
-}
-pub fn host() -> String {
-    crate::base::sys::host_name()
-}
+pub const COMMANDS: &[Command] = &[
+    row("hello", hello, Need::None).with(NO_SESSION | QUIET | NO_DISK | STABLE | SECRET | UNPROFILED).router(AtRouter::Runs),
+    row("isMaster", hello, Need::None).alias(&["ismaster"]).with(NO_SESSION | QUIET | NO_DISK | SECRET | UNPROFILED).router(AtRouter::Runs),
+    row("ping", ping, Need::None).options(&[]).with(NO_SESSION | QUIET | NO_DISK | STABLE | UNPROFILED).router(AtRouter::Runs),
+    row("refreshSessions", session::refresh, Need::Signed).options(&[]).with(STABLE).router(AtRouter::Runs),
+    row("startSession", start_session, Need::Signed).router(AtRouter::Runs),
+    row("endSessions", session::end, Need::Signed).options(&[]).with(NO_DISK | STABLE | UNPROFILED).router(AtRouter::Runs),
+    row("killSessions", session::end, Need::Signed).with(URGENT).router(AtRouter::Runs),
+    row("killAllSessions", session::end_all, Need::Cluster("killAnySession")).with(URGENT).router(AtRouter::Runs),
+    row("killAllSessionsByPattern", session::end_all, Need::Cluster("killAnySession")).with(URGENT).router(AtRouter::Runs),
+    row("saslStart", sasl_start, Need::None).options(&["mechanism", "payload", "options", "autoAuthorize"]).with(STABLE | SECRET).router(AtRouter::Runs),
+    row("saslContinue", sasl_continue, Need::None).options(&["conversationId", "payload"]).with(STABLE | SECRET).router(AtRouter::Runs),
+    row("authenticate", authenticate, Need::None).options(&["mechanism", "user"]).router(AtRouter::Runs),
+    row("rotateCertificates", rotate_certificates, Need::Cluster("rotateCertificates")).pooled().options(&["message"]).router(AtRouter::Runs),
+    row("logout", logout, Need::Signed).options(&[]).router(AtRouter::Runs),
+    row("whatsmyuri", whatsmyuri, Need::Signed).with(UNPROFILED).router(AtRouter::Runs),
+    row("connectionStatus", connection_status, Need::None).options(&["showPrivileges"]).with(NO_SESSION).router(AtRouter::Runs),
+    row("listDatabases", list_databases, Need::Signed)
+        .pooled()
+        .options(&["filter", "nameOnly", "authorizedDatabases"])
+        .with(STABLE | UNPROFILED)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards),
+    row("listCollections", list_collections, Need::Signed)
+        .options(&["filter", "nameOnly", "authorizedCollections", "cursor"])
+        .with(RAW | STABLE | UNPROFILED)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards),
+    row("listIndexes", list_indexes, Need::Ns("listIndexes"))
+        .options(&["cursor", "includeBuildUUIDs", "includeIndexBuildInfo"])
+        .with(RAW | STABLE)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards)
+        .usage(8),
+    row("collStats", coll_stats, Need::Ns("collStats"))
+        .alias(&["collstats"])
+        .pooled()
+        .options(&["scale"])
+        .with(RAW)
+        .router(AtRouter::AsksShards)
+        .usage(8),
+    row("dbStats", db_stats, Need::Db("dbStats"))
+        .alias(&["dbstats"])
+        .pooled()
+        .options(&["scale", "freeStorage"])
+        .router(AtRouter::AsksShards),
+    row("create", create, Need::Signed)
+        .pooled()
+        .options(&[
+            "capped", "size", "max", "validator", "validationLevel", "validationAction", "indexOptionDefaults", "viewOn", "pipeline",
+            "collation", "timeseries", "clusteredIndex", "expireAfterSeconds", "changeStreamPreAndPostImages", "storageEngine", "idIndex",
+            "encryptedFields", "temp", "flags",
+        ])
+        .with(WRITES | IN_TXN | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .usage(7),
+    row("drop", drop_coll, Need::Ns("dropCollection"))
+        .pooled()
+        .options(&["collectionUUID"])
+        .with(WRITES | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards),
+    row("dropDatabase", drop_database, Need::Db("dropDatabase")).pooled().options(&[]).with(WRITES | STABLE).secondary(OnSecondary::Refuses).router(AtRouter::AsksShards),
+    row("createIndexes", create_indexes, Need::Ns("createIndex"))
+        .pooled()
+        .options(&["indexes", "commitQuorum", "ignoreUnknownIndexOptions", "collectionUUID"])
+        .with(WRITES | IN_TXN | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .usage(9),
+    row("dropIndexes", drop_indexes, Need::Ns("dropIndex"))
+        .alias(&["deleteIndexes"])
+        .pooled()
+        .options(&["index", "collectionUUID"])
+        .with(WRITES | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .usage(9),
+    row("collMod", coll_mod, Need::Ns("collMod"))
+        .pooled()
+        .options(&[
+            "index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds",
+            "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID",
+        ])
+        .with(WRITES | UUID | UUID_FIRST | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards)
+        .usage(7),
+    row("renameCollection", rename, Need::Signed)
+        .pooled()
+        .options(&["to", "dropTarget", "stayTemp", "collectionUUID"])
+        .with(WRITES | UUID | RAW | STABLE)
+        .secondary(OnSecondary::Refuses)
+        .router(AtRouter::AsksShards),
+    row("validate", crate::commands::upkeep::validate_coll, Need::Ns("validate"))
+        .pooled()
+        .with(ENDS_WITH_CLIENT)
+        .secondary(OnSecondary::IfAsked)
+        .router(AtRouter::AsksShards),
+    row("setIndexCommitQuorum", set_quorum, Need::Ns("createIndex")).pooled().options(&["indexNames", "commitQuorum"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("compact", compact, Need::Ns("compact")).pooled().options(&["force", "freeSpaceTargetMB", "dryRun"]).usage(7),
+    row("fsync", fsync, Need::Cluster("fsync")).pooled().options(&["lock", "fsyncLockAcquisitionTimeoutMillis", "forBackup"]),
+    row("fsyncUnlock", fsync_unlock, Need::Cluster("unlock")),
+    row("profile", set_profile, Need::Signed).pooled().options(&["slowms", "sampleRate", "filter"]).with(UNPROFILED),
+    row("currentOp", current_op, Need::Signed).pooled().with(URGENT | UNPROFILED).router(AtRouter::Runs),
+    row("killOp", kill_op, Need::Signed).with(URGENT | UNPROFILED).router(AtRouter::Runs),
+];
 /// The documents of $querySettings, $currentOp, $listSessions, $listLocalSessions, $queryStats, $listClusterCatalog and $listCatalog.
 pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
     let mut o = vec![];
@@ -134,9 +181,9 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
         "$queryStats" => o = seen::list_queries(e.v),
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {
-            for c in cx.srv.db.catalog()?.colls.values() {
-                catalog_doc(c, &mut o);
-            }
+            // not with the catalog in hand: a rename holds its collection while it waits for the catalog
+            let all: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
+            all.iter().for_each(|c| catalog_doc(c, &mut o));
         }
         _ => {}
     }

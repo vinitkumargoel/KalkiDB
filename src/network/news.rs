@@ -67,13 +67,13 @@ impl Drop for Watch {
 pub struct Waits(Arc<Server>);
 impl Waits {
     pub fn new(srv: &Arc<Server>) -> Waits {
-        srv.asleep.fetch_add(1, SeqCst);
+        srv.bell.asleep.fetch_add(1, SeqCst);
         Waits(srv.clone())
     }
 }
 impl Drop for Waits {
     fn drop(&mut self) {
-        self.0.asleep.fetch_sub(1, SeqCst);
+        self.0.bell.asleep.fetch_sub(1, SeqCst);
     }
 }
 
@@ -169,7 +169,7 @@ impl Book {
         let mut due = std::mem::take(&mut p.due);
         for t in p.tails.values_mut() {
             let ver = t.coll.version();
-            due |= ver != Some(t.ver) || t.coll.drop.load(Acquire);
+            due |= ver != Some(t.ver) || t.coll.is_dropped();
             t.ver = ver.unwrap_or(t.ver);
         }
         due
@@ -197,7 +197,7 @@ impl Pages {
         w.turn != w.book.turn.load(SeqCst)
             || match &w.place {
                 Place::Scope(s, seen) => self.told(s, *seen),
-                Place::Tail(c, ver) => c.drop.load(Acquire) || c.version() != Some(*ver),
+                Place::Tail(c, ver) => c.is_dropped() || c.version() != Some(*ver),
             }
     }
     /// Notes a change in a scope, or one for everyone.
@@ -218,7 +218,7 @@ impl Pages {
     }
     /// Reads what is new in the log, as far as change streams may tell of it.
     fn read_on(&mut self, db: &Db) {
-        let upto = db.committed.load(SeqCst);
+        let upto = db.committed();
         if upto <= self.upto || !db.log.replicated() {
             return;
         }

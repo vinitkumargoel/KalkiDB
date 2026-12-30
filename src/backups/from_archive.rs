@@ -1,0 +1,216 @@
+//! Restores from what a server saved with --backupTo: the newest full backup before the moment, and the changes after it.
+use crate::backups::archive::{Archive, Full, Line, Part, chain};
+use crate::backups::forward::{Replay, describe};
+use crate::backups::moment::{Before, time, when};
+use crate::backups::restore::{Done, failed_at, text};
+use crate::backups::vault::Key;
+use crate::base::err::*;
+use crate::base::sys::{self, DirBuilderExt};
+use crate::replication::member::get_stamp;
+use crate::replication::records::get_recs;
+use crate::replication::repl::Repl;
+use crate::storage::log::Stamp;
+use crate::storage::store::Db;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
+
+/// Files fetched at once.
+const HANDS: usize = 4;
+
+/// What is asked for.
+pub(super) struct Wanted {
+    pub(super) at: String,
+    pub(super) line: Option<String>,
+    pub(super) key: Option<Key>,
+    /// None: everything there is.
+    pub(super) before: Option<Before>,
+}
+impl Wanted {
+    /// Makes the data in the directory `stage`.
+    pub(super) fn restore(&self, hosts: &[String], stage: &Path) -> Res<Done> {
+        let (from, before) = (&self.at, self.before);
+        let a = Archive::open(from, self.key.clone())?.map_or_else(|| err(INTERNAL_ERROR, format!("{from} holds no backup")), Ok)?;
+        let a = Arc::new(a);
+        let lines = self.lines(&a)?;
+        let mut notes = vec![];
+        // the newest line that goes back far enough, and its full backups that do, newest first
+        for l in lines.iter().rev() {
+            let mut fulls = self.old_enough(&a, l)?;
+            while let Some(f) = fulls.pop() {
+                match fetch(&a, &f, stage) {
+                    Ok(()) => return self.go_on(&a, l, &f, hosts, stage, notes),
+                    Err(e) if is_damage(&e) => {
+                        let made = time(f.wall);
+                        if fulls.is_empty() {
+                            return err(INTERNAL_ERROR, format!("the full backup of {made} is damaged, and there is no older one: {e}"));
+                        }
+                        let m = format!("WARNING: the full backup of {made} is damaged, so an older one was used, with more changes on top: {e}");
+                        eprintln!("restore: {m}");
+                        notes.push(m);
+                        std::fs::remove_dir_all(stage)?;
+                    }
+                    Err(e) => return failed_at(Path::new(from), e),
+                }
+            }
+        }
+        match before {
+            Some(b) => err(INTERNAL_ERROR, format!("{from} holds no full backup from before {b}: kalkidb backup list shows how far it goes back")),
+            None => err(INTERNAL_ERROR, format!("{from} holds no full backup yet")),
+        }
+    }
+    /// The histories to choose from, oldest first.
+    fn lines(&self, a: &Archive) -> Res<Vec<Line>> {
+        let mut lines = a.lines()?;
+        if let Some(l) = &self.line {
+            lines.retain(|x| x.id == *l);
+            if lines.is_empty() {
+                return err(INTERNAL_ERROR, format!("{} has no line {l}: kalkidb backup list shows them", self.at));
+            }
+        }
+        if let Some(Before::Time(ms)) = self.before
+            && lines.iter().any(|l| !l.part.is_empty())
+        {
+            // each server has a clock of its own, but the optimes of a cluster go along with each other
+            return err(INTERNAL_ERROR, format!("this is a part of a sharded cluster, and a time is not the same moment on all its servers. --before {}:0 is, or what kalkidb backup common says", ms / 1000));
+        }
+        Ok(lines)
+    }
+    /// The full backups of a line that hold nothing to be left out, oldest first.
+    fn old_enough(&self, a: &Archive, l: &Line) -> Res<Vec<Full>> {
+        let fulls = a.fulls(&l.id)?;
+        let Some(b) = self.before else { return Ok(fulls) };
+        let mut old = vec![];
+        for f in fulls {
+            let after = match b {
+                // without a log nothing says when its last change was made, but it holds none from after it was made
+                Before::Time(ms) if f.end.ts == 0 => f.wall >= ms,
+                // by the time in its name first: that needs no look inside
+                Before::Time(_) => b.reached(&f.end) || b.reached(&end_of(a, &f)?),
+                Before::Optime(_) => f.end.ts == 0 || b.reached(&f.end),
+            };
+            if after {
+                break;
+            }
+            old.push(f);
+        }
+        Ok(old)
+    }
+    /// Makes the changes after a full backup whose files are there.
+    fn go_on(&self, a: &Arc<Archive>, l: &Line, f: &Full, hosts: &[String], stage: &Path, notes: Vec<String>) -> Res<Done> {
+        let logged = f.end.ts > 0;
+        let db = Db::open(text(stage)?, logged, None).or_else(|e| failed_at(Path::new(&f.name), e))?;
+        let mut done = Done::new(Some(l.name.clone()).filter(|n| !n.is_empty()), notes);
+        if logged {
+            let parts = a.parts(&l.id)?;
+            let (chain, end) = chain(&parts, db.log.last());
+            make_changes(a, &db, &chain, self.before, &mut done)?;
+            if done.left.is_none() {
+                let missing = parts.iter().find(|p| p.from.ts > end.ts);
+                done.notes.extend(self.what_lacks(a, l, &db.log.last(), &end, missing)?);
+            }
+        }
+        let term = done.finish(db, hosts)?;
+        if done.is_of_cluster() && self.before.is_none() {
+            done.notes.push("WARNING: this is the newest data of this replica set alone. Restore all sets of the cluster to one moment, which kalkidb backup common gives".into());
+        }
+        if logged {
+            Repl::alone_from_here(stage, stage, term)?;
+        }
+        Ok(done)
+    }
+    /// All changes there are have been made, and none was from the moment asked for or later. What does that mean? `last` is the
+    /// last one made, `end` where the changes without a gap end, and `missing` what comes behind the gap.
+    fn what_lacks(&self, a: &Archive, l: &Line, last: &Stamp, end: &Stamp, missing: Option<&Part>) -> Res<Option<String>> {
+        Ok(match (missing, self.before) {
+            (Some(m), Some(b)) => {
+                return err(
+                    INTERNAL_ERROR,
+                    format!(
+                        "changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there",
+                        when(last),
+                        when(&m.from),
+                        last.ts >> 32,
+                        last.ts as u32 + 1
+                    ),
+                );
+            }
+            (Some(m), None) => Some(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(last), when(&m.from))),
+            // nothing happened between the last change and that moment
+            (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => None,
+            (None, Some(Before::Optime(ts))) if end.ts + 1 >= ts => None,
+            (None, Some(b)) => Some(format!("WARNING: the backup holds no change from {b} or later. If there were more changes before that moment, they had not been saved")),
+            (None, None) => None,
+        })
+    }
+}
+/// Is it about this one object, so that another one may do?
+fn is_damage(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound)
+}
+/// Where a full backup ends, with the time of its last change.
+fn end_of(a: &Archive, f: &Full) -> Res<Stamp> {
+    match a.vault.get_doc(&f.name) {
+        Ok(d) => Ok(get_stamp(&d, "end")),
+        // that comes out when its files are fetched
+        Err(e) if e.kind() == ErrorKind::InvalidData => Ok(f.end),
+        Err(e) => Err(e.into()),
+    }
+}
+/// Fetches the files of a full backup and sees that each is what was saved.
+fn fetch(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new().mode(0o700).create(stage)?;
+    let pieces = a.pieces(&f.name)?;
+    let next = AtomicUsize::new(0);
+    let bad = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..HANDS.min(pieces.len()) {
+            s.spawn(|| {
+                while let Some(p) = pieces.get(next.fetch_add(1, Relaxed))
+                    && bad.lock().unwrap().is_none()
+                {
+                    if let Err(e) = a.bring(p, stage) {
+                        *bad.lock().unwrap() = Some(e);
+                    }
+                }
+            });
+        }
+    });
+    bad.into_inner().unwrap().map_or(Ok(()), Err)?;
+    sys::sync_dir(stage)
+}
+/// Makes the changes of these parts that are not there yet, up to the moment asked for.
+fn make_changes(a: &Arc<Archive>, db: &Db, chain: &[&Part], before: Option<Before>, done: &mut Done) -> Res<()> {
+    let begin = db.log.last();
+    let mut to = Replay::new(db, before);
+    let ahead = a.ahead(chain.iter().map(|p| p.name.clone()).collect());
+    for (p, b) in chain.iter().zip(ahead) {
+        let b = match b {
+            Ok(b) => b,
+            Err(e) if is_damage(&e) => {
+                return err(INTERNAL_ERROR, format!("changes are damaged: {e}. What came before them can be restored with --before {}:{}", p.from.ts >> 32, p.from.ts as u32 + 1));
+            }
+            Err(e) => return failed_at(Path::new(&p.name), e),
+        };
+        let recs = get_recs(&b)?;
+        // whole groups that are not there yet
+        let (mut from, mut whole) = (0, 0);
+        while whole < recs.len() {
+            let n = recs[whole..].iter().position(|r| !r.part).map_or(recs.len() - whole, |n| n + 1);
+            let group = &recs[whole..whole + n];
+            let Some(s) = group[n - 1].stamp() else { return err(INTERNAL_ERROR, format!("{} is damaged", p.name)) };
+            if s.ts <= begin.ts {
+                from = whole + n;
+            } else if to.reached(&s) {
+                to.run(&recs[from..whole])?;
+                (done.left, done.entries) = (Some(describe(db, group)), to.entries);
+                return Ok(());
+            }
+            whole += n;
+        }
+        to.run(&recs[from..whole])?;
+    }
+    done.entries = to.entries;
+    Ok(())
+}

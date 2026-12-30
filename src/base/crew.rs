@@ -4,7 +4,7 @@
 //! All of these threads together, those of other commands included, are at most half of the machine's cores: with more, short
 //! commands beside them would have to wait. Where there is nobody to spare, a command does all of it alone, as others do.
 use crate::base::err::*;
-use crate::network::net::{STACK, Vital};
+use crate::base::threads::{STACK, Vital};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};

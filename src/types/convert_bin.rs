@@ -1,11 +1,11 @@
 //! Binary data from and to text, numbers and arrays.
 use crate::base::base64::read_base64;
 use crate::base::base64::put_base64;
-use crate::language::acc::show;
+use crate::types::show::computed;
 use crate::types::bson::*;
-use crate::language::convert::{How, NO_ERROR, failed, unsupported};
+use crate::types::convert::{How, NO_ERROR, failed, unsupported};
 use crate::base::err::*;
-use crate::language::ops::array as list;
+use crate::types::build::array;
 use crate::base::work;
 
 /// How binary data is written as text.
@@ -91,7 +91,7 @@ fn put_bytes(b: &[u8], big: bool, o: &mut Vec<u8>) {
 // ---- numbers ----
 
 fn wrong_length<T>(e: &El) -> Res<T> {
-    failed(format!("Failed to convert '{}' to number in $convert because of invalid length: {}", show(e), e.v.len() - 5))
+    failed(format!("Failed to convert '{}' to number in $convert because of invalid length: {}", computed(e), e.v.len() - 5))
 }
 pub fn long(e: &El, how: &How) -> Res<i64> {
     let b = &e.v[5..];
@@ -179,15 +179,15 @@ fn vector(e: &El, big: bool, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-pub fn array(e: &El, big: bool) -> Res<V<'static>> {
+pub fn unpack(e: &El, big: bool) -> Res<V<'static>> {
     if e.v[4] != VECTOR {
         return failed("Conversion from binData to array is only supported for bindata with the vector subtype");
     }
-    let Some((kind, padding, b)) = vector_parts(&e.v[5..])? else { return list([]) };
+    let Some((kind, padding, b)) = vector_parts(&e.v[5..])? else { return array([]) };
     match kind {
-        BITS => list((0..(b.len() * 8).saturating_sub(padding)).map(|i| V::bool(b[i / 8] >> (7 - i % 8) & 1 == 1))),
-        INT8 => list(b.iter().map(|x| V::i32(*x as i8 as i32))),
-        _ => list(b.chunks_exact(4).map(|x| V::f64(float([x[0], x[1], x[2], x[3]], big)))),
+        BITS => array((0..(b.len() * 8).saturating_sub(padding)).map(|i| V::bool(b[i / 8] >> (7 - i % 8) & 1 == 1))),
+        INT8 => array(b.iter().map(|x| V::i32(*x as i8 as i32))),
+        _ => array(b.chunks_exact(4).map(|x| V::f64(float([x[0], x[1], x[2], x[3]], big)))),
     }
 }
 
@@ -197,7 +197,7 @@ pub fn array(e: &El, big: bool) -> Res<V<'static>> {
 pub fn put_text(e: &El, f: Format, o: &mut Vec<u8>) -> Res<()> {
     let b = &e.v[5..];
     work::room(b.len() * 2)?;
-    let wrong = |what: &str| failed(format!("Failed to convert '{}' to string {NO_ERROR}: BinData does not represent a valid {what}", show(e)));
+    let wrong = |what: &str| failed(format!("Failed to convert '{}' to string {NO_ERROR}: BinData does not represent a valid {what}", computed(e)));
     let uuid: Option<&[u8; 16]> = b.try_into().ok().filter(|_| e.v[4] == UUID);
     match (f, uuid) {
         (Format::Auto | Format::Uuid, Some(u)) => put_uuid(u, o),

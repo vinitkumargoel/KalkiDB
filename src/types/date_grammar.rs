@@ -280,7 +280,8 @@ struct States {
     find: HashMap<Vec<u32>, u16>,
 }
 thread_local! {
-    /// They are found when a text first needs them. There are about two thousand, of which few are ever used.
+    /// They are found when a text first needs them. There are about two thousand, of which few are ever used. Each thread has its own, so that
+    /// reading a date never waits for a lock.
     static STATES: RefCell<States> = RefCell::default();
 }
 impl States {

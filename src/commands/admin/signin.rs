@@ -7,7 +7,7 @@ use crate::base::err::*;
 use crate::commands::rights;
 use crate::base::report::say;
 use crate::commands::status;
-use crate::storage::store::put_roles;
+use crate::storage::people::put_roles;
 use crate::commands::users;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 
@@ -28,6 +28,7 @@ pub(super) fn authenticate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// Notes a failed sign-in, once a second at most: a guessing run must not fill the disk with these.
 fn failed(who: &str, addr: &str, e: &Err) {
+    // the second of the last one, whatever connection it was on
     static LAST: AtomicI64 = AtomicI64::new(0);
     if LAST.swap(now_ms() / 1000, Relaxed) != now_ms() / 1000 {
         say('I', "ACCESS", &format!("sign-in failed for {who:?} from {addr}: {}", e.msg));
@@ -72,7 +73,8 @@ pub(super) fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 pub(super) fn rotate_certificates(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("message", "s")])?;
-    crate::network::tls::rotate(cx.srv)
+    let Some(t) = &cx.srv.tls else { return Ok(()) };
+    t.reload().or_else(|e| err(INVALID_SSL_CONFIGURATION, e))
 }
 pub fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());

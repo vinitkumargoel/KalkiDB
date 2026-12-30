@@ -21,7 +21,21 @@
 //!
 //! Segments that may hold patches have the features PATCHED and RESIZED. Programs that don't know the first would show the documents as
 //! they were. Those that know only that one were never released. They take a patch that changes the size, or one of a replica set, for damage.
-use super::*;
+use crate::base::sys;
+use crate::base::err::{INTERNAL_ERROR, Res, err};
+use crate::base::lock::Mutex;
+use crate::base::sys::FileExt;
+use crate::types::bson::rd32;
+use std::io;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
+use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use super::{CHUNK, FORMAT, Log, OP, PATCH, RHDR, SEG, splice};
+use super::append::{New, Tail};
+use super::record::NEVER;
+use super::record::{Place, Rec, Stamp, checksum, fold};
+use super::splice::Edit;
 
 pub(super) const PATCHED: u32 = 2;
 pub(super) const RESIZED: u32 = 8; // (4 is SHARED, see packed.rs)

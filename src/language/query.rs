@@ -7,13 +7,12 @@ use crate::types::dec::Dec;
 use crate::base::err::*;
 use crate::language::expr::{self, Ex};
 use crate::language::geo::{self, Near};
-use crate::scripts::js::Func;
+use crate::scripts::function::Func;
 use crate::language::logic::Rel;
-use crate::regexes::regex::Regex;
-use crate::engine::search::Find;
+use crate::regexes::Regex;
+use crate::language::text::Find;
 use crate::language::schema::{self, Schema};
 use crate::base::work;
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -64,11 +63,17 @@ pub enum M {
     /// $text, answered through the collection's text index.
     Text(std::sync::Arc<Find>),
     /// The part of a sharded collection that a command may see.
-    Part(crate::sharding::shard::Piece),
+    Part(std::sync::Arc<dyn Piece>),
     Schema(Box<Schema>),
     Where(Func),
     /// Only where a query can also order by distance.
     Near(Box<Near>),
+}
+/// Which documents of a sharded collection a command may see. Sharding knows; finding a document's place takes far longer than the call.
+pub trait Piece: std::fmt::Debug + Send + Sync {
+    /// Is every document here one of them?
+    fn all(&self) -> bool;
+    fn matches(&self, doc: &[u8]) -> bool;
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -723,6 +728,12 @@ impl M {
         self.any(&|m| matches!(m, M::Expr(e) if !e.sure()) || matches!(m, M::Where(_)))
     }
 }
+/// Is one path the other or below it?
+pub fn meet(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    long.strip_prefix(short).is_some_and(|r| r.is_empty() || r.starts_with('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

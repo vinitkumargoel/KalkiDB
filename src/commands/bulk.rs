@@ -11,7 +11,6 @@ use crate::commands::status;
 use crate::storage::store::{USED, valid_db};
 use crate::language::update::Update;
 use crate::base::work;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 const AT: Names = Names { name: "bulkWrite.ops", q: b"filter", u: b"updateMods", c: b"constants" };
@@ -48,7 +47,7 @@ fn names<'a>(cx: &Cx<'a>) -> Res<Vec<&'a str>> {
                 b"ns" => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.ns' is the wrong type '{}', expected type 'string'", type_name(e.t))),
                 b"collectionUUID" if e.is_nullish() => {}
                 b"collectionUUID" if e.t != BIN => return err(TYPE, format!("BSON field 'bulkWrite.nsInfo.collectionUUID' is the wrong type '{}', expected type 'binData'", type_name(e.t))),
-                b"collectionUUID" => crate::commands::session::check_uuid(&e, "bulkWrite.nsInfo.collectionUUID")?,
+                b"collectionUUID" => uuid_checked(&e, "bulkWrite.nsInfo.collectionUUID")?,
                 b"encryptionInformation" | b"shardVersion" | b"databaseVersion" => return err(NOT_IMPLEMENTED, format!("bulkWrite.nsInfo.{} is not supported", String::from_utf8_lossy(e.key))),
                 k => return crate::base::err::unknown_field(&format!("bulkWrite.nsInfo.{}", String::from_utf8_lossy(k))),
             }
@@ -88,6 +87,16 @@ struct Results {
     concern: Option<Vec<u8>>,
 }
 impl Results {
+    /// What the reply says of all operations together.
+    fn put_counts(&self, o: &mut Vec<u8>) {
+        o.i32("nErrors", self.failed);
+        for (k, n) in [("nInserted", self.inserted), ("nMatched", self.matched), ("nModified", self.modified), ("nUpserted", self.upserted), ("nDeleted", self.deleted)] {
+            o.i32(k, if self.silent && self.failed > 0 { 0 } else { n as i32 });
+        }
+        if let Some(c) = &self.concern {
+            o.doc("writeConcernError", c);
+        }
+    }
     fn add(&mut self, does: Does, i: usize, n: i64, modified: i64, made: Option<V>, r: Res<()>) -> Res<()> {
         let mut o = Vec::with_capacity(48);
         let d = o.begin();
@@ -116,7 +125,7 @@ impl Results {
         }
         let failed = r.is_err();
         if let Err(e) = r {
-            if cmd::ends_all(&e) {
+            if ends_all(&e) {
                 return Err(e);
             }
             if e.code == DUP {
@@ -157,12 +166,12 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let mut all = Results { list: vec![], errors_only: opt_bool(cx.body, "errorsOnly", false), silent: cx.silent(), alone: false, failed: 0, inserted: 0, matched: 0, modified: 0, upserted: 0, deleted: 0, concern: None };
     let mut i = 0;
-    let profiled = cx.srv.db.profiling.load(Relaxed) && !router::on();
+    let profiled = cx.srv.profiles.any() && !router::on();
     while i < many && !(ordered && all.failed > 0) {
         let Op(does, at, s) = ops[i];
         let ns = names[at];
         let from = i;
-        let (start, seen) = (profiled.then(Instant::now), [cx.run.keys, cx.run.docs]);
+        let (start, seen) = (profiled.then(Instant::now), [cx.run.count.keys, cx.run.count.docs]);
         let note = |cx: &mut Cx, name, e: Option<&Err>, did, nmod| {
             if let Some(t) = start {
                 crate::commands::admin::profile_bulk(cx, ns, name, &told(s), &statement(does, s), t.elapsed(), e, did, nmod, seen);
@@ -225,16 +234,10 @@ pub fn bulk_write(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.stats.add(status::OPS + [0, 2, 3][does as usize], (i - from) as u64);
         USED.with_borrow_mut(|u| u.take()).inspect(|u| u.count(2 + does as usize, 1, None));
     }
-    (cx.did, cx.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
+    (cx.tally.did, cx.tally.nmod) = ([all.inserted + all.upserted, all.matched, all.deleted], all.modified);
     let batch = opt_int(opt_doc(cx.body, "cursor"), "batchSize", i64::MAX) as usize;
     cmd::open_cursor(cx, Kind::List(std::mem::take(&mut all.list), 0), "admin.$cmd.bulkWrite".into(), batch, false, true, o)?;
-    o.i32("nErrors", all.failed);
-    for (k, n) in [("nInserted", all.inserted), ("nMatched", all.matched), ("nModified", all.modified), ("nUpserted", all.upserted), ("nDeleted", all.deleted)] {
-        o.i32(k, if all.silent && all.failed > 0 { 0 } else { n as i32 });
-    }
-    if let Some(c) = &all.concern {
-        o.doc("writeConcernError", c);
-    }
+    all.put_counts(o);
     cx.end_write(all.failed > 0, o);
     Ok(())
 }
@@ -342,7 +345,7 @@ fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
         };
         match r {
             Ok(()) => {}
-            Err(e) if cmd::ends_all(&e) => return Err(e),
+            Err(e) if ends_all(&e) => return Err(e),
             Err(e) if e.code == MOVED => {} // the collection was dropped in between: look it up again
             Err(e) => {
                 let i = docs.next().map_or(from, |x| x.0);

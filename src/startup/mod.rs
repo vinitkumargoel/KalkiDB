@@ -1,20 +1,22 @@
 //! The program: which part of it is asked for, and how a server starts, runs and ends.
+mod jobs;
 mod options;
 mod signals;
 
+use crate::commands::table;
 use crate::types::show;
 use crate::base::cluster_part;
 use crate::base::cluster_part::Part;
-use crate::backups::{archive, restore};
+use crate::backups::{self, keeper, restore, tool};
 use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, params, recent, state};
-use crate::doors::{changes, http, mcp, web};
+use crate::doors::{self, agents, dashboard, http, web_server};
 use crate::network::{net, tls::Tls, unread};
-use crate::pipeline::out;
-use crate::replication::repl::Repl;
-use crate::sharding::mesh;
+use crate::pipeline::stages::out;
+use crate::replication::{self, repl::Repl};
+use crate::sharding::{afar, analyze, cluster, mesh, prepare, router, shard};
 use crate::storage::{cols, log, store, store::Db};
 use crate::terminal::{cli, shell};
 use crate::types::bson::{DOC, El};
@@ -33,7 +35,7 @@ pub fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("restore") => restore::command(args),
-        Some("backup") => archive::command(args),
+        Some("backup") => tool::command(args),
         Some("logs") => diary::export::command(args),
         Some("shell") => shell::command(args),
         Some(name) if cli::is(name) => cli::command(name, args),
@@ -78,6 +80,7 @@ fn serve() {
         repair(&o.dir, to)
     }
     apply(&o);
+    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
     if o.part == Part::Router {
         let _ = std::fs::remove_dir_all(&o.dir);
     }
@@ -96,19 +99,21 @@ fn serve() {
     let start = Instant::now();
     let (db, repl) = open(&o, there);
     let clients = o.clients.unwrap_or(i64::MAX).min((files / 5 * 4).min(MOST_CLIENTS) as i64);
-    let cluster = (o.part != Part::None).then(|| mesh::Mesh::new(o.part, o.config.take()));
-    let srv = Arc::new(Server::new(db, repl, o.auth, o.port, tls, clients, cluster));
+    let mesh = (o.part != Part::None).then(|| mesh::Mesh::new(o.part, o.config.as_deref(), &db).unwrap_or_else(|e| quit(format!("--configdb {}", e.msg))));
+    let srv = Arc::new(Server::new(db, repl, o.auth, o.port, tls, clients, mesh));
     if o.part != Part::None {
         mesh::meet(&srv);
     }
-    let (colls, docs) = {
-        let c = srv.db.catalog().unwrap();
-        (c.colls.len(), c.colls.values().map(|c| c.read().ids.count).sum::<usize>())
-    };
+    afar::meet(&srv);
+    if o.part == Part::Shard {
+        srv.repl.iter().for_each(|r| r.take_up_with(prepare::reopen));
+    }
+    let all = srv.db.colls();
+    let (colls, docs) = (all.len(), all.iter().map(|c| c.read().ids.count).sum::<usize>());
     make_root(&o, &srv);
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
-    let saving = o.backup.take().map(|plan| archive::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
+    let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
     open_doors(&o, &srv);
     let ready = || {
@@ -116,10 +121,10 @@ fn serve() {
         let took = start.elapsed().as_millis();
         say('I', "CONTROL", &format!("{NAME}: {docs} documents in {colls} collections, ready in {took} ms on {}:{} with {} threads{free}", o.bind, o.port, o.threads));
     };
-    let end = net::serve(srv.clone(), listeners, o.threads, shown, ready);
+    let end = net::serve(srv.clone(), listeners, o.threads, shown, jobs::of(&srv), ready);
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
-        archive::finish(s);
+        s.finish();
     }
     if end.is_ok() {
         diary::stop("stopped");
@@ -144,7 +149,7 @@ fn apply(o: &Options) {
     o.column_memory.into_iter().for_each(cols::limit);
     o.index_memory.into_iter().for_each(work::limit_indexes);
     o.reply_memory.into_iter().for_each(unread::allow);
-    o.agent_history.into_iter().for_each(|days| changes::DAYS.store(days, Relaxed));
+    o.agent_history.into_iter().for_each(|days| agents::keep_days(days));
 }
 /// Is there a database in this directory?
 fn holds_data(dir: &str) -> io::Result<bool> {
@@ -191,7 +196,7 @@ fn open(o: &Options, there: io::Result<bool>) -> (Arc<Db>, Option<Arc<Repl>>) {
     if cut.is_some() {
         repl.as_ref().unwrap().was_cut().unwrap_or_else(|e| bad(o, e));
     }
-    db.oplog.store(o.oplog_mb << 20, Release);
+    db.keep_oplog(o.oplog_mb << 20);
     repl.iter().for_each(|r| r.limit(&db));
     state::load(&db).unwrap_or_else(|e| bad(o, e.msg));
     if repl.is_none() {
@@ -205,7 +210,7 @@ fn make_root(o: &Options, srv: &Arc<Server>) {
     if srv.repl.is_some() {
         quit("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
     }
-    web::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
+    dashboard::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
     say('I', "ACCESS", &format!("made the first user, {name}"));
 }
 /// Has the data files compressed, if that is asked for, and says how large they can grow where that is less than elsewhere.
@@ -223,30 +228,22 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
 }
 /// Opens the addresses for agents, for HTTP and for the dashboard, which shows where the other two are.
 fn open_doors(o: &Options, srv: &Arc<Server>) {
-    let mut doors = web::Doors::default();
-    let agents = |at: &str, doors: &mut web::Doors| -> io::Result<()> {
-        let l = web::listen(at, o.auth)?;
-        doors.agents = Some(l[0].local_addr()?);
-        web::start(srv, l, web::Kind::Agents(mcp::Door::default()))
-    };
-    let apps = |at: &str, doors: &mut web::Doors| -> io::Result<()> {
-        let l = web::listen(at, o.auth)?;
-        let _ = http::DOOR.set(o.apps.clone());
-        doors.apps = Some((l[0].local_addr()?, o.apps.clone()));
-        web::start(srv, l, web::Kind::Apps(o.apps.clone()))
-    };
+    let listen = |at: &str| web_server::listen(at, o.auth);
+    let mut others = dashboard::Others::default();
     if let Some(at) = &o.mcp {
-        agents(at, &mut doors).unwrap_or_else(|e| quit(format!("--mcp {at}: {e}")));
+        let first = listen(at).and_then(|l| agents::open(srv, l));
+        others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
     }
     if let Some(at) = &o.http {
-        apps(at, &mut doors).unwrap_or_else(|e| quit(format!("--http {at}: {e}")));
+        let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
+        others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };
-    match web::listen(&at, o.auth).and_then(|l| web::start(srv, l, web::Kind::Pages(doors))) {
+    match listen(&at).and_then(|l| dashboard::open(srv, l, others)) {
         Err(e) if o.dashboard.is_some() => quit(format!("--dashboard {at}: {e}")),
         Err(e) => say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
-        Ok(()) => {}
+        Ok(_) => {}
     }
 }

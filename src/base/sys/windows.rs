@@ -50,6 +50,8 @@ fn wide(p: &Path) -> Vec<u16> {
 
 // ---- errors ----
 
+/// The number of the error for a machine that is there, but has no server at that port. (libc has the one of the C library, 107.)
+pub const REFUSED: i32 = ws::WSAECONNREFUSED;
 fn is(e: &io::Error, codes: &[u32]) -> bool {
     e.raw_os_error().is_some_and(|c| codes.contains(&(c as u32)))
 }

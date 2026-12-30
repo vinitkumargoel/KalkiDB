@@ -2,10 +2,10 @@
 //! a $group or a simple $lookup among them. The answers differ a little: see `acc` for the accumulators. Expressions
 //! give the same there, but their errors have other codes.
 use crate::language::acc_parse::fixed;
-use crate::pipeline::agg::Stage;
+use crate::language::acc::AccDef;
+use crate::language::context;
 use crate::types::bson::*;
 use crate::base::err::*;
-use std::cell::Cell;
 
 /// Operators that keep an expression out of the newer engine, unless they have a constant value.
 const OLD: &[&str] = &[
@@ -86,9 +86,9 @@ fn span(p: &El) -> usize {
 fn reaches(p: &El) -> bool {
     p.items().position(|s| s.items().next().is_some_and(|e| GROUPS.contains(&e.key))).is_some_and(|i| i < span(p))
 }
-/// Marks the accumulators of a parsed pipeline that the newer engine runs, and checks their constants as it does.
-pub fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
-    let Some(Stage::Group(_, accs)) = v.iter_mut().find(|s| matches!(s, Stage::Group(..))) else { return Ok(()) };
+
+/// Marks the accumulators of the first $group in a pipeline when the newer engine runs, and checks their constants as it does.
+pub fn mark(p: &El, accs: &mut [AccDef]) -> Res<()> {
     if !reaches(p) {
         return Ok(());
     }
@@ -101,20 +101,13 @@ pub fn mark(p: &El, v: &mut [Stage]) -> Res<()> {
     Ok(())
 }
 
-thread_local! {
-    /// Are the expressions being read those of a stage that the newer engine runs?
-    static READING: Cell<bool> = const { Cell::new(false) };
-}
 /// Calls `read` with a place for the number of the stage that is being read; `can` says whether the newer engine may run it.
 pub fn reading<T>(p: &El, can: bool, read: impl FnOnce(&dyn Fn(usize)) -> T) -> T {
     let n = if can { span(p) } else { 0 };
-    let was = READING.get();
-    let t = read(&|i| READING.set(i < n));
-    READING.set(was);
-    t
+    context::slotted(|set| read(&|i| set(i < n)))
 }
 pub fn on() -> bool {
-    READING.get()
+    context::in_slots()
 }
 
 /// Errors of expressions: the code in the older engine, and code and text in the newer one, where {} is the operator.

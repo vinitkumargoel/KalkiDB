@@ -1,17 +1,15 @@
-//! What a router does with the collections that $out, $merge and $graphLookup name: it has the shards read and write them,
-//! with the commands that a client would send it. A secondary has the primary do the writing in the same way.
-use crate::pipeline::agg::Env;
+//! What a router does with the collections that the stages of a pipeline name: it has the shards read and write them, with the
+//! commands that a client would send it. A secondary has the primary do the writing in the same way.
+use crate::pipeline::{agg::Agg, elsewhere::Elsewhere, env::Env};
+use crate::types::collation;
 use crate::types::bson::*;
-use crate::commands::cmd::{Cx, Session};
+use crate::commands::cmd::{Cx, Server, Session};
 use crate::base::err::*;
-use crate::sharding::mesh;
-use crate::types::bson::doc;
-use crate::storage::options::Series;
 use crate::network::peer::Peer;
-use crate::sharding::router;
+use crate::sharding::{router, shard};
 use std::cell::RefCell;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use crate::types::bson::random_bytes;
 
 /// The primary that a secondary has the results of a pipeline written by.
 struct Primary {
@@ -21,6 +19,8 @@ struct Primary {
     concern: Option<Vec<u8>>,
 }
 thread_local! {
+    /// Set for as long as an `Away` lives, on the thread that runs the pipeline: its last stage may drop its collection where it
+    /// has nothing but this at hand.
     static PRIMARY: RefCell<Option<Primary>> = const { RefCell::new(None) };
 }
 /// As long as this lives, $out and $merge write at the primary.
@@ -40,13 +40,10 @@ impl Away {
     }
 }
 /// Are the collections written to somewhere else?
-pub fn on() -> bool {
+fn on() -> bool {
     router::on() || PRIMARY.with_borrow(Option::is_some)
 }
-fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
-    if router::on() {
-        return router::command(db, body);
-    }
+fn at_primary(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     let b = doc(|o| {
         body(o);
         o.str("$db", db);
@@ -60,137 +57,52 @@ fn command(db: &str, body: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         p.line.as_mut().unwrap().call_while(&b, most, &|| !crate::base::stop::stopped())
     })
 }
-pub fn shard_key(ns: &str) -> Res<Option<Vec<u8>>> {
-    if router::on() { router::shard_key(ns) } else { Ok(None) }
+
+/// Sharding as pipelines see it.
+struct Others {
+    srv: Weak<Server>,
+}
+/// Has the pipelines of a server ask here about collections that it may not have: one of a cluster, or a member that may have to
+/// leave writing to its primary.
+pub fn meet(srv: &Arc<Server>) {
+    if srv.mesh.is_some() || srv.repl.is_some() {
+        let _ = srv.elsewhere.set(Arc::new(Others { srv: Arc::downgrade(srv) }));
+    }
+}
+impl Others {
+    fn srv(&self) -> Res<Arc<Server>> {
+        self.srv.upgrade().map_or_else(|| err(SHUTDOWN_IN_PROGRESS, "the server is shutting down"), Ok)
+    }
+}
+impl Elsewhere for Others {
+    fn reads(&self) -> bool {
+        router::on()
+    }
+    fn writes(&self) -> bool {
+        on()
+    }
+    fn open(&self, env: &mut Env, coll: &str, pipe: Vec<Vec<u8>>, vars: &[(String, V<'static>)], asks: u8) -> Res<Agg> {
+        router::other(&*self.srv()?, env.dbname, coll, pipe, vars, asks)
+    }
+    fn command(&self, db: &str, body: &[u8]) -> Res<Vec<u8>> {
+        let put = |o: &mut Vec<u8>| iter(body).for_each(|e| o.el(&e));
+        if router::on() { router::command(&*self.srv()?, db, put) } else { at_primary(db, put) }
+    }
+    fn write_concern(&self) -> Option<Vec<u8>> {
+        if router::on() { router::options_of("writeConcern") } else { PRIMARY.with_borrow(|p| p.as_ref().and_then(|p| p.concern.clone())) }
+    }
+    fn sharded(&self, ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>> {
+        if router::on() { router::sharded(&*self.srv()?, ns) } else { Ok(None) }
+    }
+    fn whole(&self, ns: &str) -> Res<()> {
+        // asked for each document of a $lookup, and most servers are no shard
+        if !shard::on() {
+            return Ok(());
+        }
+        shard::all_here(&*self.srv()?, ns)
+    }
 }
 
-/// The collection being filled by $out, which goes when the command fails.
-pub struct Temp {
-    db: String,
-    name: String,
-    /// How many documents it was given.
-    n: i64,
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        if self.name.is_empty() {
-            return;
-        }
-        let r = crate::base::work::aside(std::time::Duration::from_secs(20), || command(&self.db, |o| o.str("drop", &self.name)));
-        if let Err(e) = r {
-            eprintln!("could not drop {}.{}: {}", self.db, self.name, e.msg);
-        }
-    }
-}
-pub fn listed(db: &str, coll: &str) -> Res<Option<Vec<u8>>> {
-    let d = command(db, |o| {
-        o.i32("listCollections", 1);
-        o.doc("filter", &doc(|o| o.str("name", coll)));
-    })?;
-    let one = mesh::batch(&d).next().map(<[u8]>::to_vec);
-    Ok(one)
-}
-/// The indexes of a collection; None when there is no such collection.
-pub fn indexes(db: &str, coll: &str) -> Res<Option<Vec<Vec<u8>>>> {
-    match command(db, |o| o.str("listIndexes", coll)) {
-        Err(e) if e.code == NS_NOT_FOUND => Ok(None),
-        d => Ok(Some(mesh::batch(&d?).map(<[u8]>::to_vec).collect())),
-    }
-}
-fn put_concern(o: &mut Vec<u8>) {
-    if let Some(w) = if router::on() { router::options_of("writeConcern") } else { PRIMARY.with_borrow(|p| p.as_ref().and_then(|p| p.concern.clone())) } {
-        o.doc("writeConcern", &w);
-    }
-}
-impl Temp {
-    /// Makes a collection with the options and indexes of the one it is to replace.
-    pub fn new(db: &str, coll: &str, series: Option<&[u8]>, prefix: &str) -> Res<Temp> {
-        let ns = format!("{db}.{coll}");
-        if shard_key(&ns)?.is_some() {
-            return err(NAMESPACE_CANNOT_BE_SHARDED, format!("namespace '{ns}' is sharded so it can't be used for $out"));
-        }
-        let old = listed(db, coll)?;
-        let options = old.as_ref().map_or(EMPTY, |d| opt_doc(d, "options"));
-        if opt_bool(options, "capped", false) {
-            return err(17152, format!("namespace '{ns}' is capped so it can't be used for $out"));
-        }
-        let made = match (series, &old) {
-            (Some(s), None) => {
-                Series::out(s, &ns)?;
-                Some(s)
-            }
-            (Some(_), Some(d)) if opt_str(d, "type") == Some("view") => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {ns} is a view, not a collection")),
-            (Some(s), Some(_)) => {
-                let Some(have) = get(options, b"timeseries") else { return err(7268700, "Cannot create a time-series collection from a non time-series collection or view.") };
-                Series::parse(have.v, &ns)?.agrees(s, &ns)?;
-                None
-            }
-            (None, _) => None,
-        };
-        let name = format!("{prefix}{}", crate::base::hash::hex(&random_bytes::<16>()));
-        command(db, |o| {
-            o.str("create", &name);
-            iter(options).filter(|e| e.key != b"uuid").for_each(|e| o.el(&e));
-            if let Some(s) = made {
-                o.doc("timeseries", s);
-            }
-        })?;
-        let t = Temp { db: db.into(), name, n: 0 };
-        let specs: Vec<V> = indexes(db, coll)?.unwrap_or_default().iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect();
-        if old.is_some() && !specs.is_empty() {
-            command(db, |o| {
-                o.str("createIndexes", &t.name);
-                o.raw(ARRAY, b"indexes", &V::array(specs).b);
-            })?;
-        }
-        Ok(t)
-    }
-    pub fn add<'a>(&mut self, docs: impl Iterator<Item = &'a [u8]>) -> Res<()> {
-        let all = V::array(docs.inspect(|_| self.n += 1).map(|d| V::new(DOC, d)));
-        command(&self.db, |o| {
-            o.str("insert", &self.name);
-            o.raw(ARRAY, b"documents", &all.b);
-            put_concern(o);
-        })
-        .and_then(crate::sharding::shard::no_write_error)
-    }
-    /// Lets it take the place of the other one.
-    pub fn done(mut self, coll: &str) -> Res<()> {
-        // a new primary drops such collections, and what came after that made a new one
-        let d = command(&self.db, |o| o.str("count", &self.name))?;
-        if opt_int(&d, "n", -1) != self.n {
-            return err(NOT_PRIMARY, "the collection being filled was dropped by a new primary");
-        }
-        command("admin", |o| {
-            o.str("renameCollection", &format!("{}.{}", self.db, self.name));
-            o.str("to", &format!("{}.{coll}", self.db));
-            o.bool("dropTarget", true);
-        })?;
-        self.name.clear();
-        Ok(())
-    }
-}
-/// Sends the statements of a write. Gives how many documents matched or were added, and the first error.
-pub fn write(db: &str, coll: &str, insert: bool, all: Vec<V>) -> Res<(i64, Option<Err>)> {
-    let d = command(db, |o| {
-        o.str(if insert { "insert" } else { "update" }, coll);
-        o.raw(ARRAY, if insert { b"documents" } else { b"updates" }, &V::array(all).b);
-        o.bool("ordered", false);
-        put_concern(o);
-    })?;
-    if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return Ok((opt_int(&d, "n", 0), Some(crate::sharding::shard::stmt_error(&e))));
-    }
-    crate::sharding::shard::no_write_error(d.clone())?;
-    Ok((opt_int(&d, "n", 0), None))
-}
-/// Every document of a collection whose field has one of these values.
-pub fn linked(env: &mut Env, coll: &str, field: &str, links: &[V<'static>]) -> Res<Vec<u8>> {
-    let m = doc(|o| o.doc("$match", &doc(|o| o.doc(field, &doc(|o| o.raw(ARRAY, b"$in", &V::array(links.iter().map(|v| V::of(v.el()))).b))))));
-    let mut o = vec![];
-    router::other(env.dbname, coll, vec![m], &[], 0)?.all(env, &mut o)?;
-    Ok(o)
-}
 /// A session for commands of the server's own.
 pub fn session() -> Session {
     // it speaks for the server: from this machine, and has said hello

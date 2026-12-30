@@ -1,7 +1,9 @@
 //! What the operating system does for the database: its calls stand here and nowhere else, except for the handlers of signals, which
-//! stay beside what they guard (fail.rs, log/packed.rs, main.rs), and fork (embed.rs).
+//! stay beside what they guard (fail.rs, log/signal.rs, startup/signals.rs, diary/crash.rs). fault.rs has what the first two share.
 //!
 //! There is a file for each system, with the same functions. unix.rs has those that Linux and macOS share.
+#[cfg(unix)]
+pub mod fault;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -39,6 +41,8 @@ pub use pages::*;
 /// The terminal of `kalkidb shell`
 #[cfg(not(feature = "embed"))]
 pub mod terminal;
+/// How much a thread for long commands gives way to the others, as nice(1) counts it: see patient().
+pub const NICE: i32 = 5;
 #[cfg(windows)]
 /// What the system maps and reads at a time.
 pub const PAGE: usize = 4096;

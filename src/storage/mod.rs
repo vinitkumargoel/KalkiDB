@@ -1,3 +1,4 @@
+pub mod admit;
 pub mod btree;
 pub mod cols;
 pub mod gate;
@@ -9,7 +10,9 @@ pub mod log;
 pub mod mvcc;
 pub mod oplog;
 pub mod options;
+pub mod people;
 pub mod rebuild;
+pub mod runs;
 pub mod saved;
 pub mod shred;
 pub mod sorted;

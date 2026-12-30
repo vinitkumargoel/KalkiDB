@@ -1,5 +1,6 @@
 //! Arithmetic operators, rounding, and operators on bits.
-use crate::language::acc::{in_range, show};
+use crate::types::show::computed;
+use crate::language::acc::in_range;
 use crate::types::bson::*;
 use crate::types::dec::{Dec, Round};
 use crate::base::err::*;
@@ -225,7 +226,7 @@ fn round<'a>(f: &'a Call, c: &Ctx<'a>, cut: bool) -> Res<V<'a>> {
         _ if places >= 0 => Ok(v),
         _ => {
             let Some(r) = round_int(x.as_i64().unwrap_or(0), places, cut) else {
-                return err(51080, format!("invalid conversion from Decimal128 result in {op} resulting from arguments: [{}, {places}]", show(&x)));
+                return err(51080, format!("invalid conversion from Decimal128 result in {op} resulting from arguments: [{}, {places}]", computed(&x)));
             };
             // below the range of an int MongoDB wraps around
             Ok(if x.t == I64 || r > i32::MAX as i64 { V::i64(r) } else { V::i32(r as i32) })

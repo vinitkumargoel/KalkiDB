@@ -2,22 +2,13 @@
 use crate::types::show;
 use crate::types::bson::key_str;
 use super::*;
+pub use crate::language::context::NO_WHERE;
+use crate::language::context::{no_where, with_where};
 
-thread_local! {
-    /// May the filter being read have a $where? If not, why.
-    static WHERE: Cell<Option<&'static str>> = const { Cell::new(Some(NO_WHERE)) };
-}
 /// How many names a path in a filter may have.
 const MAX_PARTS: usize = 180;
-pub const NO_WHERE: &str = "$where is not allowed in this context";
-fn with_where<T>(why: Option<&'static str>, f: impl FnOnce() -> T) -> T {
-    let old = WHERE.replace(why);
-    let r = f();
-    WHERE.set(old);
-    r
-}
 fn where_of(e: &El) -> Res<Func> {
-    if let Some(why) = WHERE.get() {
+    if let Some(why) = no_where() {
         return bad(why);
     }
     match e.t {
@@ -244,204 +235,45 @@ fn value(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
     v.push(M::Path(path, p));
     Ok(())
 }
+/// The tests that the operators of a field stand for. `e` is the document that holds them, or a value.
 fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
     if !is_ops(e) {
         return value(path, e, v);
     }
     for x in iter(e.v) {
         let k = key_str(x.key)?;
-        let cmp = |c| P::Cmp(c, V::new(x.t, x.v));
         let not = |p| M::Not(Box::new(M::Path(path.clone(), p)));
-        let p = match k {
+        let m = match k {
             "$eq" | "$ne" | "$gt" | "$gte" | "$lt" | "$lte" if x.t == UNDEF => return bad("cannot compare to undefined"),
-            "$eq" => cmp(Cmp::Eq),
-            "$gt" | "$gte" | "$lt" | "$lte" => {
-                if x.t == REGEX {
-                    return bad(format!("Can't have RegEx as arg to non-equality predicate over field '{}'.", path.s));
-                }
-                cmp(match k {
-                    "$gt" => Cmp::Gt,
-                    "$gte" => Cmp::Gte,
-                    "$lt" => Cmp::Lt,
-                    _ => Cmp::Lte,
-                })
-            }
-            "$ne" => {
-                if x.t == REGEX {
-                    return bad("Can't have regex as arg to $ne.");
-                }
-                v.push(not(cmp(Cmp::Eq)));
-                continue;
-            }
-            "$in" | "$nin" => {
-                if x.t != ARRAY {
-                    return bad(format!("{k} needs an array"));
-                }
-                if x.v.len() > 1 << 16 {
-                    // the values, and what the plans make of them
-                    work::keep(x.v.len() * 24);
-                    work::check()?;
-                }
-                let (mut vals, mut res) = (vec![], vec![]);
-                for i in iter(x.v) {
-                    if i.t == REGEX {
-                        let (r, val) = regex_of(&i)?;
-                        res.push(r);
-                        vals.push(val);
-                    } else if is_ops(&i) {
-                        return bad("cannot nest $ under $in");
-                    } else if i.t == UNDEF {
-                        return bad("Cannot insert undefined into InListData");
-                    } else {
-                        vals.push(V::new(i.t, i.v));
-                    }
-                }
-                let p = among(vals, res);
-                if k == "$nin" {
-                    v.push(not(p));
-                    continue;
-                }
-                p
-            }
-            "$exists" => {
-                if !x.truthy() {
-                    v.push(not(P::Exists));
-                    continue;
-                }
-                P::Exists
-            }
-            "$type" => {
-                let mut ts = vec![];
-                let items: Vec<El> = if x.t == ARRAY { iter(x.v).collect() } else { vec![x] };
-                for i in &items {
-                    match i.as_str() {
-                        Some("number") => ts.extend([DOUBLE, I32, I64, DEC]),
-                        Some(s) => ts.push(type_code(s).map_or_else(|| bad(format!("Unknown type name alias: {s}")), Ok)?),
-                        None if !i.is_num() => return err(TYPE, "type must be represented as a number or a string"),
-                        None => match i.as_i64() {
-                            Some(-1) => ts.push(MINKEY),
-                            Some(n @ (1..=19 | 127)) => ts.push(n as u8),
-                            Some(0) => return bad("Invalid numerical type code: 0. Instead use {$exists:false}."),
-                            _ => return bad(format!("Invalid numerical type code: {}", show::general(i.as_f64(), 6))),
-                        },
-                    }
-                }
-                if ts.is_empty() {
-                    return err(PARSE, format!("{} must match at least one type", path.s));
-                }
-                P::Type(ts)
-            }
-            "$size" => P::Size(count(&x).or_else(|m| bad(format!("Failed to parse $size. {m}")))?),
-            "$mod" => {
-                if x.t != ARRAY {
-                    return bad("malformed mod, needs to be an array");
-                }
-                let mut v = [0; 2];
-                let mut it = iter(x.v);
-                for (n, w) in v.iter_mut().zip(["divisor", "remainder"]) {
-                    let Some(e) = it.next() else { return bad("malformed mod, not enough elements") };
-                    if !e.is_num() {
-                        return bad(format!("malformed mod, {w} not a number"));
-                    }
-                    *n = truncated(&e).or_else(|m| bad(format!("malformed mod, {w} value is invalid :: caused by :: {m}")))?;
-                }
-                if it.next().is_some() {
-                    return bad("malformed mod, too many elements");
-                }
-                let [d, r] = v;
-                if d == 0 {
-                    return bad("divisor cannot be 0");
-                }
-                P::Mod(d, r)
-            }
-            "$regex" => {
-                let o = match get(e.v, b"$options") {
-                    None => "",
-                    Some(o) if o.t == STR => key_str(o.str_bytes())?,
-                    _ => return bad("$options has to be a string"),
-                };
-                match x.t {
-                    REGEX if get(e.v, b"$options").is_some() && x.v[x.v.len() - 2] != 0 => {
-                        let first = iter(e.v).find(|x| matches!(x.key, b"$regex" | b"$options")).is_some_and(|x| x.key == b"$options");
-                        return err(if first { 51074 } else { 51075 }, "options set in both $regex and $options");
-                    }
-                    REGEX if o.is_empty() => {
-                        let (r, val) = regex_of(&x)?;
-                        P::Regex(Box::new(r), val)
-                    }
-                    REGEX | STR => {
-                        let src = if x.t == STR { x.str_bytes() } else { &x.v[..nul(x.v).unwrap()] };
-                        let b = [src, b"\0", o.as_bytes(), b"\0"].concat();
-                        if src.contains(&0) {
-                            return bad("Regular expression cannot contain an embedded null byte");
-                        }
-                        let (r, val) = regex_of(&El { t: REGEX, key: b"", v: &b })?;
-                        P::Regex(Box::new(r), val)
-                    }
-                    _ => return bad("$regex has to be a string"),
-                }
-            }
-            "$options" => {
-                if get(e.v, b"$regex").is_none() {
-                    return bad("$options needs a $regex");
-                }
-                continue;
-            }
-            "$not" => {
-                let mut inner = vec![];
-                match x.t {
-                    REGEX => field(path.clone(), &x, &mut inner)?,
-                    DOC => match iter(x.v).next() {
-                        None => return bad("$not argument must be a non-empty object"),
-                        Some(y) if !dollar(&x) || matches!(y.key, b"$ref" | b"$id" | b"$db") => return bad(format!("unknown operator: {}", key_str(y.key)?)),
-                        _ => field(path.clone(), &x, &mut inner)?,
-                    },
-                    _ => return bad("$not argument must be a regex or an object"),
-                }
-                v.push(M::Not(Box::new(M::And(inner))));
-                continue;
-            }
+            "$eq" => M::Path(path.clone(), P::Cmp(Cmp::Eq, V::new(x.t, x.v))),
+            "$gt" | "$gte" | "$lt" | "$lte" if x.t == REGEX => return bad(format!("Can't have RegEx as arg to non-equality predicate over field '{}'.", path.s)),
+            "$gt" => M::Path(path.clone(), P::Cmp(Cmp::Gt, V::new(x.t, x.v))),
+            "$gte" => M::Path(path.clone(), P::Cmp(Cmp::Gte, V::new(x.t, x.v))),
+            "$lt" => M::Path(path.clone(), P::Cmp(Cmp::Lt, V::new(x.t, x.v))),
+            "$lte" => M::Path(path.clone(), P::Cmp(Cmp::Lte, V::new(x.t, x.v))),
+            "$ne" if x.t == REGEX => return bad("Can't have regex as arg to $ne."),
+            "$ne" => not(P::Cmp(Cmp::Eq, V::new(x.t, x.v))),
+            "$in" => M::Path(path.clone(), any_of(k, &x)?),
+            "$nin" => not(any_of(k, &x)?),
+            "$exists" if x.truthy() => M::Path(path.clone(), P::Exists),
+            "$exists" => not(P::Exists),
+            "$type" => M::Path(path.clone(), of_type(&path, &x)?),
+            "$size" => M::Path(path.clone(), P::Size(count(&x).or_else(|m| bad(format!("Failed to parse $size. {m}")))?)),
+            "$mod" => M::Path(path.clone(), remainder(&x)?),
+            "$regex" => M::Path(path.clone(), pattern(e.v, &x)?),
+            "$options" if get(e.v, b"$regex").is_none() => return bad("$options needs a $regex"),
+            "$options" => continue,
+            "$not" => M::Not(Box::new(M::And(negated(&path, &x)?))),
             "$all" => {
-                if x.t != ARRAY {
-                    return bad("$all needs an array");
-                }
-                if is_empty(x.v) {
-                    v.push(M::False);
-                }
-                let deep = |i: &El| i.t == DOC && iter(i.v).next().is_some_and(|y| y.key == b"$elemMatch");
-                let first = iter(x.v).next().is_some_and(|i| deep(&i));
-                for i in iter(x.v) {
-                    if first && !deep(&i) {
-                        return bad("$all/$elemMatch has to be consistent");
-                    }
-                    if !first && is_ops_loose(&i) && iter(i.v).next().is_some_and(|y| OPS.contains(&y.key)) {
-                        return bad("no $ expressions in $all");
-                    }
-                    match iter(i.v).next() {
-                        Some(m) if first && m.t == DOC => v.push(M::Path(path.clone(), P::Elem(Box::new(elem(&m)?)))),
-                        Some(_) if first => return bad("$elemMatch needs an Object"),
-                        _ => value(path.clone(), &i, v)?,
-                    }
-                }
+                every(&path, &x, v)?;
                 continue;
             }
-            "$elemMatch" => {
-                if x.t != DOC {
-                    return bad("$elemMatch needs an Object");
-                }
-                P::Elem(Box::new(elem(&x)?))
+            "$elemMatch" if x.t != DOC => return bad("$elemMatch needs an Object"),
+            "$elemMatch" => M::Path(path.clone(), P::Elem(Box::new(elem(&x)?))),
+            "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => {
+                M::Path(path.clone(), P::Bits(Box::new(Bits { mask: Bits::mask(&path.s, &x)?, set: k.ends_with("Set"), all: k.starts_with("$bitsAll") })))
             }
-            "$bitsAllSet" | "$bitsAllClear" | "$bitsAnySet" | "$bitsAnyClear" => P::Bits(Box::new(Bits { mask: Bits::mask(&path.s, &x)?, set: k.ends_with("Set"), all: k.starts_with("$bitsAll") })),
-            "$geoWithin" | "$within" | "$geoIntersects" => {
-                // alone among a field's operators
-                let mut ops = iter(e.v);
-                let other = if ops.next().is_some_and(|f| f.key == x.key) { ops.next() } else { Some(x) };
-                let p = P::Geo(Box::new(geo::query(&x, k != "$geoIntersects")?), k != "$geoIntersects");
-                if let Some(o) = other {
-                    return bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, show::json(&o)));
-                }
-                p
-            }
+            "$geoWithin" | "$within" | "$geoIntersects" => M::Path(path.clone(), region(k, e.v, &x)?),
             "$near" | "$nearSphere" | "$geoNear" => {
                 v.push(M::Near(Box::new(Near::parse(path, e)?)));
                 return Ok(());
@@ -449,9 +281,150 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
             "$where" => return bad("$where cannot be applied to a field"),
             _ => return bad(format!("unknown operator: {k}")),
         };
-        v.push(M::Path(path.clone(), p));
+        v.push(m);
     }
     Ok(())
+}
+/// `$in` and `$nin`.
+fn any_of(k: &str, x: &El) -> Res<P> {
+    if x.t != ARRAY {
+        return bad(format!("{k} needs an array"));
+    }
+    if x.v.len() > 1 << 16 {
+        // the values, and what the plans make of them
+        work::keep(x.v.len() * 24);
+        work::check()?;
+    }
+    let (mut vals, mut res) = (vec![], vec![]);
+    for i in iter(x.v) {
+        if i.t == REGEX {
+            let (r, val) = regex_of(&i)?;
+            res.push(r);
+            vals.push(val);
+        } else if is_ops(&i) {
+            return bad("cannot nest $ under $in");
+        } else if i.t == UNDEF {
+            return bad("Cannot insert undefined into InListData");
+        } else {
+            vals.push(V::new(i.t, i.v));
+        }
+    }
+    Ok(among(vals, res))
+}
+/// `$type`: names or numbers of types, or a list of them.
+fn of_type(path: &Path, x: &El) -> Res<P> {
+    let mut ts = vec![];
+    let items: Vec<El> = if x.t == ARRAY { iter(x.v).collect() } else { vec![*x] };
+    for i in &items {
+        match i.as_str() {
+            Some("number") => ts.extend([DOUBLE, I32, I64, DEC]),
+            Some(s) => ts.push(type_code(s).map_or_else(|| bad(format!("Unknown type name alias: {s}")), Ok)?),
+            None if !i.is_num() => return err(TYPE, "type must be represented as a number or a string"),
+            None => match i.as_i64() {
+                Some(-1) => ts.push(MINKEY),
+                Some(n @ (1..=19 | 127)) => ts.push(n as u8),
+                Some(0) => return bad("Invalid numerical type code: 0. Instead use {$exists:false}."),
+                _ => return bad(format!("Invalid numerical type code: {}", show::general(i.as_f64(), 6))),
+            },
+        }
+    }
+    if ts.is_empty() { err(PARSE, format!("{} must match at least one type", path.s)) } else { Ok(P::Type(ts)) }
+}
+/// `$mod`: a divisor and a remainder.
+fn remainder(x: &El) -> Res<P> {
+    if x.t != ARRAY {
+        return bad("malformed mod, needs to be an array");
+    }
+    let mut v = [0; 2];
+    let mut it = iter(x.v);
+    for (n, w) in v.iter_mut().zip(["divisor", "remainder"]) {
+        let Some(e) = it.next() else { return bad("malformed mod, not enough elements") };
+        if !e.is_num() {
+            return bad(format!("malformed mod, {w} not a number"));
+        }
+        *n = truncated(&e).or_else(|m| bad(format!("malformed mod, {w} value is invalid :: caused by :: {m}")))?;
+    }
+    if it.next().is_some() {
+        return bad("malformed mod, too many elements");
+    }
+    let [d, r] = v;
+    if d == 0 { bad("divisor cannot be 0") } else { Ok(P::Mod(d, r)) }
+}
+/// `$regex`, with the `$options` that stand beside it in `ops`.
+fn pattern(ops: &[u8], x: &El) -> Res<P> {
+    let options = get(ops, b"$options");
+    let o = match options {
+        None => "",
+        Some(o) if o.t == STR => key_str(o.str_bytes())?,
+        _ => return bad("$options has to be a string"),
+    };
+    let (r, val) = match x.t {
+        REGEX if options.is_some() && x.v[x.v.len() - 2] != 0 => {
+            let first = iter(ops).find(|x| matches!(x.key, b"$regex" | b"$options")).is_some_and(|x| x.key == b"$options");
+            return err(if first { 51074 } else { 51075 }, "options set in both $regex and $options");
+        }
+        REGEX if o.is_empty() => regex_of(x)?,
+        REGEX | STR => {
+            let src = if x.t == STR { x.str_bytes() } else { &x.v[..nul(x.v).unwrap()] };
+            if src.contains(&0) {
+                return bad("Regular expression cannot contain an embedded null byte");
+            }
+            regex_of(&El { t: REGEX, key: b"", v: &[src, b"\0", o.as_bytes(), b"\0"].concat() })?
+        }
+        _ => return bad("$regex has to be a string"),
+    };
+    Ok(P::Regex(Box::new(r), val))
+}
+/// What a `$not` turns around.
+fn negated(path: &Path, x: &El) -> Res<Vec<M>> {
+    let mut inner = vec![];
+    match x.t {
+        REGEX => {}
+        DOC => match iter(x.v).next() {
+            None => return bad("$not argument must be a non-empty object"),
+            Some(y) if !dollar(x) || matches!(y.key, b"$ref" | b"$id" | b"$db") => return bad(format!("unknown operator: {}", key_str(y.key)?)),
+            _ => {}
+        },
+        _ => return bad("$not argument must be a regex or an object"),
+    }
+    field(path.clone(), x, &mut inner)?;
+    Ok(inner)
+}
+/// `$all`: a test for each value of the list.
+fn every(path: &Path, x: &El, v: &mut Vec<M>) -> Res<()> {
+    if x.t != ARRAY {
+        return bad("$all needs an array");
+    }
+    if is_empty(x.v) {
+        v.push(M::False);
+    }
+    let deep = |i: &El| i.t == DOC && iter(i.v).next().is_some_and(|y| y.key == b"$elemMatch");
+    let first = iter(x.v).next().is_some_and(|i| deep(&i));
+    for i in iter(x.v) {
+        if first && !deep(&i) {
+            return bad("$all/$elemMatch has to be consistent");
+        }
+        if !first && is_ops_loose(&i) && iter(i.v).next().is_some_and(|y| OPS.contains(&y.key)) {
+            return bad("no $ expressions in $all");
+        }
+        match iter(i.v).next() {
+            Some(m) if first && m.t == DOC => v.push(M::Path(path.clone(), P::Elem(Box::new(elem(&m)?)))),
+            Some(_) if first => return bad("$elemMatch needs an Object"),
+            _ => value(path.clone(), &i, v)?,
+        }
+    }
+    Ok(())
+}
+/// `$geoWithin` and `$geoIntersects`, each of which has to be alone in `ops`.
+fn region(k: &str, ops: &[u8], x: &El) -> Res<P> {
+    let within = k != "$geoIntersects";
+    let shape = geo::query(x, within)?;
+    let mut all = iter(ops);
+    let other = if all.next().is_some_and(|f| f.key == x.key) { all.next() } else { Some(*x) };
+    match other {
+        Some(o) => bad(format!("can't parse extra field: {}: {}", key_str(o.key)?, show::json(&o))),
+        None => Ok(P::Geo(Box::new(shape), within)),
+    }
 }
 
 /// A decimal that is a whole number of 64 bits.

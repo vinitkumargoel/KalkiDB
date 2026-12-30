@@ -1,4 +1,5 @@
 //! Operators that make one value of many numbers: $min, $max, $sum, $avg and others, which are accumulators too; and $rand.
+use crate::types::build::array;
 use crate::types::show::json;
 use crate::language::acc::{self, AccDef, fractions};
 use crate::language::acc_parse;
@@ -7,7 +8,7 @@ use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::Ex;
 use crate::base::heap;
-use crate::language::ops::{Call, MANY, Op, array};
+use crate::language::ops::{Call, MANY, Op};
 use crate::types::percentile::percentile;
 use crate::types::sum::{Spread, Sum};
 use crate::base::work;

@@ -513,7 +513,7 @@ impl Changes {
         Ok(())
     }
     fn claim(&self, d: &mut Data, rid: u32, add: &[Vec<u8>], lose: &[Vec<u8>]) {
-        let x = d.extra.get_or_insert_default();
+        let x = d.0.extra.get_or_insert_default();
         for (keys, added) in [(lose, false), (add, true)] {
             keys.iter().for_each(|k| x.keys.entry(k.clone()).or_insert((self.id, false)).1 |= added);
         }

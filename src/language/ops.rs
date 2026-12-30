@@ -1,4 +1,5 @@
 //! What an expression operator is: how its arguments are written and what it does with them.
+use crate::types::build::end_text;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{Ctx, Ex, parse};
@@ -78,7 +79,7 @@ fn tables() -> [&'static [Op]; 15] {
         crate::language::digest::OPS,
         crate::language::date_ops::OPS,
         crate::language::convert_ops::OPS,
-        crate::language::ejson::OPS,
+        crate::language::ejson_ops::OPS,
         crate::language::arith::OPS,
         crate::language::calculus::OPS,
         crate::language::many::OPS,
@@ -191,12 +192,6 @@ impl Call {
         f(self, v)
     }
 }
-/// Completes a text that begins at `at` with room for its length.
-pub fn end_text(at: usize, o: &mut Vec<u8>) {
-    o.push(0);
-    let n = (o.len() - at - 4) as u32;
-    o[at..at + 4].copy_from_slice(&n.to_le_bytes());
-}
 /// The values of a list, with an eye on the size of all of it.
 pub fn values<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {
     let mut size = 0;
@@ -298,7 +293,6 @@ pub use crate::base::err::fault;
 
 // ---- making values ----
 
-pub const EMPTY_ARRAY: V<'static> = V { t: ARRAY, b: Bytes::Borrowed(EMPTY) };
 /// An array that is written item by item.
 pub struct List {
     b: Vec<u8>,
@@ -346,16 +340,4 @@ impl List {
         self.b.end(0);
         V::own(ARRAY, self.b)
     }
-}
-/// An array of computed values, within the limits on work and size.
-pub fn array<'x>(items: impl IntoIterator<Item = V<'x>>) -> Res<V<'static>> {
-    let mut o = Vec::new();
-    let at = o.begin();
-    for (i, v) in items.into_iter().enumerate() {
-        work::spend(4 + v.b.len() / 64)?;
-        work::room(o.len() + v.b.len())?;
-        o.raw(if v.t == MISSING { NULL } else { v.t }, &idx(i), &v.b);
-    }
-    o.end(at);
-    Ok(V::own(ARRAY, o))
 }

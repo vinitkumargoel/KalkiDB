@@ -1,7 +1,18 @@
 //! The messages of the protocol: taking one apart, running what it holds, and framing and compressing the reply.
+use crate::base::{compress, fail, work};
+use crate::base::err::*;
+use crate::base::hash::crc32c;
+use crate::commands::cmd::connection::Session;
+use crate::commands::cmd::dispatch::{self, Outcome, Ran, Sent};
+use crate::commands::cmd::instance::Server;
+use crate::commands::cmd::reply::write_error;
+use crate::commands::status::{self, Stats};
+use crate::commands::table::{self, NO_DISK};
 use crate::types::show;
-use crate::types::bson::MAX_MSG;
-use super::*;
+use crate::types::bson::*;
+use std::time::Instant;
+/// Longest message taken from a client that has yet to sign in.
+pub const MAX_STRANGER: usize = 64 << 10;
 /// Handles one complete message, adding any reply to o.
 /// `until`: the command has waited, and may do so until then.
 pub fn handle(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
@@ -22,7 +33,7 @@ pub fn name_of(m: &[u8]) -> &[u8] {
 }
 /// Common commands that write nothing, or only as an exception.
 pub fn only_reads(name: &[u8]) -> bool {
-    matches!(name, b"find" | b"getMore" | b"aggregate" | b"count" | b"distinct" | b"hello" | b"isMaster" | b"ismaster" | b"ping" | b"endSessions")
+    std::str::from_utf8(name).ok().and_then(table::named).is_some_and(|c| c.has(NO_DISK))
 }
 /// Batches of documents that are only copied are left to the pool from here on. Less than this takes no longer than the way there
 /// and back.
@@ -87,7 +98,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
     let quiet = op == 2013 && rd32(&m[16..]) & MORE_TO_COME != 0;
     sess.exhaust = op == 2013 && !quiet && rd32(&m[16..]) & EXHAUST != 0;
     o.extend_from_slice(&[0; 4]);
-    o.extend_from_slice(&(srv.next_op.load(Relaxed) as u32).to_le_bytes());
+    o.extend_from_slice(&(srv.ops.next() as u32).to_le_bytes());
     o.extend_from_slice(&m[4..8]);
     if op == 2013 {
         o.extend_from_slice(&2013u32.to_le_bytes());
@@ -105,7 +116,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         Ok((body, seqs)) => {
             #[cfg(debug_assertions)]
             crate::commands::diary::crash::on_purpose(body);
-            command(srv, sess, stats, body, seqs, pooled, op == 2013, until, o)
+            dispatch::run(srv, sess, stats, &Sent { body, seqs, pooled, strict: op == 2013, until }, o)
         }
         Err(f) => {
             write_error(f, o);
@@ -197,7 +208,7 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
 #[allow(clippy::too_many_arguments)]
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
-    let r = guarded(srv, sess, &|_| {}, o, |sess, o| command(srv, sess, stats, body, list.as_slice(), pooled, true, until, o));
+    let r = guarded(srv, sess, &|_| {}, o, |sess, o| dispatch::run(srv, sess, stats, &Sent { body, seqs: list.as_slice(), pooled, strict: true, until }, o));
     let r = match r {
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
@@ -226,7 +237,7 @@ const REQUIRED: u32 = 0xFFFF;
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
     let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
-    let safe = crate::replication::pull::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
+    let safe = crate::replication::serve::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
     let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
     let seen = if more { El::MISSING } else { seen.or(safe)? };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
@@ -239,7 +250,7 @@ fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     Some(m)
 }
 /// Checks a document in a message.
-fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
+pub(super) fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
     validate_sent(p).map_err(|f| {
         let (code, what, path) = match f {
             Fault::Broken => return None,

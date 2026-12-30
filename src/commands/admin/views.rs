@@ -7,6 +7,11 @@ use crate::storage::options::View;
 use crate::storage::store::Coll;
 use std::sync::Arc;
 
+/// Checks what the stages of a view on this namespace say.
+pub(super) fn view_stages(stages: &El, ns: &str) -> Res<()> {
+    let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    crate::pipeline::parse::parse(stages, &crate::pipeline::parse::At { db, coll: Some(name) }).map(|_| ())
+}
 /// The views of the database, with what each reads.
 fn readers(cx: &Cx) -> Res<Vec<(String, collation::Rule, Vec<String>)>> {
     let views: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().filter(|c| c.is_view() && c.db_name() == cx.db).cloned().collect();

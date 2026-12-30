@@ -106,7 +106,7 @@ pub fn all(log: &Log, colls: Vec<(Arc<Coll>, Vec<Def>)>, mut saved: Saved, last:
     for (coll, defs) in colls {
         let n = {
             let mut d = coll.write();
-            d.ids.settle(coll.capped.is_some());
+            d.0.ids.settle(coll.capped.is_some());
             d.ids.count
         };
         let saved = saved.remove(&coll.id);
@@ -174,9 +174,9 @@ impl Part {
     fn finish(&self, last: impl Fn(&Coll, &mut Data)) {
         let mut d = self.coll.write();
         if let Some(ids) = self.ids.lock().unwrap().take() {
-            d.ids.join(ids);
+            d.0.ids.join(ids);
         }
-        d.idx.extend(self.idx.lock().unwrap().drain(..).flatten());
+        d.0.idx.extend(self.idx.lock().unwrap().drain(..).flatten());
         self.coll.note(&d);
         last(&self.coll, &mut d);
     }
