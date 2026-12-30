@@ -68,6 +68,7 @@ pub use patch::{LEAST, Patched, Tells, over_any};
 pub use record::{Place, Rec, Stamp, rec_size};
 pub use recover::{readable, settle};
 pub use salvage::{Bad, Found, Salvage};
+pub use shrink::Which;
 pub use splice::Edit;
 pub use strips::{Strip, Vals};
 use append::Tail;

@@ -64,7 +64,7 @@ impl Log {
                 let n = self.written();
                 if n != quiet.0 {
                     quiet = (n, Instant::now());
-                } else if quiet.1.elapsed() >= IDLE && self.may_end_early() && which.is_none_or(|w| self.is_mostly(self.active_slot(), &w())) {
+                } else if quiet.1.elapsed() >= IDLE && self.may_end_early() && which.is_none_or(|_| self.is_to_pack(self.active_slot(), which)) {
                     // Whoever shuts the gate to copy the files waits for this. An error is one for whoever writes next to tell of.
                     crate::storage::gate::swift(&busy, || _ = (!crate::storage::gate::shut()).then(|| self.turn()));
                     // only what is on disk is packed, and nobody else will ask for that now
@@ -74,7 +74,7 @@ impl Log {
                 std::thread::sleep(PAUSE);
                 continue;
             };
-            if which.is_some_and(|w| !self.is_mostly(slot, &w())) {
+            if which.is_some() && !self.is_to_pack(slot, which) {
                 done.insert(seq);
                 continue;
             }
@@ -104,7 +104,11 @@ impl Log {
         }
     }
     /// Does more than half of what comes first in this segment belong to these collections?
-    fn is_mostly(&self, slot: usize, which: &HashSet<u32>) -> bool {
+    pub(super) fn is_to_pack(&self, slot: usize, which: Option<Which>) -> bool {
+        let which = which.map(|w| w()).unwrap_or_default();
+        if which.is_empty() {
+            return false;
+        }
         let mut b = vec![0; HEAD];
         let Ok(n) = File::open(self.path(slot)).and_then(|f| f.read_at(&mut b, SHDR)) else { return false };
         let (mut at, mut theirs, mut all) = (0, 0, 0);

@@ -11,11 +11,12 @@ cd tests/apps/sensormon
 python3 repro.py              # each difference below, as small as it gets; or repro.py 4 for one
 python3 main.py --hours 9     # the application, 410 operations compared
 python3 fuzz.py --seed 1      # random reports
+python3 buckets.py 27117 27118   # random time series from the first to the second and back, as mongodump and mongorestore copy them
 ```
 
 ## What was found
 
-The numbers are those of `repro.py`.
+The numbers are those of `repro.py`, before anything was fixed.
 
 | | What | MongoDB | KalkiDB |
 | --- | --- | --- | --- |
@@ -38,6 +39,13 @@ The numbers are those of `repro.py`.
 - Reports over a whole time series were slower too: the average for each of 100 devices over 1 million readings took 160 ms instead of 32, one hour of them 49 instead of 3 (`size.py`).
 - `main.py` also shows a few other wordings of errors, error 72 instead of 7314600 for a refused `findOneAndUpdate`, 31082 instead of 12093200 for `$search`, approximate percentiles that differ slightly, and indexes on
   measurements that KalkiDB builds where MongoDB refuses mixed arrays.
+
+### Fixed since
+
+- **2:** data files with time series are compressed without being asked ([how](../../../docs/compression.md#time-series)): 9 bytes for each reading in a test with 2 million.
+- **3:** no fix. The time goes into the keys, index and log entries of each reading, as in an ordinary collection, which takes as long. MongoDB changes whole buckets. It is in [compatibility.md](../../../docs/compatibility.md#time-series-have-no-buckets) now, as is **5**.
+- **7, 8, 9** and **10** answer as MongoDB does.
+- `mongodump` and `mongorestore` lost all readings between the two servers, as `rawData` was accepted and ignored. `buckets.py` checks that they come back as they were: 1.3 million random readings in 1,100 time series did.
 
 ## What held
 

@@ -219,17 +219,19 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop(None)).unwrap_or_else(|e| bad(o, e));
     } else if o.part != Part::Router {
-        if sys::COMPRESSES && !o.plain {
+        let packs = sys::COMPRESSES && !o.plain;
+        let spawn = |name: &str, run: fn(&log::Log, Option<log::Which>)| {
             let at = srv.clone();
-            let series = move || {
-                let series = |c: &Arc<store::Coll>| c.series.then_some(c.id);
-                at.db.catalog().map(|all| all.colls.values().filter_map(series).collect()).unwrap_or_default()
+            let work = move || {
+                let series = || at.db.catalog().map(|all| all.colls.values().filter(|c| c.series).map(|c| c.id).collect()).unwrap_or_default();
+                run(&at.db.log, packs.then_some(&series));
             };
-            let at = srv.clone();
-            _ = std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop(Some(&series)));
+            _ = std::thread::Builder::new().name(name.into()).stack_size(1 << 20).spawn(work);
+        };
+        if packs {
+            spawn("compress", log::Log::shrink_loop);
         }
-        let at = srv.clone();
-        _ = std::thread::Builder::new().name("copies".into()).stack_size(1 << 20).spawn(move || at.db.log.copy_loop());
+        spawn("copies", log::Log::copy_loop);
     }
     if o.part != Part::Router && srv.db.log.narrow() {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));

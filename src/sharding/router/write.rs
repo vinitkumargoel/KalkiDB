@@ -153,7 +153,7 @@ impl<'a> R<'a, '_> {
 pub(super) fn put_how(cx: &Cx, name: &str, o: &mut Vec<u8>) {
     for e in iter(cx.body) {
         // an insert, which a bulkWrite or an upsert can lead to, has no variables
-        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
+        if e.key == b"let" && name != "insert" || matches!(e.key, b"bypassDocumentValidation" | b"bypassEmptyTsReplacement" | b"rawData" | b"writeConcern" | b"lsid" | b"txnNumber" | b"autocommit" | b"startTransaction" | b"comment" | b"readConcern") {
             o.el(&e);
         }
     }

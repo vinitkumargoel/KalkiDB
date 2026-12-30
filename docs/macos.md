@@ -21,7 +21,7 @@ Nobody has built it on a Mac yet. On Linux it was built with [cargo-zigbuild](ht
 
 ## What is different
 
-- `--compress` doesn't work yet, and a directory with compressed data files is refused.
+- `--compress` doesn't work yet, and a directory with compressed data files is refused. On Linux those of time series are compressed by themselves, unless the server is started with `--no-compress`.
 - [Small changes in large documents](limits.md) write the whole document. A directory with such changes, made on Linux, is refused; `--repairTo` on Linux writes a copy without them.
 - The [libraries](embedded.md) for use inside an application compile, but nobody has tried them.
 - macOS lets a program have 256 files open at first. The server raises that by itself as far as the system allows.
