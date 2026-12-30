@@ -189,6 +189,32 @@ TROUBLE = (BotoCoreError, OSError)
 LARGE = 5 * MB
 
 
+def lost(s):
+    """Without the collection of versions nothing is swept, and nothing makes a new one, which would look as if there were no versions."""
+    if not s.db.admin.command("buildInfo")["debug"]:
+        return print("a lost collection was left out, which takes a debug build")
+    s.s3.create_bucket(Bucket="box")
+    s.s3.create_bucket(Bucket="plain")
+    switch(s.s3, "box", True)
+    ids = [s.s3.put_object(Bucket="box", Key="a", Body=bytes([i]) * 5000)["VersionId"] for i in range(5)]
+    files = s.inside.kalkidb_files
+    files.versions.rename("elsewhere")
+    refused(lambda: s.s3.put_object(Bucket="box", Key="a", Body=b"new"), "InternalError")
+    refused(lambda: switch(s.s3, "box", False), "InternalError")
+    refused(lambda: switch(s.s3, "plain", True), "InternalError")
+    s.s3.put_object(Bucket="plain", Key="a", Body=b"new")
+    s.s3.delete_object(Bucket="plain", Key="a")
+    assert "versions" not in files.list_collection_names()
+    until(lambda: "lacks its collection versions" in open(s.log.name).read(), 30, "it says that the versions are missing")
+    time.sleep(16)
+    files.elsewhere.rename("versions")
+    for i, v in enumerate(ids):
+        assert s.s3.get_object(Bucket="box", Key="a", VersionId=v)["Body"].read() == bytes([i]) * 5000
+    s.s3.put_object(Bucket="box", Key="a", Body=b"new")
+    assert len(history(s.s3, "box")) == 6
+    print("a lost collection: ok", flush=True)
+
+
 class Cut(Exception):
     """No answer came, so nobody knows whether it was done."""
 
@@ -453,9 +479,9 @@ def at_random(s):
 if __name__ == "__main__":
     print("seed", SEED, flush=True)
     def run(part):
-        with Server(env=HURRY) as s:
+        with Server(env=HURRY, inside=part is lost) as s:
             part(s)
 
-    with ThreadPoolExecutor(4) as pool:
-        list(pool.map(run, [requests, lists, at_random, cuts] if len(sys.argv) < 4 else [globals()[sys.argv[3]]]))
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(run, [requests, lists, lost, at_random, cuts] if len(sys.argv) < 4 else [globals()[sys.argv[3]]]))
     print("ok")

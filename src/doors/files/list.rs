@@ -1,6 +1,6 @@
 //! Lists of buckets and of files, for the S3 door and the dashboard, and deleting a bucket, which has to know that no file is in it.
 use super::uploads::From;
-use super::{BUCKETS, Card, DB, Files, Keep, OBJECTS, VERSIONS};
+use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -229,7 +229,7 @@ impl Files {
     /// is made before the first bucket is said to keep them, is not there, and whether the bucket is there is not looked at.
     pub(super) fn enter_to_remove(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
         let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
-        if self.srv.db.coll(&format!("{DB}.{VERSIONS}"))?.is_none() {
+        if self.versions_there().is_err() {
             return Ok((held, Keep::Never));
         }
         drop(held);
@@ -239,7 +239,13 @@ impl Files {
     pub(super) fn enter_bucket(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
         let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
         match self.bucket(name)? {
-            Some(b) => Ok((held, Keep::of(&b))),
+            Some(b) => {
+                let keep = Keep::of(&b);
+                if keep != Keep::Never {
+                    self.versions_there()?;
+                }
+                Ok((held, keep))
+            }
             None => err(NS_NOT_FOUND, "there is no bucket with this name"),
         }
     }

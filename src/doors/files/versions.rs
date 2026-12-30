@@ -15,7 +15,7 @@
 //!
 //! The double of a version that has become the current file again stays: tend.rs needs it.
 use super::list::{FEW, MANY, Start, card as light, gate, range};
-use super::{Card, Files, OBJECTS, Piece, VERSIONS, Wanted, place_if, removed};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, Piece, VERSIONS, Wanted, place_if, removed};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -293,6 +293,15 @@ impl Files {
         self.bucket(bucket)?.map_or_else(|| err(NS_NOT_FOUND, "there is no bucket with this name"), |b| Ok(Keep::of(&b)))
     }
 
+    /// An error if there is no collection of versions. Where a bucket keeps versions it was lost then, and nobody may write to it: that would
+    /// make a new one, and the sweep, which stops for a missing one only, would take the content of all that the old one had.
+    pub(super) fn versions_there(&self) -> Res<()> {
+        match self.srv.db.coll(&format!("{DB}.{VERSIONS}"))? {
+            Some(_) => Ok(()),
+            None => err(INTERNAL_ERROR, &format!("{DB} lacks its collection {VERSIONS}, so no file of a bucket that keeps versions can be changed")),
+        }
+    }
+
     /// Has a bucket keep the files that are replaced and deleted from now on, or keep no more of them. False: there is no such bucket.
     pub fn set_versions(&mut self, bucket: &str, on: bool) -> Res<bool> {
         let index = |name: &str, last: &str, way: i32, unique: bool| {
@@ -309,6 +318,9 @@ impl Files {
             V::own(DOC, doc(whole))
         };
         // (first the collection: a bucket with versions and no such collection means that it was lost, and then nothing is swept)
+        if self.find_one(BUCKETS, &doc(|o| o.doc(SETTING, &doc(|o| o.bool("$exists", true)))))?.is_some() {
+            self.versions_there()?;
+        }
         self.write(|o| {
             o.str("createIndexes", VERSIONS);
             o.raw(ARRAY, b"indexes", &V::array([index("place", "v", 1, true), index("newest", "o", -1, false)]).b);
