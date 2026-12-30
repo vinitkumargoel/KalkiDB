@@ -11,6 +11,7 @@ mod no;
 mod objects;
 mod sign;
 mod uploads;
+mod whole;
 mod xml;
 
 use crate::base::report;

@@ -7,6 +7,7 @@
 mod card;
 mod list;
 mod tend;
+pub mod uploads;
 
 pub use card::{Card, Piece};
 pub use list::{Listing, Wanted};
@@ -182,8 +183,8 @@ impl Files {
         self.let_go(was.as_ref());
         Ok(was)
     }
-    fn let_go(&self, card: Option<&Card>) {
-        if let Some(c) = card {
+    fn let_go(&mut self, card: Option<&Card>) {
+        if let Some(c) = card.filter(|c| !self.in_parts(c)) {
             self.drop_blobs(&c.pieces.iter().map(|p| p.id).collect::<Vec<_>>());
         }
     }

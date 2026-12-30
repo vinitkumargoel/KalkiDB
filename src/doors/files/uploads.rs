@@ -1,0 +1,336 @@
+//! Uploads in parts that have not ended. Each part has a document that names its blob, and the end of the upload is one write: a card
+//! that names the blobs of all its parts. Nothing is copied.
+//!
+//! What can go wrong is a crash after that write, before the documents of the parts are gone: then a card and a part name the same
+//! blob. So a blob of a part goes only if the card of its key doesn't name it, and one of a card only if no part does (`in_parts`).
+use super::{Card, Files, OBJECTS, PARTS, Piece, UPLOADS, place};
+use crate::base::err::*;
+use crate::replication::files as others;
+use crate::storage::blobs::Id;
+use crate::types::bson::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+/// So many parts an upload can have, and the highest number of one.
+pub const MOST_PARTS: usize = 10_000;
+
+/// A part of an upload.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Part {
+    pub n: i32,
+    pub size: u64,
+    /// The MD5 of its content in hex.
+    pub etag: String,
+    /// As in a card.
+    pub sums: Vec<(String, String)>,
+    pub at: i64,
+    /// One blob, or none if the part is empty.
+    pub pieces: Vec<Piece>,
+}
+impl Part {
+    fn write(&self, upload: &Id) -> Vec<u8> {
+        // the fields that a card has too are written as it writes them
+        let as_card = Card { size: self.size, etag: self.etag.clone(), sums: self.sums.clone(), at: self.at, pieces: self.pieces.clone(), ..Card::default() }.write();
+        doc(|o| {
+            o.raw(OID, b"u", upload);
+            o.i32("n", self.n);
+            o.i64("z", self.size as i64);
+            iter(&as_card).filter(|e| matches!(e.key, b"e" | b"s" | b"at" | b"c")).for_each(|e| o.el(&e));
+        })
+    }
+    fn read(d: &[u8]) -> Option<Part> {
+        let pair = |e: El| {
+            let mut i = e.items().map(|x| x.as_str().unwrap_or("").to_string());
+            Some((i.next()?, i.next()?))
+        };
+        Some(Part {
+            n: opt_int(d, "n", 0) as i32,
+            size: opt_int(d, "z", -1).try_into().ok()?,
+            etag: opt_str(d, "e")?.into(),
+            sums: get(d, b"s").iter().flat_map(|l| l.items()).filter_map(pair).collect(),
+            at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
+            pieces: Card::pieces_of(d)?,
+        })
+    }
+}
+/// How an upload was begun.
+#[derive(Clone, Debug)]
+pub struct Upload {
+    pub id: Id,
+    /// What the file will be, still without content.
+    pub card: Card,
+    /// How the checksum of the whole is made: "crc32" and so on, and whether from the parts' checksums or as if it had come in one.
+    pub sum: Option<(String, bool)>,
+}
+impl Upload {
+    fn read(d: &[u8]) -> Option<Upload> {
+        // (what a card has and an upload doesn't)
+        let card = doc(|o| {
+            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full")).for_each(|e| o.el(&e));
+            o.i64("n", 0);
+            o.str("e", "");
+            o.raw(ARRAY, b"c", &V::array([]).b);
+        });
+        Some(Upload { id: get(d, b"_id").filter(|i| i.t == OID)?.v.try_into().ok()?, card: Card::read(&card)?, sum: opt_str(d, "x").map(|x| (x.into(), opt_bool(d, "full", false))) })
+    }
+}
+/// Where a list of uploads goes on. They are in the order of their keys, and those of one key in the order in which they began.
+#[derive(Clone, Debug)]
+pub enum From {
+    /// With this key, or the first one behind it.
+    Key(String),
+    /// After all uploads of this key.
+    Behind(String),
+    /// After this one of the key.
+    Upload(String, Id),
+}
+
+// ---- one at a time ----
+
+/// Uploads that something is done to now: how many parts are written, or -1 while one is ended. All of it happens on the primary, so
+/// this need not be known to others: a member that is primary no more can't write.
+static BUSY: Mutex<Option<HashMap<Id, i32>>> = Mutex::new(None);
+static FREE: Condvar = Condvar::new();
+
+/// While it lives, the upload isn't ended by others. `alone`: and no part of it is written.
+pub struct Held(Id);
+fn busy() -> MutexGuard<'static, Option<HashMap<Id, i32>>> {
+    BUSY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+pub fn hold(id: &Id, alone: bool) -> Held {
+    let mut b = busy();
+    loop {
+        let n = b.get_or_insert_default().entry(*id).or_insert(0);
+        if *n == 0 || *n > 0 && !alone {
+            *n = if alone { -1 } else { *n + 1 };
+            return Held(*id);
+        }
+        b = FREE.wait(b).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut b = busy();
+        let all = b.get_or_insert_default();
+        if let Some(n) = all.get_mut(&self.0) {
+            *n = if *n < 0 { 0 } else { *n - 1 };
+            if *n == 0 {
+                all.remove(&self.0);
+            }
+        }
+        drop(b);
+        FREE.notify_all();
+    }
+}
+
+// ---- their documents ----
+
+fn of(upload: &Id) -> Vec<u8> {
+    doc(|o| o.raw(OID, b"u", upload))
+}
+impl Files {
+    fn find(&mut self, coll: &str, filter: &[u8], sort: &[&str], most: usize) -> Res<Vec<Vec<u8>>> {
+        let r = self.ask(|o| {
+            o.str("find", coll);
+            o.doc("filter", filter);
+            o.doc("sort", &doc(|o| sort.iter().for_each(|k| o.i32(k, 1))));
+            o.i32("limit", most as i32);
+            o.i32("batchSize", most as i32);
+            o.bool("singleBatch", true);
+        })?;
+        Ok(get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).map(|d| d.v.to_vec()).collect())
+    }
+    fn delete(&mut self, coll: &str, filter: &[u8]) -> Res<()> {
+        let all = doc(|o| {
+            o.doc("q", filter);
+            o.i32("limit", 0);
+        });
+        self.write(|o| {
+            o.str("delete", coll);
+            o.raw(ARRAY, b"deletes", &V::array([V::own(DOC, all)]).b);
+        })
+        .map(|_| ())
+    }
+    /// Begins an upload of the file that this card says, and gives its id. `sum`: see [Upload].
+    pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>) -> Res<Id> {
+        let id = new_oid();
+        let card = card.write();
+        let new = doc(|o| {
+            o.raw(OID, b"_id", &id);
+            iter(&card).filter(|e| !matches!(e.key, b"n" | b"e" | b"s" | b"c")).for_each(|e| o.el(&e));
+            if let Some((name, full)) = sum {
+                o.str("x", name);
+                o.bool("full", full);
+            }
+        });
+        self.write(|o| {
+            o.str("insert", UPLOADS);
+            o.raw(ARRAY, b"documents", &V::array([V::own(DOC, new)]).b);
+        })?;
+        Ok(id)
+    }
+    /// The upload with this id, if it is one of this key and has not ended.
+    pub fn upload(&mut self, bucket: &str, key: &str, id: &Id) -> Res<Option<Upload>> {
+        let d = self.find_one(
+            UPLOADS,
+            &doc(|o| {
+                o.raw(OID, b"_id", id);
+                o.str("b", bucket);
+                o.str("k", key);
+            }),
+        )?;
+        d.map(|d| Upload::read(&d).ok_or_else(|| fault(BAD_VALUE, "the document of this upload can't be read"))).transpose()
+    }
+    /// Uploads of a bucket that have not ended.
+    pub fn uploads(&mut self, bucket: &str, from: &From, most: usize) -> Res<Vec<Upload>> {
+        let than = |o: &mut Vec<u8>, k: &str, how: &str| o.doc("k", &doc(|o| o.str(how, k)));
+        let filter = doc(|o| {
+            o.str("b", bucket);
+            match from {
+                From::Key(k) => than(o, k, "$gte"),
+                From::Behind(k) => than(o, k, "$gt"),
+                From::Upload(k, id) => {
+                    let same = doc(|o| {
+                        o.str("k", k);
+                        o.doc("_id", &doc(|o| o.raw(OID, b"$gt", id)));
+                    });
+                    o.raw(ARRAY, b"$or", &V::array([V::own(DOC, same), V::own(DOC, doc(|o| than(o, k, "$gt")))]).b);
+                }
+            }
+        });
+        Ok(self.find(UPLOADS, &filter, &["k", "_id"], most)?.iter().filter_map(|d| Upload::read(d)).collect())
+    }
+    /// Parts of an upload with higher numbers than `after`, by number.
+    pub fn parts(&mut self, upload: &Id, after: i32, most: usize) -> Res<Vec<Part>> {
+        let filter = doc(|o| {
+            o.raw(OID, b"u", upload);
+            o.doc("n", &doc(|o| o.i32("$gt", after)));
+        });
+        let all = self.find(PARTS, &filter, &["n"], most)?;
+        all.iter().map(|d| Part::read(d).ok_or_else(|| fault(BAD_VALUE, "the document of a part can't be read"))).collect()
+    }
+    /// Puts a part, whose blob is whole, in the place of the one that had its number. False: there is no such upload (any more), and the
+    /// blob has gone.
+    pub fn put_part(&mut self, bucket: &str, key: &str, upload: &Id, part: &Part) -> Res<bool> {
+        let ids: Vec<Id> = part.pieces.iter().map(|p| p.id).collect();
+        others::spread(&self.srv, &ids)?;
+        let _held = hold(upload, false);
+        if self.upload(bucket, key, upload)?.is_none() {
+            self.drop_blobs(&ids);
+            return Ok(false);
+        }
+        let new = part.write(upload);
+        let mut tries = 0;
+        let r = loop {
+            let r = self.write(|o| {
+                o.str("findAndModify", PARTS);
+                o.doc(
+                    "query",
+                    &doc(|o| {
+                        o.raw(OID, b"u", upload);
+                        o.i32("n", part.n);
+                    }),
+                );
+                o.doc("update", &new);
+                o.bool("upsert", true);
+            });
+            tries += 1;
+            match r {
+                // (the same part has come twice at once: now there is one to replace)
+                Err(e) if e.code == DUP && tries < 5 => continue,
+                r => break r?,
+            }
+        };
+        if let Some(old) = get(&r, b"value").filter(|v| v.t == DOC).and_then(|v| Part::read(v.v)) {
+            self.drop_parts(bucket, key, &[old]);
+        }
+        Ok(true)
+    }
+    /// Is the content of these parts here, or can it be fetched?
+    pub fn has_all(&self, parts: &[&Part]) -> bool {
+        parts.iter().flat_map(|p| &p.pieces).all(|p| self.blobs().len(&p.id).is_some() || others::fetch(&self.srv, &p.id))
+    }
+    /// Stores the card of a new file. False: the key has one already, and nothing was done.
+    pub fn put_new(&mut self, card: &Card) -> Res<bool> {
+        others::spread(&self.srv, &card.pieces.iter().map(|p| p.id).collect::<Vec<_>>())?;
+        match self.write(|o| {
+            o.str("insert", OBJECTS);
+            o.raw(ARRAY, b"documents", &V::array([V::own(DOC, card.write())]).b);
+        }) {
+            Err(e) if e.code == DUP => Ok(false),
+            r => r.map(|_| true),
+        }
+    }
+    /// Forgets an upload, of which these are all parts, and lets go of what the file of its key doesn't need. Whoever calls this holds it
+    /// alone.
+    pub fn end_upload(&mut self, bucket: &str, key: &str, upload: &Id, parts: &[Part]) -> Res<()> {
+        // (the upload last: after a crash in between, whoever ends it once more finds what is left)
+        self.delete(PARTS, &of(upload))?;
+        self.delete(UPLOADS, &doc(|o| o.raw(OID, b"_id", upload)))?;
+        self.drop_parts(bucket, key, parts);
+        Ok(())
+    }
+    /// Gives an upload up. False: there is none.
+    pub fn abort_upload(&mut self, bucket: &str, key: &str, upload: &Id) -> Res<bool> {
+        let _held = hold(upload, true);
+        if self.upload(bucket, key, upload)?.is_none() {
+            return Ok(false);
+        }
+        let parts = self.parts(upload, 0, MOST_PARTS)?;
+        self.end_upload(bucket, key, upload, &parts)?;
+        Ok(true)
+    }
+    /// Lets the blobs of parts go whose documents are gone, but for those that the card names. (If that can't be read they stay, for the
+    /// sweep to find.)
+    fn drop_parts(&mut self, bucket: &str, key: &str, parts: &[Part]) {
+        let Ok(card) = self.card(bucket, key) else { return };
+        let named: HashSet<Id> = card.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
+        let ids: Vec<Id> = parts.iter().flat_map(|p| &p.pieces).map(|p| p.id).filter(|i| !named.contains(i)).collect();
+        self.drop_blobs(&ids);
+    }
+    /// May parts of an upload still name blobs of this card, which has just gone? Then they have to stay: the upload could end once more.
+    pub(super) fn in_parts(&mut self, card: &Card) -> bool {
+        if !card.etag.contains('-') {
+            return false; // it has not come in parts
+        }
+        let ids: HashSet<Id> = card.pieces.iter().map(|p| p.id).collect();
+        let mut look = || -> Res<bool> {
+            for u in self.find(UPLOADS, &place(&card.bucket, &card.key), &["_id"], 1000)? {
+                let Some(id) = get(&u, b"_id").and_then(|i| i.v.try_into().ok()) else { return Ok(true) };
+                if self.parts(&id, 0, MOST_PARTS)?.iter().flat_map(|p| &p.pieces).any(|p| ids.contains(&p.id)) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        look().unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::*};
+    #[test]
+    fn a_part_comes_back() {
+        let p = Part { n: 10_000, size: 7, etag: "ab".into(), sums: vec![("crc32".into(), "AA==".into())], at: 5, pieces: vec![Piece { id: [3; 12], len: 7 }] };
+        assert_eq!(Part::read(&p.write(&[1; 12])), Some(p));
+        assert_eq!(Part::read(EMPTY), None);
+    }
+    #[test]
+    fn who_ends_an_upload_is_alone() {
+        let (id, ended) = ([9; 12], AtomicBool::new(false));
+        let parts = (hold(&id, false), hold(&id, false));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _alone = hold(&id, true);
+                ended.store(true, SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!ended.load(SeqCst));
+            drop(hold(&[8; 12], true)); // another one
+            drop(parts);
+        });
+        assert!(ended.load(SeqCst) && !busy().as_ref().unwrap().contains_key(&id));
+    }
+}
