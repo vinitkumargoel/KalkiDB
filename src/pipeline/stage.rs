@@ -38,6 +38,14 @@ pub trait Step: Any + Send + Sync {
     fn bind(&mut self, _vars: &[(String, V<'static>)]) {}
     /// Takes a document. False: no more are wanted.
     fn each(&mut self, doc: &[u8], mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool>;
+    /// Does it hold the documents it is given, and can write them to disk? See `spool`.
+    fn spills(&self) -> bool {
+        false
+    }
+    /// Such a stage: is it time to do that?
+    fn full(&self, _mem: &mut Mem) -> bool {
+        false
+    }
     /// Lets go of what only the batch needed that has just ended.
     fn rest(&self) {}
     /// Gives out what is left at the end of the input.

@@ -4,7 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::aggregate::may_modify;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::writes::{modification, no_expr, put, refused, series, tweak, upsert, writable};
+use crate::commands::cmd::writes::{changed_by, modification, no_expr, put, refused, series, tweak, upsert, writable};
 use crate::engine::exec::{self, Query, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
@@ -38,9 +38,6 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(b, "sort")))?;
     natural(&sort, b)?;
     let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };
-    if cx.srv.db.log.replicated() {
-        oplog::by(u.as_ref());
-    }
     if cx.held.is_some() {
         if let Some(was) = cx.done(0) {
             return modified_before(cx, was, up, new, o);
@@ -89,7 +86,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     }
                     o.truncate(at);
                 }
-                let (doc, wrote) = u.apply(old, &q.filter, false).map_err(|e| refused(e, by.0))?;
+                let (doc, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;

@@ -172,6 +172,7 @@ fn read_concat(op: &'static Op, e: &El) -> Res<Ex> {
     Ok(Call::new(op, args).fold())
 }
 fn concat<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
+    let begin = o.len();
     for x in &f.args {
         if let Ex::Call(f) = x
             && let Run::Text(w) = f.op.run
@@ -190,7 +191,7 @@ fn concat<'a>(f: &'a Call, c: &Ctx<'a>, o: &mut Vec<u8>) -> Res<bool> {
             work::spend(v.b.len() / 16 + 1)?;
             o.extend_from_slice(v.el().str_bytes());
         }
-        work::room(o.len())?;
+        work::room(o.len() - begin)?;
     }
     Ok(true)
 }

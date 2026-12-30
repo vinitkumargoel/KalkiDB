@@ -31,7 +31,7 @@ pub(super) struct Out {
     pub(super) buf: Vec<u8>,
     pub(super) n: usize,
     pub(super) mem: Mem,
-    /// A $group has to write to disk, which it can't as long as a lock is held.
+    /// A stage has to write to disk, which it can't as long as a lock is held.
     pub(super) full: bool,
     /// Is what `$meta` knows of each document to follow it?
     pub(super) meta: bool,
@@ -80,13 +80,14 @@ impl Pipe {
         }
         Pipe { ops, ..Default::default() }
     }
-    /// The command may write to disk: its sorts and groups do that when they hold more than their share.
+    /// The command may write to disk: the stages that can do that when they hold more than their share.
     pub(super) fn may_spill(&mut self) {
         for o in &mut self.ops {
             match (&o.s, &mut o.w) {
                 // a single group would have to be read back whole
                 (Stage::Group(Key::Ex(Ex::Const(_)), _), _) => {}
                 (_, Work::Sort(_) | Work::Groups(_)) => o.mem.share(),
+                (Stage::Step(s), _) if s.spills() => o.mem.share(),
                 (_, Work::Facet(p)) => p.iter_mut().for_each(Pipe::may_spill),
                 _ => {}
             }
@@ -203,7 +204,11 @@ pub(super) fn feed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<E
         }
         (Stage::Sort(by), Work::Sort(s)) => s.take(by, doc, mem, env),
         (Stage::Unwind(u), w) => u.each(if let Work::Few(few) = w { Some(few) } else { None }, doc, buf, |d| feed(rest, d, out, env)),
-        (Stage::Step(s), _) => s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env),
+        (Stage::Step(s), _) => {
+            let more = s.each(doc, mem, &mut |d, env| feed(rest, d, out, env), env)?;
+            out.full |= env.is_none() && s.spills() && s.full(mem);
+            Ok(more)
+        }
         (Stage::Lookup(l), Work::Join(j)) if matches!(rest.first(), Some(Op { s: Stage::Unwind(Unwind { path, index: None, .. }), .. }) if *path == l.to) => {
             // one after another, for the array would only be taken apart again
             l.each(j, doc, buf, mem, env, |d, env| feed(rest, d, out, env))
@@ -319,7 +324,10 @@ impl Op {
                 sink(buf, env)?;
             }
             (Stage::Group(_, accs), Work::Groups(g)) => group::give(accs, g, buf, &mut self.mem, sink, env)?,
-            (Stage::Sort(_), Work::Sort(s)) => s.give(&mut self.mem, sink, env)?,
+            (Stage::Sort(_), Work::Sort(s)) => {
+                env.iter_mut().for_each(|e| e.run.count.sorts += 1);
+                s.give(&mut self.mem, sink, env)?;
+            }
             (Stage::Facet(names), Work::Facet(p)) => facet::give(names, p, buf, sink, env)?,
             _ => {}
         }

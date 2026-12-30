@@ -178,7 +178,7 @@ fn concat<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
             return err(28664, format!("$concatArrays only supports arrays, not {}", type_name(v.t)));
         }
         work::spend(4 + v.b.len() / 16)?;
-        work::room(o.bytes().len() + v.b.len())?;
+        work::large(o.bytes().len() + v.b.len())?;
         o.bytes().reserve(v.b.len() + 8);
         iter(&v.b).for_each(|x| o.push(x.t, x.v));
     }

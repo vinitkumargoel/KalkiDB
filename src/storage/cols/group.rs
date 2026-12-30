@@ -109,6 +109,11 @@ impl<'a> Field<'a> {
         let o = d.order();
         (!matters || !o.equals).then_some(o)
     }
+    /// The numbers of its values, and what puts these in the order of a sort. None: it has some that come before null, or arrays.
+    pub fn sorted(&self) -> Option<(&'a [u16], Arc<Order>)> {
+        let Body::Dict(d) = &self.0.body else { return None };
+        Some((&d.codes[..], d.order())).filter(|x| !x.1.odd)
+    }
     /// What tells a row's number from others.
     pub fn bits(&self, i: usize) -> (u64, u8) {
         if let Body::Num(n) = &self.0.body { (n.vals[i], n.tag(i)) } else { (0, 0) }

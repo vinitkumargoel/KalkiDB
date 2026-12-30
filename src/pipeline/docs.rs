@@ -1,7 +1,7 @@
 //! Documents on their way through a pipeline.
 use crate::base::err::*;
 use crate::language::sort_key::sort_key;
-use crate::language::{meta, query::Path};
+use crate::language::query::Path;
 use crate::types::bson::*;
 
 /// Looks at a document that leaves the pipeline.
@@ -47,10 +47,4 @@ pub(super) fn cut(doc: &[u8], names: &[String], path: &Path, o: &mut Vec<u8>) {
     let a = o.begin();
     iter(doc).filter(|e| names.iter().any(|n| n.as_bytes() == e.key) || path.s.as_bytes().starts_with(e.key)).for_each(|e| o.raw(e.t, e.key, e.v));
     o.end(a);
-}
-/// A copy of a document, with what is known of it.
-pub(super) fn held(doc: &[u8]) -> Vec<u8> {
-    let mut o = doc.to_vec();
-    meta::keep(&mut o);
-    o
 }

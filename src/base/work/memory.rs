@@ -45,7 +45,7 @@ pub fn bulky() -> Res<()> {
 pub fn handed() -> Option<Bulky> {
     MINE.take()
 }
-/// Largest value an expression may make on its way to a result.
+/// Largest text an expression may make on its way to a result.
 pub const MAX_VALUE: usize = 64 << 20;
 /// What one stage of a pipeline may hold.
 const MAX_STAGE: usize = 512 << 20;
@@ -94,6 +94,26 @@ pub fn keep(n: usize) {
 }
 pub fn room(n: usize) -> Res<()> {
     if n > MAX_VALUE { err(13548, format!("BufBuilder attempted to grow() to {n} bytes, past the 64MB limit.")) } else { Ok(()) }
+}
+/// May a document or an array have n bytes inside a pipeline? Only what leaves it has the limit of a document. Until then the memory
+/// decides, as for all else that a stage holds. To be asked while it grows.
+#[inline]
+pub fn large(n: usize) -> Res<()> {
+    if n > MAX_VALUE { very_large(n) } else { Ok(()) }
+}
+#[cold]
+fn very_large(n: usize) -> Res<()> {
+    /// So much may come between two looks at the memory.
+    const STEP: usize = 4 << 20;
+    thread_local! {
+        static LOOKED: Cell<usize> = const { Cell::new(0) };
+    }
+    holds(n)?;
+    if n.abs_diff(LOOKED.get()) >= STEP {
+        LOOKED.set(n);
+        fits(2 * STEP)?;
+    }
+    Ok(())
 }
 /// May one stage hold this much?
 pub fn holds(n: usize) -> Res<()> {

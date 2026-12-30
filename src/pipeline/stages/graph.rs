@@ -100,7 +100,7 @@ impl Graph {
             }
         }
         work::spend(doc.len() / 64 + 4)?;
-        work::room(w.found.len())?;
+        work::large(w.found.len())?;
         if level < self.max {
             values(&El { t: DOC, key: b"", v: doc }, &self.out.segs, &mut |x| w.look_for(x));
         }

@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::storage::log::{DEL, Log, NOTE, Rec};
 use crate::storage::store::Coll;
 use crate::language::query::Path;
-use crate::language::update::{Adds, Touched, Update, seg_cmp};
+use crate::language::update::{Update, told::{Told, diff}};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -72,13 +72,12 @@ struct Note {
     stmt: Option<i32>,
     /// Set with stmt when the record itself must tell a retry apart: UPSERT or MODIFY.
     marks: u32,
-    replacement: bool,
+    /// What the update says it did, for the next change only.
+    told: Told,
     /// The change came as a difference and stays one, however large it is.
     given: bool,
     /// The newest record gives a whole document.
     whole: bool,
-    /// The paths an update by operators writes to.
-    touched: Vec<Touched>,
     hidden: bool,
     update: bool,
     diff: Vec<u8>,
@@ -115,9 +114,9 @@ pub fn last() -> (u64, u32) {
 pub fn marks(marks: u32) -> u32 {
     NOW.with_borrow_mut(|n| std::mem::replace(&mut n.marks, marks))
 }
-/// The next changes come from this update.
-pub fn by(u: Option<&Update>) {
-    NOW.with_borrow_mut(|n| (n.replacement, n.touched) = (matches!(u, Some(Update::Replace(..))), u.map_or(vec![], Update::touched)));
+/// The next change is the one of which this was told.
+pub fn told(t: Told) {
+    NOW.with_borrow_mut(|n| n.told = t);
 }
 /// The next changes come from differences, as applyOps gets them.
 pub fn given(yes: bool) {
@@ -156,16 +155,21 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
         n.before.clear();
         n.images = images;
         n.update = old.is_some() && new.is_some();
-        n.whole = n.replacement;
-        if let (Some(a), Some(b), false) = (old, new, n.replacement) {
-            let on: Vec<&Touched> = n.touched.iter().collect();
-            diff(a, b, (!on.is_empty()).then_some((&on[..], 0)), &mut n.diff);
-            // a pipeline that gives the same document again counts as one that takes its _id away
-            let size = if a == b { 19 } else { n.diff.len() };
-            if on.is_empty() && !n.given && size + 15 >= b.len() {
-                // a pipeline's change that takes more room than the document, by MongoDB's count
-                n.whole = true;
-                n.diff.clear();
+        n.whole = false;
+        let told = std::mem::take(&mut n.told);
+        if let (Some(a), Some(b)) = (old, new) {
+            let told = match told {
+                Told::Unsaid if n.given => {
+                    diff(a, b, &mut n.diff);
+                    Told::Unsaid
+                }
+                Told::Unsaid => Told::pipeline(a, b),
+                t => t,
+            };
+            match told {
+                Told::Whole => n.whole = true,
+                Told::Diff(b) => n.diff = b,
+                Told::Unsaid => {}
             }
         }
         if let Some(a) = old.filter(|_| images || n.marks & MODIFY != 0) {
@@ -173,23 +177,28 @@ pub fn describe(c: &Coll, old: Option<&[u8]>, new: Option<&[u8]>, images: bool) 
         }
     });
 }
-/// describe() for a few fields of a large document, without a look at the rest of it. False: something else is to be said, too.
-pub fn describe_few(c: &Coll, old: &[u8], u: &Update) -> bool {
-    if NOW.with_borrow(|n| n.replacement || n.hidden || n.sharded.is_some() || n.marks & MODIFY != 0) || c.images() {
+/// describe() for an update of a few fields of a large document, those that `paths` lead to, without a look at the rest of it. False: something else is to be said, too.
+pub fn describe_few(c: &Coll, old: &[u8], u: &Update, paths: &[&[Box<[u8]>]]) -> bool {
+    if NOW.with_borrow(|n| n.hidden || n.sharded.is_some() || n.marks & MODIFY != 0) || c.images() {
         return false;
     }
-    let touched = u.touched();
-    let was = doc(|o| iter(old).filter(|e| e.key == b"_id" || touched.iter().any(|t| *t.0[0] == *e.key)).for_each(|e| o.el(&e)));
-    let Ok((new, _)) = u.apply(&was, &crate::language::query::M::True, false) else { return false };
+    let few = |d: &[u8]| {
+        let x = u.change(d, &crate::language::query::M::True, true).ok()?;
+        told(x.told);
+        Some(x.doc)
+    };
+    let was = doc(|o| iter(old).filter(|e| e.key == b"_id" || paths.iter().any(|p| *p[0] == *e.key)).for_each(|e| o.el(&e)));
     if cfg!(feature = "tiny-segments") {
         // for tests: a look at all of it says the same
-        let whole = u.apply(old, &crate::language::query::M::True, false).ok().map(|n| n.0);
+        let whole = few(old);
         describe(c, Some(old), whole.as_deref(), false);
         let all = NOW.with_borrow(|n| n.diff.clone());
+        let Some(new) = few(&was) else { return false };
         describe(c, Some(&was), Some(&new), false);
         NOW.with_borrow(|n| assert_eq!(n.diff, all, "{:?}", crate::types::show::json(&El { t: DOC, key: b"", v: &was })));
         return brief();
     }
+    let Some(new) = few(&was) else { return false };
     describe(c, Some(&was), Some(&new), false);
     brief()
 }
@@ -285,158 +294,6 @@ pub fn parts(flags: u32, mut p: &[u8]) -> Parts<'_> {
     o.before = doc(BEFORE);
     o.key = doc(KEYED);
     o
-}
-
-// ---- what an update changed ----
-
-/// Which of the paths written to lead through here, and how deep this is. None: compare everything.
-type On<'a> = Option<(&'a [&'a Touched], usize)>;
-/// What an update did to one field that is not as before.
-enum How {
-    /// It gave a new value.
-    Whole,
-    /// It changed something inside.
-    Inside(Vec<u8>),
-}
-fn how(w: &El, n: &El, on: On) -> How {
-    if w.t != n.t || !matches!(n.t, DOC | ARRAY) {
-        return How::Whole;
-    }
-    let mut b = vec![];
-    let Some((list, d)) = on else {
-        if n.t == DOC {
-            diff(w.v, n.v, None, &mut b)
-        } else {
-            diff_array(w.v, n.v, None, &mut b)
-        }
-        return if b.len() < n.v.len() { How::Inside(b) } else { How::Whole };
-    };
-    let part: Vec<&Touched> = list.iter().filter(|t| t.0.get(d).is_some_and(|s| **s == *n.key || s.first() == Some(&b'$') && n.key.iter().all(u8::is_ascii_digit))).copied().collect();
-    if let Some(t) = part.iter().find(|t| t.0.len() == d + 1) {
-        // elements added at the end are told one by one, but not when $push adds the first ones, or was told this very place
-        let end = match t.1 {
-            Adds::No => false,
-            Adds::Set => true,
-            Adds::Push(at) => !is_empty(w.v) && at.is_none_or(|p| p > iter(w.v).count() as i64),
-        };
-        let grown = end && n.t == ARRAY && n.v[4..].starts_with(&w.v[4..w.v.len() - 1]);
-        if !grown {
-            return How::Whole;
-        }
-        diff_array(w.v, n.v, None, &mut b);
-        return How::Inside(b);
-    }
-    // several elements that one path changed are told as the whole array
-    if n.t == ARRAY && part.iter().any(|t| t.0[d + 1].starts_with(b"$")) && iter(w.v).zip(iter(n.v)).filter(|(a, b)| a.t != b.t || a.v != b.v).nth(1).is_some() {
-        return How::Whole;
-    }
-    if n.t == DOC {
-        diff(w.v, n.v, Some((&part, d + 1)), &mut b)
-    } else {
-        diff_array(w.v, n.v, Some((&part, d + 1)), &mut b)
-    }
-    How::Inside(b)
-}
-/// The difference between two versions of a document in the oplog's own form: d (removed), u (changed), i (new) and s<field>
-/// for a difference inside a field.
-pub fn diff(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
-    let (mut gone, mut changed, mut made, mut inner) = (vec![], vec![], vec![], vec![]);
-    if on.is_none() {
-        // as MongoDB does it: a field that isn't where it was, compared with its neighbours, counts as removed and made again
-        let mut news = iter(new).peekable();
-        let mut rest = vec![];
-        for w in iter(old) {
-            if news.peek().is_none() {
-                rest.push(w);
-                continue;
-            }
-            match news.next_if(|n| n.key == w.key) {
-                Some(n) if w.t == n.t && w.v == n.v => {}
-                Some(n) => match how(&w, &n, on) {
-                    How::Inside(b) => inner.push((n.key, b)),
-                    How::Whole => changed.push(n),
-                },
-                None => gone.push(w),
-            }
-        }
-        made.extend(news);
-        // what is missing behind the last field that stayed comes first, and the others by name
-        gone.sort_by(|a, b| a.key.cmp(b.key));
-        rest.append(&mut gone);
-        gone = rest;
-        if !gone.is_empty() {
-            let back: std::collections::HashSet<&[u8]> = made.iter().map(|n| n.key).collect();
-            gone.retain(|w| !back.contains(w.key));
-        }
-        return put(gone, changed, made, inner, o);
-    }
-    // both versions mostly have the same fields in the same order
-    let mut olds = iter(old);
-    let mut ahead: Vec<El> = vec![];
-    for n in iter(new) {
-        let was = match ahead.iter().position(|e| e.key == n.key) {
-            Some(i) => Some(ahead.swap_remove(i)),
-            None => loop {
-                match olds.next() {
-                    Some(e) if e.key == n.key => break Some(e),
-                    Some(e) => ahead.push(e),
-                    None => break None,
-                }
-            },
-        };
-        match was {
-            None => made.push(n),
-            Some(w) if w.t == n.t && w.v == n.v => {}
-            Some(w) => match how(&w, &n, on) {
-                How::Inside(b) => inner.push((n.key, b)),
-                How::Whole => changed.push(n),
-            },
-        }
-    }
-    // operators go through their paths in order
-    inner.sort_by(|a, b| seg_cmp(a.0, b.0));
-    changed.sort_by(|a, b| seg_cmp(a.key, b.key));
-    gone.extend(ahead);
-    gone.extend(olds);
-    gone.sort_by(|a, b| seg_cmp(a.key, b.key));
-    put(gone, changed, made, inner, o)
-}
-fn put(gone: Vec<El>, changed: Vec<El>, made: Vec<El>, inner: Vec<(&[u8], Vec<u8>)>, o: &mut Vec<u8>) {
-    let d = o.begin();
-    if !gone.is_empty() {
-        let x = o.begin_el(DOC, b"d");
-        gone.iter().for_each(|e| o.raw(BOOL, e.key, &[0]));
-        o.end(x);
-    }
-    for (k, list) in [("u", changed), ("i", made)] {
-        if !list.is_empty() {
-            let x = o.begin_el(DOC, k.as_bytes());
-            list.iter().for_each(|e| o.el(e));
-            o.end(x);
-        }
-    }
-    inner.iter().for_each(|(k, b)| o.raw(DOC, &[b"s", *k].concat(), b));
-    o.end(d);
-}
-/// The same for arrays: a: true, l (new length, when shorter), u<index> and s<index>.
-fn diff_array(old: &[u8], new: &[u8], on: On, o: &mut Vec<u8>) {
-    let d = o.begin();
-    o.bool("a", true);
-    let n = iter(new).count();
-    if n < iter(old).count() {
-        o.i32("l", n as i32);
-    }
-    let mut olds = iter(old);
-    let written = |i: usize| on.is_none_or(|(list, d)| list.iter().any(|t| t.0.get(d).is_none_or(|s| *s.as_ref() == *idx(i) || s.first() == Some(&b'$'))));
-    for (i, e) in iter(new).enumerate() {
-        match olds.next() {
-            Some(w) if w.t == e.t && w.v == e.v => {}
-            Some(w) if let How::Inside(b) = how(&w, &e, on) => o.raw(DOC, &[b"s", &idx(i)[..]].concat(), &b),
-            None if e.t == NULL && !written(i) => {} // filled up to the place that was written
-            _ => o.raw(e.t, &[b"u", &idx(i)[..]].concat(), e.v),
-        }
-    }
-    o.end(d);
 }
 
 // ---- changes to the catalog ----
