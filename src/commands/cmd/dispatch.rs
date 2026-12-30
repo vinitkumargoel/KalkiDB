@@ -205,7 +205,7 @@ pub(super) struct Turn<'a> {
     /// How far that log went.
     pub(super) wrote: u64,
     /// How many changes in it are this thread's.
-    changes: u32,
+    pub(super) changes: u32,
     /// This server's data has been given up: nothing more is written.
     pub(super) gone: bool,
     halt: Halt,

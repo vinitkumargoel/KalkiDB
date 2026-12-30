@@ -56,7 +56,7 @@ impl Task<'_> {
             _ => String::new(),
         };
         if found.is_empty() {
-            return bad("error processing query: planner returned error :: caused by :: hint provided does not correspond to an existing index");
+            return bad("error enumerating plans for query: planner returned error :: caused by :: hint provided does not correspond to an existing index");
         }
         Ok(Hint::Index(found))
     }

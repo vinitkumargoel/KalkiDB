@@ -4,6 +4,7 @@ use crate::base::err::*;
 use crate::language::query::Cmp;
 use crate::regexes::Regex;
 use crate::types::bson::*;
+use crate::types::dec::Dec;
 use crate::types::show;
 
 /// Refuses names that no field can have.
@@ -151,11 +152,17 @@ fn names(e: &El) -> Vec<Box<[u8]>> {
     v
 }
 
+/// Does `type` or `bsonType` name one type? "number" is one.
+fn single(e: &El) -> bool {
+    let mut names = e.items();
+    let first = names.next();
+    e.t == STR || first.is_some_and(|f| names.all(|n| n.v == f.v))
+}
 /// Reads a schema. `top`: it is for whole documents, where rules on other types are not even read.
 pub fn parse(d: &[u8], top: bool) -> Res<Schema> {
     let mut r = Reader { at: keywords(d)?, top, stated: None, rules: vec![] };
     let mut s = r.kinds()?;
-    r.stated = s.types.clone().filter(|_| r.key("encrypt").is_none());
+    r.stated = s.types.clone().filter(|_| r.key("type").or(r.key("bsonType")).is_some_and(|e| single(&e)));
     // in the order of KEYS, in which the first error counts
     if let Some(e) = r.key("encrypt") {
         r.add(!top, "encrypt", Rule::Encrypted(encryption(&e)?));
@@ -187,7 +194,8 @@ fn keywords(d: &[u8]) -> Res<Keywords<'_>> {
 struct Reader<'a> {
     at: Keywords<'a>,
     top: bool,
-    /// The types that the schema allows, if it says so.
+    /// The type that the schema allows, if it names just one. MongoDB leaves out the rules for other types only then: under a list of
+    /// types they stay, and are reported beside the wrong type.
     stated: Option<Vec<u8>>,
     rules: Vec<(&'static str, Rule)>,
 }
@@ -265,11 +273,20 @@ impl<'a> Reader<'a> {
             if !e.is_num() {
                 return wrong(&e, "must be a number");
             }
-            if e.as_f64() <= 0.0 {
+            // (as a double the largest decimals would be infinite, and the smallest zero)
+            let (none, endless, nan) = match e.t {
+                DEC => match Dec::read(e.v) {
+                    Dec::Nan => (false, false, true),
+                    Dec::Inf(neg) => (neg, true, false),
+                    Dec::Num { neg, coef, .. } => (neg || coef == 0, false, false),
+                },
+                _ => (e.as_f64() <= 0.0, e.as_f64().is_infinite(), e.as_f64().is_nan()),
+            };
+            if none {
                 return unfit(&e, "must have a positive value");
             }
-            if !self.top && !e.as_f64().is_finite() {
-                return bad(if e.as_f64().is_nan() { "divisor cannot be NaN" } else { "divisor cannot be infinite" });
+            if !self.top && (endless || nan) {
+                return bad(if nan { "divisor cannot be NaN" } else { "divisor cannot be infinite" });
             }
             self.add(self.on(NUM), "multipleOf", Rule::Multiple(V::new(e.t, e.v)));
         }
@@ -409,7 +426,8 @@ impl<'a> Reader<'a> {
             };
             v.push((x.key.into(), need));
         }
-        self.add(self.on_fields() && !v.is_empty(), "dependencies", Rule::Needs(v));
+        // stays whatever type the schema names
+        self.add(!v.is_empty(), "dependencies", Rule::Needs(v));
         Ok(())
     }
     /// The keywords for values of all types: other schemas, and lists of values.

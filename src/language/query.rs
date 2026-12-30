@@ -289,9 +289,10 @@ impl P {
     }
 }
 /// Does a document meet each of these? Expressions come last, so that one that fails is only reported when the other parts leave it to
-/// decide.
-fn cheap_first<'a>(v: &'a [M], doc: &'a [u8]) -> impl Iterator<Item = Res<bool>> + 'a {
-    v.iter().filter(|m| !m.has_expr()).map(|m| Ok(m.matches(doc))).chain(v.iter().filter(|m| m.has_expr()).map(|m| m.check(doc)))
+/// decide. `written`: in the order in which they are written.
+fn each<'a>(v: &'a [M], doc: &'a [u8], written: bool) -> impl Iterator<Item = Res<bool>> + 'a {
+    let first = v.iter().filter(move |m| written || !m.has_expr()).map(move |m| if written { m.check_by(doc, true) } else { Ok(m.matches(doc)) });
+    first.chain(v.iter().filter(move |m| !written && m.has_expr()).map(|m| m.check(doc)))
 }
 /// A filter for one value of one field, the kind that is worth a shortcut in long scans: a number, string, id or date.
 #[derive(Clone, Copy)]
@@ -364,11 +365,18 @@ impl M {
     }
     /// Runs $expr parts once so that a failing expression is reported instead of read as "no match".
     pub fn check(&self, doc: &[u8]) -> Res<bool> {
+        self.check_by(doc, false)
+    }
+    /// The same for a validator, which MongoDB does not rearrange: the first part that decides or fails counts.
+    pub fn check_in_order(&self, doc: &[u8]) -> Res<bool> {
+        self.check_by(doc, true)
+    }
+    fn check_by(&self, doc: &[u8], written: bool) -> Res<bool> {
         match self {
             M::Expr(e) => e.eval(&expr::Ctx::new(doc)).map(|v| v.el().truthy()),
             M::Where(f) => f.test(doc),
             M::And(v) => {
-                for hit in cheap_first(v, doc) {
+                for hit in each(v, doc, written) {
                     if !hit? {
                         return Ok(false);
                     }
@@ -376,7 +384,7 @@ impl M {
                 Ok(true)
             }
             M::Or(v) => {
-                for hit in cheap_first(v, doc) {
+                for hit in each(v, doc, written) {
                     if hit? {
                         return Ok(true);
                     }
@@ -385,14 +393,14 @@ impl M {
             }
             M::Xor(v) => {
                 let mut one = false;
-                for hit in cheap_first(v, doc) {
+                for hit in each(v, doc, written) {
                     if hit? && std::mem::replace(&mut one, true) {
                         return Ok(false);
                     }
                 }
                 Ok(one)
             }
-            M::Not(m) => Ok(!m.check(doc)?),
+            M::Not(m) => Ok(!m.check_by(doc, written)?),
             m => Ok(m.matches(doc)),
         }
     }

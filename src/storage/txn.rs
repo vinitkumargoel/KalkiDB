@@ -110,6 +110,31 @@ pub struct Open {
     /// What it keeps for others until it ends: on a shard, the right to be where it wrote, which goes back when these are dropped.
     pub keeps: Vec<Box<dyn Any + Send>>,
 }
+/// What operators are told of an open transaction.
+#[derive(Clone, Copy)]
+pub struct About {
+    /// The level it asked for, "" for none, and the optime a snapshot reads at (0 for others).
+    pub level: &'static str,
+    pub at: u64,
+    /// How long its commands have run, without the one that runs since `turn`.
+    active: Duration,
+    turn: Instant,
+}
+impl About {
+    fn new(level: &str, snap: &Snap) -> About {
+        let level = ["local", "majority", "snapshot"].into_iter().find(|l| *l == level).unwrap_or("");
+        About { level, at: if level == "snapshot" { snap.ts } else { 0 }, active: Duration::ZERO, turn: Instant::now() }
+    }
+}
+/// An open transaction as operators see it.
+pub struct Told {
+    pub key: Key,
+    pub num: i64,
+    pub busy: bool,
+    pub open: Duration,
+    pub active: Duration,
+    pub about: About,
+}
 pub struct State {
     pub num: i64,
     pub kind: Kind,
@@ -117,6 +142,8 @@ pub struct State {
     pub busy: bool,
     /// When its open transaction began.
     began: Option<Instant>,
+    /// What there is to tell of that transaction, even while a command has it.
+    about: About,
     /// Its transaction is to end as soon as the running command does.
     pub doomed: bool,
     pub used: Instant,
@@ -145,7 +172,7 @@ impl Sessions {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
     }
     pub fn get(&self, k: &Key) -> Shared {
-        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, doomed: false, used: Instant::now() }))).clone()
+        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about: About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() }, doomed: false, used: Instant::now() }))).clone()
     }
     /// Takes note of a write that another member made, or that the log holds from earlier.
     pub fn saw(&self, s: &Stamp, extras: &[u8]) {
@@ -362,11 +389,12 @@ impl Sessions {
         }
         o
     }
-    /// The transactions that wait for their next statement: session, number, and since when.
-    pub fn idle(&self) -> Vec<(Key, i64, Instant)> {
-        self.every().filter_map(|(k, s)| {
+    /// The open transactions, those that wait for their next statement as well as those that run one.
+    pub fn told(&self) -> Vec<Told> {
+        self.every().filter_map(|(key, s)| {
             let s = s.lock().unwrap();
-            Some((k, s.num, s.began.filter(|_| !s.busy)?))
+            let active = s.about.active + if s.busy { s.about.turn.elapsed() } else { Duration::ZERO };
+            Some(Told { key, num: s.num, busy: s.busy, open: s.began?.elapsed(), active, about: s.about })
         })
         .collect()
     }

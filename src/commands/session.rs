@@ -234,7 +234,9 @@ impl Concern {
         }
         let w = o.begin_el(DOC, b"writeConcern");
         self.put(o);
-        o.str("provenance", self.from);
+        if !self.from.is_empty() {
+            o.str("provenance", self.from);
+        }
         o.end(w);
         o.end(i);
         o.end(d);

@@ -322,6 +322,14 @@ pub struct View {
     /// The client asked for one moment and learns which it was.
     pub told: bool,
 }
+impl View {
+    /// Is what it sees of this collection just what there is now? Then all that knows the newest versions only, such as indexes and
+    /// columns, tells the truth about it too, for as long as this lock on `d` is held.
+    pub fn is_now(&self, c: &Coll, d: &Data) -> bool {
+        let own = self.txn.as_ref().and_then(|t| t.over(c.id)).is_some_and(|o| !o.docs.is_empty());
+        !own && d.extra.as_ref().is_none_or(|x| x.last() <= self.snap.ts)
+    }
+}
 /// The open changes of one transaction.
 pub struct Changes {
     _claims: crate::base::work::Claims,

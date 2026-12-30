@@ -162,12 +162,12 @@ fn wants(cu: &Cursor, (key, accs): (&Key, &[AccDef]), list: Option<&str>) -> Opt
     })
 }
 /// Can this cursor's documents be had from columns at all?
-fn able(cu: &Cursor, run: &Run) -> bool {
-    run.view.is_none() && !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter) && !cols::off()
+fn able(cu: &Cursor) -> bool {
+    !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter) && !cols::off()
 }
 /// See `by_columns`. With `then`, the groups are those of that $group.
 fn gathered(cu: &mut Cursor, of: (&Key, &[AccDef]), then: Option<(&Key, &[AccDef])>, list: Option<&str>, g: &mut Groups, mem: &mut Mem, env: &mut Env) -> Res<()> {
-    if !g.list.is_empty() || !able(cu, env.run) {
+    if !g.list.is_empty() || !able(cu) {
         return Ok(());
     }
     let Some(mut w) = wants(cu, of, list).filter(|w| !w.names.is_empty()) else { return Ok(()) };
@@ -220,7 +220,8 @@ fn read(cu: &mut Cursor, w: Wants, t: &mut dyn Takes, env: &mut Env) -> Res<Opti
         // the usual way finds the error that comes first, if it was one
         _ => {
             (env.run.count.docs, env.run.count.keys) = (docs, keys);
-            if t.rows() > 0 {
+            // (in a snapshot it may be that others have written meanwhile, which says nothing about the next time)
+            if t.rows() > 0 && env.run.view.is_none() {
                 cu.c.look()?.cols.vain.add(query(cu));
             }
             Ok(Some(false))

@@ -2,6 +2,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
+use crate::base::hash::uuid_text;
 use crate::engine::exec::check_live;
 use crate::types::collation;
 use crate::types::show::json;
@@ -12,7 +13,7 @@ use crate::storage::spec::{self, in_spec};
 use crate::storage::store::{Coll, id_key, is_id_key};
 use std::sync::Arc;
 use super::collections::need_coll;
-use super::index_rules::{compare, fresh, late, series_index, unbuilt, well_formed};
+use super::index_rules::{compare, fresh, late, series_index, well_formed};
 
 /// Checks how many members have to be ready before an index build ends.
 fn quorum(cx: &Cx, q: &El) -> Res<()> {
@@ -199,8 +200,14 @@ fn build_each(cx: &mut Cx, c: &Arc<Coll>, new: Vec<Def>, built: &mut Vec<String>
             return err(CANNOT_CREATE_INDEX, format!("add index fails, too many indexes for {} key:{}", c.ns, json(&El { t: DOC, key: b"", v: &def.key_doc })));
         }
         let name = def.name.clone();
-        let done = c.build_index(&cx.srv.db.log, def, compare, &mut || cx.run.tick(0));
-        if done.map_err(|e| if e.code == DUP { unbuilt(Some(c), e) } else { e })? {
+        // (a build that is stopped, or never begins, has not failed for what is in the collection)
+        let mut stopped = false;
+        let made = c.build_index(&cx.srv.db.log, def, compare, &mut || cx.run.tick(0).inspect_err(|_| stopped = true)).map_err(|e| match e.code {
+            INDEX_OPTIONS_CONFLICT | INDEX_KEY_SPECS_CONFLICT | OUT_OF_DISK_SPACE | MOVED => e,
+            _ if stopped => e,
+            _ => e.inside(&format!("Index build failed: {}: Collection {} ( {} )", uuid_text(&new_uuid()), c.ns, uuid_text(&c.uuid))),
+        })?;
+        if made {
             built.push(name);
         }
     }

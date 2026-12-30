@@ -63,6 +63,9 @@ pub fn evaluated<'a>(e: &'a Ex, what: &str, doc: &'a [u8]) -> Res<V<'a>> {
 }
 /// Shows the fields that the expression reads of the document.
 fn not_root<T>(v: &V, what: &str, e: &Ex, doc: &[u8]) -> Res<T> {
+    if what.is_empty() {
+        return err(8105800, "Expression in $replaceRoot/$replaceWith must evaluate to an object");
+    }
     let mut reads = vec![];
     if !e.deps(&mut reads) {
         return err(NO_ROOT, no_root(v, what, doc));

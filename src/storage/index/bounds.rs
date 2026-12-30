@@ -129,7 +129,7 @@ pub fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
                 Cmp::Eq => return None,
             }])
         }
-        whole @ M::Not(m) if !i.cut => {
+        whole @ M::Not(m) => {
             let Some((p, x)) = alone(m) else { return needs(whole).filter(|p| p.s == path).map(|_| others(vec![])) };
             // the keys left out must be those of this very value
             let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);

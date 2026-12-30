@@ -78,6 +78,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
 - **Documents over 16 MB:** between two stages of a pipeline MongoDB allows 100 MB in one array of `$lookup`, `$graphLookup` or `$facet` and 16 MB in one text. Here it is
   512 MB for a whole document and 64 MB for a text. Copies count each time, where MongoDB counts what they share once, so `$concatArrays` of the same 90 MB six times fails only here. The limit of `distinct` on a view is a little different, too.
+- **`null` among the values of `distinct`:** for documents without the field MongoDB gives `null` where it reads an index, and nothing where it reads
+  the documents. KalkiDB goes by the same rule, wherever it reads. It differs for `distinct` with a filter on a view, for the filter
+  `{a: {$gte: MinKey}}`, and by an index with a collation, where MongoDB's `null` comes and goes with the order of the documents.
 - **A field that a document has twice:** a projection such as `{a: 1, g: 1}` stops in MongoDB after two fields, so a second `a` hides `g`. Here `g`
   is kept.
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
@@ -90,6 +93,9 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The order of fields after a stage writes over one that was there:** with a `$setWindowFields`, a `$lookup` or a `$match` between such a stage and a
   `$project`, a field may come at another place than in MongoDB, whose own order depends on which of its engines runs the stage.
 - **`dbStats` with time series collections:** `objects` counts measurements. MongoDB counts its buckets, which do not exist here.
+- **Words of errors:** codes and texts are MongoDB's, but some texts leave out what only tells of its insides: the dump of the query in an error about a `hint`, and
+  how far the scan of a failed index build got. `updateUser` that is not allowed shows `customData` as `"xxx"`, because errors end up in logs.
+- **Time series:** `findAndModify` works with retryable writes too, where MongoDB refuses it.
 - **The score of a text in `$redact`:** `$redact` and the stages behind it can read `{$meta: "textScore"}`. In MongoDB it is silently missing there
   when no stage before `$redact` asked for it, so that a `$redact` by the score drops everything.
 - **The locale `zh@collation=stroke`:** always works. MongoDB takes it only until somebody uses `zh_Hant`, which is the same order, and refuses it

@@ -324,6 +324,12 @@ IN = {"create": {"create": "n1"}, "create of one that is there": {"create": "c"}
 for t, cmd in IN.items():
     large("Transactions", f"first command: {t}", *within(cmd, {"find": "c", "sort": {"_id": 1}}), setup=ONE, fails="maybe", state=False, ignore=["cursor.firstBatch"] if "$" in t or "list" in t or "system" in t else [])
     large("Transactions", f"second command: {t}", *within({"find": "c", "limit": 1, "singleBatch": True}, cmd, end="commitTransaction"), setup=ONE, fails="maybe", state=False, ignore=["cursor.firstBatch"] if "$" in t or "list" in t or "system" in t else [])
+# the way that distinct reads shows in its answer (see found_reads.py), so it must not depend on the transaction
+SOME = {"c": {"docs": [{"_id": 0, "a": 1, "b": 1}, {"_id": 1, "a": 2}, {"_id": 2, "b": 1}, {"_id": 3, "a": "k" * 3000}], "indexes": [{"key": {"a": 1}, "name": "a"}]}}
+for t, q in {"no filter": {}, "not equal": {"query": {"a": {"$ne": 1}}}, "always true": {"query": {"$expr": True}}}.items():
+    values = {"distinct": "c", "key": "a", **q}
+    large("Transactions", f"distinct, {t}", *within(values, ins({"_id": 9, "a": 3}), values, {"delete": "c", "deletes": [{"q": {"_id": 2}, "limit": 1}]}, values, ins({"_id": 10, "b": 1}), values), setup=SOME, sets=["values"])
+    large("Transactions", f"distinct while others write, {t}", *within(values)[:2], {"insert": "c", "documents": [{"_id": 9, "a": 3}]}, {"delete": "c", "deletes": [{"q": {"_id": 2}, "limit": 1}]}, *[{**s, "run": {k: v for k, v in s["run"].items() if k != "startTransaction"}} for s in within(values)[1:]], setup=SOME, sets=["values"])
 API = {"none": {}, "version 1": {"apiVersion": "1"}, "strict": {"apiVersion": "1", "apiStrict": True}, "deprecation errors": {"apiVersion": "1", "apiStrict": False, "apiDeprecationErrors": True}}
 for a, x in API.items():
     for b, y in API.items():
