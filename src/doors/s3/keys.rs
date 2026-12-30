@@ -57,7 +57,8 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(u: &User) -> Option<S3Key> {
-        let d = KIND.settings(u)?;
+        // (one of them is no key: it has what events are signed with)
+        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER)?;
         let key = Key::of(&KIND, u, d)?;
         Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, places: places(d).unwrap_or_default() })
     }
