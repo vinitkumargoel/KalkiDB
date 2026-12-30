@@ -114,9 +114,11 @@ impl Wanted {
                 done.notes.extend(self.what_lacks(a, l, &db.log.last(), &end, missing)?);
             }
         }
+        // Content of files that was still on its way when the last member stopped is no damage
+        let late = logged && a.whole(&l.id).is_some_and(|w| db.log.last().ts > w.ts);
         let term = done.finish(db.clone(), hosts)?;
         let until = self.before.map_or(i64::MAX, Before::ms);
-        done.notes.extend(Fetcher::new(a, stage, listed)?.run(&db, until, self.even)?);
+        done.notes.extend(Fetcher::new(a, stage, listed)?.run(&db, until, self.even, late)?);
         // (so that the first start is fast)
         crate::storage::blobs::Blobs::open(stage)?.write_lists()?;
         if done.is_of_cluster() && self.before.is_none() {
@@ -192,7 +194,6 @@ fn fetch(a: &Archive, f: &Full, stage: &Path) -> io::Result<Listed> {
 }
 /// Makes the changes of these parts that are not there yet, up to the moment asked for.
 fn make_changes(a: &Arc<Archive>, db: &Db, chain: &[&Part], before: Option<Before>, done: &mut Done) -> Res<()> {
-    let begin = db.log.last();
     let mut to = Replay::new(db, before);
     let ahead = a.ahead(chain.iter().map(|p| p.name.clone()).collect());
     for (p, b) in chain.iter().zip(ahead) {
@@ -204,6 +205,8 @@ fn make_changes(a: &Arc<Archive>, db: &Db, chain: &[&Part], before: Option<Befor
             Err(e) => return failed_at(Path::new(&p.name), e),
         };
         let recs = get_recs(&b)?;
+        // (when two members have saved for a while, this may begin with what the one before ended with)
+        let begin = db.log.last();
         // whole groups that are not there yet
         let (mut from, mut whole) = (0, 0);
         while whole < recs.len() {

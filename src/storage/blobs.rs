@@ -13,6 +13,7 @@ mod clean;
 mod footer;
 mod mend;
 mod open;
+mod pack;
 mod read;
 mod repair;
 mod spots;
@@ -25,6 +26,7 @@ mod tests;
 
 pub use check::{Hurt, Owner};
 pub use clean::REMEMBERED;
+pub use pack::{MOST, Piece, front};
 pub use mend::Mended;
 pub use read::Reader;
 pub use repair::repair;

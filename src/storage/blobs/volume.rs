@@ -118,6 +118,17 @@ pub(super) fn id_of(p: &Path) -> Option<u64> {
     let n = p.file_name()?.to_str()?.strip_suffix(".vol")?;
     u64::from_str_radix(n, 16).ok().filter(|_| n.len() == 16)
 }
+/// The header of a new volume.
+pub(super) fn front(id: u64) -> [u8; HEADER as usize] {
+    let mut h = [0; HEADER as usize];
+    h[..8].copy_from_slice(MAGIC);
+    h[8] = FORMAT;
+    h[16..24].copy_from_slice(&id.to_le_bytes());
+    h[24..32].copy_from_slice(&(now_ms() as u64).to_le_bytes());
+    let sum = hash_bytes(2, &h[..56]);
+    h[56..].copy_from_slice(&sum.to_le_bytes());
+    h
+}
 impl Volume {
     pub(super) fn of(id: u64, born: u64, path: PathBuf, file: File) -> Volume {
         Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, failed: Mutex::new(false) }
@@ -140,14 +151,7 @@ impl Volume {
     }
     /// The same with an id that it had elsewhere.
     pub(super) fn create_as(dir: &Path, id: u64) -> io::Result<Volume> {
-        let path = dir.join(name(id));
-        let mut h = [0; HEADER as usize];
-        h[..8].copy_from_slice(MAGIC);
-        h[8] = FORMAT;
-        h[16..24].copy_from_slice(&id.to_le_bytes());
-        h[24..32].copy_from_slice(&(now_ms() as u64).to_le_bytes());
-        let sum = hash_bytes(2, &h[..56]);
-        h[56..].copy_from_slice(&sum.to_le_bytes());
+        let (path, h) = (dir.join(name(id)), front(id));
         let file = private(&path)?;
         file.write_all_at(&h, 0)?;
         file.sync_all()?;
