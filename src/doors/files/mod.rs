@@ -8,6 +8,7 @@ mod card;
 mod events;
 mod list;
 mod numbers;
+pub mod public;
 mod tend;
 pub mod uploads;
 

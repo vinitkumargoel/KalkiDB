@@ -184,11 +184,11 @@ def settings(s3):
         lambda: s3.put_bucket_acl(**b, ACL="public-read"),
         lambda: s3.put_object_acl(**b, Key="a", ACL="public-read"),
         lambda: s3.put_bucket_versioning(**b, VersioningConfiguration={"Status": "Enabled"}),
-        lambda: s3.put_bucket_policy(**b, Policy="{}"),
         lambda: s3.put_bucket_tagging(**b, Tagging={"TagSet": [{"Key": "a", "Value": "b"}]}),
         lambda: s3.put_object_tagging(**b, Key="a", Tagging={"TagSet": [{"Key": "a", "Value": "b"}]}),
     ]:
         refused(f, "NotImplemented")
+    refused(lambda: s3.put_bucket_policy(**b, Policy="{}"), "MalformedPolicy")
     r = s3.get_object_attributes(**b, Key="a", ObjectAttributes=["ETag", "ObjectSize"])
     assert r["ObjectSize"] == 7 and f'"{r["ETag"]}"' == s3.head_object(**b, Key="a")["ETag"]
 

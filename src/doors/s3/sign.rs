@@ -3,6 +3,7 @@ use super::Query;
 use super::dates::{from_http, from_signature};
 use super::keys::S3Key;
 use super::no::{No, denied, invalid, no};
+use super::visitors::unsigned;
 use crate::base::clock::{civil, now_ms};
 use crate::base::hash::hex;
 use crate::commands::cmd::Server;
@@ -32,6 +33,12 @@ pub struct Signed {
     pub time: String,
     pub scope: String,
     pub first: String,
+}
+impl Signed {
+    /// For a request that nobody has signed: its key may do nothing. What it gets is decided in visitors.rs.
+    pub fn nobody() -> Signed {
+        Signed { key: S3Key::nobody(), payload: Payload::Unsigned, made: [0; 32], time: String::new(), scope: String::new(), first: String::new() }
+    }
 }
 pub fn sha(p: &[u8]) -> String {
     hex(digest::digest(&digest::SHA256, p).as_ref())
@@ -76,7 +83,7 @@ fn claim(r: &Request, q: &Query) -> Result<Claim, No> {
         Some(a) => in_header(r, a)?,
         None if q.has("X-Amz-Algorithm") => in_link(q)?,
         None if q.has("AWSAccessKeyId") && q.has("Signature") => return Err(old()),
-        None => return Err(denied("Sign the request with a key. The dashboard's page \"Files\" makes them.")),
+        None => return Err(unsigned()),
     };
     // the day, the region, the service and a fixed word
     let s: Vec<&str> = c.scope.split('/').collect();

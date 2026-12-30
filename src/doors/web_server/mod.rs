@@ -48,6 +48,8 @@ pub struct Rules {
 pub struct Programs {
     /// The whole answer, head and body, for a request that finds no place. Nothing of it has been read.
     pub full: &'static [u8],
+    /// So many of the places can go to those who get something without a key, see Visit::guest. The others are kept for keys.
+    pub guests: usize,
 }
 /// What stands behind an address.
 pub trait Service: Send + Sync + 'static {
@@ -90,6 +92,8 @@ enum Place {
     Idle,
     /// One of Rules::most.
     Busy,
+    /// The same, for someone at this address who has no key and needs none.
+    Guest(IpAddr),
     /// Its number among the strangers.
     Stranger(u64),
 }
@@ -99,6 +103,8 @@ struct Site {
     service: Box<dyn Service>,
     busy: AtomicUsize,
     idle: AtomicUsize,
+    /// The addresses of the guests among the busy ones.
+    guests: Mutex<Vec<IpAddr>>,
     /// By numbers that only grow.
     strangers: Mutex<BTreeMap<u64, Stranger>>,
     next: AtomicU64,
@@ -133,7 +139,7 @@ pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
 /// Serves in threads of its own from now on. `name`: that of the threads. `opened` hears of each address, and its URL. Returns the first.
 pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, name: &str, service: impl Service, opened: impl Fn(SocketAddr, &str)) -> io::Result<SocketAddr> {
     let first = all[0].local_addr()?;
-    let site = Arc::new(Site { srv: srv.clone(), service: Box::new(service), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), strangers: Mutex::default(), next: AtomicU64::new(0), told: AtomicUsize::new(0) });
+    let site = Arc::new(Site { srv: srv.clone(), service: Box::new(service), busy: AtomicUsize::new(0), idle: AtomicUsize::new(0), guests: Mutex::default(), strangers: Mutex::default(), next: AtomicU64::new(0), told: AtomicUsize::new(0) });
     for l in all {
         let at = l.local_addr()?;
         let site = site.clone();
@@ -172,6 +178,18 @@ impl Site {
         }
         ok
     }
+    /// The same for someone without a key. One address can have half of the places that there are for guests, unless it is this machine, as
+    /// a proxy that nobody has told us of would be.
+    fn welcome(&self, guest: IpAddr, from: IpAddr) -> bool {
+        let most = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
+        let each = if guest.is_loopback() { most } else { most / 2 };
+        let mut all = lock(&self.guests);
+        let ok = all.len() < most && all.iter().filter(|g| **g == guest).count() < each && self.admit(from);
+        if ok {
+            all.push(guest);
+        }
+        ok
+    }
     /// A place among the strangers. None: there is none, and nobody had one for long.
     fn knock(&self, sock: &Arc<TcpStream>, from: IpAddr) -> Option<u64> {
         if self.quits() {
@@ -195,9 +213,10 @@ impl Site {
             None => self.admit(from).then_some(Place::Busy),
         }
     }
-    /// A place to wait at for another request, if there is one left.
-    fn rest(&self) -> Option<Place> {
-        let ok = self.idle.fetch_add(1, SeqCst) < self.service.rules().most_idle;
+    /// A place to wait at for another request, if there is one left. Half of them are kept for those who had a place as `was` one of `most`.
+    fn rest(&self, was: &Place) -> Option<Place> {
+        let most = self.service.rules().most_idle;
+        let ok = self.idle.fetch_add(1, SeqCst) < if matches!(was, Place::Busy) { most } else { most / 2 };
         if !ok {
             self.idle.fetch_sub(1, SeqCst);
         }
@@ -208,6 +227,13 @@ impl Site {
         match place {
             Place::Idle => _ = self.idle.fetch_sub(1, SeqCst),
             Place::Busy => _ = self.busy.fetch_sub(1, SeqCst),
+            Place::Guest(at) => {
+                let mut all = lock(&self.guests);
+                if let Some(i) = all.iter().position(|g| g == at) {
+                    all.swap_remove(i);
+                }
+                self.busy.fetch_sub(1, SeqCst);
+            }
             Place::Stranger(n) => return lock(&self.strangers).remove(n).is_some(),
         }
         true

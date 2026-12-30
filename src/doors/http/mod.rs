@@ -35,7 +35,7 @@ const RULES: Rules = Rules {
     idle_time: Duration::from_secs(100),
     // (programs type nothing)
     head_time: Duration::from_secs(5),
-    programs: Some(Programs { full: FULL }),
+    programs: Some(Programs { full: FULL, guests: 0 }),
 };
 const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\nX-KalkiDB: busy\r\nContent-Type: application/json\r\nContent-Length: 104\r\n\r\n\
     {\"ok\":0.0,\"errmsg\":\"The server has too many requests at a time. Nothing was done; try again.\",\"code\":91}";

@@ -20,6 +20,7 @@ mod sums;
 mod tags;
 mod uploads;
 mod versions;
+mod visitors;
 mod whole;
 mod xml;
 
@@ -43,7 +44,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
-const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL }) };
+const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL, guests: 128 }) };
 const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
     <Error><Code>SlowDown</Code><Message>The server has too many requests at a time. Again.</Message></Error>";
 
@@ -218,6 +219,9 @@ impl Door {
         }
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
+        if !visitors::is_signed(r, &q) {
+            return visitors::visit(v, r, &q, peer.client, bucket, key);
+        }
         let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
         signed.key.enter(&srv, &peer)?;
         if !v.known()? {
