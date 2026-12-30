@@ -2,6 +2,7 @@
 use crate::commands::table::{self, Command, Need, OnSecondary, row, WRITES};
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, fit, ready};
+use crate::storage::admit::How;
 use crate::base::err::*;
 use crate::types::show::json;
 use crate::language::query::M;
@@ -225,11 +226,11 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         return err(MOVED, "");
     }
     let rid = d.find_id(log, &id);
-    let mut buf = vec![];
+    let (how, mut buf) = (How { any_id: c.series, ..How::AS_IS }, vec![]);
     let r = match (op, rid) {
         ("i", _) if fit(&c, doc, None, unchecked).is_err() => return trouble(),
-        ("i", None) => ready(doc, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
-        ("i", Some(rid)) => ready(doc, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
+        ("i", None) => ready(doc, how, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ()),
+        ("i", Some(rid)) => ready(doc, how, &mut buf).and_then(|x| d.replace(log, &c, rid, x)),
         ("d", Some(rid)) => d.remove(log, &c, rid),
         ("d", None) => Ok(()),
         // `b` asks for an upsert
@@ -237,14 +238,14 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
             let old = if get(doc, b"_id").is_some() { EMPTY.to_vec() } else { crate::types::bson::doc(|o| o.el(&id)) };
             let new = changed(&old, doc)?;
             fit(&c, &new, None, unchecked)?;
-            ready(&new, false, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
+            ready(&new, how, &mut buf).and_then(|x| d.insert(log, &c, x)).map(|_| ())
         }
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
             fit(&c, &new, d.doc(log, rid), unchecked)?;
             crate::storage::oplog::given(get(doc, b"diff").is_some());
-            let r = ready(&new, false, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
+            let r = ready(&new, how, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
             crate::storage::oplog::given(false);
             r
         }

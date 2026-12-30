@@ -24,23 +24,42 @@ pub fn check_id(e: &El) -> Res<()> {
         _ => Ok(()),
     }
 }
+/// What may differ in how documents are taken.
+#[derive(Clone, Copy)]
+pub struct How {
+    /// An empty timestamp stands for the time.
+    pub stamp: bool,
+    /// Any value may be an _id: a time series has no index on it.
+    pub any_id: bool,
+}
+impl How {
+    pub const USUAL: How = How { stamp: true, any_id: false };
+    pub const AS_IS: How = How { stamp: false, any_id: false };
+    /// For documents that go to this collection, if there is one yet.
+    pub fn of(series: bool, stamp: bool) -> How {
+        How { stamp: stamp && !series, any_id: series }
+    }
+    fn check_id(&self, e: &El) -> Res<()> {
+        if self.any_id { Ok(()) } else { check_id(e) }
+    }
+}
 /// Is this field an empty timestamp, which gets the time instead?
 fn empty(e: &El, stamp: bool) -> bool {
     stamp && e.t == TS && e.v == [0; 8] && e.key != b"_id"
 }
 /// Can the document be stored just as it came? An error: not at all.
-pub fn is_ready(d: &[u8], stamp: bool) -> Res<bool> {
+pub fn is_ready(d: &[u8], how: How) -> Res<bool> {
     if d.len() > MAX_DOC {
         return err(BSON_OBJECT_TOO_LARGE, format!("object to insert too large. size in bytes: {}, max size: {MAX_DOC}", d.len()));
     }
     match iter(d).next() {
-        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e, stamp)) => check_id(&e).map(|_| true),
+        Some(e) if e.key == b"_id" && !iter(d).skip(1).any(|e| e.key == b"_id" || empty(&e, how.stamp)) => how.check_id(&e).map(|_| true),
         _ => Ok(false),
     }
 }
 /// The document as it is stored: with an _id, first, and with the time in place of empty timestamps.
-pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
-    match is_ready(d, stamp)? {
+pub fn ready<'d>(d: &'d [u8], how: How, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
+    match is_ready(d, how)? {
         true => Ok(d),
         false => {
             if iter(d).filter(|e| e.key == b"_id").nth(1).is_some() {
@@ -50,12 +69,12 @@ pub fn ready<'d>(d: &'d [u8], stamp: bool, buf: &'d mut Vec<u8>) -> Res<&'d [u8]
             let a = buf.begin();
             match get(d, b"_id") {
                 Some(id) => {
-                    check_id(&id)?;
+                    how.check_id(&id)?;
                     buf.el(&id);
                 }
                 None => buf.raw(OID, b"_id", &new_oid()),
             }
-            iter(d).filter(|e| e.key != b"_id").for_each(|e| if empty(&e, stamp) { buf.raw(TS, e.key, &expr::stamp()) } else { buf.el(&e) });
+            iter(d).filter(|e| e.key != b"_id").for_each(|e| if empty(&e, how.stamp) { buf.raw(TS, e.key, &expr::stamp()) } else { buf.el(&e) });
             buf.end(a);
             Ok(buf)
         }

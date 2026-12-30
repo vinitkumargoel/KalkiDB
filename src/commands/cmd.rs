@@ -30,7 +30,7 @@ pub use wire::MAX_STRANGER;
 pub use context::{Cx, MAX_WRITES, shown};
 pub use cursors::{Kind, open_cursor};
 pub use dispatch::Outcome;
-pub use insert::insert_all;
+pub use insert::{insert_all, no_series_in_txn};
 pub use crate::storage::admit::{fit, ready};
 pub use find::{find_query, projection};
 pub use instance::{OpInfo, Server, Who};

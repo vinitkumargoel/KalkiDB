@@ -128,7 +128,7 @@ pub const COMMANDS: &[Command] = &[
         .pooled()
         .options(&[
             "index", "validator", "validationLevel", "validationAction", "viewOn", "pipeline", "timeseries", "expireAfterSeconds",
-            "changeStreamPreAndPostImages", "cappedSize", "cappedMax", "dryRun", "collectionUUID",
+            "changeStreamPreAndPostImages", "timeseriesBucketsMayHaveMixedSchemaData", "cappedSize", "cappedMax", "dryRun", "collectionUUID",
         ])
         .with(WRITES | UUID | UUID_FIRST | RAW | BUCKETS | STABLE)
         .secondary(OnSecondary::Refuses)

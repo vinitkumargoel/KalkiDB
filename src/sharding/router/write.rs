@@ -239,7 +239,7 @@ impl<'j, 'a> Job<'j, 'a> {
                 continue;
             }
             let mut buf = vec![];
-            let r = cmd::ready(d, false, &mut buf).map(|_| ());
+            let r = cmd::ready(d, crate::storage::admit::How::AS_IS, &mut buf).map(|_| ());
             match r {
                 Ok(()) => job.todo.push_back((i, buf.into())),
                 Err(e) => {

@@ -23,6 +23,9 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.vars(b)?;
     let filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
     if let Some(c) = coll.filter(|c| c.series) {
+        if cx.held.is_some() && !cx.in_txn() {
+            return err(if opt_bool(b, "remove", false) { 7308305 } else { 7314600 }, "Retryable findAndModify on a timeseries is not supported");
+        }
         if !is_empty(opt_doc(b, "sort")) && !is_empty(opt_doc(b, "query")) {
             return invalid("Cannot perform a findAndModify with a query and sort on a time-series collection.");
         }

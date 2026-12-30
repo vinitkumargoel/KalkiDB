@@ -219,6 +219,12 @@ impl Data {
         }
         is_there
     }
+    /// Does its _id lead to this document? It may lead to others too.
+    pub fn leads_to(&self, id: &El, rid: u32) -> bool {
+        let mut is_there = false;
+        self.by_rule(|| self.ids.among(id, id.hash(), |r, _| is_there |= r == rid));
+        is_there
+    }
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.
     pub fn yield_to(&mut self, rid: u32, doc: &[u8]) {

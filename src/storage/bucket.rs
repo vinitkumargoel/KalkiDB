@@ -242,8 +242,8 @@ impl Series {
             };
             columns.push((e.key, c));
         }
-        // first the time, as every reading has one
-        columns.sort_by_key(|c| c.0 != time);
+        // First the time, as every reading has one. Then the _id: so they are stored, and a reading that is there already is found
+        columns.sort_by_key(|c| if c.0 == time { 0 } else { 1 + (c.0 != b"_id") as u8 });
         let Some((_, times)) = columns.first().filter(|c| c.0 == time) else { return err(13111, "field not found, expected type date") };
         let n = match times {
             Column::Plain(v) => v.len(),

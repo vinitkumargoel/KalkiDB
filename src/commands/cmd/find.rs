@@ -391,7 +391,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(v) = cx.run.view.as_ref().filter(|v| v.told) {
         o.raw(TS, b"atClusterTime", &v.snap.ts.to_le_bytes());
     }
-    if view || series {
+    if (view || series) && !cx.raw() {
         o.i32("ok", 1);
         cx.reply.ok = true;
     }
