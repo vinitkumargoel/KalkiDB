@@ -8,7 +8,7 @@ use super::check::Checks;
 use super::footer::{Entry, List};
 use super::volume::{HEADER, Head, Volume, id_of};
 use super::walk::Found;
-use super::{Blob, Blobs, DIR, Id, Known, Spot};
+use super::{Blob, Blobs, DIR, Id, Known, Spot, shared};
 use crate::base::lock::Mutex;
 use crate::base::sys;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -82,7 +82,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
         v.list.store(l.at, Release);
         v.end.store(len, Release);
         v.synced.store(len, Release);
-        if v.read_list(l, |e| all.add(e)) {
+        if v.read_list(l, |e| if shared::is_shared(&e.id) { v.note_shared(&e.id, e.spot.off) } else { all.add(e) }) {
             return Ok(());
         }
     }
@@ -91,14 +91,23 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     v.walk(HEADER, upto, newest, &mut |f| {
         match f {
             Found::Good(off, h) if list.is_none() && !newest && all.has(&h) && v.piece(off, &h.id).is_err() => torn.push(off as u32),
+            Found::Good(off, h) if shared::is_shared(&h.id) => {
+                v.note_shared(&h.id, off as u32);
+                end = off + h.size();
+            }
             Found::Good(off, h) => {
-                all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot { vol: v.id, off: off as u32, len: h.len } });
+                all.add(Entry { id: h.id, n: h.n, last: h.last, spot: Spot::of(v.id, off, &h) });
+                end = off + h.size();
+            }
+            // (it is there twice, and what needs it is looked at by itself)
+            Found::Bad(off, h) if shared::is_shared(&h.id) => {
+                torn.push(off as u32);
                 end = off + h.size();
             }
             // (a copy that never got to the disk, and the piece is still where it was)
             Found::Bad(off, h) if all.has(&h) => torn.push(off as u32),
             Found::Bad(off, h) => {
-                let spot = Spot { vol: v.id, off: off as u32, len: h.len };
+                let spot = Spot::of(v.id, off, &h);
                 all.add(Entry { id: h.id, n: h.n, last: h.last, spot });
                 hurt.push((h.id, spot));
                 wrong += 1;
@@ -121,8 +130,8 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
             v.file.set_len(end)?;
         }
         match cut {
-            Some((off, h)) if end > off && !all.has(&h) => {
-                let spot = Spot { vol: v.id, off: off as u32, len: h.len };
+            Some((off, h)) if end > off && !all.has(&h) && !shared::is_shared(&h.id) => {
+                let spot = Spot::of(v.id, off, &h);
                 all.add(Entry { id: h.id, n: h.n, last: h.last, spot });
                 hurt.push((h.id, spot));
                 wrong += 1;
@@ -174,7 +183,7 @@ impl Blobs {
         (known.blobs, rest) = all.whole();
         known.volumes.values().filter(|v| rest.contains(&v.id)).for_each(|v| v.unsure.store(true, Release));
         known.bytes = known.blobs.values().map(|b| b.len).sum();
-        let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&spot.vol)?.path.display().to_string()))));
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), checks }))
+        let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&{ spot.vol })?.path.display().to_string()))));
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), checks }))
     }
 }

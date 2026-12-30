@@ -67,12 +67,15 @@ impl Blobs {
     /// Can this piece be read?
     fn look_at(&self, id: &Id, s: &Spot) -> io::Result<()> {
         // (its volume has gone: the piece has been moved meanwhile, or nobody needs it)
-        let Some(v) = self.known(|k| k.volumes.get(&s.vol).cloned()) else { return Ok(()) };
+        let Some(v) = self.known(|k| k.volumes.get(&{ s.vol }).cloned()) else { return Ok(()) };
         v.piece(s.off as u64, id).map(|_| ())
     }
     /// If the head of a damaged piece is intact, it tells whether this is what was written.
     fn fits(&self, id: &Id, s: &Spot, new: &[u8]) -> bool {
-        let Some(v) = self.known(|k| k.volumes.get(&s.vol).cloned()) else { return true };
-        v.head(s.off as u64).ok().flatten().is_none_or(|h| h.id != *id || h.sum == sum(new))
+        let Some(v) = self.known(|k| k.volumes.get(&{ s.vol }).cloned()) else { return true };
+        let Some(h) = v.head(s.off as u64).ok().flatten().filter(|h| h.id == *id) else { return true };
+        // (of a compressed one the checksum in the head is that of other bytes. Its own stands before them, if that is not what is damaged)
+        let is = if h.raw == 0 { Some(h.sum) } else { v.sum_in(s.off as u64) };
+        is.is_none_or(|is| is == sum(new))
     }
 }

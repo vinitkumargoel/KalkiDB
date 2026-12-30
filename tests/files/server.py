@@ -4,6 +4,7 @@ import boto3, pymongo
 from botocore.config import Config
 
 EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
+MORE = os.environ.get("KALKIDB_OPTIONS", "").split()   # for all servers, such as --compress
 MEMBERS = "onlyForTheseTests" * 3   # what a key file holds
 
 
@@ -31,7 +32,7 @@ class Server:
         self.start()
 
     def start(self):
-        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", *([] if "--dashboard" in self.options else ["--dashboard", "off"]), "--s3", self.s3_port, *self.options]
+        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", *([] if "--dashboard" in self.options else ["--dashboard", "off"]), "--s3", self.s3_port, *self.options, *[m for m in MORE if m not in self.options]]
         self.log = open(os.path.join(self.dir, "out.log"), "ab")
         self.process = subprocess.Popen([str(a) for a in args], env=self.env, stdout=self.log, stderr=self.log)
         for _ in range(200):

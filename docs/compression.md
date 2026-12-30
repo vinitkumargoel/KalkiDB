@@ -50,6 +50,32 @@ has written anything for 10 seconds it ends early, if it holds 4 MB or more, and
 - `db.serverStatus().kalkidb` tells how large the compressed files were before (`bytesBeforeCompression`) and are now (`bytesCompressed`), and how many were compressed since the start (`segmentsCompressed`).
 - On btrfs, files that an older version had the file system compress are compressed again in the new way.
 
+## Stored files
+
+`--compress` also compresses files that are [stored through S3](files.md). Each piece of 1 MB is compressed by itself, so reading from the middle of a file stays fast.
+
+- **What files have in common is kept once.** PDFs that one program makes, such as invoices, carry the same fonts, logo and layout. The server finds such parts in the background, within a minute or so, and then stores them once in each volume (256 MB). Files that came before are written anew then.
+- **Photos (JPG) don't get smaller.** They are packed already, and what could still be won takes far too long to undo. They cost hardly anything either: the server notices and stores them as they are.
+- **Files that are there already** are compressed too when you start with the option, in the background. Without it, compressed files can still be read.
+- **Every byte and every ETag stays as it was.** When an old file is written anew, the new form is unpacked and compared first. What files share is kept twice in each volume, so one bad place on a disk doesn't damage them all.
+- **Older versions can't open the directory** once a compressed file is in it. They say so and change nothing.
+- A [backup](backups.md) sends volumes that were written anew once more, unless it has the same files already.
+
+Measured on 30 December 2026 on 4 cores that the clients shared, short runs with `--compress`, version 0.1.71 and this one. The photos and mixed PDFs are 77 and 762 files from public collections, 126 MB of each kind. The 400 invoices were made up for this,
+with one logo and one font:
+
+| | Photos (JPG): before | now | Mixed PDFs: before | now | Invoices of one kind (PDF): before | now |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| On the disk, MB | 125.8 | 119.7 | 125.9 | 102.4 | 17.6 | 1.0 |
+| Upload, 1 client, MB/s | 347 | 413 | 205 | 190 | 85 | 92 |
+| Upload, 4 clients, MB/s | 1,046 | 1,087 | 470 | 452 | 200 | 250 |
+| Download, 1 client, MB/s | 1,290 | 1,409 | 588 | 551 | 225 | 224 |
+| Download, 4 clients, MB/s | 2,941 | 4,135 | 1,897 | 1,692 | 943 | 885 |
+
+72 of the 77 photos did not shrink at all: what was saved is in 5 unusual files. Of the mixed PDFs a third stayed as they are.
+
+`tests/files/pictures.py` checks JPG and PDF files from every side, and takes a folder with your own.
+
 ## Time series
 
 Readings of sensors differ little from each other, so they shrink most, and MongoDB always compresses them. So on Linux the server does it too, without being asked: it compresses every full data file of which more than half

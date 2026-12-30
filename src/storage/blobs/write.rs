@@ -1,11 +1,15 @@
 //! Writing blobs.
 use super::clean::{unsafe_volume, volumes_of};
+use super::hands::Help;
 use super::read::{buffer, spare as spare_buffer};
-use super::volume::{HEAD, HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
-use super::{Blob, Blobs, Id, Spot, Tail};
+use super::shared::{Dict, Shared};
+use super::volume::{FORMAT, HEAD, HEADER, Head, PIECE, PLAIN, SIZE, Volume, sum};
+use super::{Blob, Blobs, Id, Spot, Tail, packing};
+use crate::base::lock::Mutex;
 use crate::base::sys::{self, FileExt};
 use crate::storage::log;
 use crate::types::bson::new_oid;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -33,14 +37,27 @@ fn spare_of_log(disk: u64) -> u64 {
 pub struct Writer {
     blobs: Arc<Blobs>,
     id: Id,
+    /// The piece that is filled just now, behind room for its head.
     buf: Vec<u8>,
+    /// The pieces that are written, and those behind them that are on their way.
     spots: Vec<Spot>,
+    going: VecDeque<Going>,
     len: u64,
+    /// A piece could not be written, so there is no way to end it.
+    failed: bool,
     done: bool,
 }
+enum Going {
+    Done(Spot),
+    On(Help<Spot>),
+}
+/// So many pieces of one blob are on their way at the most.
+const AHEAD: usize = 4;
 impl Drop for Writer {
     fn drop(&mut self) {
         if !self.done {
+            // (no helper may add to it once it is forgotten)
+            _ = self.gather(0);
             let dead = self.blobs.known(|k| {
                 k.open.remove(&self.id);
                 k.settle(&self.spots, false);
@@ -58,26 +75,43 @@ impl Blobs {
     /// Begins one with an id that another member has given it.
     pub fn begin_as(self: &Arc<Self>, id: Id) -> Writer {
         self.known(|k| k.open.insert(id));
-        Writer { blobs: self.clone(), id, buf: vec![], spots: vec![], len: 0, done: false }
+        Writer { blobs: self.clone(), id, buf: vec![0; HEAD], spots: vec![], going: VecDeque::new(), len: 0, failed: false, done: false }
     }
     /// Adds a record. It is not on disk yet, and its volume stays until settle() has been told what became of it.
     pub(super) fn append(&self, id: Id, n: u32, last: bool, content: &[u8]) -> io::Result<Spot> {
-        self.append_for(id, n, last, content, false)
+        self.append_buf(id, n, last, &mut [&[0; HEAD], content].concat())
     }
-    /// The same. `cleaning`: it is a copy that wins space in the end, and may use some of what is spared.
-    pub(super) fn append_for(&self, id: Id, n: u32, last: bool, content: &[u8], cleaning: bool) -> io::Result<Spot> {
-        let head = Head { id, n, last, len: content.len() as u32, sum: sum(content) };
-        let size = record_size(content.len());
-        let mut rec = buffer(content.len());
-        rec.clear();
-        rec.reserve_exact(size as usize);
-        rec.resize(HEAD, 0);
-        rec.extend_from_slice(content);
+    /// The same for a piece that has room for a head before it, so that it need not be copied. It is as it was afterwards, but for that room.
+    fn append_buf(&self, id: Id, n: u32, last: bool, b: &mut Vec<u8>) -> io::Result<Spot> {
+        let (packed, with) = if self.packs() { self.pack(&b[HEAD..], packing::FAST, false) } else { (None, None) };
+        let len = b.len();
+        let (raw, rec) = match packed {
+            Some(z) => ((len - HEAD) as u32, &mut { z }),
+            None => (0, &mut *b),
+        };
+        let r = self.append_record(Head { id, n, last, len: (rec.len() - HEAD) as u32, raw, sum: sum(&rec[HEAD..]) }, rec, false, with.as_deref());
+        b.truncate(len);
+        r
+    }
+    /// The compressed form of a piece behind room for a head, if it is worth it, and the dictionary that it needs.
+    pub(super) fn pack(&self, d: &[u8], level: i32, sure: bool) -> (Option<Vec<u8>>, Option<Arc<Shared>>) {
+        if let Some(s) = self.shared().filter(|s| s.helps(d))
+            && let Some(z) = packing::pack_shared(HEAD, d, level, &s)
+            && (!sure || Dict::find(s.hash, || Some(s.raw.clone())).and_then(|r| packing::unpack(&z[HEAD..], d.len(), Some(&*r))).as_deref() == Some(d))
+        {
+            return (Some(z), Some(s));
+        }
+        (packing::pack_behind(HEAD, d, level, sure), None)
+    }
+    /// Adds a record with this head, for which there is room at the beginning of `rec`, and the bytes behind it, which
+    /// may need a dictionary. `cleaning`: it is a copy that wins space in the end, and may use some of what is spared.
+    pub(super) fn append_record(&self, mut head: Head, rec: &mut Vec<u8>, cleaning: bool, with: Option<&Shared>) -> io::Result<Spot> {
+        let size = head.size();
         rec.resize(size as usize, 0);
         let since = Instant::now();
         let (mut t, vol) = loop {
             let mut t = self.tail.lock().unwrap();
-            let r = self.room(&mut t, size, cleaning, n == 0 && last && content.len() <= SMALL);
+            let r = self.room(&mut t, &head, cleaning, with);
             let e = match r {
                 Ok(v) => break (t, v),
                 Err(e) => e,
@@ -89,20 +123,50 @@ impl Blobs {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        if let Some(s) = with {
+            let known = vol.shared.lock().unwrap().get(&s.hash).copied();
+            let at = match known {
+                Some(at) => at,
+                None => {
+                    let at = self.write_shared(&vol, &mut t, s)?;
+                    vol.shared.lock().unwrap().insert(s.hash, at);
+                    at
+                }
+            };
+            packing::at_places(&mut rec[HEAD..], at);
+            head.sum = sum(&rec[HEAD..HEAD + head.len as usize]);
+        }
         rec[..HEAD].copy_from_slice(&head.write(vol.born, t.pos));
-        if let Err(e) = vol.file.write_all_at(&rec, t.pos) {
+        if let Err(e) = vol.file.write_all_at(rec, t.pos) {
             _ = vol.file.set_len(t.pos); // half a record: on a full disk others need the room
             return Err(e);
         }
-        spare_buffer(rec);
-        let spot = Spot { vol: vol.id, off: t.pos as u32, len: head.len };
+        let spot = Spot::of(vol.id, t.pos, &head);
         t.pos += size;
         vol.end.store(t.pos, Release);
         self.known(|k| k.opened(&spot));
         Ok(spot)
     }
-    /// The volume that takes so many bytes more.
-    fn room(&self, t: &mut Tail, size: u64, cleaning: bool, small: bool) -> io::Result<Arc<Volume>> {
+    /// Writes both records of a dictionary. Whoever refers to them comes behind them, and so is on disk no sooner.
+    fn write_shared(&self, vol: &Volume, t: &mut Tail, s: &Shared) -> io::Result<(u32, u32)> {
+        let (first, size) = (t.pos, s.head.size());
+        let mut rec = s.record.clone();
+        rec.resize(size as usize, 0);
+        for at in [first, first + size] {
+            rec[..HEAD].copy_from_slice(&s.head.write(vol.born, at));
+            if let Err(e) = vol.file.write_all_at(&rec, at) {
+                _ = vol.file.set_len(first);
+                return Err(e);
+            }
+        }
+        t.pos += 2 * size;
+        vol.end.store(t.pos, Release);
+        Ok((first as u32, (first + size) as u32))
+    }
+    /// The volume that takes this record too. (Not every one may have a compressed piece.)
+    fn room(&self, t: &mut Tail, head: &Head, cleaning: bool, with: Option<&Shared>) -> io::Result<Arc<Volume>> {
+        let (size, packed) = (head.size(), head.raw > 0);
+        let small = head.n == 0 && head.last && head.content() as usize <= SMALL;
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
         let least = |all| match (cleaning, small) {
             (true, _) => LEAST,
@@ -113,7 +177,9 @@ impl Blobs {
             return Err(sys::disk_full());
         }
         self.look(t)?;
-        if let Some(v) = t.vol.as_ref().filter(|v| t.pos + size <= SIZE || t.pos == HEADER && v.end() == HEADER) {
+        // (a dictionary that isn't there yet comes too)
+        let more = |v: &Volume| with.filter(|s| !v.shared.lock().unwrap().contains_key(&s.hash)).map_or(0, |s| 2 * s.head.size());
+        if let Some(v) = t.vol.as_ref().filter(|v| !packed || v.format > PLAIN).filter(|v| t.pos + size + more(v) <= SIZE || t.pos == HEADER && v.end() == HEADER) {
             return Ok(v.clone());
         }
         self.close(t)?;
@@ -121,7 +187,8 @@ impl Blobs {
             sys::private_dirs(&self.dir)?;
             sys::sync_dir(self.dir.parent().unwrap())?;
         }
-        let v = Arc::new(Volume::create(&self.dir, self.known(|k| k.volumes.keys().max().copied().unwrap_or(0).max(k.needs.highest)))?);
+        let format = if packed || self.may_be_packed() { FORMAT } else { PLAIN };
+        let v = Arc::new(Volume::create(&self.dir, self.known(|k| k.volumes.keys().max().copied().unwrap_or(0).max(k.needs.highest)), format)?);
         self.known(|k| {
             k.needs.tail = Some(Some(v.id));
             k.volumes.insert(v.id, v.clone())
@@ -163,7 +230,11 @@ impl Blobs {
     pub(super) fn close(&self, t: &mut Tail) -> io::Result<()> {
         let Some(v) = t.vol.take() else { return Ok(()) };
         let r = v.close();
-        self.known(|k| k.needs.tail = Some(None));
+        self.known(|k| {
+            k.needs.tail = Some(None);
+            // (much may have come since somebody looked at it)
+            k.needs.dense.remove(&v.id)
+        });
         r
     }
     /// Puts on disk what has been written. (Volumes that are full are there already.)
@@ -196,29 +267,82 @@ impl Writer {
         self.id
     }
     pub fn len(&self) -> u64 {
-        self.len + self.buf.len() as u64
+        self.len + (self.buf.len() - HEAD) as u64
     }
     pub fn add(&mut self, mut p: &[u8]) -> io::Result<()> {
         while !p.is_empty() {
             // a full piece stays in the buffer until more comes: the last one says that it is
-            if self.buf.len() == PIECE {
+            if self.buf.len() == HEAD + PIECE {
                 self.piece(false)?;
             }
-            let (a, b) = p.split_at(p.len().min(PIECE - self.buf.len()));
+            let (a, b) = p.split_at(p.len().min(HEAD + PIECE - self.buf.len()));
             self.buf.extend_from_slice(a);
             p = b;
         }
         Ok(())
     }
     fn piece(&mut self, last: bool) -> io::Result<()> {
-        self.spots.push(self.blobs.append(self.id, self.spots.len() as u32, last, &self.buf)?);
-        self.len += self.buf.len() as u64;
-        self.buf.clear();
+        self.gather(AHEAD - 1)?;
+        if self.failed {
+            return Err(io::Error::other("a part of this file could not be written"));
+        }
+        let n = (self.spots.len() + self.going.len()) as u32;
+        // A helper takes it while more comes. What is short, or the end, isn't worth one.
+        if !last {
+            let piece = Arc::new(Mutex::new(std::mem::take(&mut self.buf)));
+            let (blobs, id, its) = (self.blobs.clone(), self.id, piece.clone());
+            let work = move || {
+                let mut b = std::mem::take(&mut *its.lock().unwrap());
+                let r = blobs.append_buf(id, n, false, &mut b);
+                spare_buffer(b);
+                r
+            };
+            if let Some(h) = Help::ask(work) {
+                self.going.push_back(Going::On(h));
+                self.len += PIECE as u64;
+                self.buf = buffer(PIECE);
+                self.buf.clear();
+                self.buf.reserve_exact(HEAD + PIECE + 8);
+                self.buf.resize(HEAD, 0);
+                return Ok(());
+            }
+            self.buf = std::mem::take(&mut piece.lock().unwrap());
+        }
+        let spot = self.blobs.append_buf(self.id, n, last, &mut self.buf).inspect_err(|_| self.failed = true)?;
+        self.going.push_back(Going::Done(spot));
+        self.len += (self.buf.len() - HEAD) as u64;
+        self.buf.truncate(HEAD);
         Ok(())
+    }
+    /// Takes in what is written, in the order of the pieces, and waits until no more than `most` are on their way. The first error.
+    fn gather(&mut self, most: usize) -> io::Result<()> {
+        let mut r = Ok(());
+        while let Some(g) = self.going.pop_front() {
+            if let Going::On(h) = &g
+                && self.going.len() < most
+                && !h.is_done()
+            {
+                self.going.push_front(g);
+                break;
+            }
+            let done = match g {
+                Going::Done(s) => Ok(s),
+                Going::On(h) => h.get(),
+            };
+            match done {
+                Ok(s) => self.spots.push(s),
+                Err(e) => {
+                    self.failed = true;
+                    r = r.and(Err(e));
+                }
+            }
+        }
+        r
     }
     /// Ends the blob, which is on disk when this returns. Its id and its length.
     pub fn finish(mut self) -> io::Result<(Id, u64)> {
         self.piece(true)?;
+        self.gather(0)?;
         self.blobs.flush()?;
         // (a volume that others have filled up meanwhile may not have got there)
         if !self.blobs.known(|k| k.safe(&self.spots)) {

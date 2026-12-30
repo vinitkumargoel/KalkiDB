@@ -7,10 +7,10 @@
 //!
 //! All this is known in memory alone. A blob that was dropped comes back with a restart, as long as its volume is there, and the next
 //! keep() finds it.
-use super::volume::{HEADER, PIECE, SIZE, Volume, record_size};
+use super::volume::{HEAD, HEADER, PIECE, SIZE, Volume, record_size, sum};
 use super::walk::Found;
 use super::write::spare;
-use super::{Blobs, Id, Known, Spot};
+use super::{Blobs, Id, Known, Spot, packing};
 use crate::base::report::say;
 use crate::base::sys;
 use crate::storage::gate;
@@ -44,6 +44,10 @@ pub(super) struct Needs {
     wanted: bool,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
     stuck: HashSet<u64>,
+    /// Volumes that would hardly get smaller by compressing what is in them.
+    pub(super) dense: HashSet<u64>,
+    /// The volume at the end, and where it ended when that was looked at last.
+    quiet: (u64, u64),
 }
 #[derive(Default, Clone, Copy)]
 struct Use {
@@ -153,18 +157,19 @@ impl Known {
     fn take_out(&mut self, vol: u64) -> Option<Arc<Volume>> {
         self.uses().remove(&vol);
         self.needs.stuck.remove(&vol);
+        self.needs.dense.remove(&vol);
         self.needs.highest = self.needs.highest.max(vol);
         self.volumes.remove(&vol)
     }
     /// Are these records on disk?
     pub(super) fn safe(&self, spots: &[Spot]) -> bool {
-        spots.iter().all(|s| self.volumes.get(&s.vol).is_some_and(|v| v.synced() >= s.off as u64 + s.size()))
+        spots.iter().all(|s| self.volumes.get(&{ s.vol }).is_some_and(|v| v.synced() >= s.off as u64 + s.size()))
     }
 }
 impl Spot {
     /// Bytes of the whole record.
     fn size(&self) -> u64 {
-        record_size(self.len as usize)
+        record_size(self.stored as usize)
     }
 }
 /// Where the last record of a volume ends.
@@ -286,7 +291,8 @@ impl Blobs {
         if tight {
             self.end_tail()?;
         }
-        let Some(v) = self.easiest(tight) else { return Ok(false) };
+        packing::rest();
+        let Some(v) = self.easiest(tight).map_or_else(|| self.loose(), |v| Ok(Some(v)))? else { return Ok(false) };
         self.empty(&v, !tight)?;
         Ok(true)
     }
@@ -300,6 +306,58 @@ impl Blobs {
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
             all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live).map(|x| x.1)
         })
+    }
+    /// With `--compress`, the oldest volume that would get smaller now: it is from before, or there was no dictionary yet for what is in
+    /// it. All of it is written anew then, just as if some were dead. The newest one only if nobody has written to it since the last call.
+    fn loose(&self) -> io::Result<Option<Arc<Volume>>> {
+        if !self.packs() {
+            return Ok(None);
+        }
+        if self.learn() {
+            self.known(|k| k.needs.dense.clear());
+        }
+        let room = self.room_to_clean();
+        let quiet = self.known(|k| {
+            let end = k.tail().and_then(|t| k.volumes.get(&t)).map_or((0, 0), |v| (v.id, v.end()));
+            std::mem::replace(&mut k.needs.quiet, end) == end
+        });
+        loop {
+            let (next, tail) = self.known(|k| {
+                let tail = k.tail();
+                let all: Vec<_> = k.volumes.values().filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
+                let fits = |v: &Arc<Volume>| k.uses().get(&v.id).is_some_and(|u| u.open == 0 && u.live > 0 && u.live <= room);
+                (all.into_iter().filter(fits).min_by_key(|v| v.id), tail)
+            });
+            let Some(v) = next else { return Ok(None) };
+            if !self.shrinks(&v) {
+                self.known(|k| k.needs.dense.insert(v.id));
+                continue;
+            }
+            // nothing more is added to it
+            if tail == Some(v.id) {
+                let mut t = self.tail.lock().unwrap();
+                self.look(&mut t)?;
+                if t.vol.as_ref().is_some_and(|t| t.id == v.id) {
+                    self.close(&mut t)?;
+                }
+            }
+            // (somebody has written to it at this moment: later)
+            let still = self.known(|k| k.tail() != Some(v.id) && k.uses().get(&v.id).is_some_and(|u| u.open == 0));
+            return Ok(still.then_some(v));
+        }
+    }
+    /// Would the pieces in this volume take less room if they were written now? Some from all over it tell.
+    fn shrinks(&self, v: &Volume) -> bool {
+        const LOOKS: usize = 24;
+        let Some(all) = self.pieces(v.id, 0, end_of(v), false) else { return false };
+        let (mut was, mut is) = (0, 0);
+        for p in all.iter().step_by(all.len().div_ceil(LOOKS).max(1)) {
+            if let Ok(d) = v.piece(p.at, &p.id) {
+                was += p.stored as usize;
+                is += self.pack(&d, packing::FAST, false).0.map_or(d.len(), |z| z.len() - HEAD).min(p.stored as usize);
+            }
+        }
+        is < was / 100 * 85
     }
     /// The disk is full for an upload. True: tidy() can win space, and has been asked to.
     pub(super) fn wants_room(&self) -> bool {
@@ -357,7 +415,7 @@ impl Blobs {
         let end = end_of(v);
         *off = v.walk(*off, end, false, &mut |f| {
             if let Found::Good(at, h) = f {
-                let from = Spot { vol: v.id, off: at as u32, len: h.len };
+                let from = Spot::of(v.id, at, &h);
                 if self.known(|k| k.blobs.get(&h.id).is_some_and(|b| b.spots.get(h.n as usize) == Some(&from))) {
                     found.push((h, from));
                     bytes += h.size();
@@ -366,8 +424,19 @@ impl Blobs {
             bytes < STEP
         });
         for (h, from) in found {
-            if let Ok(b) = v.piece(from.off as u64, &h.id) {
-                moved.push(Move { id: h.id, n: h.n, from, to: self.append_for(h.id, h.n, h.last, &b, true)? });
+            // (one with a dictionary gets that of the volume it goes to)
+            if let Ok((mut h, mut b)) = v.portable(from.off as u64, &h.id) {
+                let mut with = None;
+                // (the old one goes, so the new one is compared with it)
+                if self.packs()
+                    && let Ok(d) = if h.raw == 0 { Ok(b.clone()) } else { v.piece(from.off as u64, &h.id) }
+                    && let (Some(z), s) = self.pack(&d, packing::WELL, true)
+                    && z.len() - HEAD < b.len()
+                {
+                    (h.raw, h.len, h.sum) = (d.len() as u32, (z.len() - HEAD) as u32, sum(&z[HEAD..]));
+                    (b, with) = (z[HEAD..].to_vec(), s);
+                }
+                moved.push(Move { id: h.id, n: h.n, from, to: self.append_record(h, &mut [&[0; HEAD][..], &b].concat(), true, with.as_deref())? });
             }
         }
         Ok(*off < end)

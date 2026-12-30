@@ -92,7 +92,7 @@ fn lists_of_blobs() {
     use crate::storage::blobs::Piece;
     let (_d, a) = archive();
     let a = Arc::new(a);
-    let piece = |n: u8, at: u64| Piece { id: [n; 12], n: 0, last: true, len: 24, at };
+    let piece = |n: u8, at: u64| Piece { id: [n; 12], n: 0, last: true, len: 24, stored: 24, at };
     let all: Vec<Piece> = (0..6).map(|n| piece(n, 64 + n as u64 * 64)).collect();
     range(&a, 7, 0, 64 * 5);
     let mut l: Vec<Range> = [&all[..2], &all[2..4], &all[4..]].iter().map(|p| index::save(&a, 7, p).unwrap().unwrap()).collect();

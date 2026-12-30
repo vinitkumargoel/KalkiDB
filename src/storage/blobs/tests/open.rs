@@ -256,7 +256,7 @@ fn volumes_in_files() {
         true
     });
     assert_eq!(good, blobs.len() + 1);
-    let h = Head { id: copy, n: 0, last: true, len: 3, sum: 0 };
+    let h = Head { id: copy, n: 0, last: true, len: 3, raw: 0, sum: 0 };
     let at = |vol, off| Head::read(&h.write(7, 64), vol, off);
     assert!(at(7, 64) == Some(h) && at(7, 72).is_none() && at(8, 64).is_none());
 }
@@ -269,7 +269,7 @@ fn what_never_got_to_the_disk_replaces_nothing() {
     let id = put(&b, b"content");
     close(&b);
     let copy = b.append(id, 0, true, b"content").unwrap();
-    let path = b.known(|k| k.volumes[&copy.vol].path.clone());
+    let path = b.known(|k| k.volumes[&{ copy.vol }].path.clone());
     b.tail.lock().unwrap().vol = None; // as flush() does after an error
     let other = put(&b, b"other");
     drop(b);
@@ -282,7 +282,7 @@ fn a_flush_that_failed_is_not_made_up_for() {
     let d = Dir::new("failed");
     let b = Blobs::open(&d.0).unwrap();
     let spot = b.append([7; 12], 0, true, b"content").unwrap();
-    let v = b.known(|k| k.volumes[&spot.vol].clone());
+    let v = b.known(|k| k.volumes[&{ spot.vol }].clone());
     *v.failed.lock().unwrap() = true; // flush() has just been told so, and before it can say more, the volume ends
     assert!(b.close(&mut b.tail.lock().unwrap()).is_err() && !b.known(|k| k.safe(&[spot])));
 }

@@ -1,6 +1,7 @@
 //! Saves what can be read of damaged volumes to a new data directory, for `--repairTo`.
 use super::open::paths;
-use super::volume::{HEAD, HEADER, Volume, id_of, readable};
+use super::shared::is_shared;
+use super::volume::{FORMAT, HEAD, HEADER, Volume, id_of, readable};
 use super::walk::Found;
 use super::{Blobs, DIR};
 use crate::base::sys::{self, FileExt};
@@ -27,7 +28,7 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
     for p in old {
         // its id is in its name too, so nothing depends on its beginning
         let id = id_of(&p).unwrap_or(0);
-        let mut v = Volume::of(id, id, p.clone(), File::open(&p)?);
+        let mut v = Volume::of(id, id, FORMAT, p.clone(), File::open(&p)?);
         let len = v.file.metadata()?.len();
         if len <= HEADER {
             continue; // a crash left it before anything was in it
@@ -41,12 +42,18 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
             }
         }
         let upto = v.find_list(len).map_or(len, |l| l.at);
-        let copy = Volume::create_as(&new, v.id)?;
+        let copy = Volume::create_as(&new, v.id, v.format)?;
         let (mut pos, mut done) = (HEADER, Ok(()));
         v.walk(HEADER, upto, true, &mut |f| {
             let (at, to) = match f {
+                Found::Good(_, h) if is_shared(&h.id) => return true,
                 Found::Good(off, h) => {
-                    done = v.piece(off, &h.id).and_then(|content| {
+                    done = v.portable(off, &h.id).or_else(|e| if e.kind() == io::ErrorKind::InvalidData { Err(None) } else { Err(Some(e)) }).map(Some).or_else(|e| e.map_or(Ok(None), Err)).and_then(|r| {
+                        // (what it needs of the volume is damaged)
+                        let Some((h, content)) = r else {
+                            bad.push(format!("{}: {} bytes from byte {off} on", p.display(), h.size()));
+                            return Ok(());
+                        };
                         copy.file.write_all_at(&h.write(copy.born, pos), pos)?;
                         copy.file.write_all_at(&content, pos + HEAD as u64)?;
                         // (the padding too: the file must not end before its last record does)

@@ -1,6 +1,7 @@
 mod clean;
 mod mend;
 mod open;
+mod packing;
 
 use super::volume::PIECE;
 use super::*;
