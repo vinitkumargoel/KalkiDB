@@ -54,6 +54,8 @@ pub struct Parts {
     pub(in crate::storage) kept: Mutex<crate::storage::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub(in crate::storage) extra: Option<Box<Extra>>,
+    /// What documents were like that sorts still have to give.
+    pub(in crate::storage) earlier: std::sync::Arc<crate::storage::earlier::Earlier>,
     /// Values of fields that queries go through again and again.
     pub cols: crate::storage::cols::Columns,
     /// Set while records and indexes disagree.

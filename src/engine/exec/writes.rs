@@ -81,7 +81,7 @@ impl<'a> Target<'a> {
         if told {
             self.open()?;
             self.d.claimed(rid, 0)?;
-            if edits.is_empty() || !crate::storage::oplog::describe_few(self.c, old, u) {
+            if edits.is_empty() || !crate::storage::oplog::describe_few(self.c, old, u, &paths) {
                 return Ok(None);
             }
         }
@@ -157,9 +157,10 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
                 passed.note(rid, doc);
                 (hit, what) = (rid, meta::now());
                 Ok(false)
-            })
+            })?;
+            Ok(cu.passed())
         });
-        match found {
+        let passed_over = match found {
             Err(e) if e.code == QUERY_PLAN_KILLED => {
                 plan_again(c, run, e)?;
                 continue;
@@ -167,6 +168,10 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             r => r?,
         };
         if hit == NO_RID {
+            if passed_over {
+                run.tick(1)?;
+                continue; // somebody was faster with the first one, but there may be others
+            }
             return Ok(None);
         }
         let mut d = c.change()?;

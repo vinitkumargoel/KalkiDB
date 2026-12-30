@@ -8,7 +8,7 @@ use crate::commands::cmd::args::{names, not_stable, stable, takes, unknown};
 use crate::commands::cmd::context::{Cx, is_change_stream};
 use crate::commands::rights::On;
 use crate::commands::session::{self, Concern};
-use crate::commands::table::{READS, STABLE, WRITES};
+use crate::commands::table::{READS, STABLE};
 use crate::language::expr;
 use crate::replication::repl;
 use crate::sharding::router;
@@ -209,7 +209,8 @@ impl<'a> Cx<'a> {
                 }
                 b"writeConcern" => {
                     let c = Concern::parse(&e, self.name)?;
-                    if !e.is_nullish() && (!self.command.has(WRITES) || self.name == "setClusterParameter") {
+                    // (a pipeline may have one even if it only reads)
+                    if !e.is_nullish() && (!self.writes() && self.name != "aggregate" || self.name == "setClusterParameter") {
                         return err(INVALID_OPTIONS, "Command does not support writeConcern");
                     }
                     if self.srv.repl.is_none() && !router::on() {

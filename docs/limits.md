@@ -53,10 +53,15 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.
 - **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
-- **Only sorts and groups go to disk.** A sort that needs more than 100 MB and a `$group` that needs more than 400 MB, or either one more than an eighth
-  of a small machine's memory, goes on in a file without a name in the data folder, unless `allowDiskUse` is false. On a `mongos` router they can't.
-  The file can grow larger than the data that is read. All such files together may take half of the free disk; past that a query fails with code 14031. One group still has to fit in memory. Every other stage, and the results of a pipeline
+- **Stages that need all documents go to disk** when they outgrow their share of memory: a sort or `$sample` at 100 MB, and a `$group`, `$setWindowFields`, `$fill` or
+  `$bucketAuto` at 400 MB, or any of them earlier on a small machine, at an eighth of its memory. They go on in a file without a name in the data folder, unless `allowDiskUse`
+  is false. On a `mongos` router they can't.
+  The file can grow larger than the data that is read. All such files together may take half of the free disk; past that a query fails with code 14031. One group still has to fit in memory.
+  A window partition need not: about 24 bytes for each of its documents have to, and what the functions keep of the window. Which of several documents with equal sort values comes first
+  may be another one on disk than in memory, so sort a window by something unique if that matters. Every other stage, and the results of a pipeline
   that ends in one of these stages, may hold 512 MB, and all of them together a third of the machine's memory; past that the query fails.
+- **Between two stages a document may be larger than 16 MB:** up to 512 MB, as long as there is memory. One array that `$push`, `$addToSet` and their kind gather may have 100 MB, as in MongoDB.
+  A text that an expression makes may have 64 MB there. Only what leaves the pipeline, to a client or a collection, has the limit of 16 MB.
   The memory goes back to the system about a second after the query.
 - **`$lookup` without an index** reads the other collection a few times, then holds the places of its values in memory: about 12 bytes for each
   document, 100 MB at most and less on a small machine. Past that, and after each change to that collection, it reads the collection again, so
@@ -91,6 +96,10 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
   Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
+- **A sort gives documents as they were when it found their order**, also those that others change or remove before they are given, as in MongoDB. For that the
+  server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,
+  at most 256 MB). Past that the oldest are let go, and those documents come in their old places as they are now, or not at all if they are gone. When the order is that of an index,
+  what was removed or does not match any more is left out.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.

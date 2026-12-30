@@ -8,6 +8,7 @@ mod near;
 mod planning;
 mod query;
 mod random;
+mod ranks;
 mod rules;
 mod run;
 mod scan;

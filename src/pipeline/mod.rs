@@ -16,6 +16,7 @@ pub mod part;
 pub mod pipe;
 pub mod reads;
 pub mod shared;
+pub mod spool;
 pub mod stage;
 pub mod stages;
 pub mod token;

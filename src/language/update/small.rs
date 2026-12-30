@@ -16,7 +16,7 @@ impl Update {
         if items.len() > 16 || !filters.is_empty() {
             return None;
         }
-        let mut small = Small { cx: Cx { root: old, filters, insert: false, forced: Cell::new(false) }, edits: vec![], sizes: vec![] };
+        let mut small = Small { cx: Cx { root: old, filters, insert: false, forced: Cell::new(false), named: Cell::new(false), tells: false }, edits: vec![], sizes: vec![] };
         let mut paths = vec![];
         for i in items.iter().filter(|i| !i.insert_only) {
             if &*i.segs[0] == b"_id" || matches!(i.op, Op::Rename(_)) || i.segs.iter().any(|s| s.is_empty() || s[0] == b'$') {

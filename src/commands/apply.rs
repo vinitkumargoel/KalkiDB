@@ -8,7 +8,7 @@ use crate::types::show::json;
 use crate::language::query::M;
 use crate::commands::rights::On;
 use crate::storage::store::{Coll, NEXT_UUID, valid_db};
-use crate::language::update::Update;
+use crate::language::update::{Update, id_first};
 use std::sync::Arc;
 
 pub const COMMANDS: &[Command] = &[
@@ -243,6 +243,9 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         (_, None) => return trouble(),
         (_, Some(rid)) => {
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
+            if get(&new, b"_id").is_some_and(|x| (x.t, x.v) != (id.t, id.v)) && d.doc(log, rid).and_then(|old| get(old, b"_id")).is_some_and(|x| (x.t, x.v) == (id.t, id.v)) {
+                return err(ID_MISMATCH, "in Collection::updateDocument _id mismatch");
+            }
             fit(&c, &new, d.doc(log, rid), unchecked)?;
             crate::storage::oplog::given(get(doc, b"diff").is_some());
             let r = ready(&new, how, &mut buf).and_then(|x| d.replace(log, &c, rid, x));
@@ -274,7 +277,8 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
         let d = o.begin();
         differ(old, opt_doc(u, "diff"), &mut o, &mut { MAX_DOC })?;
         o.end(d);
-        return Ok(o);
+        // a pipeline that dropped the _id is logged like that, and the document keeps it all the same
+        return Ok(id_first(o, old).0);
     }
     let mut x = vec![];
     let d = x.begin();
@@ -461,5 +465,101 @@ mod tests {
         new.end(d);
         assert_eq!(new, old);
     }
+
+    /// Numbers that look random and are the same in every run.
+    struct Dice(u64);
+    impl Dice {
+        fn roll(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 20) as usize % n
+        }
+        fn pick<T: Copy>(&mut self, all: &[T]) -> T {
+            all[self.roll(all.len())]
+        }
+        /// A value with others in it, up to so deep.
+        fn value(&mut self, o: &mut Vec<u8>, key: &str, deep: usize) {
+            match self.roll(if deep == 0 { 4 } else { 9 }) {
+                0 => o.raw(NULL, key.as_bytes(), &[]),
+                1 => o.f64(key, self.pick(&[f64::NAN, 1.0, 2.5])),
+                2 | 3 => o.i32(key, self.roll(4) as i32),
+                4..7 => o.raw(ARRAY, key.as_bytes(), &self.list(deep - 1)),
+                _ => o.doc(key, &self.fields(deep - 1, &["x", "y", "z"])),
+            }
+        }
+        fn fields(&mut self, deep: usize, names: &[&str]) -> Vec<u8> {
+            crate::types::bson::doc(|o| names.iter().for_each(|k| if self.roll(4) > 0 { self.value(o, k, deep) }))
+        }
+        fn list(&mut self, deep: usize) -> Vec<u8> {
+            let n = self.roll(4);
+            crate::types::bson::doc(|o| (0..n).for_each(|i| self.value(o, &i.to_string(), deep)))
+        }
+        /// One operator with one or two paths, or two such operators.
+        fn update(&mut self) -> Vec<u8> {
+            const PATHS: &[&str] = &["a", "b", "c", "n", "a.0", "a.x", "a.1.y", "b.x.y", "b.$[]", "b.$[].x", "a.$[i]", "c.$[i].x", "c.$[].$[i]", "a.x.0", "b.4", "n.x.z"];
+            let mut ops = vec!["$set", "$unset", "$inc", "$mul", "$min", "$max", "$push", "$addToSet", "$pull", "$pop", "$rename"];
+            crate::types::bson::doc(|o| {
+                for _ in 0..1 + self.roll(2) {
+                    let op = ops.swap_remove(self.roll(ops.len()));
+                    let paths = crate::types::bson::doc(|o| {
+                        let first = self.roll(PATHS.len());
+                        for p in [first, first + 1 + self.roll(PATHS.len() - 1)].iter().take(1 + self.roll(2)).map(|i| PATHS[i % PATHS.len()]) {
+                            match op {
+                                "$pop" => o.i32(p, self.pick(&[1, -1])),
+                                "$rename" => o.str(p, self.pick(&["n", "z", "b", "y.k"])),
+                                "$inc" | "$mul" => o.i32(p, self.roll(3) as i32),
+                                "$push" | "$addToSet" => {
+                                    let each = self.list(1);
+                                    let more = crate::types::bson::doc(|o| {
+                                        o.raw(ARRAY, b"$each", &each);
+                                        for (k, v) in [("$slice", self.roll(7) as i32 - 3), ("$position", self.roll(5) as i32), ("$sort", 1)] {
+                                            if op == "$push" && self.roll(3) == 0 {
+                                                o.i32(k, v);
+                                            }
+                                        }
+                                    });
+                                    o.doc(p, &more)
+                                }
+                                _ => self.value(o, p, 1),
+                            }
+                        }
+                    });
+                    o.doc(op, &paths);
+                }
+            })
+        }
+    }
+    /// What an update tells the log must lead from the old document to the new one, and may not be nothing if something was changed.
+    #[test]
+    fn what_updates_tell_leads_to_the_new_document() {
+        use crate::language::update::told::Told;
+        let mut r = Dice(0x9E37_79B9_7F4A_7C15);
+        let filters = crate::types::bson::doc(|o| o.doc("0", &crate::types::bson::doc(|o| o.doc("i", &crate::types::bson::doc(|o| o.i32("$ne", 1))))));
+        let (mut told, mut same) = (0, 0);
+        for _ in 0..120_000 {
+            let old = r.fields(3, &["_id", "a", "b", "c", "n"]);
+            let u = r.update();
+            let named = u.windows(4).any(|w| w == b"$[i]");
+            let el = |v| El { t: DOC, key: b"", v };
+            let Ok(update) = Update::parse(&el(&u), named.then_some(El { t: ARRAY, key: b"", v: &filters })) else { continue };
+            let Ok(x) = update.change(&old, &M::True, true) else { continue };
+            let what = || format!("{} by {} gives {}", json(&el(&old)), json(&el(&u)), json(&el(&x.doc)));
+            assert_eq!(update.apply(&old, &M::True, false).unwrap(), (x.doc.clone(), x.wrote), "{}", what());
+            if x.doc == old && !x.wrote {
+                continue;
+            }
+            let Told::Diff(diff) = &x.told else { panic!("nothing told: {}", what()) };
+            assert!(!is_empty(diff), "told as nothing: {}", what());
+            let again = changed(&old, &crate::types::bson::doc(|o| {
+                o.i32("$v", 2);
+                o.doc("diff", diff);
+            }))
+            .unwrap();
+            assert_eq!(json(&el(&again)), json(&el(&x.doc)), "{} and {}", what(), json(&el(diff)));
+            told += 1;
+            same += (x.doc == old) as usize;
+        }
+        assert!(told > 10_000 && same > 50, "{told} {same}");
+    }
 }
- 

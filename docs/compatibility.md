@@ -76,7 +76,8 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
   operation that had to wait has one field more, [`waits`](slow.md).
 - **Regular expressions:** the options `(*LIMIT_MATCH)`, `(*LIMIT_RECURSION)` and `(*BSR_ANYCRLF)` at the start of a pattern are refused.
 - **Scripts:** `ArrayBuffer` and typed arrays do not exist in server-side JavaScript.
-- **Documents over 16 MB:** the limits between two stages of a pipeline are a little different, as is the limit of `distinct` on a view.
+- **Documents over 16 MB:** between two stages of a pipeline MongoDB allows 100 MB in one array of `$lookup`, `$graphLookup` or `$facet` and 16 MB in one text. Here it is
+  512 MB for a whole document and 64 MB for a text. Copies count each time, where MongoDB counts what they share once, so `$concatArrays` of the same 90 MB six times fails only here. The limit of `distinct` on a view is a little different, too.
 - **A field that a document has twice:** a projection such as `{a: 1, g: 1}` stops in MongoDB after two fields, so a second `a` hides `g`. Here `g`
   is kept.
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
