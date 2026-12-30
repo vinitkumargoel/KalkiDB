@@ -1,25 +1,358 @@
-//! Taking back the space of blobs that nobody needs. Base version: they can't be found any more, but their space stays taken.
-use super::{Blobs, Id};
+//! Taking back the space of blobs that nobody needs.
+//!
+//! Each volume has a count of what it holds that is needed: pieces of whole blobs, and those of blobs that are still being written. A
+//! volume goes when both are nothing, and for no other reason. One that is more than half dead, or less on a full disk, gets there by having its living pieces
+//! written once more, at the end of the newest volume. The order makes that safe: the copies are on disk first, then the places change
+//! in memory, all at once, and then the old volume goes. After a crash in between a piece is there twice, and a start takes one of them.
+//!
+//! All this is known in memory alone. A blob that was dropped comes back with a restart, as long as its volume is there, and the next
+//! keep() finds it.
+use super::volume::{HEADER, PIECE, SIZE, Volume, record_size};
+use super::write::SPARE;
+use super::{Blobs, Id, Known, Spot};
+use crate::base::report::say;
+use crate::base::sys;
+use crate::storage::gate;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// What keep() has done.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct Kept {
     pub dropped: u64,
 }
+/// What volumes hold that is needed, and which of them takes new records.
+#[derive(Default)]
+pub(super) struct Needs {
+    /// By volume. None: not counted yet, as after a start.
+    vols: Option<HashMap<u64, Use>>,
+    /// The volume at the end, which is never cleaned while it is that. None: nobody has written since the start, and the newest one
+    /// may become it.
+    pub(super) tail: Option<Option<u64>>,
+    /// The highest id there was. A new one is higher, also when that volume is gone and the clock has been set back.
+    pub(super) highest: u64,
+    /// Blobs whose id doesn't tell when they were done: an upload that took long, or a blob that another member began. In the order in
+    /// which they were done.
+    late: VecDeque<(Instant, Id)>,
+    /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
+    stuck: HashSet<u64>,
+}
+#[derive(Default, Clone, Copy)]
+struct Use {
+    /// Bytes of records that belong to whole blobs, and how many records that are.
+    live: u64,
+    pieces: u32,
+    /// Records of blobs that are being written, or moved here.
+    open: u32,
+}
+/// A blob is `late` when its id is older than this many seconds at its end. (In builds for tests, where an hour may last seconds: always.)
+const LATE: u32 = if cfg!(debug_assertions) { 0 } else { 600 };
+/// So long is a late one remembered. A scan of all cards takes less.
+const REMEMBERED: Duration = Duration::from_secs(86_400);
+/// So many bytes are moved between two flushes. An upload that ends meanwhile waits for no more than that.
+const STEP: u64 = 4 * PIECE as u64;
+
+/// At the most, for each piece in the list that a full volume has at its end.
+const LISTED: u64 = 40;
+
+/// A piece that has been written once more.
+struct Move {
+    id: Id,
+    n: u32,
+    from: Spot,
+    to: Spot,
+}
+impl Use {
+    /// Bytes that go when a volume that has so many is written anew. Not the list at its end, which the new one gets too.
+    fn dead(&self, v: &Volume) -> u64 {
+        (v.end() - HEADER).saturating_sub(self.live).saturating_sub(LISTED * self.pieces as u64)
+    }
+}
+impl Known {
+    fn uses(&mut self) -> &mut HashMap<u64, Use> {
+        self.needs.vols.get_or_insert_with(|| {
+            let mut all: HashMap<u64, Use> = HashMap::new();
+            for s in self.blobs.values().flat_map(|b| b.spots.iter()) {
+                let u = all.entry(s.vol).or_default();
+                u.live += s.size();
+                u.pieces += 1;
+            }
+            all
+        })
+    }
+    /// A record of a blob that is not whole yet has been written.
+    pub(super) fn opened(&mut self, s: &Spot) {
+        self.uses().entry(s.vol).or_default().open += 1;
+    }
+    /// These records belong to a whole blob now (`live`), or to none and never will.
+    pub(super) fn settle(&mut self, spots: &[Spot], live: bool) {
+        for s in spots {
+            let u = self.uses().entry(s.vol).or_default();
+            // (were a count ever wrong, it should wrap: then the volume stays, instead of going too early)
+            u.open = u.open.wrapping_sub(1);
+            if live {
+                u.live = u.live.wrapping_add(s.size());
+                u.pieces = u.pieces.wrapping_add(1);
+            }
+        }
+    }
+    /// A whole blob doesn't need these any more.
+    pub(super) fn release(&mut self, spots: &[Spot]) {
+        for s in spots {
+            let u = self.uses().entry(s.vol).or_default();
+            u.live = u.live.wrapping_sub(s.size());
+            u.pieces = u.pieces.wrapping_sub(1);
+        }
+    }
+    /// Remembers when a blob was done, if its id doesn't say it.
+    pub(super) fn done(&mut self, id: Id) {
+        let now = Instant::now();
+        if (crate::base::clock::now_ms() / 1000).abs_diff(second_of(&id) as i64) >= LATE as u64 {
+            self.needs.late.push_back((now, id));
+        }
+        while self.needs.late.front().is_some_and(|x| now - x.0 > REMEMBERED) {
+            self.needs.late.pop_front();
+        }
+    }
+    /// Living bytes and open records in all volumes.
+    #[cfg(test)]
+    pub(super) fn counted(&mut self) -> (u64, u32) {
+        self.uses().values().fold((0, 0), |a, u| (a.0 + u.live, a.1 + u.open))
+    }
+    /// The volume at the end, or the one that will be.
+    pub(super) fn tail(&self) -> Option<u64> {
+        self.needs.tail.unwrap_or_else(|| self.volumes.keys().max().copied())
+    }
+    fn dead(&mut self, vol: u64) -> bool {
+        let u = self.uses().get(&vol).copied().unwrap_or_default();
+        let dead = u.live == 0 && u.open == 0;
+        debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
+        dead
+    }
+    /// Takes out those of these volumes that nobody needs. Their files are to be deleted.
+    pub(super) fn take_dead(&mut self, vols: impl IntoIterator<Item = u64>) -> Vec<Arc<Volume>> {
+        let tail = self.tail();
+        let dead: Vec<u64> = vols.into_iter().filter(|v| Some(*v) != tail && self.volumes.contains_key(v) && self.dead(*v)).collect();
+        dead.iter().filter_map(|v| self.take_out(*v)).collect()
+    }
+    fn take_out(&mut self, vol: u64) -> Option<Arc<Volume>> {
+        self.uses().remove(&vol);
+        self.needs.stuck.remove(&vol);
+        self.needs.highest = self.needs.highest.max(vol);
+        self.volumes.remove(&vol)
+    }
+    /// Are these records on disk?
+    pub(super) fn safe(&self, spots: &[Spot]) -> bool {
+        spots.iter().all(|s| self.volumes.get(&s.vol).is_some_and(|v| v.synced() >= s.off as u64 + s.size()))
+    }
+}
+impl Spot {
+    /// Bytes of the whole record.
+    fn size(&self) -> u64 {
+        record_size(self.len as usize)
+    }
+}
+fn second_of(id: &Id) -> u32 {
+    u32::from_be_bytes(id[..4].try_into().unwrap())
+}
+/// The volumes of these places, each once.
+pub(super) fn volumes_of(spots: &[Spot]) -> HashSet<u64> {
+    spots.iter().map(|s| s.vol).collect()
+}
 impl Blobs {
+    /// How many blobs there are.
+    pub fn count(&self) -> usize {
+        self.known(|k| k.blobs.len())
+    }
     /// Forgets blobs. Who reads one of them now may go on.
     pub fn remove(&self, ids: &[Id]) {
-        self.known(|k| ids.iter().for_each(|id| _ = k.blobs.remove(id)));
+        self.forget(ids, |_, _| true);
     }
-    /// Forgets all blobs begun before `second` (since 1970) that nobody needs. Those being written stay.
+    /// Forgets those of these blobs that `f` allows, and deletes volumes in which nothing is left. How many blobs went.
+    fn forget(&self, ids: &[Id], f: impl Fn(&Known, &Id) -> bool) -> u64 {
+        let mut n = 0;
+        // (not all at once, or readers would wait for long)
+        for ids in ids.chunks(1000) {
+            let (dead, tail) = self.known(|k| {
+                let mut touched = HashSet::new();
+                k.uses(); // counted while they are still there
+                for id in ids {
+                    if f(k, id)
+                        && let Some(b) = k.blobs.remove(id)
+                    {
+                        k.release(&b.spots);
+                        touched.extend(volumes_of(&b.spots));
+                        n += 1;
+                    }
+                }
+                let tail = k.tail().is_some_and(|t| touched.contains(&t));
+                (k.take_dead(touched), tail)
+            });
+            _ = self.delete(dead); // tidy() tries again, and tells
+            if tail {
+                _ = self.delete_tail(PIECE as u64);
+            }
+        }
+        n
+    }
+    /// Forgets all blobs begun before `second` (since 1970), and done before it, that nobody needs. Those being written stay.
     pub fn keep(&self, needed: &dyn Fn(&Id) -> bool, second: u32) -> Kept {
-        let old: Vec<Id> = self.known(|k| k.blobs.keys().copied().collect());
-        let old: Vec<Id> = old.into_iter().filter(|id| u32::from_be_bytes(id[..4].try_into().unwrap()) < second && !needed(id)).collect();
-        self.remove(&old);
-        Kept { dropped: old.len() as u64 }
+        let age = Duration::from_secs((crate::base::clock::now_ms() / 1000 - second as i64).max(0) as u64);
+        let (all, late) = self.known(|k| {
+            let late: HashSet<Id> = k.needs.late.iter().rev().take_while(|x| x.0.elapsed() < age).map(|x| x.1).collect();
+            (k.blobs.keys().copied().collect::<Vec<Id>>(), late)
+        });
+        let old: Vec<Id> = all.into_iter().filter(|id| second_of(id) < second && !late.contains(id) && !needed(id)).collect();
+        Kept { dropped: self.forget(&old, |k, id| !k.open.contains(id)) }
     }
-    /// Wins space back, if there is enough to win. Called now and then from a thread of its own.
-    pub fn tidy(&self) -> std::io::Result<()> {
+    /// Deletes the files of volumes that have been taken out. One that can't be deleted now comes back as a dead one.
+    pub(super) fn delete(&self, dead: Vec<Arc<Volume>>) -> io::Result<()> {
+        let mut r = Ok(());
+        for v in dead {
+            // (while somebody copies the data directory, nothing in it goes)
+            let gone = if gate::shut() { Err(None) } else { sys::remove(&v.path).map_err(Some) };
+            match gone {
+                Err(Some(e)) if e.kind() != io::ErrorKind::NotFound => {
+                    self.known(|k| k.volumes.insert(v.id, v));
+                    r = Err(e);
+                }
+                Err(None) => _ = self.known(|k| k.volumes.insert(v.id, v)),
+                _ => {}
+            }
+        }
+        r
+    }
+    /// Deletes the volume at the end too, if nothing in it is needed and it has so many bytes. The next upload begins a new one. Whoever
+    /// writes to it at this moment keeps it.
+    fn delete_tail(&self, least: u64) -> io::Result<()> {
+        let Ok(mut t) = self.tail.try_lock() else { return Ok(()) };
+        self.look(&mut t)?;
+        let Some(v) = t.vol.clone().filter(|v| v.end() >= HEADER + least) else { return Ok(()) };
+        let dead = self.known(|k| {
+            let v = if k.dead(v.id) { k.take_out(v.id) } else { None };
+            if v.is_some() {
+                k.needs.tail = Some(None);
+            }
+            v
+        });
+        if dead.is_some() {
+            t.vol = None;
+        }
+        drop(t);
+        self.delete(dead.into_iter().collect())
+    }
+    /// Is there so little room that uploads are refused, or will be soon?
+    fn tight(&self) -> bool {
+        sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < SPARE.min(all / 4) + SIZE)
+    }
+    /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then
+    /// from a thread of its own, by one at a time.
+    pub fn tidy(&self) -> io::Result<bool> {
+        self.delete(self.known(|k| k.take_dead(k.volumes.keys().copied().collect::<Vec<_>>())))?;
+        self.delete_tail(1)?;
+        let tight = self.tight();
+        if tight {
+            self.end_tail()?;
+        }
+        let most_dead = self.known(|k| {
+            let tail = k.tail();
+            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
+            // (on a full disk even a little is worth the work)
+            let worth = |v: &Volume, u: Use| Some(u.dead(v)).filter(|d| u.open == 0 && *d > if tight { u.live / 8 } else { u.live });
+            all.into_iter().filter_map(|v| Some((worth(&v, k.uses().get(&v.id).copied().unwrap_or_default())?, v))).max_by_key(|x| x.0)
+        });
+        let Some((_, v)) = most_dead else { return Ok(false) };
+        self.empty(&v, !tight)?;
+        Ok(true)
+    }
+    /// On a full disk nothing is added to the last volume, so what is dead in it would stay for ever. It ends here if that is much, and
+    /// is cleaned like the others then.
+    fn end_tail(&self) -> io::Result<()> {
+        let mut t = self.tail.lock().unwrap();
+        self.look(&mut t)?;
+        let Some(v) = &t.vol else { return Ok(()) };
+        let u = self.known(|k| k.uses().get(&v.id).copied().unwrap_or_default());
+        if u.open == 0 && u.dead(v) > SIZE / 8 { self.close(&mut t) } else { Ok(()) }
+    }
+    /// Writes what lives in a volume once more, and deletes it. `gently`: so that others hardly notice.
+    fn empty(&self, v: &Arc<Volume>, gently: bool) -> io::Result<()> {
+        let mut off = HEADER;
+        loop {
+            let start = Instant::now();
+            let mut moved = vec![];
+            let more = self.copy_some(v, &mut off, &mut moved);
+            // (what has been copied counts, also if the next piece could not be)
+            self.change_places(moved)?;
+            if !more? {
+                break;
+            }
+            if gate::shut() {
+                return Ok(());
+            }
+            if gently {
+                std::thread::sleep((start.elapsed() * 2).min(Duration::from_secs(1)));
+            }
+        }
+        let left = self.known(|k| k.volumes.contains_key(&v.id) && !k.dead(v.id) && k.needs.stuck.insert(v.id));
+        if left {
+            say('W', "STORAGE", &format!("{} has damaged parts. What could be read has been moved, and the file stays as it is", v.path.display()));
+        }
         Ok(())
     }
+    /// Copies the next living pieces from `off` on. False: there are no more.
+    fn copy_some(&self, v: &Arc<Volume>, off: &mut u64, moved: &mut Vec<Move>) -> io::Result<bool> {
+        let mut bytes = 0;
+        while *off < v.end() {
+            let Ok(Some(h)) = v.head(*off) else { return Ok(false) };
+            let from = Spot { vol: v.id, off: *off as u32, len: h.len };
+            if self.known(|k| k.blobs.get(&h.id).is_some_and(|b| b.spots.get(h.n as usize) == Some(&from))) {
+                // (what can't be read stays where it is, and keeps its volume)
+                if let Ok(b) = v.piece(*off, &h.id) {
+                    moved.push(Move { id: h.id, n: h.n, from, to: self.append(h.id, h.n, h.last, &b, true)? });
+                }
+                bytes += h.size();
+            }
+            *off += h.size();
+            if bytes >= STEP {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    /// From here on the copies count, once they are on disk. Whoever reads the old ones has their volume open.
+    fn change_places(&self, mut moved: Vec<Move>) -> io::Result<()> {
+        if moved.is_empty() {
+            return Ok(());
+        }
+        moved.sort_by_key(|m| m.id);
+        let r = self.flush();
+        let (dead, safe) = self.known(|k| {
+            let safe = r.is_ok() && k.safe(&moved.iter().map(|m| m.to).collect::<Vec<_>>());
+            for all in moved.chunk_by(|a, b| a.id == b.id) {
+                let mut spots = k.blobs.get(&all[0].id).map_or(vec![], |b| b.spots.to_vec());
+                for m in all {
+                    // (it may have been deleted meanwhile)
+                    let live = safe && spots.get(m.n as usize) == Some(&m.from);
+                    k.settle(&[m.to], live);
+                    if live {
+                        k.release(&[m.from]);
+                        spots[m.n as usize] = m.to;
+                    }
+                }
+                if let Some(b) = k.blobs.get_mut(&all[0].id) {
+                    b.spots = spots.into();
+                }
+            }
+            (k.take_dead(volumes_of(&moved.iter().flat_map(|m| [m.from, m.to]).collect::<Vec<_>>())), safe)
+        });
+        self.delete(dead)?;
+        r?;
+        if safe { Ok(()) } else { Err(unsafe_volume()) }
+    }
+}
+/// A volume could not be flushed. What was written to it since may be gone, even if a second flush says that all is well.
+pub(super) fn unsafe_volume() -> io::Error {
+    io::Error::other("a volume of files could not be written to disk")
 }

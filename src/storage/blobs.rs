@@ -27,6 +27,7 @@ use crate::base::lock::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use clean::Needs;
 use volume::Volume;
 
 /// Of a blob. The first four bytes are the second it was begun in, as in an ObjectId.
@@ -54,6 +55,8 @@ struct Known {
     volumes: HashMap<u64, Arc<Volume>>,
     /// Blobs that are being written: nobody can find them, and nobody may take them for leftovers.
     open: HashSet<Id>,
+    /// What each volume holds that is needed (clean.rs).
+    needs: Needs,
 }
 /// The volume that is written to.
 #[derive(Default)]
@@ -61,6 +64,7 @@ struct Tail {
     vol: Option<Arc<Volume>>,
     /// Where the next record goes.
     pos: u64,
+    /// The newest one that a start has found has been looked at, whether it takes more.
     looked: bool,
 }
 /// The newest volume as it is on disk, for a backup or a copy.
@@ -110,8 +114,10 @@ impl Blobs {
     /// All volumes, oldest first, as far as they are on disk. Blobs that are whole when this is called are in them.
     pub fn volumes(&self) -> std::io::Result<Vec<Info>> {
         self.flush()?;
-        let tail = self.tail.lock().unwrap().vol.as_ref().map(|v| v.id);
-        let mut all: Vec<Info> = self.known(|k| k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.synced(), full: tail != Some(v.id) }).collect());
+        let mut all: Vec<Info> = self.known(|k| {
+            let tail = k.tail();
+            k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.synced(), full: tail != Some(v.id) }).collect()
+        });
         all.sort_by_key(|v| v.id);
         Ok(all)
     }
