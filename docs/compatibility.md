@@ -90,6 +90,10 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The order of fields after a stage writes over one that was there:** with a `$setWindowFields`, a `$lookup` or a `$match` between such a stage and a
   `$project`, a field may come at another place than in MongoDB, whose own order depends on which of its engines runs the stage.
 - **`dbStats` with time series collections:** `objects` counts measurements. MongoDB counts its buckets, which do not exist here.
+- **The score of a text in `$redact`:** `$redact` and the stages behind it can read `{$meta: "textScore"}`. In MongoDB it is silently missing there
+  when no stage before `$redact` asked for it, so that a `$redact` by the score drops everything.
+- **The locale `zh@collation=stroke`:** always works. MongoDB takes it only until somebody uses `zh_Hant`, which is the same order, and refuses it
+  from then on, until it is started again.
 - **Numbers:** a decimal `NaN` may come back without its minus sign.
 - **Not there:** `splitVector`, `$listCachedAndActiveUsers`, `local.startup_log`, tables of MongoDB's internals such as `$_internal...` stages, and
   the commands for Queryable Encryption's upkeep (`compactStructuredEncryptionData`).

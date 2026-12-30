@@ -32,6 +32,8 @@ pub struct Other {
     pub message: String,
     /// It knows records that tell only what is new in a document.
     pub small: bool,
+    /// And those that say how to take a change back.
+    pub undo: bool,
     /// Not to be copied from before that.
     pub avoid: Option<Instant>,
     /// Since when its machine has refused connections, as one does on which no server runs.
@@ -59,6 +61,7 @@ impl Other {
             ping: 0,
             message: String::new(),
             small: false,
+            undo: false,
             avoid: None,
             refused: None,
             damaged: false,

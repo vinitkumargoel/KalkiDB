@@ -440,10 +440,7 @@ mod tests {
             let (name, default) = (w.next().unwrap(), w.next().unwrap());
             for (ty, _) in w.chain(root.split(' ').skip(1)).filter_map(|t| t.split_once('=')).filter(|t| t.1 != "255") {
                 let locale = if ty == default { name.into() } else { format!("{name}@collation={ty}") };
-                if locale == "zh@collation=stroke" {
-                    assert!(parse(&locale, |_| ()).is_err()); // its name is zh_Hant
-                    continue;
-                }
+                // a name that is listed is one that can be given
                 let c = parse(&locale, |_| ()).unwrap().unwrap();
                 let texts = ["ch", "cH", "c\u{327}h", "ll", "aa", "dž", "가힣", "ㄱ", "ー", "ナー", "\u{f71}\u{301}\u{f72}", "ក្ក", "l·l", "👩\u{200d}👧", "中", "\u{fdd0}A", "\u{10ffff}", "a\0b", "ffi", "عربي"];
                 for a in texts {

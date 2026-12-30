@@ -9,7 +9,8 @@ use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 use super::{CHUNK, DEL, FORMAT, LOCAL, Log, MAGIC, MARK, NOTE, OP, PART, PATCH, PUT, Part, RHDR, RUSH, SEG, SHDR, SLOTS, STAMP};
 use super::memory::millis;
-use super::patch::{PATCHED, RESIZED};
+use super::patch::{PATCHED, RESIZED, UNDOING};
+use crate::storage::oplog::UNDO;
 use super::record::{Place, Rec, Stamp, chained, checksum_of, fold, rec_size, seed, sum_before, sum_extras, sum_stamp};
 use std::sync::atomic::Ordering::*;
 
@@ -56,6 +57,8 @@ pub(super) struct Tail {
     pub(super) patched: bool,
     /// There were some since it began, or one is about to come: the next one may hold them, too.
     pub(super) patching: bool,
+    /// The same two for records that say how to take a change back.
+    pub(super) undoing: (bool, bool),
 }
 impl Tail {
     /// The stamp for the next record, or the first of n that will follow each other.
@@ -89,6 +92,10 @@ impl New<'_> {
         debug_assert!(h.is_none_or(|h| h == hash_bytes(seed(self.head(), self.rid), self.data)));
         let h = h.unwrap_or_else(|| hash_bytes(seed(self.head(), self.rid), self.data));
         checksum_of(fold, h, self.coll) ^ self.op.map_or(0, |(e, _)| sum_extras(fold, e))
+    }
+    /// Does it say how to take the change back?
+    pub(super) fn undoes(&self) -> bool {
+        self.op.is_some_and(|(_, s)| s.flags & UNDO != 0)
     }
     pub(super) fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
@@ -234,11 +241,14 @@ impl Log {
         if size > SEG - SHDR {
             return Err(sys::too_large().into()); // only with segments made tiny for tests
         }
-        if (t.old || t.pos + size > SEG || t.pos + size > t.alloc) && !spare && self.tight() {
+        t.undoing.1 |= new.undoes(); // the next one may hold such records too, whenever it begins
+        let next = t.old || t.pos + size > SEG || new.undoes() && !t.undoing.0;
+        if (next || t.pos + size > t.alloc) && !spare && self.tight() {
             return Err(sys::disk_full().into());
         }
-        if t.old || t.pos + size > SEG {
+        if next {
             self.roll(t)?;
+            t.undoing.1 |= new.undoes();
         }
         if t.pos + size > t.alloc {
             self.extend(t, size)?;
@@ -359,7 +369,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
-        h[26..30].copy_from_slice(&if t.patching { PATCHED | RESIZED } else { 0 }.to_le_bytes());
+        h[26..30].copy_from_slice(&(if t.patching { PATCHED | RESIZED } else { 0 } | if t.undoing.1 { UNDOING } else { 0 }).to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
@@ -408,6 +418,7 @@ impl Log {
         t.rushed = false;
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
         t.patched = std::mem::take(&mut t.patching);
+        t.undoing = (t.undoing.1, false);
         self.measure();
         Ok(())
     }

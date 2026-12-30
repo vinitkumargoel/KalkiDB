@@ -202,7 +202,8 @@ fn compressed_segments_read_the_same() {
     });
     assert!((0..2).all(|s| log.damage(s).is_none()));
     // who wants more at once than there is room for gets the first of it, and at least one part
-    let part = |i: usize| (log.addr(((i * 7) % 2000) as u64 * packed::BLOCK + 4096) as usize, 100);
+    let blocks = (2 * SEG / packed::BLOCK) as usize; // in both segments, however large those are
+    let part = |i: usize| (log.addr(((i * 7) % blocks) as u64 * packed::BLOCK + 4096) as usize, 100);
     let mut want: Vec<(usize, usize)> = (0..400).map(part).collect();
     log.packs.fit(&mut want, 10);
     assert_eq!(want, (0..10).map(part).collect::<Vec<_>>());

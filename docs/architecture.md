@@ -64,6 +64,8 @@ What a pipeline needs from above comes to it in three such traits, all in `src/p
 
 A stage is the trait `stage::Step`, in a file of its own under `src/pipeline/stages`. It says what it takes, what it gives, and what the optimizer, the rights and the router have to know of it, so a new stage changes that file and the table of names in `parse.rs`. Only the stages that the optimizer rewrites and that run for every document of most pipelines are kinds of the enum `stage::Stage` (`$match`, `$project`, `$group`, `$sort`, `$limit`, `$skip`, `$count`, `$unwind`, `$replaceRoot`, `$lookup`, `$facet`), which keeps a call through a trait object for each document out of the fast path. What an update with a pipeline shares with the stages is below both, in `language/rewrite.rs`.
 
+What `{$meta: ...}` can tell behind each stage (the score of a text search, a distance, the score of `$score`, a sort key) is decided in one place, `pipeline/known.rs`. It says for every stage whether its documents came in or are new, reads the stages in that order, and refuses to read a stage it has no rule for. A new stage needs a line there, and one in `tests/answers/cases/meta.py`, which puts each stage behind each source of a score and reads the result in every way there is.
+
 `cargo test` reads the source and fails when a module uses a higher layer. The uses that were there when the folders were made stand in
 `src/layers/exceptions.txt`. That list only gets shorter: the test also fails when a line in it is not needed any more.
 

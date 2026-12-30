@@ -1,6 +1,6 @@
 //! Stages that nobody writes: they have others know what `$meta` asks for later in the pipeline.
 use crate::base::{err::*, work::Mem};
-use crate::language::{expr::{Ex, SortSpec}, meta::{self, GEO, INDEX, RECORD, SORT, TEXT}};
+use crate::language::{expr::{Ex, SortSpec}, meta::{self, DETAILS, GEO, INDEX, RECORD, SCORE, SORT, TEXT}};
 use crate::pipeline::{env::Env, stage::{Sink, Stage, Step}, stages::{geonear::GeoNear, union::Union, window::Window}};
 
 /// The first of a pipeline's stages when others ask for things that only the query knows.
@@ -17,17 +17,6 @@ impl Step for Asks {
         self.0
     }
 }
-/// Comes last in the pipeline of a `$unionWith`.
-#[derive(Clone)]
-struct Foreign;
-impl Step for Foreign {
-    fn copy(&self) -> Box<dyn Step> {
-        Box::new(self.clone())
-    }
-    fn each(&mut self, doc: &[u8], _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
-        meta::also(meta::foreign, || sink(doc, env))
-    }
-}
 /// Follows a sort when a later stage asks for its key.
 #[derive(Clone)]
 struct SortKey(SortSpec);
@@ -41,16 +30,19 @@ impl Step for SortKey {
         meta::also(|o| o.extend_from_slice(&key), || sink(doc, env))
     }
 }
+/// The $geoNear that a pipeline begins with.
+fn first(v: &mut [Stage]) -> Option<&mut GeoNear> {
+    v.iter_mut().find(|s| s.step::<Asks>().is_none())?.step_mut()
+}
 /// Puts these stages in place.
 pub fn place(v: &mut Vec<Stage>, asked: u8) {
-    let near = v.first().is_some_and(|s| s.step::<GeoNear>().is_some());
+    let near = first(v).is_some();
     for s in v.iter_mut() {
-        let Some(Union { pipe, far, .. }) = s.step_mut() else { continue };
-        far.iter_mut().for_each(|f| f.asks = asked & (RECORD | INDEX | GEO | TEXT));
-        place(pipe, asked & (RECORD | INDEX));
-        if asked & (GEO | TEXT) != 0 {
-            pipe.push(Stage::of(Foreign));
-        }
+        let Some(Union { pipe, far, gives, asks, .. }) = s.step_mut() else { continue };
+        let asked = asked & (RECORD | INDEX | GEO) | *asks;
+        // scores that its stages give come along by themselves, but only from this server
+        far.iter_mut().for_each(|f| f.asks = asked | *gives & (SCORE | DETAILS));
+        place(pipe, asked);
     }
     // the first sort that MongoDB's query engine makes stays, and that of $geoNear is one
     if asked & SORT != 0 && !near {
@@ -72,7 +64,7 @@ pub fn place(v: &mut Vec<Stage>, asked: u8) {
         }
     }
     if asked & (GEO | SORT) != 0
-        && let Some(g) = v.first_mut().and_then(Stage::step_mut::<GeoNear>)
+        && let Some(g) = first(v)
     {
         g.tell = true;
     }

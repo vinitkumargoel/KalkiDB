@@ -86,6 +86,13 @@ impl Log {
     pub fn allow_small(&self, yes: bool) {
         self.small.store(yes, Relaxed);
     }
+    /// May records say how to take a change back, in place of the document before it?
+    pub fn undo(&self) -> bool {
+        self.undo.load(Relaxed)
+    }
+    pub fn allow_undo(&self, yes: bool) {
+        self.undo.store(yes, Relaxed);
+    }
     /// Lets this member write in a term, or ends that. Once this returns, no write of the old kind is under way.
     pub fn allow(&self, term: Option<u32>) {
         self.tail.lock().unwrap().writing = term;

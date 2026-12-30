@@ -89,7 +89,7 @@ impl Data {
     /// insert() of a document whose hash is known.
     pub fn insert_hashed(&mut self, log: &Log, c: &Coll, doc: &[u8], hashed: Hashed) -> Res<u32> {
         if log.replicated() {
-            oplog::describe(c, None, Some(doc), false);
+            oplog::describe(c, None, Some(doc), false, &[]);
         }
         self.insert_by(log, c, doc, 0, None, |k, r, d| log.put_hashed(k, c.id, r, d, hashed))
     }
@@ -331,14 +331,18 @@ impl Data {
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
         let told = log.replicated();
-        if told {
-            oplog::describe(c, self.doc(log, rid), Some(doc), c.images());
-        }
         // of a large document only what is new, if that is not much
         let old = self.doc(log, rid).unwrap();
-        let few = doc.len() >= LEAST && old.len() >= LEAST && c.capped.is_none();
-        let few = few && if told { log.small() && !c.local() && oplog::brief() } else { self.extra.is_none() };
-        let edits = if few { splice::between(old, doc, doc.len() / 4).unwrap_or_default() } else { vec![] };
+        let mut edits = vec![];
+        if told {
+            edits = oplog::edits(log, c, old, doc);
+            oplog::describe(c, Some(old), Some(doc), c.images(), if log.undo() { &edits } else { &[] });
+            if c.capped.is_some() || !oplog::brief() {
+                edits.clear();
+            }
+        } else if doc.len() >= LEAST && old.len() >= LEAST && c.capped.is_none() && self.extra.is_none() {
+            edits = splice::between(old, doc, doc.len() / 4).unwrap_or_default();
+        }
         let put = |k, r, d: &[u8]| log.put(k, c.id, r, d);
         if told && !edits.is_empty() {
             let (flags, extras) = oplog::noted(PUT, |f, e| (f, e.to_vec()));
@@ -445,7 +449,7 @@ impl Data {
             return self.remove_by(log, rid, &[], |k, r, d| log.put(k, c.id, r, d));
         }
         let old = self.doc(log, rid).unwrap();
-        oplog::describe(c, Some(old), None, c.images());
+        oplog::describe(c, Some(old), None, c.images(), &[]);
         self.remove_by(log, rid, &only_id(&get(old, b"_id").unwrap()), |k, r, d| log.put(k, c.id, r, d))
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
@@ -465,7 +469,7 @@ impl Data {
             self.claimed(rid, 0)?;
             let old = self.doc(log, rid).unwrap();
             let what = only_id(&get(old, b"_id").unwrap());
-            oplog::describe(c, Some(old), None, false);
+            oplog::describe(c, Some(old), None, false, &[]);
             let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
             size += rec_size(what.len() + extras.len() + 24);
             all.push((rid, what, flags, extras, self.keys_of(log, rid)?));

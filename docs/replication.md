@@ -10,7 +10,7 @@ same information again, so it is not written twice: a record carries a short tra
 what it was written. `local.oplog.rs` is a view that turns these records into MongoDB's oplog entries.
 
 - **Trailer:** optime (8 bytes: seconds, counter), term, wall time, kind of operation, and when present the session, transaction
-  number, statement number, the changes an update made, and a pre-image. A document knows its own length, so readers of
+  number, statement number, the changes an update made, and a pre-image or, of a large document, how to take the changes back. A document knows its own length, so readers of
   documents never see the trailer.
 - **Optimes** are given out while the end of the log is locked, so the order of the log is the order of optimes and a reader never
   meets a gap.
@@ -28,7 +28,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - Snapshot reads keep a snapshot open for `minSnapshotHistoryWindowInSeconds`, so that later reads can ask for the same moment. A file lists
   these; a start finds the versions replaced since in the log again. Members tell each other that there are such reads, and then all keep
   snapshots, so a session can go on at the next primary. The first such read in a while waits until the others have heard, and only then chooses its
-  time. Without such reads nothing is kept.
+  time. Without such reads nothing is kept, unless somebody has set `minSnapshotHistoryWindowInSeconds`, at the start or while the server runs: then the past
+  is always kept. What only these snapshots need of the log may take twice the size of the oplog, or 2 GB if that is more. Then the older half of them goes, or the files would
+  grow by all that is written in 5 minutes, and the next start would read all of it.
 - A read inside a snapshot uses the ordinary plan for records that have not changed since, then looks at the changed ones one by one.
 - A record a transaction has written is claimed. Another transaction that wants it, or that finds it changed since its snapshot, fails at once
   with `WriteConflict`; a write outside any transaction waits until the claim is gone. Keys of unique indexes are claimed as well.
@@ -119,7 +121,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 ## Not the same as MongoDB
 
-- The history for snapshot reads begins with the first such read. A start loses the part before the last drop or rename of a collection.
+- The history for snapshot reads begins with the first such read, for remembering it costs memory and disk that most servers have no use for. So `atClusterTime` a
+  moment ago fails with `SnapshotTooOld` before that. To always keep it, start each member with `--setParameter minSnapshotHistoryWindowInSeconds=300`. A start loses the part before the last drop or rename of a collection.
 - Members with `buildIndexes: false` build indexes all the same.
 - After a rollback or a first copy, parameters set with `setParameter` while running are back at what the command line says.
 - A secondary builds an index when the record of it arrives. For more than 50,000 documents it goes on with the log meanwhile, so that writes that wait for a majority
