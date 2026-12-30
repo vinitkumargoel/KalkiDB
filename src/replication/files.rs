@@ -27,14 +27,20 @@ use std::time::{Duration, Instant};
 
 /// The collections whose documents name blobs, in the field c (doors/files).
 const CARDS: [&str; 2] = ["kalkidb_files.objects", "kalkidb_files.parts"];
-/// Bytes of a blob in one answer.
+/// Bytes of a blob in one answer: at most, at least, and in the first one. Over a slow line many come at a time, and each has to be here
+/// before ANSWER is over, so there are as many in one as come in about PACE.
 const PART: u64 = 4 << 20;
+const SMALL_PART: u64 = 256 << 10;
+const FIRST_PART: u64 = 512 << 10;
+const PACE: Duration = Duration::from_secs(2);
 /// How long another member may take for one of them, and to be reached.
 const ANSWER: Duration = Duration::from_secs(15);
 const DIAL: Duration = Duration::from_secs(5);
-/// How long the primary waits for a majority to take blobs: so long, and longer for large ones, by bytes in a second.
+/// How long the primary waits for a majority to take blobs: so long, and longer for large ones, by bytes in a second. It goes on for as
+/// long as they fetch something: the line may be slow, or have much else to carry.
 const SPREAD: Duration = Duration::from_secs(15);
 const SLOWEST: u64 = 4 << 20;
+const LONGEST: Duration = Duration::from_secs(3600);
 /// Uploads that one member is told of at a time, and blobs that it fetches at a time by itself. Several share a flush of the disk.
 const HANDS: usize = 16;
 const FETCHES: usize = 8;
@@ -77,6 +83,8 @@ pub(super) struct Shared {
     lines: Mutex<HashMap<String, Vec<Peer>>>,
     /// By the addresses of the other members.
     desks: Mutex<HashMap<String, Arc<Desk>>>,
+    /// Blobs that `spread` waits for, and when another member has fetched a part of one last.
+    going: Mutex<HashMap<Id, Option<Instant>>>,
 }
 /// The uploads that one member is to be told of.
 #[derive(Default)]
@@ -94,7 +102,7 @@ struct Work {
 struct Spread {
     body: Vec<u8>,
     ids: usize,
-    until: Instant,
+    need: usize,
     /// How many members have them, and whether nobody waits for that any more.
     have: Mutex<(usize, bool)>,
     news: Condvar,
@@ -102,6 +110,11 @@ struct Spread {
 impl Spread {
     fn over(&self) -> bool {
         self.have.lock().unwrap().1
+    }
+    /// It is over, and too few have them.
+    fn failed(&self) -> bool {
+        let have = self.have.lock().unwrap();
+        have.1 && have.0 < self.need
     }
 }
 
@@ -132,14 +145,16 @@ pub fn spread(srv: &Arc<Server>, ids: &[Id]) -> Res<()> {
         o.str("from", &from);
         o.str("$db", "admin");
     });
-    let job = Arc::new(Spread { body, ids: ids.len(), until: Instant::now() + SPREAD + Duration::from_secs(bytes / SLOWEST), have: Default::default(), news: Condvar::new() });
+    let job = Arc::new(Spread { body, ids: ids.len(), need, have: Default::default(), news: Condvar::new() });
+    let until = Instant::now() + SPREAD + Duration::from_secs(bytes / SLOWEST);
+    let going = Going::new(&r.files, ids);
     hosts.iter().for_each(|h| r.files.hand(srv, h, &job));
     let mut have = job.have.lock().unwrap();
     let done = loop {
         if have.0 >= need {
             break Ok(());
         }
-        if Instant::now() >= job.until || srv.quit.load(Acquire) {
+        if Instant::now() >= until && !going.moves() || srv.quit.load(Acquire) {
             break err(WRITE_CONCERN_TIMEOUT, "waiting for replication timed out: too few members have taken the content of the file");
         }
         have = job.news.wait_timeout(have, SOON * 2).unwrap().0;
@@ -154,6 +169,25 @@ pub fn spread(srv: &Arc<Server>, ids: &[Id]) -> Res<()> {
     };
     have.1 = true;
     done
+}
+/// Notes when parts of these blobs are fetched, while it lives.
+struct Going<'a>(&'a Shared, &'a [Id]);
+impl<'a> Going<'a> {
+    fn new(files: &'a Shared, ids: &'a [Id]) -> Going<'a> {
+        files.going.lock().unwrap().extend(ids.iter().map(|i| (*i, None)));
+        Going(files, ids)
+    }
+    /// Has a part been fetched lately?
+    fn moves(&self) -> bool {
+        let g = self.0.going.lock().unwrap();
+        self.1.iter().any(|i| g.get(i).copied().flatten().is_some_and(|t| t.elapsed() < SPREAD))
+    }
+}
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.going.lock().unwrap();
+        self.1.iter().for_each(|i| _ = g.remove(i));
+    }
 }
 impl Shared {
     /// Gives a member's desk something to do. Threads stay there for a while, as the next upload may come soon.
@@ -195,12 +229,8 @@ impl Shared {
     fn tell(&self, srv: &Server, host: &str, job: &Spread) {
         let r = srv.repl.as_ref().unwrap();
         while !job.over() && !srv.quit.load(Acquire) {
-            let left = job.until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return;
-            }
             // (once it has begun it may end, also when others were faster: breaking off would cost the connection)
-            if r.is_up(host) && self.ask(host, &job.body, left, &|| r.is_up(host) && !srv.quit.load(Acquire)).is_ok_and(|d| opt_int(&d, "have", 0) as usize == job.ids) {
+            if r.is_up(host) && self.ask(host, &job.body, LONGEST, &|| r.is_up(host) && !srv.quit.load(Acquire) && !job.failed()).is_ok_and(|d| opt_int(&d, "have", 0) as usize == job.ids) {
                 job.have.lock().unwrap().0 += 1;
                 job.news.notify_all();
                 return;
@@ -249,7 +279,7 @@ pub(super) fn take(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// _filesRead: bytes of a blob from an offset on, `most` at most, and how long it is. Nothing: it is not here.
 pub(super) fn give(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     repl(cx)?;
-    let blobs = &cx.srv.db.blobs;
+    let (blobs, files) = (&cx.srv.db.blobs, &cx.srv.repl.as_ref().unwrap().files);
     let Some(id) = id_of(&cx.arg) else { return bad("_filesRead needs the id of a blob") };
     let Some(len) = blobs.len(&id) else { return Ok(()) };
     let from = opt_int(cx.body, "from", 0).max(0) as u64;
@@ -258,6 +288,7 @@ pub(super) fn give(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(mut r) = blobs.read(&id, from.min(to), to) else { return Ok(()) };
     let mut b = Vec::with_capacity(r.left() as usize);
     r.read_to_end(&mut b).or_else(|e| err(DAMAGED, e.to_string()))?;
+    files.going.lock().unwrap().entry(id).and_modify(|t| *t = Some(Instant::now()));
     o.i64("n", len as i64);
     o.bin("b", 0, &b);
     Ok(())
@@ -310,12 +341,14 @@ impl Shared {
         Ok(true)
     }
     fn copy(&self, r: &Repl, srv: &Server, id: &Id, first: Option<&str>) -> Res<bool> {
-        let mut new: Option<Writer> = None;
+        let (mut new, mut most): (Option<Writer>, u64) = (None, FIRST_PART);
         for host in r.holders(first) {
             // it is the same everywhere: one goes on where another has left off
             loop {
                 let at = new.as_ref().map_or(0, |w| w.len());
-                let Ok(Some((len, b))) = self.part(srv, &host, id, at, PART) else { break };
+                let start = Instant::now();
+                let Ok(Some((len, b))) = self.part(srv, &host, id, at, most) else { break };
+                most = ((b.len() as f64 * PACE.as_secs_f64() / start.elapsed().as_secs_f64().max(1e-6)) as u64).clamp(SMALL_PART, PART);
                 let w = new.get_or_insert_with(|| srv.db.blobs.begin_as(*id));
                 w.add(&b)?;
                 if w.len() == len {

@@ -107,11 +107,47 @@ read, and whoever has a link needs no browser.
 
 ### Behind a proxy or a tunnel
 
-The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone: `proxy_set_header Host $http_host;` in nginx, `ProxyPreserveHost On` in Apache. Caddy and Traefik do
-so by themselves. It must not add headers that begin with `x-amz-`. Give nginx `client_max_body_size 0;` and `proxy_request_buffering off;` too, or it refuses or stores large uploads itself.
+The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone. It must not add headers that begin with `x-amz-`. Start the server with
+`--s3Proxy 127.0.0.1`, the proxy's address. Without that all requests seem to come from the proxy, and keys that are bound to addresses don't work.
 
-Name the proxy with `--s3Proxy 127.0.0.1`, or all requests seem to come from it, and keys that are bound to addresses don't work. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above
-send them by themselves.
+nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+    ssl_certificate     /etc/ssl/files.pem;
+    ssl_certificate_key /etc/ssl/files.key;
+
+    client_max_body_size 0;                     # else it refuses files of more than 1 MB
+    location / {
+        proxy_pass http://127.0.0.1:31017;      # with nothing behind the port, or nginx changes the paths
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;            # else it stores each upload itself first
+        proxy_buffering off;                    # and each download
+    }
+}
+```
+
+Apache, with the modules `ssl`, `proxy` and `proxy_http`:
+
+```apache
+<VirtualHost *:443>
+    ServerName files.example.com
+    SSLEngine on
+    SSLCertificateFile    /etc/ssl/files.pem
+    SSLCertificateKeyFile /etc/ssl/files.key
+
+    ProxyPreserveHost On
+    AllowEncodedSlashes NoDecode
+    MergeSlashes Off
+    ProxyPass / http://127.0.0.1:31017/ nocanon
+</VirtualHost>
+```
+
+Caddy and Traefik pass on what is needed by themselves. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above send them by themselves.
 
 ## What is there, and what isn't
 

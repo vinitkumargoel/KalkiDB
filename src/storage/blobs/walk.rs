@@ -2,6 +2,7 @@
 use super::volume::{HEAD, Head, Volume, sum};
 use crate::base::sys::FileExt;
 use std::io::ErrorKind;
+use std::sync::atomic::Ordering::*;
 
 /// What there is in a volume.
 #[derive(Debug, PartialEq)]
@@ -54,13 +55,16 @@ impl Window<'_> {
     /// The same for the next page alone, after an error. Returns where it ends.
     fn page_by_page(&mut self, at: usize) -> usize {
         let len = self.v.file.metadata().map_or(0, |m| m.len());
+        let failed = || _ = self.v.unread.fetch_add(1, Relaxed);
         let left = len.saturating_sub(self.from + at as u64).min((self.buf.len() - at) as u64) as usize;
         let page = &mut self.buf[at..at + left.min(PAGE)];
         if self.v.file.read_exact_at(page, self.from + at as u64).is_err() {
             page.fill(0);
+            failed();
         }
         // (nothing left, but the file can't be read here: it ends)
         if left == 0 {
+            failed();
             self.buf.truncate(at);
         }
         at + left.min(PAGE)

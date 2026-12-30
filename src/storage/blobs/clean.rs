@@ -122,7 +122,7 @@ impl Known {
     }
     fn dead(&mut self, vol: u64) -> bool {
         let u = self.uses().get(&vol).copied().unwrap_or_default();
-        let dead = u.live == 0 && u.open == 0;
+        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt);
         debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
         dead
     }
@@ -279,7 +279,7 @@ impl Blobs {
     /// with.) On a full disk even a little is worth the work.
     fn easiest(&self, tight: bool) -> Option<Arc<Volume>> {
         let room = self.room_to_clean();
-        let worth = |v: &Volume, u: Use| u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+        let worth = |v: &Volume, u: Use| !v.doubt && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
         self.known(|k| {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();

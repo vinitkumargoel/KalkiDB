@@ -1,14 +1,20 @@
 """Kills the server again and again while files are stored, replaced, copied, put together from parts and deleted. After each start every file
-that was confirmed has to be there and whole, every deleted one gone, and the list has to say the same. Run: python3 tests/files/crash.py [seconds] [seed]"""
-import os, random, sys, threading, time
+that was confirmed has to be there and whole, every deleted one gone, and the list has to say the same. Run: python3 tests/files/crash.py [seconds] [seed]
+powercut.py runs this with POWER=1: then most of the kills take the power away too, and only what was flushed is left."""
+import os, random, shutil, sys, tempfile, threading, time
 from botocore.exceptions import BotoCoreError, ClientError
 from lab import LONG, code_of, keys_of, sha, until
 from server import Server
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from common.power import cut, shadowed
+from common.shims import shim
 
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 1800 if LONG else 45
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(10**6)
 MB = 1 << 20
 WRITERS, KEYS = 6, 12
+POWER = bool(os.environ.get("POWER"))
 print("seed", SEED, flush=True)
 
 
@@ -94,11 +100,24 @@ def leftovers(s):
     return st["bytes"] - sum(named.values())
 
 
+def ready(s, home):
+    """Before a start: what a power cut would leave is kept beside the data. Every third time the disk is as slow to flush as a hard disk."""
+    if POWER:
+        s.env.update(shadowed(s.dir, home + "/shadow"), LD_PRELOAD=shim("powercut"))
+        s.env.pop("SLOWFLUSH", None)
+        s.env.update({"SLOWFLUSH": "8000"} if kills % 3 == 2 else {})
+
+
 # the sweep usually leaves alone what is younger than an hour. Debug builds do all of it within seconds if they are told to
-with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
+home, kills, cuts = tempfile.mkdtemp(prefix="kalkidb-files-"), 0, 0
+os.mkdir(home + "/data")
+with Server(dir=home + "/data", env={"KALKIDB_FILES_HURRY": "1"}) as s:
     s.s3.create_bucket(Bucket="box")
     writers, R = [Writer(i) for i in range(WRITERS)], random.Random(SEED)
-    end, kills = time.monotonic() + SECONDS, 0
+    s.stop()
+    ready(s, home)
+    s.start()
+    end = time.monotonic() + SECONDS
     while time.monotonic() < end or not kills:
         stop = threading.Event()
         all = [threading.Thread(target=w.work, args=(s, stop)) for w in writers]
@@ -110,6 +129,11 @@ with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
         [t.join() for t in all]
         kills += 1
         assert not (wrong := [x for w in writers for x in w.wrong]), wrong
+        if POWER and R.random() < .8:
+            cuts += 1
+            shutil.copy(s.dir + "/out.log", home + "/shadow")   # (the test's own)
+            cut(s.dir, home + "/shadow", R)
+        ready(s, home)
         s.start()
         listed = set(keys_of(s.s3, "box"))
         for w in writers:
@@ -124,4 +148,7 @@ with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
         until(lambda: leftovers(s) == 0, 90, "the leftovers of cut uploads are gone")
     for w in writers:
         w.check(s.s3, set(keys_of(s.s3, "box")))
-    print(f"ok: {kills} kills, {changes} changes, all of {files} files whole" + (", nothing left over" if swept else "; leftovers were not looked at, which takes a debug build"))
+    with open(s.dir + "/out.log", errors="replace") as f:
+        assert "panicked" not in f.read(), f"a panic, see {home}"
+    print(f"ok: {kills} kills, {cuts} of them power cuts, {changes} changes, all of {files} files whole" + (", nothing left over" if swept else "; leftovers were not looked at, which takes a debug build"))
+shutil.rmtree(home)
