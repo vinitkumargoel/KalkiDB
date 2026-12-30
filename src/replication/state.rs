@@ -65,7 +65,9 @@ impl State {
     pub(super) fn note_small(&self, srv: &Server) {
         let c = self.kept.config.as_ref();
         let all = c.filter(|c| c.members.len() == self.others.len()).is_some_and(|_| self.rest().all(|(_, m, x)| m.arbiter || x.small));
-        srv.db.log.allow_small(all && self.me.is_some() && cluster_part::part() != cluster_part::Part::Shard);
+        let all = all && self.me.is_some() && cluster_part::part() != cluster_part::Part::Shard;
+        srv.db.log.allow_small(all);
+        srv.db.log.allow_undo(all && self.rest().all(|(_, m, x)| m.arbiter || x.undo));
     }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {

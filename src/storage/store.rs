@@ -53,6 +53,8 @@ const VAIN: u32 = 16;
 const REST: Duration = Duration::from_secs(60);
 /// How much more of the log than the oplog is kept for members that make their first copy, are down or are behind.
 const FOR_COPIES: u64 = if cfg!(feature = "tiny-segments") { 64 } else { 128 };
+/// How many segments that only snapshots need are kept at least, if there are so many. Of a large oplog it is twice its size.
+const FOR_PAST: u64 = if cfg!(feature = "tiny-segments") { 16 } else { 32 };
 /// How long such a member may be silent before it is given up. It reads all its data when it has the copy, and then goes on.
 const SILENT: Duration = Duration::from_secs(600);
 /// Collections up to this size are indexed in one step.
@@ -135,6 +137,7 @@ impl Db {
     }
     pub fn keep_oplog(&self, bytes: u64) {
         self.oplog.store(bytes, Release);
+        self.log.may_reach((bytes / crate::storage::log::SEG / 2).max(1));
     }
     /// Keeps changes newer than this too, however many there are.
     pub fn keep_seconds(&self, n: u64) {

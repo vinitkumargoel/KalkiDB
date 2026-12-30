@@ -49,6 +49,7 @@ impl Repl {
         }
         o.bool("data", !log.empty());
         o.bool("small", true);
+        o.bool("undo", true);
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
@@ -92,7 +93,7 @@ impl Repl {
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
-        x.small = opt_bool(d, "small", false);
+        (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
         let (role, theirs) = (x.role, x.term);
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {

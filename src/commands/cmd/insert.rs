@@ -136,7 +136,7 @@ fn made_ready<'d>(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &'d [u8])>, how
         if cx.held.is_some() {
             cx.done(i);
         }
-        oplog::describe(c, None, Some(&doc), false);
+        oplog::describe(c, None, Some(&doc), false, &[]);
         all.push(oplog::noted(PUT, |flags, extras| Made { doc, flags, extras: extras.to_vec() }));
     }
     Ok(all)

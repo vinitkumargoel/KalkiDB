@@ -542,10 +542,13 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             last = *ts;
             let p = oplog::parts(s.flags, r.extras());
             let here = if r.kind == crate::storage::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v[5..] == c.uuid) } else { r.coll == c.id };
-            let d = oplog::kept(r);
-            // a record that tells only what is new in a document does not say whose it is, and it does no harm to have too many
-            let unsure = r.kind == crate::storage::log::PATCH;
-            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, p.before].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
+            // Of a small change from before this set became a shard the record may still say how to find the rest of the document. If it does
+            // not, nobody can tell whose it is, and it does no harm to have too many.
+            let whole = if r.kind == crate::storage::log::PATCH { db.log.whole(r) } else { None };
+            let unsure = r.kind == crate::storage::log::PATCH && whole.is_none();
+            let d = whole.as_deref().unwrap_or(oplog::kept(r));
+            let before = p.was(Some(d));
+            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, before.as_deref()].into_iter().flatten().any(ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
                 o.bin("s", 0, part);
@@ -553,7 +556,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 o.i32("t", p.stmt.unwrap_or(was.stmt));
                 o.i32("f", s.flags as i32);
                 o.doc("d", d);
-                if let Some(b) = p.before {
+                if let Some(b) = &before {
                     o.doc("b", b);
                 }
                 if let Some(k) = p.key {

@@ -1,10 +1,10 @@
 //! Space: the cleaner that rewrites the emptiest segments, and what it remembers of damage.
 use super::open::older_catalogs;
-use super::{Coll, Data, Db, FOR_COPIES, MARKERS, REST, SILENT, VAIN};
+use super::{Coll, Data, Db, FOR_COPIES, FOR_PAST, MARKERS, REST, SILENT, VAIN};
 use crate::base::err::*;
 use crate::base::fail;
 use crate::base::waits;
-use crate::storage::gate;
+use crate::storage::{gate, mvcc};
 use crate::storage::log::{DEL, Log, PATCH, PUT};
 use crate::types::bson::*;
 use std::collections::{HashMap, HashSet};
@@ -97,7 +97,10 @@ impl Db {
                     held += c.read().extra.as_ref().map_or(0, |x| x.mem());
                 }
             }
-            self.window.trim(held, &self.dir);
+            if mvcc::ALWAYS.load(Relaxed) {
+                self.window.follow(&self.log, &self.dir);
+            }
+            self.window.trim(held, || self.too_much_past(), &self.dir);
             // catalogs no rollback can need: all but the newest from before the commit point
             let old = older_catalogs(&self.dir)?;
             let n = old.partition_point(|x| x.0 <= self.committed.load(Acquire));
@@ -135,6 +138,13 @@ impl Db {
             }
         }
         Ok(false)
+    }
+    /// Do snapshots keep more than they may of what the oplog has let go of? Else one such read would make the files grow by all that is
+    /// written in the next minutes, and the next start read all of it. On a disk that fills up they get nothing.
+    fn too_much_past(&self) -> bool {
+        const SEG: u64 = crate::storage::log::SEG;
+        let past: u64 = self.log.all_retired().iter().map(|&i| self.log.segs[i].used.load(Relaxed) as u64).sum();
+        past > (2 * self.oplog.load(Relaxed)).max(FOR_PAST * SEG) || past > 0 && self.log.tight_for(4 * SEG)
     }
     /// When small changes take up most of the memory they may have: writes documents whole that have not been changed for the longest
     /// time, so that there is room for those that are changed now.
@@ -233,7 +243,10 @@ impl Db {
         let kept = if self.log.replicated() {
             let oplog = self.log.segs[active].seq.load(Relaxed).saturating_sub(self.oplog.load(Relaxed) / crate::storage::log::SEG);
             let noted = if self.behind.load(Acquire) { self.log.seek(self.filed.load(Acquire)).0.saturating_sub(1) } else { u64::MAX };
-            oplog.min(self.recent()).min(self.uncopied(oplog)).min(noted)
+            let kept = oplog.min(self.recent()).min(self.uncopied(oplog)).min(noted);
+            // what small changes in the oplog were made to, for whoever asks how the whole document was
+            let reached = self.log.reached_from(kept + 1).min(kept);
+            if reached < kept && self.log.tight_for(4 * crate::storage::log::SEG) { kept } else { reached }
         } else {
             u64::MAX
         };
