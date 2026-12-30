@@ -176,29 +176,45 @@ impl Log {
         self.append(&mut self.tail.lock().unwrap(), &new, sum, true).map(|p| p.off)
     }
     /// Starts a group of records of `size` bytes in all, which will make `entries` oplog entries. Nobody else can write until it ends.
-    pub fn group(&self, size: u64, entries: u32) -> Res<Group<'_>> {
+    /// `deletes`: there is nothing but deletes in it, so it may use the spare space.
+    pub fn group(&self, size: u64, entries: u32, deletes: bool) -> Res<Group<'_>> {
         let mut t = self.tail.lock().unwrap();
-        if self.tight_for(size) {
-            return Err(sys::disk_full().into());
-        }
+        self.fits(&mut t, size, deletes)?;
         let first = t.next(entries)?;
         Ok(Group { log: self, last: first.ts + entries as u64 - 1, first, t, open: false })
+    }
+    /// Refuses a group of records for which the disk has no room, as it can't be broken off once it has begun.
+    fn fits(&self, t: &mut Tail, size: u64, deletes: bool) -> Res<()> {
+        if !self.tight_for(size) {
+            return Ok(());
+        }
+        // Others use the spare space too, so the group gets its room now, all in one segment.
+        if !deletes || size > SEG - SHDR {
+            return Err(sys::disk_full().into());
+        }
+        fail::check()?;
+        if self.gone() {
+            return Err(self.lost());
+        }
+        if t.old || t.pos + size > SEG {
+            self.roll(t)?;
+        }
+        self.more_room(t, size)
     }
     /// Appends a record as another member wrote it, trailer and all. Its optime must be newer than any here.
     pub fn copy(&self, r: &Rec) -> Res<Place> {
         let mut t = self.tail.lock().unwrap();
-        self.copy_to(&mut t, r, false)
+        self.copy_to(&mut t, r, false, r.kind == DEL)
     }
     /// The same for a group of records, which gets here as a whole or not at all.
     pub fn copy_all(&self, g: &[Rec]) -> Res<Vec<Place>> {
         let mut t = self.tail.lock().unwrap();
-        if self.tight_for(g.iter().map(|r| r.size).sum()) {
-            return Err(sys::disk_full().into());
-        }
+        let deletes = g.iter().all(|r| r.kind == DEL);
+        self.fits(&mut t, g.iter().map(|r| r.size).sum(), deletes)?;
         let last = g.last().and_then(|r| r.stamp()).map_or(0, |s| s.ts);
         let mut out = Vec::with_capacity(g.len());
         for (i, r) in g.iter().enumerate() {
-            match self.copy_to(&mut t, r, i > 0) {
+            match self.copy_to(&mut t, r, i > 0, i > 0 || deletes) {
                 Ok(p) => out.push(Place { ts: last, keep: self.oldest.load(Relaxed) < last, ..p }),
                 Err(e) if i == 0 => return Err(e),
                 Err(e) => {
@@ -219,13 +235,13 @@ impl Log {
         }
         Ok(())
     }
-    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool) -> Res<Place> {
+    fn copy_to(&self, t: &mut Tail, r: &Rec, inside: bool, spare: bool) -> Res<Place> {
         let Some(stamp) = r.stamp() else { return err(INTERNAL_ERROR, "a record from another member has no optime") };
         self.follows(t, &stamp, inside)?;
         let new = New { hashed: None, kind: r.kind | if r.part { PART } else { 0 }, coll: r.coll, rid: r.rid, data: r.data, op: Some((r.extras(), stamp)) };
         let sum = new.sum();
         t.group = inside;
-        let p = self.append(t, &new, sum, inside)?;
+        let p = self.append(t, &new, sum, spare)?;
         t.group = r.part;
         t.clock = t.clock.max(stamp.ts);
         Ok(p)
@@ -250,10 +266,7 @@ impl Log {
             self.roll(t)?;
             t.undoing.1 |= new.undoes();
         }
-        if t.pos + size > t.alloc {
-            self.extend(t, size)?;
-            self.room.store(self.written() + t.alloc - t.pos, Relaxed);
-        }
+        self.more_room(t, size)?;
         if t.pos + size > t.window {
             let end = (t.pos + size).div_ceil(CHUNK) * CHUNK;
             self.lay(t.slot, t.window, end)?;
@@ -317,6 +330,14 @@ impl Log {
     /// How long the file of a segment gets for a record of `size` bytes at `pos`.
     pub(super) fn enough(pos: u64, size: u64) -> u64 {
         (pos + size.max(pos.clamp(256 << 10, 8 << 20))).next_multiple_of(sys::GRAIN).min(SEG)
+    }
+    /// Sees to it that the active segment's file has room for `size` more bytes.
+    fn more_room(&self, t: &mut Tail, size: u64) -> Res<()> {
+        if t.pos + size > t.alloc {
+            self.extend(t, size)?;
+            self.room.store(self.written() + t.alloc - t.pos, Relaxed);
+        }
+        Ok(())
     }
     fn extend(&self, t: &mut Tail, size: u64) -> io::Result<()> {
         let mut want = Self::enough(t.pos, size);
