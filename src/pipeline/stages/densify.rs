@@ -143,6 +143,10 @@ impl Densify {
     }
     /// Adds what is missing in partition `i` before `end`, or up to it. False: no more are wanted.
     fn fill(&mut self, i: usize, end: &V, with: bool, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        // the document that shows what is missing has a score, but not these
+        meta::unknown(|| self.filled(i, end, with, sink, env))
+    }
+    fn filled(&mut self, i: usize, end: &V, with: bool, sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
         let mut o = vec![];
         loop {
             let next = &self.parts[i].next;
@@ -161,7 +165,7 @@ impl Densify {
                 );
             }
             made(&o)?;
-            if !meta::unknown(|| sink(&o, env))? {
+            if !sink(&o, env)? {
                 return Ok(false);
             }
         }

@@ -51,6 +51,7 @@ Seen on the way, not faults of KalkiDB:
 - `$sort` by text score and then `$group` or `$count` fails in MongoDB with code 16410 (`$computed0`).
 - A text score that `$redact` is the first to ask for is missing in MongoDB, without an error, so `$redact` drops everything (`meta.py` shows these).
 - A `$sort` by a text score that is not there is an error in KalkiDB. MongoDB leaves the sort out when another `$sort` follows, and the error with it.
+- MongoDB takes the locale `zh@collation=stroke` only until somebody uses `zh_Hant`, and refuses it from then on. KalkiDB always takes it (bug 7).
 - `$bottom` by a field in a list, after some filters, gives another document than a sort does.
 - With `numericOrdering`, `$gt` can leave out a text such as `9०ñ` that its own sort and its own index put behind.
 - Which spelling names a group of texts that a collation calls equal, and which error comes first when a filter has a mistake in it, are left open by both.
