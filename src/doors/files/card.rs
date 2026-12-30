@@ -35,6 +35,13 @@ pub struct Card {
     pub pieces: Vec<Piece>,
 }
 impl Card {
+    pub fn ids(&self) -> Vec<Id> {
+        self.pieces.iter().map(|p| p.id).collect()
+    }
+    /// How many parts it was uploaded in. None: it came in one.
+    pub fn parts(&self) -> Option<usize> {
+        self.etag.contains('-').then_some(self.pieces.len())
+    }
     pub fn write(&self) -> Vec<u8> {
         // (pairs in a list, as a name may have dots or begin with $)
         let pairs = |o: &mut Vec<u8>, name: &str, all: &[(String, String)]| {

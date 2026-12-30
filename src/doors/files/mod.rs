@@ -14,6 +14,7 @@ pub use tend::tend;
 
 use crate::base::clock::now_ms;
 use crate::base::err::*;
+use crate::base::hash::Md5;
 use crate::commands::auth;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::run;
@@ -33,16 +34,25 @@ pub const BUCKETS: &str = "buckets";
 pub const UPLOADS: &str = "uploads";
 pub const PARTS: &str = "parts";
 
+/// About so many pieces of content are deleted with one write.
+const MOST_PIECES: usize = 50_000;
+/// So long do the other members have to confirm a write, in milliseconds. Programs wait for an answer for a minute.
+const CONFIRMED_IN: i32 = 30_000;
+/// Content is copied in parts of this size.
+const COPIED: usize = 1 << 20;
+
 /// The files of a server, for one request: it has a session of its own.
 pub struct Files {
     pub srv: Arc<Server>,
     sess: Session,
+    /// The last write has failed, but may have been done all the same.
+    unclear: bool,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
         let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
         auth::be_member(&mut sess);
-        Files { srv: srv.clone(), sess }
+        Files { srv: srv.clone(), sess, unclear: false }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
@@ -60,14 +70,11 @@ impl Files {
     pub fn write(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let r = self.ask(|o| {
             f(o);
-            o.doc(
-                "writeConcern",
-                &doc(|o| {
-                    o.str("w", "majority");
-                    o.bool("j", true);
-                }),
-            );
-        })?;
+            safe(o);
+        });
+        let not_done = |e: &Err| matches!(e.code, DUP | OUT_OF_DISK_SPACE | NOT_PRIMARY | UNAUTHORIZED | BAD_VALUE);
+        self.unclear = r.as_ref().map_or_else(|e| !not_done(e), |r| get(r, b"writeConcernError").is_some());
+        let r = r?;
         let wrong = get(&r, b"writeErrors").and_then(|e| e.items().next()).or_else(|| get(&r, b"writeConcernError"));
         match wrong {
             Some(e) => err(opt_int(e.v, "code", 1) as i32, opt_str(e.v, "errmsg").unwrap_or("")),
@@ -134,20 +141,14 @@ impl Files {
         d.map(|d| Card::read(&d).ok_or_else(|| fault(BAD_VALUE, "the card of this file can't be read"))).transpose()
     }
     /// Puts this card in the place of the one that its key has, if it has one, and lets the content of the old one go. The blobs that
-    /// the card names have to be whole already.
+    /// the card names have to be whole already. They stay whatever happens: after an error see let_go_unless_unclear.
     pub fn put(&mut self, card: &Card) -> Res<()> {
         self.put_if(card, EMPTY).map(|_| ())
     }
-    /// The same, but only if the old card has these fields too. False: it doesn't, and nothing was done. The blobs of the new card stay
-    /// leftovers then: whoever has made them lets them go.
+    /// The same, but only if the old card has these fields too. False: it doesn't, or there is none, and nothing was done.
     pub fn put_if(&mut self, card: &Card, old: &[u8]) -> Res<bool> {
-        others::spread(&self.srv, &card.pieces.iter().map(|p| p.id).collect::<Vec<_>>())?;
-        let new = card.write();
-        let mut filter = place(&card.bucket, &card.key);
-        filter.pop();
-        filter.extend_from_slice(&old[4..]);
-        let n = filter.len() as u32;
-        filter[..4].copy_from_slice(&n.to_le_bytes());
+        self.spread(card)?;
+        let (new, filter) = (card.write(), place_if(&card.bucket, &card.key, old));
         for again in [true, true, true, false] {
             let r = self.write(|o| {
                 o.str("findAndModify", OBJECTS);
@@ -160,10 +161,12 @@ impl Files {
                 Err(e) if e.code == DUP && again => continue,
                 Err(e) => return Err(e),
                 Ok(r) => {
-                    let was = get(&r, b"value").filter(|v| v.t == DOC).and_then(|v| Card::read(v.v));
+                    let mut was = removed(&r);
                     if was.is_none() && !is_empty(old) {
                         return Ok(false);
                     }
+                    // (a file that only got new headers has kept its content)
+                    was.iter_mut().for_each(|w| w.pieces.retain(|p| !card.pieces.contains(p)));
                     self.let_go(was.as_ref());
                     return Ok(true);
                 }
@@ -171,20 +174,104 @@ impl Files {
         }
         Ok(false)
     }
+    /// The same, but only if there is no file of this name. False: there is one, and nothing was done.
+    pub fn put_new(&mut self, card: &Card) -> Res<bool> {
+        self.spread(card)?;
+        match self.write(|o| {
+            o.str("insert", OBJECTS);
+            o.raw(ARRAY, b"documents", &V::array([V::own(DOC, card.write())]).b);
+        }) {
+            Err(e) if e.code == DUP => Ok(false),
+            r => r.map(|_| true),
+        }
+    }
+    fn spread(&mut self, card: &Card) -> Res<()> {
+        self.unclear = false;
+        others::spread(&self.srv, &card.ids())
+    }
+    /// After an error of put, put_if or put_new: lets the content of the new card go. But if the card may have been written all the same,
+    /// as when other members have not confirmed it in time, it stays, and tend.rs sees later whether a card names it.
+    pub fn let_go_unless_unclear(&self, new: &Card) {
+        if !self.unclear {
+            self.let_go(Some(new));
+        }
+    }
     /// Deletes a file. It is gone when this returns, and so is its content, but for whoever reads it just now.
     pub fn remove(&mut self, bucket: &str, key: &str) -> Res<Option<Card>> {
+        self.remove_if(bucket, key, EMPTY)
+    }
+    /// The same, but only if its card has these fields too.
+    pub fn remove_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
         let r = self.write(|o| {
             o.str("findAndModify", OBJECTS);
-            o.doc("query", &place(bucket, key));
+            o.doc("query", &place_if(bucket, key, old));
             o.bool("remove", true);
         })?;
-        let was = get(&r, b"value").filter(|v| v.t == DOC).and_then(|v| Card::read(v.v));
+        let was = removed(&r);
         self.let_go(was.as_ref());
         Ok(was)
     }
+    /// Deletes many files of a bucket with few writes, as each write waits for the disk. For each key why it could not be deleted, or
+    /// None: it is gone, or was not there.
+    pub fn remove_many(&mut self, bucket: &str, keys: &[&str]) -> Vec<Option<Err>> {
+        let mut all: Vec<Option<Err>> = keys.iter().map(|_| None).collect();
+        let mut i = 0;
+        while i < keys.len() {
+            // the cards of files with very many parts are large: fewer of them at a time
+            let (mut some, mut pieces) = (vec![], 0);
+            while i < keys.len() && pieces < MOST_PIECES {
+                match self.card(bucket, keys[i]) {
+                    Ok(Some(c)) => {
+                        pieces += c.pieces.len();
+                        some.push((i, c));
+                    }
+                    Ok(None) => {}
+                    Err(e) => all[i] = Some(e),
+                }
+                i += 1;
+            }
+            self.remove_these(&some, &mut all);
+        }
+        all
+    }
+    /// Deletes files with these cards in one write, if they still have this content. One that was replaced meanwhile was deleted before
+    /// that, so to speak: its old content is gone, and the new one stays.
+    fn remove_these(&mut self, some: &[(usize, Card)], all: &mut [Option<Err>]) {
+        if some.is_empty() {
+            return;
+        }
+        let one = |c: &Card| {
+            let same = doc(|o| match c.pieces.first() {
+                // (a blob belongs to one file, so the first one tells)
+                Some(p) => o.raw(OID, b"c.0.i", &p.id),
+                None => o.i64("n", 0),
+            });
+            doc(|o| {
+                o.doc("q", &place_if(&c.bucket, &c.key, &same));
+                o.i32("limit", 1);
+            })
+        };
+        let r = self.ask(|o| {
+            o.str("delete", OBJECTS);
+            o.raw(ARRAY, b"deletes", &V::array(some.iter().map(|(_, c)| V::own(DOC, one(c)))).b);
+            o.bool("ordered", false);
+            safe(o);
+        });
+        let fault_of = |e: &[u8]| fault(opt_int(e, "code", 1) as i32, opt_str(e, "errmsg").unwrap_or(""));
+        // (what the other members haven't confirmed is told for each: it may come back)
+        let whole = r.as_ref().map_or_else(|e| Some(e.clone()), |r| get(r, b"writeConcernError").map(|e| fault_of(e.v)));
+        some.iter().for_each(|(i, _)| all[*i] = whole.clone());
+        for e in r.iter().filter_map(|r| get(r, b"writeErrors")).flat_map(|e| e.items()) {
+            if let Some((i, _)) = some.get(opt_int(e.v, "index", -1) as usize) {
+                all[*i] = Some(fault_of(e.v));
+            }
+        }
+        let gone: Vec<Id> = some.iter().filter(|(i, _)| all[*i].is_none()).flat_map(|(_, c)| c.ids()).collect();
+        self.drop_blobs(&gone);
+    }
     fn let_go(&self, card: Option<&Card>) {
         if let Some(c) = card {
-            self.drop_blobs(&c.pieces.iter().map(|p| p.id).collect::<Vec<_>>());
+            self.drop_blobs(&c.ids());
         }
     }
     /// Lets blobs go that no card names any more. The other members find theirs themselves (tend.rs).
@@ -205,6 +292,48 @@ impl Files {
         }
         (to <= at).then(|| Box::new(InTurn(all.into())) as _)
     }
+    /// Copies the bytes from..to of a file into a blob of its own, since a blob belongs to one file. Its MD5, too. Nothing to copy: no
+    /// blob. An error with the code NO_MATCHING_DOCUMENT: the file was replaced or deleted meanwhile, so read its card once more.
+    pub fn copy_content(&self, card: &Card, from: u64, to: u64) -> Res<(Vec<Piece>, [u8; 16])> {
+        let mut source = self.read(card, from, to).ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
+        let (mut blob, mut md5, mut b) = (self.blobs().begin(), Md5::new(), vec![0; COPIED.min((to - from) as usize)]);
+        let mut left = to - from;
+        while left > 0 {
+            let n = source.read(&mut b)?;
+            if n == 0 {
+                return err(DAMAGED, "the content of this file is shorter than its card says");
+            }
+            md5.add(&b[..n]);
+            blob.add(&b[..n])?;
+            left -= n as u64;
+        }
+        let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
+        Ok((pieces, md5.done()))
+    }
+}
+/// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.
+fn safe(o: &mut Vec<u8>) {
+    o.doc(
+        "writeConcern",
+        &doc(|o| {
+            o.str("w", "majority");
+            o.bool("j", true);
+            o.i32("wtimeout", CONFIRMED_IN);
+        }),
+    );
+}
+/// The card that findAndModify has replaced or deleted.
+fn removed(reply: &[u8]) -> Option<Card> {
+    get(reply, b"value").filter(|v| v.t == DOC).and_then(|v| Card::read(v.v))
+}
+/// The filter for one file whose card has these fields, too.
+fn place_if(bucket: &str, key: &str, old: &[u8]) -> Vec<u8> {
+    let mut filter = place(bucket, key);
+    filter.pop();
+    filter.extend_from_slice(&old[4..]);
+    let n = filter.len() as u32;
+    filter[..4].copy_from_slice(&n.to_le_bytes());
+    filter
 }
 /// The filter for one file.
 pub fn place(bucket: &str, key: &str) -> Vec<u8> {

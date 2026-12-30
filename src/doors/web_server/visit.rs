@@ -237,8 +237,8 @@ impl Visit {
             stays = format!("keep-alive\r\nKeep-Alive: timeout={}", rules.idle_time.as_secs() - 1);
         }
         let kind = if a.kind.is_empty() { String::new() } else { format!("Content-Type: {}\r\n", a.kind) };
-        // (an answer of this kind has no body, and says so by its code alone)
-        let length = if a.code.starts_with("204") { String::new() } else { format!("Content-Length: {len}\r\n") };
+        // (answers of these kinds have no body, and say so by their code alone)
+        let length = if a.code.starts_with("204") || a.code.starts_with("304") { String::new() } else { format!("Content-Length: {len}\r\n") };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{}{kind}{length}{}\r\n", a.code, self.site.service.headers(), a.more).into_bytes();
         let bare = std::mem::take(&mut self.bare);
         if !bare && source.is_none() {
