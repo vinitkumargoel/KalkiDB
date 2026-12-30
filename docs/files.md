@@ -154,8 +154,9 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **Every record has a checksum.** The server reads old files in the background and names damaged ones in the log. `db.serverStatus().files` counts them (`damaged`), and says how many files there are and how much room they take.
   `kalkidb --repairTo` [saves files too](repair.md), and names those whose content is lost.
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
-- **Deleted files** give their room back when their volume is mostly empty, some time later. Reckon with free disk for that.
-- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on.
+- **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
+  So the volumes take up to twice what the files in them have. With `--backupTo`, a volume stays until the backup has it.
+- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left. Delete files, and uploads work again: one that comes meanwhile waits up to 10 s for the room.
 
 ## Backups
 

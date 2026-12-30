@@ -97,8 +97,8 @@ def leftovers(s):
     return st["bytes"] - sum(named.values())
 
 
-# the sweep usually leaves alone what is younger than an hour
-with Server(env={"KALKIDB_FILES_TEND": "1"}) as s:
+# (the sweep usually leaves alone what is younger than an hour. Only a debug build can be told to hurry)
+with Server(env={"KALKIDB_FILES_HURRY": "1"}) as s:
     s.s3.create_bucket(Bucket="box")
     writers, R = [Writer(i) for i in range(WRITERS)], random.Random(SEED)
     end, kills = time.monotonic() + SECONDS, 0

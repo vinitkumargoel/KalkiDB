@@ -268,6 +268,7 @@ with Server() as s:
         run(f, s)
         print("done:", f.__name__, flush=True)
     s.s3.put_object(Bucket="box", Key="a", Body=b"hello")
+    s.s3.put_object(Bucket="box", Key="stays", Body=b"hello")  # or some of the good requests could delete the bucket
     before = memory(s.process.pid)
     all = [threading.Thread(target=run, args=(noise, s, time.monotonic() + SECONDS, SEED * 10 + i)) for i in range(4)]
     [t.start() for t in all]
