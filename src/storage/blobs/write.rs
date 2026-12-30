@@ -16,6 +16,8 @@ const SPARE: u64 = log::SPARE + SIZE;
 pub(super) fn spare(disk: u64) -> u64 {
     SPARE.min(disk / 3)
 }
+/// So much stays free even then, for deletes.
+const LEAST: u64 = log::SEG / 4;
 /// Below this the database refuses new documents.
 fn spare_of_log(disk: u64) -> u64 {
     log::SPARE.min(disk / 4)
@@ -80,7 +82,7 @@ impl Blobs {
     /// The volume that takes so many bytes more.
     fn room(&self, t: &mut Tail, size: u64, cleaning: bool) -> io::Result<Arc<Volume>> {
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
-        let least = |all| if cleaning { spare_of_log(all) / 4 } else { spare(all) };
+        let least = |all| if cleaning { LEAST } else { spare(all) };
         if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -101,11 +103,11 @@ impl Blobs {
         (t.pos, t.vol) = (HEADER, Some(v.clone()));
         Ok(v)
     }
-    /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, more than that.
+    /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, nearly all.
     pub(super) fn room_to_clean(&self) -> u64 {
         let Some((all, _, free)) = sys::disk(self.dir.parent().unwrap()) else { return u64::MAX };
         let log = spare_of_log(all);
-        free.saturating_sub(if free > log + log::SEG { log } else { log / 4 + log::SEG / 4 })
+        free.saturating_sub(if free > log + log::SEG { log } else { LEAST })
     }
     /// The first time after a start: goes on with the newest volume there is, if it takes more.
     pub(super) fn look(&self, t: &mut Tail) -> io::Result<()> {

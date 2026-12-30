@@ -50,6 +50,7 @@ def configure(member, version, hosts):
 
 
 def until(f, what, limit=60):
+    """Waits for it. `what` may be a function, as the reason may show only in the end."""
     end = time.time() + limit
 
     def now():
@@ -59,7 +60,7 @@ def until(f, what, limit=60):
             return False
 
     while not now():
-        assert time.time() < end, f"not in {limit} s: {what}"
+        assert time.time() < end, f"not in {limit} s: {what() if callable(what) else what}"
         time.sleep(0.3)
 
 
@@ -178,30 +179,28 @@ def in_doubt():
         full = used(s)
         until(lambda: used(s) < full * 0.6, "what is left over goes")
         check()
-        # an upload that began eight days ago names a blob of a card that is no more, and one from today another
-        taken = {}
+        # an upload in parts that began eight days ago, and one from yesterday
+        uploads = {}
         for age in (8, 1):
-            s3.put_object(Bucket="box", Key="part", Body=os.urandom(2_000_000))
-            card = files.objects.find_one_and_delete({"b": "box", "k": "part"})
-            u, at = ObjectId(), datetime.now(timezone.utc) - timedelta(days=age)
-            files.parts.insert_one({"u": u, "n": 1, "z": card["n"], "e": card["e"], "at": at, "c": card["c"]})
-            files.uploads.insert_one({"_id": u, "b": "box", "k": f"{age} days", "at": at})
-            taken[age] = card
-        until(lambda: files.uploads.count_documents({}) == 1 and files.parts.count_documents({}) == 1, "an old upload is given up")
+            k, b = f"{age} days", os.urandom(2_000_000)
+            u = s3.create_multipart_upload(Bucket="box", Key=k)["UploadId"]
+            etag = s3.upload_part(Bucket="box", Key=k, UploadId=u, PartNumber=1, Body=b)["ETag"]
+            files.uploads.update_one({"k": k}, {"$set": {"at": datetime.now(timezone.utc) - timedelta(days=age)}})
+            uploads[k] = b, {"UploadId": u, "MultipartUpload": {"Parts": [{"PartNumber": 1, "ETag": etag}]}}
+        # (a crash can leave this)
+        files.parts.insert_one({"u": ObjectId(), "n": 1, "z": 0, "e": "", "at": datetime.now(timezone.utc), "c": []})
+        until(lambda: files.uploads.count_documents({}) == 1 and files.parts.count_documents({}) == 1, lambda: "an old upload is given up: " + log()[-600:])
         time.sleep(16)
-        s3.put_object(Bucket="box", Key="x", Body=b"")
-        card = {k: v for k, v in taken[1].items() if k != "_id"}
-        files.objects.insert_one(card)
-        whole["part"] = s3.get_object(Bucket="box", Key="part")["Body"].read()
-        assert md5(whole["part"]) == card["e"], "a part of an upload that goes on was deleted"
+        whole["1 days"], end = uploads["1 days"]
+        s3.complete_multipart_upload(Bucket="box", Key="1 days", **end)
+        check()
         # a document of which nobody knows what it needs, and an _id of another type
         files.objects.delete_one({"b": "box", "k": "0"})
         files.objects.insert_one({"_id": "odd", "b": "box", "k": "odd"})
         until(lambda: "can't be read, so no file is deleted" in log(), "it says that a card can't be read")
         files.objects.delete_one({"_id": "odd"})
-        for i in ("a string", 5, {"a": 1}):
-            c = files.objects.find_one_and_delete({"b": "box", "k": next(k for k in whole if k.isdigit() and k not in taken.setdefault("moved", []))})
-            taken["moved"].append(c["k"])
+        for i, k in zip(("a string", 5, {"a": 1}), whole):
+            c = files.objects.find_one_and_delete({"b": "box", "k": k})
             files.objects.insert_one({**c, "_id": i})
         time.sleep(16)
         check()

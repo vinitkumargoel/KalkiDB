@@ -249,14 +249,15 @@ impl Blobs {
             self.end_tail()?;
         }
         let room = self.room_to_clean();
-        let most_dead = self.known(|k| {
+        // The one that takes the least writing. (If the disk was too full in the middle of one, that is the one to go on with.)
+        let easiest = self.known(|k| {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
             // (on a full disk even a little is worth the work)
-            let worth = |v: &Volume, u: Use| Some(u.dead(v)).filter(|d| u.open == 0 && u.live <= room && *d > if tight { u.live / 8 } else { u.live });
-            all.into_iter().filter_map(|v| Some((worth(&v, k.uses().get(&v.id).copied().unwrap_or_default())?, v))).max_by_key(|x| x.0)
+            let worth = |v: &Volume, u: Use| u.open == 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+            all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live)
         });
-        let Some((_, v)) = most_dead else { return Ok(false) };
+        let Some((_, v)) = easiest else { return Ok(false) };
         self.empty(&v, !tight)?;
         Ok(true)
     }

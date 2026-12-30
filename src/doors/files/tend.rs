@@ -146,9 +146,12 @@ impl Tending {
         if kept.dropped > 0 {
             say('I', "STORAGE", &format!("{} stored files or parts of them were left over, and their space is freed", kept.dropped));
         }
-        self.told.clear();
         // After the sweep: should such an upload be ending at this moment, its card is there long before the next one.
-        if primary { give_up(&mut files) } else { Ok(()) }
+        if primary {
+            give_up(&mut files)?;
+        }
+        self.told.clear();
+        Ok(())
     }
     /// Is this member in a state to know which blobs are needed? Then whether it is the one that writes, and the second before which a blob
     /// must have been done, so that its card is here if there is one.
@@ -237,18 +240,27 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     all.sort();
     Ok(all)
 }
-/// Ends uploads that began long ago.
+/// Ends uploads that began long ago. What blobs that leaves go with the next pass.
 fn give_up(files: &mut Files) -> Res<()> {
-    let before = |days: i64| doc(|o| o.date("$lt", now_ms() - days * DAY));
-    while let Some(u) = files.find_one(UPLOADS, &doc(|o| o.doc("at", &before(GIVEN_UP))))? {
+    let old = doc(|o| o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY))));
+    while let Some(u) = files.find_one(UPLOADS, &old)? {
         let id: Option<Id> = get(&u, b"_id").filter(|i| i.t == OID).and_then(|i| i.v.try_into().ok());
         let (Some(bucket), Some(key), Some(id)) = (opt_str(&u, "b"), opt_str(&u, "k"), id) else { return bad("an upload in parts can't be read") };
         if !files.abort_upload(bucket, key, &id)? {
             break; // it has just ended
         }
     }
-    // parts that came just when their upload ended: it is older than they are
-    delete(files, PARTS, &doc(|o| o.doc("at", &before(GIVEN_UP + 1))))
+    // Parts without an upload, which a crash may leave: it is written before the first of them, and goes after the last.
+    let r = files.ask(|o| {
+        o.str("distinct", PARTS);
+        o.str("key", "u");
+    })?;
+    for u in get(&r, b"values").iter().flat_map(|v| v.items()) {
+        if files.find_one(UPLOADS, &doc(|o| o.raw(u.t, b"_id", u.v)))?.is_none() {
+            delete(files, PARTS, &doc(|o| o.raw(u.t, b"u", u.v)))?;
+        }
+    }
+    Ok(())
 }
 fn delete(files: &mut Files, coll: &str, filter: &[u8]) -> Res<()> {
     let one = doc(|o| {
