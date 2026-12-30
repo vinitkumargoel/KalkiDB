@@ -43,7 +43,7 @@ pub struct Outcome {
     pub made: Vec<(usize, V<'static>)>,
     pub errors: Vec<(usize, Err)>,
     pub concern: Option<Vec<u8>>,
-    pub(super) retried: Vec<i32>,
+    pub retried: Vec<i32>,
 }
 /// Where a statement has to go.
 pub(super) enum Goal {

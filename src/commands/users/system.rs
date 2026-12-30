@@ -221,7 +221,7 @@ pub fn stages(b: &[u8]) -> Res<V<'static>> {
         o.end(d);
         v.push(V::own(DOC, o));
     };
-    if let Some(f) = get(b, b"filter").filter(|f| f.t == DOC) {
+    if let Some(f) = get(b, b"filter").filter(|f| f.t == DOC && !is_empty(f.v)) {
         query::parse_match(f.v)?;
         add("$match", DOC, f.v);
     }

@@ -263,6 +263,7 @@ fn route(cx: &mut Cx, ns: &str, ops: &[Op], from: usize, all: &mut Results) -> R
         r => r?,
     };
     all.concern = all.concern.take().or(r.concern);
+    cx.write.retried.extend(r.retried);
     if each || r.made.is_empty() && r.errors.is_empty() {
         all.add(does, from, r.n - r.made.len() as i64, r.modified, None, Ok(()))?;
     }
@@ -298,6 +299,7 @@ fn spread(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
     let docs: Vec<&[u8]> = ops.iter().map(|x| x.2).collect();
     let r = router::write(cx, ns, router::Act::Insert, &docs, from, false)?;
     all.concern = all.concern.take().or(r.concern);
+    cx.write.retried.extend(r.retried);
     let mut errors = r.errors.into_iter().peekable();
     for i in from..from + ops.len() {
         let e = errors.next_if(|e| e.0 == i);

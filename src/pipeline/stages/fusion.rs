@@ -513,8 +513,10 @@ impl Fusion {
     /// Details of each pipeline.
     fn list(&self, o: &mut Vec<u8>, one: impl Fn(usize, &mut Vec<u8>)) {
         let a = o.begin_el(ARRAY, b"details");
-        for (i, p) in self.inputs.iter().enumerate() {
-            let d = o.begin_el(DOC, &idx(i));
+        let mut all: Vec<_> = self.inputs.iter().enumerate().collect();
+        all.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        for (at, (i, p)) in all.into_iter().enumerate() {
+            let d = o.begin_el(DOC, &idx(at));
             o.str("inputPipelineName", &p.name);
             one(i, o);
             o.end(d);

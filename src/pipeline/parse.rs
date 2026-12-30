@@ -107,7 +107,10 @@ pub(super) fn count(v: &[Stage]) -> usize {
 }
 /// Refuses a pipeline with too many stages.
 pub fn short(p: &El, code: i32) -> Res<()> {
-    if p.items().nth(MAX_STAGES).is_some() { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
+    few(p.items().take(MAX_STAGES + 1).count(), code)
+}
+pub fn few(stages: usize, code: i32) -> Res<()> {
+    if stages > MAX_STAGES { err(code, format!("Pipeline length must be no longer than {MAX_STAGES} stages.")) } else { Ok(()) }
 }
 /// Refuses what is no list of documents.
 pub fn listed(p: &El) -> Res<()> {

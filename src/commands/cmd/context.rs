@@ -80,7 +80,7 @@ pub struct WriteState {
     /// Some statement of a write failed, though the command did not.
     pub failed: bool,
     /// Statements that had been carried out before.
-    pub(super) retried: Vec<i32>,
+    pub(in crate::commands) retried: Vec<i32>,
     /// The command's stmtIds, once they are needed.
     pub(super) stmts: std::cell::OnceCell<Vec<Option<i32>>>,
 }

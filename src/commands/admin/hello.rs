@@ -75,10 +75,12 @@ fn await_change(cx: &mut Cx) -> Res<()> {
     if cx.sess.exhaust && most.is_none() {
         return err(51756, "An isMaster or hello request with exhaust must specify 'maxAwaitTimeMS'");
     }
+    // a router has numbers of its own for the same mistakes
+    let (unpaired, ahead, who) = if cluster_part::part() == Part::Router { (51760, 51761, "mongos") } else { (31368, 31382, "server") };
     let (seen, most) = match (seen, most) {
         (None, None) => return Ok(()),
-        (Some(_), None) => return err(31368, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
-        (None, Some(_)) => return err(31368, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
+        (Some(_), None) => return err(unpaired, "A request with a 'topologyVersion' must include 'maxAwaitTimeMS'"),
+        (None, Some(_)) => return err(unpaired, "A request with 'maxAwaitTimeMS' must include a 'topologyVersion'"),
         (Some(v), Some(m)) => (v, m),
     };
     let (process, now) = cx.srv.repl.as_ref().map_or((*ALONE, 0), |r| (r.process, r.counter.load(Acquire) as i64));
@@ -87,7 +89,7 @@ fn await_change(cx: &mut Cx) -> Res<()> {
     }
     let seen = opt_int(seen.v, "counter", -1);
     if seen > now {
-        return err(31382, format!("Received a topology version with counter: {seen} which is greater than the server topology version counter: {now}"));
+        return err(ahead, format!("Received a topology version with counter: {seen} which is greater than the {who} topology version counter: {now}"));
     }
     if seen == now && let Some(wait) = cx.later(Duration::from_millis(most as u64)) {
         return Err(wait);
@@ -128,7 +130,9 @@ fn put_server(cx: &Cx, o: &mut Vec<u8>) {
     o.int("connectionId", cx.sess.id);
     o.i32("minWireVersion", 0);
     o.i32("maxWireVersion", 29);
-    o.bool("readOnly", false);
+    if cluster_part::part() != Part::Router {
+        o.bool("readOnly", false);
+    }
 }
 /// The ways in which the user that saslSupportedMechs names can sign in.
 fn put_mechs(cx: &Cx, cat: &Catalog, user: &El, o: &mut Vec<u8>) -> Res<()> {

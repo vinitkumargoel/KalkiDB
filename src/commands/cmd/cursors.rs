@@ -486,6 +486,7 @@ fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
         return err(UNAUTHORIZED, format!("not authorized for getMore with cursor id {id}"));
     }
     let mine = get(opt_doc(cx.body, "lsid"), b"id").map(|i| i.v);
+    let router = crate::sharding::router::on();
     if c.session.as_deref() != mine {
         if cx.srv.auth {
             let user = crate::base::base64::base64(&txn::user_of(&cx.sess.users));
@@ -493,18 +494,20 @@ fn is_for(cx: &Cx, id: i64, c: &Cur) -> Res<()> {
             return err(UNAUTHORIZED, format!("Cursor session id ({}) is not the same as the operation context's session id ({})", show(c.session.as_deref()), show(mine)));
         }
         let show = |s: &[u8]| hex(&s[5.min(s.len())..]);
+        let [new, old, other] = if router { [50799, 50800, 50801] } else { [50736, 50737, 50738] };
         return match (&c.session, mine) {
-            (None, Some(m)) => err(50736, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
-            (Some(s), None) => err(50737, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
-            (s, m) => err(50738, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
+            (None, Some(m)) => err(new, format!("Cannot run getMore on cursor {id}, which was not created in a session, in session {}", show(m))),
+            (Some(s), None) => err(old, format!("Cannot run getMore on cursor {id}, which was created in session {}, without an lsid", show(s))),
+            (s, m) => err(other, format!("Cannot run getMore on cursor {id}, which was created in session {}, in session {}", show(s.as_deref().unwrap_or(&[])), show(m.unwrap_or(&[])))),
         };
     }
     let mine = txn_number(cx.body);
     if c.txn != mine {
+        let [new, old, other] = if router { [50802, 50803, 50804] } else { [50739, 50740, 50741] };
         return match (c.txn, mine) {
-            (None, m) => err(50739, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
-            (Some(t), None) => err(50740, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
-            (Some(t), Some(m)) => err(50741, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
+            (None, m) => err(new, format!("Cannot run getMore on cursor {id}, which was not created in a transaction, in transaction {}", m.unwrap_or(-1))),
+            (Some(t), None) => err(old, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, without a txnNumber")),
+            (Some(t), Some(m)) => err(other, format!("Cannot run getMore on cursor {id}, which was created in transaction {t}, in transaction {m}")),
         };
     }
     let api = cx.api();

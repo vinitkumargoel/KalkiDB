@@ -277,6 +277,8 @@ fn can_follow(q: &Query, single: bool) -> Res<()> {
 /// Gives f the documents of a view, or the buckets of a time series, that match, until it says stop.
 pub(super) fn through(cx: &mut Cx, c: &Arc<Coll>, m: M, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> {
     cx.run.heavy()?;
+    // one that counts or collects comes last
+    super::aggregate::long(cx, Some(c.clone()), 1 + usize::from(!matches!(m, M::True)), 7749501)?;
     let mut env = cx.srv.env(&mut cx.run, cx.db);
     let mut a = match Buckets::of(env.db, c, shard::narrow(M::True), env.run)? {
         Some(b) => Agg::follow(Box::new(b), vec![Stage::Match(m)])?,

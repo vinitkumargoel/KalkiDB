@@ -41,6 +41,8 @@ pub(super) fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> 
             let next = format!("{}.{n}", cx.db);
             path.push(next.clone());
             if next == ns {
+                // from the view to those that read it
+                path[1..].reverse();
                 return err(GRAPH_CONTAINS_CYCLE, format!("View cycle detected: {}", path.join(" => ")));
             }
             if path.len() > most {
@@ -71,5 +73,9 @@ pub(super) fn check_view(cx: &Cx, ns: &str, v: &View, rule: collation::Rule) -> 
         above += 1;
         level = next.into_iter().map(|r| r.0.clone()).collect();
     }
-    follow(cx, ns, v, rule, &mut vec![ns.to_string(), ns.to_string()], &mut vec![], 22 - above)
+    // a ring is told before a chain that is too long, and what reads the view makes no ring longer
+    for most in [22, 22 - above] {
+        follow(cx, ns, v, rule, &mut vec![ns.to_string(), ns.to_string()], &mut vec![], most)?;
+    }
+    Ok(())
 }

@@ -61,6 +61,13 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Ok(a) => a,
         Err(e) => return refuse(e, o),
     };
+    // who asks what a command does doesn't want it done
+    if get(body, b"help").is_some_and(|h| h.t == BOOL && h.truthy()) {
+        let name = asked.command.name;
+        o.str("help", &format!("help for: {name} {}", crate::commands::server::help(name)));
+        o.f64("ok", 1.0);
+        return Ran::Done(0);
+    }
     work::urgent(asked.is_urgent(body));
     let test = failpoint::any();
     if !sent.pooled && asked.belongs_in_pool(test, sess) {
@@ -155,7 +162,8 @@ struct Asked<'a> {
 }
 impl<'a> Asked<'a> {
     fn of(body: &'a [u8], strict: bool) -> Res<Asked<'a>> {
-        let Some(arg) = iter(body).next() else { return err(PARSE, "no command given") };
+        let none = |name: &str| err(COMMAND_NOT_FOUND, if router::on() { format!("no such cmd: {name}") } else { format!("no such command: '{name}'") });
+        let Some(arg) = iter(body).next() else { return none("") };
         let alias = std::str::from_utf8(arg.key).unwrap_or("?");
         let named = get(body, b"$db");
         // the old message has no such field
@@ -173,7 +181,7 @@ impl<'a> Asked<'a> {
         }
         let Some(command) = table::find(alias) else {
             events::note(Event::UnknownCommand, 1);
-            return err(COMMAND_NOT_FOUND, format!("no such command: '{alias}'"));
+            return none(alias);
         };
         Ok(Asked { command, alias, arg, db })
     }

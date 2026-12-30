@@ -85,6 +85,9 @@ fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String
         return Ok(());
     }
     seen.push(ns.clone());
+    if Some(name) != from || db != cx.db {
+        long(cx, find_any(&cx.srv.db, &cx.run, &ns)?, 0, 12788402)?;
+    }
     let (mut on, mut depth) = (ns.clone(), 0);
     while let Some(v) = find_any(&cx.srv.db, &cx.run, &on)?.and_then(|c| c.options().view.clone()) {
         depth += 1;
@@ -98,6 +101,16 @@ fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String
         on = format!("{db}.{}", v.on);
     }
     Ok(())
+}
+/// Refuses a view that has too many stages together with those that it is on and `more` that come after them.
+pub(super) fn long(cx: &Cx, mut coll: Option<Arc<Coll>>, more: usize, code: i32) -> Res<()> {
+    let (mut all, mut depth) = (more, 0);
+    while let Some(v) = coll.as_ref().and_then(|c| c.options().view.clone()).filter(|_| depth < 20) {
+        all += iter(&v.pipeline).count();
+        depth += 1;
+        coll = find_any(&cx.srv.db, &cx.run, &format!("{}.{}", cx.db, v.on))?;
+    }
+    if depth > 0 { parse::few(all, code) } else { Ok(()) }
 }
 /// Does this view, or one that it is on, do anything to its documents?
 fn has_stages(cx: &Cx, mut coll: Option<Arc<Coll>>) -> Res<bool> {
@@ -158,6 +171,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     {
         return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
     }
+    long(cx, coll.clone(), p.items().count(), 7749501)?;
     // the stages of a view come in front of what is asked of it
     if let Some(s) = p.items().next().and_then(|s| s.items().next()).filter(|s| matches!(s.key, b"$indexStats" | b"$planCacheStats" | b"$listCatalog"))
         && coll.as_deref().is_some_and(|c| c.is_view())
