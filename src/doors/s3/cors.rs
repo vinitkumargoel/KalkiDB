@@ -3,6 +3,7 @@
 use super::no::{No, no, no_bucket};
 use super::xml::{all, body, malformed, page, put as element, unescaped};
 use super::{Call, plain, unescape};
+use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
 use crate::doors::web_server::{Answer, Request};
@@ -14,6 +15,7 @@ const METHODS: [&str; 5] = ["GET", "PUT", "POST", "DELETE", "HEAD"];
 const MOST: usize = 100;
 /// The longest text of them, as in S3.
 const LONGEST: usize = 64 << 10;
+const NEEDS: &str = "Each rule needs an AllowedOrigin and an AllowedMethod.";
 /// The field in the document of the bucket.
 const CORS: &str = "cors";
 
@@ -83,7 +85,7 @@ impl Rule {
             methods: list("methods"),
             headers: list("headers"),
             shown: list("shown"),
-            age: get(d, b"age").and_then(|a| a.as_i64()).map(|a| a as i32),
+            age: get(d, b"age").and_then(|a| a.as_i64()).map(|a| a.clamp(-1, i32::MAX as i64) as i32),
         }
     }
     /// Reads what a program sends.
@@ -98,19 +100,26 @@ impl Rule {
             age: list("MaxAgeSeconds")?.pop().map(|a| a.parse().ok().filter(|a| *a >= 0).ok_or_else(|| refused("MaxAgeSeconds is no number of seconds.".into()))).transpose()?,
         };
         if r.origins.is_empty() || r.methods.is_empty() {
-            return Err(no("400 Bad Request", "MalformedXML", "Each rule needs an AllowedOrigin and an AllowedMethod."));
+            return Err(no("400 Bad Request", "MalformedXML", NEEDS));
         }
-        if let Some(m) = r.methods.iter().find(|m| !METHODS.contains(&&m[..])) {
-            return Err(refused(format!("The method {m} is not possible: only GET, PUT, POST, DELETE and HEAD are.")));
+        r.wrong().map_or(Ok(r), |why| Err(refused(why)))
+    }
+    /// What is wrong with it, wherever it comes from.
+    fn wrong(&self) -> Option<String> {
+        if self.origins.is_empty() || self.methods.is_empty() {
+            return Some(NEEDS.into());
         }
-        if let Some(s) = r.origins.iter().chain(&r.headers).find(|s| s.is_empty() || s.matches('*').count() > 1) {
-            return Err(refused(format!("\"{s}\" is empty or has more than one star.")));
+        if let Some(m) = self.methods.iter().find(|m| !METHODS.contains(&&m[..])) {
+            return Some(format!("The method {m} is not possible: only GET, PUT, POST, DELETE and HEAD are."));
+        }
+        if let Some(s) = self.origins.iter().chain(&self.headers).find(|s| s.is_empty() || s.matches('*').count() > 1) {
+            return Some(format!("\"{s}\" is empty or has more than one star."));
         }
         // (they go into the head of answers as they are)
-        if let Some(h) = r.shown.iter().find(|h| h.is_empty() || !h.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))) {
-            return Err(refused(format!("\"{h}\" in ExposeHeader is no name of a header.")));
+        if let Some(h) = self.shown.iter().find(|h| h.is_empty() || !h.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))) {
+            return Some(format!("\"{h}\" in ExposeHeader is no name of a header."));
         }
-        Ok(r)
+        None
     }
 }
 fn refused(why: String) -> No {
@@ -162,6 +171,22 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
     body(c)?;
     set(c, None)?;
     Ok(plain("204 No Content", String::new()))
+}
+/// Checks and stores the rules that the dashboard sends, in the form that they are kept in. None, or no rule at all, takes them away. False:
+/// there is no such bucket.
+pub fn set_rules(files: &mut Files, bucket: &str, to: Option<El>) -> Res<bool> {
+    let new: Vec<Rule> = match &to {
+        None => vec![],
+        Some(l) if l.t == ARRAY && l.items().all(|r| r.t == DOC) => l.items().map(|r| Rule::read(r.v)).collect(),
+        Some(_) => return bad("The rules have to be a list."),
+    };
+    if new.len() > MOST || to.is_some_and(|l| l.v.len() > LONGEST) {
+        return bad("There can be 100 rules, with 64 KB in all.");
+    }
+    if let Some(why) = new.iter().find_map(|r| r.wrong().or_else(|| r.age.filter(|a| *a < 0).map(|_| "The seconds can't be less than 0.".into()))) {
+        return bad(why);
+    }
+    files.set_bucket(bucket, CORS, (!new.is_empty()).then(|| V::array(new.iter().map(|r| V::own(DOC, r.write())))))
 }
 fn set(c: &mut Call, to: Option<V>) -> Result<(), No> {
     if c.files.set_bucket(&c.bucket, CORS, to)? { Ok(()) } else { Err(no_bucket()) }

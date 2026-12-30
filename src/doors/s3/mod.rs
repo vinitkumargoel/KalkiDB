@@ -24,6 +24,7 @@ mod whole;
 mod xml;
 
 pub use buckets::is_name;
+pub use cors::set_rules as set_cors;
 pub use keys::S3Key;
 pub use links::link;
 pub use sign::escape;
