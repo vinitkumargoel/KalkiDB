@@ -22,6 +22,19 @@ The size of all data files in MB, without indexes and MongoDB's journal, after t
 | Text in nested documents, 10 KB | 259.5 | 78.4 | 158.8 | 106.1 |
 | Text, 1 MB | 257.4 | 70.5 | 157.2 | 71.1 |
 
+Since then (version 0.1.72) files got smaller again, most of all where values repeat or are numbers. Measured on 30 December 2026 with 210 MB of each kind, made up for this, on the same machine with both versions:
+
+| Data | 0.1.71 | 0.1.72 |
+| --- | ---: | ---: |
+| Orders | 23.8 | 17.1 |
+| Readings of sensors | 16.3 | 7.3 |
+| Web requests | 30.6 | 22.2 |
+| Users | 26.4 | 18.1 |
+| Text, 1 KB | 57.2 | 55.9 |
+| 10 million documents with 9 fields, of which one is random letters (3.1 GB) | 625.9 | 569.0 |
+
+Compressing takes up to a quarter longer, and unpacking as long as before.
+
 `tests/disk/shrink.py` checks that every document comes back as it was.
 
 ## How it works
@@ -29,7 +42,7 @@ The size of all data files in MB, without indexes and MongoDB's journal, after t
 The server writes as it always does. Once a data file is full (64 MB) and on disk, threads in the background write a compressed one and put it in its place. The newest file is still being written to, so it is not compressed. Once nobody
 has written anything for 10 seconds it ends early, if it holds 4 MB or more, and is compressed too. After a large import it takes a moment until the space is free.
 
-- A file is compressed in blocks of 32 KB, so that reading one document doesn't mean unpacking much else. What the blocks of a file have in common is kept once, in a dictionary of up to 512 KB. In each block, the values of a field are put next to each other. The names of the fields are kept once, and what can be worked out again, such as checksums, is left out. The rest is compressed with zstd.
+- A file is compressed in blocks of 32 KB, so that reading one document doesn't mean unpacking much else. What the blocks of a file have in common is kept once, in a dictionary of up to 512 KB. In each block, the values of a field are put next to each other. The names of the fields are kept once, and what can be worked out again, such as checksums, is left out. Values that come again and again, such as a status or a city, are kept once in each block, and numbers, dates, UUIDs and digits within texts take only the bits they need. The rest is compressed with zstd.
 - **Nothing is lost** when the server is killed or the power fails meanwhile. Each block is unpacked once and compared before the file is used, and the new file is on disk before it takes the place of the old one.
 - **Files that would hardly get smaller are left alone**, such as those full of pictures.
 - **Data that is there already** is compressed too, oldest first, when you start with the option. Without the option compressed files stay as they are, and can be read all the same.
