@@ -197,7 +197,7 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<St
     sys::keep_alive(&sock);
     let gone = Arc::new(AtomicBool::new(false));
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
-    let who = Arc::new(Who { addr: addr.to_string(), about: Default::default() });
+    let who = Arc::new(Who { addr: addr.to_string(), ..Default::default() });
     let id = srv.clients.enter(&who);
     // who comes from this machine may make the first user
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };

@@ -13,7 +13,8 @@ pub(super) const LONG_CODES: &str = "afraf amham araar asmas azeaz belbe benbn b
 
 /// The line of a locale: its default type, then type=record pairs; the root's hold for all.
 pub(super) fn locale_line(name: &str) -> Option<&'static str> {
-    std::str::from_utf8(&DATA[NAMES..REC_INDEX]).unwrap().lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+    // (with a space it could be the beginning of a line and more than a name)
+    std::str::from_utf8(&DATA[NAMES..REC_INDEX]).unwrap().lines().filter(|_| !name.contains(' ')).find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
 }
 pub(super) fn typed(line: &str, ty: &str) -> Option<usize> {
     line.split(' ').find_map(|x| x.strip_prefix(ty)?.strip_prefix('=')?.parse().ok())

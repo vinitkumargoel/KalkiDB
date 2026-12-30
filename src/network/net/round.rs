@@ -316,7 +316,7 @@ impl Loop {
                         next = Next::Move(sess);
                         break;
                     }
-                    let job = Task::new(&self.me, fd, sess, m.to_vec(), None);
+                    let job = Task::new(&self.srv, &self.me, fd, sess, m.to_vec(), None);
                     match missed {
                         Some(at) => self.reads.push(Reading { job, at, since: Instant::now(), times: 1 }),
                         None => self.pool.give(&self.srv, job),
@@ -325,7 +325,7 @@ impl Loop {
                 }
                 Outcome::Packs(lsn, kind) => {
                     wrote = work::has_written();
-                    self.pool.give(&self.srv, Task::packs(&self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
+                    self.pool.give(&self.srv, Task::packs(&self.srv, &self.me, fd, sess, self.out.split_off(mark), Packs { kind, lsn, wrote, tail: owed::tail() }));
                     break;
                 }
                 Outcome::Later(until, news) => {
@@ -424,7 +424,7 @@ impl Loop {
             // goes as it is: with little memory there is no room for a copy of it
             let sess = c.sess.take().unwrap();
             work::allow(self.me.conns.load(Relaxed) <= 1);
-            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, input, None));
             self.conns[fd].as_mut().unwrap().counted();
             return Next::Go;
         }
@@ -435,7 +435,7 @@ impl Loop {
             c.input = input;
             c.input.drain(..used);
         } else if let Next::Move(sess) = next {
-            self.pool.give(&self.srv, Task::new(&self.me, fd, sess, input, None));
+            self.pool.give(&self.srv, Task::new(&self.srv, &self.me, fd, sess, input, None));
             return if self.conns[fd].as_mut().unwrap().counted() { Next::Go } else { Next::Close };
         } else {
             crate::base::spare::put(input);

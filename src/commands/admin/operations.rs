@@ -177,6 +177,9 @@ pub(super) fn running(cx: &Cx, all: bool, idle: bool) -> Vec<Vec<u8>> {
     }
     if idle {
         for (id, who) in cx.srv.clients.those(|id| !ops.iter().any(|i| i.conn == id)) {
+            if !all && cx.srv.auth && *who.users.lock().unwrap_or_else(|e| e.into_inner()) != cx.sess.users {
+                continue;
+            }
             let mut x = vec![];
             let d = x.begin();
             who_doc(id, &who, false, now_ms(), &me, &mut x);

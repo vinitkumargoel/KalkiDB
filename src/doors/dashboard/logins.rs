@@ -1,6 +1,7 @@
 //! Who has signed in to the dashboard. A browser keeps a random number in a cookie, and what it stands for is only here, in memory.
 use crate::base::hash::hex;
 use crate::base::report;
+use crate::commands::admin::guesses::household;
 use crate::commands::auth::Mech;
 use crate::commands::cmd::Server;
 use crate::doors::run::Known;
@@ -104,13 +105,6 @@ impl Logins {
     /// The password was right.
     pub fn forgive(&self, from: IpAddr) {
         lock(&self.wrong).remove(&household(from));
-    }
-}
-/// Who has one address of the newer kind as a rule has 2^64 of them, which count as one.
-fn household(from: IpAddr) -> IpAddr {
-    match from {
-        IpAddr::V6(a) => IpAddr::V6((u128::from(a) >> 64 << 64).into()),
-        a => a,
     }
 }
 /// What tells a user's password from the next one.

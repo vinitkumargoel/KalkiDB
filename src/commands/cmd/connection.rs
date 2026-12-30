@@ -30,6 +30,8 @@ pub struct Session {
     /// A router's connection, whose last command counted as one of a user's.
     pub acts: bool,
     pub scram: Option<Scram>,
+    /// How many wrong passwords came here.
+    pub wrong: u32,
     /// Raised when the client leaves while a command of its runs.
     pub gone: Arc<AtomicBool>,
     /// Which versions of the API its commands asked for: 1 for version 1, 2 for none.
@@ -49,7 +51,7 @@ impl Session {
     /// Of nobody yet. `local` lets in who has no user while there are none: say it for each kind of connection, never by default.
     pub fn new(who: Arc<Who>, local: bool, met: bool) -> Session {
         let here = IpAddr::from([127, 0, 0, 1]);
-        Session { id: 0, who, client: here, server: here, local, cert: None, line: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
+        Session { id: 0, who, client: here, server: here, local, cert: None, line: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, scram: None, wrong: 0, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
     }
 }
 pub(super) fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {
@@ -64,7 +66,7 @@ mod tests {
     #[test]
     fn new_session() {
         for (local, met) in [(false, false), (false, true), (true, false), (true, true)] {
-            let s = Session::new(Arc::new(Who { addr: String::new(), about: Default::default() }), local, met);
+            let s = Session::new(Arc::new(Who { addr: String::new(), ..Default::default() }), local, met);
             assert_eq!((s.local, s.met, s.id), (local, met, 0));
             assert!(s.users.is_empty() && s.ids.is_empty() && s.privs.is_empty() && s.roles.is_none() && s.cert.is_none());
         }

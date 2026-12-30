@@ -11,7 +11,6 @@ use crate::commands::cmd::Server;
 use crate::commands::saving::Saving;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -208,7 +207,7 @@ impl Running {
 
 /// Writes a small file of our own beside the data.
 pub(super) fn write_own(file: &Path, b: &[u8]) -> io::Result<()> {
-    let mut f = File::create(file)?;
+    let mut f = crate::base::sys::private_to_write(file)?;
     io::Write::write_all(&mut f, b)?;
     f.sync_all()
 }

@@ -1,6 +1,7 @@
 //! One command on its way through: what the client sent, what it has found out so far, and how to get at its fields.
 use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
+use crate::base::work;
 use crate::commands::admin;
 use crate::commands::cmd::connection::Session;
 use crate::commands::cmd::instance::Server;
@@ -55,6 +56,8 @@ pub struct Cx<'a> {
     pub write: WriteState,
     pub reply: Reply,
     pub wait: Wait,
+    /// What this thread's memory was when it began: whatever comes on top is its cursor's in the end.
+    pub(super) began_with: isize,
 }
 /// What a command has read and changed so far, for its reply and for the counters.
 #[derive(Default)]
@@ -152,15 +155,24 @@ pub(super) fn is_change_stream(body: &[u8]) -> bool {
 /// A command as others may see it: large parts cut, secrets left out.
 pub fn shown(command: &Command, body: &[u8]) -> Vec<u8> {
     let secret = command.has(SECRET);
+    // what explain is asked about is a command too
+    let inner = get(body, b"explain").filter(|e| e.t == DOC).and_then(|e| iter(e.v).next()).map(|e| table::named(&String::from_utf8_lossy(e.key)).unwrap_or(&table::NONE));
+    let explains = inner.is_some();
+    let inner = inner.unwrap_or(&table::NONE);
+    // of a command with secrets only this may be seen: a password under a mistyped name is one too
+    let first = iter(body).next().map_or(&b""[..], |e| e.key);
+    let open = |e: &El| e.key == first || e.key.starts_with(b"$") || matches!(e.key, b"roles" | b"mechanism" | b"mechanisms" | b"conversationId" | b"digestPassword" | b"writeConcern" | b"lsid" | b"txnNumber" | b"maxTimeMS" | b"comment" | b"authenticationRestrictions");
     let named = cluster_part::part() == Part::Config && get(body, b"$as").is_some();
-    if body.len() < 10_000 && !secret && !named {
+    if body.len() < 10_000 && !secret && !named && !explains {
         return body.to_vec();
     }
     let mut o = Vec::new();
     let d = o.begin();
     for e in iter(body).filter(|e| e.key != b"$as") {
-        if secret && matches!(e.key, b"pwd" | b"payload" | b"speculativeAuthenticate" | b"customData") {
+        if secret && !open(&e) || e.key == b"pwd" && e.t == STR {
             o.raw(STR, e.key, &V::str("xxx").b);
+        } else if e.key == b"explain" && e.t == DOC {
+            o.doc("explain", &shown(inner, e.v));
         } else if e.v.len() < 2000 {
             o.el(&e);
         } else {
@@ -205,6 +217,7 @@ impl<'a> Cx<'a> {
             write: WriteState::default(),
             reply: Reply::default(),
             wait,
+            began_with: work::mine(),
         }
     }
     /// Can this command, as it was sent, change what the members of a set share? Most commands always do or never do; two say so in

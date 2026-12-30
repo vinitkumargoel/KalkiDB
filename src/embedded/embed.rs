@@ -529,7 +529,7 @@ impl Drop for Engine {
 }
 impl Seat {
     fn new(srv: &Server) -> Res<Seat> {
-        let who = Arc::new(Who { addr: "inside the application".into(), about: Default::default() });
+        let who = Arc::new(Who { addr: "inside the application".into(), ..Default::default() });
         srv.clients.arrives(true);
         let id = srv.clients.enter(&who);
         // the application is on this machine, and may make the first user

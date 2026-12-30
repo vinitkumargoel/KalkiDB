@@ -1,5 +1,6 @@
 //! Encrypted connections: the settings, the certificates and the names in clients' certificates. The rustls library does
 //! the protocol and the cryptography.
+use crate::base::flags::look_at;
 use crate::commands::params::{OLD_TLS_MODES as OLD_MODES, TLS_MODES as MODES};
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -17,7 +18,7 @@ use std::sync::{Arc, RwLock};
 const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
 /// What the command line asks for.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Options {
     /// One of MODES
     pub mode: String,
@@ -41,18 +42,37 @@ pub struct Options {
     pub off: Option<String>,
     pub log: Option<String>,
 }
+/// The name of an option about encryption: each has an older one that says ssl. Any other option as it is.
+pub fn option_name(k: &str) -> String {
+    match k.strip_prefix("--ssl") {
+        Some("PEMKeyFile") => "--tlsCertificateKeyFile".into(),
+        Some("PEMKeyPassword") => "--tlsCertificateKeyFilePassword".into(),
+        // these never were called that
+        Some("CertificateKeyFile" | "CertificateKeyFilePassword" | "LogVersions") => k.into(),
+        Some(rest) => format!("--tls{rest}"),
+        None => k.into(),
+    }
+}
+/// Does it take no value?
+pub fn is_flag(k: &str) -> bool {
+    matches!(&option_name(k)[..], "--tlsAllowConnectionsWithoutCertificates" | "--tlsAllowInvalidCertificates" | "--tlsAllowInvalidHostnames")
+}
+/// A password out of a file.
+fn locked_with(k: &str, file: &str) -> Result<String, String> {
+    look_at(file, "the password of a private key");
+    let p = std::fs::read_to_string(file).map_err(|e| format!("{k} {file}: {e}"))?;
+    let p = p.trim_end_matches(['\r', '\n']);
+    if p.is_empty() { Err(format!("{k} {file}: there is no password in it")) } else { Ok(p.into()) }
+}
 impl Options {
+    /// Does nobody get in but who has a certificate?
+    pub fn guards(&self) -> bool {
+        self.mode == "requireTLS" && !self.optional && !self.invalid
+    }
     /// Takes one option of the command line. None: it is not about encryption.
     pub fn set(&mut self, k: &str, val: &mut dyn FnMut() -> String) -> Option<Result<(), String>> {
-        // each has an older name that says ssl
-        let old = k.starts_with("--ssl");
-        let k = match k.strip_prefix("--tls").or_else(|| k.strip_prefix("--ssl"))? {
-            "PEMKeyFile" if old => "CertificateKeyFile",
-            "PEMKeyPassword" if old => "CertificateKeyFilePassword",
-            "CertificateKeyFile" | "CertificateKeyFilePassword" if old => return None,
-            k => k,
-        };
-        match k {
+        let (old, full) = (k.starts_with("--ssl"), option_name(k));
+        match full.strip_prefix("--tls")? {
             "Mode" => {
                 let v = val();
                 let names = if old { &OLD_MODES } else { &MODES };
@@ -62,17 +82,28 @@ impl Options {
                 }
             }
             "CertificateKeyFile" => self.cert = val(),
-            "CertificateKeyFilePassword" => self.password = val(),
+            "CertificateKeyFilePassword" if self.password.is_empty() => self.password = val(),
+            "ClusterPassword" if self.member_password.is_empty() => self.member_password = val(),
+            "CertificateKeyFilePasswordFile" | "ClusterPasswordFile" if !old => {
+                let to = if full.starts_with("--tlsCl") { &mut self.member_password } else { &mut self.password };
+                if !to.is_empty() {
+                    return Some(Err(format!("{k} and the password itself are given")));
+                }
+                match locked_with(k, &val()) {
+                    Ok(p) => *to = p,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            "CertificateKeyFilePassword" | "ClusterPassword" => return Some(Err(format!("{k} and a file with it are given"))),
             "CAFile" => self.ca = val(),
             "CRLFile" => self.crl = val(),
             "ClusterFile" => self.member = val(),
-            "ClusterPassword" => self.member_password = val(),
             "ClusterCAFile" => self.member_ca = val(),
             "AllowConnectionsWithoutCertificates" => self.optional = true,
             "AllowInvalidCertificates" => self.invalid = true,
             "AllowInvalidHostnames" => self.hosts = true,
             "DisabledProtocols" => self.off = Some(val()),
-            "LogVersions" if !old => self.log = Some(val()),
+            "LogVersions" => self.log = Some(val()),
             _ => return None,
         }
         Some(Ok(()))
@@ -190,7 +221,7 @@ pub fn bound_out(l: &mut Line) -> io::Result<[u8; 32]> {
     l.conn.export_keying_material([0; 32], BOUND, None).map_err(io::Error::other)
 }
 /// What a program that connects to a server asks for.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Asks {
     /// Who may sign the server's certificate; without it, whom this machine trusts
     pub ca: String,
@@ -394,8 +425,8 @@ impl Tls {
         }
         let files = [&opts.cert, &opts.ca, &opts.crl, &opts.member, &opts.member_ca];
         match &opts.mode[..] {
-            "" if files.iter().all(|f| f.is_empty()) => return Ok(None),
-            "" => return Err("--tlsMode is required when a certificate is given".into()),
+            "" if opts == Options::default() => return Ok(None),
+            "" => return Err("--tlsMode is required when a certificate or anything else about encrypted connections is given: without it none are encrypted".into()),
             "disabled" => {
                 for f in files.into_iter().filter(|f| !f.is_empty()) {
                     std::fs::File::open(f).map_err(|e| format!("{f}: {e}"))?;
@@ -409,6 +440,9 @@ impl Tls {
         }
         if opts.ca.is_empty() && !crate::commands::params::on("tlsUseSystemCA") {
             return Err("--tlsMode needs --tlsCAFile: without it there is nothing to check clients' certificates against".into());
+        }
+        for f in [&opts.cert, &opts.member].into_iter().filter(|f| !f.is_empty()) {
+            look_at(f, "a private key");
         }
         let now = RwLock::new(load(&opts)?);
         *OUT.write().unwrap() = Some(now.read().unwrap().out.clone());

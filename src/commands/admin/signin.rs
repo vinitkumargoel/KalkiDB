@@ -9,6 +9,8 @@ use crate::base::report::say;
 use crate::commands::status;
 use crate::storage::people::put_roles;
 use crate::commands::users;
+use super::guesses;
+use std::time::Duration;
 use std::sync::atomic::{AtomicI64, Ordering::*};
 
 pub(super) fn put_certified(name: &str, o: &mut Vec<u8>) {
@@ -36,6 +38,10 @@ fn failed(who: &str, addr: &str, e: &Err) {
 }
 pub(super) fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.sess.scram = None;
+    if cx.sess.wrong >= guesses::EACH {
+        cx.fault.close = true;
+        return auth::auth_failed();
+    }
     status::signed_in(opt_str(cx.body, "mechanism").unwrap_or(""), false, Option::None);
     if opt_str(cx.body, "mechanism") == Some(X509) {
         auth::certificate_step(&*cx.srv.db.catalog()?, cx.sess, cx.db, cx.body, o)?;
@@ -46,6 +52,10 @@ pub(super) fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 pub(super) fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    if cx.waited() {
+        // the password was wrong, and this is only about when to say so
+        return cx.later(Duration::ZERO).map_or_else(auth::auth_failed, Err);
+    }
     let cat = cx.srv.db.catalog()?; // first: having to wait for it starts the command over
     let Some(mut s) = cx.sess.scram.take() else { return err(PROTOCOL_ERROR, "No SASL session state found") };
     if s.who().1 != cx.db {
@@ -55,7 +65,15 @@ pub(super) fn sasl_continue(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if matches!(done, Ok(true)) {
         status::signed_in(s.mech.name(), s.early, Some(true));
     }
-    if !done.inspect_err(|e| failed(&format!("{}@{}", s.who().0, s.who().1), &cx.sess.who.addr, e))? {
+    if let Err(e) = &done {
+        failed(&format!("{}@{}", s.who().0, s.who().1), &cx.sess.who.addr, e);
+        cx.sess.wrong += 1;
+        let pause = guesses::wrong(cx.sess.client);
+        if e.code == AUTHENTICATION_FAILED && !pause.is_zero() && let Some(wait) = cx.later(pause) {
+            return Err(wait);
+        }
+    }
+    if !done? {
         cx.sess.scram = Some(s);
     }
     Ok(())

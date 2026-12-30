@@ -275,7 +275,7 @@ fn column(mut p: &[u8], depth: usize) -> bool {
         let ok = match t {
             DOC | ARRAY => check(&v[..n], depth + 1, true).is_ok_and(|d| d.len() == n),
             BOOL => v[0] < 2,
-            CODEWS => scope(&v[..n]).is_some(),
+            CODEWS => scope(&v[..n]).is_some_and(|(_, d)| check(d, depth + 1, true).is_ok_and(|c| c.len() == d.len())),
             _ => true,
         };
         ok.then_some(&v[n..])

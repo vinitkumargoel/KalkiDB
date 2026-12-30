@@ -35,6 +35,7 @@ impl Key {
     }
     pub fn read(file: &str) -> Result<Key, String> {
         let b = std::fs::read(file).map_err(|e| format!("--backupKey {file}: {e}"))?;
+        crate::base::flags::look_at(file, "the secret that the backups are encrypted with");
         let b = b.trim_ascii();
         if b.len() < Key::LEAST {
             return Err(format!("--backupKey {file}: the secret must have at least {} characters. Make one with: openssl rand -base64 48", Key::LEAST));

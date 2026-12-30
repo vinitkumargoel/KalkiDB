@@ -118,6 +118,10 @@ pub fn private_to_append(p: &Path) -> io::Result<File> {
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(p)
 }
+/// Makes a directory only this user can look into. It must not be there yet.
+pub fn new_private_dir(p: &Path) -> io::Result<()> {
+    DirBuilder::new().mode(0o700).create(p)
+}
 /// A file for where there has to be one and none is meant.
 pub fn no_file() -> io::Result<File> {
     File::open("/dev/null")

@@ -142,6 +142,9 @@ pub fn private_to_append(p: &Path) -> io::Result<File> {
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     std::fs::create_dir_all(p)
 }
+pub fn new_private_dir(p: &Path) -> io::Result<()> {
+    std::fs::create_dir(p)
+}
 /// May only the owner read this? The rights here are lists that say much more than that, so nobody is turned away.
 pub fn is_private(_: &std::fs::Metadata) -> bool {
     true

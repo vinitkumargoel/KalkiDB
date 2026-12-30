@@ -25,6 +25,7 @@ impl<'a> Cx<'a> {
         if self.sess.ver != v {
             if self.sess.ids.iter().any(auth::is_member) {
                 (self.sess.privs, self.sess.roles, self.sess.ver) = (rights::all(), None, v);
+                self.tell_who();
                 return Ok(());
             }
             let cat = self.srv.db.catalog()?;
@@ -37,8 +38,13 @@ impl<'a> Cx<'a> {
             s.privs = rights::privileges(&cat, &roles);
             s.roles = Some(Arc::new(users::listed(&rights::closure(&cat, &roles))));
             self.sess.ver = v;
+            self.tell_who();
         }
         Ok(())
+    }
+    /// Lets others know whose connection this is.
+    fn tell_who(&self) {
+        self.sess.who.users.lock().unwrap_or_else(|e| e.into_inner()).clone_from(&self.sess.users);
     }
     /// Nobody but the server itself changes the trail of what agents did, and only who may see agents reads it.
     pub(super) fn trail(&self, on: &On, act: &str) -> bool {

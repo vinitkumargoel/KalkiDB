@@ -79,7 +79,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
+            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster" | "saslContinue") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
         }
         Err(e) => End::Failed(reply::failed(&turn, &mut cx, e, o)),
         Ok(()) => reply::succeeded(&turn, &mut cx, o),

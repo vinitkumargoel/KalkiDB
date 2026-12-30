@@ -8,7 +8,7 @@ use crate::storage::oplog::{self, SessionPart, TXN};
 use crate::storage::store::Db;
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,8 @@ const IDLE: Duration = Duration::from_secs(30 * 60);
 pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
 /// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
 pub static LOCK_WAIT: AtomicI64 = AtomicI64::new(5);
+/// So many transactions may be open at a time.
+pub static MOST_OPEN: AtomicUsize = AtomicUsize::new(10_000);
 
 /// Bytes that Sessions::export() writes for a statement, and how many of these one record of the log takes.
 const ROW: usize = 72;
@@ -109,6 +111,20 @@ pub struct Open {
     pub api: String,
     /// What it keeps for others until it ends: on a shard, the right to be where it wrote, which goes back when these are dropped.
     pub keeps: Vec<Box<dyn Any + Send>>,
+    pub _counts: Option<Counts>,
+}
+/// Counts an open transaction for as long as it is one.
+pub struct Counts(Arc<AtomicUsize>);
+impl Counts {
+    /// None: `most` are open already.
+    fn one(all: &Arc<AtomicUsize>, most: usize) -> Option<Counts> {
+        all.try_update(Relaxed, Relaxed, |n| (n < most).then_some(n + 1)).ok().map(|_| Counts(all.clone()))
+    }
+}
+impl Drop for Counts {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
 }
 /// What operators are told of an open transaction.
 #[derive(Clone, Copy)]
@@ -160,6 +176,8 @@ pub struct Sessions {
     pub aborted: AtomicU64,
     pub promises: Promises,
     swept: AtomicU64,
+    /// Open transactions.
+    open: Arc<AtomicUsize>,
 }
 /// Cuts what Sessions::export() wrote into pieces that each fit into a record. In one piece, a million statements that clients may
 /// still repeat were more than a data file holds, and no member could make its first copy.
@@ -172,6 +190,11 @@ pub fn in_parts(d: &[u8]) -> Vec<Vec<u8>> {
 impl Sessions {
     fn part(&self, k: &Key) -> &Mutex<HashMap<Key, Shared>> {
         &self.parts[(k[0] ^ k[7]) as usize % 16]
+    }
+    /// Is there no place for this session? What is known of one is kept for half an hour, or a repeated write could run twice, so nothing
+    /// but this limits them. Only for what clients ask for: what the log says of a session has to be known.
+    pub fn full(&self, k: &Key, most: impl FnOnce() -> usize) -> bool {
+        !self.part(k).lock().unwrap().contains_key(k) && self.parts.iter().map(|p| p.lock().unwrap().len()).sum::<usize>() >= most()
     }
     pub fn get(&self, k: &Key) -> Shared {
         self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about: About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() }, doomed: false, ended: false, used: Instant::now() }))).clone()

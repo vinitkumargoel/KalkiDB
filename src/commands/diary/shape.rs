@@ -32,7 +32,7 @@ fn full(from: usize, o: &mut Vec<u8>) -> bool {
 /// Values that stand for themselves, as in a filter, a change or a document: all of them are hidden.
 fn values(e: &El, from: usize, o: &mut Vec<u8>) {
     match (e.t, e.key) {
-        (_, b"$expr") => expression(e, e.key, from, o),
+        (_, b"$expr") => expression(e, e.key, &[], from, o),
         (_, b"$exists" | b"$size" | b"$type" | b"$options") if scalar(e) || e.t == STR && e.v.len() < 20 => o.el(e),
         (DOC, _) => {
             let d = o.begin_el(DOC, e.key);
@@ -66,9 +66,26 @@ fn values(e: &El, from: usize, o: &mut Vec<u8>) {
 fn path(s: &str) -> bool {
     s.len() > 1 && s.len() < 200 && s.starts_with('$') && s[1..].chars().all(|c| c.is_alphanumeric() || matches!(c, '$' | '_' | '.' | '-')) && !s[1..].starts_with(|c: char| c.is_ascii_digit())
 }
+/// The operands of an operator that say what it works on: collections, names of fields, and how much of something. Fields of documents may
+/// have the same names, so these count only right below their operator.
+fn operands(operator: &[u8]) -> &'static [&'static [u8]] {
+    match operator {
+        b"$lookup" => &[b"from", b"localField", b"foreignField", b"as"],
+        b"$graphLookup" => &[b"from", b"as", b"connectFromField", b"connectToField", b"depthField", b"maxDepth"],
+        b"$unionWith" => &[b"coll", b"db"],
+        b"$out" => &[b"coll", b"db"],
+        b"$merge" => &[b"into", b"coll", b"db", b"on", b"whenMatched", b"whenNotMatched"],
+        b"$unwind" => &[b"path", b"includeArrayIndex"],
+        b"$geoNear" => &[b"distanceField", b"key"],
+        b"$sample" => &[b"size"],
+        b"$bucketAuto" => &[b"buckets"],
+        b"$dateAdd" | b"$dateSubtract" | b"$dateDiff" | b"$dateTrunc" => &[b"unit"],
+        _ => &[],
+    }
+}
 /// The stages of a pipeline, a projection, or an expression, whose names of fields and small numbers say what is done. `of`: the
-/// name that the value stands under, which the items of a list have from the list.
-fn expression(e: &El, of: &[u8], from: usize, o: &mut Vec<u8>) {
+/// name that the value stands under, which the items of a list have from the list. `known`: operands of the operator around it.
+fn expression(e: &El, of: &[u8], known: &[&[u8]], from: usize, o: &mut Vec<u8>) {
     match e.t {
         _ if matches!(of, b"$match" | b"query" | b"restrictSearchWithMatch" | b"filter") && e.t == DOC && !iter(e.v).any(|x| matches!(x.key, b"input" | b"cond")) => {
             let d = o.begin_el(DOC, e.key);
@@ -82,45 +99,21 @@ fn expression(e: &El, of: &[u8], from: usize, o: &mut Vec<u8>) {
         }
         _ if of == b"$literal" => hide(e, o),
         DOC | ARRAY => {
+            // (where $merge writes to may be a document)
+            let inner = if of == b"into" && known.contains(&of) { known } else { operands(of) };
             let d = o.begin_el(e.t, e.key);
             for x in iter(e.v) {
                 if full(from, o) {
                     break;
                 }
-                expression(&x, if e.t == ARRAY { of } else { x.key }, from, o);
+                if e.t == ARRAY { expression(&x, of, known, from, o) } else { expression(&x, x.key, inner, from, o) }
             }
             o.end(d);
         }
         STR if path(&e.text()) => o.el(e),
-        STR if matches!(
-            of,
-            b"from"
-                | b"localField"
-                | b"foreignField"
-                | b"as"
-                | b"into"
-                | b"coll"
-                | b"db"
-                | b"path"
-                | b"$unwind"
-                | b"$count"
-                | b"$out"
-                | b"$unset"
-                | b"$unionWith"
-                | b"$meta"
-                | b"unit"
-                | b"whenMatched"
-                | b"whenNotMatched"
-                | b"includeArrayIndex"
-                | b"connectFromField"
-                | b"connectToField"
-                | b"distanceField"
-        ) =>
-        {
-            o.el(e)
-        }
+        STR if known.contains(&of) || matches!(of, b"$unwind" | b"$count" | b"$out" | b"$unset" | b"$unionWith" | b"$meta") => o.el(e),
         BOOL | NULL => o.el(e),
-        _ if e.is_num() && (matches!(of, b"$limit" | b"$skip" | b"size" | b"buckets" | b"maxDepth") || matches!(e.as_f64(), 0.0 | 1.0 | -1.0)) => o.el(e),
+        _ if e.is_num() && (known.contains(&of) || matches!(of, b"$limit" | b"$skip") || matches!(e.as_f64(), 0.0 | 1.0 | -1.0)) => o.el(e),
         _ => hide(e, o),
     }
 }
@@ -136,13 +129,13 @@ pub fn command(c: &[u8]) -> Vec<u8> {
         match e.key {
             b"lsid" | b"$clusterTime" | b"$db" | b"txnNumber" | b"$readPreference" | b"$configTime" | b"$topologyTime" => {}
             b"q" | b"u" if e.t == DOC => values(&e, at, &mut o),
-            b"u" | b"update" if e.t == ARRAY => expression(&e, b"", at, &mut o),
+            b"u" | b"update" if e.t == ARRAY => expression(&e, b"", &[], at, &mut o),
             // the collection, or the number of a cursor. Of explain it is the command
             _ if i == 0 && (e.t == STR || scalar(&e)) => o.el(&e),
             b"explain" if e.t == DOC => o.doc("explain", &command(e.v)),
             b"sort" | b"hint" | b"collation" | b"readConcern" | b"writeConcern" | b"cursor" | b"key" if e.v.len() < 1000 => o.el(&e),
             b"collection" => o.el(&e),
-            b"pipeline" | b"projection" | b"fields" => expression(&e, b"", at, &mut o),
+            b"pipeline" | b"projection" | b"fields" => expression(&e, b"", &[], at, &mut o),
             b"limit"
             | b"skip"
             | b"batchSize"
@@ -333,6 +326,8 @@ mod tests {
             r#"{"explain":{"find":"c","filter":{"a":"Zed"}}}"#,
             r#"{"createIndexes":"c","indexes":[{"key":{"a":1},"name":"a_1","partialFilterExpression":{"a":"Zed"}}]}"#,
             r#"{"aggregate":"c","pipeline":[{"$geoNear":{"query":{"a":"Zed"}}},{"$project":{"x":{"$filter":{"input":"$l","cond":{"$eq":["$$this","Zed"]}}}}},{"$facet":{"p":[{"$match":{"a":"Zed"}}]}}]}"#,
+            r#"{"aggregate":"c","pipeline":[{"$set":{"from":"Zed","as":"Zed","unit":"Zed","into":{"db":"Zed","coll":"Zed"},"path":["Zed"]}},{"$project":{"coll":"Zed"}}]}"#,
+            r#"{"find":"c","projection":{"localField":"Zed","a":{"whenMatched":"Zed"}}}"#,
         ] {
             assert!(!shaped(c).contains("Zed"), "{}", shaped(c));
         }

@@ -82,7 +82,8 @@ fn serve() {
     apply(&o);
     table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
     if o.part == Part::Router {
-        let _ = std::fs::remove_dir_all(&o.dir);
+        // a new one, or none: what is there already is somebody else's
+        sys::new_private_dir(std::path::Path::new(&o.dir)).unwrap_or_else(|e| quit(format!("{}: {e}", o.dir)));
     }
     if o.log_dir.as_deref() != Some("off") && (o.log_dir.is_some() || o.part != Part::Router) {
         diary::expect();
@@ -93,6 +94,9 @@ fn serve() {
     let shown = o.shown();
     say('I', "CONTROL", &format!("starting: process {}, data in {}, {} threads, {} MB of memory", std::process::id(), o.dir, o.threads, work::machine() >> 20));
     say('I', "CONTROL", &format!("options: {}", show::json(&El { t: DOC, key: b"", v: &shown })));
+    if crate::commands::params::on("enableTestCommands") {
+        say('W', "CONTROL", "enableTestCommands is on: this server is for tests only. Whoever may set parameters can make its commands fail");
+    }
     let there = holds_data(&o.dir);
     start_logs(&o, &shown);
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));

@@ -38,10 +38,13 @@ pub struct OpInfo {
     pub cursor: Mutex<(String, Vec<u8>)>,
 }
 /// A client, as lists of connections show it.
+#[derive(Default)]
 pub struct Who {
     pub addr: String,
     /// What its driver says about itself. Clients of one program share this.
     pub about: OnceLock<Arc<[u8]>>,
+    /// Who has signed in here, for those who may see only what is their own.
+    pub users: std::sync::Mutex<Vec<(String, String)>>,
 }
 impl Who {
     /// The name that the program gave itself.
