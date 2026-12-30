@@ -19,6 +19,22 @@ Mongoose, with its types for TypeScript.
 
 Neither this package nor `@kalkidb/client` is on npm yet. Until then, `npm pack` in `packages/client` and in `packages/mongoose`, and `npm install` both files together.
 
+## How much faster
+
+One Node.js process, 64 requests at a time, with Mongoose 9.14.1:
+
+| Operations per second | MongoDB 9.0.9 | with this package | KalkiDB | with this package |
+| --- | ---: | ---: | ---: | ---: |
+| `findById` | 14,000 | 71,500 | 16,100 | 73,400 |
+| `findById` with `lean()` | 16,200 | 96,700 | 19,400 | 115,000 |
+| `create` | 11,800 | 33,400 | 13,200 | 34,100 |
+| `updateOne` | 20,400 | 62,300 | 27,400 | 127,000 |
+| `findById`, a change, and `save()` | 5,110 | 27,700 | 6,170 | 29,700 |
+| 70% `findById`, 15% `updateOne`, 15% `create` | 9,560 | 50,700 | 9,990 | 50,000 |
+| `find` with an index, 20 documents | 2,620 | 6,820 | 2,640 | 7,050 |
+
+These are medians of three rounds of `tests/bench/mongoose.js` on a machine with 4 cores, two for the database and two for Node.js. The fewer requests your program handles at a time, the less there is to gain.
+
 ## What it does
 
 This is not a copy of Mongoose. It uses the one that you have, and MongoDB's driver below it, which connects, watches the servers and tells of events as before. Only the everyday operations take another way,
@@ -71,7 +87,7 @@ npm test
 | --- | ---: | ---: |
 | 9.14.1, MongoDB 9.0.9 | 5,334 of 5,334 | 5,334 of 5,334 |
 | 9.14.1, MongoDB 9.0.9, replica set | 5,107 of 5,107 | 5,107 of 5,107 |
-| 9.14.1, KalkiDB | 5,334 of 5,334 | 5,334 of 5,334 |
+| 9.14.1, KalkiDB | 5,334 of 5,334 | 5,332 to 5,334 of 5,334 |
 | 8.24.15, MongoDB 9.0.9 | 4,333 of 4,333 | 4,333 of 4,333 |
 
-Some fail now and then. Those of change streams do so without the package too: they write before their stream is open. Those of `updatedAt` count on a write that takes longer than a millisecond, and with KalkiDB and this package it doesn't always.
+Some fail now and then. Those of change streams do so without the package too: they write before their stream is open. Those of `updatedAt` count on a write that takes longer than a millisecond, and with KalkiDB and this package it often doesn't.
