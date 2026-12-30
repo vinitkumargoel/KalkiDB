@@ -135,7 +135,7 @@ def race(s, s3):
                 until = time.perf_counter() + late
                 while time.perf_counter() < until:
                     pass
-                c.request(method, link.split(str(s.s3_port))[1], b"x" if key else None)
+                c.request(method, link.split(str(s.s3_port), 1)[1], b"x" if key else None)
                 r = c.getresponse()
                 body = r.read()
                 c.close()
@@ -183,12 +183,9 @@ def settings(s3):
     for f in [
         lambda: s3.put_bucket_acl(**b, ACL="public-read"),
         lambda: s3.put_object_acl(**b, Key="a", ACL="public-read"),
-        lambda: s3.put_bucket_versioning(**b, VersioningConfiguration={"Status": "Enabled"}),
-        lambda: s3.put_bucket_policy(**b, Policy="{}"),
-        lambda: s3.put_bucket_tagging(**b, Tagging={"TagSet": [{"Key": "a", "Value": "b"}]}),
-        lambda: s3.put_object_tagging(**b, Key="a", Tagging={"TagSet": [{"Key": "a", "Value": "b"}]}),
     ]:
         refused(f, "NotImplemented")
+    refused(lambda: s3.put_bucket_policy(**b, Policy="{}"), "MalformedPolicy")
     r = s3.get_object_attributes(**b, Key="a", ObjectAttributes=["ETag", "ObjectSize"])
     assert r["ObjectSize"] == 7 and f'"{r["ETag"]}"' == s3.head_object(**b, Key="a")["ETag"]
 
@@ -202,7 +199,7 @@ def ask(s, method, path, **headers):
 
 def cors(s, s3):
     page, b = "http://app.example.com", {"Bucket": "other"}
-    link = s3.generate_presigned_url("get_object", Params={**b, "Key": "a"}).split(str(s.s3_port))[1]
+    link = s3.generate_presigned_url("get_object", Params={**b, "Key": "a"}).split(str(s.s3_port), 1)[1]
     before = dict(Origin=page, Access_Control_Request_Method="PUT", Access_Control_Request_Headers="content-type")
     assert ask(s, "OPTIONS", "/other/a", **before)[0] == 403 and "access-control-allow-origin" not in ask(s, "GET", link, Origin=page)[1]
     rules = [

@@ -16,5 +16,7 @@ use crate::commands::table::{ADMIN, Command, Need, row};
 /// The commands of this folder.
 pub const COMMANDS: &[Command] = &[
     row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN),
+    row("filesStatus", files::status::command, Need::Signed).pooled().with(ADMIN),
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
+    row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
 ];

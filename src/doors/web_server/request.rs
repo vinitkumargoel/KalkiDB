@@ -13,7 +13,7 @@ pub enum Method {
     Put,
     Options,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Request {
     pub method: Method,
     pub path: String,

@@ -31,7 +31,7 @@ class Server:
         self.start()
 
     def start(self):
-        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", "--dashboard", "off", "--s3", self.s3_port, *self.options]
+        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", *([] if "--dashboard" in self.options else ["--dashboard", "off"]), "--s3", self.s3_port, *self.options]
         self.log = open(os.path.join(self.dir, "out.log"), "ab")
         self.process = subprocess.Popen([str(a) for a in args], env=self.env, stdout=self.log, stderr=self.log)
         for _ in range(200):

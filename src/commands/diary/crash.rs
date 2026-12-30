@@ -27,7 +27,7 @@ pub fn watch() {
         }
         first(code as i64, "exception", addr, at);
         let mut all = [0; FRAMES];
-        let n = crate::base::sys::stack(&mut all);
+        let n = crate::base::sys::places(&mut all);
         stack(&all[..n]);
     });
 }

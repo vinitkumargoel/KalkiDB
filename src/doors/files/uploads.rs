@@ -2,9 +2,12 @@
 //! that names the blobs of all its parts. Nothing is copied.
 //!
 //! What can go wrong is a crash after that write, before the documents of the parts are gone: then a card and a part name the same
-//! blob. So a blob of a part goes only if the card of its key doesn't name it, and one of a card only if no part does (`in_parts`).
+//! blob. So a blob of a part goes only if the card of its key doesn't name it, nor a version of it (versions.rs), and one of a card only if
+//! no part does (`in_parts`).
+use super::room::{self, What};
 use super::{Card, Files, PARTS, Piece, UPLOADS, place};
 use crate::base::err::*;
+use crate::base::hash::sha256;
 use crate::replication::files as others;
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
@@ -61,17 +64,32 @@ pub struct Upload {
     pub card: Card,
     /// How the checksum of the whole is made: "crc32" and so on, and whether from the parts' checksums or as if it had come in one.
     pub sum: Option<(String, bool)>,
+    /// The id of the key that began it. Empty: not known.
+    pub by: String,
+}
+/// What has come of an upload so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Come {
+    pub parts: i64,
+    pub bytes: i64,
+    /// When the last part came, in milliseconds. 0: none has.
+    pub last: i64,
 }
 impl Upload {
     fn read(d: &[u8]) -> Option<Upload> {
         // (what a card has and an upload doesn't)
         let card = doc(|o| {
-            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full")).for_each(|e| o.el(&e));
+            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full" | b"by")).for_each(|e| o.el(&e));
             o.i64("n", 0);
             o.str("e", "");
             o.raw(ARRAY, b"c", &V::array([]).b);
         });
-        Some(Upload { id: get(d, b"_id").filter(|i| i.t == OID)?.v.try_into().ok()?, card: Card::read(&card)?, sum: opt_str(d, "x").map(|x| (x.into(), opt_bool(d, "full", false))) })
+        Some(Upload {
+            id: get(d, b"_id").filter(|i| i.t == OID)?.v.try_into().ok()?,
+            card: Card::read(&card)?,
+            sum: opt_str(d, "x").map(|x| (x.into(), opt_bool(d, "full", false))),
+            by: opt_str(d, "by").unwrap_or("").into(),
+        })
     }
 }
 /// Where a list of uploads goes on. They are in the order of their keys, and those of one key in the order in which they began.
@@ -108,6 +126,12 @@ pub fn hold(id: &Id, alone: bool) -> Held {
         b = FREE.wait(b).unwrap_or_else(PoisonError::into_inner);
     }
 }
+/// The same for the name of a file. `alone`: the file gets another name. Otherwise it keeps this one meanwhile. Whoever holds an upload too
+/// takes that first, and whoever is alone waits for nobody else.
+pub(super) fn hold_place(bucket: &str, key: &str, alone: bool) -> Held {
+    let sum = sha256(format!("{bucket}/{key}").as_bytes());
+    hold(sum.first_chunk().unwrap(), alone)
+}
 impl Drop for Held {
     fn drop(&mut self) {
         let mut b = busy();
@@ -140,8 +164,8 @@ impl Files {
         })?;
         Ok(get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).map(|d| d.v.to_vec()).collect())
     }
-    /// Begins an upload of the file that this card says, and gives its id. `sum`: see [Upload].
-    pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>) -> Res<Id> {
+    /// Begins an upload of the file that this card says, and gives its id. `sum` and `by`: see [Upload].
+    pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>, by: &str) -> Res<Id> {
         let id = new_oid();
         let card = card.write();
         let new = doc(|o| {
@@ -151,6 +175,7 @@ impl Files {
                 o.str("x", name);
                 o.bool("full", full);
             }
+            o.str("by", by);
         });
         self.write(|o| {
             o.str("insert", UPLOADS);
@@ -198,16 +223,39 @@ impl Files {
         let all = self.find(PARTS, &filter, &["n"], most)?;
         all.iter().map(|d| Part::read(d).ok_or_else(|| fault(BAD_VALUE, "the document of a part can't be read"))).collect()
     }
+    /// How much has come of each of these uploads. One that has no parts is not among them.
+    pub fn come(&mut self, uploads: &[Id]) -> Res<HashMap<Id, Come>> {
+        let ids = V::array(uploads.iter().map(|i| V::new(OID, i)));
+        let group = doc(|o| {
+            o.str("_id", "$u");
+            o.doc("parts", &doc(|o| o.i64("$sum", 1)));
+            o.doc("bytes", &doc(|o| o.str("$sum", "$z")));
+            o.doc("last", &doc(|o| o.str("$max", "$at")));
+        });
+        let stages = [doc(|o| o.doc("$match", &doc(|o| o.doc("u", &doc(|o| o.raw(ARRAY, b"$in", &ids.b)))))), doc(|o| o.doc("$group", &group))];
+        let r = self.ask(|o| {
+            o.str("aggregate", PARTS);
+            o.raw(ARRAY, b"pipeline", &V::array(stages.into_iter().map(|s| V::own(DOC, s))).b);
+            o.doc("cursor", &doc(|o| o.i32("batchSize", uploads.len() as i32 + 1)));
+        })?;
+        let one = |d: El| {
+            let last = get(d.v, b"last").filter(|e| e.t == DATE).map_or(0, |e| e.millis());
+            Some((get(d.v, b"_id")?.v.try_into().ok()?, Come { parts: opt_int(d.v, "parts", 0), bytes: opt_int(d.v, "bytes", 0), last }))
+        };
+        Ok(get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).filter_map(one).collect())
+    }
     /// Puts a part, whose blob is whole, in the place of the one that had its number. False: there is no such upload (any more), and the
     /// blob has gone.
     pub fn put_part(&mut self, bucket: &str, key: &str, upload: &Id, part: &Part) -> Res<bool> {
         let ids: Vec<Id> = part.pieces.iter().map(|p| p.id).collect();
+        let _room = self.take_room(bucket, What::Part(upload, part.n), part.size, None).inspect_err(|_| self.blobs().remove(&ids))?;
         others::spread(&self.srv, &ids)?;
         let _held = hold(upload, false);
         if self.upload(bucket, key, upload)?.is_none() {
             self.drop_blobs(&ids);
             return Ok(false);
         }
+        let _name = hold_place(bucket, key, false);
         let new = part.write(upload);
         let mut tries = 0;
         let r = loop {
@@ -242,9 +290,11 @@ impl Files {
     /// Forgets an upload, of which these are all parts, and lets go of what the file of its key doesn't need. Whoever calls this holds it
     /// alone.
     pub fn end_upload(&mut self, bucket: &str, key: &str, upload: &Id, parts: &[Part]) -> Res<()> {
+        let _name = hold_place(bucket, key, false);
         // (the upload last: after a crash in between, whoever ends it once more finds what is left)
         self.delete(PARTS, &of(upload), 0)?;
         self.delete(UPLOADS, &doc(|o| o.raw(OID, b"_id", upload)), 1)?;
+        room::freed(&self.srv, bucket);
         self.drop_parts(bucket, key, parts);
         Ok(())
     }
@@ -258,12 +308,18 @@ impl Files {
         self.end_upload(bucket, key, upload, &parts)?;
         Ok(true)
     }
-    /// Lets the blobs of parts go whose documents are gone, but for those that the card names. (If that can't be read they stay, for the
-    /// sweep to find.)
+    /// Lets the blobs of parts go whose documents are gone, but for those that the card names, or a version. (If that can't be read they
+    /// stay, for the sweep to find.)
     fn drop_parts(&mut self, bucket: &str, key: &str, parts: &[Part]) {
         let Ok(card) = self.card(bucket, key) else { return };
-        let named: HashSet<Id> = card.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
-        let ids: Vec<Id> = parts.iter().flat_map(|p| &p.pieces).map(|p| p.id).filter(|i| !named.contains(i)).collect();
+        let mut named: HashSet<Id> = card.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
+        let mut ids: Vec<Id> = parts.iter().flat_map(|p| &p.pieces).map(|p| p.id).filter(|i| !named.contains(i)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(old) = self.naming(bucket, key, &ids) else { return };
+        named.extend(old.iter().flat_map(|c| &c.pieces).map(|p| p.id));
+        ids.retain(|i| !named.contains(i));
         self.drop_blobs(&ids);
     }
     /// May parts of an upload still name blobs of this card, which has just gone? Then they have to stay: the upload could end once more.

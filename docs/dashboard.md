@@ -7,7 +7,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | --- | --- |
 | Overview | operations, response times, memory and connections, live or for the last hour or day; a warning when the backup falls behind |
 | Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
-| Files | [stored files](files.md): buckets and folders, uploading, previews, links for others; the keys of programs, and how they connect |
+| Files | [stored files](files.md): buckets and folders, uploading, previews, links for others; how storage is doing, and what programs asked for; the keys of programs, and how they connect |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, and what runs now, with a way to stop it |
 | Users | users, roles and passwords |
@@ -54,6 +54,13 @@ The page works with or without `--s3`. Only links need that option, and programs
 
 - **Who may do what.** Whoever may read the database `kalkidb_files` sees files. Changing them takes the right to write in every database, as
   `root` and `readWriteAnyDatabase` have it. Keys are for whoever may manage users.
+- **The tab Overview** shows how much there is in each bucket, how much more the disk takes before uploads are refused, and what deleted files still
+  hold. "Is all well?" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
+  that are nearly reached, each with what to do. The pages Overview and Server show the worst of it too.
+- **When a program can't upload,** look at "Requests of programs" there: the last 200 with key, address, file and answer. Choose "Only what did
+  not work" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
+  may read `kalkidb_files` sees it.
+- **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
 - **Uploading** takes files of up to 5 GB, three at a time, also whole folders that are dropped on the page. It goes on while you look at other
   pages, but ends when the tab is closed. Before files are replaced, the page asks.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, and PDFs open in a tab of their own.

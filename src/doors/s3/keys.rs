@@ -8,6 +8,7 @@ use crate::base::clock::now_ms;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::base::report;
+use crate::base::threads::STACK;
 use crate::commands::auth;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::doors::files;
@@ -16,10 +17,11 @@ use crate::doors::limits::{Meter, Unknown};
 use crate::doors::run;
 use crate::doors::web_server::{Peer, lock};
 use crate::storage::people::{KEEPS, User};
+use crate::replication::files::elsewhere;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 static KIND: Kind = Kind { user: KEEPS.user, key: "KALKI", field: KEEPS.field, gone: "There is no such key any more." };
 const MOST_PLACES: usize = 200;
@@ -57,7 +59,8 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(u: &User) -> Option<S3Key> {
-        let d = KIND.settings(u)?;
+        // (one of them is no key: it has what events are signed with)
+        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER)?;
         let key = Key::of(&KIND, u, d)?;
         Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, places: places(d).unwrap_or_default() })
     }
@@ -65,12 +68,19 @@ impl S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
         S3Key { id: id.clone(), secret: secret(), key: Key::with(&KIND, id, by), places: vec![] }
     }
+    /// One that isn't kept anywhere, has no id and may do nothing.
+    pub fn nobody() -> S3Key {
+        S3Key { id: String::new(), secret: String::new(), key: Key::with(&KIND, String::new(), ""), places: vec![] }
+    }
+    pub fn label(&self) -> &str {
+        &self.key.label
+    }
     /// May it do this there? `bucket`: None asks whether it may in all buckets.
     pub fn may(&self, bucket: Option<&str>, level: Level) -> bool {
         self.places.iter().any(|(b, l)| *l >= level && (b.is_none() || b.as_deref() == bucket))
     }
     /// Lets it in, or says why it can't come in now. Its signature is right.
-    pub fn enter(&self, srv: &Server, from: &Peer) -> Result<(), No> {
+    pub fn enter(&self, srv: &Arc<Server>, from: &Peer) -> Result<(), No> {
         let barred = self.key.barred(&*srv.db.catalog().map_err(|_| busy())?, from.client, from.server);
         let mut all = lock(&USES);
         // (those of deleted keys)
@@ -81,6 +91,11 @@ impl S3Key {
         let why = match barred {
             None => {
                 (u.calls, u.last) = (u.calls + 1, now_ms());
+                if u.last - u.kept >= KEPT_EVERY {
+                    u.kept = u.last;
+                    drop(all);
+                    self.keep_use(srv);
+                }
                 return Ok(());
             }
             Some(Barred::Stopped) => "This key has been stopped.",
@@ -93,6 +108,20 @@ impl S3Key {
             report::say('W', "ACCESS", &format!("s3: refused {} ({}) from {}: {why}", self.key.name(), self.key.label, from.client));
         }
         Err(denied(why))
+    }
+
+    /// Writes down that it is used now. The request need not wait for that. A member that is not primary can't write, and doesn't.
+    fn keep_use(&self, srv: &Arc<Server>) {
+        let (srv, id) = (srv.clone(), self.id.clone());
+        let write = move || {
+            if elsewhere(&srv).is_none()
+                && let Err(e) = files::Files::new(&srv).used(&id, now_ms())
+            {
+                report::say('W', "ACCESS", &format!("s3: when the key {id} was used can't be written down: {}", e.msg));
+            }
+        };
+        // (without a thread it is written an hour later)
+        let _ = std::thread::Builder::new().name("files".into()).stack_size(STACK).spawn(write);
     }
 
     // ---- what is kept ----
@@ -184,8 +213,12 @@ struct Use {
     calls: i64,
     /// When it was used last, in milliseconds. 0: not yet.
     last: i64,
+    /// The same as it was written to the disk last.
+    kept: i64,
     told: Meter,
 }
+/// When a key was used last is written down so often, in milliseconds: it is there after a restart, but may be so old then.
+const KEPT_EVERY: i64 = 3_600_000;
 /// By the user of each. Static, as a command has no way to the doors; the ids of users are random, so databases that share a process don't
 /// get into each other's way.
 static USES: LazyLock<Mutex<HashMap<[u8; 16], Use>>> = LazyLock::new(Mutex::default);
@@ -226,7 +259,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let done = run::as_sender(cx, "manageS3Keys", |srv, sess, o| {
         run::may_see_users(srv, sess, body)?;
         match what {
-            "list" => list(srv, o),
+            "list" => list(srv, &files::uses(srv), o),
             "create" => create(srv, sess, &by, body, o),
             _ => change(srv, sess, what, &by, body, o),
         }
@@ -260,7 +293,8 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
 fn tell(k: &S3Key, what: &str, by: &str) {
     report::say('I', "ACCESS", &format!("S3 key {} ({}) {what} by {by}", k.id, k.key.label));
 }
-fn list(srv: &Server, o: &mut Vec<u8>) -> Res<()> {
+/// `before`: when each key was used last, as it was written down.
+fn list(srv: &Server, before: &HashMap<String, i64>, o: &mut Vec<u8>) -> Res<()> {
     let cat = srv.db.catalog()?;
     let uses = lock(&USES);
     let all = cat.users.iter().filter_map(|u| Some((S3Key::of(u)?, u))).map(|(k, u)| {
@@ -272,6 +306,7 @@ fn list(srv: &Server, o: &mut Vec<u8>) -> Res<()> {
                 o.bool("renew", true);
             }
             let (calls, last) = uses.get(&u.id).map_or((0, 0), |u| (u.calls, u.last));
+            let last = last.max(before.get(&k.id).copied().unwrap_or(0));
             o.i64("calls", calls);
             if last != 0 {
                 o.date("last", last);
@@ -331,6 +366,7 @@ fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8], o
         _ => {
             k.key.delete(srv, sess)?;
             lock(&USES).remove(&k.key.user);
+            files::unused(srv, &k.id);
             "deleted"
         }
     };

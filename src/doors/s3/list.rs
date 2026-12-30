@@ -33,14 +33,12 @@ pub fn untoken(of: &str, token: &str) -> Result<String, No> {
     let text = read_base64(token.as_bytes(), true, &mut o).ok().and_then(|_| String::from_utf8(o).ok());
     text.as_deref().and_then(|t| t.split_at_checked(8)).filter(|(c, last)| *c == check(of, last)).map(|(_, last)| last.into()).ok_or_else(|| invalid("The continuation token is not one of this list."))
 }
-/// The three kinds of list.
+/// The two kinds of list. That of versions is in versions.rs.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     First,
     /// list-type=2
     Second,
-    /// All versions of files. Each has one.
-    Versions,
 }
 /// GET /bucket, in both versions (list-type=2)
 pub fn files(c: &mut Call) -> Result<Answer, No> {
@@ -49,10 +47,6 @@ pub fn files(c: &mut Call) -> Result<Answer, No> {
         Some("2") => list(c, Kind::Second),
         Some(_) => Err(invalid("list-type can only be 2.")),
     }
-}
-/// GET /bucket?versions
-pub fn versions(c: &mut Call) -> Result<Answer, No> {
-    list(c, Kind::Versions)
 }
 fn list(c: &mut Call, kind: Kind) -> Result<Answer, No> {
     let url = match c.q.get("encoding-type") {
@@ -66,7 +60,6 @@ fn list(c: &mut Call, kind: Kind) -> Result<Answer, No> {
     let (given, begin) = (c.q.get("continuation-token"), text("start-after"));
     let after = match kind {
         Kind::First => text("marker"),
-        Kind::Versions => text("key-marker"),
         Kind::Second => given.map_or(Ok(begin.clone()), |t| untoken(&c.bucket, t))?,
     };
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
@@ -91,14 +84,6 @@ fn list(c: &mut Call, kind: Kind) -> Result<Answer, No> {
             put(&mut o, "Marker", &name(&after));
             next.iter().for_each(|n| put(&mut o, "NextMarker", &name(n)));
         }
-        Kind::Versions => {
-            put(&mut o, "KeyMarker", &name(&after));
-            put(&mut o, "VersionIdMarker", "");
-            if let Some(n) = next {
-                put(&mut o, "NextKeyMarker", &name(n));
-                put(&mut o, "NextVersionIdMarker", "null");
-            }
-        }
         Kind::Second => {
             put(&mut o, "KeyCount", &(l.files.len() + l.groups.len()).to_string());
             if !begin.is_empty() {
@@ -109,18 +94,14 @@ fn list(c: &mut Call, kind: Kind) -> Result<Answer, No> {
         }
     }
     let owner = kind != Kind::Second || c.q.get("fetch-owner") == Some("true");
-    entries(&mut o, &l, kind, owner, name);
+    entries(&mut o, &l, owner, name);
     body(c)?;
-    Ok(page(if kind == Kind::Versions { "ListVersionsResult" } else { "ListBucketResult" }, &o))
+    Ok(page("ListBucketResult", &o))
 }
-fn entries(o: &mut String, l: &Listing, kind: Kind, owner: bool, name: impl Fn(&str) -> String) {
-    let of = if kind == Kind::Versions { "Version" } else { "Contents" };
+fn entries(o: &mut String, l: &Listing, owner: bool, name: impl Fn(&str) -> String) {
     for f in &l.files {
-        o.push_str(&format!("<{of}>"));
+        o.push_str("<Contents>");
         put(o, "Key", &name(&f.key));
-        if kind == Kind::Versions {
-            o.push_str("<VersionId>null</VersionId><IsLatest>true</IsLatest>");
-        }
         put(o, "LastModified", &iso(f.at));
         put(o, "ETag", &format!("\"{}\"", f.etag));
         put(o, "Size", &f.size.to_string());
@@ -128,7 +109,7 @@ fn entries(o: &mut String, l: &Listing, kind: Kind, owner: bool, name: impl Fn(&
         if owner {
             o.push_str(buckets::OWNER);
         }
-        o.push_str(&format!("</{of}>"));
+        o.push_str("</Contents>");
     }
     for g in &l.groups {
         o.push_str("<CommonPrefixes>");

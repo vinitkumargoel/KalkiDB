@@ -1,6 +1,7 @@
 //! Refusals, with the codes that programs for S3 know.
 use super::xml::escaped;
 use crate::base::err::*;
+use crate::doors::files::room;
 use crate::doors::web_server::Answer;
 use std::io;
 
@@ -42,7 +43,9 @@ impl From<Err> for No {
         match e.code {
             // what a full disk gives
             14031 => no("507 Insufficient Storage", "InsufficientStorage", "The server's disk is full."),
+            room::FULL => no("403 Forbidden", "QuotaExceeded", e.msg),
             NS_NOT_FOUND => no_bucket(),
+            WRITE_CONFLICT => no("409 Conflict", "OperationAborted", e.msg),
             NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
             _ => no("500 Internal Server Error", "InternalError", e.msg),
         }
