@@ -16,7 +16,7 @@ from .client import ChangeStream, Client, Collection, Cursor, Database, Session
 
 MongoClient = Client  # for programs that were written for PyMongo
 
-__version__ = "0.1.0"
+__version__ = "0.171.0"
 __all__ = [
     "ASCENDING", "DESCENDING", "GEO2D", "GEOSPHERE", "HASHED", "TEXT",
     "ChangeStream", "Client", "Collection", "Cursor", "Database", "DeleteMany", "DeleteOne", "IndexModel", "InsertOne", "MongoClient", "ReplaceOne", "ReturnDocument", "Session", "UpdateMany",

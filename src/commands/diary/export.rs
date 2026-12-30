@@ -61,7 +61,7 @@ pub fn copy(dir: &Path, from: i64, to: i64, most: u64, o: &mut dyn io::Write) ->
         "export",
         "The KalkiDB log of a time frame",
         &doc(|o| {
-            o.str("version", env!("CARGO_PKG_VERSION"));
+            o.str("version", env!("KALKIDB_VERSION"));
             o.date("from", from);
             o.date("to", to);
         }),

@@ -86,7 +86,7 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, .. }: &Reach) -> Res<bo
         put_stamp(o, "end", &end);
         o.date("made", wall);
         o.str("host", &srv.host());
-        o.str("version", env!("CARGO_PKG_VERSION"));
+        o.str("version", env!("KALKIDB_VERSION"));
         o.i64("bytes", sent.bytes as i64);
         Piece::write(o, &sent.pieces);
     });

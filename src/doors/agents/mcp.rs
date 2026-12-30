@@ -87,7 +87,7 @@ fn unsupported(asked: &str) -> Wrong {
     Wrong { data, ..Wrong::new(BAD, VERSION, "Unsupported protocol version") }
 }
 fn about() -> String {
-    format!(r#"{{"name":"kalkidb","title":"KalkiDB","version":"{}"}}"#, env!("CARGO_PKG_VERSION"))
+    format!(r#"{{"name":"kalkidb","title":"KalkiDB","version":"{}"}}"#, env!("KALKIDB_VERSION"))
 }
 fn client_name(info: Option<El>) -> Option<String> {
     let d = info.filter(|i| i.t == DOC)?.v;

@@ -167,5 +167,5 @@ pub unsafe extern "C" fn kalkidb_log(hear: Option<unsafe extern "C" fn(*mut c_vo
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn kalkidb_version() -> *const c_char {
-    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
+    concat!(env!("KALKIDB_VERSION"), "\0").as_ptr().cast()
 }

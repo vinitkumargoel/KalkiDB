@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 /* The version of this header. kalkidb_version() gives that of the library, as text. */
-#define KALKIDB_VERSION "0.1.0"
+#define KALKIDB_VERSION "0.171"
 
 typedef struct kalkidb kalkidb;
 

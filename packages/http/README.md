@@ -12,7 +12,7 @@ const orders = await db.collection("orders").find({ amount: { $gt: 1 } }).limit(
 
 [How to open the server, get a key and set up a domain](../../docs/http.md)
 
-It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-http-0.1.0.tgz`, which `npm install <path>` puts into any project.
+It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-http-0.171.0.tgz`, which `npm install <path>` puts into any project.
 
 `connect` opens nothing, so you can call it in each request or keep one client for all. There is nothing to close.
 

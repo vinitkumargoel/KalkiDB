@@ -1,6 +1,6 @@
 [package]
 name = "kalkidb-embedded"
-version = "0.1.0"
+version = "0.171.0"
 description = "KalkiDB inside your program: MongoDB's queries on a local directory, without a server"
 license = "Apache-2.0"
 repository = "https://github.com/vinitkumargoel/kalkidb"

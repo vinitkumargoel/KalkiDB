@@ -45,7 +45,7 @@ pub(super) fn server_health(c: &mut Call) -> Res<String> {
     let s = c.command("admin", |o| o.i32("serverStatus", 1))?;
     let members = if c.srv.repl.is_some() { Some(c.command("admin", |o| o.i32("replSetGetStatus", 1))?) } else { None };
     let o = doc(|o| {
-        o.str("version", env!("CARGO_PKG_VERSION"));
+        o.str("version", env!("KALKIDB_VERSION"));
         for k in ["uptime", "localTime"] {
             get(&s, k.as_bytes()).iter().for_each(|e| o.el(e));
         }

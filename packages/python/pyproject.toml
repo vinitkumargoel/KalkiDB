@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kalkidb"
-version = "0.1.0"
+version = "0.171.0"
 description = "KalkiDB inside your program: MongoDB's queries on a local directory, without a server"
 readme = "README.md"
 license = "Apache-2.0"

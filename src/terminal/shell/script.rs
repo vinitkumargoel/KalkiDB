@@ -172,7 +172,7 @@ static NATIVES: &[Spec] = &[
         put_text("\x1b[H\x1b[2J\x1b[3J");
         Ok(Undef)
     }),
-    library::w("__version", library::What::Str(env!("CARGO_PKG_VERSION"))),
+    library::w("__version", library::What::Str(env!("KALKIDB_VERSION"))),
 ];
 /// The program of a file, without a first line for the operating system.
 pub fn source(t: &str) -> &str {
