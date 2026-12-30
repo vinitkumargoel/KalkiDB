@@ -142,8 +142,9 @@ impl Unit {
 /// Adds n units; those made of months keep to the last day of the month.
 pub fn add(ms: i64, unit: Unit, n: i64, z: &Zone) -> Res<i64> {
     unit.limit(n)?;
-    if n == 0 {
-        return Ok(ms); // even at a time that comes twice
+    // even at a time that comes twice, but for those whose seconds can't be counted in milliseconds
+    if n == 0 && ms >= i64::MIN / 1000 * 1000 {
+        return Ok(ms);
     }
     let new = match unit.fixed() {
         Some(1) => match ms.checked_add(n) {
@@ -202,8 +203,7 @@ pub fn trunc(ms: i64, unit: Unit, bin: i64, z: &Zone, monday: i64) -> Res<i64> {
         _ => days(2000, n * unit.months() + 1, 1),
     };
     // counted on from the first bin, so the clock of that day decides about a time that comes twice
-    let dst = z.dst(z.to_utc(zero * 86_400));
-    let start = day.checked_mul(86_400).and_then(|s| z.utc(s, dst).checked_mul(1000));
+    let start = day.checked_mul(86_400).and_then(|s| z.utc(s, z.dst_2000()).checked_mul(1000));
     start.map_or_else(|| err(5166406, "dateAdd overflowed"), Ok)
 }
 /// How many times a unit begins between a and b. Weeks begin on the given day, where 0 is Monday.

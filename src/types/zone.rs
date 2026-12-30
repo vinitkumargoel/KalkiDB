@@ -23,6 +23,8 @@ pub struct Table {
     rule: Option<Rule>,
     /// Did it have daylight saving time when 1970 began?
     early: bool,
+    /// And when 2000 began?
+    since_2000: bool,
     /// For each SPAN of time since 1970, how many changes come before its start.
     near: Vec<u16>,
 }
@@ -110,8 +112,9 @@ impl Table {
         }
         let before = |t: i64| changes.partition_point(|c| c.at <= t) as u16;
         let near = (0..=days(LAST_YEAR, 1, 1) * 86_400 >> SPAN).map(|i| before(i << SPAN)).collect();
-        let mut t = Table { first, changes, rule, early: false, near };
+        let mut t = Table { first, changes, rule, early: false, since_2000: false, near };
         t.early = t.last(0).dst;
+        t.since_2000 = t.last(START_2000).dst;
         t
     }
     /// Reads a zoneinfo file.
@@ -144,6 +147,7 @@ impl Table {
             std::mem::swap(&mut r.std, &mut r.dst);
             std::mem::swap(&mut r.from, &mut r.to);
         }
+        self.since_2000 = self.last(START_2000).dst;
     }
     /// The last change up to a time and the offset since.
     fn last(&self, t: i64) -> Change {
@@ -214,6 +218,8 @@ const WINTER: [(&str, i64, Ymd, Ymd); 5] = [
     ("Africa/Windhoek", 7200, (1994, 3, 20), (2017, 10, 24)),
 ];
 type Ymd = (i64, i64, i64);
+/// 2000-01-01. No clock changed in the days around it.
+const START_2000: i64 = 10_957 * 86_400;
 
 /// Every zone that was asked for so far. It is the same for all databases of a process, and reading one takes long.
 static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
@@ -297,6 +303,10 @@ impl Zone {
     /// Is it daylight saving time?
     pub fn dst(&self, t: i64) -> bool {
         if let Zone::Table(z) = self { z.last(t).dst } else { false }
+    }
+    /// Was it when 2000 began?
+    pub fn dst_2000(&self) -> bool {
+        matches!(self, Zone::Table(z) if z.since_2000)
     }
     /// UTC time of a local one, which has been read or put together from parts.
     ///

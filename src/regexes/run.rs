@@ -80,6 +80,11 @@ pub(super) fn char_before(s: &[u8], i: usize) -> Option<char> {
     if i == 0 { None } else { char_at(s, before(s, i)).map(|c| c.0) }
 }
 
+thread_local!(static ENDLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Has a search on this thread been given up, since this was last asked, because the pattern called itself without end?
+pub fn endless() -> bool {
+    ENDLESS.take()
+}
 impl Machine<'_> {
     fn tell(&mut self) -> bool {
         let n = self.steps - self.told;
@@ -510,6 +515,7 @@ impl Machine<'_> {
                 Inst::Call(group, to) => {
                     if !self.enter(*group, pc, i) {
                         // it would go on for ever: PCRE2 gives up on the whole text then, and that is no match
+                        ENDLESS.set(true);
                         self.then = Some(usize::MAX);
                         return None;
                     }

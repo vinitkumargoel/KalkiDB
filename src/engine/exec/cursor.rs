@@ -264,14 +264,14 @@ impl Cursor {
     pub(super) fn stop_asking(&mut self) {
         self.pace.next = u64::MAX;
     }
-    /// Fails if the collection was dropped, or got another name.
-    #[inline(always)]
     /// Goes on in the collection that has the documents now, if this one has been given other limits.
     pub fn move_on(&mut self) {
         while let Some(c) = self.c.heir() {
             self.c = c;
         }
     }
+    /// Fails if the collection was dropped, or got another name.
+    #[inline(always)]
     fn check_there(&self, db: &Db, run: &Run) -> Res<()> {
         if !self.gone(run) {
             return Ok(());

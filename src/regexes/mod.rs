@@ -19,6 +19,7 @@ mod refs;
 mod run;
 mod scripts;
 mod tree;
+pub use run::endless;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Tries {

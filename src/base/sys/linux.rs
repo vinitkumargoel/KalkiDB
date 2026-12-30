@@ -381,11 +381,10 @@ pub fn set_up_memory() {
     #[cfg(target_env = "gnu")]
     // SAFETY: plain settings.
     unsafe {
-        // Not fewer arenas than glibc has by itself: threads that share one wait for each other each time they ask for memory, and where a
-        // report does so for each document, two at once were slower than one. What lies idle in them goes back, see work::memory.
-        // What is asked for again and again, such as the pages of a sort, isn't given back in between.
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+        // Few arenas, as idle memory in each adds up. But threads that share one wait for each other each time they ask for memory, and
+        // where a report does so for each document, two at once were slower than one. So there are more than threads that work.
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as i32);
+        libc::mallopt(libc::M_ARENA_MAX, cores.saturating_mul(2).max(8));
         // each time one grows, every thread that needs a new page waits
         libc::mallopt(libc::M_TOP_PAD, 1 << 20);
     }

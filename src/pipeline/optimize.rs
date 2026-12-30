@@ -373,7 +373,10 @@ fn typeless(m: &M) -> bool {
 fn ahead_of_copies(v: &mut Vec<Stage>) {
     let mut i = 1;
     while i < v.len() {
-        if let [.., Stage::Project(p), Stage::Match(m)] = &mut v[..=i] {
+        // one that can fail has to get all documents, as in MongoDB
+        if let [.., Stage::Project(p), Stage::Match(m)] = &mut v[..=i]
+            && p.safe()
+        {
             let found = parts(m).into_iter().filter_map(|m| Some((of_copy(&m, p)?, format!("{m:?}"))));
             let (go, names): (Vec<M>, Vec<String>) = found.filter(|x| !p.led.contains(&x.1)).unzip();
             if !go.is_empty() {

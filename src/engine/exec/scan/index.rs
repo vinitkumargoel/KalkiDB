@@ -8,7 +8,7 @@ use crate::engine::exec::scan::{Go, MANY, Scan, TRIES, Walk};
 use crate::engine::plan::{self, Access, Seek};
 use crate::language::query::M;
 use crate::storage::btree::Pos;
-use crate::storage::index::{Index, NO_RID};
+use crate::storage::index::{Index, NO_RID, bounds::after};
 use crate::storage::spec::Kind;
 use crate::types::bson::*;
 use std::collections::HashSet;
@@ -124,6 +124,8 @@ impl Reading<'_> {
         let step = |p| if back { t.prev(p) } else { t.next(p) };
         let empty = self.lo >= self.hi;
         let stop = if back { t.seek_back(self.lo) } else { t.seek(self.hi) };
+        // a document has one value once, so it hardly comes again
+        let once = *self.hi == after(self.lo);
         let just = if ix.implies(w.m, self.lo, self.hi) { &M::True } else { w.m };
         const HALF: usize = AHEAD / 2;
         // entries that come soon are asked for at one end of this ring, and their documents halfway through it
@@ -174,7 +176,7 @@ impl Reading<'_> {
             i += 1;
             w.run.count.keys += 1;
             // with several keys it comes several times: what it was found to be the first time it still is
-            if self.seen.as_mut().is_some_and(|s| !s.insert(rid)) {
+            if !once && self.seen.as_mut().is_some_and(|s| !s.insert(rid)) {
                 w.looked();
                 if w.left <= 0 {
                     t.read(here, &mut self.at.key);
@@ -186,7 +188,7 @@ impl Reading<'_> {
             let doc = d.at(log, rid, off);
             let hit = if w.exact { just.check(doc)? } else { just.matches(doc) };
             work::check()?;
-            let go = !hit || (w.f)(rid, doc, w.run)?;
+            let go = !hit || once && self.seen.as_mut().is_some_and(|s| !s.insert(rid)) || (w.f)(rid, doc, w.run)?;
             w.looked();
             if !go || w.left <= 0 {
                 t.read(here, &mut self.at.key);
