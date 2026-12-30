@@ -178,7 +178,36 @@ Start every member with `--s3`. An upload is answered when a majority has the fi
 
 ## What it costs
 
-MEASURED
+Measured on 30 December 2026 with a release build, on a virtual machine with 4 cores of a Xeon and a disk that makes a write safe in 0.1 ms, without TLS. The clients ran on the same 4 cores, so a server of its own does more, and a network less.
+
+| A million files of 4 KB | |
+| --- | ---: |
+| Storing them, 8 at a time | 5,600 a second |
+| The server's own memory with them, index included | 141 MB |
+| Opening any one of them | 0.5 ms |
+| A list of the 1,000 files of a folder | 3 ms |
+| A list of the 1,000 folders | 23 ms |
+| Start after a stop, and after a kill | 0.16 s |
+
+| Other work | |
+| --- | ---: |
+| A file of 200 MB, one connection, in | 350 MB/s |
+| The same, out, from the system's cache | 1,160 MB/s |
+| A file of 10 KB, one after the other, in and out | 0.42 ms and 0.15 ms |
+
+The database beside it, one client that reads and updates single documents in turn:
+
+| | Read, typical and slowest 1% | Update, typical and slowest 1% |
+| --- | ---: | ---: |
+| Alone | 0.09 and 0.1 ms | 0.08 and 0.1 ms |
+| Beside 4 programs that upload 710 MB a second | 0.07 and 0.4 ms | 0.06 and 0.5 ms |
+| Beside 4 that download 2,600 MB a second | 0.17 and 1.7 ms | 0.17 and 1.8 ms |
+
+- **Memory:** about 140 bytes for each file, however large it is. Files that come in parts take more, for each part.
+- **Room:** the size of the files, plus what deleted ones still hold: up to as much again, and 384 MB that stay free for the database and for moving files.
+- **A hard disk or a disk in the network** is slower than all of this, because an upload is answered only when it is on the disk. We have not measured one with files.
+
+`tests/files/many.py 1000000` and `tests/files/mix.py` measure most of this on your machine.
 
 ## When a real S3 is better
 

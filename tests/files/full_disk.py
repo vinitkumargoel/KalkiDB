@@ -36,6 +36,10 @@ with Server("--oplogSize", "990", dir=disk) as s:
     s.s3.create_bucket(Bucket="box")
     orders = s.db.shop.orders
     orders.insert_many([{"_id": i, "t": "x" * 200} for i in range(1000)])
+    s.s3.put_object(Bucket="box", Key="first", Body=os.urandom(8 << 20))
+    if len(os.listdir(f"{disk}/files")) == 1 and MB < 3000:
+        MB = 3000   # volumes of the usual 256 MB need a larger disk to be moved about
+        subprocess.run(["mount", "-o", f"remount,size={MB}m", disk], check=True)
     files = fill(s, "a")
     held = len(files) * 4
     print(f"full after {held} MB of files on a disk of {MB} MB", flush=True)
