@@ -97,6 +97,16 @@ fn deep(cx: &Cx, from: Option<&str>, db: &str, name: &str, seen: &mut Vec<String
     }
     Ok(())
 }
+/// Does this view, or one that it is on, do anything to its documents?
+fn has_stages(cx: &Cx, mut coll: Option<Arc<Coll>>) -> Res<bool> {
+    while let Some(v) = coll.as_ref().and_then(|c| c.options().view.clone()) {
+        if !is_empty(&v.pipeline) {
+            return Ok(true);
+        }
+        coll = find_any(&cx.srv.db, &cx.run, &format!("{}.{}", cx.db, v.on))?;
+    }
+    Ok(false)
+}
 pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
     let srv = cx.srv;
     let from = get(body, b"aggregate").and_then(|e| e.as_str());
@@ -145,6 +155,13 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         && let Some(n) = from.filter(|n| n.starts_with("system."))
     {
         return err(INVALID_NAMESPACE, format!("$changeStream may not be opened on the internal {}.{n} collection", cx.db));
+    }
+    // the stages of a view come in front of what is asked of it
+    if let Some(s) = p.items().next().and_then(|s| s.items().next()).filter(|s| matches!(s.key, b"$indexStats" | b"$planCacheStats" | b"$listCatalog"))
+        && coll.as_deref().is_some_and(|c| c.is_view())
+        && has_stages(cx, coll.clone())?
+    {
+        return err(40602, format!("{} is only valid as the first stage in a pipeline", String::from_utf8_lossy(s.key)));
     }
     let mut made = None;
     if let Some(Stage::Source(n, e)) = stages.first()

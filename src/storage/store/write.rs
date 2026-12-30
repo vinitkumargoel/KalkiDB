@@ -100,7 +100,7 @@ impl Data {
         self.enter(log, rid, hash, keys, doc, p);
         // another member says itself what it lets go of
         if at.is_none() {
-            self.evict(log, c)?;
+            self.evict(log, c, true)?;
         }
         Ok(rid)
     }
@@ -207,14 +207,17 @@ impl Data {
         }
         Some(g.last)
     }
-    /// Takes the oldest documents out of a capped collection until it is within its limits.
-    pub fn evict(&mut self, log: &Log, c: &Coll) -> Res<()> {
+    /// Takes the oldest documents out of a capped collection until it is within its limits. `told`: the oplog and change streams tell of it.
+    pub fn evict(&mut self, log: &Log, c: &Coll, told: bool) -> Res<()> {
         if let Some((size, max)) = c.capped {
             while self.ids.count > 1 && (self.bytes as i64 > size || max > 0 && self.ids.count as i64 > max) {
                 let oldest = self.0.ids.oldest().unwrap();
-                oplog::hidden(true);
+                // it is no part of the statement that stored the new document, which a repeated command must find
+                let was = oplog::last();
+                let said = oplog::aside((true, !told));
                 let r = self.remove(log, c, oldest);
-                oplog::hidden(false);
+                oplog::aside(said);
+                oplog::wrote(was.0, was.1);
                 r?;
             }
         }

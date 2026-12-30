@@ -32,6 +32,8 @@ pub struct OpInfo {
     pub ns: String,
     pub command: Vec<u8>,
     pub killed: Arc<AtomicBool>,
+    /// Is that so because its cursor was?
+    pub cursor_killed: AtomicBool,
     /// What it waits for now.
     pub waits: Arc<waits::Now>,
     /// The plan and the description of the cursor it reads on with.

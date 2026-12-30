@@ -520,7 +520,12 @@ impl Def {
         Ok(k)
     }
     fn plain_keys(&self, doc: &[u8], k: &mut Keys) -> Res<()> {
-        joint::follow(doc, &self.key, &mut Making { def: self, k })
+        let made = joint::follow(doc, &self.key, &mut Making { def: self, k });
+        match (&self.kind, &made) {
+            // a hashed index takes no array at all, and names the first field that has one
+            (Kind::Hashed, Err(e)) if e.code == CANNOT_INDEX_PARALLEL_ARRAYS => self.key.chunks(1).try_for_each(|one| joint::follow(doc, one, &mut Making { def: self, k })),
+            _ => made,
+        }
     }
     /// The values of a document's fields that gave this key, as a document.
     pub fn values_of(&self, doc: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -545,15 +550,16 @@ struct Making<'a> {
     k: &'a mut Keys,
 }
 impl Joint for Making<'_> {
-    fn array(&mut self, parts: &[Part], a: &El) -> Res<()> {
+    fn array(&mut self, parts: &[Part]) -> Res<()> {
         let (def, k) = (self.def, &mut *self.k);
         if let Kind::Hashed = def.kind {
             let deep = parts.iter().zip(&def.key).find(|(p, _)| p.e.t == ARRAY).map_or(String::new(), |(p, (path, _))| path.s.split('.').take(path.segs.len() - p.rest.len()).collect::<Vec<_>>().join("."));
             return err(16766, format!("Error: hashed indexes do not currently support array values. Found array at path: {deep}"));
         }
-        k.multikey = true;
-        k.arrays.resize(def.key.len(), 0);
-        for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.through(a)) {
+        // one that names its place in an array has a single value
+        for (i, p) in parts.iter().enumerate().filter(|(_, p)| p.through()) {
+            k.multikey = true;
+            k.arrays.resize(def.key.len(), 0);
             k.arrays[i] |= 1 << (def.key[i].0.segs.len() - p.rest.len()).min(63);
         }
         Ok(())

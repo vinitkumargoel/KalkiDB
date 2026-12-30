@@ -266,6 +266,12 @@ impl Cursor {
     }
     /// Fails if the collection was dropped, or got another name.
     #[inline(always)]
+    /// Goes on in the collection that has the documents now, if this one has been given other limits.
+    pub fn move_on(&mut self) {
+        while let Some(c) = self.c.heir() {
+            self.c = c;
+        }
+    }
     fn check_there(&self, db: &Db, run: &Run) -> Res<()> {
         if !self.gone(run) {
             return Ok(());
@@ -278,6 +284,7 @@ impl Cursor {
     }
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
+        self.move_on();
         let mut go = true;
         let tell = self.tells();
         let mut before = run.count.docs;
@@ -292,6 +299,7 @@ impl Cursor {
             if self.pace.seen >= self.pace.next {
                 self.ask_columns(db, run)?;
             }
+            self.move_on();
             self.check_there(db, run)?;
             let looked = run.count.docs + run.count.keys;
             let c = self.c.clone();

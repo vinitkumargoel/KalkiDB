@@ -168,7 +168,8 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     if tail {
         can_follow(&q, single)?;
-        q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", 1)))));
+        let back = q.hint.as_ref().and_then(|h| get(h, b"")).filter(|h| h.t == DOC).and_then(|h| get(h.v, b"$natural")).is_some_and(|n| n.as_f64() < 0.0);
+        q.hint = Some(doc(|o| o.doc("", &doc(|o| o.i32("$natural", if back { -1 } else { 1 })))));
     }
     let batch = opt_int(b, "batchSize", 101);
     fits(&q.filter, coll.as_deref(), &ns, true)?;

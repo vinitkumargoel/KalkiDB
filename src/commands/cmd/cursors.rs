@@ -389,6 +389,16 @@ impl Cur {
     }
 }
 pub(super) fn get_more(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    read_on(cx, o).map_err(|e| {
+        // it was not the command that somebody ended, but its cursor: while it was reading, or waiting for more
+        let ended = e.code == INTERRUPTED && cx.srv.ops.find(|i| i.conn == cx.sess.id).is_some_and(|i| i.cursor_killed.load(SeqCst));
+        if ended || e.code == CURSOR_NOT_FOUND && cx.waited() {
+            return fault(CURSOR_KILLED, "Executor error during getMore :: caused by :: operation was interrupted");
+        }
+        e
+    })
+}
+fn read_on(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let id = match cx.arg {
         e if e.t == I64 => e.as_i64().unwrap(),
         e if e.t == NULL => return err(IDL_FAILED_TO_PARSE, "BSON field 'getMore.getMore' is missing but a required field"),
@@ -540,6 +550,14 @@ fn resume(cx: &mut Cx, id: i64, cur: &mut Cur) -> Res<()> {
     if cur.view.is_some() {
         cx.run.view = cur.view.clone();
     }
+    if let Kind::Find(c, _) = &mut cur.kind {
+        c.move_on();
+    }
+    // whoever waits at the end for what a majority has must come to see what it gets
+    if cur.tails && cur.view.as_ref().is_some_and(|v| !v.told && v.txn.is_none()) {
+        cx.common_view(0, false)?;
+        cur.view = cx.run.view.clone();
+    }
     collation::set(cur.rule);
     Ok(())
 }
@@ -620,6 +638,7 @@ pub(super) fn kill_cursors(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             drop(c);
             gone.push(V::i64(id));
         } else if let Some(i) = user(id) {
+            i.cursor_killed.store(true, SeqCst);
             i.killed.store(true, SeqCst); // with the table locked, so that the cursor does not come back
             gone.push(V::i64(id));
         } else {

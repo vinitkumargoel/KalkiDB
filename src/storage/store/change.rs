@@ -230,6 +230,12 @@ impl Db {
         let mut options = (*c.options()).clone();
         options.capped = Some(capped);
         let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true, Some((c, 0)));
+        if r.is_ok()
+            && indexes
+            && let Some(now) = self.coll(&c.ns)?
+        {
+            _ = c.heir.set(now);
+        }
         if r.is_err() && !indexes {
             d.0.idx = idx;
         }

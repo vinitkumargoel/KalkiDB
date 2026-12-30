@@ -370,6 +370,7 @@ pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
         ns: format!("{}.{}", cx.db, coll.unwrap_or(whole)),
         command: shown(cx.command, cx.body),
         killed,
+        cursor_killed: AtomicBool::new(false),
         waits: waits::show(),
         cursor: Mutex::default(),
     })

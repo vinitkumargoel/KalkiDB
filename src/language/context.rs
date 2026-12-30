@@ -32,6 +32,8 @@ struct Reading {
     stored: Cell<Stored>,
     /// Is it in a stage that MongoDB's newer engine runs? See `slots.rs`.
     slots: Cell<bool>,
+    /// Is it in a pipeline that updates documents?
+    updates: Cell<bool>,
     /// May the filter being read have a $where? If not, why.
     no_where: Cell<Option<&'static str>>,
     /// What the stages read so far tell the next one, and what the parts read so far ask for: bits of `meta.rs`.
@@ -62,6 +64,7 @@ thread_local! {
             early: Cell::new(false),
             stored: Cell::new(Stored::No),
             slots: Cell::new(false),
+            updates: Cell::new(false),
             no_where: Cell::new(Some(NO_WHERE)),
             known: Cell::new(0),
             joined: Cell::new(!0),
@@ -128,6 +131,13 @@ pub fn stamp() -> [u8; 8] {
         last = l;
     }
     new(last).to_le_bytes()
+}
+/// Reads something that is part of an update.
+pub fn updating<T>(f: impl FnOnce() -> T) -> T {
+    during(|r| &r.updates, true, f).0
+}
+pub fn updates() -> bool {
+    READING.with(|r| r.updates.get())
 }
 /// The bytes of constants that this command has worked out.
 fn settled() -> usize {

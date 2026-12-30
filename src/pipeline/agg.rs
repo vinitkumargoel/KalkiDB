@@ -5,7 +5,7 @@ use crate::language::{meta, query::M};
 use crate::storage::store::Coll;
 use crate::types::{bson::*, show};
 use std::sync::Arc;
-use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::GeoNear, sample::Sample, split::Split}, token::Token};
+use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, LATE_TEXT, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::{self, GeoNear}, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
 pub struct Agg {
@@ -441,15 +441,8 @@ fn find(env: &mut Env, name: &str) -> Res<Option<Arc<Coll>>> {
 fn stored(env: &mut Env, from: Option<&str>, stages: &mut Vec<Stage>) -> Res<Option<Arc<Coll>>> {
     let Some(from) = from else { return Ok(None) };
     let mut coll = find(env, from)?;
-    if let Some(Stage::Match(m)) = stages.first() {
-        if m.has_text() && coll.as_ref().is_some_and(|c| c.is_view()) {
-            return err(17313, "$match with $text is only allowed as the first pipeline stage");
-        }
-        absent(m, coll.as_ref().filter(|c| !c.is_view()), &format!("{}.{from}", env.dbname))?;
-        if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
-            return err(12093200, "$text is unsupported for timeseries collections");
-        }
-    }
+    let searches = |s: &[Stage]| matches!(s.first(), Some(Stage::Match(m)) if m.has_text());
+    let mut on = from.to_string();
     let mut depth = 0;
     while let Some(v) = coll.as_ref().filter(|c| c.is_view()).and_then(|c| c.options().view.clone()) {
         // what the view shows, then what is asked of it
@@ -463,10 +456,22 @@ fn stored(env: &mut Env, from: Option<&str>, stages: &mut Vec<Stage>) -> Res<Opt
         }
         all_whole(env, &p)?;
         let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
+        // each part had these at its beginning, where they have to be in the whole
+        if !all.is_empty() && searches(stages) {
+            return err(17313, LATE_TEXT);
+        }
         all.append(stages);
+        geonear::placed(&all)?;
         *stages = all;
         crate::pipeline::optimize::optimize(stages);
         coll = find(env, &v.on)?;
+        on = v.on;
+    }
+    if let Some(Stage::Match(m)) = stages.first() {
+        absent(m, coll.as_ref(), &format!("{}.{on}", env.dbname))?;
+        if m.has_text() && coll.as_ref().is_some_and(|c| c.series) {
+            return err(12093200, "$text is unsupported for timeseries collections");
+        }
     }
     Ok(coll)
 }

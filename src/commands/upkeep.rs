@@ -183,11 +183,11 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     check_live(&c)?;
     no_series(&c)?;
     crate::storage::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
-    db.limit(&c, (size, 0), false)?;
+    db.limit(&c, (size, c.capped.map_or(0, |l| l.1)), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
-    d.evict(&db.log, &c)
+    d.evict(&db.log, &c, false)
 }
 fn no_series(c: &Coll) -> Res<()> {
     if c.series { err(ILLEGAL_OPERATION, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
@@ -228,9 +228,10 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             at -= 1;
             left -= d.doc(&db.log, d.ids.at(at)).map_or(0, |x| x.len() as i64);
         }
-        (d.ids.at(if left < 0 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
+        // the newest one always has
+        (d.ids.at(if left < 0 && at + 1 < d.ids.len() as i64 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
     };
-    let c = db.create(&new, Options { capped: Some((size, 0)), ..Options::default() })?;
+    let c = db.create(&new, Options { capped: Some((size, from.capped.map_or(0, |l| l.1))), ..Options::default() })?;
     while rid != end {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];

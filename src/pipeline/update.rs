@@ -23,7 +23,7 @@ pub fn rewrites(u: &El) -> Res<Vec<Rewrite>> {
     Ok(stages(u)?.into_iter().filter_map(one).collect())
 }
 fn stages(u: &El) -> Res<Vec<Stage>> {
-    let v = expr::ignored(|| meta::knowing(meta::UNTOLD, || parse_rest(u, &At { db: "any", coll: Some("any") })));
+    let v = expr::updating(|| expr::ignored(|| meta::knowing(meta::UNTOLD, || parse_rest(u, &At { db: "any", coll: Some("any") }))));
     if v.as_ref().is_err_and(|e| e.code != parse::NEEDS_ATLAS) {
         return v;
     }

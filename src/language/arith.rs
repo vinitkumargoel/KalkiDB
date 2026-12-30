@@ -4,7 +4,7 @@ use crate::language::acc::in_range;
 use crate::types::bson::*;
 use crate::types::dec::{Dec, Round};
 use crate::base::err::*;
-use crate::language::expr::{Ctx, Ex};
+use crate::language::expr::{self, Ctx, Ex};
 use crate::types::num::{add, arith, multiply};
 use crate::language::ops::{Call, MANY, Op, list};
 use crate::base::work;
@@ -39,8 +39,13 @@ fn read_ordered(op: &'static Op, e: &El) -> Res<Ex> {
 }
 /// For operators that don't care about the order: what is inside another call of the same one joins the others, and all
 /// constants become one at the end.
+///
+/// Not in an update: which of two equal values it stores depends on the order, and there MongoDB leaves that as it is written.
 pub fn read_mixed(op: &'static Op, e: &El) -> Res<Ex> {
     let v = list(op.name, e, 0, MANY)?;
+    if expr::updates() {
+        return Ok(Call::new(op, v).fold());
+    }
     // a single argument of these is a list of values if it is an array
     let lists = !op.name.starts_with("$bit");
     let one = lists && v.len() == 1;
@@ -106,11 +111,16 @@ fn subtract<'a>(_: &Call, a: &mut [V<'a>]) -> Res<V<'a>> {
 }
 fn run_multiply<'a>(f: &'a Call, c: &Ctx<'a>) -> Res<V<'a>> {
     work::spend(f.args.len())?;
-    let mut product = V::i32(1);
+    // MongoDB multiplies as doubles all along and takes that once it needs one, which shows in the sign of zero
+    let (mut product, mut double) = (V::i32(1), 1.0);
     for x in &f.args {
         let v = x.eval(c)?;
         product = match v.t {
-            I32 | I64 | DOUBLE | DEC => multiply(&product.el(), &v.el()),
+            I32 | I64 | DOUBLE | DEC => {
+                let next = multiply(&product.el(), &v.el());
+                double *= if v.t == DEC { 1.0 } else { v.el().as_f64() };
+                if next.t == DOUBLE { V::f64(double) } else { next }
+            }
             NULL | MISSING | UNDEF => return Ok(V::null()),
             t => return wrong_type(f.name(), "numeric", t),
         };

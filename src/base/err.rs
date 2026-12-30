@@ -75,6 +75,7 @@ pub const UNAUTHORIZED: i32 = 13;
 pub const TYPE: i32 = 14;
 pub const NS_NOT_FOUND: i32 = 26;
 pub const CURSOR_NOT_FOUND: i32 = 43;
+pub const CURSOR_KILLED: i32 = 237;
 pub const TIMEOUT: i32 = 50;
 pub const DUP: i32 = 11000;
 /// What the disk gave back is not what was written.
