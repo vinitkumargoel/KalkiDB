@@ -87,7 +87,8 @@ const concernOf = (o) => {
 };
 
 /** What there is of a client whichever way its commands go: `run(db, command, options, list, check)`, which a package adds, carries out one.
- * `list`: the name of a list of the command, its documents as BSON, whether the command can be sent `once` more, and whether `more` follow. */
+ * `list`: the name of a list of the command, its documents as BSON, whether the command can be sent `once` more, whether `more` follow, and the
+ * `filter` of a single statement. An error with `resumable` means that a change stream can go on where it was. */
 class BaseClient extends EventEmitter {
   constructor(options) {
     super();
@@ -260,7 +261,7 @@ class Collection {
   }
   async #change(name, statement, options) {
     const c = concerned(put({ [name]: this.collectionName }, options, name === "delete" ? ["let", "comment"] : WRITE), options, this);
-    return single(await this.#run(c, options, { name: name === "delete" ? "deletes" : "updates", docs: [this.#bson(statement, options)], once: once({ doc: statement }) }));
+    return single(await this.#run(c, options, { name: name === "delete" ? "deletes" : "updates", docs: [this.#bson(statement, options)], once: once({ doc: statement }), filter: statement.q }));
   }
   async #update(q, u, multi, options) {
     const s = put({ q, u, multi, upsert: options?.upsert === true }, options, ["collation", "arrayFilters"]);
@@ -615,6 +616,8 @@ class ClientSession {
     this.defaults = options.defaultTransactionOptions;
   }
   inTransaction() { return this.#state === "starting" || this.#state === "open"; }
+  /** The next command begins the transaction. */
+  get starts() { return this.#state === "starting"; }
   /** Marks a command as one of this session. */
   apply(client, command) {
     if (this.hasEnded) throw new MongoAPIError("Cannot use a session that has ended");
@@ -692,11 +695,19 @@ class ChangeStream extends EventEmitter {
   #cursor;
   #token;
   #listening = false;
+  #begin;
   closed = false;
   constructor(client, db, coll, stage, pipeline, options) {
     super();
     const c = put({ aggregate: coll, pipeline: [{ $changeStream: { ...stage, ...pick(options, STAGE) } }, ...pipeline], cursor: options.batchSize ? { batchSize: options.batchSize } : {} }, options, ["collation", "comment"]);
-    this.#cursor = new Cursor(client.db(db), null, c, options);
+    this.#begin = (after) => {
+      if (after) {
+        const { resumeAfter, startAfter, startAtOperationTime, ...how } = c.pipeline[0].$changeStream;
+        c.pipeline = [{ $changeStream: { ...how, resumeAfter: after } }, ...pipeline];
+      }
+      return new Cursor(client.db(db), null, { ...c }, options);
+    };
+    this.#cursor = this.#begin();
     this.wait = options.maxAwaitTimeMS;
     this.on("newListener", (name) => {
       if (name !== "change" || this.#listening) return;
@@ -713,11 +724,26 @@ class ChangeStream extends EventEmitter {
   }
   /** Where a later stream can go on, given as `resumeAfter`. */
   get resumeToken() { return this.#cursor.bufferedCount() ? this.#token : this.#cursor.last?.postBatchResumeToken ?? this.#token; }
+  /** Fetches changes, if there are none here. Where a lost connection or another primary ended the cursor, a new one goes on after the last change. */
+  async #fetch() {
+    const fetch = async () => {
+      const c = this.#cursor;
+      if (!c.started) await c.begin();
+      if (!c.bufferedCount()) await c.more(this.wait === undefined ? {} : { maxTimeMS: this.wait });
+    };
+    try {
+      await fetch();
+    } catch (e) {
+      if (this.closed) throw new MongoAPIError("ChangeStream is closed");
+      if (!(e.resumable || e.errorLabels?.includes("ResumableChangeStreamError"))) throw e;
+      this.#cursor = this.#begin(this.resumeToken);
+      await fetch();
+    }
+  }
   async tryNext() {
     if (this.closed) throw new MongoAPIError("ChangeStream is closed");
+    await this.#fetch();
     const c = this.#cursor;
-    if (!c.started) await c.begin();
-    if (!c.bufferedCount()) await c.more(this.wait === undefined ? {} : { maxTimeMS: this.wait });
     if (!c.bufferedCount()) return null;
     const change = c.docs[c.at++];
     this.#token = change._id;
@@ -731,12 +757,10 @@ class ChangeStream extends EventEmitter {
     }
   }
   async hasNext() {
-    const c = this.#cursor;
     while (!this.closed) {
-      if (!c.started) await c.begin();
-      if (c.bufferedCount()) return true;
-      if (c.id === undefined) return false;
-      await c.more(this.wait === undefined ? {} : { maxTimeMS: this.wait });
+      if (this.#cursor.bufferedCount()) return true;
+      if (this.#cursor.started && this.#cursor.id === undefined) return false;
+      await this.#fetch();
     }
     return false;
   }
