@@ -152,7 +152,7 @@ const storedFact = () => { const ills = storeIlls(); return `${storedLine()}<br>
 const STORAGE_ACTS = {
   storage: () => { F.tab = "overview"; location.hash = "files" },
   storebucket: name => { openBucket(name); F.tab = "files"; return again() },
-  hurtfile: i => { const { bucket, key } = O.d.hurt[i]; openBucket(bucket); openFolder(key.slice(0, key.lastIndexOf("/") + 1)); F.find = key.slice(key.lastIndexOf("/") + 1); F.tab = "files"; return again() },
+  hurtfile: i => { const { bucket, key } = O.d.hurt[i]; openBucket(bucket); openFolder(key.slice(0, key.lastIndexOf("/") + 1)); F.find = { text: key.slice(key.lastIndexOf("/") + 1), here: true }; F.tab = "files"; return again() },
   reqbucket: a => { O.bucket = a; putRequests() },
   reqkey: a => { O.key = a; putRequests() },
   reqbad: (_, b) => { O.bad = b.checked; putRequests() },
