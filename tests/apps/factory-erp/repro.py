@@ -83,7 +83,7 @@ def newest_of_each_group(c, db):
     return out
 
 def time_series_in_a_transaction(c, db):
-    """9. An insert into a time series inside a transaction. MongoDB: the command fails. KalkiDB: the same code, but in writeErrors."""
+    """9. An insert into a time series inside a transaction. MongoDB: the command fails. KalkiDB: the code comes in writeErrors, which a raw command does not raise, so here only the commit fails."""
     db.create_collection("sensor", timeseries={"timeField": "t"})
     with c.start_session() as s, s.start_transaction(): return db.command("insert", "sensor", documents=[{"t": dt.datetime(2026, 1, 1)}], session=s).get("writeErrors")
 
