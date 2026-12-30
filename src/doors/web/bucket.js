@@ -119,7 +119,7 @@ const bsUnit = b => BS_UNITS.find(([, n]) => b >= n && b % (n / 1000) === 0) || 
 function bsMost() {
   if (!bsKnows("most")) return "";
   // (older versions and what has come of uploads take room too)
-  const m = bsIs("most") || {}, has = BS.has, bytes = has && Number(has.bytes ?? 0) + Number(has.oldBytes ?? 0), use = (is, most, f) => `${is == null ? "Not counted yet" : f(is)}${most == null ? ", no limit" : ` of ${f(most)}`}`;
+  const m = bsIs("most") || {}, has = BS.has, bytes = has && Number(has.bytes ?? 0) + Number(has.oldBytes ?? 0) + Number(has.partBytes ?? 0), use = (is, most, f) => `${is == null ? "Not counted yet" : f(is)}${most == null ? ", no limit" : ` of ${f(most)}`}`;
   const full = [[bytes, m.bytes], [has?.files, m.files]].filter(([, most]) => most != null).map(([is, most]) => Number(most) ? 100 * Number(is ?? 0) / Number(most) : 100);
   return bsPart("Limit", "An upload that would go over the limit is refused. Files that are here already stay.", bsBtn("bsmost", m.bytes != null || m.files != null ? "Change" : "Set a limit"),
     (Math.max(0, ...full) >= 100 ? alert("<b>The bucket is full.</b> Delete files or raise the limit.") : Math.max(0, ...full) >= 90 ? alert("<b>The bucket is almost full.</b> Uploads are refused when it is.", "warn") : "") + facts([["Room", use(bytes, m.bytes, size)], ["Files", use(has?.files, m.files, num)]]));
