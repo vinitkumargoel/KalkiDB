@@ -1007,11 +1007,19 @@ const tests = {
     await p.click("#side >> text=Delete"); await yes("Address deleted", true);
     // everything can be taken back
     await p.click("[data-act=bsprivate]"); await p.toast("Private again");
+    // a program has barred it (S3's public access block): the page says so, and lifts that only with the name
+    await p.evaluate(async () => { const r = await askBucket("settings"); await askBucket("set", { setting: "public", to: { read: [], list: false, bars: { opening: true, reading: true } }, stamp: r.settings.public.stamp, sure: "photos" }) });
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("text=A program has barred this bucket");
+    same(await p.locator("[data-act=bspublic]").count(), 0);
+    await p.click("[data-act=bsunbar]"); await wrong("That is not photos"); await p.fill("dialog [name=sure]", "photos"); await yes("The bar is lifted");
+    same(await p.evaluate(() => "bars" in (bsIs("public") || {})), false);
+    await p.click("[data-act=bspublic]"); await p.click("dialog summary"); await p.fill("dialog [name=error]", "404.html"); await p.fill("dialog [name=sure]", "photos"); await wrong("needs a first page too"); await p.click("dialog >> text=Cancel");
     await p.click("[data-act=bsnorule]"); await yes("Rule deleted", true);
     await p.click("[data-act=bsversions]"); await yes("Paused");
     await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", ""); await p.fill("dialog [name=files]", ""); await yes("Limit saved");
     await p.click("[data-act=bstags]"); await p.click("dialog [data-act=dropplace]"); await yes("Tags saved");
-    same([await setting(p, "public"), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, '"paused"', null, null]);
+    same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, '"paused"', null, null]);
     await ended(p);
   },
   async "settings of a bucket in both themes and at every width"() {

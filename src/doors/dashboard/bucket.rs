@@ -10,11 +10,12 @@ use crate::doors::s3;
 use crate::types::bson::*;
 use std::sync::Arc;
 
-/// Checks a setting and stores it, in the form that it is kept in. None takes it away. False: there is no such bucket.
-type Set = fn(&mut Files, &str, Option<El>) -> Res<bool>;
+/// Checks a setting and stores it, in the form that it is kept in. None takes it away. The last text is who does it, for the log. False: there is
+/// no such bucket.
+type Set = fn(&mut Files, &str, Option<El>, &str) -> Res<bool>;
 /// The settings that this server knows, by their fields in the document of a bucket. The page has a part for each of cors, versions, rules,
 /// tags, public and most, and shows those that are here. (Addresses that are told of changes have a command of their own.)
-const SETTINGS: &[(&str, Set)] = &[("cors", s3::set_cors)];
+const SETTINGS: &[(&str, Set)] = &[("cors", |files, bucket, to, _| s3::set_cors(files, bucket, to))];
 
 /// Uploads on a page.
 const PAGE: usize = 50;
@@ -36,7 +37,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             settings(files, bucket, writes, o)
         }
         "set" => {
-            set(files, bucket, body)?;
+            set(files, bucket, body, by)?;
             let gone = get(body, b"to").is_none_or(|e| e.is_nullish());
             tell(bucket, &format!("{} {}", if gone { "lost the setting" } else { "got another setting for" }, text("setting")), by);
             Ok(())
@@ -85,7 +86,7 @@ fn settings(files: &mut Files, bucket: &str, writes: bool, o: &mut Vec<u8>) -> R
     Ok(())
 }
 /// `body.to`: the setting as it is kept, or nothing. `body.stamp`: that of the one that the person has seen.
-fn set(files: &mut Files, bucket: &str, body: &[u8]) -> Res<()> {
+fn set(files: &mut Files, bucket: &str, body: &[u8], by: &str) -> Res<()> {
     let name = opt_str(body, "setting").unwrap_or("");
     let Some((name, set)) = SETTINGS.iter().find(|s| s.0 == name) else { return bad("This server doesn't know this setting.") };
     let d = document(files, bucket)?;
@@ -97,7 +98,7 @@ fn set(files: &mut Files, bucket: &str, body: &[u8]) -> Res<()> {
     if *name == "public" && to.is_some() && opt_str(body, "sure") != Some(bucket) {
         return bad("Type the name of the bucket to make it public.");
     }
-    if !set(files, bucket, to)? {
+    if !set(files, bucket, to, by)? {
         return bad("This bucket is not there any more.");
     }
     Ok(())

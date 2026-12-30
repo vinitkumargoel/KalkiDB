@@ -57,10 +57,12 @@ function bsKeys() {
 const bsUrl = (key = "") => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
 function bsPublic() {
   if (!bsKnows("public")) return "";
-  const p = bsIs("public"), all = p?.read?.includes("");
-  if (!p?.read?.length && !p?.list) return bsPart("Public reading", "", bsBtn("bspublic", "Make public"), `<div>${state("ok", "Private")}</div><p class="help">Only keys can read files here, and whoever has a link that was signed with one.</p>`);
+  const p = bsIs("public"), all = p?.read?.includes(""), bars = p?.bars || {}, open = !!(p?.read?.length || p?.list);
+  // (what S3 calls the public access block: a program has set it, so that nobody opens the bucket by mistake)
+  const barred = bars.reading || bars.opening ? alert(`<b>A program has barred this bucket from being public.</b> ${bars.reading ? `Nobody can read it without a key${open ? ", whatever is set here" : ""}.` : "Nobody can open it further."}`, "info") + (BS.writes ? `<div>${btn("bsunbar", "Lift the bar")}</div>` : "") : "";
+  if (!open || bars.reading) return bsPart("Public reading", "", bars.reading || bars.opening ? "" : bsBtn("bspublic", "Make public"), `<div>${state("ok", "Private")}</div><p class="help">Only keys can read files here, and whoever has a link that was signed with one.</p>${barred}`);
   const what = all ? "every file in this bucket" : `files whose names begin with ${p.read.map(r => `<b>${bsText(r)}</b>`).join(" or ")}`;
-  return bsPart("Public reading", "", bsBtn("bsprivate", "Make private") + bsBtn("bspublic", "Change"), (p.read?.length ? alert(`<b>Anyone can read ${what}.</b> It takes no key and no sign-in, only the address.`, "warn") : "")
+  return bsPart("Public reading", "", bsBtn("bsprivate", "Make private") + (bars.opening ? "" : bsBtn("bspublic", "Change")), barred + (p.read?.length ? alert(`<b>Anyone can read ${what}.</b> It takes no key and no sign-in, only the address.`, "warn") : "")
     + (p.read || []).map(r => copy(bsUrl(r))).join("") + (ME.s3Port ? "" : '<p class="help">The address works once the server is started with --s3.</p>')
     + facts([["List of names", p.list ? state("warn", "Anyone can see it") : "Nobody can see it without a key"], p.index && ["First page", bsText(p.index)], p.error && ["Page for errors", bsText(p.error)]]));
 }
@@ -272,9 +274,14 @@ const BUCKET_ACTS = {
   bspublic: () => { const old = bsIs("public"); ask(old ? "Change what is public" : "Make this bucket public?", bsPublicForm(old), old ? "Save" : "Make public", async f => {
     if (f.get("sure") !== F.bucket) throw Error(`That is not ${F.bucket}.`);
     const read = bsLines(f.get("read"));
+    if (f.get("error").trim() && !f.get("index").trim()) throw Error("A website with a page for errors needs a first page too.");
     await bsSet("public", bsWith(old, { read: read.length ? read : [""], list: !!f.get("list"), index: f.get("index").trim() || undefined, error: f.get("error").trim() || undefined }), "Saved. It holds from the next request.", { sure: f.get("sure") });
   }) },
-  bsprivate: async () => { await bsSet("public", null, "Private again. The next request without a key is refused.") },
+  bsunbar: () => ask("Lift the bar?", `<p>A program has set it so that nobody opens this bucket by mistake.${bsIs("public").read?.length || bsIs("public").list ? " What was open before it is <b>open to anyone again</b> at once." : " The bucket stays private until someone makes it public."}</p><label>Type <b>${esc(F.bucket)}</b> to confirm<input name="sure" autocomplete="off" spellcheck="false"></label>`, "Lift the bar", async f => {
+    if (f.get("sure") !== F.bucket) throw Error(`That is not ${F.bucket}.`);
+    await bsSet("public", bsWith(bsIs("public"), { bars: undefined }), "The bar is lifted.", { sure: f.get("sure") });
+  }),
+  bsprivate: async () => { await bsSet("public", bsIs("public").bars ? { read: [], list: false, bars: bsIs("public").bars } : null, "Private again. The next request without a key is refused.") },
 
   bsmost: () => {
     const m = bsIs("most") || {}, b = m.bytes == null ? null : Number(m.bytes), [unit, by] = b == null ? BS_UNITS[1] : bsUnit(b);
