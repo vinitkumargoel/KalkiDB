@@ -1,9 +1,9 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
 use super::keys::Level;
 use super::list::{most, token, untoken};
-use super::no::{No, invalid, no, no_bucket, no_key, not_here};
+use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, events, lifecycle, list, plain, public, tags, versions};
+use super::{Call, cors, dates, events, lifecycle, plain, public, tags, versions};
 use crate::doors::web_server::{Answer, Method};
 
 /// Everything belongs to the server: keys are no owners.
@@ -72,7 +72,7 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     rest(c)?;
     if !c.files.remove_bucket(&c.bucket)? {
-        return Err(no("409 Conflict", "BucketNotEmpty", "There are files in this bucket."));
+        return Err(no("409 Conflict", "BucketNotEmpty", "There are files in this bucket, or old versions of files."));
     }
     Ok(plain("204 No Content", String::new()))
 }
@@ -95,7 +95,6 @@ pub fn settings(c: &mut Call) -> Result<Answer, No> {
 /// The settings that have no file of their own.
 pub fn usual(c: &mut Call) -> Result<Answer, No> {
     match (c.r.method, c.about) {
-        (Method::Get | Method::Head, "versions") => list::versions(c),
         (Method::Get | Method::Head, "cors") => cors::get_rules(c),
         (Method::Put, "cors") => cors::put(c),
         (Method::Delete, "cors") => cors::remove(c),
@@ -104,15 +103,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             setting(c.about)
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Put, "versioning") => {
-            // (switching off what is off is no change)
-            let body = rest(c)?;
-            if elements(&body, "Status")[..] != ["Suspended"] {
-                return Err(not_here("versions of files"));
-            }
-            Ok(plain("200 OK", String::new()))
-        }
-        (Method::Delete, "tagging" | "lifecycle" | "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
+        (Method::Delete, "lifecycle" | "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -122,7 +113,6 @@ fn setting(about: &str) -> Result<Answer, No> {
     match about {
         // (S3 names its first region with nothing)
         "location" => Ok(page("LocationConstraint", "")),
-        "versioning" => Ok(page("VersioningConfiguration", "")),
         "logging" => Ok(page("BucketLoggingStatus", "")),
         "notification" => Ok(page("NotificationConfiguration", "")),
         "accelerate" => Ok(page("AccelerateConfiguration", "")),
@@ -133,7 +123,6 @@ fn setting(about: &str) -> Result<Answer, No> {
         "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
         "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
-        "tagging" => none("NoSuchTagSet", "This bucket has no tags."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),
     }
 }
@@ -155,14 +144,13 @@ fn nothing_to_delete(c: &mut Call) -> Result<Answer, No> {
     Ok(plain("204 No Content", String::new()))
 }
 /// The same for a file.
-pub fn of_file(c: &mut Call) -> Result<Answer, No> {
-    let card = c.files.card(&c.bucket, &c.key)?.ok_or_else(no_key)?;
+fn of_file(c: &mut Call) -> Result<Answer, No> {
+    let card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, about) => {
             rest(c)?;
             match about {
                 "acl" => Ok(page("AccessControlPolicy", &full_control())),
-                "tagging" => Ok(page("Tagging", "<TagSet></TagSet>")),
                 "retention" | "legal-hold" => Err(no("404 Not Found", "NoSuchObjectLockConfiguration", "This file is not locked.")),
                 "attributes" => {
                     let wanted = c.r.header("x-amz-object-attributes").ok_or_else(|| invalid("The header x-amz-object-attributes has to say which ones."))?;
@@ -184,7 +172,6 @@ pub fn of_file(c: &mut Call) -> Result<Answer, No> {
             }
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Delete, "tagging") => nothing_to_delete(c),
         (_, about) => Err(not_here(&format!("{about} of a file"))),
     }
 }

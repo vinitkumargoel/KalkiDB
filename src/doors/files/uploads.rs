@@ -2,7 +2,8 @@
 //! that names the blobs of all its parts. Nothing is copied.
 //!
 //! What can go wrong is a crash after that write, before the documents of the parts are gone: then a card and a part name the same
-//! blob. So a blob of a part goes only if the card of its key doesn't name it, and one of a card only if no part does (`in_parts`).
+//! blob. So a blob of a part goes only if the card of its key doesn't name it, nor a version of it (versions.rs), and one of a card only if
+//! no part does (`in_parts`).
 use super::{Card, Files, PARTS, Piece, UPLOADS, place};
 use crate::base::err::*;
 use crate::replication::files as others;
@@ -258,12 +259,18 @@ impl Files {
         self.end_upload(bucket, key, upload, &parts)?;
         Ok(true)
     }
-    /// Lets the blobs of parts go whose documents are gone, but for those that the card names. (If that can't be read they stay, for the
-    /// sweep to find.)
+    /// Lets the blobs of parts go whose documents are gone, but for those that the card names, or a version. (If that can't be read they
+    /// stay, for the sweep to find.)
     fn drop_parts(&mut self, bucket: &str, key: &str, parts: &[Part]) {
         let Ok(card) = self.card(bucket, key) else { return };
-        let named: HashSet<Id> = card.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
-        let ids: Vec<Id> = parts.iter().flat_map(|p| &p.pieces).map(|p| p.id).filter(|i| !named.contains(i)).collect();
+        let mut named: HashSet<Id> = card.iter().flat_map(|c| &c.pieces).map(|p| p.id).collect();
+        let mut ids: Vec<Id> = parts.iter().flat_map(|p| &p.pieces).map(|p| p.id).filter(|i| !named.contains(i)).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Ok(old) = self.naming(bucket, key, &ids) else { return };
+        named.extend(old.iter().flat_map(|c| &c.pieces).map(|p| p.id));
+        ids.retain(|i| !named.contains(i));
         self.drop_blobs(&ids);
     }
     /// May parts of an upload still name blobs of this card, which has just gone? Then they have to stay: the upload could end once more.

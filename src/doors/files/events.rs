@@ -194,6 +194,13 @@ fn addresses(files: &mut Files, bucket: &str) -> Res<(Vec<Address>, bool)> {
 /// Has to be called right before the write that changes the cards of these files, and what it returns kept until after `changed`. A card:
 /// it is stored. None: the file is deleted. An error here is no reason not to store a file: then `changed` does what can still be done.
 pub(super) fn before(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)]) -> Telling {
+    announce(files, bucket, all, false)
+}
+/// The same where the newest version of a file is deleted for good. `now`: the one before it, which is there again then.
+pub(super) fn before_end(files: &mut Files, bucket: &str, key: &str, now: Option<&Card>) -> Telling {
+    announce(files, bucket, &[(key, now)], true)
+}
+fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], for_good: bool) -> Telling {
     // (made only where it is returned, as its end has a meaning)
     let none = || Telling(vec![]);
     let Ok((to, versions)) = addresses(files, bucket) else { return none() };
@@ -225,7 +232,7 @@ pub(super) fn before(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card
     for (key, now) in &all {
         for a in to.iter().filter(|a| a.wants(key, now.is_some())) {
             let id = s.number();
-            notes.push(Note { id, to: a.id.clone(), doc: message(id, a, bucket, key, name_of(*now, versions), *now), kept: true });
+            notes.push(Note { id, to: a.id.clone(), doc: message(id, a, bucket, key, name_of(*now, versions && !for_good), *now), kept: true });
         }
     }
     keys.iter().for_each(|k| _ = s.held.insert(k.clone(), (vec![], End::Unclear)));

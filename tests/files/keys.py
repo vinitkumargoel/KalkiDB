@@ -236,7 +236,7 @@ def closed(c, auth=True):
                 went.append((name, str(e)))
     assert not went, went
     assert list(f.objects.find()) == before and sorted(f.list_collection_names()) == ["buckets", "objects", "parts", "uploads"], f.list_collection_names()
-    assert len(list(f.objects.list_indexes())) == 2 and c.elsewhere.list_collection_names() == ["a"]
+    assert len(list(f.objects.list_indexes())) == 3 and c.elsewhere.list_collection_names() == ["a"]
 
 
 def readers(s):

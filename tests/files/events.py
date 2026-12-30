@@ -226,6 +226,32 @@ def messages():
         until("no messages for a bucket that is gone", lambda: s.db.kalkidb_files.tells.count_documents({"b": "other"}) == 0)
 
 
+def versions():
+    """What is told in a bucket that keeps versions: a deletion makes a mark, and whatever is there again after one is told as stored."""
+    with Server(*OPEN) as s:
+        s3, B = s.s3, {"Bucket": "docs"}
+        s3.create_bucket(**B)
+        s3.put_bucket_versioning(**B, VersioningConfiguration={"Status": "Enabled"})
+        p = Program()
+        tell(s.db, "docs", p)
+        put = lambda body: s3.put_object(**B, Key="a", Body=body)["VersionId"]
+        one, two = put(b"1"), put(b"2")
+        s3.delete_object(**B, Key="a", VersionId=one)  # an old one: the file is as it was
+        three = put(b"3")
+        s3.delete_object(**B, Key="a", VersionId=three)  # the one before it is there again
+        mark = s3.delete_object(**B, Key="a")["VersionId"]
+        s3.delete_object(**B, Key="a", VersionId=mark)  # and again
+        s3.delete_object(**B, Key="a", VersionId=two)  # the last one goes for good
+        s3.delete_objects(**B, Delete={"Objects": [{"Key": "a"}, {"Key": "b"}]})
+        put(b"4")
+        until("all messages", lambda: len(p.got) >= 8)
+        time.sleep(0.5)
+        stored, marked, gone = "ObjectCreated:Put", "ObjectRemoved:DeleteMarkerCreated", "ObjectRemoved:Delete"
+        said = p.of("a")
+        assert said == [(stored, md5(b"1")), (stored, md5(b"2")), (stored, md5(b"3")), (stored, md5(b"2")), (marked, None), (stored, md5(b"2")), (gone, None), (stored, md5(b"4"))], said
+        assert p.got[0].r["s3"]["object"]["versionId"] == one and not p.wrong
+
+
 def trouble():
     """A program that is away, one that refuses a message, one that leads elsewhere, one that never answers."""
     with Server(*OPEN) as s:
@@ -556,7 +582,7 @@ def full():
         os.rmdir(disk)
 
 
-PARTS = [settings, messages, trouble, private, encrypted, limits, marks, full, kills, members]
+PARTS = [settings, messages, versions, trouble, private, encrypted, limits, marks, full, kills, members]
 
 if __name__ == "__main__":
     wanted = [f for f in PARTS if f.__name__ in sys.argv[1:]] or PARTS

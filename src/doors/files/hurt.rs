@@ -1,6 +1,6 @@
 //! Files with damaged content: has it mended (replication/files/mend.rs), and tells which files nobody has whole. Those have to be stored
 //! again, or taken from a backup.
-use super::{Card, Files, OBJECTS, PARTS, UPLOADS};
+use super::{Card, Files, OBJECTS, PARTS, UPLOADS, VERSIONS};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -10,8 +10,6 @@ use crate::types::bson::*;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-/// Old versions of files, whose documents are cards too.
-const VERSIONS: &str = "versions";
 /// The log names so many files at a time, and counts the others.
 const NAMED: usize = 50;
 

@@ -1,12 +1,12 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
-use super::copy::source;
+use super::copy::{copied, source};
 use super::dates::iso;
 use super::no::{No, invalid, no, no_bucket};
 use super::objects::{MOST, card_of, replace, store};
 use super::sign::escape;
 use super::whole::{known, whole};
 use super::xml::{all, body, malformed, page, put, text};
-use super::{Call, host, plain};
+use super::{Call, host, plain, versions};
 use crate::base::clock::now_ms;
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::{hex, md5};
@@ -65,7 +65,7 @@ pub fn begin(c: &mut Call) -> Result<Answer, No> {
             Some((&n[..], full))
         }
     };
-    let id = c.files.begin_upload(&card_of(c), sum)?;
+    let id = c.files.begin_upload(&card_of(c)?, sum)?;
     let mut o = String::new();
     put(&mut o, "Bucket", &c.bucket);
     put(&mut o, "Key", &c.key);
@@ -115,7 +115,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
     let (id, n) = (id_of(c)?, number(c)?);
     c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
     let mut tries = 0;
-    let (pieces, sum, size) = loop {
+    let (pieces, sum, size, more) = loop {
         let card = source(c)?;
         let (a, b) = range(c.r.header("x-amz-copy-source-range"), card.size)?;
         if b - a > MOST {
@@ -126,7 +126,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
             Err(e) if e.code == NO_MATCHING_DOCUMENT && tries < 5 => tries += 1,
             r => {
                 let (pieces, sum) = r?;
-                break (pieces, sum, b - a);
+                break (pieces, sum, b - a, copied(c, &card));
             }
         }
     };
@@ -138,7 +138,9 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
     let mut o = String::new();
     put(&mut o, "LastModified", &iso(part.at));
     put(&mut o, "ETag", &format!("\"{}\"", part.etag));
-    Ok(page("CopyPartResult", &o))
+    let mut a = page("CopyPartResult", &o);
+    a.more = more;
+    Ok(a)
 }
 // ---- the end ----
 
@@ -228,6 +230,12 @@ pub fn finish(c: &mut Call) -> Result<Answer, No> {
             return Ok(finished(c, &card));
         }
     }
+    // The same, but the file has been replaced since, and is an old version now: it must not be made of the same parts once more.
+    let all: Vec<_> = parts.iter().flat_map(|p| p.pieces.clone()).collect();
+    if let Some(card) = c.files.version_of(&c.bucket, &c.key, &all)? {
+        c.files.end_upload(&c.bucket, &c.key, &id, &parts)?;
+        return Ok(finished(c, &card));
+    }
     let mine = mine?;
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     if !c.files.has_all(&mine) {
@@ -236,8 +244,11 @@ pub fn finish(c: &mut Call) -> Result<Answer, No> {
     let card = made(c, &up, &mine, etag)?;
     replace(c, &card)?;
     // The file is there. If this can't be done now, it is when the upload is given up.
+    let version = versions::made(&c.files);
     let _ = c.files.end_upload(&c.bucket, &c.key, &id, &parts);
-    Ok(finished(c, &card))
+    let mut a = finished(c, &card);
+    a.more.push_str(&version);
+    Ok(a)
 }
 fn finished(c: &Call, card: &Card) -> Answer {
     let mut o = String::new();
@@ -249,7 +260,11 @@ fn finished(c: &Call, card: &Card) -> Answer {
         put(&mut o, &format!("Checksum{}", k.to_ascii_uppercase()), v);
         put(&mut o, "ChecksumType", type_of(!v.contains('-')));
     }
-    page("CompleteMultipartUploadResult", &o)
+    let mut a = page("CompleteMultipartUploadResult", &o);
+    if card.order > 0 {
+        a.more = format!("x-amz-version-id: {}\r\n", card.version_id());
+    }
+    a
 }
 /// DELETE ?uploadId
 pub fn abort(c: &mut Call) -> Result<Answer, No> {
