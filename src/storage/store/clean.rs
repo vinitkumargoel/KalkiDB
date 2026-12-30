@@ -212,6 +212,13 @@ impl Db {
     /// much, or to anything when the disk fills up: it has to start over then.
     pub(super) fn uncopied(&self, oplog: u64) -> u64 {
         let least = oplog.saturating_sub(FOR_COPIES);
+        match self.wanted(least) {
+            Some(q) if q <= oplog && !self.log.tight_for(4 * crate::storage::log::SEG) => q.saturating_sub(1).max(least),
+            _ => u64::MAX,
+        }
+    }
+    /// The oldest segment that another member still has to read, not looking further back than `least`.
+    fn wanted(&self, least: u64) -> Option<u64> {
         let copies = {
             let mut all = self.copying.lock().unwrap();
             all.retain(|_, c| c.1.elapsed() < SILENT);
@@ -220,10 +227,17 @@ impl Db {
         // for one that is too far back already nothing need be kept any more
         let bottom = self.log.bottom().0.max(least);
         let away = self.away.lock().unwrap().iter().map(|&ts| self.log.seek(ts).0).filter(|&q| q >= bottom).min();
-        match copies.into_iter().chain(away).min() {
-            Some(q) if q <= oplog && !self.log.tight_for(4 * crate::storage::log::SEG) => q.saturating_sub(1).max(least),
-            _ => u64::MAX,
-        }
+        copies.into_iter().chain(away).min()
+    }
+    /// Up to which segment the oplog may go when the disk is nearly full and nothing older is left to clean: an eighth of it stays, and
+    /// what other members have yet to read, what may be rolled back, and what is kept for its age.
+    fn at_worst(&self, newest: u64, kept: u64) -> u64 {
+        // (it may be meant to be larger than the disk is)
+        let there = self.log.segs.iter().filter(|s| s.seq.load(Relaxed) != 0).count() as u64;
+        let few = ((self.oplog.load(Relaxed) / crate::storage::log::SEG).min(there) / 8).max(2);
+        let sure = self.log.seek(self.settled_to()).0;
+        let wanted = self.wanted(kept).unwrap_or(u64::MAX);
+        newest.saturating_sub(few).min(sure.min(wanted).saturating_sub(1)).min(self.recent()).max(kept)
     }
     /// Where the logs of the other members end, as far as is known. Those that are down or behind will want what follows.
     pub fn wait_for(&self, ends: Vec<u64>) {
@@ -272,6 +286,11 @@ impl Db {
                 oldest = (q, i);
             }
         }
+        let in_use = |i: usize| {
+            let s = &self.log.segs[i];
+            let markers = if i == oldest.1 { 0 } else { (s.tomb.load(Relaxed) as u64).min(needed) };
+            (s.live.load(Relaxed) as f64 + markers as f64) / s.used.load(Relaxed) as f64
+        };
         for (i, s) in self.log.segs.iter().enumerate() {
             if s.seq.load(Acquire) == 0 || s.seq.load(Relaxed) >= begun || s.seq.load(Relaxed) > kept || held.contains(&i) {
                 continue;
@@ -281,12 +300,16 @@ impl Db {
                 Some(false) => continue,
                 None => {}
             }
-            let u = s.used.load(Relaxed) as f64;
-            let keep = s.live.load(Relaxed) as f64 + if i == oldest.1 { 0.0 } else { (s.tomb.load(Relaxed) as u64).min(needed) as f64 };
-            let f = keep / u;
+            let f = in_use(i);
             if best.is_none_or(|b| f < b.0) {
                 best = Some((f, i));
             }
+        }
+        if self.log.replicated() && best.is_none_or(|b| b.0 >= 0.9) && self.log.tight_for(4 * crate::storage::log::SEG) {
+            // what was deleted is still in the oplog: its oldest part goes, one segment at a time, until there is room again
+            let most = self.at_worst(begun, kept);
+            let some = self.log.segs.iter().enumerate().map(|(i, s)| (s.seq.load(Acquire), i)).filter(|x| x.0 > kept && x.0 <= most && !held.contains(&x.1));
+            return some.filter(|x| self.healed(x.1) != Some(false) && in_use(x.1) < 0.9).min().map(|x| x.1);
         }
         let dead = used.saturating_sub(live);
         // entirely dead segments go at once; the rest only when it is worth the copying, or the disk is filling up

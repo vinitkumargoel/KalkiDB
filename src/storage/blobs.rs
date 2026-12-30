@@ -15,6 +15,7 @@ mod open;
 mod read;
 mod repair;
 mod spots;
+mod sound;
 mod volume;
 mod walk;
 mod write;
@@ -25,6 +26,7 @@ pub use check::Hurt;
 pub use clean::Kept;
 pub use read::Reader;
 pub use repair::repair;
+pub use sound::{FRONT, renamed, sound};
 pub use volume::{PIECE, SIZE};
 pub use write::Writer;
 

@@ -137,7 +137,13 @@ def damage(place, moment):
     """A backup that lacks something restores nothing, unless it is asked to do so all the same."""
     before, files = moment
     pieces = sorted(glob.glob(f"{place}/volumes/*/*"))
-    big = max(pieces, key=os.path.getsize)
+    # (not every piece holds something of a file that is there at this moment)
+    for big in sorted(pieces, key=os.path.getsize, reverse=True):
+        os.rename(big, f"{place}/away")
+        code, said = restore(tempfile.mkdtemp(), "--from", place, "--before", before)
+        os.rename(f"{place}/away", big)
+        if code == 1:
+            break
     for harm in ("changed", "gone"):
         with open(big, "rb") as f:
             good = f.read()

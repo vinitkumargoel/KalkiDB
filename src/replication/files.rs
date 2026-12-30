@@ -512,6 +512,13 @@ impl Read for Far {
         self.buf.read(b)
     }
 }
+/// Does this member still lack content that its cards name, or not know that yet?
+pub fn lacks(srv: &Server) -> bool {
+    srv.repl.as_ref().filter(|r| r.several()).is_some_and(|r| {
+        let l = r.files.lacks.lock().unwrap();
+        !l.looked || l.going + l.now.len() + l.later.len() > 0
+    })
+}
 /// The member that takes writes, if this one doesn't. An empty name: nobody knows of one.
 pub fn elsewhere(srv: &Server) -> Option<String> {
     let r = srv.repl.as_ref().filter(|r| !r.primary())?;

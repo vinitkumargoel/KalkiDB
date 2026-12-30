@@ -46,7 +46,8 @@ fn cut_anywhere() {
         // the file ends there, or what comes next never got to the disk, or is something else
         let more = whole.len() - cut;
         for tail in [vec![], vec![0; more], vec![0xA5; more]] {
-            with(&path, "cut-to", &[&whole[..cut], &tail].concat(), |d, _| {
+            let now = [&whole[..cut], &tail].concat();
+            with(&path, "cut-to", &now, |d, _| {
                 if cut == 0 && tail.first() == Some(&0xA5) {
                     return; // no header at all is damage
                 }
@@ -56,7 +57,8 @@ fn cut_anywhere() {
                         let need = at.start + HEAD + content.len();
                         if at.end <= cut {
                             assert_eq!(all(b, id), *content, "cut at {cut}");
-                        } else if cut < need && !(tail.is_empty() && cut >= need) {
+                        } else if now.get(at.start..need) != Some(&whole[at.start..need]) {
+                            // (what is cut off may happen to be what has come in its place)
                             assert!(b.len(id).is_none(), "cut at {cut}, but there is {at:?}");
                         }
                     }
