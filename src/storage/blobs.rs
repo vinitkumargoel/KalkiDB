@@ -12,6 +12,7 @@ mod check;
 mod clean;
 mod open;
 mod read;
+mod sound;
 mod volume;
 mod write;
 #[cfg(test)]
@@ -20,6 +21,7 @@ mod tests;
 pub use check::Hurt;
 pub use clean::Kept;
 pub use read::Reader;
+pub use sound::{FRONT, renamed, sound};
 pub use volume::{PIECE, SIZE};
 pub use write::Writer;
 
