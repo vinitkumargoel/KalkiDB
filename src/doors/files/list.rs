@@ -1,5 +1,6 @@
 //! Lists of buckets and of files, for the S3 door and the dashboard, and deleting a bucket, which has to know that no file is in it.
-use super::{BUCKETS, Card, Files, OBJECTS, PARTS, UPLOADS};
+use super::uploads::From;
+use super::{BUCKETS, Card, Files, OBJECTS};
 use crate::base::err::*;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -190,21 +191,22 @@ impl Files {
     }
     /// Deletes a bucket, and what was begun to be uploaded into it. False: there are files in it, and it stays.
     pub fn remove_bucket(&mut self, name: &str) -> Res<bool> {
-        let _alone = gate(name).write().unwrap_or_else(|e| e.into_inner());
+        let alone = gate(name).write().unwrap_or_else(|e| e.into_inner());
         let in_it = doc(|o| o.str("b", name));
         if self.find_one(OBJECTS, &in_it)?.is_some() {
             return Ok(false);
         }
-        // (the content of the parts is swept, as nothing names it any more)
-        while let Some(u) = self.find_one(UPLOADS, &in_it)? {
-            let Some(id) = get(&u, b"_id") else { break };
-            self.delete(PARTS, &doc(|o| o.raw(id.t, b"u", id.v)), 0)?;
-            self.delete(UPLOADS, &doc(|o| o.raw(id.t, b"_id", id.v)), 1)?;
-        }
+        let begun = self.uploads(name, &From::Key(String::new()), usize::MAX >> 33)?;
         self.delete(BUCKETS, &doc(|o| o.str("_id", name)), 1)?;
+        // (not before: whoever ends an upload holds it, and waits for the gate. What is left if this fails is given up in time)
+        drop(alone);
+        for u in begun {
+            self.abort_upload(name, &u.card.key, &u.id)?;
+        }
         Ok(true)
     }
-    fn delete(&mut self, coll: &str, filter: &[u8], limit: i32) -> Res<()> {
+    /// Deletes documents that fit: all of them with a limit of 0.
+    pub(super) fn delete(&mut self, coll: &str, filter: &[u8], limit: i32) -> Res<()> {
         let one = doc(|o| {
             o.doc("q", filter);
             o.i32("limit", limit);

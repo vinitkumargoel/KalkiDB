@@ -13,6 +13,7 @@ mod no;
 mod objects;
 mod sign;
 mod uploads;
+mod whole;
 mod xml;
 
 pub use buckets::is_name;
