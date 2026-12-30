@@ -11,7 +11,7 @@ KalkiDB was faster in 20 of 21 operations and as fast in the other.
 
 ## New differences
 
-`python3 repro.py` shows each with both answers, `python3 repro.py 3` only the third. Causes were found by reading and are not tried out.
+**All of these are fixed since**; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before. `python3 repro.py` shows each with both answers, `python3 repro.py 3` only the third. Causes were found by reading and are not tried out.
 
 | | What | MongoDB | KalkiDB | Effect |
 | --- | --- | --- | --- | --- |

@@ -3,7 +3,9 @@
 Requests for ads are matched against thousands of targeting rules, bidders hold an auction, budgets and frequency caps are counted while many clients fight for them, late sales are attributed
 to earlier clicks and views, events come in as mixed bulk writes, and campaign reports run beside it all. The same code runs on KalkiDB and on MongoDB, each a replica set of one member.
 
-Run on 30 December 2026 with commit `6b9da90` (0.1.71, an ordinary release build), MongoDB 9.0.9, driver `mongodb` 8, on one machine with 4 cores. Nothing of KalkiDB was changed.
+Run on 30 December 2026 with commit `6b9da90` (0.1.71, an ordinary release build), MongoDB 9.0.9, driver `mongodb` 8, on one machine with 4 cores. The numbers are those of that commit.
+
+**All of these are fixed since** except 11 and 14, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 ## What was found
 

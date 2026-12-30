@@ -25,6 +25,9 @@ python3 repro.py                   # each finding below, as small as it gets; or
 
 ## What was found on 30 December 2026
 
+**All of these are fixed since** except the `$merge` that meets a duplicate, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains;
+`tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
+
 KalkiDB at `6b9da90`, ordinary release build, and MongoDB 9.0.9. **No wrong answer and no lost write was found.** What was found are reports that read far more than they have to. The times are those of
 `repro.py`, with 100,000 sales. The causes come from reading the code; no fix was tried.
 

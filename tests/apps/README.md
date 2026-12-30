@@ -20,6 +20,20 @@ fields that an upsert takes from its filter in random order, and either server m
 [`insurance`](insurance/README.md) is an insurance company with policies in two times, claims and reinsurance. It found updates that store another of two equal values, and has a benchmark.
 [`rocketchat`](rocketchat/README.md) runs Rocket.Chat's own test suites on both, a large workspace, an upgrade and a crash, and shows two bugs in the choice of indexes.
 [`ad-bidding`](ad-bidding/README.md) is an ad bidding platform: auctions, budgets and caps that many clients fight for, late sales, and a benchmark. It found a delete in `bulkWrite` that takes the wrong document.
+[`airline`](airline/README.md) sells seats in 18 time zones. It found wrong times around the last clock change of a zone.
+[`cms`](cms/README.md) is a content management system in which editors make their own fields. It found numbers that a partial index hid.
+[`electricity`](electricity/README.md) reads meters and writes bills. It found the same wrong times, and values that `distinct` made up.
+[`food-ordering`](food-ordering/README.md) speaks to the database in nine languages, by all official drivers.
+[`food-trace`](food-trace/README.md) follows food from farm to shop in a graph with cycles. It found fields that changed their place.
+[`login-platform`](login-platform/README.md) has accounts, groups and database users with random rights. It found rights that were asked for in the wrong place.
+[`mail`](mail/README.md) is an email service. It found searches that read the whole mailbox.
+[`multiplayer-game`](multiplayer-game/README.md) keeps inventories, trades and seasons. It found documents that an index refused, and reports that slowed each other down.
+[`rentals`](rentals/README.md) is a marketplace for holiday homes, searched by map, date and words. It found `$geoNear` on views, which was left out without a word.
+[`sharded-crm`](sharded-crm/README.md) is a sales tool on a cluster with zones in three regions. It found zones that a new shard key took away.
+[`video-streaming`](video-streaming/README.md) uploads, streams and recommends. It found readers of a capped log that ended too soon.
+[`warehouse`](warehouse/README.md) loads a star schema day by day and reports on it. It found filters that did not reach an index.
+
+What these found in December 2026 is fixed, apart from what [limits.md](../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) lists. `tests/harness/cases/found_round_two.py` has a case for each cause.
 
 [`appsmith`](appsmith/README.md) runs Appsmith, a large Java product, and its test suites on both, with benchmarks. It found that regular expressions on an indexed field read every document.
 

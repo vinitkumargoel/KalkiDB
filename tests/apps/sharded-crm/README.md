@@ -18,7 +18,9 @@ Everything starts servers of its own, in `/tmp/crm-...`, and takes them away. Mo
 
 ## What was found on 30 December 2026
 
-KalkiDB at `6b9da90` and MongoDB 9.0.9, each shard with one member unless said otherwise. Nothing is fixed yet. The names are those of `repro.py`.
+KalkiDB at `6b9da90` and MongoDB 9.0.9, each shard with one member unless said otherwise. The names are those of `repro.py`.
+
+**All of these are fixed since** except sharded time series and `presetReshardedChunks`, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 ### Serious
 

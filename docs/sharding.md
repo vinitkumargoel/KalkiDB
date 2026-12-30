@@ -72,6 +72,9 @@ What was decided about whole collections (a new shard key, a new name, a drop) i
 shard. If a shard can't be reached for that, whoever is primary goes on trying. Nothing else changes the collection before it is done, as that shard still
 has the old one under the name.
 
+A new sharded collection begins with a chunk for each of its **zones**, on a shard of that zone. `reshardCollection` for a collection with zones wants the `zones` for the new key, as in MongoDB,
+and a refused one leaves nothing behind. The last index that a shard key needs can't be dropped or hidden.
+
 The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed, brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.
 
@@ -108,6 +111,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - `configureQueryAnalyzer` is refused: no samples of queries are kept, so that they cost nothing. `analyzeShardKey` judges a key by the documents, and says
   nothing about reads and writes.
 - `defragmentCollection` in `configureCollectionBalancing` is refused: chunks cost nothing here, so there is nothing to gain.
+- A time series can't be sharded, and `reshardCollection` doesn't know `presetReshardedChunks`.
 - Unknown options of sharding commands are refused. MongoDB ignores some of them.
 - Commands about one replica set (`replSetGetStatus`, `fsync`, `createBackup`, `compact`, `profile`) are refused at a router: send them to the shard.
 - The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.

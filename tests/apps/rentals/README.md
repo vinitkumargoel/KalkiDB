@@ -6,7 +6,7 @@ Prices follow rules for each night, payouts are in eight currencies, reviews in 
 
 ## What was found
 
-`node repro.js` shows each with both answers. Nothing here is fixed yet. None of it loses data that was stored or breaks a booking.
+`node repro.js` shows each with both answers. **All of these are fixed since** except 7, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before. None of it loses data that was stored or breaks a booking.
 
 | | What | MongoDB | KalkiDB | |
 | --- | --- | --- | --- | --- |

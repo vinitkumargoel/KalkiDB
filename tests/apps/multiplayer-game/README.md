@@ -8,7 +8,7 @@ Run on 30 December 2026: KalkiDB `6b9da90`, ordinary release build, MongoDB 9.0.
 
 ## What was found
 
-`node repro.mjs` shows each one. Nothing is fixed yet. No item was ever doubled, no gold or confirmed save was lost.
+`node repro.mjs` shows each one. **All of these are fixed since**; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before. No item was ever doubled, no gold or confirmed save was lost.
 
 | | What | MongoDB | KalkiDB |
 | --- | --- | --- | --- |

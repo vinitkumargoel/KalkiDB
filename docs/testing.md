@@ -32,6 +32,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/apps/ticketing/` | a ticket sale by many processes on both, while connections are cut and servers killed ([how, and what it found](../tests/apps/ticketing/README.md)) |
 | `tests/apps/warehouse/` | an analytics warehouse on both: daily loads, random reports and loads, many analysts at once, and a benchmark ([how, and what it found](../tests/apps/warehouse/README.md)) |
 | `tests/apps/workflow/` | a workflow engine on both, whose workers, servers and network are broken at random; every step is checked afterwards ([how, and what it found](../tests/apps/workflow/README.md)) |
+| the other folders in `tests/apps/` | [some twenty applications](../tests/apps/README.md) of our own that run on both. What they found has cases in `tests/harness/cases/found_*.py` |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |
 | `tests/mongotests/run.py` | runs MongoDB's own server tests, the "jstests", on both and lists those that only MongoDB passes ([how](../tests/mongotests/README.md)) |
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |

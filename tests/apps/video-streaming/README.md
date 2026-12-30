@@ -26,6 +26,8 @@ python3 repro.py              # each difference below, as small as it gets; or r
 
 The numbers are those of `repro.py`. Nothing here loses a confirmed write. 1 to 4 and 8 matter most.
 
+**All of these are fixed since** except 12 and 13, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
+
 ### Tailing readers and capped collections
 
 - **1, 2. A tailable cursor with read concern `majority` or `snapshot` is closed as soon as it has caught up**, without an error. The reader never sees another document. If `majority` is the server's default

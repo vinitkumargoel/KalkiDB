@@ -25,7 +25,7 @@ python3 repro.py                    # each difference below, alone; python3 repr
 
 ## What was found on 30 December 2026
 
-KalkiDB at commit `6b9da90`, an ordinary release build, against MongoDB 9.0.9. Nothing was changed in KalkiDB: all of these are open.
+KalkiDB at commit `6b9da90`, an ordinary release build, against MongoDB 9.0.9. **All of these are fixed since** except 10, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 | | What | How bad |
 | --- | --- | --- |

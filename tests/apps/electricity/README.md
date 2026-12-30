@@ -22,6 +22,8 @@ python3 bench.py ../../../target/release/kalkidb       # starts its own, one at 
 
 ## Bugs in KalkiDB
 
+**All of these are fixed since**; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
+
 None loses or changes stored data. 1 and 2 give a wrong answer without an error, 3 either that or a reply that can't be read. All are new.
 
 **1. The day on which a country ends summer time for good begins an hour late.** Midnight of 30 October 2022 in Mexico City was 05:00 UTC. `$dateTrunc` by day says 06:00, for the

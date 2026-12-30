@@ -149,8 +149,7 @@ Setups that rely on these have to say so. [security.md](security.md) has the who
 - **AI agents** need a key in a header (no OAuth yet), and can't use sharded clusters. [mcp.md](mcp.md) has the rest.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.
-- **Names of collections:** a user who may list databases or collections, but not read them, can also use `$listCatalog` and `$listClusterCatalog`, for which MongoDB
-  asks for more rights. They show names and options, never documents.
+- **No encrypted collections (Queryable Encryption).** `createEncryptedCollection` is refused with code 6346402. The older field level encryption works: the driver does it, and the server only checks a schema's `encrypt`.
 - **An index can serve a query that leaves out its first field.** With an index on `{status: 1, day: 1}` and a filter on `day` alone, MongoDB reads
   the whole collection. KalkiDB looks up the day under each status when there are few of them: at most one for every 1,024 documents, and never more
   than 1,000. `explain` then shows an `IXSCAN` with `[MinKey, MaxKey]` for `status` and the bounds of `day`, and without a sort the documents come in the
@@ -163,3 +162,19 @@ Setups that rely on these have to say so. [security.md](security.md) has the who
   serve, with the plan each gets now. `$queryStats` counts a sample of one query in a hundred, up to the first batch of each.
 - **Won't be added:** FIPS mode, version 1 certificates, `tlsCertificateSelector`, and the parts of `serverStatus` that describe
   MongoDB's own storage engine and locks. What is logged is [not the same](logs.md).
+
+## Answers that differ on purpose, or hardly ever
+
+What the applications in [`tests/apps`](../tests/apps/README.md) met and what stays as it is.
+
+- **A window over months** that ends on the last day of a shorter month has all documents of that day. MongoDB leaves it empty for the later of two such days, as 30 and 31 January with `range: [0, 1]`.
+- **`$rank` before a `$sort` by more fields** gives equal values equal ranks. MongoDB puts the two sorts together and gives them different ones.
+- **`findAndModify` whose positional projection fails** (`fields: {"list.$": 1}`) changes nothing. MongoDB answers with the error and has changed the document all the same.
+- **`$merge` that meets a duplicate key** has written what came before it, on both. When the duplicate is in the first batch, MongoDB stops there; KalkiDB carries out the rest of the documents it had already read.
+- **An update that gives `_id` another type of number**, such as 0.0 for 0, is told in change streams with the new `_id` as `documentKey`, not with the old one.
+- **Outlines with several corners at a pole** are stored and found. MongoDB refuses some of them under a 2dsphere index with code 510.
+- **A `$match` on a computed field behind a `$lookup`** leaves the order of fields as the pipeline says. MongoDB computes that field first, and puts it in front.
+- **A tailable `find` with `batchSize: 0`** on an empty capped collection leaves the cursor open, where MongoDB gives a finished one. `find` doesn't know `$_requestResumeToken`.
+- **`$graphLookup` and `$lookup` with exactly 1,000 stages** of their own work. MongoDB adds one of its own and refuses them.
+- **Through a router**, `createIndexes` has no `raw` and `commitQuorum` in its answer, `count` no `shards`, and an error in a transaction no `recoveryToken`. A `txnNumber` that is too old is an error of the command (225), not of each write.
+- **The words of some errors** differ. Codes are the same but for a few that come from inside MongoDB.

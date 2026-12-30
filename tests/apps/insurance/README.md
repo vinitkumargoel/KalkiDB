@@ -24,6 +24,8 @@ node run.js 1 1500; node fill.js 60; node lookups.js                 # number 5
 
 KalkiDB at `6b9da90` (ordinary release build), MongoDB 9.0.9, Node.js driver 8.0.0.
 
+**All of these are fixed since** except 2, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
+
 ### 1. Updates with a pipeline can store the other one of two equal values
 
 `{$set: {reserve: {$max: [0, "$zero"]}}}` on `zero: 0.00` stores the number `0` in MongoDB and the decimal `0.00` in KalkiDB. It happens with `$max`, `$min`, `$setUnion`, `$setIntersection` and `$sum` when a constant stands

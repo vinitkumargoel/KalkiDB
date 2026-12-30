@@ -5,7 +5,9 @@ sessions, refresh tokens that work once and end their whole family when used twi
 history, rotating signing keys, and names that are unique whatever their capitals. Around it: database users with random custom roles, SCRAM and
 certificate sign-in, and field encryption in the driver. All accounts are made up.
 
-Run on 30 December 2026 with KalkiDB `6b9da90` (ordinary release build), MongoDB 9.0.9 and the Node.js driver 8.0.0. Nothing is fixed here.
+Run on 30 December 2026 with KalkiDB `6b9da90` (ordinary release build), MongoDB 9.0.9 and the Node.js driver 8.0.0.
+
+**All of these are fixed since** except 5, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 ## Found: differences that are not known from the first round
 

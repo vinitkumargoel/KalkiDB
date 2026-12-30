@@ -8,7 +8,9 @@ neither knows which server it talks to.
 Run on 30 December 2026: KalkiDB at `6b9da90` (0.1.71, ordinary release build), MongoDB 9.0.9, Node.js driver 8.0.0, 4 cores and 16 GB.
 
 **Result: no wrong answer to a mail operation, no lost or repeated message, no broken rule.** Found were one report that gets slower when several run at once, queries that read far too much, two kinds of
-text search that are refused, and small differences in regular expressions. Nothing is fixed here.
+text search that are refused, and small differences in regular expressions.
+
+**All of these are fixed since**; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 ## What was found
 

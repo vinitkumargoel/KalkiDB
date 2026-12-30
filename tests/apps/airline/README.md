@@ -22,7 +22,7 @@ Each starts servers of its own on free ports and removes them. `run.py` and `fuz
 
 ## What was found
 
-No seat was sold twice, and no booking, mile or change event was lost, on either server. These differ and are not in the documentation or in the reports of the other applications:
+No seat was sold twice, and no booking, mile or change event was lost, on either server. These differed. **All of these are fixed since** except 6, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 | | What | MongoDB | KalkiDB |
 | --- | --- | --- | --- |

@@ -9,6 +9,8 @@ It is also a client of its customers' own databases, with a MongoDB connector of
 
 ## New finding
 
+**All of these are fixed since**; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
+
 **1. A regular expression on an indexed field reads every document, where MongoDB tests it on the keys.** The answers are right, only slow. [`repro/index_regex.py`](repro/index_regex.py) shows it; it ends with 1 while the fault is there.
 
 | 20,000 documents of 5 KB with 40 fields, 20 match `/.*App 0007.*/i` on `name` | Documents read, MongoDB | KalkiDB | ms, MongoDB | KalkiDB |

@@ -39,7 +39,7 @@ M='mongodb://127.0.0.1:27301/?replicaSet=food' K='mongodb://127.0.0.1:27201/?rep
 
 ## What was found on 30 December 2026
 
-Commit `6b9da90` against MongoDB 9.0.9. Nothing was fixed here. 1 and 2 matter; 3 is small.
+Commit `6b9da90` against MongoDB 9.0.9. 1 and 2 matter; 3 is small. **All of these are fixed since** except a few of the small ones, which [limits.md](../../../docs/limits.md#answers-that-differ-on-purpose-or-hardly-ever) explains; `tests/harness/cases/found_round_two.py` keeps them so. The numbers and causes below are from before.
 
 ### 1. Through a router, a refused statement does not end the transaction (serious, open)
 
