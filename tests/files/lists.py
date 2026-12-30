@@ -1,5 +1,5 @@
 """Lists of files, buckets with their settings, and CORS. Run: python3 tests/files/lists.py [--many files]"""
-import concurrent.futures as cf, datetime, http.client, random, sys, time
+import concurrent.futures as cf, datetime, http.client, random, sys, time, urllib.request
 import bson, pymongo
 from botocore.exceptions import ClientError
 from server import Server
@@ -246,17 +246,18 @@ def many(s, s3, n):
 
     def took(what, count, **q):
         t = []
+        link = s3.generate_presigned_url("list_objects_v2", Params={"Bucket": "many", **q})
         for _ in range(10):
             start = time.perf_counter()
-            r = s3.list_objects_v2(Bucket="many", **q)
+            r = urllib.request.urlopen(link).read()
             t.append(time.perf_counter() - start)
-            assert r["KeyCount"] == count, r["KeyCount"]
+            assert f"<KeyCount>{count}</KeyCount>".encode() in r, r[:500]
         print(f"{what}: {sorted(t)[5] * 1000:.1f} ms")
         return sorted(t)[5]
 
-    # (most of it is boto3, which reads the XML)
     a = took("a page of 1000", 1000, StartAfter="5/")
     b = took("10 groups", 10, Delimiter="/")
+    # (far more than it takes, for slow machines)
     assert a < 0.5 and b < 0.1
 
 

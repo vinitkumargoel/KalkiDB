@@ -1,8 +1,8 @@
 //! What programs in web pages of other addresses may do. A browser lets such a page have an answer only if a rule of the bucket names the
 //! page's address. This is no lock: whoever has a key or a link needs no browser. It keeps pages from using what a visitor could reach.
 use super::no::{No, no, no_bucket};
-use super::xml::{all, page, put as element, unescaped};
-use super::{Call, buckets, plain, unescape};
+use super::xml::{all, body, malformed, page, put as element, unescaped};
+use super::{Call, plain, unescape};
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
 use crate::doors::web_server::{Answer, Request};
@@ -12,6 +12,8 @@ use std::sync::Arc;
 const METHODS: [&str; 5] = ["GET", "PUT", "POST", "DELETE", "HEAD"];
 /// The most rules of a bucket, as in S3.
 const MOST: usize = 100;
+/// The longest text of them, as in S3.
+const LONGEST: usize = 64 << 10;
 /// The field in the document of the bucket.
 const CORS: &str = "cors";
 
@@ -75,21 +77,28 @@ impl Rule {
     }
     fn read(d: &[u8]) -> Rule {
         let list = |k: &str| get(d, k.as_bytes()).iter().flat_map(|l| l.items()).filter_map(|e| e.as_str().map(String::from)).collect();
-        Rule { id: opt_str(d, "id").unwrap_or("").into(), origins: list("origins"), methods: list("methods"), headers: list("headers"), shown: list("shown"), age: get(d, b"age").and_then(|a| a.as_i64()).map(|a| a as i32) }
+        Rule {
+            id: opt_str(d, "id").unwrap_or("").into(),
+            origins: list("origins"),
+            methods: list("methods"),
+            headers: list("headers"),
+            shown: list("shown"),
+            age: get(d, b"age").and_then(|a| a.as_i64()).map(|a| a as i32),
+        }
     }
     /// Reads what a program sends.
     fn sent(xml: &str) -> Result<Rule, No> {
-        let list = |name: &str| all(xml, name).into_iter().map(|t| unescaped(t).trim().to_string()).collect::<Vec<_>>();
+        let list = |name: &str| all(xml, name).into_iter().map(|t| Some(unescaped(t)?.trim().to_string())).collect::<Option<Vec<_>>>().ok_or_else(malformed);
         let r = Rule {
-            id: list("ID").pop().unwrap_or_default(),
-            origins: list("AllowedOrigin"),
-            methods: list("AllowedMethod"),
-            headers: list("AllowedHeader"),
-            shown: list("ExposeHeader"),
-            age: list("MaxAgeSeconds").pop().map(|a| a.parse().ok().filter(|a| *a >= 0).ok_or_else(|| malformed("MaxAgeSeconds is no number of seconds."))).transpose()?,
+            id: list("ID")?.pop().unwrap_or_default(),
+            origins: list("AllowedOrigin")?,
+            methods: list("AllowedMethod")?,
+            headers: list("AllowedHeader")?,
+            shown: list("ExposeHeader")?,
+            age: list("MaxAgeSeconds")?.pop().map(|a| a.parse().ok().filter(|a| *a >= 0).ok_or_else(|| refused("MaxAgeSeconds is no number of seconds.".into()))).transpose()?,
         };
         if r.origins.is_empty() || r.methods.is_empty() {
-            return Err(malformed("Each rule needs an AllowedOrigin and an AllowedMethod."));
+            return Err(no("400 Bad Request", "MalformedXML", "Each rule needs an AllowedOrigin and an AllowedMethod."));
         }
         if let Some(m) = r.methods.iter().find(|m| !METHODS.contains(&&m[..])) {
             return Err(refused(format!("The method {m} is not possible: only GET, PUT, POST, DELETE and HEAD are.")));
@@ -104,9 +113,6 @@ impl Rule {
         Ok(r)
     }
 }
-fn malformed(why: &str) -> No {
-    no("400 Bad Request", "MalformedXML", why)
-}
 fn refused(why: String) -> No {
     no("400 Bad Request", "InvalidRequest", why)
 }
@@ -117,7 +123,7 @@ fn rules(bucket: &[u8]) -> Vec<Rule> {
 
 /// GET ?cors
 pub fn get_rules(c: &mut Call) -> Result<Answer, No> {
-    buckets::rest(c)?;
+    body(c)?;
     let all = rules(&c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?);
     if all.is_empty() {
         return Err(no("404 Not Found", "NoSuchCORSConfiguration", "This bucket has no rules for pages of other addresses."));
@@ -140,17 +146,20 @@ pub fn get_rules(c: &mut Call) -> Result<Answer, No> {
 }
 /// PUT ?cors
 pub fn put(c: &mut Call) -> Result<Answer, No> {
-    let body = buckets::rest(c)?;
-    let new = all(&body, "CORSRule").into_iter().map(Rule::sent).collect::<Result<Vec<_>, _>>()?;
+    let sent = body(c)?;
+    if sent.len() > LONGEST {
+        return Err(no("400 Bad Request", "MaxMessageLengthExceeded", "The rules can have 64 KB."));
+    }
+    let new = all(&sent, "CORSRule").into_iter().map(Rule::sent).collect::<Result<Vec<_>, _>>()?;
     if new.is_empty() || new.len() > MOST {
-        return Err(malformed("There have to be 1 to 100 rules."));
+        return Err(no("400 Bad Request", "MalformedXML", "There have to be 1 to 100 rules."));
     }
     set(c, Some(V::array(new.iter().map(|r| V::own(DOC, r.write())))))?;
     Ok(plain("200 OK", String::new()))
 }
 /// DELETE ?cors
 pub fn remove(c: &mut Call) -> Result<Answer, No> {
-    buckets::rest(c)?;
+    body(c)?;
     set(c, None)?;
     Ok(plain("204 No Content", String::new()))
 }

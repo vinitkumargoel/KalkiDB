@@ -1,12 +1,12 @@
 //! Lists of files, a page at a time.
+use super::dates::iso;
 use super::no::{No, invalid, no_bucket};
 use super::sign::{escape, sha};
-use super::xml::{page, put};
+use super::xml::{body, page, put};
 use super::{Call, buckets};
 use crate::base::base64::{put_base64, read_base64};
 use crate::doors::files::{Listing, Wanted};
 use crate::doors::web_server::Answer;
-use crate::types::date_format::iso;
 
 /// The most files and groups in one page.
 const MOST: usize = 1000;
@@ -32,10 +32,6 @@ pub fn untoken(of: &str, token: &str) -> Result<String, No> {
     let mut o = vec![];
     let text = read_base64(token.as_bytes(), true, &mut o).ok().and_then(|_| String::from_utf8(o).ok());
     text.as_deref().and_then(|t| t.split_at_checked(8)).filter(|(c, last)| *c == check(of, last)).map(|(_, last)| last.into()).ok_or_else(|| invalid("The continuation token is not one of this list."))
-}
-/// A time as XML has it.
-pub fn time(ms: i64) -> String {
-    iso(ms, "Z").unwrap_or_default()
 }
 /// The three kinds of list.
 #[derive(Clone, Copy, PartialEq)]
@@ -114,7 +110,7 @@ fn list(c: &mut Call, kind: Kind) -> Result<Answer, No> {
     }
     let owner = kind != Kind::Second || c.q.get("fetch-owner") == Some("true");
     entries(&mut o, &l, kind, owner, name);
-    buckets::rest(c)?;
+    body(c)?;
     Ok(page(if kind == Kind::Versions { "ListVersionsResult" } else { "ListBucketResult" }, &o))
 }
 fn entries(o: &mut String, l: &Listing, kind: Kind, owner: bool, name: impl Fn(&str) -> String) {
@@ -125,7 +121,7 @@ fn entries(o: &mut String, l: &Listing, kind: Kind, owner: bool, name: impl Fn(&
         if kind == Kind::Versions {
             o.push_str("<VersionId>null</VersionId><IsLatest>true</IsLatest>");
         }
-        put(o, "LastModified", &time(f.at));
+        put(o, "LastModified", &iso(f.at));
         put(o, "ETag", &format!("\"{}\"", f.etag));
         put(o, "Size", &f.size.to_string());
         o.push_str("<StorageClass>STANDARD</StorageClass>");

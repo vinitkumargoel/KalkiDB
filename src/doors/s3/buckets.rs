@@ -1,35 +1,19 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
-use super::incoming::Incoming;
 use super::keys::Level;
-use super::list::{most, time, token, untoken};
+use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, no_key, not_here};
-use super::xml::{all as elements, page, put};
-use super::{Call, cors, list, plain};
+use super::xml::{all as elements, body as rest, page, put};
+use super::{Call, cors, dates, list, plain};
 use crate::doors::web_server::{Answer, Method};
-use std::io::Read;
 
 /// Everything belongs to the server: keys are no owners.
 pub const OWNER: &str = "<Owner><ID>6b616c6b69646200000000000000000000000000000000000000000000000000</ID><DisplayName>kalkidb</DisplayName></Owner>";
-/// The longest settings that anyone sends. S3 has the same limit for the rules of CORS.
-const LONGEST: u64 = 64 << 10;
 
 /// As S3 wants names: 3 to 63 small letters, digits, dots and dashes.
 fn is_name(b: &str) -> bool {
     let ends = |c: Option<u8>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     let fits = (3..=63).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-');
     fits && ends(b.bytes().next()) && ends(b.bytes().last()) && !b.contains("..") && b.parse::<std::net::Ipv4Addr>().is_err()
-}
-/// Reads a short body to its end. Another request can follow on this connection then.
-pub fn rest(c: &mut Call) -> Result<String, No> {
-    let mut o = vec![];
-    let mut body = Incoming::new(c.v, c.r, &c.signed)?;
-    body.by_ref().take(LONGEST + 1).read_to_end(&mut o)?;
-    if o.len() as u64 > LONGEST {
-        return Err(no("400 Bad Request", "MaxMessageLengthExceeded", "This can have 64 KB."));
-    }
-    body.check()?;
-    c.v.stay(!c.r.closes);
-    String::from_utf8(o).map_err(|_| no("400 Bad Request", "MalformedXML", "The body is not UTF-8."))
 }
 /// Files are only for those with a key. Whoever wants something else should not believe that it is so.
 fn stays_private(c: &Call) -> Result<(), No> {
@@ -73,7 +57,7 @@ pub fn all(c: &mut Call) -> Result<Answer, No> {
     for (name, at) in &all {
         o.push_str("<Bucket>");
         put(&mut o, "Name", name);
-        put(&mut o, "CreationDate", &time(*at));
+        put(&mut o, "CreationDate", &dates::iso(*at));
         o.push_str("</Bucket>");
     }
     o.push_str("</Buckets>");
@@ -185,7 +169,7 @@ fn of_file(c: &mut Call) -> Result<Answer, No> {
                         }
                     }
                     let mut a = page("GetObjectAttributesResponse", &o);
-                    a.more = format!("Last-Modified: {}\r\n", super::dates::http(card.at));
+                    a.more = format!("Last-Modified: {}\r\n", dates::http(card.at));
                     Ok(a)
                 }
                 _ => Err(not_here(&format!("{about} of a file"))),
