@@ -237,7 +237,7 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
         say('I', "STORAGE", &format!("this system gives a program less address space than others, so the data files can grow to {} GB here, not to 512", srv.db.log.most() >> 30));
     }
 }
-/// Opens the addresses for agents, for HTTP and for the dashboard, which shows where the other two are.
+/// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
 fn open_doors(o: &Options, srv: &Arc<Server>) {
     let listen = |at: &str| web_server::listen(at, o.auth);
     let mut others = dashboard::Others::default();
@@ -249,10 +249,9 @@ fn open_doors(o: &Options, srv: &Arc<Server>) {
         let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
-    if let Some(at) = &o.s3
-        && let Err(e) = listen(at).and_then(|l| s3::open(srv, l))
-    {
-        quit(format!("--s3 {at}: {e}"));
+    if let Some(at) = &o.s3 {
+        let first = listen(at).and_then(|l| s3::open(srv, l));
+        others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     files::tend(srv);
     // (a server in a sharded cluster has none unless it is asked for)

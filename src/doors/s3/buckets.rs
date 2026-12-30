@@ -4,7 +4,7 @@ use super::{Call, plain};
 use crate::doors::web_server::Answer;
 
 /// As S3 wants names: 3 to 63 small letters, digits, dots and dashes.
-fn is_name(b: &str) -> bool {
+pub fn is_name(b: &str) -> bool {
     (3..=63).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-') && b.as_bytes()[0].is_ascii_alphanumeric()
 }
 /// PUT /bucket

@@ -4,7 +4,7 @@
 // usage: node tests/programs/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "collections", "files", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -53,6 +53,31 @@ async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
   await p.goto(server.base + "/" + hash);
   return p;
 }
+/** The first user of a server with --auth, and the page after that. */
+async function begin(server, screen) {
+  const p = await open(server);
+  await p.waitForSelector("form");
+  await p.fill("[name=pwd]", "a long password");
+  await p.click("form button.main");
+  await p.waitForSelector(".tiles");
+  if (screen) await p.screen(screen);
+  return p;
+}
+const freePort = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+/** Files as a person would have them: a real image and a real PDF, and pages that would run a script. */
+async function samples() {
+  const dir = mkdtempSync(tmpdir() + "/samples-"), c = await browser.newContext({ viewport: { width: 640, height: 400 } }), q = await c.newPage();
+  await q.setContent('<body style="margin:0;height:100vh;background:linear-gradient(135deg,#2f7f86,#e0a63a)"><h1 style="font:600 60px sans-serif;color:#fff;padding:60px;margin:0">Heron</h1>');
+  const all = { "heron.png": await q.screenshot(), "invoice.pdf": await q.pdf(), "page.html": "<script>alert(1)</script>", "drawing.svg": '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "large.bin": Buffer.alloc(9_000_000, "kalki"), "empty.txt": "" };
+  await c.close();
+  for (const [k, v] of Object.entries(all)) writeFileSync(`${dir}/${k}`, v);
+  return { dir, all, path: k => `${dir}/${k}` };
+}
+/** Chooses files for the button "Upload files". */
+async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
+const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
+const names = p => p.locator("main .col tbody tr td.cut:nth-child(2)").allTextContents();
+
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
 const tests = {
@@ -565,10 +590,199 @@ const tests = {
     await ended(p);
   },
 
+  async "files are uploaded, looked at and deleted"() {
+    const server = await serve("--auth"), p = await begin(server, "files"), files = await samples();
+    await p.waitForSelector("text=There are no buckets yet");
+    await p.shot("files-none");
+    await p.click("[data-act=newbucket]");
+    await p.fill("dialog [name=bucket]", "No Good");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('3 to 63 small letters')");
+    await p.fill("dialog [name=bucket]", "photos");
+    await p.click("dialog button.main");
+    await p.toast("Bucket created");
+    await p.waitForSelector("text=Nothing here yet");
+    await choose(p, Object.keys(files.all).map(files.path));
+    await stored(p, 6);
+    await p.waitForSelector("tr:has-text('page.html')");
+    same(await names(p), Object.keys(files.all).sort());
+    await p.shot("files-list");
+    // what comes back is what went in, and every page is only ever a file to keep
+    for (const [name, want] of Object.entries(files.all)) {
+      await p.click(`tr[data-act=file]:has-text('${name}')`);
+      await p.waitForSelector(`#side h2:text('${name}')`);
+      const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
+      same([d.suggestedFilename(), readFileSync(await d.path()).equals(Buffer.from(want))], [name, true]);
+      same([name, await p.locator("#side img.preview").count(), await p.locator("#side a:text('Open')").count()], [name, +(name === "heron.png"), +(name === "invoice.pdf")]);
+      if (name === "heron.png") { await p.waitForFunction(() => document.querySelector("#side .preview").naturalWidth === 640); await p.shot("files-preview") }
+      await p.click("[data-act=close]");
+    }
+    const asked = await p.evaluate(async () => { const o = {}; for (const k of ["page.html", "drawing.svg", "heron.png", "invoice.pdf"]) for (const v of ["", "&view=1"]) { const r = await fetch(fileUrl(k, v)); o[k + v] = [r.status, r.headers.get("content-type"), r.headers.get("content-disposition")?.split(";")[0], /sandbox/.test(r.headers.get("content-security-policy")), r.headers.get("x-content-type-options")] } return o });
+    const keep = [200, "application/octet-stream", "attachment", true, "nosniff"], no = [403, "text/plain; charset=utf-8", null, false, "nosniff"];
+    same(asked, { "page.html": keep, "page.html&view=1": no, "drawing.svg": keep, "drawing.svg&view=1": no, "heron.png": keep, "heron.png&view=1": [200, "image/png", "inline", true, "nosniff"], "invoice.pdf": keep, "invoice.pdf&view=1": [200, "application/pdf", "inline", false, "nosniff"] });
+    p.wrong = p.wrong.filter(w => !/403/.test(w));
+    // folders, by dropping
+    await p.click("[data-act=newfolder]");
+    await p.fill("dialog [name=folder]", "2026/may");
+    await p.click("dialog button.main");
+    await p.waitForSelector(".path b:text('may')");
+    await p.evaluate(() => { const d = new DataTransfer(); d.items.add(new File(["one"], "one.txt", { type: "text/plain" })); d.items.add(new File(["two"], "two.txt")); for (const t of ["dragover", "drop"]) document.querySelector("main").dispatchEvent(new DragEvent(t, { dataTransfer: d, bubbles: true, cancelable: true })) });
+    await stored(p, 2);
+    await p.waitForSelector("tr:has-text('two.txt')");
+    same([await names(p), await p.locator("main.drop").count()], [["one.txt", "two.txt"], 0]);
+    await p.click(".path button:text('photos')");
+    await p.waitForSelector("tr[data-act=folder]:has-text('2026/')");
+    await p.fill("[name=find]", "he");
+    await p.click("button:text('Find')");
+    await p.waitForFunction(() => document.querySelectorAll("main .col tbody tr").length === 1);
+    same(await names(p), ["heron.png"]);
+    await p.click("[data-act=allfiles]");
+    // nothing is replaced without a question
+    await p.waitForSelector("tr:has-text('empty.txt')");
+    await choose(p, [files.path("empty.txt")]);
+    await p.waitForSelector("dialog:has-text('Replace this file?')");
+    await p.click("dialog button:text('Cancel')");
+    await choose(p, [files.path("empty.txt")]);
+    await p.click("dialog button:text('Replace')");
+    await stored(p, 1);
+    // deleting: one, some with a folder, and the bucket only when it is empty
+    await p.click("tr[data-act=file]:has-text('page.html')");
+    await p.click("#side >> text=Delete");
+    await p.click("dialog button.danger");
+    await p.toast("File deleted");
+    await p.click("[data-act=dropbucket]");
+    await p.fill("dialog input", "photos");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:text('There are files in this bucket')");
+    await p.click("dialog button:text('Cancel')");
+    for (const b of await p.locator("[data-act=pickfile]").all()) await b.check();
+    await p.waitForSelector("text=6 selected");
+    await p.shot("files-selected");
+    await p.click("[data-act=delfiles]");
+    await p.fill("dialog input", "photos");
+    await p.click("dialog button.danger");
+    await p.toast("7 files deleted");
+    await p.click("[data-act=dropbucket]");
+    await p.fill("dialog input", "photos");
+    await p.click("dialog button.danger");
+    await p.toast("Bucket deleted");
+    await p.waitForSelector("text=There are no buckets yet");
+    await ended(p);
+  },
+  async "files page by page, with names of every kind"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const evil = `<img src=x onerror=alert(1)>"'&%2F+ü \u202etxt`;
+    await p.evaluate(async evil => {
+      await askFiles("make", { bucket: "many" });
+      F.bucket = "many";
+      const all = [...Array.from({ length: 430 }, (_, i) => `n/${String(i).padStart(3, "0")}`), `${evil}/${evil}`];
+      for (let i = 0; i < all.length; i += 6) await Promise.all(all.slice(i, i + 6).map(async k => { const r = await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: k }); if (!r.ok) throw Error(await r.text()) }));
+    }, evil);
+    await p.screen("files");
+    same(await names(p), [`${evil.replace("\u202e", "\\u{202e}")}/`, "n/"]);
+    await p.click("tr[data-act=folder] >> nth=0");
+    await p.click("tr[data-act=file]");
+    await p.waitForSelector("#side dl");
+    const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
+    same([readFileSync(await d.path(), "utf8"), await p.locator("main img[src=x], #side img[src=x]").count()], [`${evil}/${evil}`, 0]);
+    await p.click("[data-act=close]");
+    await p.click(".path button");
+    await p.click("tr[data-act=folder]:has-text('n/')");
+    const seen = [], page = n => p.waitForSelector(`text=on page ${n}`);
+    for (const n of [1, 2, 3]) { await page(n); seen.push(...await names(p)); if (n < 3) await p.dblclick("button:text('Next')") }
+    same([seen.length, new Set(seen).size, seen.at(-1), await p.isEnabled("button:text('Next')")], [430, 430, "429", false]);
+    await p.click("button:text('Previous')");
+    await page(2);
+    await ended(p);
+  },
+  async "files need their rights, and a page of ours"() {
+    const server = await serve("--auth"), boss = await begin(server, "files"), say = "a long password";
+    await boss.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" }) });
+    for (const [user, role, db] of [["looks", "read", "kalkidb_files"], ["other", "readWrite", "shop"], ["writes", "readWriteAnyDatabase", "admin"], ["own", "readWrite", "kalkidb_files"]]) await boss.run(`{ createUser: "${user}", pwd: "${say}", roles: [{ role: "${role}", db: "${db}" }] }`);
+    const url = `${server.base}/file?bucket=photos&key=a.txt`, may = {};
+    for (const user of ["looks", "other", "writes", "own"]) {
+      const p = await open(server);
+      p.refused = true;
+      await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, say]);
+      await p.reload();
+      await p.waitForSelector(".who");
+      await p.screen("files");
+      may[user] = [await p.locator("tr[data-act=file]").count(), await p.locator("[data-act=upload]").count(), ...await p.evaluate(async () => { const at = "/file?bucket=photos&key=", ask = d => askFiles(...d).then(() => "yes", () => "no");
+        return [(await fetch(at + "a.txt")).status, (await fetch(at + "b.txt", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "b" })).status, await ask(["remove", { bucket: "photos", keys: ["b.txt"] }]), await ask(["make", { bucket: "someones" }])] })];
+      await p.context().close();
+    }
+    same(may, { looks: [1, 0, 200, 403, "no", "no"], other: [0, 0, 403, 403, "no", "no"], writes: [1, 1, 200, 200, "yes", "yes"], own: [1, 0, 200, 403, "no", "no"] });
+    // without a sign-in, from another website, or as a form would send it
+    const cookie = (await boss.context().cookies()).map(c => `${c.name}=${c.value}`).join("; "), post = { method: "POST", body: "x" }, bin = { "Content-Type": "application/octet-stream" };
+    const status = async (headers, more = {}) => (await fetch(url, { headers, ...more })).status;
+    same([await status({}), await status({ cookie }), await status({ cookie, "Sec-Fetch-Site": "cross-site" }), await status({ cookie, "Sec-Fetch-Site": "same-site" }), await status({ cookie, Origin: "http://evil.example", ...bin }, post), await status({ cookie, "Content-Type": "text/plain" }, post), await status({ ...bin }, post), await status({ cookie, ...bin }, post)], [401, 200, 403, 403, 403, 403, 401, 200]);
+    same(boss.wrong, []);
+  },
+  async "keys for programs that store files, and links"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
+    await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a b/ü+%.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }) });
+    await p.click("[role=tab]:text('Keys')");
+    await p.waitForSelector("text=There are no keys yet");
+    await p.click("[data-act=news3key]");
+    await p.fill("dialog [name=label]", "Shop <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('Choose a bucket')");
+    await p.selectOption("dialog [name=place]", "photos");
+    await p.selectOption("dialog [name=level]", "write");
+    await p.shot("files-key-new");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const [id, secret] = (await p.locator("dialog .copy code").allTextContents()).map(s => s.trim());
+    same([/^[A-Z0-9]{20}$/.test(id), secret.length], [true, 40]);
+    await p.shot("files-key");
+    await p.click("text=I have the secret");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('Active')");
+    await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.shot("files-keys");
+    await p.click("[role=tab]:text('Use from programs')");
+    await p.waitForSelector(`text=http://localhost:${free}`);
+    await p.shot("files-use");
+    // a link works for whoever has it, for this file alone, until its key is stopped
+    await p.click("[role=tab]:text('Files')");
+    await p.click("tr[data-act=folder]");
+    await p.click("tr[data-act=file]");
+    await p.click("#side >> text=Copy link");
+    await p.selectOption("dialog [name=seconds]", "900");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog h2:text('The link')");
+    await p.shot("files-link");
+    const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
+    same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
+    await p.click("dialog button:text('Close')");
+    await p.click("[role=tab]:text('Keys')");
+    await p.click("tr[data-act=s3key]");
+    await p.click("#side >> text=Stop");
+    await p.toast("Stopped");
+    same((await get(link))[0], 403);
+    await p.click("tr[data-act=s3key]");
+    await p.click("#side >> text=Change");
+    same([await p.inputValue("dialog [name=place]"), await p.inputValue("dialog [name=level]")], ["photos", "write"]);
+    await p.fill("dialog [name=from]", "10.0.0.0/8");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    await p.click("tr[data-act=s3key]");
+    await p.waitForSelector("#side >> text=10.0.0.0/8");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Shop <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Key deleted");
+    await ended(p);
+  },
+
   async "every screen in both themes and at every width"() {
     const server = await serve(), first = await open(server);
     await first.waitForSelector(".tiles");
     await first.run(`{ insert: "a_collection_with_quite_a_long_name", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, name: "row ${i}", text: "${"long ".repeat(40)}", list: [1, 2, 3], at: ISODate("2026-01-02T03:04:05Z") }`)}] }`, "a_database_with_a_long_name");
+    await first.screen("files");
+    await first.evaluate(async () => { await askFiles("make", { bucket: "a-bucket-with-quite-a-long-name-for-one" }); openBucket("a-bucket-with-quite-a-long-name-for-one") });
+    await first.evaluate(async () => { for (const k of ["2026/may/report.pdf", "heron.png", `${"a long name ".repeat(12)}.txt`]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x".repeat(5000) }) });
     await ended(first);
     for (const theme of ["light", "dark"]) for (const width of [1360, 768, 390, 360]) {
       const p = await open(server, { width, theme });

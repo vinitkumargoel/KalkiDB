@@ -217,8 +217,8 @@ const missing = () => D.slow.filter(s => s.key && !s.made);
 const building = (place, key) => D.building.has(`${place} ${nameOf(key)}`);
 
 // ---- collections ----
-const HIDDEN = new Set(["admin", "config", "local"]);
-/** The databases' names, admin, config and local last. D.stale: a pipeline may have made a database since these were read. */
+const HIDDEN = new Set(["admin", "config", "local", "kalkidb_files"]);
+/** The databases' names, the server's own last. D.stale: a pipeline may have made a database since these were read. */
 async function loadNames() {
   D.dbs = (await look("admin", { listDatabases: 1, nameOnly: true, authorizedDatabases: true })).databases.map(d => d.name).sort((a, b) => HIDDEN.has(a) - HIDDEN.has(b) || (a < b ? -1 : 1));
   D.stale = false;
@@ -312,6 +312,7 @@ const V = {
     show: () => { put("up", up()); put("saved", savedAlert()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); if (!S.paused || S.range !== "live") $$(".chart").forEach(chart) },
   },
   collections: { load: async () => { await loadDbs(); await loadColl() }, html: collections },
+  files: { load: loadFiles, html: filesPage },
   "slow-queries": {
     load: loadSlow,
     html: () => head("Slow queries", `Operations that took ${num(D.limit || 100)} ms or longer, alike ones together. The server keeps the last 200 in memory.`, btn("reload", "Refresh") + btn("threshold", "Change limit"))
@@ -337,11 +338,11 @@ const V = {
     load: async () => {
       // dbStats tells of the disk, and needs the name of a database that this user may read
       const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null);
-      const [all, host, opts, disk, log, tls, saved] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true))]);
-      Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
+      const [all, host, opts, disk, log, tls, saved, files] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(own("files", { do: "buckets" }))]);
+      Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, files, maySave: saved, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
     },
     html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
-      + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
+      + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], Number(D.files?.used) > 0 && ["Files", `${size(D.files.live)}, which take ${size(D.files.used)} of the disk`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
         ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>'], D.maySave && ["Backup", savedFact()]])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
 <section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
 ${D.log ? `<section><div class="head"><h2>Log</h2><div class="row"><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label>${btn("logs", "Download")}</div></div><div id="log">${logRows()}</div></section>` : ""}`,
@@ -602,7 +603,7 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
 // ---- drawing ----
-const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
+const NAV = { overview: "Overview", collections: "Collections", files: "Files", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
@@ -664,6 +665,7 @@ const select = (db, coll) => {
   D.piped = D.stats = D.rows = null;
 };
 const ACT = {
+  ...FILE_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
   signout: async () => { await api("signout"); location.reload() },
   reload: () => again(),
@@ -809,6 +811,7 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 };
 const newId = () => { const b = crypto.getRandomValues(new Uint8Array(12)); new DataView(b.buffer).setUint32(0, Date.now() / 1000); return new Id(hex(b)) };
 const FORMS = {
+  ...FILE_FORMS,
   find: f => { Object.assign(S, { filter: f.get("filter"), sort: f.get("sort"), from: [] }); return part().then(() => $("[name=filter]")?.focus({ preventScroll: true })) },
   pipe: async f => {
     S.pipe = f.get("pipe");
@@ -839,7 +842,7 @@ document.addEventListener("submit", async e => {
   else if ($(".err", form)) submit(form, () => FORMS[form.dataset.form](f));
   else FORMS[form.dataset.form](f);
 });
-document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
+document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
 document.addEventListener("input", e => { if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => { const b = e.target.closest?.(".chart"); $$(".chart").forEach(c => c.plot && hover(c, c === b ? e.clientX - c.getBoundingClientRect().left : null)) });
 addEventListener("hashchange", go);
