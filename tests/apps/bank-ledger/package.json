@@ -1,0 +1,15 @@
+{
+  "name": "kalkidb-bank-ledger",
+  "private": true,
+  "type": "module",
+  "description": "A bank ledger that runs the same on KalkiDB and MongoDB, to find where they differ",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node run.js"
+  },
+  "dependencies": {
+    "mongodb": "^8.0.0"
+  }
+}
