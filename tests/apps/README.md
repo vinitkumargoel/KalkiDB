@@ -15,6 +15,10 @@ python3 tests/apps/shadow.py --listen 27017 --mongodb 27018 --ours 27019 --out d
 It prints how many answers were the same and writes each kind of difference once, with the command. Two kinds are no fault: MongoDB puts the
 fields that an upsert takes from its filter in random order, and either server may return documents in any order when the command has no sort.
 
+[`bank-ledger`](bank-ledger/README.md) is an application of our own: a bank that runs on both databases and compares them.
+[`workflow`](workflow/README.md) is a workflow engine with workers in three languages, run while servers, workers and the network fail. It found reports that hang on replica sets.
+[`rocketchat`](rocketchat/README.md) runs Rocket.Chat's own test suites on both, a large workspace, an upgrade and a crash, and shows two bugs in the choice of indexes.
+
 ## What was run on 26 December 2026
 
 Applications, used through their web APIs: about 30,000 commands, and no difference besides those two kinds.

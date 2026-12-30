@@ -88,6 +88,10 @@ impl Scan {
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
         Scan { past: None, access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, cols: None, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
+    /// Whoever gets the documents only counts them: where the keys tell which match, no document needs to be made of a key.
+    pub(super) fn only_counts(&mut self) {
+        self.fields = Some(vec![]);
+    }
     /// Is the first of these records not in memory? Then the next ones are asked for with it, and the scan has to let go of its lock.
     pub(super) fn lacks(ahead: &mut usize, tries: &mut u8, d: &Data, log: &Log, rids: impl Iterator<Item = u32>, run: &mut Run) -> bool {
         if *tries >= TRIES || !d.lacks(log, rids.take(*ahead), &mut run.limits.cold) {
