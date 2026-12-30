@@ -98,7 +98,7 @@ What `{$meta: ...}` can tell behind each stage (the score of a text search, a di
 
 | Step | Where |
 | --- | --- |
-| What the filter says of each field | `plan/conditions.rs`, and `storage/index/bounds.rs` for the ranges of keys |
+| What the filter says of each field | `plan/conditions.rs`, and `storage/index/bounds.rs` for the ranges of keys. Whether a filter means that a field is there, or that an index of some documents will do, only `needs` and `implies` there tell |
 | The ways in which one index can serve, with the ranges of its keys to read | `plan/candidate.rs`; `plan/wild.rs`, `plan/geo.rs` and `plan/hop.rs` for the special ones |
 | Which of them costs least | `plan/choose.rs` goes through the steps; `plan/size.rs` counts keys, `plan/compare.rs` compares, `plan/either.rs` tries an `$or` by its branches |
 | An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |

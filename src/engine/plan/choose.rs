@@ -106,13 +106,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         Kind::Wild(w) if t.hinted.as_ref() == Some(&i.def.name) => Some((i, &**w)),
         _ => None,
     });
+    // what a $nin of several values implies MongoDB doesn't use a wildcard index for either
+    let mut told: Vec<M> = vec![];
     if let Some((i, _)) = wild {
-        only_wild(all, &mut ps);
+        only_wild(&mut ps);
+        told = all.iter().filter(|m| !matches!(m, M::Not(m) if matches!(alone(m), Some((_, P::In(v, r))) if v.len() + r.len() > 1))).cloned().collect();
         if all.iter().any(|m| matches!(m, M::False)) {
             return nothing(i, None);
         }
     }
-    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| t.may_use(i)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| t.may_use(i)).flat_map(|i| candidates(i, if wild.is_some() { &told } else { all }, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return nothing(x.i, x.key_doc.clone());
     }
@@ -133,8 +136,8 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     t.among(c, &ps, either)
 }
-/// Takes out the conditions that MongoDB does not use a wildcard index for, so that it refuses the hint, and puts in what others imply.
-fn only_wild<'a>(all: &'a [M], ps: &mut Vec<Pred<'a>>) {
+/// Takes out the conditions that MongoDB does not use a wildcard index for, so that it refuses the hint.
+fn only_wild(ps: &mut Vec<Pred>) {
     let whole = |v: &V| matches!(v.t, DOC | ARRAY) && !is_empty(&v.b);
     ps.retain(|p| !match p.p {
         P::Cmp(Cmp::Gt | Cmp::Gte | Cmp::Lt, v) if v.t == DOC => true,
@@ -143,12 +146,6 @@ fn only_wild<'a>(all: &'a [M], ps: &mut Vec<Pred<'a>>) {
         P::Size(_) | P::Bits(..) => true,
         _ => false,
     });
-    // what is not null is there
-    let null = |p: &P| matches!(p, P::Cmp(Cmp::Eq, v) if v.t == NULL) || matches!(p, P::In(v, r) if r.is_empty() && v.len() == 1 && v[0].t == NULL);
-    ps.extend(all.iter().filter_map(|m| match m {
-        M::Not(m) => alone(m).filter(|(_, p)| null(p)).map(|(p, _)| Pred { path: p.s.clone(), p: &P::Exists, elem: None }),
-        _ => None,
-    }));
 }
 impl<'a> Task<'a> {
     /// The plan for a $text that is not in an $or. None: it is in one.
@@ -209,10 +206,11 @@ impl<'a> Task<'a> {
             // reading most of an index and then the documents takes longer than reading just those, unless there are few
             const FEW: usize = 1100;
             const PART: usize = 10;
-            let firm = c.iter().any(|c| !c.loose && c.bound > 0);
+            // and beside an index that a value or a range speaks for, it has to have far fewer keys than that one
+            let firm = c.iter().filter(|c| !c.loose && c.bound > 0).map(|c| size(c.i, &c.ranges)).min();
             let max = if w.limit > 0 && !sorts { (w.limit as usize).saturating_mul(8).clamp(8, FEW) } else { FEW };
             // the scan stops early where there is a limit, but so does the index, and after fewer documents
-            let worth = |c: &Cand| !firm && (d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART);
+            let worth = |c: &Cand| firm.map_or_else(|| d.ids.count <= 100 || count(c.i, &c.ranges, max) < max || size(c.i, &c.ranges) < d.ids.count as usize / PART, |n| count(c.i, &c.ranges, n.div_ceil(2).max(1)) < n.div_ceil(2));
             c.retain(|c| !c.loose || sorts && c.sorted.is_some() || w.fields.is_some() && covers(c.i, w) || worth(c));
         }
         if hinted.is_none() && w.only.is_none() && (w.limit == 0 || sorts) && d.ids.count > 1000 && w.filter.has_expr() && !NO_SCAN.load(Relaxed) {
@@ -288,12 +286,18 @@ impl<'a> Task<'a> {
             let lead = c.lead;
             Other { access: reach(c, w, all), after: n, lead }
         });
-        // an $or whose branches can each use an index
-        // or where only a range out of an expression speaks for another index, if they need fewer documents
-        let weak = best.as_ref().filter(|b| b.loose && (!sorts || b.sorted.is_none()) && self.hinted.is_none() && all.iter().any(|m| matches!(m, M::Span(..)))).map(|b| size(b.i, &b.ranges));
-        if (weak.is_some() || best.as_ref().is_none_or(|b| b.bound == 0))
-            && (self.hinted.is_none() || either)
-            && let Some(c) = self.either(best.as_ref(), weak, early, &mut other)?
+        // An $or whose branches can each use an index is one more way, which has to be far shorter than one that leads to some of
+        // the keys of an index. (One that a range out of an expression speaks for may well lead to nearly all.)
+        let most = best.as_ref().filter(|b| b.bound > 0 && all.iter().any(|m| matches!(m, M::Or(_)))).map(|b| match size(b.i, &b.ranges) {
+            n if b.loose && (!sorts || b.sorted.is_none()) && all.iter().any(|m| matches!(m, M::Span(..))) => n,
+            n if covers(b.i, w) => n / 4,
+            n => n / 2,
+        });
+        // to plan the branches takes about as long as to look at so many documents
+        const FEW: usize = 50;
+        let worth = most.is_none_or(|n| n > FEW) && !((shows || self.near) && most.is_some());
+        if (worth && self.hinted.is_none() || either)
+            && let Some(c) = self.either(best.as_ref(), most, early, &mut other)?
         {
             return Ok(c);
         }

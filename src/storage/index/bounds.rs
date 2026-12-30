@@ -59,10 +59,10 @@ pub fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
                 return None;
             }
             if matches!(v.t, MINKEY | MAXKEY) {
-                // these compare with values of every type
+                // these compare with values of every type, also with arrays as a whole, whose keys are only those of their items: an
+                // array that holds nothing but MinKey is itself more than MinKey
                 let below = matches!(c, Cmp::Lt | Cmp::Lte) == (v.t == MINKEY);
-                let own = vec![Iv::point(&e)];
-                return Some(if *c == Cmp::Eq || below { own } else if matches!(c, Cmp::Gt | Cmp::Lt) { others(own) } else { others(vec![]) });
+                return Some(if *c == Cmp::Eq || below { vec![Iv::point(&e)] } else { others(vec![]) });
             }
             if *c == Cmp::Eq {
                 return Some(equal(v));
@@ -82,7 +82,7 @@ pub fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
             }]
         }
         P::In(v, r) => {
-            if v.iter().any(|v| matches!(v.t, MINKEY | MAXKEY | UNDEF) || !same && worded(v)) {
+            if v.iter().any(|v| v.t == UNDEF || !same && worded(v)) {
                 return None;
             }
             v.iter().flat_map(equal).chain(r.iter().map(|r| begins(r, rule))).collect()
@@ -93,7 +93,7 @@ pub fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
             Iv::point(&v.el()),
         ],
         P::Type(t) => {
-            if t.iter().any(|t| matches!(*t, ARRAY | NULL | UNDEF)) {
+            if t.iter().any(|t| matches!(*t, ARRAY | UNDEF)) {
                 return None;
             }
             let mut c: Vec<u8> = t.iter().map(|t| class(*t)).collect();
@@ -103,6 +103,14 @@ pub fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         }
         _ => return None,
     })
+}
+/// Those of a field that no document has an array in or above: a value more than MinKey, or less than MaxKey, never has its key then.
+pub fn without_arrays(p: &P, b: Vec<Iv>) -> Vec<Iv> {
+    match p {
+        P::Cmp(Cmp::Gt, v) if v.t == MINKEY => others(vec![Iv::point(&v.el())]),
+        P::Cmp(Cmp::Lt, v) if v.t == MAXKEY => others(vec![Iv::point(&v.el())]),
+        _ => b,
+    }
 }
 /// Index ranges for conditions that seldom narrow an index much, or cannot tell: that a field is there, a rest after division, that
 /// another condition isn't met, and what an expression compares.
@@ -121,8 +129,8 @@ pub fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
                 Cmp::Eq => return None,
             }])
         }
-        M::Not(m) => {
-            let (p, x) = alone(m)?;
+        whole @ M::Not(m) => {
+            let Some((p, x)) = alone(m) else { return needs(whole).filter(|p| p.s == path).map(|_| others(vec![])) };
             // the keys left out must be those of this very value
             let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);
             let exact = match x {
@@ -130,7 +138,12 @@ pub fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
                 P::In(v, r) => r.is_empty() && v.iter().all(own),
                 _ => false,
             };
-            if p.s != path || !exact { None } else { denied(x, i.def.rule).filter(|b| b.len() < 1000) }
+            if p.s != path {
+                return None;
+            }
+            // where the keys can't tell, they are at least those of documents with the field
+            let there = || needs(whole).map(|_| others(vec![]));
+            if exact { denied(x, i.def.rule).filter(|b| b.len() < 1000) } else { there() }
         }
         _ => None,
     }
@@ -164,6 +177,31 @@ pub fn alone(m: &M) -> Option<(&Path, &P)> {
         M::And(v) | M::Or(v) if v.len() == 1 => alone(&v[0]),
         _ => None,
     }
+}
+/// The field that a condition can't be met without: each document that it finds has it. Whoever asks whether an index holds all
+/// that a filter finds, or may look only among documents with a field, asks here, so that all of them know the same.
+pub fn needs(m: &M) -> Option<&Path> {
+    needs_if(m, |p| p.segs.len() == 1)
+}
+/// The same for one who knows better about which paths no array stands before.
+pub fn needs_if(m: &M, clear: impl Fn(&Path) -> bool) -> Option<&Path> {
+    match m {
+        // one of the values at the path meets it, and that is none that is missing
+        M::Path(p, x) => (!x.test(&El::MISSING)).then_some(p),
+        M::And(v) | M::Or(v) if v.len() == 1 => needs_if(&v[0], clear),
+        M::Not(m) => match &**m {
+            M::And(v) | M::Or(v) if v.len() == 1 && matches!(v[0], M::Not(_)) => twice(&v[0], clear),
+            M::Not(_) => twice(m, clear),
+            // Not one of them meets it, which a missing one would. But behind an array that is empty there are no values at all,
+            // so this only goes where no array can be, as for a field of the document itself.
+            m => alone(m).filter(|(p, x)| clear(p) && x.test(&El::MISSING)).map(|x| x.0),
+        },
+        _ => None,
+    }
+}
+/// What a refusal needs that is itself refused.
+fn twice(not: &M, clear: impl Fn(&Path) -> bool) -> Option<&Path> {
+    if let M::Not(m) = not { needs_if(m, clear) } else { None }
 }
 /// All keys but those in `v`.
 fn others(mut v: Vec<Iv>) -> Vec<Iv> {

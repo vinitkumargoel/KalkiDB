@@ -124,4 +124,6 @@ pub struct Want<'a> {
     pub skips: bool,
     /// An index may be read just until the first of the sort's fields change, see `Plan::lead`.
     pub leads: bool,
+    /// The optime of the snapshot that is read. A hint can't name an index that is newer.
+    pub at: Option<u64>,
 }

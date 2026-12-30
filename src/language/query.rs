@@ -497,7 +497,18 @@ impl M {
     pub fn tidy(self) -> M {
         match self {
             M::And(v) => {
-                let v: Vec<M> = v.into_iter().map(M::tidy).filter(|m| !matches!(m, M::True)).collect();
+                // Conditions in an $and in an $and stand beside the others, for whoever looks for one doesn't look into each. Not
+                // those of an item: what they say of its type has to stay with the rest.
+                let of_item = |v: &[M]| matches!(v, [M::Path(p, P::Type(_)), _] if p.segs.is_empty());
+                let flat = |m| match m {
+                    M::True => vec![],
+                    M::And(v) if !of_item(&v) => v,
+                    m => vec![m],
+                };
+                if of_item(&v) {
+                    return M::And(v.into_iter().map(M::tidy).collect());
+                }
+                let v: Vec<M> = v.into_iter().map(M::tidy).flat_map(flat).collect();
                 match () {
                     _ if v.iter().any(|m| matches!(m, M::False)) => M::False,
                     _ if v.is_empty() => M::True,

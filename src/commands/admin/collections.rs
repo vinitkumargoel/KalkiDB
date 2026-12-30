@@ -43,7 +43,6 @@ pub(super) fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if v.on.starts_with("system.buckets.") {
             return err(INVALID_NAMESPACE, format!("Cannot create view '{ns}' on an internal system.buckets collection"));
         }
-        check_view(cx, &ns, v, new.rule)?;
     }
     let txn = cx.run.view.as_ref().and_then(|v| v.txn.clone());
     if let Some(c) = find_any(db, &cx.run, &ns)? {
@@ -65,6 +64,10 @@ pub(super) fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             _ if have.to_doc() == new.to_doc() => Ok(()),
             _ => exists(format!("with different options: {}, requested: {}", shown(&have), shown(&new))),
         };
+    }
+    // only of a new one: what is there already is said first
+    if let Some(v) = &new.view {
+        check_view(cx, &ns, v, new.rule)?;
     }
     if let Some(t) = txn {
         if new.view.is_some() || new.series.is_some() {

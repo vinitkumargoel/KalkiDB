@@ -157,7 +157,19 @@ pub fn order_first(v: &mut [Stage]) -> bool {
 }
 /// Swaps the filter at i, or a part of it, with the stage before it. False when all of it has to stay.
 fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
-    if joins(v, i) {
+    // One filter right behind another: together they are one, so that what holds up the first does not hold up the second. The
+    // place of the second stays, with nothing to do.
+    if let [.., Stage::Match(a), Stage::Match(b)] = &mut v[..=i] {
+        if a.has_text() || matches!(b, M::True) {
+            return false;
+        }
+        let mut both = parts(a);
+        both.retain(|m| !matches!(m, M::True));
+        both.extend(parts(b));
+        (*a, *b) = (all(both), M::True);
+        return true;
+    }
+    if matches!(v[i], Stage::Match(M::True)) || joins(v, i) {
         return false;
     }
     let Stage::Match(m) = &v[i] else { return false };
@@ -506,17 +518,22 @@ pub fn few(v: &[Stage]) -> Option<Proj> {
 /// Tells computed fields that take the place of others nobody reads, for MongoDB doesn't get those out of the collection:
 /// the new ones then come last. Before windows, which hold all documents, the fields that nobody reads are dropped.
 fn narrow(v: &mut Vec<Stage>) {
-    let Some(want) = wanted(v) else { return };
+    let Some(mut want) = wanted(v) else { return };
     for i in 0..v.len() {
         match &mut v[i] {
             Stage::Project(p) => {
                 p.move_last(&want);
-                return;
+                // what one stage has made keeps its place when the next one makes it anew
+                if p.includes() || !p.computed(&mut want) {
+                    return;
+                }
             }
             s if s.step::<Window>().is_some() => {
+                want.iter_mut().for_each(|p| p.truncate(head(p).len()));
                 v.insert(i, Stage::Project(Proj::only(&want)));
                 return;
             }
+            Stage::Unwind(Unwind { index, .. }) => want.extend(index.iter().map(|p| p.s.clone())),
             Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_) => {}
             _ => return,
         }

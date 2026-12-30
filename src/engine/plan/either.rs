@@ -4,7 +4,7 @@ use crate::base::work;
 use crate::engine::plan::candidate::{Cand, MAX_RANGES};
 use crate::engine::plan::choose::{TRY, Task, choose, ready};
 use crate::engine::plan::reach::WAYS;
-use crate::engine::plan::size::{reads, walk};
+use crate::engine::plan::size::{reads, size, walk};
 use crate::engine::plan::{Access, Choice, NO_SCAN, Other, Plan, Want};
 use crate::language::expr::Ex;
 use crate::language::query::M;
@@ -12,10 +12,13 @@ use crate::types::bson::*;
 use std::sync::atomic::Ordering::Relaxed;
 
 impl Task<'_> {
-    /// The way through the first $or that is better than `best`, the best single index. None: there is none, but one may be what to do if
-    /// that index takes long, and then it is put in `other`. `most`: only one that reads fewer keys than this is wanted.
-    pub(super) fn either(&self, best: Option<&Cand>, most: Option<usize>, early: bool, other: &mut Option<Other>) -> Res<Option<Choice>> {
+    /// The way through an $or that is better than `best`, the best single index: the shortest, if there are several. None: there is none,
+    /// but one may be what to do if that index takes long, and then it is put in `other`. `most`: only one that reads fewer keys than
+    /// this is wanted.
+    pub(super) fn either(&self, best: Option<&Cand>, mut most: Option<usize>, early: bool, other: &mut Option<Other>) -> Res<Option<Choice>> {
         let (d, w, all, text, sorts) = (self.d, self.w, self.all, self.text, self.sorts);
+        let mut found = None;
+        let ors = all.iter().filter(|m| matches!(m, M::Or(_))).count();
         for m in all {
             let M::Or(v) = m else { continue };
             if text && !m.has_text() {
@@ -31,7 +34,7 @@ impl Task<'_> {
             };
             // the order may be had for less than reading all that match; but expressions fail on some documents, so that those aren't to be looked at
             if let Some(b) = best.filter(|b| early && w.limit > 0 && b.sorted.is_some() && !w.filter.may_fail()) {
-                let (n, keys) = (reads(d, &access), b.i.tree.len);
+                let (n, keys) = (reads(d, &access), if b.bound > 0 { size(b.i, &b.ranges) } else { b.i.tree.len });
                 let most = n / 4;
                 if w.limit <= TRY && n as i64 / 4 > w.limit && keys / 4 > n {
                     if other.as_ref().is_none_or(|o| o.after > most) {
@@ -50,12 +53,15 @@ impl Task<'_> {
                     continue;
                 }
             }
-            if most.is_some_and(|n| reads(d, &access) >= n) {
-                continue;
+            if most.is_none() && ors == 1 {
+                return ready(access, !sorts).map(Some);
             }
-            return ready(access, !sorts).map(Some);
+            let n = reads(d, &access);
+            if most.is_none_or(|most| n < most) {
+                (most, found) = (Some(n), Some(access));
+            }
         }
-        Ok(None)
+        found.map(|a| ready(a, !sorts)).transpose()
     }
     /// A plan for each branch `v` of the $or `m`. None: one of them has no index.
     fn branches(&self, m: &M, v: &[M]) -> Res<Option<Choice>> {
@@ -78,7 +84,7 @@ impl Task<'_> {
             // an expression may be long, and no index is chosen by it, only by what it implies: that it is there is enough
             let brief = |x: &M| if matches!(x, M::Expr(_)) && !text { M::Expr(Box::new(Ex::Const(V::bool(true)))) } else { x.clone() };
             f.extend(all.iter().filter(|x| !matches!(x, M::Or(_))).map(brief));
-            match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false })? {
+            match choose(d, &Want { filter: &M::And(f), sort: &[], limit: 0, hint: w.hint, fields: None, only: w.only, nulls: false, bounds: None, scored: w.scored, skips: false, leads: false, at: w.at })? {
                 Choice::NeedById => return Ok(Some(Choice::NeedById)),
                 Choice::Ready(p) if matches!(p.access, Access::Scan { .. }) => return Ok(None),
                 Choice::Ready(Plan { access: Access::Or(v), .. }) => subs.extend(v),

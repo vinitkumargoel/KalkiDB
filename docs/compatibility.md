@@ -86,6 +86,13 @@ These were found by running MongoDB's and DocumentDB's test suites ([how](testin
 - **The sort key under a collation:** `{$meta: "sortKey"}` gives the same keys as MongoDB, which often are not valid UTF-8, so a driver may have to
   be told to accept them. When the sort of a pipeline goes along an index with that collation, MongoDB encodes its keys twice. Here they are the
   same with and without an index.
+- **Comparisons with `MinKey` and `MaxKey`:** `{a: {$gt: MinKey}}` finds documents without `a`, too. In MongoDB it no longer does once there is a
+  sparse, partial or wildcard index on `a`. Here it does.
+- **Names with a dot in them and wildcard indexes:** such a field has no key in a wildcard index, so with one `{a: {$exists: true}}` doesn't find
+  `{a: {"x.y": 1}}`, here as in MongoDB.
+- **The order of fields after a stage writes over one that was there:** with a `$setWindowFields`, a `$lookup` or a `$match` between such a stage and a
+  `$project`, a field may come at another place than in MongoDB, whose own order depends on which of its engines runs the stage.
+- **`dbStats` with time series collections:** `objects` counts measurements. MongoDB counts its buckets, which do not exist here.
 - **Words of errors:** codes and texts are MongoDB's, but some texts leave out what only tells of its insides: the dump of the query in an error about a `hint`, and
   how far the scan of a failed index build got. `updateUser` that is not allowed shows `customData` as `"xxx"`, because errors end up in logs.
 - **Time series:** `findAndModify` works with retryable writes too, where MongoDB refuses it.

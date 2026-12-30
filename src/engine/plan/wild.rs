@@ -1,5 +1,5 @@
 //! Wildcard indexes: one way for each path that a filter names.
-use crate::storage::index::bounds::{Iv, bounds};
+use crate::storage::index::bounds::{Iv, alone, bounds, needs_if};
 use crate::engine::plan::candidate::{Cand, candidate};
 use crate::engine::plan::conditions::Pred;
 use crate::language::query::{Cmp, M, P, Path};
@@ -13,8 +13,8 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
     let (before, after) = (&i.def.key[..w.at], &i.def.key[w.at + 1..]);
     let has_array = |path: &str| i.paths.iter().any(|a| path == &**a || path.strip_prefix(&**a).is_some_and(|r| r.starts_with('.')));
     let mut tried: Vec<&str> = vec![];
-    // documents have no key of their own, only what is in them has; an array would be looked for by its first item
-    let inner = |v: &V| v.t == DOC || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
+    // documents have no key of their own, only what is in them has, unless there is nothing; an array would be looked for by its first item
+    let inner = |v: &V| v.t == DOC && !is_empty(&v.b) || v.t == ARRAY && iter(&v.b).next().is_some_and(|x| x.t == DOC);
     let whole = |p: &P| match p {
         P::Cmp(Cmp::Eq, v) => inner(v),
         P::Cmp(_, v) => v.t == DOC,
@@ -22,6 +22,11 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         P::Type(t) => t.contains(&DOC),
         _ => false,
     };
+    // What is asked for with $ne: null is there, and has a key where no array is on the path: an empty one has none at the path below.
+    // As in MongoDB, a document in which every name has a dot is not found, neither by this nor by $exists.
+    static THERE: P = P::Exists;
+    let there = all.iter().filter(|m| matches!(m, M::Not(m) if alone(m).is_some())).filter_map(|m| needs_if(m, |p| !has_array(&p.s))).map(|p| Pred { path: p.s.clone(), p: &THERE, elem: None });
+    let ps = &ps.iter().cloned().chain(there).collect::<Vec<_>>()[..];
     for p in ps {
         if tried.contains(&&p.path[..]) || i.def.key.iter().any(|(q, _)| q.s == p.path) || w.has(&p.path) != Cover::Full {
             continue;
@@ -36,16 +41,16 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         // what is asked of the items of an array is not asked of what is missing
         let deep = path.segs.len();
         let inside = |x: &Pred| x.elem.is_some_and(|e| e.1 == deep);
-        let mine = || ps.iter().filter(|x| x.path == p.path && (!x.p.test(&El::MISSING) || inside(x)));
+        let mine = || ps.iter().filter(|x| x.path == p.path && (!x.p.test(&El::MISSING) || inside(x)) && has_key(x.p));
         let point = |s: &[u8]| {
             let mut k = vec![];
             wild_path(Some(s), &mut k);
             k
         };
         let exact = Iv { lo: (point(p.path.as_bytes()), true), hi: (point(p.path.as_bytes()), true) };
-        let paths = if mine().any(|x| !whole(x.p) && bounds(x.p, i.def.rule).is_some()) {
+        let paths = if mine().any(|x| !whole(x.p) && (matches!(x.p, P::Mod(..) | P::Bits(..)) || bounds(x.p, i.def.rule).is_some())) {
             vec![exact]
-        } else if mine().any(|x| whole(x.p) || matches!(x.p, P::Exists | P::Size(_) | P::Elem(_) | P::Mod(..) | P::Bits(..) | P::Type(_))) {
+        } else if mine().any(|x| whole(x.p) || matches!(x.p, P::Exists | P::Elem(_) | P::Type(_))) {
             // the value may be a document, whose keys are at the paths below
             let mut below = point(format!("{}.", p.path).as_bytes());
             below.pop();
@@ -81,6 +86,20 @@ pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]
         out.push(c);
     }
     out
+}
+/// Does each value that meets this have a key? A name with a dot in it has none, so a document may have none at all. (Those that
+/// $exists and $type leave out for that MongoDB leaves out too.)
+fn has_key(p: &P) -> bool {
+    fn keyed(t: u8, v: &[u8]) -> bool {
+        !matches!(t, DOC | ARRAY) || is_empty(v) || iter(v).any(|e| (t == ARRAY || !e.key.contains(&b'.')) && keyed(e.t, e.v))
+    }
+    match p {
+        P::Cmp(Cmp::Eq, v) => keyed(v.t, &v.b),
+        P::Cmp(_, v) => !matches!(v.t, DOC | ARRAY),
+        P::In(v, _) => v.iter().all(|v| keyed(v.t, &v.b)),
+        P::Size(_) => false,
+        _ => true,
+    }
 }
 /// For a hint: a path with numbers in it, which in arrays are places that the keys do not hold. All that is under the
 /// path without such numbers is then looked at.
