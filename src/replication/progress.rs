@@ -44,7 +44,9 @@ impl Repl {
             true => x.durable,
             false => x.applied,
         };
-        Reached(st.others.iter().enumerate().map(at).map(|s| if s.term == term && s.ts >= first { s.ts } else { 0 }).collect())
+        // nobody has more of the primary's log than the primary itself: such a place proves nothing either
+        let end = srv.db.log.last().ts;
+        Reached(st.others.iter().enumerate().map(at).map(|s| if s.term == term && (first..=end).contains(&s.ts) { s.ts } else { 0 }).collect())
     }
     /// Moves the commit point on when a majority has got further.
     pub(super) fn advance(&self, srv: &Server, st: &State) {
@@ -134,12 +136,14 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if opt_int(cx.body, "term", -1) < st.kept.term {
         return Ok(()); // it was in an older term, whose places prove nothing in this one
     }
+    let (first, end) = (st.role == Role::Primary && cx.srv.db.log.can_write(), cx.srv.db.log.last());
     for d in get(cx.body, b"at").iter().flat_map(|a| a.items()) {
         let id = opt_int(d.v, "id", -1);
         let Some(i) = st.others.iter().position(|x| x.id == id).filter(|i| Some(*i) != st.me) else { continue };
         let x = &mut st.others[i];
         for (now, new) in [(&mut x.applied, get_stamp(d.v, "applied")), (&mut x.durable, get_stamp(d.v, "durable"))] {
-            if order(&new) > order(now) {
+            // (a primary does not remember a place beyond the end of its own log: it would count once the log gets there)
+            if order(&new) > order(now) && !(first && order(&new) > order(&end)) {
                 *now = new;
             }
         }

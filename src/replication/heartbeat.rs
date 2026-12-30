@@ -5,7 +5,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::{Peer, refused};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{get_stamp, put_stamp};
+use crate::replication::member::{get_stamp, order, put_stamp};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -25,6 +25,7 @@ impl Repl {
         let log = &srv.db.log;
         let c = st.kept.config.as_ref();
         o.str("set", &self.name);
+        c.inspect(|c| c.put_id(o));
         o.i64("term", st.kept.term);
         o.i32("state", st.shown_role() as i32);
         o.i64("v", c.map_or(-2, |c| c.version));
@@ -62,9 +63,16 @@ impl Repl {
             o.doc("config", &c.to_doc());
         }
     }
+    /// Refuses what a member of another set says, which may have the same name: following it would replace all data here.
+    pub(super) fn same_set(&self, st: &State, d: &[u8]) -> Res<()> {
+        let id = get(d, b"setId").or_else(|| get(get(d, b"config")?.v, b"replicaSetId")).map(|e| e.v);
+        if st.kept.config.as_ref().is_some_and(|c| c.is_other(id)) {
+            return err(INVALID_REPLICA_SET_CONFIG, format!("this server and the other one belong to two different replica sets that are both called {}", self.name));
+        }
+        Ok(())
+    }
     /// Takes in what another member has said of itself.
     fn learn(&self, srv: &Server, st: &mut State, d: &[u8]) {
-        st.see_term(self, srv, opt_int(d, "term", -1));
         if let Some(c) = get(d, b"config")
             && let Ok(c) = Config::parse(c.v)
             && c.name == self.name
@@ -74,10 +82,12 @@ impl Repl {
             self.news.notify_all();
         }
         let Some(i) = get(d, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) else { return };
+        st.see_term(self, srv, opt_int(d, "term", -1)); // (only of one that is in the set)
         if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
             srv.db.window.follow(&srv.db.log, &srv.db.dir);
         }
         let term = st.kept.term;
+        let ends = (st.role == Role::Primary && srv.db.log.can_write()).then(|| srv.db.log.last());
         let x = &mut st.others[i];
         let now = Instant::now();
         if x.heard.is_none() {
@@ -89,6 +99,9 @@ impl Repl {
         x.term = opt_int(d, "term", -1);
         x.config = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
         (x.applied, x.durable) = (get_stamp(d, "applied"), get_stamp(d, "durable"));
+        if ends.is_some_and(|e| order(&x.applied) > order(&e)) {
+            (x.applied, x.durable) = Default::default(); // see update_position
+        }
         x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64)));
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
@@ -147,6 +160,7 @@ impl Repl {
             let r = conn.take().map_or_else(|| Peer::dial(&who.1, most), Ok).and_then(|mut p| p.call(&body, most).map(|r| (p, r)));
             st = self.lock();
             let i = st.others.iter().position(|x| x.id == who.0 && x.host == who.1);
+            let r = r.and_then(|(p, d)| self.same_set(&st, &d).map(|_| (p, d)));
             match r {
                 Ok((p, d)) => {
                     conn = Some(p);
@@ -247,6 +261,7 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(INCONSISTENT_REPLICA_SET_NAMES, format!("Our set name of {} does not match name {name} reported by remote node", r.name));
     }
     let mut st = r.lock();
+    r.same_set(&st, cx.body)?;
     r.learn(cx.srv, &mut st, cx.body);
     if let Some(i) = get(cx.body, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) {
         st.others[i].called = now_ms();

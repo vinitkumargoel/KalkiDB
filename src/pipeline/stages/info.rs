@@ -316,7 +316,10 @@ impl Step for OfColl {
             Ask::Coll(_) => "collStats",
             Ask::Indexes => "indexStats",
             Ask::Plans => "planCacheRead",
-            Ask::Catalog => "listCollections",
+            Ask::Catalog => {
+                out.push((at.db.into(), at.coll.unwrap_or("").into(), "listIndexes"));
+                "listCollections"
+            }
         };
         out.push((at.db.into(), at.coll.unwrap_or("").into(), act));
     }

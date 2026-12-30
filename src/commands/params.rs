@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{LazyLock, RwLock};
 
 /// The parameters in order: a name; its kind (i 32 bits, l 64 bits, d a fraction, b true or false, s text); letters for what
-/// holds of it (s and r: can be set at startup and at runtime, e: has an effect here); its value; and its bound.
+/// holds of it (s and r: can be set at startup and at runtime, e: has an effect here, p: stands for a protection that there is
+/// not, so that it can't be set); its value; and its bound.
 const TABLE: &str = include_str!("params.txt");
 /// How many clients have to encrypt: the values of tlsMode and those of its older name, sslMode.
 pub const TLS_MODES: [&str; 4] = ["disabled", "allowTLS", "preferTLS", "requireTLS"];
@@ -73,6 +74,10 @@ impl Param {
     fn take(&self, e: &El) -> Res<V<'static>> {
         let name = self.name;
         let refuse = |why: &str| bad(format!("Failed validating {name}: {why}"));
+        // whoever sets such a one relies on it
+        if self.has('p') && !(self.kind == b's' && e.as_str() == Some(self.value) || self.kind == b'b' && !e.truthy()) {
+            return bad(format!("{name} protects nothing here, because this server does not do what it stands for, so that it can't be set"));
+        }
         if name == "logLevel" {
             return match number(e) {
                 Some(n) if n > -1.0 && n < 2147483648.0 => Ok(V::i32((n as i32).min(5))),
@@ -126,6 +131,7 @@ impl Param {
         let n = v.el().as_i64().unwrap_or(0);
         match self.name {
             "transactionLifetimeLimitSeconds" => txn::LIFETIME.store(n as u64, Relaxed),
+            "maxConcurrentMultiDocumentTransactions" => txn::MOST_OPEN.store(n as usize, Relaxed),
             "maxTransactionLockRequestTimeoutMillis" => txn::LOCK_WAIT.store(n, Relaxed),
             "minSnapshotHistoryWindowInSeconds" => {
                 mvcc::WINDOW.store(n as u64, Relaxed);
@@ -300,6 +306,9 @@ fn next_cluster_mode(cx: &Cx, p: &Param, e: &El) -> Res<V<'static>> {
     }
     if STEPS.iter().position(|m| *m == was).is_some_and(|n| i != n + 1) {
         return err(5579202, format!("Illegal state transition for clusterAuthMode from '{was}' to '{to}'"));
+    }
+    if i > 0 {
+        return bad(format!("Members show each other the key of --keyFile here and nothing else, so that clusterAuthMode can't be '{to}'"));
     }
     Ok(V::str(STEPS[i]))
 }

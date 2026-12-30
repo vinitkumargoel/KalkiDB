@@ -96,6 +96,11 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             cx.need(On::Ns(d, c), "find")?;
         }
     }
+    // whoever puts a user or a role in the place of one there is takes the old one away
+    let mut replaces = true;
+    for a in ["dropUser", "dropRole", "revokeRole"] {
+        replaces &= cx.may(&On::Db(&db), a);
+    }
     let docs = |k: &str| -> Res<Option<Vec<Vec<u8>>>> {
         let Some(ns) = opt_str(cx.body, k).filter(|n| !n.is_empty()) else { return Ok(None) };
         let Some(c) = cx.srv.db.coll(ns)? else { return Ok(Some(vec![])) };
@@ -123,17 +128,15 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     accounts(cx, |cat| {
         let here = |d: &str| db.is_empty() || d == db;
+        let there = roles.iter().flatten().any(|x| cat.roles.iter().any(|r| x.name == r.name && x.db == r.db)) || users.iter().flatten().any(|x| cat.users.iter().any(|r| x.name == r.name && x.db == r.db));
+        if there && !replaces {
+            return err(UNAUTHORIZED, "not authorized to replace users and roles that exist already");
+        }
         if let Some(v) = roles {
             cat.roles.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.roles.extend(v);
         }
-        if let Some(mut v) = users {
-            // a user of the same name stays the one that is signed in: the restore itself, as a rule
-            for x in &mut v {
-                if let Some(old) = cat.users.iter().find(|r| x.name == r.name && x.db == r.db) {
-                    x.id = old.id;
-                }
-            }
+        if let Some(v) = users {
             cat.users.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.users.extend(v);
         }

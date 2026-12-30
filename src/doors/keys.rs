@@ -2,6 +2,7 @@
 //! own, so that the rights hold for it as for everybody else, and both are copied to other members like those of anyone. What rights can't
 //! say, such as when a key ends, is kept in the user's customData.
 use super::run::ask;
+use super::web_server::lock;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::hex;
@@ -11,8 +12,34 @@ use crate::storage::people::User;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use aws_lc_rs::{constant_time, digest};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
+/// Keys that are being changed. Each change reads the key and writes all of it, so two at once could undo each other: a key that was
+/// stopped would be open again. Static, because the command has no way to the doors; ids are random, so databases that share a process don't
+/// get into each other's way.
+static CHANGING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static CHANGED: Condvar = Condvar::new();
+pub struct Changing(String);
+impl Changing {
+    pub fn begin(id: &str) -> Res<Changing> {
+        let all = lock(&CHANGING);
+        let (mut all, late) = CHANGED.wait_timeout_while(all, Duration::from_secs(10), |a| a.contains(id)).unwrap_or_else(|e| e.into_inner());
+        if late.timed_out() {
+            return bad("Another change of this key is still under way. Try again.");
+        }
+        all.insert(id.into());
+        Ok(Changing(id.into()))
+    }
+}
+impl Drop for Changing {
+    fn drop(&mut self) {
+        lock(&CHANGING).remove(&self.0);
+        CHANGED.notify_all();
+    }
+}
 /// What keys are for. There is one of these for agents and one for programs.
 pub struct Kind {
     /// The names of their users and roles begin with this.

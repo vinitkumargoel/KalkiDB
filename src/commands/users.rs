@@ -1,10 +1,15 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
 use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, SECRET, WRITES};
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
+use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::commands::params;
 use crate::storage::people::{Role, User};
 use crate::storage::store::Catalog;
+use crate::storage::txn;
+use crate::types::bson::new_uuid;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering::*;
 
 mod listing;
@@ -61,22 +66,63 @@ pub const COMMANDS: &[Command] = &[
 
 /// Changes users or roles and stores that. All or nothing.
 fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
+    // one after the other, up to the end of what belongs to users that are dropped: nobody gets their name before that
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut cat = cx.srv.db.change_catalog();
     let old = (cat.users.clone(), cat.roles.clone());
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
-    let r = f(&mut cat).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
+    let r = f(&mut cat).and_then(|_| own_ids(&old.0, &mut cat.users)).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
     if r.is_err() {
-        (cat.users, cat.roles) = old;
+        (cat.users, cat.roles) = old.clone();
     }
     // looked at after the rollback: a first user that could not be stored must not end the localhost exception
     if !cat.users.is_empty() {
         cx.srv.settled.store(true, Relaxed);
     }
+    if r.is_ok() {
+        // without the catalog: ending a transaction locks its collections
+        let now = cat.users.clone();
+        std::mem::drop(cat);
+        gone(cx.srv, &old.0, &now);
+    }
     r
 }
-/// Has the server no user yet, and is this someone at the machine itself? They may make the first one.
+/// Whoever is dropped takes their cursors and open transactions along: the next user of that name is somebody else. The caller must not
+/// have the catalog locked.
+pub fn gone(srv: &Server, old: &[User], now: &[User]) {
+    let left: Vec<&User> = old.iter().filter(|u| !now.iter().any(|n| n.id == u.id)).collect();
+    if !left.is_empty() {
+        srv.cursors.lock().unwrap().retain(|_, c| !c.is_of(|id| left.iter().any(|u| u.id == *id)));
+        let keys: Vec<Vec<u8>> = left.iter().map(|u| txn::user(&u.name, &u.db)).collect();
+        srv.db.sessions.kill(&srv.db, Some(&|k| keys.iter().any(|u| k[16..] == u[..])));
+        if part() == Part::Router {
+            srv.cluster().txns.end_of(srv.cluster(), &keys);
+        }
+    }
+}
+/// Users get their ids here and nowhere else, whatever a record says that a client has sent: a connection is known by the id of its user,
+/// so whoever could choose one would be somebody else. A user that keeps its name stays the one that is signed in, and none gets the
+/// name that the servers of a cluster go by.
+fn own_ids(old: &[User], users: &mut [User]) -> Res<()> {
+    if users.iter().any(|u| (&u.name[..], &u.db[..]) == crate::storage::txn::MEMBER) {
+        return bad("no user can be called __system in the database local: that is how the servers of a cluster sign in");
+    }
+    let had: HashMap<(&str, &str), [u8; 16]> = old.iter().map(|u| ((&u.db[..], &u.name[..]), u.id)).collect();
+    for u in users {
+        u.id = had.get(&(&u.db[..], &u.name[..])).copied().unwrap_or_else(new_uuid);
+    }
+    Ok(())
+}
+/// Has the server no user yet, and is this someone at the machine itself? They may make the first one, but only where it belongs: the
+/// users of a cluster are on its config servers, and a shard may get some of its own only before it is added. An arbiter never has any, and
+/// neither does a member that is still copying the others.
 pub fn nobody(cx: &Cx) -> bool {
+    newcomer(cx) && cx.srv.repl.as_ref().is_none_or(|r| r.starts_out()) && !(part() == Part::Shard && cx.srv.cluster().config().is_ok())
+}
+/// The same for any member. They may at least see what the set says of itself, to find the member where the first user can be made.
+pub fn newcomer(cx: &Cx) -> bool {
     cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty() && params::on("enableLocalhostAuthBypass")
 }
 fn invalidate(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {

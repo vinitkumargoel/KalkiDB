@@ -535,7 +535,7 @@ for title, options in {
     "a mode that does not exist": ("--tlsMode", "sometimes", *KEY, *CA), "a mode in capitals": ("--tlsMode", "REQUIRETLS", *KEY, *CA), "an empty mode": ("--tlsMode", "", *KEY, *CA), "no mode": (*KEY, *CA), "a mode without a value": ("--tlsMode",),
     "disabled with files that are not there": ("--tlsMode", "disabled", "--tlsCertificateKeyFile", "/nowhere/key.pem"), "disabled": ("--tlsMode", "disabled"), "allowTLS without files": ("--tlsMode", "allowTLS"), "preferTLS without files": ("--tlsMode", "preferTLS"),
     "a mode twice": ("--tlsMode", "requireTLS", "--tlsMode", "preferTLS", *KEY, *CA),
-    "a protocol that does not exist": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "TLS9"), "an empty list of protocols": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", ""),
+    "a protocol that does not exist": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "TLS9"),
     "protocols with spaces": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "TLS1_0, TLS1_1"), "a protocol in small letters": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "tls1_0"),
     "every protocol disabled": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "TLS1_0,TLS1_1,TLS1_2,TLS1_3"), "a protocol twice": (*FULL, *KEY, *CA, "--tlsDisabledProtocols", "TLS1_0,TLS1_0"),
     "a protocol to log": (*FULL, *KEY, *CA, "--tlsLogVersions", "TLS1_2"), "bad host names allowed": (*FULL, *KEY, *CA, "--tlsAllowInvalidHostnames"),

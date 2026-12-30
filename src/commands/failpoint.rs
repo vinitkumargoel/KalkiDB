@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::time::Duration;
 
 pub const COMMANDS: &[Command] = &[
-    row("configureFailPoint", configure, Need::None).pooled().with(FOR_TESTS),
-    row("testVersion2", version_2, Need::None).pooled().with(FOR_TESTS),
+    row("configureFailPoint", configure, Need::Cluster("setParameter")).pooled().with(FOR_TESTS),
+    row("testVersion2", version_2, Need::Signed).pooled().with(FOR_TESTS),
 ];
 /// Does nothing, and is not in version 1 of the API: drivers test with it what a strict client is told.
 fn version_2(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

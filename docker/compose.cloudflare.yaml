@@ -2,12 +2,11 @@
 # docker compose -f compose.yaml -f compose.cloudflare.yaml up -d --wait
 services:
   kalkidb:
-    image: kalkidb:local # 0.1.1 has no --http yet: build this one with docker build -t kalkidb:local .
     # the tunnel's network is believed when it says where a request comes from
     command: ["--dashboard", "0.0.0.0:28017", "--http", "0.0.0.0:30017", "--httpProxy", "172.30.17.0/24"]
     networks: [default, tunnel]
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     restart: unless-stopped
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:

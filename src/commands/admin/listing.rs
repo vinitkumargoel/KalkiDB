@@ -71,10 +71,15 @@ pub(super) fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// Checks the right to list collections. True: only those that the user has some right on.
 pub fn sees_own(cx: &mut Cx) -> Res<bool> {
     if cx.may(&On::Db(cx.db), "listCollections") {
-        return Ok(false);
+        return cx.need(On::Db(cx.db), "listCollections").map(|_| false);
     }
     let own = opt_bool(cx.body, "nameOnly", false) && opt_bool(cx.body, "authorizedCollections", false) && rights::any_in(&cx.sess.privs, cx.db);
-    if own { Ok(true) } else { cx.need(On::Db(cx.db), "listCollections").map(|_| false) }
+    if own {
+        cx.notes(rights::Place::In(cx.db.into()), "");
+        Ok(true)
+    } else {
+        cx.need(On::Db(cx.db), "listCollections").map(|_| false)
+    }
 }
 
 /// So many collections are listed on a network thread, where others wait meanwhile.
@@ -218,7 +223,7 @@ pub(super) fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 /// The collections of this database, or of all when it is asked from admin.
 pub(super) fn cluster_catalog(cx: &mut Cx, want: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let all = cx.db == "admin";
-    cx.need(if all { On::Cluster } else { On::Db(cx.db) }, if all { "listDatabases" } else { "listCollections" })?;
+    cx.need(if all { On::Cluster } else { On::Db(cx.db) }, if all { "listClusterCatalog" } else { "listCollections" })?;
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().filter(|c| all || c.db_name() == cx.db).cloned().collect();
     for c in list {
         let d = o.begin();

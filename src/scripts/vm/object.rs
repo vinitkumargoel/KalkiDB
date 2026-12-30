@@ -68,7 +68,6 @@ impl<'a> Js<'a> {
     }
     pub fn array(&mut self, v: Vec<Val>) -> R<Val> {
         let p = self.proto(Class::Array)?;
-        self.grow(v.capacity() * size_of::<Val>())?;
         Ok(Obj(self.make(Kind::Array(v), p)?))
     }
     /// The bytes a document is read from.
@@ -195,7 +194,6 @@ impl<'a> Js<'a> {
             return Ok(Obj(self.ctor(c)?)); // there is one of each, and it makes itself
         }
         let p = self.proto(c)?;
-        self.grow(b.len())?;
         Ok(Obj(self.make(Kind::Mongo(t, b), p)?))
     }
     /// Reads all fields of a document object, before it is changed or walked.

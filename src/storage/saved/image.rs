@@ -356,6 +356,11 @@ impl Db {
         Ok(true)
     }
 }
+/// Was there a catalog when the server stopped?
+pub fn had_catalog(dir: &Path) -> bool {
+    let known = || long(&mut open(&dir.join("start"), START)?.1.get(6 * 8..)?);
+    known().is_some_and(|c| c != hash_bytes(4, &[]))
+}
 /// Opens the data the way leave() left it. None: something has changed since, or there is no such file.
 pub fn fast(dir: &Path) -> Option<Fast> {
     if sys::DIRECT {

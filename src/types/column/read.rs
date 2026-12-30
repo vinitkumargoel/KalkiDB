@@ -19,6 +19,10 @@ impl Values {
     pub fn get(&self, i: usize) -> Option<El<'_>> {
         self.all.get(i).filter(|a| a.0 != MISSING).map(|a| self.at(a))
     }
+    /// Bytes that they take.
+    fn size(&self) -> usize {
+        self.buf.len() + self.all.len() * size_of::<At>()
+    }
     fn at(&self, a: &At) -> El<'_> {
         El { t: a.0, key: b"", v: &self.buf[a.1..a.2] }
     }
@@ -28,8 +32,27 @@ impl Values {
         (t, from, self.buf.len())
     }
 }
-/// None: it is no column, or its values take more than `most` bytes.
-pub fn read(col: &[u8], most: usize) -> Option<Values> {
+/// Room for the columns of a bucket. A few bytes can say thousands of times that a value is the same, so what they become is counted while
+/// they are read.
+pub struct Room {
+    /// How many values a column has.
+    pub count: usize,
+    /// Bytes that are left for all columns together.
+    pub left: usize,
+}
+impl Room {
+    /// Is there room for a value more in a column that has these, which took so much work to read?
+    fn has(&self, vals: &Values, work: usize) -> bool {
+        vals.all.len() <= self.count && vals.size().saturating_add(work) <= self.left
+    }
+}
+/// None: it is no column, or there is no room for its values.
+pub fn read(col: &[u8], room: &mut Room) -> Option<Values> {
+    let vals = values(col, room)?;
+    room.left -= vals.size();
+    Some(vals)
+}
+fn values(col: &[u8], room: &Room) -> Option<Values> {
     let mut vals = Values { buf: vec![], all: vec![] };
     let (mut p, mut one) = (col, Stream::new(NONE));
     loop {
@@ -37,7 +60,7 @@ pub fn read(col: &[u8], most: usize) -> Option<Values> {
             match p.first()? {
                 0 => return (p.len() == 1).then_some(vals),
                 APART..=APART_ARRAY => {
-                    p = apart(p, &mut vals, most)?;
+                    p = apart(p, &mut vals, room)?;
                     one = Stream::new(NONE);
                     continue;
                 }
@@ -46,20 +69,20 @@ pub fn read(col: &[u8], most: usize) -> Option<Values> {
         }
         let v = one.next(&mut p, &mut vals)?;
         vals.all.push(v);
-        if vals.buf.len() + vals.all.len() * size_of::<At>() > most {
+        if !room.has(&vals, 0) {
             return None;
         }
     }
 }
 /// Documents that were taken apart: a pattern, and then for each of its fields what a column has. Whichever of them needs more
 /// first finds it first.
-fn apart<'a>(p: &'a [u8], vals: &mut Values, most: usize) -> Option<&'a [u8]> {
+fn apart<'a>(p: &'a [u8], vals: &mut Values, room: &Room) -> Option<&'a [u8]> {
     let (arrays, pattern) = (p[0] >= APART_ALL, validate(&p[1..]).ok()?);
     let root = if p[0] == APART_ARRAY { ARRAY } else { DOC };
     let mut p = &p[1 + pattern.len()..];
     let mut fields = vec![];
     leaves(pattern, arrays, vals, &mut fields);
-    let mut o = vec![];
+    let (mut o, mut work) = (vec![], 0);
     loop {
         if fields.first()?.is_dry() && p.first() == Some(&0) {
             return Some(&p[1..]);
@@ -72,7 +95,9 @@ fn apart<'a>(p: &'a [u8], vals: &mut Values, most: usize) -> Option<&'a [u8]> {
         let there = together(pattern, arrays, vals, &mut found.iter(), &mut o);
         let v = if there { vals.put(root, &o) } else { NONE };
         vals.all.push(v);
-        if vals.buf.len() + vals.all.len() * size_of::<At>() > most {
+        // fields that are missing everywhere take no place, but time
+        work += fields.len();
+        if !room.has(vals, work) {
             return None;
         }
     }
@@ -161,6 +186,7 @@ impl<'a> Stream<'a> {
                 match c {
                     MISSING => return None,
                     DOC | ARRAY if validate(v).ok()?.len() != v.len() => return None,
+                    CODEWS if scope(v).is_none_or(|(_, d)| validate(d).map_or(0, |x| x.len()) != d.len()) => return None,
                     _ => {}
                 }
                 *p = &rest[1 + v.len()..];

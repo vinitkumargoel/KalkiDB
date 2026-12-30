@@ -216,7 +216,7 @@ impl Db {
                 drop(d);
                 self.wait()?;
             } else if !c.is_dropped() {
-                match self.move_to(&c, &mut d, to, c.options(), replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
+                match self.move_to(&c, &mut d, to, None, replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
                     Err(e) if e.code == crate::base::err::MOVED => {} // the target is another one by now
                     r => return r,
                 }
@@ -227,23 +227,26 @@ impl Db {
     pub fn limit(&self, c: &Coll, capped: (i64, i64), indexes: bool) -> Res<()> {
         let mut d = self.take(c)?;
         let idx = if indexes { vec![] } else { std::mem::take(&mut d.0.idx) };
-        let mut options = (*c.options()).clone();
-        options.capped = Some(capped);
-        let r = self.move_to(c, &mut d, &c.ns, Arc::new(options), true, Some((c, 0)));
+        let r = self.move_to(c, &mut d, &c.ns, Some(capped), true, Some((c, 0)));
         if r.is_err() && !indexes {
             d.0.idx = idx;
         }
         r
     }
-    /// Gives a collection's data to a new one with another name or other limits. `there`: what has the name `to` now, locked by the
+    /// Gives a collection's data to a new one with another name or other limits (`capped`). `there`: what has the name `to` now, locked by the
     /// caller, and how many documents it has. If that is another one by then, MOVED.
-    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, options: Arc<Options>, replace: bool, there: Option<(&Coll, i64)>) -> Res<()> {
+    fn move_to(&self, c: &Coll, d: &mut Data, to: &str, capped: Option<(i64, i64)>, replace: bool, there: Option<(&Coll, i64)>) -> Res<()> {
         let mut cat = self.change_catalog();
         if c.is_dropped() || cat.colls.get(to).map(Arc::as_ptr) != there.map(|t| std::ptr::from_ref(t.0)) {
             return err(crate::base::err::MOVED, "");
         }
         if cat.colls.contains_key(to) && !replace {
             return err(NAMESPACE_EXISTS, "target namespace exists");
+        }
+        // (they can change until the catalog is locked)
+        let mut options = c.options();
+        if capped.is_some() {
+            Arc::make_mut(&mut options).capped = capped;
         }
         d.drop_half_by_id();
         // Their builders find them gone from the old Coll and give up; the new one would hold them half built for good.

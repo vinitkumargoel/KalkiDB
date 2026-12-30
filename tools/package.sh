@@ -15,7 +15,13 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 out=$PWD/target/packages
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# from nothing, so that SHA256SUMS never lists a file of another commit; more kinds of the same commit may be added
+if [ "$(cat "$out/COMMIT" 2>/dev/null)" != "$commit" ] && [ -n "$(ls -A "$out" 2>/dev/null)" ]; then
+    echo "package.sh: $out has files of another commit: move or delete them first" >&2
+    exit 1
+fi
 mkdir -p "$out" "$work/source"
+echo "$commit" >"$out/COMMIT"
 git archive HEAD | tar -x -C "$work/source"
 
 # the documentation comes along: --help names it, and links that lead out of it lead to the repository

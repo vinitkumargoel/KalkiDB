@@ -65,6 +65,7 @@ pub(super) fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             _ => exists(format!("with different options: {}, requested: {}", shown(&have), shown(&new))),
         };
     }
+    let _views = new.view.is_some().then(|| db.views.lock().unwrap_or_else(|e| e.into_inner()));
     // only of a new one: what is there already is said first
     if let Some(v) = &new.view {
         check_view(cx, &ns, v, new.rule)?;

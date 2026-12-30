@@ -180,7 +180,7 @@ pub(super) fn no_expr(filter: Option<El>) -> Res<()> {
 pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
     let db = &cx.srv.db;
     let by = if cx.name.starts_with("find") { "findAndModify" } else { "update" };
-    let new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
+    let mut new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
     let id = get(&new, b"_id").unwrap();
     if id.t == ARRAY && matches!(u, Update::Replace(..)) {
         return err(NOT_SINGLE_VALUE_FIELD, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
@@ -189,21 +189,28 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option
     cx.run.free(ns)?;
     let was = if cx.held.is_some() { oplog::marks(oplog::UPSERT) } else { 0 };
     let c = cx.coll_or_new(ns)?;
-    let new = fit(&c, &new, None, opt_bool(cx.body, "bypassDocumentValidation", false)).map_err(|e| refused(e, by))?.into_owned();
+    let free = opt_bool(cx.body, "bypassDocumentValidation", false);
     let view = cx.run.view.clone();
     if view.is_some() {
         // nobody can get in between, and what others have inserted since shows as a conflict
         {
             let mut d = c.change()?;
+            new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new).map_err(|e| refused(e, by))?;
         }
         cx.run.writes.changes += 1;
         return Ok(Some(new));
     }
     let looked = (cx.run.count.keys, cx.run.count.docs);
+    let mut fits = false;
     loop {
         let mut d = c.change()?;
         check_live(&c)?;
+        // (the options cannot change while it is locked)
+        if !fits || c.is_choosy() {
+            new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
+            fits = true;
+        }
         let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
         (cx.run.count.keys, cx.run.count.docs) = looked; // this second look is our own
         if there {

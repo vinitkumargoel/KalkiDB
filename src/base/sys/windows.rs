@@ -142,6 +142,9 @@ pub fn private_to_append(p: &Path) -> io::Result<File> {
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     std::fs::create_dir_all(p)
 }
+pub fn new_private_dir(p: &Path) -> io::Result<()> {
+    std::fs::create_dir(p)
+}
 /// May only the owner read this? The rights here are lists that say much more than that, so nobody is turned away.
 pub fn is_private(_: &std::fs::Metadata) -> bool {
     true
@@ -1112,6 +1115,13 @@ pub fn end_now() -> ! {
     std::process::abort()
 }
 
+/// Where the stack of this thread ends, and its size.
+pub fn stack() -> (usize, usize) {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: asks about the thread that runs this.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low, high - low)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,9 +2,13 @@
 
 Mongoose, several times faster. Your models, schemas, hooks and queries stay as they are.
 
+**It is not on npm yet**, and neither is `@kalkidb/client`. Run `npm pack` in `packages/client` and in `packages/mongoose` of this repository, and install both files together:
+
 ```bash
-npm install @kalkidb/mongoose        # beside mongoose 8 or 9, which stays installed
+npm install ./kalkidb-client-<version>.tgz ./kalkidb-mongoose-<version>.tgz        # beside mongoose, which stays installed
 ```
+
+It works with Mongoose 8 and 9. Use 9: Mongoose 8 brings a version of the `mongodb` driver with a serious fault that is not fixed for it.
 
 Then load it once, where your program starts:
 
@@ -16,8 +20,6 @@ That is all. The other files go on with `import mongoose from "mongoose"`, and s
 
 If you would rather not touch the code, start it with `node --import @kalkidb/mongoose server.js`. And if you want to change the imports, `import mongoose, { Schema } from "@kalkidb/mongoose"` gives you the same
 Mongoose, with its types for TypeScript.
-
-Neither this package nor `@kalkidb/client` is on npm yet. Until then, `npm pack` in `packages/client` and in `packages/mongoose`, and `npm install` both files together.
 
 ## How much faster
 

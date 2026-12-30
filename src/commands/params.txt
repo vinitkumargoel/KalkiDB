@@ -8,7 +8,7 @@ authorizationManagerCacheSize i s 100
 automationServiceDescriptor s sre -
 batchUserMultiDeletes b sr true
 clientCursorMonitorFrequencySecs i sr 4
-clusterAuthMode s r undefined
+clusterAuthMode s rp undefined
 connPoolMaxConnsPerHost i s 200
 connPoolMaxInUseConnsPerHost i s 2147483647
 cursorTimeoutMillis l sre 600000
@@ -16,7 +16,7 @@ diagnosticDataCollectionEnabled b sr true
 diagnosticDataCollectionPeriodMillis i sr 1000 >=100
 enableFlowControl b sr true
 enableLocalhostAuthBypass b se true
-enableTestCommands b s false
+enableTestCommands b se false
 enableTimeoutOfInactiveSessionCursors b sr false
 externalClientBaseBackoffMS l sr 0 >=0
 featureCompatibilityVersion s -e -
@@ -48,18 +48,18 @@ logComponentVerbosity s sr -
 logLevel i sr 0
 logicalSessionRefreshMillis i s 300000
 maxBSONDepth i s 200
-maxConcurrentMultiDocumentTransactions i sr 10000 >=0
+maxConcurrentMultiDocumentTransactions i sre 10000 >=0
 maxIndexBuildMemoryUsageMegabytes d sr 200.0 >=50
 maxLogSizeKB i sr 10 >=0
-maxNumActiveUserIndexBuilds i sr 3 >=0
-maxSessions i s 1000000
+maxNumActiveUserIndexBuilds i srp 3 >=0
+maxSessions i se 1000000
 maxTransactionLockRequestTimeoutMillis i sre 5
 maxValidateMBperSec i sr 0 >=0
 maxValidateMemoryUsageMB i sr 200 >0
 minSnapshotHistoryWindowInSeconds i sre 300 >=0
 notablescan b sre false
-opensslCipherConfig s s HIGH:!EXPORT:!aNULL@STRENGTH
-opensslCipherSuiteConfig s s -
+opensslCipherConfig s sp HIGH:!EXPORT:!aNULL@STRENGTH
+opensslCipherSuiteConfig s sp -
 orphanCleanupDelaySecs i sre 900 >=0
 periodicNoopIntervalSecs i s 10
 planCacheSize s sr 5%
@@ -85,7 +85,7 @@ tcpFastOpenQueueSize i s 1024
 tcpFastOpenServer b s true
 tlsMode s re disabled
 tlsUseSystemCA b se false
-tlsWithholdClientCertificate b s false
+tlsWithholdClientCertificate b sp false
 tlsX509ExpirationWarningThresholdDays i s 30
 traceExceptions b sr false
 transactionLifetimeLimitSeconds i sre 60 >=1

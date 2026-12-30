@@ -150,7 +150,8 @@ fn unread(dir: &Path, only: bool) -> io::Result<(BTreeMap<u64, Unread>, Vec<bool
             continue;
         }
         let file = File::options().read(true).write(!only).open(&path)?;
-        let mut len = file.metadata()?.len();
+        // no segment is longer, so what somebody has put behind it is not looked at
+        let mut len = file.metadata()?.len().min(SEG);
         let h = header(&file)?;
         let Some(head) = Head::read(&h) else {
             if len > SHDR && h.iter().any(|&b| b != 0) {

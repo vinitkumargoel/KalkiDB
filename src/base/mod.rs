@@ -8,6 +8,7 @@ pub mod crew;
 pub mod err;
 pub mod events;
 pub mod fail;
+pub mod flags;
 pub mod hash;
 pub mod heap;
 pub mod lock;

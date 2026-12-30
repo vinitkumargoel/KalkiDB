@@ -12,14 +12,15 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
 stringprep.workspace = true
+zeroize.workspace = true
 zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
 
 # Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
-# src/base/sys/linux.rs sets options by number
+# another one may take more memory: measure that before moving on. dependabot tells of new ones
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "=0.1.52", default-features = false }
-libmimalloc-sys = { version = "=0.1.49", default-features = false, features = ["extended"] }
+mimalloc = { version = "=3.7.3", default-features = false }
+libmimalloc-sys = { version = "=3.7.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -60,7 +61,16 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 aws-lc-sys = { version = "0.48", default-features = false, features = ["all-bindings"] }
 # how passwords with letters beyond ASCII have to be written before they are hashed (RFC 4013)
 stringprep = "0.1"
+# clears passwords out of memory in a way that the compiler does not leave out; rustls brings it along
+zeroize = "1"
 # compression with zstd: the standard library for it, which is faster than what we had of our own
 zstd-safe = { version = "7", default-features = false, features = ["std", "experimental", "zdict_builder"] }
 # commands of an application run on stacks of our own, because its threads may have small ones
 psm = "0.1"
+
+# for a developer's own tests: nearly as fast as `release`, and built in a fraction of the time
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

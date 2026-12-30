@@ -54,6 +54,16 @@ impl<'a> Js<'a> {
         }
         self.peek(s)
     }
+    /// Something goes through n letters in one instruction. Short text costs no more than the instruction, which is counted.
+    #[inline]
+    pub fn goes_through(&mut self, n: usize) -> R<()> {
+        if n < 64 { Ok(()) } else { self.work(n / 16) }
+    }
+    /// The text of a string to keep or to look at while the Vm goes on.
+    pub fn copy_of(&mut self, s: Id) -> R<Text> {
+        self.goes_through(self.len(s))?;
+        Ok(self.flat(s).clone())
+    }
     pub fn string(&mut self, s: Id) -> String {
         self.flat(s).string()
     }
@@ -94,23 +104,25 @@ impl<'a> Js<'a> {
         };
         Ok(Str(self.text(t)?))
     }
-    pub fn same_text(&mut self, a: Id, b: Id) -> bool {
+    pub fn same_text(&mut self, a: Id, b: Id) -> R<bool> {
         if a == b {
-            return true;
+            return Ok(true);
         }
         if self.len(a) != self.len(b) {
-            return false;
+            return Ok(false);
         }
+        self.goes_through(self.len(a))?;
         self.flat(a);
         self.flat(b);
-        self.peek(a) == self.peek(b)
+        Ok(self.peek(a) == self.peek(b))
     }
-    pub fn cmp_text(&mut self, a: Id, b: Id) -> std::cmp::Ordering {
+    pub fn cmp_text(&mut self, a: Id, b: Id) -> R<std::cmp::Ordering> {
+        self.goes_through(self.len(a).min(self.len(b)))?;
         self.flat(a);
         self.flat(b);
-        match (self.peek(a), self.peek(b)) {
+        Ok(match (self.peek(a), self.peek(b)) {
             (Text::A(p), Text::A(q)) => p.cmp(q),
             (p, q) => (0..p.len()).map(|i| p.at(i)).cmp((0..q.len()).map(|i| q.at(i))),
-        }
+        })
     }
 }

@@ -17,6 +17,14 @@ It listens on `localhost:27017`, and its dashboard is at <http://localhost:28017
 
 ## Install it as a service
 
+The next step runs as root, so make sure first that the download is what was published. `SHA256SUMS` is beside it; put both into one directory:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS     # has to say OK
+```
+
+Then, in the unpacked directory:
+
 ```bash
 sudo ./install.sh
 ```

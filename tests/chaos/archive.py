@@ -76,7 +76,7 @@ def make_key(cx):
     path = f"{ROOT}/secret{len(os.listdir(ROOT))}"
     with open(path, "w") as f:
         f.write("a secret for tests, " + "x" * cx.R.randrange(12, 60))
-    os.chmod(path, 0o644)
+    os.chmod(path, 0o600)  # what others can read gets a warning
     return path
 
 

@@ -9,7 +9,7 @@ const root = path.join(__dirname, "../..");
 const run = (what, args) => execFileSync(what, args, { stdio: "inherit", cwd: root });
 let library = process.env.KALKIDB_LIBRARY;
 if (!library) {
-  run("cargo", ["build", "--release", "-p", "kalkidb-library"]);
+  run("cargo", ["build", "--release", "--locked", "-p", "kalkidb-library"]);
   library = path.join(root, "target/release/libkalkidb.a");
 }
 // the headers that came with this Node.js; what they declare stays the same for all versions

@@ -265,6 +265,8 @@ pub(super) fn taken(p: &[u8]) -> Result<&[u8], Option<Err>> {
     })
 }
 /// Takes a message apart. None: it breaks the protocol, and nothing after it on the connection can be trusted.
+/// A message with more lists of documents than this is no command's.
+const MOST_LISTS: usize = 8;
 fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Option<Err>> {
     #[allow(non_upper_case_globals)]
     const Broken: Option<Err> = None;
@@ -301,7 +303,8 @@ fn parse_message(op: u32, m: &[u8]) -> Result<Parsed<'_>, Option<Err>> {
                     while !d.is_empty() {
                         d = &d[taken(d)?.len()..];
                     }
-                    if seqs.iter().any(|s: &(&str, _)| s.0 == name) {
+                    // (no command has more than two)
+                    if seqs.len() == MOST_LISTS || seqs.iter().any(|s: &(&str, _)| s.0 == name) {
                         return Err(Broken);
                     }
                     seqs.push((name, docs));

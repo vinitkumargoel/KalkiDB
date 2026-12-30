@@ -2,7 +2,7 @@
 //! What belongs to one task has a type of its own: `Kept` is also on disk, `Election` says when to stand, `Copies` whom to copy from.
 use crate::base::cluster_part;
 use crate::commands::cmd::Server;
-use crate::replication::config::{Config, Member};
+use crate::replication::config::{Config, MOST_TERM, Member};
 use crate::replication::election::Election;
 use crate::replication::kept::Kept;
 use crate::replication::member::Other;
@@ -28,6 +28,13 @@ pub struct State {
     /// Changes when there is progress to report to the member this one copies from.
     pub(super) tell: u64,
 }
+/// More elections than this cannot have passed since a member last heard of the others.
+const LEAP: i64 = 1 << 24;
+fn unlikely(term: i64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| eprintln!("replication: another member speaks of term {term}, which cannot be: that is ignored"));
+}
+
 /// Whom this member copies from.
 #[derive(Default)]
 pub(super) struct Copies {
@@ -92,6 +99,10 @@ impl State {
     }
     /// Another member is in a later term.
     pub(super) fn see_term(&mut self, r: &Repl, srv: &Server, term: i64) {
+        if term > MOST_TERM || term - self.kept.term > LEAP {
+            // each election adds one. Taking this over would use up the terms that there are, for the whole set
+            return unlikely(term);
+        }
         if term > self.kept.term {
             (self.kept.term, self.kept.vote) = (term, None);
             if self.role == Role::Primary {

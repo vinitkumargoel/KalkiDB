@@ -22,7 +22,7 @@ pub fn find_text(js: &mut Js, s: Id, t: Id, from: usize, back: bool) -> R<Option
     js.work((n - from.min(n)) / 16)?;
     js.flat(t);
     js.flat(s);
-    let t = js.flat(t).clone();
+    let t = js.copy_of(t)?;
     match (js.flat(s), &t) {
         _ if from > n - m && !back => return Ok(None),
         (Text::A(_), Text::W(_)) => return Ok(None),
@@ -131,7 +131,7 @@ pub(super) fn pad(js: &mut Js, this: Val, a: &Args, start: bool) -> R<Val> {
         Undef => Text::new(" "),
         v => {
             let f = js.to_string(v)?;
-            js.flat(f).clone()
+            js.copy_of(f)?
         }
     };
     let len = js.len(s);
@@ -236,7 +236,7 @@ pub(super) static STRING_PROTO: &[Spec] = &[
         if n < 0.0 {
             return js.range_error("repeat count must be non-negative");
         }
-        let t = js.flat(s).clone();
+        let t = js.copy_of(s)?;
         let t = repeat(js, &t, if t.len() == 0 { 0 } else { n.min(4e18) as usize })?;
         js.text(t).map(Str)
     }),
@@ -250,7 +250,7 @@ pub(super) static STRING_PROTO: &[Spec] = &[
     }),
     f("localeCompare", 1, |js, this, a| {
         let (s, t) = (text_of(js, this, "localeCompare")?, js.to_string(a.at(js, 0))?);
-        let (s, t) = (js.flat(s).clone(), js.flat(t).clone());
+        let (s, t) = (js.copy_of(s)?, js.copy_of(t)?);
         // the distance of the first letters that differ, or of the lengths
         let i = (0..s.len().min(t.len())).find(|i| s.at(*i) != t.at(*i));
         Ok(Num(i.map_or(s.len() as f64 - t.len() as f64, |i| s.at(i) as f64 - t.at(i) as f64)))
@@ -285,7 +285,7 @@ pub(super) fn matches_at(js: &mut Js, s: Id, t: Id, from: usize) -> R<Val> {
     if from + m > js.len(s) {
         return Ok(Bool(false));
     }
-    let t = js.flat(t).clone();
+    let t = js.copy_of(t)?;
     let s = js.flat(s);
     Ok(Bool((0..m).all(|j| s.at(from + j) == t.at(j))))
 }

@@ -6,6 +6,7 @@ use crate::commands::cmd::{MAX_STRANGER, Server, Session};
 use crate::commands::owed::{Owed, Tail};
 use crate::network::news::{News, Waits, look};
 use crate::network::tls::Secure;
+use super::strangers::Entry;
 use crate::network::unread::Unread;
 use crate::types::bson::MAX_MSG;
 use std::io::{self, ErrorKind, Read, Write};
@@ -24,6 +25,10 @@ pub(super) enum Line {
 pub(super) struct Conn {
     /// Accounts for `out` while the client does not take it. Before `sock`, so that it goes first.
     pub(super) held: Unread,
+    /// Its entry with those who have not said who they are, for as long as that is so. Before `sock` too.
+    pub(super) stranger: Option<Entry>,
+    /// Bytes it has sent that say nothing yet, such as a part of its TLS greeting.
+    pub(super) early: usize,
     pub(super) sock: TcpStream,
     pub(super) line: Line,
     /// Away while a pool thread runs the connection's command.
@@ -91,8 +96,18 @@ impl Conn {
         }
         self.sess = Some(sess);
     }
+    /// A command of its has been handled. It is no stranger after that, or where there are users once it has signed in.
+    pub(super) fn meet(&mut self, srv: &Server) {
+        if self.stranger.is_some() && (!srv.auth || self.sess.as_ref().is_some_and(|s| !s.users.is_empty())) {
+            self.stranger = None;
+        }
+    }
     /// Counts the input that waits here. False: the clients together have sent more than there is memory for.
     pub(super) fn counted(&mut self) -> bool {
+        if let Some(e) = &self.stranger {
+            let waits = !self.busy() && !self.turned && !(self.input.is_empty() && self.early == 0);
+            e.has(self.input.len() + self.early, waits);
+        }
         let whole = self.used && !self.input.is_empty();
         let fits = self.taken.input(if whole { self.input.capacity() } else { self.input.len() });
         if !fits {
@@ -127,12 +142,15 @@ impl Conn {
                 (false, _) => Line::Plain,
             };
         }
+        let had = v.len();
         match &mut self.line {
             Line::Tls(s) => {
-                if let Some(cert) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
+                if let Some(met) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
                     // still here: no command can have run before the handshake was over
-                    self.sess.as_mut().unwrap().cert = Some(cert);
+                    let sess = self.sess.as_mut().unwrap();
+                    (sess.cert, sess.line) = (met.cert, met.bound);
                 }
+                self.early = if v.len() > had { 0 } else { self.early + n };
             }
             _ => v.extend_from_slice(&buf[..n]),
         }

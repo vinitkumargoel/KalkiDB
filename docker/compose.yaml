@@ -1,7 +1,7 @@
 # KalkiDB in production on one machine. docs/docker.md explains it.
 services:
   kalkidb:
-    image: ghcr.io/vinitkumargoel/kalkidb:0.1.1
+    image: ghcr.io/vinitkumargoel/kalkidb:0.1.71 # as in Cargo.toml: tests/security/release.py sees to it
     container_name: kalkidb
     restart: unless-stopped
     command: ["--dashboard", "0.0.0.0:28017"]
