@@ -16,6 +16,8 @@ pub type Handler = fn(&mut Cx, &mut Vec<u8>) -> Res<()>;
 pub enum Need {
     None,
     Signed,
+    /// As Signed, but not even whoever is about to make the first user may: sessions belong to somebody.
+    User,
     Ns(&'static str),
     Db(&'static str),
     Cluster(&'static str),

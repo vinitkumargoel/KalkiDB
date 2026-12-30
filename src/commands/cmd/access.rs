@@ -176,8 +176,9 @@ impl<'a> Cx<'a> {
         }
         match n {
             Need::None => Ok(()),
-            Need::Signed if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
-            Need::Signed => Ok(()),
+            Need::Signed | Need::User if self.sess.users.is_empty() && !users::nobody(self) => err(UNAUTHORIZED, format!("Command {} requires authentication", self.name)),
+            Need::User if self.srv.auth && self.sess.users.is_empty() => err(UNAUTHORIZED, "Logical sessions require authentication"),
+            Need::Signed | Need::User => Ok(()),
             Need::Ns(a) => self.need(On::Ns(self.db, c), a),
             Need::Db(a) => self.need(On::Db(self.db), a),
             Need::Cluster(a) => self.need(On::Cluster, a),
