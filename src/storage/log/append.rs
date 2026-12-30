@@ -188,15 +188,23 @@ impl Log {
         if !self.tight_for(size) {
             return Ok(());
         }
-        // Others use the spare space too, so the group gets its room now, all in one segment.
         if !deletes || size > SEG - SHDR {
+            return Err(sys::disk_full().into());
+        }
+        let next = t.old || t.pos + size > SEG;
+        if !next && t.pos + size <= t.alloc {
+            return Ok(());
+        }
+        // Half of the spare space stays for the cleaner, or what is deleted would never be free.
+        if self.short_of(2, size) {
             return Err(sys::disk_full().into());
         }
         fail::check()?;
         if self.gone() {
             return Err(self.lost());
         }
-        if t.old || t.pos + size > SEG {
+        // others take of it too, so the group gets its room now, all in one segment
+        if next {
             self.roll(t)?;
         }
         self.more_room(t, size)

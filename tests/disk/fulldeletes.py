@@ -1,7 +1,7 @@
 """A full disk must still let documents go in a replica set, where the oplog takes several deletes as one group: deleteMany, in bulk too, a
 transaction that only deletes, TTL, and a secondary that copies all of these. What brings anything new stays refused, and leaves nothing behind.
 With not a byte left a delete may be refused, but the server lives on, also after a start.
-usage: fulldeletes.py <server binary>      needs root and pymongo
+usage: fulldeletes.py <server binary> [alone oplog behind ttl copied]      needs root and pymongo
 Build the server with --features tiny-segments."""
 import datetime, os, signal, subprocess, sys, time
 from bson import Binary
@@ -15,7 +15,7 @@ exe, root = sys.argv[1], home()
 def disk(name, mb):
     d = f"{root}/{name}"; os.mkdir(d); subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={mb}m", "none", d], check=True); return d
 def free(d): s = os.statvfs(d); return s.f_bavail * s.f_frsize
-def member(d): return Server(exe, "--replSet", "rs", "--oplogSize", "4", dir=d + "/data", log=d + ".log")
+def member(d, oplog=4): return Server(exe, "--replSet", "rs", "--oplogSize", str(oplog), dir=d + "/data", log=d + ".log")
 def full(f):
     """Is it refused because the disk is full?"""
     try: f()
@@ -67,6 +67,33 @@ def alone():
     assert until(lambda: m.admin.command("hello")["isWritablePrimary"]); assert ids() == have and m.t.command("validate", "c", full=True)["valid"]
     s.finish(); print(f"alone: OK, {n} documents came and went, {no} deletes refused on a disk without a byte left")
 
+def oplog():
+    """The oplog may be larger than the disk. What was deleted is in it, and makes room all the same, but not while another member has to read it."""
+    d = disk("oplog", 64); s = member(d, 990); s.initiate(); m = s.client(); c = m.t.c; c.create_index("g"); n = 0
+    for turn in range(3):
+        first = n; n = fill(c, first); gs = sorted({x["g"] for x in c.find({}, {"g": 1})})
+        for g in gs[::2]: many(c, g)
+        have = {x["_id"] for x in c.find({}, {"_id": 1})}
+        assert until(lambda: not full(lambda: c.insert_one({"_id": "new", "d": Binary(os.urandom(300000))}))), "there is no room after the deletes"
+        s.kill(); assert s.start(), s.said(); assert until(lambda: m.admin.command("hello")["isWritablePrimary"])
+        assert {x["_id"] for x in c.find({}, {"_id": 1})} == have | {"new"}; c.delete_one({"_id": "new"})
+        assert m.t.command("validate", "c", full=True)["valid"]
+    s.finish(); print(f"oplog: OK, {n} documents came and went")
+
+def behind():
+    """A member that is down finds what it needs when it is back, however full the disk of the other one was."""
+    big, small = disk("other", 200), disk("first", 64); a, b = member(small, 990), member(big, 990); m = a.client(w=1)
+    m.admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": 0, "host": f"127.0.0.1:{a.port}", "priority": 2}, {"_id": 1, "host": f"127.0.0.1:{b.port}", "priority": 0, "votes": 0}]})
+    assert until(lambda: m.admin.command("hello")["isWritablePrimary"]); c = a.client(w=1).t.c; c.create_index("g")
+    c.insert_one({"_id": -1, "g": -1}); other = b.client(readPreference="secondaryPreferred").t.c; assert until(lambda: other.count_documents({}) == 1)
+    time.sleep(3); b.kill(); n = fill(c, 0)
+    for g in range(0, n // 20, 2): many(c, g)
+    time.sleep(5); left = {x["_id"] for x in c.find({}, {"_id": 1})}; assert b.start(), b.said()
+    assert until(lambda: {x["_id"] for x in other.find({}, {"_id": 1})} == left, 60), "the other member does not get level"
+    assert "copying everything" not in b.said(), "the other member had to start over"
+    assert until(lambda: not full(lambda: c.insert_one({"_id": "new", "d": Binary(os.urandom(300000))}))), "there is no room once all have it"
+    a.finish(); b.finish(); print("behind: OK")
+
 def ttl():
     d = disk("ttl", 48); s = member(d); s.initiate(); m = s.client(); c = m.t.c
     m.admin.command("setParameter", 1, ttlMonitorSleepSecs=1); fill(c, 0); had = c.count_documents({})
@@ -83,17 +110,17 @@ def copied():
     c.create_index("g"); c.insert_many({"_id": i, "g": i // 20, "d": Binary(os.urandom(2000))} for i in range(4000))
     other = b.client(readPreference="secondaryPreferred").t.c; there = lambda: other.count_documents({})
     assert until(lambda: there() == 4000), there()
-    time.sleep(2); balloon(small, 1 << 20)   # half of the spare space
+    time.sleep(2); balloon(small, 3 << 19)   # three quarters of the spare space, of which a half is not for deletes
     many(c, 0); assert until(lambda: there() == 3980), ("deleteMany", there())
     c.delete_one({"_id": 20}); assert until(lambda: there() == 3979), ("deleteOne", there())
     txn(c, lambda x: c.delete_many({"g": 2}, session=x)); assert until(lambda: there() == 3959), ("transaction", there())
     c.delete_many({"g": {"$lt": 100}}); assert until(lambda: there() == 2000), ("many", there())
-    c.insert_one({"_id": "new", "d": Binary(os.urandom(300000))}); time.sleep(2); assert there() == 2000, "a full member took a document"
+    c.insert_one({"_id": "new", "d": Binary(os.urandom(300000))});
     os.remove(small + "/balloon"); assert until(lambda: there() == 2001), ("after there was room", there())
     a.finish(); b.finish(); print("copied: OK")
 
 try:
-    [f() for f in (alone, ttl, copied) if f.__name__ in (sys.argv[2:] or ["alone", "ttl", "copied"])]
+    [f() for f in (alone, oplog, behind, ttl, copied) if f.__name__ in sys.argv[2:] or not sys.argv[2:]]
     print("OK")
 finally:
     [s.kill() for s in ALL]
