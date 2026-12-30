@@ -3,7 +3,7 @@ use super::request::{self, Request};
 use super::{Answer, Peer, Place, Site, late, not_understood, refuse};
 use crate::base::work;
 use crate::commands::cmd::Server;
-use crate::network::net::{self, STACK};
+use crate::base::threads::STACK;
 use crate::network::tls::Secure;
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -83,7 +83,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         }
         drop(v);
         if big || work::was_big() {
-            net::trim();
+            crate::base::work::trim();
         }
     });
 }

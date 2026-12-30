@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Checks that faults found by reading other databases stay fixed. Each once hid damage, lost confirmed writes, kept a
 server from starting or made it very slow.
-usage: faults.py <server binary> <free port> [section]...      sections: damage catalog power page memory plan copy
-Build the server with --features tiny-segments. "catalog" and "power" need Linux. Uses 2 ports. MB=<megabytes>: what the server may have in "memory".
-A few sizes from 246 on once ended it, others did not."""
+usage: faults.py <server binary> <free port> [section]...      sections: damage catalog power page memory writers plan copy
+Build the server with --features tiny-segments. "catalog" and "power" need Linux. Uses 2 ports. MB=<megabytes>: what the server may have in "memory",
+up to 320: with more, all of its documents fit."""
 import glob, os, random, resource, shutil, signal, struct, sys, threading, time
 import pymongo
 from pymongo.errors import OperationFailure, PyMongoError
@@ -138,6 +138,22 @@ def memory():
     except OperationFailure as e: check(e.code == 146, e)
     s.kill(); s.more = ["--memoryLimit", "0"]; s.start(); s.c.t.new.insert_one({}); s.kill()
 
+def writers():
+    """The same with many who write at once: each command has a thread, whose whole stack counts towards the limit of the process."""
+    for mb, n in ((256, 4), (256, 16), (384, 8)):
+        s = Faulty(f"writers-{mb}-{n}", "--threads", "2", mb=mb); [s.c.t.c.create_index(x) for x in "abc"]; ends = []
+        def write():
+            c = s.client().t.c; end = None
+            try:
+                for _ in range(1_500_000 // n // 2000): c.insert_many([{k: os.urandom(15).hex() for k in "abc"} for _ in range(2000)], ordered=False)
+            except OperationFailure as e: end = e.details["writeErrors"][0]["code"]
+            except PyMongoError as e: end = type(e).__name__
+            ends.append(end)
+        t = [threading.Thread(target=write) for _ in range(n)]; [x.start() for x in t]; [x.join() for x in t]
+        check(s.alive() and set(ends) == {146}, f"{mb} MB, {n} writers: {ends}, {s.said()[-300:]}")
+        if s.alive(): c = s.c.t.c.count_documents({}); s.kill(); check(s.start() and s.c.t.c.count_documents({}) == c, f"{mb} MB, {n} writers: not what it was after a start")
+        s.kill()
+
 def plan():
     """Of two indexes that both find more than 1000 keys, the one that finds fewer."""
     s = Faulty("plan"); k = s.c.t.c; k.insert_many([{"_id": i, "few": i % 40, "many": i % 2, "x": i} for i in range(100_000)]); k.create_index("many"); k.create_index("few")
@@ -173,5 +189,5 @@ def copy():
     with open(file, "r+b") as f: f.seek(at + 500); f.write(b"y")
     b.start(); said = until(lambda: "is damaged at byte" in b.said(), 30); check(said, f"a damaged document was copied without a word: {b.said()[-300:]}"); a.kill(); b.kill()
 
-for x in wanted or ("damage", "catalog", "power", "page", "memory", "plan", "copy"): t = time.time(); was = bad; globals()[x](); print(f"{x}: {'OK' if bad == was else 'FAILED'}, {time.time() - t:.0f} s", flush=True)
+for x in wanted or ("damage", "catalog", "power", "page", "memory", "writers", "plan", "copy"): t = time.time(); was = bad; globals()[x](); print(f"{x}: {'OK' if bad == was else 'FAILED'}, {time.time() - t:.0f} s", flush=True)
 print(f"{done} checks, {bad} failed"); sys.exit(bad > 0)

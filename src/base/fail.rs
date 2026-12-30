@@ -21,6 +21,8 @@ pub struct Own {
     why: OnceLock<String>,
     /// One more than the offset in the log at which a file could not be read. A signal handler sets it, which can do no more.
     unread: AtomicU64,
+    /// Says that the log cannot be read at an offset. The log sets it, which knows its files.
+    unreadable: OnceLock<fn(u64) -> String>,
     told: AtomicBool,
     /// Wakes the commands that wait for news.
     wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -62,10 +64,7 @@ fn why() -> String {
     match (f.why.get(), f.unread.load(SeqCst)) {
         (Some(w), _) => w.clone(),
         (_, 0) => "it is not known why".into(),
-        (_, at) => {
-            let at = at - 1;
-            format!("the data file {:05}.seg cannot be read at byte {}", at / crate::storage::log::SEG, at % crate::storage::log::SEG)
-        }
+        (_, at) => f.unreadable.get().map_or_else(|| format!("the log cannot be read at byte {}", at - 1), |say| say(at - 1)),
     }
 }
 /// Ends the process if it is a server. In an application, the database counts as failed from here on.
@@ -156,7 +155,7 @@ pub use bus::{forked, unwatch, watch};
 #[cfg(feature = "embed")]
 mod bus {
     use crate::base::own::{Own, own};
-    use std::cell::UnsafeCell;
+    use crate::base::sys::{self, fault, fault::Fault};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
     use std::sync::{Mutex, Once};
@@ -170,24 +169,21 @@ mod bus {
     }
     static ALL: AtomicPtr<Watched> = AtomicPtr::new(null_mut());
     static CHANGING: Mutex<()> = Mutex::new(());
-    /// See embed::renew. What it guards is changed in single steps.
+    /// See fork::renew. What it guards is changed in single steps.
     pub fn forked() {
         crate::base::fork::renew(&CHANGING, ());
     }
     static PAGE: AtomicUsize = AtomicUsize::new(4096);
-    /// Who handled the signal before.
-    struct Before(UnsafeCell<std::mem::MaybeUninit<libc::sigaction>>);
-    // SAFETY: written once, before the handler that reads it is there.
-    unsafe impl Sync for Before {}
-    static BEFORE: Before = Before(UnsafeCell::new(std::mem::MaybeUninit::uninit()));
+    static FAULT: Fault = Fault::new(libc::SIGBUS);
 
     fn each() -> impl Iterator<Item = &'static Watched> {
         let mut p = ALL.load(Acquire).cast_const();
         // SAFETY: null, or one that lives forever.
         std::iter::from_fn(move || unsafe { p.as_ref() }.inspect(|w| p = w.next))
     }
-    /// A file that cannot be read in this address space makes the running command's database fail.
-    pub fn watch(base: *const u8, size: usize) {
+    /// A file that cannot be read in this address space makes the running command's database fail. `unreadable` says it for an offset.
+    pub fn watch(base: *const u8, size: usize, unreadable: fn(u64) -> String) {
+        _ = own().fail.unreadable.set(unreadable);
         static ONCE: Once = Once::new();
         ONCE.call_once(install);
         let _one = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -205,55 +201,27 @@ mod bus {
         each().filter(|w| w.base.load(Relaxed) == base as usize).for_each(|w| w.base.store(0, Release));
     }
     fn install() {
-        // SAFETY: plain calls. The old handler is read before the new one is in place.
-        unsafe {
-            PAGE.store(libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize, Relaxed);
-            let before = (*BEFORE.0.get()).as_mut_ptr();
-            if libc::sigaction(libc::SIGBUS, std::ptr::null(), before) != 0 {
-                return;
-            }
-            let mut a: libc::sigaction = std::mem::zeroed();
-            a.sa_sigaction = met as extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) as usize;
-            a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-            libc::sigemptyset(&mut a.sa_mask);
-            libc::sigaction(libc::SIGBUS, &a, null_mut());
-        }
+        PAGE.store(sys::page_size().max(4096) as usize, Relaxed);
+        FAULT.handle(met, false);
     }
-    extern "C" fn met(sig: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    extern "C" fn met(_: i32, info: *mut libc::siginfo_t, context: *mut libc::c_void) {
         // SAFETY: the kernel's arguments. Nothing here but system calls and atomics, so any thread can be interrupted anywhere.
         unsafe {
-            // (a positive code: the kernel says so, and not another process)
-            let at = if (*info).si_code > 0 { (*info).si_addr() as usize } else { 0 };
+            let at = fault::address(info);
             for w in each() {
                 let (base, size) = (w.base.load(Acquire), w.size.load(Relaxed));
                 if base == 0 || at < base || at - base >= size {
                     continue;
                 }
-                let f = &(*w.own.load(Relaxed)).fail;
-                _ = f.unread.compare_exchange(0, (at - base) as u64 + 1, SeqCst, Relaxed);
-                f.failed.store(true, SeqCst);
-                let errno = *crate::base::sys::errno();
-                let page = PAGE.load(Relaxed);
-                let p = libc::mmap((at / page * page) as *mut _, page, libc::PROT_READ, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0);
-                *crate::base::sys::errno() = errno;
-                if p != libc::MAP_FAILED {
+                (*w.own.load(Relaxed)).fail.unread((at - base) as u64);
+                let errno = *sys::errno();
+                let done = fault::blank(at, PAGE.load(Relaxed));
+                *sys::errno() = errno;
+                if done {
                     return;
                 }
             }
-            // not ours: the application's handler, or the end that the signal has without one
-            let before = &*(*BEFORE.0.get()).as_ptr();
-            match before.sa_sigaction {
-                libc::SIG_DFL | libc::SIG_IGN => {
-                    let mut a: libc::sigaction = std::mem::zeroed();
-                    a.sa_sigaction = libc::SIG_DFL;
-                    libc::sigaction(sig, &a, null_mut());
-                    if at == 0 {
-                        libc::raise(sig); // an access would be tried again by itself
-                    }
-                }
-                f if before.sa_flags & libc::SA_SIGINFO != 0 => std::mem::transmute::<usize, extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void)>(f)(sig, info, context),
-                f => std::mem::transmute::<usize, extern "C" fn(i32)>(f)(sig),
-            }
+            FAULT.pass(at, info, context); // not ours
         }
     }
 }

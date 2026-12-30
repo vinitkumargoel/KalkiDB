@@ -191,7 +191,7 @@ const LINKS: [(&str, &str); 22] = [
 
 /// Every zone that was asked for so far. It is the same for all databases of a process, and reading one takes long.
 static KNOWN: Mutex<Vec<(String, Zone)>> = Mutex::new(vec![]);
-/// See embed::renew.
+/// See fork::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
     crate::base::fork::renew(&KNOWN, vec![]);

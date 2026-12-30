@@ -533,7 +533,7 @@ impl Maker {
 struct Names {
     text: String,
     /// Where each starts, and its hash.
-    list: Vec<(u32, u32)>,
+    pub list: Vec<(u32, u32)>,
     /// Numbers plus one by hash; a power of two of them, at most three quarters full.
     slots: Vec<u32>,
 }

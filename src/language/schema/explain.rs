@@ -1,6 +1,6 @@
 //! What of a $jsonSchema a value does not satisfy.
 use super::{Need, Rule, Schema, encrypted, has, misfit, twin};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::types::bson::*;
 
 pub(super) const NEVER: &str = "expression always evaluates to false";

@@ -301,7 +301,7 @@ pub fn same(a: Rule, b: Rule) -> bool {
 }
 /// Every collation in use, each one once and for as long as the process runs, so that comparing two of them compares addresses.
 static ALL: Mutex<Vec<&'static Collation>> = Mutex::new(vec![]);
-/// See embed::renew.
+/// See fork::renew.
 #[cfg(feature = "embed")]
 pub fn forked() {
     crate::base::fork::renew(&ALL, vec![]);

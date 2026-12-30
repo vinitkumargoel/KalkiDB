@@ -1,5 +1,6 @@
 //! $sort: holds the documents until the last has come. When they outgrow their share of memory, they go to disk in sorted runs.
-use crate::base::{err::*, runs::{self, Items, Runs}, work::Mem};
+use crate::base::{err::*, work::Mem};
+use crate::storage::runs::{self, Items, Runs};
 use crate::language::{expr::SortSpec, meta};
 use crate::pipeline::{docs::order_key, env::Env, stage::Sink};
 

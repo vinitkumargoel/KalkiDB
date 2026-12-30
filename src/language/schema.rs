@@ -2,7 +2,7 @@
 use crate::types::bson::*;
 use crate::types::dec::Dec;
 use crate::language::query::{self, Cmp};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::base::work;
 
 mod details;

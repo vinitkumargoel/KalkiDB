@@ -2,7 +2,7 @@
 use super::{NUM, Need, Rule, Schema, ordered};
 use crate::base::err::*;
 use crate::language::query::Cmp;
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::types::bson::*;
 use crate::types::show;
 

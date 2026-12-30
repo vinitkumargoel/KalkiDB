@@ -1,14 +1,14 @@
 //! Operators that look for text and patterns: $regexMatch, $regexFind, $regexFindAll, $split, $replaceOne, $replaceAll.
 //! Also the operators on encrypted text, which run nowhere but in a client that encrypts.
 use crate::types::build::EMPTY_ARRAY;
-use crate::types::find::find;
 use crate::types::show::computed;
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::language::expr::{self, Ctx, Ex};
 use crate::language::ops::{Call, Op, Read, Wrong, fault, named};
-use crate::regexes::regex::Regex;
+use crate::regexes::Regex;
 use crate::language::string::{add, count, width};
+use crate::types::search::find;
 use crate::base::work;
 use std::rc::Rc;
 

@@ -1,16 +1,16 @@
 //! Answers `$text`: finds the documents through the text index and scores them.
-use crate::types::bson::*;
-use crate::types::collation;
 use crate::base::err::*;
+use crate::base::work;
 use crate::engine::exec::{MANY, Run, TRIES};
-use crate::storage::index::{Index, NO_RID};
 use crate::engine::plan::{Range, after, implies};
 use crate::language::query::{Cmp, M, P};
-use crate::storage::spec::{Kind, Text, text_prefix, text_score, text_term};
-use crate::storage::log::Log;
-use crate::storage::store::Data;
 use crate::language::text::{Find, Spec};
-use crate::base::work;
+use crate::storage::index::{Index, NO_RID};
+use crate::storage::log::Log;
+use crate::storage::spec::{Kind, Text, text_prefix, text_score, text_term};
+use crate::storage::store::Data;
+use crate::types::bson::*;
+use crate::types::collation;
 use std::collections::HashMap;
 use std::sync::Arc;
 

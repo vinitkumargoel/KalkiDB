@@ -11,7 +11,7 @@ use crate::language::sort_key::sort_key;
 use crate::language::expr::{self, Ctx, Ex, SortSpec};
 use crate::base::heap;
 use crate::language::js_use;
-use crate::base::pack::{self, Unpack};
+use crate::types::pack::{self, Unpack};
 use crate::types::percentile::Digest;
 use crate::types::sum::{Spread, Sum};
 use crate::base::work;

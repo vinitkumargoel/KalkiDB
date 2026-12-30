@@ -6,7 +6,7 @@ use crate::commands::auth;
 use crate::commands::cmd::{Cx, Outcome, Server, Session, Who, handle, write_error};
 use crate::commands::rights::On;
 use crate::commands::status::Stats;
-use crate::replication::member::Owed;
+use crate::commands::owed::{self, Owed};
 use crate::types::bson::*;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -119,7 +119,7 @@ pub fn command_while(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8
         if lsn > srv.db.log.synced() {
             let start = Instant::now();
             srv.db.log.sync();
-            waits::waited(waits::Why::Disk, start, waits::tail().as_ref(), owes.is_none());
+            owed::waited(waits::Why::Disk, start, owed::tail().as_ref(), owes.is_none());
         }
         if let Some(w) = owes {
             confirm(srv, &w, wanted, &mut o);
@@ -137,7 +137,7 @@ fn confirm(srv: &Server, w: &Owed, wanted: &dyn Fn() -> bool, o: &mut Vec<u8>) {
             None => std::thread::sleep(Duration::from_millis(5)),
         }
     };
-    waits::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
+    owed::waited(waits::Why::Members, w.since, w.tail.as_ref(), true);
     if let Err(e) = done {
         w.fail(&e, o);
     }

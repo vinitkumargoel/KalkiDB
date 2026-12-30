@@ -2,13 +2,12 @@
 use crate::base::compress;
 use crate::base::events::{self, Event};
 use crate::base::sys;
-use crate::base::waits;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::auth::WAYS;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::rights::On;
-use crate::commands::{admin, recent, seen, server, state};
+use crate::commands::{admin, recent, seen, server, state, waiting};
 use crate::storage::{cols, store};
 use crate::types::bson::*;
 use std::borrow::Cow;
@@ -153,15 +152,32 @@ fn put_events(v: &mut Values) {
     }
     v.count("indexBuilds/phases/commit", events::seen(Event::Build).saturating_sub(events::seen(Event::BuildFailed)));
     v.put("metrics/aggStageCounters", document(|o| crate::pipeline::used::counts().for_each(|(s, n)| o.i64(s, n as i64))));
-    v.put("kalkidb/waits", document(waits::put_totals));
-    v.put("kalkidb/internalWork", document(waits::put_work));
+    v.put("kalkidb/waits", document(waiting::put_totals));
+    v.put("kalkidb/internalWork", document(waiting::put_work));
+}
+/// What each way of compression made of the messages. Gives how much larger they were than what went over the network, in and out.
+fn put_compression(o: &mut Vec<u8>) -> [i64; 2] {
+    let mut saved = [0, 0];
+    for c in compress::stats() {
+        let k = o.begin_el(DOC, c.name.as_bytes());
+        for (name, [from, to]) in [("compressor", c.packed), ("decompressor", c.unpacked)] {
+            let d = o.begin_el(DOC, name.as_bytes());
+            o.i64("bytesIn", from);
+            o.i64("bytesOut", to);
+            o.end(d);
+        }
+        o.end(k);
+        saved[0] += c.unpacked[1] - c.unpacked[0];
+        saved[1] += c.packed[0] - c.packed[1];
+    }
+    saved
 }
 fn put_connections(srv: &Server, v: &mut Values) {
     let n = |what: usize| count(srv, what) as i64;
     let conns = srv.clients.now();
     let active = srv.ops.count() as i64;
     let mut saved = [0; 2];
-    v.put("network/compression", document(|o| saved = compress::stats(o)));
+    v.put("network/compression", document(|o| saved = put_compression(o)));
     for (k, n) in [
         ("connections/current", conns),
         ("connections/available", srv.clients.most - conns),

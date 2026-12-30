@@ -1,5 +1,4 @@
 //! Operators on text. MongoDB counts bytes in all of them, valid UTF-8 or not, except where a name says code points.
-use crate::types::find::find;
 use crate::types::show::computed;
 use crate::types::show::to_string;
 use crate::types::show::general;
@@ -9,6 +8,7 @@ use crate::language::arrays::small;
 use crate::types::bson::*;
 use crate::types::date::Local;
 use crate::types::date_format::{Format, WRITE, put_iso};
+use crate::types::search::find;
 use crate::types::zone::Zone;
 use crate::types::dec::Round;
 use crate::base::err::*;
