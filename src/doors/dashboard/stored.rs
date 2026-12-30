@@ -10,6 +10,7 @@ use crate::base::hash::{Md5, hex};
 use crate::base::report;
 use crate::commands::cmd::{Server, Session};
 use crate::commands::rights::On;
+use crate::doors::files::room::What;
 use crate::doors::files::{BUCKETS, Card, DB, Files, OBJECTS, Piece, Wanted};
 use crate::doors::run;
 use crate::doors::s3::{self, Query};
@@ -281,6 +282,7 @@ fn store(v: &mut Visit, r: &Request, srv: &Arc<Server>, bucket: String, key: Str
     if files.bucket(&bucket)?.is_none() {
         return bad("This bucket is not there any more.");
     }
+    files.has_room(&bucket, What::File(&key), r.len as u64)?;
     let (mut blob, mut md5, mut b) = (files.blobs().begin(), Md5::new(), vec![0; PART]);
     let mut from = v.body_of(r);
     let stored = loop {
@@ -305,8 +307,12 @@ fn store(v: &mut Visit, r: &Request, srv: &Arc<Server>, bucket: String, key: Str
     // (it goes into a header later: anything but plain letters could end that)
     let kind = if kind.is_empty() || kind.len() > 200 || !kind.bytes().all(|c| (b' '..=b'~').contains(&c)) { "application/octet-stream" } else { kind };
     let size = pieces.iter().map(|p| p.len).sum();
-    // (if this fails, the card may be there all the same, only not confirmed by other members: the content stays, and is swept if not)
-    files.put(&Card { bucket, key, size, etag: hex(&md5.done()), kind: kind.into(), at: now_ms(), pieces, ..Card::default() })
+    let card = Card { bucket, key, size, etag: hex(&md5.done()), kind: kind.into(), at: now_ms(), pieces, ..Card::default() };
+    let r = files.put(&card);
+    if r.is_err() {
+        files.let_go_unless_unclear(&card);
+    }
+    r
 }
 fn refused(e: &Err) -> Answer {
     refuse(if e.code == UNAUTHORIZED { "403 Forbidden" } else { "400 Bad Request" }, &e.msg)

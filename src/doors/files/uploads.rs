@@ -4,6 +4,7 @@
 //! What can go wrong is a crash after that write, before the documents of the parts are gone: then a card and a part name the same
 //! blob. So a blob of a part goes only if the card of its key doesn't name it, nor a version of it (versions.rs), and one of a card only if
 //! no part does (`in_parts`).
+use super::room::{self, What};
 use super::{Card, Files, PARTS, Piece, UPLOADS, place};
 use crate::base::err::*;
 use crate::base::hash::sha256;
@@ -210,6 +211,7 @@ impl Files {
     /// blob has gone.
     pub fn put_part(&mut self, bucket: &str, key: &str, upload: &Id, part: &Part) -> Res<bool> {
         let ids: Vec<Id> = part.pieces.iter().map(|p| p.id).collect();
+        let _room = self.take_room(bucket, What::Part(upload, part.n), part.size, None).inspect_err(|_| self.blobs().remove(&ids))?;
         others::spread(&self.srv, &ids)?;
         let _held = hold(upload, false);
         if self.upload(bucket, key, upload)?.is_none() {
@@ -255,6 +257,7 @@ impl Files {
         // (the upload last: after a crash in between, whoever ends it once more finds what is left)
         self.delete(PARTS, &of(upload), 0)?;
         self.delete(UPLOADS, &doc(|o| o.raw(OID, b"_id", upload)), 1)?;
+        room::freed(&self.srv, bucket);
         self.drop_parts(bucket, key, parts);
         Ok(())
     }

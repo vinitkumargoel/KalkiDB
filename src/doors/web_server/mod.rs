@@ -13,7 +13,7 @@ mod visit;
 pub use answer::{Answer, answer, not_understood, refuse};
 pub use body::Body;
 pub use request::{Method, Request};
-pub use visit::{MAX_WASTE, Visit};
+pub use visit::{MAX_WASTE, Sent, Visit};
 
 use crate::base::report;
 use crate::commands::cmd::Server;

@@ -1,6 +1,7 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
 use super::copy::{copied, source};
 use super::dates::{from_http, iso};
+use super::incoming::Incoming;
 use super::lifecycle::expiration;
 use super::no::{No, invalid, no, no_bucket};
 use super::objects::{MOST, card_of, replace, store};
@@ -12,6 +13,7 @@ use crate::base::clock::now_ms;
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::{hex, md5};
 use crate::doors::files::Card;
+use crate::doors::files::room::What;
 use crate::doors::files::uploads::{From, MOST_PARTS, Part, Upload, hold};
 use crate::doors::web_server::Answer;
 use crate::storage::blobs::Id;
@@ -85,6 +87,7 @@ pub fn part(c: &mut Call) -> Result<Answer, No> {
     let (id, n) = (id_of(c)?, number(c)?);
     // (asked before the content comes, and once more when it is here)
     c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
+    c.files.has_room(&c.bucket, What::Part(&id, n), Incoming::len(c.r).unwrap_or(0))?;
     let s = store(c)?;
     let part = Part { n, size: s.piece.as_ref().map_or(0, |p| p.len), etag: hex(&s.md5), sums: s.sums, at: now_ms(), pieces: s.piece.into_iter().collect() };
     if !c.files.put_part(&c.bucket, &c.key, &id, &part)? {
@@ -122,6 +125,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
         if b - a > MOST {
             return Err(bad("EntityTooLarge", "A part can have 5 GB."));
         }
+        c.files.has_room(&c.bucket, What::Part(&id, n), b - a)?;
         match c.files.copy_content(&card, a, b) {
             // (it has been replaced meanwhile: then there is a new card)
             Err(e) if e.code == NO_MATCHING_DOCUMENT && tries < 5 => tries += 1,

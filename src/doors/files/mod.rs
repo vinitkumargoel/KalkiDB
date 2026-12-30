@@ -12,18 +12,21 @@ mod list;
 mod numbers;
 pub mod public;
 mod rename;
+pub mod room;
 pub mod rules;
+pub mod status;
 pub mod tags;
 mod tend;
 pub mod uploads;
+mod used;
 mod versions;
 
 pub use card::{Card, Piece};
 pub use describe::HEADERS;
 pub use list::{Listing, Wanted};
-pub use numbers::Numbers;
 pub use rename::Renamed;
 pub use tend::tend;
+pub use used::{unused, uses};
 pub use versions::{Keep, Version, Versions, is_id};
 
 use crate::base::chance::random_u64;
@@ -37,6 +40,7 @@ use crate::replication::files as others;
 use crate::storage::blobs::{Blobs, Id};
 use crate::types::bson::*;
 use std::io::{self, Read};
+use room::Most;
 use std::sync::Arc;
 
 /// The database that the cards are in. Everyone with the right may read it, but only the server writes to it.
@@ -71,25 +75,21 @@ pub struct Files {
     /// The version that the last file stored has, or that says that the last file deleted is gone, as S3 names it. None: its bucket has
     /// never kept versions.
     pub made: Option<String>,
+    /// The room that the file which is being written takes in a bucket with a limit.
+    room: Option<room::Held>,
+    /// The bucket whose document was read last, if it has no limit.
+    free: Option<String>,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
-        let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
-        auth::be_member(&mut sess);
-        Files { srv: srv.clone(), sess, unclear: false, made: None }
+        Files { srv: srv.clone(), sess: own(srv), unclear: false, made: None, room: None, free: None }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
     }
     /// Runs a command on the database of the cards, and gives its reply if it says that all went well. `f` writes the command.
     pub fn ask(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
-        let body = doc(|o| {
-            f(o);
-            // (a member that is not primary shows what it has, which may be a little old)
-            o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
-            o.str("$db", DB);
-        });
-        run::ask(&self.srv, &mut self.sess, &body)
+        ask(&self.srv, &mut self.sess, f)
     }
     /// The same for a command that writes: it is safe on a majority of the members when this returns. Tells of the first document that
     /// could not be written, too.
@@ -158,7 +158,9 @@ impl Files {
     }
     /// The document of a bucket, if there is one of this name.
     pub fn bucket(&mut self, name: &str) -> Res<Option<Vec<u8>>> {
-        self.find_one(BUCKETS, &doc(|o| o.str("_id", name)))
+        let d = self.find_one(BUCKETS, &doc(|o| o.str("_id", name)))?;
+        self.free = d.as_ref().filter(|d| Most::of(d).is_none()).map(|_| name.into());
+        Ok(d)
     }
     /// Makes a bucket. False: it was there already.
     pub fn make_bucket(&mut self, name: &str) -> Res<bool> {
@@ -368,6 +370,8 @@ impl Files {
         self.drop_blobs(&gone);
     }
     fn let_go(&mut self, card: Option<&Card>) {
+        // (what goes here may be an old version, which `changed` isn't told of)
+        card.iter().for_each(|c| room::freed(&self.srv, &c.bucket));
         if let Some(c) = card.filter(|c| !self.in_parts(c)) {
             self.drop_blobs(&c.ids());
         }
@@ -420,6 +424,22 @@ fn cut() {
     {
         std::process::abort();
     }
+}
+/// A session with the server's own rights.
+fn own(srv: &Server) -> Session {
+    let mut sess = run::session(srv, "KalkiDB files", &run::here(), None);
+    auth::be_member(&mut sess);
+    sess
+}
+/// See Files::ask.
+fn ask(srv: &Server, sess: &mut Session, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+    let body = doc(|o| {
+        f(o);
+        // (a member that is not primary shows what it has, which may be a little old)
+        o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
+        o.str("$db", DB);
+    });
+    run::ask(srv, sess, &body)
 }
 /// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.
 fn safe(o: &mut Vec<u8>) {

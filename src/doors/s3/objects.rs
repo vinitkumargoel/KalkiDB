@@ -6,7 +6,8 @@ use super::versions::{self, Removed};
 use super::{Call, dates, lifecycle, plain, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
-use crate::base::hash::{hex, Md5};
+use crate::base::hash::{Md5, hex};
+use crate::doors::files::room::What;
 use crate::doors::files::{Card, Piece};
 use crate::doors::web_server::{Answer, Method, MAX_WASTE};
 use std::io::Read;
@@ -116,6 +117,9 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 pub fn put(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
+    // (the length of a form is that of all its fields: only its end tells how long the file is)
+    let coming = if c.r.method == Method::Post { 0 } else { Incoming::len(c.r).unwrap_or(0) };
+    c.files.has_room(&c.bucket, What::File(&c.key), coming)?;
     let mut card = card_of(c)?;
     let s = store(c)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);

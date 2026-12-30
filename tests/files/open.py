@@ -17,7 +17,9 @@ def same(s, but=()):
 
 
 def status(s):
-    return s.db.admin.command("serverStatus")["files"]
+    r = s.db.admin.command("serverStatus")["files"]
+    del r["traffic"]
+    return r
 
 
 try:

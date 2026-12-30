@@ -14,7 +14,7 @@
 //! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
 //!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, rules};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, numbers, rules};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -86,6 +86,10 @@ impl Tending {
         Tending { srv, times, start, next: start + times.first, told: String::new() }
     }
     fn run(&mut self) {
+        // The first count has to read all cards: it is done before somebody asks.
+        if self.srv.db.blobs.count() > 0 {
+            let _ = numbers::counted(&self.srv);
+        }
         let (mut looked, mut more, mut clock) = (Instant::now(), false, (Instant::now(), now_ms()));
         let (mut rules, mut rest) = (rules::Runs::new(self.times, self.start), None);
         while !self.srv.quit.load(Acquire) {

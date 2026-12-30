@@ -566,6 +566,12 @@ pub fn lacks(srv: &Server) -> bool {
         !l.looked || l.going + l.now.len() + l.later.len() > 0
     })
 }
+/// How many contents of files this member lacks that its cards name. None: it is in no set with others, or doesn't know yet.
+pub fn missing(srv: &Server) -> Option<usize> {
+    let r = srv.repl.as_ref().filter(|r| r.several())?;
+    let l = r.files.lacks.lock().unwrap();
+    l.looked.then_some(l.now.len() + l.later.len() + l.going)
+}
 /// The member that takes writes, if this one doesn't. An empty name: nobody knows of one.
 pub fn elsewhere(srv: &Server) -> Option<String> {
     let r = srv.repl.as_ref().filter(|r| !r.primary())?;

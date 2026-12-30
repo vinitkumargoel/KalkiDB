@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::replication::files as others;
-use crate::storage::blobs::{Id, Owner};
+use crate::storage::blobs::{Blobs, Id, Owner};
 use crate::types::bson::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,14 +14,18 @@ use std::sync::Arc;
 const NAMED: usize = 50;
 
 impl Files {
-    /// The files with damaged content that no member has whole, as bucket and key, each once. Reads no cards: `look` has done that.
+    /// See `names`.
     pub fn hurt(&self) -> Vec<(String, String)> {
-        let name = |o| if let Owner::File { bucket, key } = o { Some((bucket, key)) } else { None };
-        let mut all: Vec<_> = self.blobs().hurt().into_iter().filter_map(|h| name(h.owner)).collect();
-        all.sort();
-        all.dedup();
-        all
+        names(self.blobs())
     }
+}
+/// The files with damaged content that no member has whole, as bucket and key, each once. Reads no cards: `look` has done that.
+pub(super) fn names(blobs: &Blobs) -> Vec<(String, String)> {
+    let name = |o| if let Owner::File { bucket, key } = o { Some((bucket, key)) } else { None };
+    let mut all: Vec<_> = blobs.hurt().into_iter().filter_map(|h| name(h.owner)).collect();
+    all.sort();
+    all.dedup();
+    all
 }
 /// Has what is damaged mended, and finds out whose the blobs are that can't be. Called every second. Costs nothing while all is well.
 pub(super) fn look(srv: &Arc<Server>) -> Res<()> {

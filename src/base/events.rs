@@ -39,7 +39,9 @@ pub enum Event {
     /// Two for each command of CHANGERS: updates given as a pipeline, and those with arrayFilters.
     Updates = Event::SignIn as isize + 12,
     UnknownCommand = Event::Updates as isize + 6,
-    Events,
+    /// Ten for requests to the door for files (doors/s3/traffic.rs).
+    Files,
+    Events = Event::Files as isize + 10,
 }
 /// For all threads and databases of the process together, as MongoDB counts them.
 static EVENTS: [AtomicU64; Event::Events as usize] = [const { AtomicU64::new(0) }; Event::Events as usize];
