@@ -8,7 +8,10 @@ use crate::types::bson::new_oid;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
+/// So long an upload waits on a full disk while there is space to win.
+const PATIENCE: Duration = Duration::from_secs(10);
 /// Disk space that files do not get, so that on a full disk the database beside them can go on, and there is room to write a volume anew,
 /// which wins space.
 const SPARE: u64 = log::SPARE + SIZE;
@@ -66,8 +69,21 @@ impl Blobs {
         rec.resize(HEAD, 0);
         rec.extend_from_slice(content);
         rec.resize(size as usize, 0);
-        let mut t = self.tail.lock().unwrap();
-        let vol = self.room(&mut t, size, cleaning)?;
+        let since = Instant::now();
+        let (mut t, vol) = loop {
+            let mut t = self.tail.lock().unwrap();
+            let r = self.room(&mut t, size, cleaning);
+            let e = match r {
+                Ok(v) => break (t, v),
+                Err(e) => e,
+            };
+            drop(t);
+            // files have been deleted, and their space is on its way back
+            if cleaning || !sys::is_disk_full(&e) || since.elapsed() > PATIENCE || !self.wants_room() {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         rec[..HEAD].copy_from_slice(&head.write(vol.born, t.pos));
         if let Err(e) = vol.file.write_all_at(&rec, t.pos) {
             _ = vol.file.set_len(t.pos); // half a record: on a full disk others need the room
