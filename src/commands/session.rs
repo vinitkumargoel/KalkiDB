@@ -2,6 +2,7 @@
 use crate::commands::table::{READS};
 use crate::types::show;
 use crate::types::bson::*;
+use crate::commands::cluster::cluster;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::commands::rights::On;
@@ -379,7 +380,7 @@ fn stop(cx: &mut Cx, who: &Whose) -> Res<()> {
     }
     cx.srv.cursors.lock().unwrap().retain(|_, c| !c.session.as_ref().is_some_and(|s| hit(&c.uid(), uuid_of(s))));
     let open = |k: &Key| hit(&k[16..], &k[..16]);
-    if crate::sharding::router::on() { crate::sharding::across::kill(cx, &open, &pattern(who)) } else { Ok(cx.srv.db.sessions.kill(&cx.srv.db, Some(&open))) }
+    if crate::sharding::router::on() { cluster()?.end(cx, &open, &pattern(who)) } else { Ok(cx.srv.db.sessions.kill(&cx.srv.db, Some(&open))) }
 }
 /// The same for killAllSessionsByPattern.
 fn pattern(who: &Whose) -> Vec<u8> {

@@ -146,7 +146,7 @@ them: `cx.tally` is what the command has read and changed, `cx.write` how its wr
 
 `Server.mesh` is what a member of a cluster knows and does; `srv.cluster()` gives it to code that runs nowhere else. It owns the connections to the
 other sets, the newest cluster time, the routes, the transactions, and the state of the balancer. A function that needs the server is given it. `afar` answers
-what a pipeline asks about collections of other servers; the start puts it into `Server.elsewhere`, so commands and pipelines never name `sharding` for it.
+what a pipeline asks about collections of other servers; the start puts it into `Server.elsewhere`, so commands and pipelines never name `sharding` for it. What a few commands ask of the whole cluster goes through the trait `Cluster` in `commands/cluster.rs`.
 
 | File | What it does |
 | --- | --- |

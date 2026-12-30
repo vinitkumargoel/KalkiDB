@@ -2,6 +2,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, ENDS_WITH_CLIENT, IN_TXN, NO_DISK, NO_SESSION, QUIET, RAW, BUCKETS, SECRET, STABLE, UNPROFILED, URGENT, UUID, UUID_FIRST, WRITES};
+use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::commands::seen;
@@ -182,11 +183,11 @@ pub fn source(cx: &mut Cx, name: &str, e: &El) -> Res<Vec<u8>> {
         "$queryStats" => o = seen::list_queries(e.v),
         "$shardedDataDistribution" => {
             cx.need(On::Cluster, "shardedDataDistribution")?;
-            o = crate::sharding::router::spread(cx)?;
+            o = super::cluster::cluster()?.spread(cx)?;
         }
-        "$listClusterCatalog" if crate::sharding::router::on() => {
+        "$listClusterCatalog" if cluster_part::part() == Part::Router => {
             may_list_all(cx)?;
-            o = crate::sharding::router::everywhere(cx, e.v)?;
+            o = super::cluster::cluster()?.catalog(cx, e.v)?;
         }
         "$listClusterCatalog" => cluster_catalog(cx, e.v, &mut o)?,
         "$listCatalog" => {

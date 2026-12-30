@@ -4,6 +4,7 @@ pub mod apply;
 pub mod auth;
 pub mod bulk;
 pub mod check;
+pub mod cluster;
 pub mod cmd;
 pub mod diary;
 pub mod explain;

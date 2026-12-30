@@ -117,7 +117,7 @@ fn stats(srv: &Server, db: &Db, ns: &str, (host, shard): (&str, Option<&str>), w
             admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all);
             all.end(a);
             let x = o.begin_el(DOC, b"storageStats");
-            let away = if shard.is_some() { crate::sharding::shard::orphans(srv, ns)? } else { 0 };
+            let away = if shard.is_some() { crate::commands::cluster::cluster()?.orphans(srv, ns)? } else { 0 };
             for e in iter(&all).filter(|e| e.key != b"ns") {
                 if e.key == b"numOrphanDocs" { o.int("numOrphanDocs", away) } else { o.el(&e) }
             }
