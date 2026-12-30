@@ -18,6 +18,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
+| `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |
