@@ -16,6 +16,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
 | `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
+| `tags.py` | tags of files and buckets: limits, copies, links, rights, and changes while others store the same file |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |

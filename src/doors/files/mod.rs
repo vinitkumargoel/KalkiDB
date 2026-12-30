@@ -5,13 +5,16 @@
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
 //! leaves behind is a blob that no card names, which tend.rs finds.
 mod card;
+mod describe;
 mod events;
 mod list;
 mod numbers;
+pub mod tags;
 mod tend;
 pub mod uploads;
 
 pub use card::{Card, Piece};
+pub use describe::HEADERS;
 pub use list::{Listing, Wanted};
 pub use numbers::Numbers;
 pub use tend::tend;
@@ -38,6 +41,8 @@ pub const BUCKETS: &str = "buckets";
 pub const UPLOADS: &str = "uploads";
 pub const PARTS: &str = "parts";
 
+/// The index of files by their tags.
+const TAGS: &str = "tags";
 /// About so many pieces of content are deleted with one write.
 const MOST_PIECES: usize = 50_000;
 /// So long do the other members have to confirm a write, in milliseconds. Programs wait for an answer for a minute.
@@ -100,7 +105,8 @@ impl Files {
 
     // ---- buckets ----
 
-    /// Sees to it that the indexes are there. Without the first, two uploads of one key could make two files.
+    /// Sees to it that the indexes are there. Without the first, two uploads of one key could make two files. That of tags finds files
+    /// by a tag, and has an entry only for each tag that a file has: most files have none, and cost nothing.
     fn prepare(&mut self) -> Res<()> {
         let index = |name: &str, keys: &[&str], unique: bool| {
             V::own(
@@ -109,10 +115,13 @@ impl Files {
                     o.doc("key", &doc(|o| keys.iter().for_each(|k| o.i32(k, 1))));
                     o.str("name", name);
                     o.bool("unique", unique);
+                    if name == TAGS {
+                        o.doc("partialFilterExpression", &doc(|o| o.doc("g", &doc(|o| o.bool("$exists", true)))));
+                    }
                 }),
             )
         };
-        for (coll, i) in [(OBJECTS, index("place", &["b", "k"], true)), (PARTS, index("place", &["u", "n"], true)), (UPLOADS, index("place", &["b", "k"], false))] {
+        for (coll, i) in [(OBJECTS, index("place", &["b", "k"], true)), (OBJECTS, index(TAGS, &["b", "g"], false)), (PARTS, index("place", &["u", "n"], true)), (UPLOADS, index("place", &["b", "k"], false))] {
             self.write(|o| {
                 o.str("createIndexes", coll);
                 o.raw(ARRAY, b"indexes", &V::array([i]).b);

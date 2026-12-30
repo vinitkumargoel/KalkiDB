@@ -112,7 +112,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             }
             Ok(plain("200 OK", String::new()))
         }
-        (Method::Delete, "tagging" | "policy" | "lifecycle" | "website" | "encryption" | "replication" | "ownershipControls" | "publicAccessBlock") => nothing_to_delete(c),
+        (Method::Delete, "policy" | "lifecycle" | "website" | "encryption" | "replication" | "ownershipControls" | "publicAccessBlock") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -136,7 +136,6 @@ fn setting(about: &str) -> Result<Answer, No> {
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
         "publicAccessBlock" => none("NoSuchPublicAccessBlockConfiguration", "This bucket has no such rules. Only keys can use it."),
         "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
-        "tagging" => none("NoSuchTagSet", "This bucket has no tags."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),
     }
 }
@@ -158,14 +157,13 @@ fn nothing_to_delete(c: &mut Call) -> Result<Answer, No> {
     Ok(plain("204 No Content", String::new()))
 }
 /// The same for a file.
-pub fn of_file(c: &mut Call) -> Result<Answer, No> {
+fn of_file(c: &mut Call) -> Result<Answer, No> {
     let card = c.files.card(&c.bucket, &c.key)?.ok_or_else(no_key)?;
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, about) => {
             rest(c)?;
             match about {
                 "acl" => Ok(page("AccessControlPolicy", &full_control())),
-                "tagging" => Ok(page("Tagging", "<TagSet></TagSet>")),
                 "retention" | "legal-hold" => Err(no("404 Not Found", "NoSuchObjectLockConfiguration", "This file is not locked.")),
                 "attributes" => {
                     let wanted = c.r.header("x-amz-object-attributes").ok_or_else(|| invalid("The header x-amz-object-attributes has to say which ones."))?;
@@ -187,7 +185,6 @@ pub fn of_file(c: &mut Call) -> Result<Answer, No> {
             }
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Delete, "tagging") => nothing_to_delete(c),
         (_, about) => Err(not_here(&format!("{about} of a file"))),
     }
 }

@@ -46,6 +46,24 @@ impl Card {
     pub fn parts(&self) -> Option<usize> {
         self.etag.contains('-').then_some(self.pieces.len())
     }
+    /// The fields by which a write finds this card and no later one of the same key: not if the file was replaced, nor if anything that
+    /// is known of it was changed.
+    pub fn same(&self) -> Vec<u8> {
+        let d = self.write();
+        doc(|o| {
+            for k in ["e", "t", "h", "m", "g", "v", "at"] {
+                match get(&d, k.as_bytes()) {
+                    Some(e) => o.el(&e),
+                    None => o.doc(k, &doc(|o| o.bool("$exists", false))),
+                }
+            }
+            // (a blob belongs to one file, so the first one tells)
+            match self.pieces.first() {
+                Some(p) => o.raw(OID, b"c.0.i", &p.id),
+                None => o.i64("n", 0),
+            }
+        })
+    }
     pub fn write(&self) -> Vec<u8> {
         // (pairs in a list, as a name may have dots or begin with $)
         let pairs = |o: &mut Vec<u8>, name: &str, all: &[(String, String)]| {

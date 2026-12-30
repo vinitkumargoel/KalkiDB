@@ -2,7 +2,7 @@
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
 use super::no::{No, invalid, no, no_bucket, no_key};
-use super::{Call, dates, plain, xml};
+use super::{Call, dates, plain, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
@@ -13,7 +13,7 @@ use std::io::Read;
 /// The largest file that comes in one request. A larger one comes in parts.
 pub const MOST: u64 = 5 << 30;
 /// Headers that are kept and go back as they came.
-const KEPT: [&str; 5] = ["cache-control", "content-disposition", "content-encoding", "content-language", "expires"];
+const KEPT: [&str; 5] = crate::doors::files::HEADERS;
 /// A file is read from its sender in parts of this size.
 const PART: usize = 256 << 10;
 /// One request can delete so many files.
@@ -57,7 +57,7 @@ pub fn store(c: &mut Call) -> Result<Stored, No> {
     Ok(Stored { piece, md5: md5.done(), sums })
 }
 /// A card with all that the headers of a request say, and no content yet.
-pub fn card_of(c: &Call) -> Card {
+pub fn card_of(c: &Call) -> Result<Card, No> {
     // (what S3's own pieces are called is no property of the file)
     let kept = |h: &str, v: &str| match h {
         "content-encoding" => v.split(',').map(str::trim).filter(|e| *e != "aws-chunked").collect::<Vec<_>>().join(","),
@@ -70,15 +70,16 @@ pub fn card_of(c: &Call) -> Card {
             None => meta.push((k.into(), v.clone())),
         }
     }
-    Card {
+    Ok(Card {
         bucket: c.bucket.clone(),
         key: c.key.clone(),
         kind: c.r.header("content-type").filter(|t| !t.is_empty()).unwrap_or("binary/octet-stream").into(),
         headers: KEPT.iter().filter_map(|h| Some((h.to_string(), kept(h, c.r.header(h)?)))).filter(|h| !h.1.is_empty()).collect(),
         meta,
+        tags: tags::of_request(c)?,
         at: now_ms(),
         ..Card::default()
-    }
+    })
 }
 /// Writes this card, if the file that is there now is as the request wants it. Both are one step. The blobs of the card stay, also after
 /// an error.
@@ -121,7 +122,7 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 pub fn put(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
-    let mut card = card_of(c);
+    let mut card = card_of(c)?;
     let s = store(c)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
@@ -160,6 +161,9 @@ pub fn about(card: &Card) -> String {
     line(&mut o, "Accept-Ranges", "bytes");
     card.headers.iter().filter(|(k, _)| !matches!(&k[..], "cache-control" | "expires")).for_each(|(k, v)| line(&mut o, k, v));
     card.meta.iter().for_each(|(k, v)| meta(&mut o, k, v));
+    if !card.tags.is_empty() {
+        line(&mut o, "x-amz-tagging-count", &card.tags.len().to_string());
+    }
     o
 }
 /// Those of them that go with the word that nothing has changed, too.

@@ -113,6 +113,24 @@ so by themselves. It must not add headers that begin with `x-amz-`. Give nginx `
 Name the proxy with `--s3Proxy 127.0.0.1`, or all requests seem to come from it, and keys that are bound to addresses don't work. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above
 send them by themselves.
 
+### Tags
+
+A tag is a name with a value that says what a file belongs to. It comes with the file, or later, and can be changed at any time: the content, the `ETag` and `Last-Modified` stay as they are.
+
+```bash
+aws s3api put-object --bucket photos --key cat.jpg --body cat.jpg --tagging "project=zoo&state=new"
+aws s3api put-object-tagging --bucket photos --key cat.jpg --tagging 'TagSet=[{Key=project,Value=zoo},{Key=state,Value=done}]'     # these instead of the old ones
+```
+
+A file has 10 at most, a bucket 50. A name has up to 128 letters and a value up to 256: letters and digits of any language, spaces and `+ - = . _ : / @`, as in S3. A copy has the tags of its source, unless it says
+`x-amz-tagging-directive: REPLACE`. A new file of the same name starts without. The database finds files by a tag, with an index:
+
+```js
+db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", g: ["project", "zoo"] }, { k: 1, n: 1 })
+```
+
+That index takes about 8 bytes for each tag, and nothing for files without one.
+
 ## What is there, and what isn't
 
 | | |
@@ -123,9 +141,10 @@ send them by themselves.
 | **Lists** | by page, prefix and delimiter, both versions |
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
 | **Signatures** | version 4, in headers, links and pieces |
-| **Buckets** | make, delete, list, CORS |
+| **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
+| **Buckets** | make, delete, list, CORS, tags |
 
-**Not there:** versions of a file and object lock, lifecycle rules, public buckets and policies, access lists, tags, events, replication to elsewhere, buckets in the name of the host, website hosting, uploads by HTML form,
+**Not there:** versions of a file and object lock, lifecycle rules, public buckets and policies, access lists, events, replication to elsewhere, buckets in the name of the host, website hosting, uploads by HTML form,
 signatures of version 2. Asked for a setting that it doesn't have, the server answers as S3 does when none is made, and refuses to set it. There is no public access: every request needs a key or a link.
 
 | Limit | |

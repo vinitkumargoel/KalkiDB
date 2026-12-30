@@ -65,7 +65,7 @@ pub fn begin(c: &mut Call) -> Result<Answer, No> {
             Some((&n[..], full))
         }
     };
-    let id = c.files.begin_upload(&card_of(c), sum)?;
+    let id = c.files.begin_upload(&card_of(c)?, sum)?;
     let mut o = String::new();
     put(&mut o, "Bucket", &c.bucket);
     put(&mut o, "Key", &c.key);
