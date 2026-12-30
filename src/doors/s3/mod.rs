@@ -1,6 +1,7 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. Names of buckets are in the path (`/bucket/key`), not in the name of the host. The files themselves are doors/files.
 mod buckets;
+mod chunked;
 mod copy;
 mod cors;
 mod dates;
@@ -10,6 +11,7 @@ mod list;
 mod no;
 mod objects;
 mod sign;
+mod sums;
 mod uploads;
 mod xml;
 
