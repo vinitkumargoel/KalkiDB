@@ -210,6 +210,15 @@ fn what_never_got_to_the_disk_replaces_nothing() {
     assert_eq!((all(&b, &id), all(&b, &other)), (b"content".to_vec(), b"other".to_vec()));
 }
 #[test]
+fn a_flush_that_failed_is_not_made_up_for() {
+    let d = Dir::new("failed");
+    let b = Blobs::open(&d.0).unwrap();
+    let spot = b.append([7; 12], 0, true, b"content").unwrap();
+    let v = b.known(|k| k.volumes[&spot.vol].clone());
+    *v.failed.lock().unwrap() = true; // flush() has just been told so, and before it can say more, the volume ends
+    assert!(b.close(&mut b.tail.lock().unwrap()).is_err() && !b.known(|k| k.safe(&[spot])));
+}
+#[test]
 fn checks_go_round() {
     let d = Dir::new("round");
     let b = Blobs::open(&d.0).unwrap();

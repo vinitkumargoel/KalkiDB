@@ -18,6 +18,7 @@ use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// The most bytes that a volume has. Small in crash tests.
@@ -47,6 +48,8 @@ pub(super) struct Volume {
     pub(super) unread: AtomicU64,
     /// That happened when it was opened. It may hold more than is known, so nothing is written to it, and it is not deleted.
     pub(super) doubt: bool,
+    /// A flush has failed. The lock is held during each.
+    pub(super) failed: Mutex<bool>,
 }
 /// The checksum of a head at this place.
 fn head_sum(h: &[u8], born: u64, off: u64) -> u32 {
@@ -117,7 +120,18 @@ pub(super) fn id_of(p: &Path) -> Option<u64> {
 }
 impl Volume {
     pub(super) fn of(id: u64, born: u64, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false }
+        Volume { id, born, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, failed: Mutex::new(false) }
+    }
+    /// Puts it on disk. Not after this has failed once: the system tells of what it could not write a single time, so another flush would
+    /// say that all is well.
+    pub(super) fn sync(&self) -> io::Result<()> {
+        let mut failed = self.failed.lock().unwrap();
+        if *failed {
+            return Err(super::clean::unsafe_volume());
+        }
+        let r = self.file.sync_data();
+        *failed = r.is_err();
+        r
     }
     /// Begins a new one, whose name is on disk when this returns. `after`: the newest there is.
     pub(super) fn create(dir: &Path, after: u64) -> io::Result<Volume> {
