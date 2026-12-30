@@ -134,10 +134,9 @@ fn int(e: &El) -> i32 {
     e.as_i64().map_or(e.as_f64() as i32, |i| i.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
 }
 impl Spec {
-    /// Reads an index specification, as a client sends it or as listIndexes shows it. Errors are what MongoDB says
-    /// behind "Error in specification {...} :: caused by :: ".
-    pub fn parse(index: &[u8]) -> Res<Spec> {
-        for (name, want) in [("weights", "an object"), ("default_language", "a string"), ("language_override", "a string"), ("textIndexVersion", "a number")] {
+    /// Have the options the right types? MongoDB asks that of every index, also of one that has no use for them.
+    pub fn typed(index: &[u8]) -> Res<()> {
+        for (name, want) in [("weights", "an object"), ("default_language", "a string"), ("language_override", "a string"), ("textIndexVersion", "a number"), ("bucketSize", "a number")] {
             if let Some(e) = get(index, name.as_bytes())
                 && !match want {
                     "an object" => matches!(e.t, DOC | ARRAY | STR),
@@ -148,6 +147,12 @@ impl Spec {
                 return err(TYPE, format!("The field '{name}' must be {want}, but got {}", type_name(e.t)));
             }
         }
+        Ok(())
+    }
+    /// Reads an index specification, as a client sends it or as listIndexes shows it. Errors are what MongoDB says
+    /// behind "Error in specification {...} :: caused by :: ".
+    pub fn parse(index: &[u8]) -> Res<Spec> {
+        Spec::typed(index)?;
         let mut weights = vec![];
         let key = read_key(opt_doc(index, "key"), &mut weights)?;
         if let Some(e) = get(index, b"weights") {

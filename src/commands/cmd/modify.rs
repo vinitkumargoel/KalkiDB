@@ -5,6 +5,7 @@ use crate::commands::cmd::aggregate::may_modify;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::writes::{changed_by, modification, no_expr, put, refused, series, tweak, upsert, writable};
+use crate::commands::cmd::find::fits_positional;
 use crate::engine::exec::{self, Query, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
@@ -22,7 +23,9 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     collate("findAndModify", b, coll.as_deref())?;
     let by = ("findAndModify", opt_bool(b, "bypassDocumentValidation", false));
     cx.vars(b)?;
-    let filter = cx.filter(get(b, b"query").filter(|q| !q.is_nullish()))?;
+    let query = get(b, b"query").filter(|q| !q.is_nullish());
+    let u = modification(cx, b)?;
+    let filter = cx.filter(query)?;
     if let Some(c) = coll.filter(|c| c.series) {
         if cx.held.is_some() && !cx.in_txn() {
             return err(if opt_bool(b, "remove", false) { 7308305 } else { 7314600 }, "Retryable findAndModify on a timeseries is not supported");
@@ -32,13 +35,13 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         series(&c, "update", &filter, get(b, b"update").as_ref(), false, false)?;
     }
-    let u = modification(cx, b)?;
     let (remove, new, up) = (u.is_none(), opt_bool(b, "new", false), opt_bool(b, "upsert", false));
     may_modify(cx)?;
     let (proj, asked) = shows(b, new)?;
     if up {
-        no_expr(get(b, b"query"))?;
+        no_expr(query)?;
     }
+    fits_positional(&filter, query, &proj)?;
     let (sort, more) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(b, "sort")))?;
     natural(&sort, b)?;
     let q = Query { filter, sort, hint: hint(b)?, asks: asked | more, ..Default::default() };

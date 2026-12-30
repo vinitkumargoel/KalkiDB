@@ -100,7 +100,7 @@ fn repeats(d: &[u8], computes: bool) -> Res<()> {
         match e.key {
             b"$function" if computes => return err(4660800, "$function cannot be used inside a validator or profile filter."),
             b"$rand" if computes => return err(3040500, "$rand not allowed inside collection validators"),
-            b"$sampleRate" if !computes => return err(3040500, "$rand not allowed inside collection validators"),
+            b"$sampleRate" if !computes && !(e.is_num() && matches!(e.as_f64(), 0.0 | 1.0)) => return err(3040500, "$rand not allowed inside collection validators"),
             b"$literal" => {}
             b"$expr" if !computes => {
                 if matches!(e.t, DOC | ARRAY) {
@@ -435,7 +435,21 @@ pub fn pipeline(cmd: &str, e: &El, ns: &str, stages: impl Fn(&El, &str) -> Res<(
     let kept = V::array(e.items().filter(|x| x.t != NULL).map(V::of));
     let e = &kept.el();
     writes(ns, e)?;
-    stages(e, ns).map_err(|e| if matches!(e.code, 40323 | 40324) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
+    /// Stages that give scores are not for views, however deep they stand.
+    fn scores(p: &El) -> Res<()> {
+        for s in p.items().filter_map(|s| s.items().next()) {
+            match s.key {
+                b"$score" => return err(OPTION_NOT_SUPPORTED_ON_VIEW, "$score is currently unsupported in a view definition"),
+                b"$rankFusion" | b"$scoreFusion" => return err(OPTION_NOT_SUPPORTED_ON_VIEW, "$rankFusion and $scoreFusion is currently unsupported in a view definition"),
+                b"$lookup" | b"$unionWith" if s.t == DOC => get(s.v, b"pipeline").iter().filter(|p| p.t == ARRAY).try_for_each(scores)?,
+                b"$facet" if s.t == DOC => s.items().filter(|p| p.t == ARRAY).try_for_each(|p| scores(&p))?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    stages(e, ns).map_err(|e| if matches!(e.code, 40323 | 40324 | 5491300) { e } else { e.inside(&format!("Invalid pipeline for view {ns}")) })?;
+    scores(e)?;
     Ok(e.v.to_vec())
 }
 /// Checks the options of a storage engine, here or as defaults for indexes. MongoDB hands them to WiredTiger.

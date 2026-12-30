@@ -784,7 +784,7 @@ pub fn extras(d: &[u8], text: bool) -> Vec<u8> {
             b"background" => o.bool("background", e.truthy()),
             b"sparse" if !e.truthy() => o.bool("sparse", false),
             b"storageEngine" => o.el(&e),
-            b"default_language" if !text => o.el(&e),
+            b"default_language" | b"language_override" if !text => o.el(&e),
             b"bucketSize" if e.is_num() => o.f64("bucketSize", e.as_f64()),
             _ => {}
         }

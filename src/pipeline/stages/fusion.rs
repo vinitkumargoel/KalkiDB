@@ -234,7 +234,12 @@ fn inputs(name: &str, d: &[u8], detail: bool, at: &At) -> Res<(Vec<Input>, u8)> 
         let own = key_text(&p)?;
         plain_name(name, own)?;
         parse::short(&p, 7749501)?;
-        let ((mut pipe, ends), asked) = meta::asking(|| pipeline(&p, at)).map_err(|e| if e.code == TYPE { e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines") } else { e })?;
+        let ((mut pipe, ends), asked) = meta::asking(|| pipeline(&p, at)).map_err(|e| match e.code {
+            TYPE => e.inside("Error parsing $rankFusion/$scoreFusion.input.pipelines"),
+            // MongoDB knows of a $sort by $natural that it is wrong only later
+            16410 if e.msg.ends_with("given '$natural'.") => check(name, &stages(&p).collect::<Vec<_>>(), false).err().unwrap_or(e),
+            _ => e,
+        })?;
         let sort = pipe.iter().rev().find_map(|s| if let Stage::Sort(s) = s { Some(s.clone()) } else { None });
         // the score of a text search is that of its pipeline if no stage gives another, and stands in the details of a rank
         let text = pipe.first().map_or(0, Stage::tells) & meta::TEXT;

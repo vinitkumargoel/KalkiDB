@@ -22,6 +22,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 
+/// Transactions can't write to capped collections.
+fn no_capped(c: &Coll) -> Res<()> {
+    if c.capped.is_none() { Ok(()) } else { err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", c.ns)) }
+}
+/// Refuses that also when there will be nothing to change.
+fn may_change(c: &Coll, run: &Run) -> Res<()> {
+    if run.view.as_ref().is_some_and(|v| v.txn.is_some()) { no_capped(c) } else { Ok(()) }
+}
 /// A collection's data on its way to be changed: for good, or as part of a transaction.
 pub struct Target<'a> {
     pub d: &'a mut Data,
@@ -35,8 +43,8 @@ impl<'a> Target<'a> {
     }
     /// May a transaction write here at all?
     fn open(&self) -> Res<()> {
-        if self.view.is_some() && self.c.capped.is_some() {
-            return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Collection '{}' is a capped collection. Writes in transactions are not allowed on capped collections.", self.c.ns));
+        if self.view.is_some() {
+            no_capped(self.c)?;
         }
         if self.view.is_some() && self.c.series {
             return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("Cannot write to a time-series collection in a multi-document transaction: {}", self.c.ns));
@@ -101,6 +109,7 @@ impl<'a> Target<'a> {
 /// Finds the first match in order and changes it, all under one write lock.
 /// `f` gets the locked data, the record and its document.
 pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+    may_change(c, run)?;
     if q.filter.has_text() && !q.filter.aimed() {
         let mut filter = q.filter.clone();
         aim(c, &mut filter)?;
@@ -334,6 +343,7 @@ impl Passed {
 }
 /// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
 pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+    may_change(c, run)?;
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again

@@ -36,7 +36,7 @@ pub use find::{find_query, projection};
 pub use instance::{OpInfo, Server, Who};
 pub use reply::write_error;
 pub use wire::{EXHAUST, MORE_TO_COME, handle, large, name_of, only_reads, pack};
-pub use writes::{Names, delete_one, explained, may_write, modification, starts_over, statement, supplied, update_one};
+pub use writes::{Names, delete_one, explained, may_write, modification, no_order, starts_over, statement, supplied, update_one};
 #[cfg(feature = "embed")]
 pub use wire::{direct, sent};
 use aggregate::aggregate;

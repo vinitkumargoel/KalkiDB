@@ -347,6 +347,16 @@ fn insert(cx: &mut Cx, ns: &str, from: usize, ops: &[Op], ordered: bool, all: &m
     let mut docs = ops.iter().enumerate().map(|(i, x)| (from + i, x.2)).peekable();
     while docs.peek().is_some() {
         let r = match cx.run.free(ns) {
+            // those that an earlier copy of the command has stored are told first, but the answer has them in their places
+            Ok(()) if cx.held.is_some() => {
+                let mut told: Vec<(usize, Res<()>)> = vec![];
+                let r = cmd::insert_all(cx, ns, &mut docs, ordered, &mut |i, r| if r.as_ref().is_err_and(ends_all) { r } else { Ok(told.push((i, r))) });
+                told.sort_by_key(|x| x.0);
+                for (i, r) in told {
+                    all.add(Does::Insert, i, r.is_ok() as i64, 0, None, r)?;
+                }
+                r
+            }
             Ok(()) => cmd::insert_all(cx, ns, &mut docs, ordered, &mut |i, r| all.add(Does::Insert, i, r.is_ok() as i64, 0, None, r)),
             e => e,
         };

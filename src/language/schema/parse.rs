@@ -423,6 +423,8 @@ impl<'a> Reader<'a> {
                     }
                     Need::Names(seen)
                 }
+                // MongoDB takes these for the words that describe a schema, though here they are fields
+                STR if matches!(x.key, b"title" | b"description") => continue,
                 _ => return err(TYPE, format!("property '{name}' in $jsonSchema keyword 'dependencies' must be either an object or an array")),
             };
             v.push((x.key.into(), need));

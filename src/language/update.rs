@@ -174,6 +174,11 @@ pub fn array_filters(list: Option<El>) -> Res<Vec<(String, M)>> {
     }
     Ok(out)
 }
+/// `$all: []` matches nothing, whatever field it stands at, and so MongoDB forgets the field.
+fn names_nothing(e: &El) -> bool {
+    let nothing = |x: El| x.key == b"$all" && x.t == ARRAY && is_empty(x.v) || x.key == b"$not" && names_nothing(&x);
+    e.t == DOC && !is_empty(e.v) && iter(e.v).all(nothing)
+}
 fn top_name<'a>(f: &El<'a>, name: &mut Option<&'a str>) -> Res<()> {
     for e in iter(f.v) {
         let k = key_str(e.key)?;
@@ -181,6 +186,9 @@ fn top_name<'a>(f: &El<'a>, name: &mut Option<&'a str>) -> Res<()> {
             if matches!(k, "$and" | "$or" | "$nor") {
                 iter(e.v).try_for_each(|x| top_name(&x, name))?;
             }
+            continue;
+        }
+        if names_nothing(&e) {
             continue;
         }
         let k = k.split('.').next().unwrap();
