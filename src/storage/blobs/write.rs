@@ -1,5 +1,5 @@
 //! Writing blobs.
-use super::volume::{HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
+use super::volume::{HEAD, HEADER, Head, PIECE, SIZE, Volume, record_size, sum};
 use super::{Blob, Blobs, Id, Spot, Tail};
 use crate::base::sys::{self, FileExt};
 use crate::types::bson::new_oid;
@@ -41,11 +41,12 @@ impl Blobs {
         let head = Head { id, n, last, len: content.len() as u32, sum: sum(content) };
         let size = record_size(content.len());
         let mut rec = Vec::with_capacity(size as usize);
-        rec.extend_from_slice(&head.write());
+        rec.resize(HEAD, 0);
         rec.extend_from_slice(content);
         rec.resize(size as usize, 0);
         let mut t = self.tail.lock().unwrap();
         let vol = self.room(&mut t, size)?;
+        rec[..HEAD].copy_from_slice(&head.write(vol.born, t.pos));
         vol.file.write_all_at(&rec, t.pos)?;
         let spot = Spot { vol: vol.id, off: t.pos as u32, len: head.len };
         t.pos += size;
@@ -61,7 +62,7 @@ impl Blobs {
         if !std::mem::replace(&mut t.looked, true) {
             // go on with the newest one that a start has found
             let newest = self.known(|k| k.volumes.values().max_by_key(|v| v.id).cloned());
-            if let Some(v) = newest.filter(|v| v.end() < SIZE) {
+            if let Some(v) = newest.filter(|v| !v.full()) {
                 // what a crash has left behind the last whole record
                 v.file.set_len(v.end())?;
                 (t.pos, t.vol) = (v.end(), Some(v));
@@ -71,8 +72,7 @@ impl Blobs {
             return Ok(v.clone());
         }
         if let Some(v) = t.vol.take() {
-            v.file.sync_all()?;
-            v.synced.store(v.end(), Release);
+            v.close()?;
         }
         if !self.dir.exists() {
             sys::private_dirs(&self.dir)?;
