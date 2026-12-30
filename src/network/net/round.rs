@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
-/// How long a loop with FEW connections looks out for the next message.
-const LINGER: Duration = Duration::from_micros(50);
+/// How long a loop looks out for the next message before it sleeps: a client such as Node.js, which reads many answers and then sends
+/// as many commands, takes about that long between them.
+const LINGER: Duration = Duration::from_micros(200);
 /// What handling a connection's input led to.
 pub(super) enum Next {
     Go,
@@ -139,12 +140,15 @@ impl Loop {
             }
         }
     }
-    /// Few clients that wait for each answer send the next message at once. Seeing it without having slept saves much of
-    /// its time, but costs that of a processor: it is only done while it helps.
+    /// Clients that wait for each answer send the next message soon. Seeing it without having slept saves much of its time, and of the
+    /// client's: whoever sends to a loop that sleeps has to wake it, which costs more than the sending, most of all in a virtual machine.
+    /// But it takes the time of a processor. So it is only done while it helps, by some of the loops ([Lookout]), and whoever else could
+    /// use the processor goes first.
     fn linger(&mut self, evs: &mut [Event]) -> usize {
-        if self.guard.is_some() || !self.ready.is_empty() || !self.reads.is_empty() || self.me.conns.load(Relaxed) > FEW || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 || !self.baton.alone(self.at) {
+        if self.guard.is_some() || !self.ready.is_empty() || !self.reads.is_empty() || self.rounds == 0 || self.vain >= 3 && self.rounds % 64 != 0 || !self.baton.alone(self.at) {
             return 0;
         }
+        let Some(_place) = self.lookout.enter() else { return 0 };
         let t = Instant::now();
         while t.elapsed() < LINGER {
             if let Ok(r) = self.me.ep.wait(evs, 0)
@@ -153,6 +157,7 @@ impl Loop {
                 self.vain = 0;
                 return r.len();
             }
+            std::thread::yield_now();
         }
         self.vain += 1;
         0

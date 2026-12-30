@@ -200,7 +200,7 @@ pub fn values<'a>(v: &'a [Ex], c: &Ctx<'a>) -> Res<Vec<V<'a>>> {
         let v = x.eval(c)?;
         if let Bytes::Owned(_) = &v.b {
             size += v.b.len();
-            work::room(size)?;
+            work::large(size)?;
         }
         o.push(v);
     }
@@ -323,7 +323,7 @@ impl List {
     }
     pub fn close(&mut self, at: usize) -> Res<()> {
         self.b.end(at);
-        work::room(self.b.len())
+        work::large(self.b.len())
     }
     /// Works out an expression as the next item.
     pub fn eval<'a>(&mut self, x: &'a Ex, c: &Ctx<'a>) -> Res<()> {
@@ -332,7 +332,7 @@ impl List {
             return x.put(c, &idx(self.n - 1), &mut self.b);
         }
         let v = x.eval(c)?;
-        work::room(self.b.len() + v.b.len())?;
+        work::large(self.b.len() + v.b.len())?;
         self.push(v.t, &v.b);
         Ok(())
     }

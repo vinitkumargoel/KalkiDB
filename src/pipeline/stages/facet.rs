@@ -37,7 +37,7 @@ pub(in crate::pipeline) fn give(names: &[(String, Vec<Stage>)], pipes: Vec<Pipe>
         let a = buf.begin_el(ARRAY, name.as_bytes());
         each_doc(&p.out.buf, |i, d| buf.raw(DOC, &idx(i), d));
         buf.end(a);
-        work::room(buf.len())?;
+        work::large(buf.len())?;
     }
     buf.end(d);
     made(buf)?;

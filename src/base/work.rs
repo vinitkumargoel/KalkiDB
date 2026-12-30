@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "embed"))]
 pub use memory::limit_indexes;
 pub use memory::{
-    Bulky, MAX_VALUE, Mem, Share, bulky, columns, crowded, fits, free, freed, grow, grow_much, handed, holds, in_columns, indexed, keep, machine, mine, on_shortage, part, relief, room, room_for_thread, scarce, shrunk, spare, trim, unpacked, value, value_gone, was_big,
+    Bulky, MAX_VALUE, Mem, Share, bulky, columns, crowded, fits, free, freed, grow, grow_much, handed, holds, in_columns, indexed, keep, large, machine, mine, on_shortage, part, relief, room, room_for_thread, scarce, shrunk, spare, trim, unpacked, value, value_gone, was_big,
 };
 
 /// Units of work (a few nanoseconds each) between looks at the clock.

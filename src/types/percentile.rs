@@ -42,6 +42,14 @@ pub struct Digest {
     min: f64,
     max: f64,
 }
+/// Sorts numbers that are not NaN.
+fn order(v: &mut [f64]) {
+    // of two zeros either may come first, and the digits of what is made of them depend on it
+    if v.iter().any(|x| x.to_bits() == (-0.0f64).to_bits()) {
+        return crate::base::heap::sort(v, &|a: &f64, b: &f64| a < b);
+    }
+    v.sort_unstable_by(f64::total_cmp);
+}
 /// Where a group that begins after a share q of all values has to end.
 fn limit(q: f64) -> f64 {
     let k = 1.0 + if q <= 0.5 { HALF * (2.0 * q).sqrt() } else { 2.0 * HALF - HALF * (2.0 * (1.0 - q)).sqrt() };
@@ -94,7 +102,7 @@ impl Digest {
         0
     }
     fn merge(&mut self) {
-        crate::base::heap::sort(&mut self.waiting, &|a: &f64, b: &f64| a < b);
+        order(&mut self.waiting);
         let (Some(&min), Some(&max)) = (self.waiting.first(), self.waiting.last()) else { return };
         // of two zeros the first stays
         self.min = if min < self.min { min } else { self.min };
@@ -173,6 +181,18 @@ mod tests {
         let v: Vec<f64> = (1..=10).rev().map(f64::from).collect();
         assert_eq!(percentile(v, &[0.0, 0.1, 0.5, 0.91, 1.0]), Some(vec![1.0, 1.0, 5.0, 10.0, 10.0]));
         assert_eq!(percentile(vec![], &[0.5]), None);
+    }
+    /// Zeros of both signs come in the order that MongoDB's sort gives them.
+    #[test]
+    fn numbers_come_in_the_same_order_either_way() {
+        for round in 0..200 {
+            let one = |i: usize| ((i * 7919 + round * 31) % 97) as f64 - 48.0;
+            let mut v: Vec<f64> = (0..round * 7).map(|i| if one(i) == 0.0 && round % 2 == 0 { -0.0 } else { one(i) * 0.1 }).collect();
+            let mut w = v.clone();
+            order(&mut v);
+            crate::base::heap::sort(&mut w, &|a: &f64, b: &f64| a < b);
+            assert!(v.iter().zip(&w).all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
     }
     #[test]
     fn a_digest_is_near_the_exact_answer() {

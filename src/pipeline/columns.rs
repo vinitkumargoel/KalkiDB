@@ -1,4 +1,6 @@
 //! A pipeline that begins with a $group takes what it reads from columns, when they are there or worth making.
+mod facet;
+
 use crate::base::{err::*, work::Mem};
 use crate::engine::exec::{Cursor, Run};
 use crate::language::{acc::{self, AccDef}, expr::Ex};
@@ -17,6 +19,9 @@ fn head(ops: &[Op]) -> Option<usize> {
 /// Has the $group that comes first take what it reads from columns, instead of the documents. If that can't be done, or not to
 /// the end, nothing has happened.
 pub(super) fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res<()> {
+    if let Some(Op { s: Stage::Facet(names), w: Work::Facet(pipes), .. }) = pipe.ops.first_mut() {
+        return facet::by_columns(cu, names, pipes, env);
+    }
     let Some(at) = head(&pipe.ops) else { return Ok(()) };
     // two of them that only count different pairs are done as one
     if at == 0
@@ -34,7 +39,14 @@ pub(super) fn by_columns(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env) -> Res
     let list = before.first().and_then(|o| if let Stage::Unwind(u) = &o.s { Some(&u.path.s[..]) } else { None });
     gathered(cu, (key, accs), None, list, g, mem, env)
 }
-/// What takes the rows of columns into groups.
+/// What takes rows of columns in.
+trait Takes {
+    /// Takes in what `feed` gives, in the same order as the documents would come. `doc` has the documents of these rows. False: it can't be done.
+    fn take<'d>(&mut self, s: &cols::Store, doc: &dyn Fn(u32) -> Option<&'d [u8]>, feed: &mut Feed) -> Res<bool>;
+    /// How many rows it has taken in.
+    fn rows(&self) -> usize;
+}
+/// What takes them into groups.
 struct Intake<'a> {
     key: &'a Key,
     accs: &'a [AccDef],
@@ -47,9 +59,27 @@ struct Intake<'a> {
     way: gather::Way,
     pairs: gather::Pairs,
 }
-impl Intake<'_> {
-    /// Has the $group take in what `feed` gives. False: it can't be done.
-    fn take(&mut self, s: &cols::Store, feed: &mut Feed) -> Res<bool> {
+impl<'a> Intake<'a> {
+    fn new(cu: &Cursor, (key, accs): (&'a Key, &'a [AccDef]), then: Option<(&'a Key, &'a [AccDef])>, list: Option<&'a str>, g: &'a mut Groups, mem: &'a mut Mem) -> Intake<'a> {
+        Intake { key, accs, then, list, g, mem, way: gather::Way::new(cu.fills()), pairs: gather::Pairs::default() }
+    }
+    /// All rows have come.
+    fn end(self) -> Res<()> {
+        let Intake { accs, then, g, mem, mut way, pairs, .. } = self;
+        match then {
+            Some((_, accs)) => mem.grow(pairs.end(accs, g)),
+            None => {
+                let grew = way.end(accs, g);
+                mem.grow(grew - way.held as isize)
+            }
+        }
+    }
+}
+impl Takes for Intake<'_> {
+    fn rows(&self) -> usize {
+        self.way.rows + self.pairs.rows
+    }
+    fn take<'d>(&mut self, s: &cols::Store, _: &dyn Fn(u32) -> Option<&'d [u8]>, feed: &mut Feed) -> Res<bool> {
         let (key, accs) = (self.key, self.accs);
         if let Some(then) = self.then {
             return self.pairs.take(s.all(), key, accs, then, self.g, self.mem, feed);
@@ -82,21 +112,29 @@ impl Intake<'_> {
         })
     }
 }
-/// See `by_columns`. With `then`, the groups are those of that $group.
-fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key, &[AccDef])>, list: Option<&str>, g: &mut Groups, mem: &mut Mem, env: &mut Env) -> Res<()> {
-    let Some(mut names) = gather::fields(key, accs).filter(|_| g.list.is_empty() && !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter)) else { return Ok(()) };
-    if cols::off() {
-        return Ok(());
-    }
+/// What is to be read from columns.
+#[derive(Default)]
+struct Wants {
+    /// The fields whose values are needed. After `plan` also those of the filter.
+    names: Vec<String>,
+    /// The documents may come in any order.
+    any_order: bool,
+    /// An index that stands in for the documents could not tell all that is asked.
+    deep: bool,
+    /// Columns are nearly sure to be faster.
+    sure: bool,
+    /// How many pipelines besides the first want something of each document, which takes that much longer to read.
+    more: usize,
+    /// What else tells this query from others.
+    says: String,
+}
+/// What a $group needs of the columns, or of those of a list's items. None: they don't do for it.
+fn wants(cu: &Cursor, (key, accs): (&Key, &[AccDef]), list: Option<&str>) -> Option<Wants> {
+    let mut names = gather::fields(key, accs)?;
     if let Some(l) = list {
         // (an index that has the items has none of what they belong together with)
-        let Some(all) = names.iter().map(|n| cols::in_list(l, n)).collect::<Option<Vec<_>>>().filter(|_| !cu.fills()) else { return Ok(()) };
-        names = all;
+        names = names.iter().map(|n| cols::in_list(l, n)).collect::<Option<Vec<_>>>().filter(|_| !cu.fills())?;
     }
-    let (docs, keys) = (env.run.count.docs, env.run.count.keys);
-    // where an index is left aside, documents come in another order: not for $first or $push
-    let any_order = accs.iter().all(|a| matches!(a.op, acc::Op::Sum | acc::Op::Avg | acc::Op::Min | acc::Op::Max));
-    let scan = cu.places(env.run)?.is_some();
     // A field in a document that is missing in it as a whole would need more care, but to add up or compare such fields as they are does
     // not: null and nothing count alike there.
     let dotted = |deps: &dyn Fn(&mut Vec<String>) -> bool| {
@@ -104,13 +142,51 @@ fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key,
         !deps(&mut o) || o.iter().any(|n| n.contains('.'))
     };
     let deep = cu.fills() && (dotted(&|o| key.deps(o)) || accs.iter().any(|a| !matches!(a.arg, Ex::Path(None, _)) && dotted(&|o| a.deps(o))));
-    let whole = scan || any_order && !deep && cu.broad(env.run, &names)?;
-    let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = &*key;
-    let kind = std::mem::discriminant(&*key);
+    let (Key::Ex(by) | Key::Bucket(by, ..) | Key::Field(_, by)) = key;
     let args: Vec<_> = accs.iter().map(|a| (a.op, &a.arg)).collect();
-    let query = |cu: &Cursor| hash_secret(0, format!("{kind:?}{by:?}{args:?}{:?}{whole}{list:?}{}", cu.q.filter, then.is_some()).as_bytes());
-    if cu.c.look()?.cols.vain.has(|| query(cu)) {
+    Some(Wants {
+        names,
+        // where an index is left aside, documents come in another order: not for $first or $push
+        any_order: accs.iter().all(|a| matches!(a.op, acc::Op::Sum | acc::Op::Avg | acc::Op::Min | acc::Op::Max)),
+        deep,
+        sure: gather::easy(key, accs),
+        more: 0,
+        says: format!("{:?}{by:?}{args:?}{list:?}", std::mem::discriminant(key)),
+    })
+}
+/// Can this cursor's documents be had from columns at all?
+fn able(cu: &Cursor) -> bool {
+    !cols::parted(&cu.q.filter) && !cols::fickle(&cu.q.filter) && !cols::off()
+}
+/// See `by_columns`. With `then`, the groups are those of that $group.
+fn gathered(cu: &mut Cursor, of: (&Key, &[AccDef]), then: Option<(&Key, &[AccDef])>, list: Option<&str>, g: &mut Groups, mem: &mut Mem, env: &mut Env) -> Res<()> {
+    if !g.list.is_empty() || !able(cu) {
         return Ok(());
+    }
+    let Some(mut w) = wants(cu, of, list).filter(|w| !w.names.is_empty()) else { return Ok(()) };
+    w.sure |= then.is_some();
+    w.says.push(if then.is_some() { '2' } else { '1' });
+    let mut t = Intake::new(cu, of, then, list, g, mem);
+    match read(cu, w, &mut t, env)? {
+        Some(true) => t.end()?,
+        Some(false) => {
+            *g = Groups::new();
+            mem.set(0)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+/// Has `t` take in what the cursor finds. None: nothing has happened. False: it could not be done to the end, and what `t` has is of no
+/// use. True: it has all, and the cursor is done.
+fn read(cu: &mut Cursor, w: Wants, t: &mut dyn Takes, env: &mut Env) -> Res<Option<bool>> {
+    let Wants { mut names, any_order, deep, sure, more, says } = w;
+    let (docs, keys) = (env.run.count.docs, env.run.count.keys);
+    let scan = cu.places(env.run)?.is_some();
+    let whole = scan || any_order && !deep && cu.broad(env.run, &names)?;
+    let query = |cu: &Cursor| hash_secret(0, format!("{says}{:?}{whole}", cu.q.filter).as_bytes());
+    if cu.c.look()?.cols.vain.has(|| query(cu)) {
+        return Ok(None);
     }
     if whole {
         let values = names.len();
@@ -119,42 +195,31 @@ fn gathered(cu: &mut Cursor, (key, accs): (&Key, &[AccDef]), then: Option<(&Key,
         // so many documents for each: a few of these reports pay for the columns.
         const KEY: usize = 8;
         let each = if scan || cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut vec![]) { 1 } else { KEY };
-        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each)) };
+        let reads = if scan { Reads::All } else { cu.tally(env.run)?.map_or(Reads::All, |n| Reads::Some(n as usize * each * (1 + more))) };
         env.run.count.keys = keys;
         if !cols::prepare(&cu.c, env.db, &names, values, reads, env.run)? {
             if let Some(w) = &mut env.run.columns.wish {
-                w.sure = then.is_some() || gather::easy(key, accs);
+                w.sure = sure;
             }
-            return Ok(());
+            return Ok(None);
         }
     }
-    let mut t = Intake { key, accs, then, list, g, mem, way: gather::Way::new(cu.fills()), pairs: gather::Pairs::default() };
-    let done = if whole { grouped_by_scan(cu, &names, &mut t, env) } else { grouped_by_index(cu, &names, &mut t, env) };
-    let Intake { g, mem, mut way, pairs, .. } = t;
-    let rows = way.rows + pairs.rows;
-    match done {
+    match if whole { by_scan(cu, &names, t, env) } else { by_index(cu, &names, 1 + more, t, env) } {
         Ok(true) => {
             cu.done = true;
-            match then {
-                Some((_, accs)) => mem.grow(pairs.end(accs, g))?,
-                None => {
-                    let grew = way.end(accs, g);
-                    mem.grow(grew - way.held as isize)?;
-                }
-            }
+            Ok(Some(true))
         }
-        Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => return Err(e),
+        Err(e) if matches!(e.code, OFFLOAD | TIMEOUT | INTERRUPTED) => Err(e),
         // the usual way finds the error that comes first, if it was one
         _ => {
-            (*g, env.run.count.docs, env.run.count.keys) = (Groups::new(), docs, keys);
-            mem.set(0)?;
+            (env.run.count.docs, env.run.count.keys) = (docs, keys);
             // (in a snapshot it may be that others have written meanwhile, which says nothing about the next time)
-            if rows > 0 && env.run.view.is_none() {
+            if t.rows() > 0 && env.run.view.is_none() {
                 cu.c.look()?.cols.vain.add(query(cu));
             }
+            Ok(Some(false))
         }
     }
-    Ok(())
 }
 /// A $group that reads the documents while its columns are still being made.
 pub(super) struct Soon {
@@ -216,11 +281,11 @@ impl Soon {
         Ok(false)
     }
 }
-/// Groups what a scan of the whole collection finds. False: it can't be done.
-fn grouped_by_scan(cu: &Cursor, names: &[String], t: &mut Intake, env: &mut Env) -> Res<bool> {
+/// Takes in what a scan of the whole collection finds. False: it can't be done.
+fn by_scan(cu: &Cursor, names: &[String], t: &mut dyn Takes, env: &mut Env) -> Res<bool> {
     cu.over_columns(env.db, env.run, names, &mut |p, part, run| {
         let mut rids = Vec::with_capacity(BATCH + 64);
-        t.take(p.s, &mut |f| {
+        t.take(p.s, &|r| p.doc(r), &mut |f| {
             for at in part.clone().step_by(BATCH) {
                 let end = part.end.min(at + BATCH);
                 if p.all(at, end) {
@@ -236,14 +301,14 @@ fn grouped_by_scan(cu: &Cursor, names: &[String], t: &mut Intake, env: &mut Env)
         })
     })
 }
-/// The same for the documents that an index finds by its keys alone. False: it can't be done.
-fn grouped_by_index(cu: &Cursor, names: &[String], t: &mut Intake, env: &mut Env) -> Res<bool> {
+/// The same for the documents that an index finds by its keys alone. To read these costs as much as so many `times`. False: it can't be done.
+fn by_index(cu: &Cursor, names: &[String], times: usize, t: &mut dyn Takes, env: &mut Env) -> Res<bool> {
     /// Keys to read under one lock.
     const PART: usize = 1 << 13;
     let (mut at, mut rids) = (Some((0, vec![])), vec![]);
     let can = cu.records(&*cu.c.look()?, env.run, &mut Some((0, vec![])), 0, &mut rids);
     let Some(n) = (if can { cu.tally(env.run)? } else { None }) else { return Ok(false) };
-    if !cols::prepare(&cu.c, env.db, names, names.len(), Reads::Some(n as usize), env.run)? {
+    if !cols::prepare(&cu.c, env.db, names, names.len(), Reads::Some(n as usize * times), env.run)? {
         return Ok(false);
     }
     env.run.count.keys -= n as u64;
@@ -255,7 +320,7 @@ fn grouped_by_index(cu: &Cursor, names: &[String], t: &mut Intake, env: &mut Env
         if !cu.records(&d, env.run, &mut at, PART, &mut rids) || !rids.iter().all(|r| s.there(*r as usize)) {
             return Ok(false);
         }
-        if !t.take(&s, &mut |f| rids.chunks(BATCH).try_for_each(|l| f(Rows::List(l))))? {
+        if !t.take(&s, &|r| d.doc(&env.db.log, r), &mut |f| rids.chunks(BATCH).try_for_each(|l| f(Rows::List(l))))? {
             return Ok(false);
         }
         env.run.count.docs += rids.len() as u64;

@@ -10,7 +10,7 @@ pub use pairs::Pairs;
 use crate::base::{err::*, work::{self, Mem}};
 use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex}};
 use crate::pipeline::{gather::{calc::{Calc, Lapse}, kinds::{Kinds, Memo, grain}}, groups::{self, Groups, Key}};
-use crate::types::{bson::*, sum::{Few, Sum}};
+use crate::types::{bson::*, dec::Dec, sum::{Few, Sum}};
 use crate::storage::cols::{Field, Order, Table};
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ const ROOM: usize = 16 << 20;
 /// Stands for a combination that was not met yet.
 const NEW: u32 = u32::MAX;
 
-/// The fields that a $group reads, if it can be done here.
+/// The fields that a $group reads, if it can be done here. There may be none.
 pub fn fields(key: &Key, accs: &[AccDef]) -> Option<Vec<String>> {
     let ex = match key {
         Key::Ex(e) | Key::Bucket(e, ..) | Key::Field(_, e) => e,
@@ -35,7 +35,7 @@ pub fn fields(key: &Key, accs: &[AccDef]) -> Option<Vec<String>> {
     let ok = ex.steady() && key.deps(&mut o) && accs.iter().all(|a| a.op != Op::Js && a.sort.is_empty() && a.arg.steady() && a.deps(&mut o));
     o.sort();
     o.dedup();
-    (ok && !o.is_empty()).then_some(o)
+    ok.then_some(o)
 }
 /// Is it something that columns are nearly sure to be faster for? Others may turn out to have too many different values on the way.
 pub fn easy(key: &Key, accs: &[AccDef]) -> bool {
@@ -197,6 +197,71 @@ impl<'a> Small<'a> {
         }
     }
 }
+/// Decimals that add up without losing a digit, so that their order doesn't matter: the numbers of the values, and what each adds.
+struct Decimals<'a> {
+    codes: &'a [u16],
+    of: Arc<Worth>,
+}
+/// What the numbers of a column's values are worth. It takes a while to work out, and is kept from one part of the rows to the next.
+struct Worth {
+    /// Which column that was, how many values it had, and for how many rows.
+    was: (u64, usize, usize),
+    of: Vec<Exact>,
+    least: i32,
+}
+/// So many decimals, in units of the least digit that any has, and the least exponent among them.
+#[derive(Clone, Copy)]
+struct Exact {
+    sum: i64,
+    n: u32,
+    exp: i32,
+}
+impl Exact {
+    const ZERO: Exact = Exact { sum: 0, n: 0, exp: i32::MAX };
+}
+impl<'a> Decimals<'a> {
+    fn new(f: Field<'a>, rows: usize, kept: &mut Option<Arc<Worth>>) -> Option<Decimals<'a>> {
+        let codes = f.codes()?;
+        let was = (f.id(), f.numbered()?, rows.next_power_of_two());
+        let of = match kept.take().filter(|k| k.was == was) {
+            Some(k) => k,
+            None => Arc::new(Worth::new(f, was)?),
+        };
+        *kept = Some(of.clone());
+        Some(Decimals { codes, of })
+    }
+    #[inline(never)]
+    fn add(&self, rows: Rows, gs: &[u32], t: &mut [Exact]) {
+        let of = &self.of.of[..];
+        rows.with(self.codes, gs, |g, c| {
+            let (t, x) = (&mut t[g as usize], of[c as usize]);
+            *t = Exact { sum: t.sum + x.sum, n: t.n + x.n, exp: t.exp.min(x.exp) };
+        });
+    }
+}
+impl Worth {
+    fn new(f: Field, was: (u64, usize, usize)) -> Option<Worth> {
+        let one = |c| {
+            let v = f.of_code(c);
+            match v.t {
+                DEC => if let Dec::Num { neg, coef, exp } = v.el().as_dec() { Some(Some((neg, coef, exp))) } else { None },
+                I32 | I64 | DOUBLE => None,
+                _ => Some(None),
+            }
+        };
+        let all = (0..was.1).map(one).collect::<Option<Vec<_>>>()?;
+        let least = all.iter().flatten().map(|x| x.2).min()?;
+        let most = (1u128 << 62) / was.2 as u128;
+        let one = |x: &Option<(bool, u128, i32)>| {
+            let Some((neg, coef, exp)) = *x else { return Some(Exact::ZERO) };
+            let size = if exp == least { coef } else { coef.checked_mul(10u128.checked_pow((exp - least) as u32)?)? };
+            let sum = size as i64;
+            (size <= most).then_some(Exact { sum: if neg { -sum } else { sum }, n: 1, exp })
+        };
+        let of = all.iter().map(one).collect::<Option<Vec<_>>>()?;
+        (was.2 <= 1 << 31).then_some(Worth { was, of, least })
+    }
+}
 /// What the groups have of an accumulator, while it is kept beside them.
 enum Beside<'a> {
     No,
@@ -204,6 +269,7 @@ enum Beside<'a> {
     /// How often a fixed whole number was added.
     Times,
     Small(Small<'a>, Vec<[i64; 2]>),
+    Exact(Decimals<'a>, Vec<Exact>),
     Last,
     First(Vec<u32>),
     /// The row with the least or greatest value, in numbers that have the same order.
@@ -248,6 +314,7 @@ pub struct Way {
     pub held: usize,
     /// Of each accumulator that sums up, the sums of all groups, and how many rows these got.
     sums: Vec<Option<Vec<Sum>>>,
+    worth: Vec<Option<Arc<Worth>>>,
     count: Vec<Count>,
 }
 impl Way {
@@ -306,8 +373,8 @@ struct Column<'a> {
 impl<'a> Column<'a> {
     /// `sums`: those of the groups so far, if they were kept beside them. They stay there if they can't go on in this column. `crowd`: there
     /// may be very many groups.
-    fn new(acc: &'a AccDef, from: From<'a>, rows: usize, sums: &mut Option<Vec<Sum>>, crowd: bool) -> Column<'a> {
-        let beside = Beside::new(acc, &from, rows, sums, crowd);
+    fn new(acc: &'a AccDef, from: From<'a>, rows: usize, (sums, worth): (&mut Option<Vec<Sum>>, &mut Option<Arc<Worth>>), crowd: bool) -> Column<'a> {
+        let beside = Beside::new(acc, &from, rows, (sums, worth), crowd);
         let table = match (&from, &beside) {
             (From::Field(f), Beside::Sums(_)) => f.numbered().map(|n| {
                 let number = |v: V| (v.t, if v.t == DOUBLE { v.el().as_f64() } else { 0.0 }, if matches!(v.t, I32 | I64) { v.el().as_i64().unwrap_or(0) } else { 0 });
@@ -319,12 +386,13 @@ impl<'a> Column<'a> {
     }
 }
 impl<'a> Beside<'a> {
-    fn new(a: &AccDef, from: &From<'a>, rows: usize, sums: &mut Option<Vec<Sum>>, crowd: bool) -> Beside<'a> {
+    fn new(a: &AccDef, from: &From<'a>, rows: usize, (sums, worth): (&mut Option<Vec<Sum>>, &mut Option<Arc<Worth>>), crowd: bool) -> Beside<'a> {
         let sum = matches!(a.op, Op::Sum | Op::Avg);
         match (a.op, from) {
             (_, From::Fixed(v)) if sum && matches!(v.t, I32 | I64) => Beside::Times,
             // (small sums are put to those of the groups after each part, which takes long for many)
             (_, From::Field(f)) if sum && !crowd && sums.is_none() && let Some(x) = Small::new(*f, rows) => Beside::Small(x, vec![]),
+            (_, From::Field(f)) if sum && !crowd && sums.is_none() && let Some(x) = Decimals::new(*f, rows, worth) => Beside::Exact(x, vec![]),
             (_, From::Field(_) | From::Calc(_) | From::Lapse(_)) if sum => Beside::Sums(sums.take().unwrap_or_default()),
             (Op::First, From::Field(_)) => Beside::First(vec![]),
             (Op::Last, From::Field(_)) => Beside::Last,
@@ -391,10 +459,11 @@ impl<'a> Taker<'a> {
         }
         let crowd = kinds.few > MANY.min(s.rows() / 16 + BATCH);
         way.sums.resize_with(accs.len(), || None);
+        way.worth.resize_with(accs.len(), || None);
         let (mut columns, mut grew) = (vec![], 0);
         for ((k, a), f) in accs.iter().enumerate().zip(from) {
             let mut sums = way.sums[k].take();
-            columns.push(Column::new(a, f, s.rows(), &mut sums, crowd));
+            columns.push(Column::new(a, f, s.rows(), (&mut sums, &mut way.worth[k]), crowd));
             // (a column may have come to hold other values, which are summed up in another way now)
             grew += sums.map_or(0, |t| put(&mut g.list, k, t));
         }
@@ -476,6 +545,10 @@ impl<'a> Taker<'a> {
                 t.resize(n, [0; 2]);
                 x.add(rows, gs, t);
             }
+            Beside::Exact(x, t) => {
+                t.resize(n, Exact::ZERO);
+                x.add(rows, gs, t);
+            }
             Beside::Sums(t) => {
                 let state = |i: usize| if let St::Sum(s) = &g.list[i].st[k] { s.clone() } else { Sum::ZERO };
                 (t.len()..n).for_each(|i| t.push(state(i)));
@@ -522,6 +595,17 @@ impl<'a> Taker<'a> {
                 let l = &mut g.list;
                 match f {
                     From::Fixed(v) => gs.iter().try_for_each(|g| take(*g, l, V::of(v.el())))?,
+                    From::Field(f) if matches!(a.op, Op::Median | Op::Percentile) && let Some(v) = f.reals() => {
+                        let mut add = 0;
+                        rows.with(v, gs, |g, x| {
+                            if let St::Digest(d, held) = &mut l[g as usize].st[k] {
+                                let more = d.add(f64::from_bits(x));
+                                *held = held.saturating_add_signed(more);
+                                add += more;
+                            }
+                        });
+                        *grew += add;
+                    }
                     From::Field(f) => gs.iter().enumerate().try_for_each(|(i, g)| take(*g, l, f.value(rows.at(i))))?,
                     From::Table(kinds) => {
                         let held = &mut self.held;
@@ -568,6 +652,17 @@ impl<'a> Taker<'a> {
                             return Ok(false);
                         }
                         s.join(&Few::of(x, n as u64 & ((1 << LONGS) - 1), n >> LONGS > 0));
+                    }
+                }
+                Beside::Exact(x, t) => {
+                    for (i, t) in t.into_iter().enumerate().filter(|t| t.1.n > 0) {
+                        let St::Sum(s) = &mut l[i].st[k] else { continue };
+                        let had = s.held();
+                        // (all have zeros below the least exponent of theirs)
+                        if !s.join_decs(t.sum / 10i64.checked_pow((t.exp - x.of.least) as u32).unwrap_or(i64::MAX), t.exp, t.n as u64) {
+                            return Ok(false);
+                        }
+                        grew += s.held() as isize - had as isize;
                     }
                 }
                 Beside::Sums(t) => {

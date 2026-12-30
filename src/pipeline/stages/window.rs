@@ -1,26 +1,33 @@
 //! Running $setWindowFields: functions over the rows around each row of a sorted partition.
 use crate::language::{acc::{AccDef, Op, St}, expr::{Ctx, Ex, SortSpec, add, multiply, subtract}, meta, rewrite::made};
-use crate::pipeline::{docs::{held, order_key}, env::Env, stage::{Sink, Step}, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
+use crate::pipeline::{docs::order_key, env::Env, spool::Spool, stage::{Sink, Step}, stages::slide::{Pair, Slide, pair}, stages::window_parse::{Bound, Fun, Rows, Win, array_partition}};
 use crate::types::{bson::*, date, dec::Dec, zone::Zone};
-use crate::base::{err::*, heap, work::{self, Mem}};
+use crate::storage::runs::{Row, group_share};
+use crate::base::{err::*, work::{self, Mem}};
 use std::cell::Cell;
 use std::cmp::Ordering;
-
-/// Keys of the partition and of the order in it, and which document.
-type Row = (Vec<u8>, Vec<u8>, usize);
 
 #[derive(Clone)]
 pub struct Window {
     pub(in crate::pipeline) by: Ex,
     pub(in crate::pipeline) sort: SortSpec,
     pub(in crate::pipeline) out: Vec<Win>,
-    /// All documents, as each may count for any other.
-    docs: Vec<Vec<u8>>,
+    /// All documents by partition and order, as each may count for any other of its partition.
+    docs: Spool,
 }
 impl Window {
     pub(super) fn new(by: Ex, sort: SortSpec, out: Vec<Win>) -> Window {
-        Window { by, sort, out, docs: vec![] }
+        Window { by, sort, out, docs: Spool::new(group_share()) }
     }
+}
+/// The key of a document is that of its partition, that of the order in it, and in the last bytes how long the first one is.
+const LAST: usize = 4;
+fn partition(key: &[u8]) -> usize {
+    key.last_chunk::<LAST>().map_or(0, |n| u32::from_be_bytes(*n) as usize)
+}
+fn order<'d>(r: &Row<'d>) -> &'d [u8] {
+    let k = r.key();
+    &k[partition(k)..k.len() - LAST]
 }
 impl Step for Window {
     fn copy(&self) -> Box<dyn Step> {
@@ -30,58 +37,56 @@ impl Step for Window {
         self.by.bind(vars);
         self.out.iter_mut().for_each(|w| w.bind(vars));
     }
-    fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, _: &mut Option<Env>) -> Res<bool> {
-        mem.grow(doc.len() as isize + 64)?;
-        self.docs.push(held(doc));
+    fn spills(&self) -> bool {
+        true
+    }
+    fn full(&self, mem: &mut Mem) -> bool {
+        self.docs.full(mem)
+    }
+    fn each(&mut self, doc: &[u8], mem: &mut Mem, _: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+        let mut k = vec![];
+        let v = self.by.eval(&Ctx::new(doc))?;
+        match v.t {
+            ARRAY => return array_partition(),
+            MISSING => encode(&V::null().el(), &mut k),
+            _ => encode(&v.el(), &mut k),
+        }
+        let n = k.len() as u32;
+        order_key(doc, &self.sort, &mut k)?;
+        k.extend_from_slice(&n.to_be_bytes());
+        work::spend(doc.len() / 64 + 1)?;
+        self.docs.add(&k, doc, meta::keep, mem)?;
+        self.docs.relieve(mem, env)?;
         Ok(true)
     }
-    fn end(&mut self, _: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-        windows(std::mem::take(&mut self.docs), &self.by, &self.sort, &self.out, sink, env)
+    fn end(&mut self, mem: &mut Mem, sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
+        let docs = std::mem::replace(&mut self.docs, Spool::new(group_share()));
+        let decs: Vec<Cell<bool>> = self.out.iter().map(|_| Cell::new(false)).collect();
+        // MongoDB sorts only when there is something to sort by
+        let sorted = !self.sort.is_empty() || !matches!(self.by, Ex::Const(_));
+        docs.parts(sorted, partition, mem, env, &mut |rows, env| windows(rows, &self.out, &decs, sink, env))
     }
 }
-fn windows(docs: Vec<Vec<u8>>, by: &Ex, sort: &SortSpec, out: &[Win], sink: &mut Sink, env: &mut Option<Env>) -> Res<()> {
-    let mut mem = Mem::default();
-    let mut rows: Vec<Row> = Vec::with_capacity(docs.len());
-    for (i, d) in docs.iter().enumerate() {
-        let (mut p, mut k) = (vec![], vec![]);
-        meta::give(d, |d| {
-            let v = by.eval(&Ctx::new(d))?;
-            match v.t {
-                ARRAY => return array_partition(),
-                MISSING => encode(&V::null().el(), &mut p),
-                _ => encode(&v.el(), &mut p),
-            }
-            order_key(d, sort, &mut k)
-        })?;
-        work::spend(d.len() / 64 + 1)?;
-        mem.grow((p.len() + k.len() + 80) as isize)?;
-        rows.push((p, k, i));
-    }
-    // rows with equal keys come out in the same order as in MongoDB, which sorts only when there is something to sort by
-    if !sort.is_empty() || !matches!(by, Ex::Const(_)) {
-        heap::sort(&mut rows, &|a: &Row, b: &Row| (&a.0, &a.1) < (&b.0, &b.1));
-    }
-    let decs: Vec<Cell<bool>> = out.iter().map(|_| Cell::new(false)).collect();
-    for rows in rows.chunk_by(|a, b| a.0 == b.0) {
-        let p = Part { docs: &docs, rows };
-        let mut runs = out.iter().zip(&decs).map(|(w, d)| Run::new(w, &p, d)).collect::<Res<Vec<_>>>()?;
-        for i in 0..rows.len() {
-            let mut d = p.doc(i).to_vec();
-            for r in &mut runs {
-                work::spend(1)?;
-                let v = r.next(i)?;
-                let v = if v.t == MISSING { V::null() } else { v };
-                let mut o = Vec::with_capacity(d.len() + v.b.len() + r.w.to.s.len() + 16);
-                put(&El { t: DOC, key: b"", v: &d }, &r.w.to.segs, &v.el(), &mut o);
-                d = o;
-            }
-            made(&d)?;
-            if !meta::give(p.held(i), |_| sink(&d, env))? {
-                return Ok(());
-            }
+/// Gives the documents of a partition with what the functions make of them.
+fn windows(rows: &[Row], out: &[Win], decs: &[Cell<bool>], sink: &mut Sink, env: &mut Option<Env>) -> Res<bool> {
+    let p = Part { rows };
+    let mut runs = out.iter().zip(decs).map(|(w, d)| Run::new(w, &p, d)).collect::<Res<Vec<_>>>()?;
+    for i in 0..rows.len() {
+        let mut d = p.doc(i).to_vec();
+        for r in &mut runs {
+            work::spend(1)?;
+            let v = r.next(i)?;
+            let v = if v.t == MISSING { V::null() } else { v };
+            let mut o = Vec::with_capacity(d.len() + v.b.len() + r.w.to.s.len() + 16);
+            put(&El { t: DOC, key: b"", v: &d }, &r.w.to.segs, &v.el(), &mut o);
+            d = o;
+        }
+        made(&d)?;
+        if !meta::give(p.held(i), |_| sink(&d, env))? {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 /// Writes a document or array with a value set at a path, in all documents of an array on the way.
 fn put(e: &El, segs: &[Box<[u8]>], v: &El, o: &mut Vec<u8>) {
@@ -124,8 +129,7 @@ fn put(e: &El, segs: &[Box<[u8]>], v: &El, o: &mut Vec<u8>) {
 }
 /// Rows of one partition, in order.
 struct Part<'d> {
-    docs: &'d [Vec<u8>],
-    rows: &'d [Row],
+    rows: &'d [Row<'d>],
 }
 impl<'d> Part<'d> {
     fn doc(&self, i: usize) -> &'d [u8] {
@@ -134,7 +138,7 @@ impl<'d> Part<'d> {
     }
     /// The same with what is known of it.
     fn held(&self, i: usize) -> &'d [u8] {
-        &self.docs[self.rows[i].2]
+        self.rows[i].doc()
     }
     fn eval(&self, e: &'d Ex, i: usize) -> Res<V<'d>> {
         meta::give(self.held(i), |_| e.eval(&Ctx::new(self.doc(i))))
@@ -188,7 +192,7 @@ impl<'d> Run<'d> {
         match (&w.fun, &mut self.s) {
             (Fun::Number, _) => return Ok(V::int(i as i64 + 1)),
             (Fun::Rank | Fun::DenseRank, State::Rank(rank, dense)) => {
-                if i == 0 || p.rows[i].1 != p.rows[i - 1].1 {
+                if i == 0 || order(&p.rows[i]) != order(&p.rows[i - 1]) {
                     *rank = i as i64 + 1;
                     *dense += 1;
                 }
@@ -339,7 +343,7 @@ impl<'d> Run<'d> {
             _ => V::null(),
         };
         work::spend(v.b.len() / 16)?;
-        work::room(v.b.len())?;
+        work::large(v.b.len())?;
         Ok(v)
     }
     /// The value of a row, or the one on the line between its known neighbours.

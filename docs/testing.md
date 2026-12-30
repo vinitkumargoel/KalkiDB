@@ -18,7 +18,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
 | `tests/bugs/` | programs that each show a bug that was fixed: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all. `text_language_switch` needs an ordinary build, and is skipped on the other |
-| `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`), and the one for HTTP (`npm test`), behind a proxy that loses answers |
+| `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`), and the two that talk to a server, `packages/client` and the one for HTTP (`npm test`), behind a proxy that loses answers |
 | `installer/check.py` | the downloads on other Linux systems, in Docker: installing, the basics, a kill, an update and removing |
 
 ### Compared with MongoDB
@@ -29,6 +29,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
 | `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to KalkiDB too and compares the answers ([how](../tests/apps/README.md)) |
 | `tests/apps/ticketing/` | a ticket sale by many processes on both, while connections are cut and servers killed ([how, and what it found](../tests/apps/ticketing/README.md)) |
+| `tests/apps/workflow/` | a workflow engine on both, whose workers, servers and network are broken at random; every step is checked afterwards ([how, and what it found](../tests/apps/workflow/README.md)) |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |
 | `tests/mongotests/run.py` | runs MongoDB's own server tests, the "jstests", on both and lists those that only MongoDB passes ([how](../tests/mongotests/README.md)) |
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
@@ -53,7 +54,7 @@ What queries answer: against MongoDB, against a simple model, or the same query 
 | `tests/answers/joinrepeat.py` | a `$lookup` keeps what it finds for values that many documents ask for, and reads by `_id` without a plan: random ones must give what the usual way does while the other collection is written to, dropped, renamed, a view, capped or has a collation, each batch of a cursor must show the newest state, and no report may show a document older than when it began |
 | `tests/answers/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/answers/joinpage.py` | "the newest orders with their customers": a `$sort` and `$limit` behind joins must give the same rows, in the same order and with the same errors, whether or not they go first |
-| `tests/answers/spill.py` | sorts too large for memory must answer what Python's sort does, groups too large for it what they answer without the disk, and leave nothing on disk |
+| `tests/answers/spill.py` | sorts too large for memory must answer what Python's sort does, groups, window functions, `$fill` and `$bucketAuto` too large for it what they answer without the disk, `$sample` must give each document once, and nothing may stay on disk |
 | `tests/answers/widedocs.py` | random reports over documents with hundreds of fields must answer the same as over documents that only have the fields that are read, errors too |
 | `tests/answers/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
 | `tests/answers/columns.py` | two servers get the same writes, one of them without [columns](columns.md): random filters, counts, sorts, groups and distinct values must give the same to the byte, also beside writers. With `FILES=1` the documents are larger, and the first server is stopped or killed now and then and finds its files with fields and its compressed copies whole, damaged, mixed up or gone |
@@ -179,6 +180,7 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `crash` | a minute of `tests/disk/crash.py` |
 | `kept` | `tests/disk/upgrade.py --kept` |
 | `node`, `python` | the tests of these packages against a debug build of the library |
+| `client` | the tests of `packages/client` against a debug build of the server |
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
 It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.

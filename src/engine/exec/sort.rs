@@ -3,6 +3,7 @@ use crate::base::err::*;
 use crate::engine::exec::cursor::{Cursor, Order};
 use crate::engine::exec::document::told;
 use crate::engine::exec::planning::used;
+use crate::engine::exec::ranks::{Found, Ranks};
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::{At, CHUNK, Scan};
 use crate::language::sort_key::sort_key;
@@ -62,7 +63,7 @@ impl Cursor {
                 })?;
                 run.tick(CHUNK)?;
             }
-            self.order.list = Some(list.into_iter());
+            self.order.list = Some(Ranks::fixed(list));
             return Ok(());
         }
         let asked = self.q.sort.clone();
@@ -82,7 +83,7 @@ impl Cursor {
         let c = self.c.clone();
         let top = if self.q.limit > 0 { self.q.limit.saturating_add(self.q.skip) } else { plan::FIRST } as usize;
         let (keys, docs, budget, first) = (run.count.keys, run.count.docs, run.limits.budget, self.plan.access.clone());
-        let (mut list, mut go, mut same) = (vec![], true, true);
+        let (mut list, mut go, mut hold) = (vec![], true, None);
         while go && !self.scan.done && run.count.keys - keys < most as u64 {
             let d = c.look()?;
             if let Some(v) = &run.view {
@@ -91,23 +92,20 @@ impl Cursor {
                     break; // the index need not keep to the order of the snapshot, so all of it would be read
                 }
             }
-            same &= self.order.ver.replace(d.ver).is_none_or(|v| v == d.ver);
+            let at = Ranks::moment(&mut hold, &d, run.view.is_some());
             let looked = run.count.docs + run.count.keys;
             self.scan.most = CHUNK.min((most as u64 + keys - run.count.keys) as i64);
             go = self.scan.step(&c, &d, &db.log, self.quick.as_deref().unwrap_or(&self.q.filter), run, &mut |rid, _, _| {
-                list.push(rid);
+                list.push((rid, at));
                 Ok(list.len() < top)
             })?;
             drop(d);
             run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
-        if !same || run.view.is_some() {
-            self.order.ver = None;
-        }
         let found = !go || self.scan.done;
         let covered = matches!(first, Access::Index { covered: true, .. });
         if found && !covered && !self.q.keys {
-            self.order.list = Some(list.into_iter());
+            self.order.list = Some(Ranks::new(list.into_iter(), hold).live());
             (self.order.more, self.scan.most) = (!self.scan.done && run.view.is_none(), CHUNK);
             // Whoever wants all of them does not need the whole index either. (An expression may fail on documents that only the index
             // comes by, and an index that stands in for documents shows missing fields in another way.)
@@ -118,7 +116,7 @@ impl Cursor {
             }
         } else {
             // what was read in vain, or is read again for its keys, is not part of the plan
-            (run.count.keys, run.count.docs, run.limits.budget, self.order.ver) = (keys, docs, budget, None);
+            (run.count.keys, run.count.docs, run.limits.budget) = (keys, docs, budget);
             if !found {
                 (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, lead, false);
                 if run.planned.summary == first.summary() {
@@ -163,7 +161,7 @@ impl Cursor {
             run.planned.summary.clear();
         }
         (self.plan.access, self.plan.sorted, self.plan.lead, self.plan.trimmed) = (other, false, None, false);
-        (self.scan, self.order.ver, self.order.more) = (Scan::new(self.plan.access.clone(), &self.q), None, false);
+        (self.scan, self.order.more) = (Scan::new(self.plan.access.clone(), &self.q), false);
         run.saw(&self.plan);
         used(&*self.c.look()?, &self.plan.access);
         self.sort_all(db, run, None, Some(Along { index: &name, back, after: &from }))
@@ -175,11 +173,11 @@ impl Cursor {
         if self.q.limit <= 0 || top > plan::TRY {
             return Ok(false);
         }
-        let Cursor { scan, q, quick, c, order: Order { ver, .. }, .. } = self;
+        let Cursor { scan, q, quick, c, .. } = self;
         let m = quick.as_deref().unwrap_or(&q.filter);
         // the first ones so far, the last of them on top; equal ones by their record, as sort() has them
-        let mut first: std::collections::BinaryHeap<(Box<[u8]>, u32)> = Default::default();
-        let (mut k, mut same, mut begun) = (vec![], true, false);
+        let mut first: std::collections::BinaryHeap<(Box<[u8]>, Found)> = Default::default();
+        let (mut k, mut hold, mut begun) = (vec![], None, false);
         let keys = std::mem::take(&mut scan.keys);
         while !scan.done {
             let d = c.look()?;
@@ -191,7 +189,7 @@ impl Cursor {
             }
             // an array or a long key may have come since: then all is read
             let orderly = ix.is_some_and(|i| !i.multikey && !i.cut);
-            same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
+            let at = Ranks::moment(&mut hold, &d, run.view.is_some());
             let looked = run.count.docs + run.count.keys;
             loop {
                 let more = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, _| {
@@ -202,13 +200,13 @@ impl Cursor {
                         return Ok(!orderly);
                     }
                     // (a document that was changed meanwhile can be met again in another range)
-                    if last.is_some_and(|l| (&k[..], rid) >= (&l.0[..], l.1)) || !same && first.iter().any(|x| x.1 == rid) {
+                    if last.is_some_and(|l| (&k[..], rid) >= (&l.0[..], l.1.0)) || at > 0 && first.iter().any(|x| x.1.0 == rid) {
                         return Ok(true);
                     }
                     if last.is_some() {
                         first.pop();
                     }
-                    first.push((k[..].into(), rid));
+                    first.push((k[..].into(), (rid, at)));
                     Ok(true)
                 })?;
                 if more {
@@ -225,11 +223,8 @@ impl Cursor {
         }
         scan.keys = keys;
         if begun {
-            if !same {
-                *ver = None;
-            }
             run.count.sorts += 1;
-            self.order.list = Some(first.into_sorted_vec().into_iter().map(|x| x.1).collect::<Vec<_>>().into_iter());
+            self.order.list = Some(Ranks::new(first.into_sorted_vec().into_iter().map(|x| x.1), hold).live());
         }
         Ok(begun)
     }
@@ -305,11 +300,11 @@ impl Cursor {
         };
         self.aid(db, run, Reads::All)?;
         self.stop_asking();
-        let Cursor { scan, q, quick, c, order: Order { ver, list, .. }, .. } = self;
+        let Cursor { scan, q, quick, c, order: Order { list, .. }, .. } = self;
         let m = quick.as_deref().unwrap_or(&q.filter);
         let near = if q.sort.is_empty() { q.filter.near() } else { None };
         let mut sorter = Sorter::new(&db.log, top, near.is_some(), run);
-        let mut same = true;
+        let mut hold = None;
         let keys = std::mem::take(&mut scan.keys); // the order is that of the documents
         let (mut met, mut edge, mut go, mut k) = (0, None, true, vec![]);
         while go && !scan.done {
@@ -317,14 +312,14 @@ impl Cursor {
                 match w.answer(c, db, run, top)? {
                     Told::Wait => continue,
                     Told::Sorted => {
-                        (*list, *ver, scan.done) = (w.by.order.list.take(), w.by.order.ver, true);
+                        (*list, scan.done) = (w.by.order.list.take(), true);
                         return Ok(());
                     }
                     Told::Nothing => wish = None,
                 }
             }
             let d = c.look()?;
-            same &= ver.replace(d.ver).is_none_or(|v| v == d.ver);
+            let at = Ranks::moment(&mut hold, &d, run.view.is_some());
             let looked = run.count.docs + run.count.keys;
             let along = along.as_ref().map(|a| a.find(&d).map(|i| (a, i))).transpose()?;
             go = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, run| {
@@ -348,7 +343,7 @@ impl Cursor {
                     _ if tell => meta::with(told(q, None, run.score, rid, doc)?, || sort_key(doc, &q.sort, &mut k))?,
                     _ => sort_key(doc, &q.sort, &mut k)?,
                 }
-                sorter.add(&k, rid)?;
+                sorter.add(&k, (rid, at))?;
                 Ok(true)
             })?;
             drop(d);
@@ -356,11 +351,8 @@ impl Cursor {
             run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
         scan.keys = keys;
-        if !same {
-            *ver = None;
-        }
         run.count.sorts += 1;
-        *list = Some(sorter.finish(run)?.into_iter());
+        *list = Some(Ranks::new(sorter.finish(run)?.into_iter(), hold));
         Ok(())
     }
 }

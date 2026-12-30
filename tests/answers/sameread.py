@@ -38,12 +38,13 @@ def query():
     return R.choice([lambda: {}, lambda: None, lambda: R.choice(always), lambda: {"n": R.randrange(9)}, lambda: {"a": condition()}, lambda: {"a": condition()}, lambda: {"b": condition()}, lambda: {"a": condition(), "b": condition()}])()
 def question():
     q = query(); f = {} if q is None else q
-    kind = R.choice(["distinct"] * 4 + ["count", "group", "pairs", "sum"])
+    kind = R.choice(["distinct"] * 4 + ["count", "group", "pairs", "sum", "facet"])
     if kind == "distinct":
         return SON([("distinct", "t"), ("key", R.choice(["a", "a", "b", "n", "a.c", "_id"])), *([] if q is None else [("query", q)]), *([("collation", EN)] if R.random() < .1 else [])])
     if kind == "count":
         return SON([("aggregate", "t"), ("pipeline", [{"$match": f}, {"$count": "c"}]), ("cursor", {})])
     stages = {"group": [{"$group": {"_id": "$a", "c": {"$sum": 1}}}], "pairs": [{"$group": {"_id": {"a": "$a", "b": "$b"}}}, {"$count": "c"}], "sum": [{"$group": {"_id": "$n", "s": {"$sum": "$_id"}, "m": {"$max": "$_id"}}}]}
+    stages["facet"] = [{"$facet": {"sum": [*stages["sum"], {"$sort": {"_id": 1}}], "all": [{"$count": "c"}]}}]
     return SON([("aggregate", "t"), ("pipeline", [{"$match": f}, *stages[kind]]), ("cursor", {"batchSize": 100000})])
 def ask(q, session=None):
     r = db.command(SON(q), session=session)  # which adds to what it is given

@@ -12,7 +12,7 @@ node run.js conflicts load                  # only some
 SEEDS=2,3 STEPS=4000 KINDS=1 node run.js parity
 ```
 
-It starts its own servers on free ports and removes their files. It ends with 1 when something differs, which it does now, because of the bug below.
+It starts its own servers on free ports and removes their files. It ends with 1 when something differs.
 
 | Check | What it does |
 | --- | --- |
@@ -28,7 +28,7 @@ After the last three no answered payment may be missing or paid twice, all books
 
 ## What was found on 30 December 2026, with commit `88cfc91`
 
-### Bug: "duplicate key" for a key that no document has
+### Bug, fixed since: "duplicate key" for a key that no document has
 
 A transaction takes its snapshot. Meanwhile others insert a key **and delete it again**. When the transaction then uses this key, KalkiDB answers `11000 DuplicateKey`, where
 MongoDB answers `112 WriteConflict` with the label `TransientTransactionError`. It concerns `_id` and other unique indexes, and inserts, upserts and updates.
@@ -40,16 +40,16 @@ transaction, 8 to 12 of 20 deposits at once failed on KalkiDB in three runs, and
 node repro/duplicate-key-nobody-has.js      # both side by side, or give it the URI of a replica set
 ```
 
-The likely cause is in `Changes::check` in `src/storage/mvcc.rs`. It takes a key that was freed after the snapshot (`x.freed.get(&k) > ts`) for one that was "in use when this
-transaction began". That is wrong when the key was also first used after the snapshot. `conflicts` finds 20 such histories, and 4 more where the key was
-there at the start, then deleted, inserted and deleted again.
+**Why it happened.** Beside each unique key that was given up, KalkiDB kept only when. `Changes::check` in `src/storage/mvcc.rs` concluded from a time after the snapshot that the key had been in
+use at the snapshot, which is wrong when it was also taken after it. No test had a key that comes *and* goes while a transaction is open.
+
+**What changed.** KalkiDB now keeps which record gave the key up, and looks at the version that the record had at the snapshot. Whether the key was there then, and whether someone has taken it since, are two
+questions with an answer each, and the error follows from both as in MongoDB. `conflicts` tries every history of up to three steps, 654 in all, and all answers are the same.
+`tests/bugs/txn_key_come_and_gone.py` holds the main ones.
 
 ### Smaller differences
 
-- **Try again instead of "duplicate key".** A document was there when the transaction began, and others deleted it and inserted it again. An insert of its `_id` gets `112` on
-  KalkiDB and `11000` on MongoDB. The next attempt gets `11000` on both, so it only costs time.
-- **An insert waits longer.** While an open transaction has deleted and inserted a document again, an insert of the same `_id` from outside waits for that transaction on KalkiDB. MongoDB refuses it at
-  once with `11000`. (`conflicts`, 4 histories)
+- **Fixed since:** an insert of an `_id` that others had deleted and inserted again got `112` instead of `11000`, or waited for their transaction if it was still open.
 - **Reads of the past need a first one.** `atClusterTime` a moment ago fails with `239 SnapshotTooOld` until somebody has made a snapshot read, where MongoDB answers. This is [known](../../../docs/replication.md#not-the-same-as-mongodb).
   A bank that wants "the balance as of 5 minutes ago" will meet it. (`edges` asks once first, so it does not count this)
 - **An index made after a snapshot** can be named in `hint` in that transaction, where MongoDB refuses. The answer is right.
