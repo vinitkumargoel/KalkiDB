@@ -33,6 +33,11 @@ pub struct Card {
     pub tags: Vec<(String, String)>,
     /// v: which version of the file this is. Empty, and then not in the document: the one that S3 calls "null".
     pub version: String,
+    /// o: which of the versions of its key is newer: the one with the higher number. 0, and then not in the document: it was stored when
+    /// its bucket kept no versions. See versions.rs.
+    pub order: i64,
+    /// gone: this is no file, but says that there is none since then. Only among the versions.
+    pub gone: bool,
     /// at: when it was stored, in milliseconds.
     pub at: i64,
     /// c: its content, in order. An empty file has none.
@@ -41,6 +46,10 @@ pub struct Card {
 impl Card {
     pub fn ids(&self) -> Vec<Id> {
         self.pieces.iter().map(|p| p.id).collect()
+    }
+    /// Its version as S3 names it.
+    pub fn version_id(&self) -> &str {
+        if self.version.is_empty() { "null" } else { &self.version }
     }
     /// How many parts it was uploaded in. None: it came in one.
     pub fn parts(&self) -> Option<usize> {
@@ -65,6 +74,12 @@ impl Card {
             pairs(o, "g", &self.tags);
             if !self.version.is_empty() {
                 o.str("v", &self.version);
+            }
+            if self.order != 0 {
+                o.i64("o", self.order);
+            }
+            if self.gone {
+                o.bool("gone", true);
             }
             o.date("at", self.at);
             let pieces = self.pieces.iter().map(|p| {
@@ -100,6 +115,8 @@ impl Card {
             sums: pairs(b"s"),
             tags: pairs(b"g"),
             version: text("v").unwrap_or_default(),
+            order: opt_int(d, "o", 0),
+            gone: opt_bool(d, "gone", false),
             at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
             pieces: Card::pieces_of(d)?,
         })
@@ -127,6 +144,8 @@ mod tests {
             sums: vec![],
             tags: pair("a", "b"),
             version: "7".into(),
+            order: 1 << 40,
+            gone: true,
             at: 5,
             pieces: vec![Piece { id: [7; 12], len: 1 << 40 }, Piece { id: [8; 12], len: 0 }],
         };
