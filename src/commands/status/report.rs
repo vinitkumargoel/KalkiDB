@@ -265,6 +265,7 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/segmentsCompressed", log.shrunk.load(Relaxed)),
         ("kalkidb/bytesBeforeCompression", before),
         ("kalkidb/bytesCompressed", now),
+        ("kalkidb/copyBytes", log.copied()[1]),
         ("kalkidb/flushes", log.fsyncs.load(Relaxed)),
         ("kalkidb/columnBytes", cols::used() as u64),
         ("kalkidb/columnReads", cols::READS.load(Relaxed)),
