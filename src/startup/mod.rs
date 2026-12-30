@@ -222,9 +222,10 @@ fn make_root(o: &Options, srv: &Arc<Server>) {
     dashboard::make_root(srv, name, pw).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_USERNAME: {}", e.msg)));
     say('I', "ACCESS", &format!("made the first user, {name}"));
 }
-/// Has the data files compressed, all of them if that is asked for and else those of time series, and says how large they can grow where that is less than elsewhere.
+/// Has the data files compressed, all of them if that is asked for (and stored files too) and else those of time series, and says how large they can grow where that is less than elsewhere.
 fn files_in_background(o: &Options, srv: &Arc<Server>) {
     if o.compress {
+        srv.db.blobs.compress();
         let at = srv.clone();
         std::thread::Builder::new().name("compress".into()).stack_size(1 << 20).spawn(move || at.db.log.shrink_loop(None)).unwrap_or_else(|e| bad(o, e));
     } else if o.part != Part::Router {

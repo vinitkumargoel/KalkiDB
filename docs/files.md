@@ -375,7 +375,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **A file is there when the upload is answered**, on the disk and not only in memory, also after a power cut. An upload that was cut off leaves nothing to see.
 - **Nothing is ever in memory as a whole**, however large it is.
 - **Whoever reads while a file is replaced** gets the old one or the new one, whole.
-- **Files are not compressed**, as images and films hardly shrink. `--compress` changes nothing for them.
+- **With `--compress`, files are compressed** where that saves an eighth or more: PDF, text and the like. What many files have in common, such as the font and the logo of invoices, is kept once. Photos and films stay as they are ([how](compression.md#stored-files)). Without the option all files stay as they came.
 - **Every record has a checksum**, which is compared at each read, and in the background for files that nobody reads. In a replica set damaged content is fetched again from another member within seconds, and whoever reads
   the file meanwhile gets it whole. `db.serverStatus().files` says how much is damaged now (`damaged`), how many files there are and how much room they take.
 - **If no member has a file whole**, the log names it with its bucket, and a read breaks off at the damage. Store it again, or take it from a backup: `kalkidb restore` to another folder, start a server there, and copy the

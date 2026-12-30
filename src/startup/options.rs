@@ -32,7 +32,7 @@ The server:
                      quarters of the machine's or container's memory, less if that is small)
   --columnMemory <n>  megabytes for columns: copies of the fields that queries over whole collections ask for, which make these many
                      times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
-  --compress         have full data files compressed in the background (docs/compression.md)
+  --compress         have full data files compressed in the background, and files stored through S3 (docs/compression.md)
   --no-compress      don't, not even those of time series, so that older versions can open them
   --noscripting      run no JavaScript of clients: $where, $function, $accumulator and mapReduce are refused
   --auth             require users to sign in

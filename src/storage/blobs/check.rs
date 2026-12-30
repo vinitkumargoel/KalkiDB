@@ -85,8 +85,15 @@ impl Blobs {
         if bad.is_empty() {
             return;
         }
-        let hit = |s: &&Spot| s.vol == v.id && bad.iter().any(|r| r.contains(&(s.off as u64)));
-        let found: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().filter_map(|(id, b)| Some((*id, *b.spots.iter().find(hit)?))).collect());
+        let within = |off: u32| bad.iter().any(|r| r.contains(&(off as u64)));
+        let hit = |s: &&Spot| s.vol == v.id && within(s.off);
+        let mut found: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().filter_map(|(id, b)| Some((*id, *b.spots.iter().find(hit)?))).collect());
+        // a dictionary (shared.rs) hurts all that need it, if neither of its records is whole
+        if v.shared.lock().unwrap().values().any(|(a, b)| within(*a) || within(*b)) {
+            let all: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().flat_map(|(id, b)| b.spots.iter().filter(|s| s.vol == v.id && s.stored < s.len).map(|s| (*id, *s))).collect());
+            let needs = |s: &Spot| v.needs_shared(s.off as u64).is_some_and(|(a, b)| within(a) || within(b));
+            found.extend(all.into_iter().filter(|(id, s)| needs(s) && v.piece(s.off as u64, id).is_err()));
+        }
         let mut hurt = self.checks.hurt.lock().unwrap();
         let mut new = 0;
         for (id, spot) in &found {
@@ -157,7 +164,7 @@ impl Blobs {
     pub fn look_again(&self) {
         let all: Vec<(Id, Spot)> = self.each_hurt(|all| all.iter().map(|(id, s)| (*id, s.spot)).collect());
         for (id, spot) in all {
-            let vol = self.known(|k| k.volumes.get(&spot.vol).cloned());
+            let vol = self.known(|k| k.volumes.get(&{ spot.vol }).cloned());
             let good = vol.is_some_and(|v| v.piece(spot.off as u64, &id).is_ok());
             let mut hurt = self.checks.hurt.lock().unwrap();
             if good {
