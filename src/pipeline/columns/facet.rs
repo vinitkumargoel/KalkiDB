@@ -3,11 +3,11 @@ use crate::base::err::*;
 use crate::engine::exec::Cursor;
 use crate::language::{acc::AccDef, query::Path};
 use crate::storage::cols;
-use crate::pipeline::{env::Env, gather::{Feed, Rows}, groups::{Groups, Key}, pipe::{Op, Pipe, Work, most}, stage::Stage, stages::unwind::Unwind};
+use crate::pipeline::{env::Env, gather::{Feed, Rows, leaders, order}, groups::{Groups, Key}, pipe::{Op, Pipe, Work, most}, stage::Stage, stages::unwind::Unwind};
 use super::{Intake, Takes, Wants, able, read, wants};
 
 /// How many documents a $sort may be asked for. With more there is little that need not be read.
-const TOP: usize = 1000;
+pub(super) const TOP: usize = 1000;
 
 /// Reads for all pipelines, if each begins with a stage that columns do for.
 pub(super) fn by_columns(cu: &mut Cursor, names: &[(String, Vec<Stage>)], pipes: &mut [Pipe], env: &mut Env) -> Res<()> {
@@ -153,55 +153,13 @@ impl Takes for Parts<'_> {
 }
 /// The rows that may be among the first `most` in the order of a field, in the order they came. None: the column can't tell, or it is too many.
 fn first(s: &cols::Store, path: &str, down: bool, most: usize, all: &[Kept]) -> Option<Vec<u32>> {
-    let f = s.field(path)?;
+    let (f, all) = (s.field(path)?, all.iter().map(Kept::rows));
     if let Some(v) = f.reals() {
-        // NaN comes before all numbers, and -0 is made the same as 0
-        return best(all, down, most, |r| if f64::from_bits(v[r]).is_nan() { i64::MIN } else { order(f64::from_bits(v[r]) + 0.0) });
+        return leaders(all.clone(), down, most, |r| order(f64::from_bits(v[r])));
     }
     if let Some(v) = f.wholes().map(|v| v.0).or_else(|| f.dates().map(|v| v.0)) {
-        return best(all, down, most, |r| v[r] as i64);
+        return leaders(all.clone(), down, most, |r| v[r] as i64);
     }
     let (c, o) = f.sorted()?;
-    best(all, down, most, |r| o.of[c[r] as usize] as i64)
-}
-/// A whole number for each double, in the same order.
-fn order(x: f64) -> i64 {
-    let b = x.to_bits() as i64;
-    b ^ ((b >> 63) as u64 >> 1) as i64
-}
-/// See `first`. `key` gives numbers in the order of the values.
-fn best(all: &[Kept], down: bool, most: usize, key: impl Fn(usize) -> i64) -> Option<Vec<u32>> {
-    const FEW: usize = if cfg!(feature = "tiny-segments") { 4 } else { 1024 };
-    let limit = all.iter().map(|r| r.rows().len()).sum::<usize>() / 8 + 4 * most + FEW;
-    let mut room = 4 * most + FEW;
-    // the greatest are wanted
-    let key = |r: usize| if down { key(r) } else { !key(r) };
-    let (mut l, mut least, mut keys): (Vec<(i64, u32)>, i64, Vec<i64>) = (Vec::with_capacity(room), i64::MIN, vec![]);
-    let mut trim = |l: &mut Vec<(i64, u32)>, least: &mut i64| {
-        if l.len() > most {
-            keys.clear();
-            keys.extend(l.iter().map(|x| x.0));
-            *least = *keys.select_nth_unstable_by(most - 1, |a, b| b.cmp(a)).1;
-            l.retain(|x| x.0 >= *least);
-        }
-        // so many are the same
-        l.len() <= limit
-    };
-    for rows in all {
-        let rows = rows.rows();
-        for i in 0..rows.len() {
-            let r = rows.at(i);
-            let k = key(r);
-            if k >= least {
-                l.push((k, r as u32));
-                if l.len() >= room {
-                    if !trim(&mut l, &mut least) {
-                        return None;
-                    }
-                    room = room.max(2 * l.len());
-                }
-            }
-        }
-    }
-    trim(&mut l, &mut least).then(|| l.into_iter().map(|x| x.1).collect())
+    leaders(all, down, most, |r| o.of[c[r] as usize] as i64)
 }

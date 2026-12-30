@@ -83,7 +83,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
-- **Data files are compressed only with `--compress`**, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
+- **Data files are compressed only with `--compress`**, apart from those of time series, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
 - At most 512 GB of data files. Where the system gives a program less address space, it is less, and the log says how much at the start: 256 GB with the kernel of
   64-bit Raspberry Pi OS on a Pi 3 or 4.
 - **Going back to an older version** works while the format of the data files is the same. Data files say which format and features they
@@ -96,6 +96,10 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
 - **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
   Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
+- **A sort gives documents as they were when it found their order**, also those that others change or remove before they are given, as in MongoDB. For that the
+  server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,
+  at most 256 MB). Past that the oldest are let go, and those documents come in their old places as they are now, or not at all if they are gone. When the order is that of an index,
+  what was removed or does not match any more is left out.
 - **What stays open costs disk.** A transaction or a snapshot keeps every version that has been written since it began; the space is free a few seconds after it
   ends. `noCursorTimeout` cursors end with their session, 30 minutes after the client last used it.
   Each read by an index in it also looks at every document that others have deleted since, or given other keys in any index.

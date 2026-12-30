@@ -286,6 +286,9 @@ impl Log {
         self.written.fetch_add(size, Release);
         crate::base::work::wrote();
         let Some(s) = stamp else { return Ok(Place { off, ts: 0, keep: false }) };
+        if new.kind & 3 != NOTE {
+            crate::base::work::changed();
+        }
         t.unmarked += size;
         if t.unmarked >= MARK && !t.group {
             t.unmarked = 0;

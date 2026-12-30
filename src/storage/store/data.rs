@@ -54,6 +54,8 @@ pub struct Parts {
     pub(in crate::storage) kept: Mutex<crate::storage::saved::Kept>,
     /// What open snapshots and transactions need to know. None on a server that has none.
     pub(in crate::storage) extra: Option<Box<Extra>>,
+    /// What documents were like that sorts still have to give.
+    pub(in crate::storage) earlier: std::sync::Arc<crate::storage::earlier::Earlier>,
     /// Values of fields that queries go through again and again.
     pub cols: crate::storage::cols::Columns,
     /// Set while records and indexes disagree.
@@ -197,7 +199,7 @@ impl Data {
             return false;
         }
         let mut lacks = false;
-        self.by_rule(|| self.ids.among(id, id.hash(), |off| lacks |= log.lacks(off, self.usual(), want)));
+        self.by_rule(|| self.ids.among(id, id.hash(), |_, off| lacks |= log.lacks(off, self.usual(), want)));
         lacks
     }
     /// Compares _ids the way this collection does.
@@ -210,6 +212,20 @@ impl Data {
     /// The document with this _id.
     pub fn find_id(&self, log: &Log, id: &El) -> Option<u32> {
         self.by_rule(|| self.ids.find(log, id, id.hash()))
+    }
+    /// Is there a document of these very bytes? Several may have its _id.
+    pub fn holds(&self, log: &Log, doc: &[u8]) -> bool {
+        let mut is_there = false;
+        if let Some(id) = get(doc, b"_id") {
+            self.by_rule(|| self.ids.among(&id, id.hash(), |rid, off| is_there = is_there || self.at(log, rid, off) == doc));
+        }
+        is_there
+    }
+    /// Does its _id lead to this document? It may lead to others too.
+    pub fn leads_to(&self, id: &El, rid: u32) -> bool {
+        let mut is_there = false;
+        self.by_rule(|| self.ids.among(id, id.hash(), |r, _| is_there |= r == rid));
+        is_there
     }
     /// Drops the indexes that cannot take this document. Another member wrote it after it had dropped them, and only the record
     /// that says so is still to come.

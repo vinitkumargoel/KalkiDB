@@ -3,7 +3,6 @@
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
-use crate::commands::table::WRITES;
 use crate::language::query::{self, M};
 use crate::pipeline::elsewhere::others;
 use crate::sharding::route::{Key, Route};
@@ -220,7 +219,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     let srv = cx.srv;
     let m = srv.cluster();
     let me = m.shard.name(srv)?;
-    let writes = cx.command.has(WRITES) && (cx.name != "aggregate" || state::puts_out(b));
+    let writes = cx.writes();
     let primary = srv.db.log.can_write();
     let txn = get(b, b"autocommit").is_some();
     if !primary && (writes || txn) {

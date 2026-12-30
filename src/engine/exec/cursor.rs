@@ -7,6 +7,7 @@ use crate::engine::exec::near::Rings;
 use crate::engine::exec::planning::{aim, make_plan};
 use crate::engine::exec::query::Query;
 use crate::engine::exec::random::Lot;
+use crate::engine::exec::ranks::Ranks;
 use crate::engine::exec::run::Run;
 use crate::engine::exec::scan::{At, CHUNK, Leap, MANY, Scan, like_key};
 use crate::engine::join::Join;
@@ -14,6 +15,7 @@ use crate::engine::plan::{self, Access, Plan};
 use crate::language::meta;
 use crate::language::query::M;
 use crate::storage::cols::{self, Reads};
+use crate::storage::earlier::Was;
 use crate::storage::log::Log;
 use crate::storage::mvcc::Seen;
 use crate::storage::options::shown_uuid;
@@ -45,13 +47,13 @@ pub struct Cursor {
 #[derive(Default)]
 pub(super) struct Order {
     /// Records in order. None: they come as the scan finds them.
-    pub(super) list: Option<std::vec::IntoIter<u32>>,
+    pub(super) list: Option<Ranks>,
     /// After those of the list the scan goes on.
     pub(super) more: bool,
     /// What reads the rest in less time, once so many more keys of the index that gives the order have been looked at.
     pub(super) rest: Option<Box<(Access, i64)>>,
-    /// The collection's state while it was sorted: until it changes, the records are known to match.
-    pub(super) ver: Option<u64>,
+    /// Something was found that did not match any more when its turn came.
+    pub(super) passed: bool,
     /// A $near that has not looked at all of its index yet.
     pub(super) rings: Option<Box<Rings>>,
 }
@@ -130,7 +132,7 @@ impl Cursor {
             cu.order_seen(db, &v.clone(), run)?;
         } else if cu.plan.near.as_ref().is_some_and(|v| !v.is_empty()) {
             cu.order.rings = Rings::new(&cu.q, cu.plan.near.take().unwrap(), cu.plan.access.clone());
-            cu.order.list = Some(vec![].into_iter());
+            cu.order.list = Some(Ranks::none());
         } else if !cu.plan.sorted || cu.q.sort.is_empty() && cu.q.filter.near().is_some() {
             let lead = cu.plan.lead.filter(|_| cu.q.limit > 0 && !cu.tells());
             if let (Some((_, down)), [Access::Index { back, .. }]) = (lead, &mut cu.scan.access[..]) {
@@ -223,6 +225,10 @@ impl Cursor {
     pub fn tells(&self) -> bool {
         self.q.asks != 0 || self.q.filter.has_text()
     }
+    /// Did it leave out something that it had found, as others have changed it since? Then there may be more than it gave.
+    pub(super) fn passed(&self) -> bool {
+        self.order.passed
+    }
     /// Is to stay open until the client asks for more.
     pub fn rest(&mut self) {
         self.pace.resumed = true;
@@ -298,7 +304,9 @@ impl Cursor {
                 go = false;
             }
             drop(d);
-            if !self.done {
+            if self.done {
+                self.order.list.iter_mut().for_each(Ranks::end);
+            } else {
                 run.tick((run.count.docs + run.count.keys - looked) as i64)?;
             }
         }
@@ -349,40 +357,51 @@ impl Order {
     fn read(&mut self, scan: &mut Scan, on: &On, run: &mut Run, give: &mut Give) -> Res<(bool, bool)> {
         let Some(l) = &mut self.list else { return Ok((true, false)) };
         let On { c, d, log, q, m } = *on;
-        // are they known to match?
-        let same = self.ver == Some(d.ver);
         let most = if *give.left > 0 { give.left.saturating_add(*give.skip).min(MANY as i64) as usize } else { MANY };
         let view = run.view.clone();
         let over = view.as_ref().and_then(|v| v.txn.as_ref()?.over(c.id));
-        let doc_of = |rid| match &view {
-            None => d.doc(log, rid),
-            Some(v) => Seen { d, log, ts: v.snap.ts, over: over.as_deref() }.doc(rid),
-        };
         for _ in 0..=CHUNK {
             scan.ahead = MANY;
-            if view.is_none() && Scan::lacks(&mut scan.ahead, &mut scan.tries, d, log, l.as_slice().iter().copied().take(most), run) {
+            if view.is_none() && Scan::lacks(&mut scan.ahead, &mut scan.tries, d, log, l.ahead().iter().copied().take(most), run) {
                 break;
             }
-            let Some(rid) = l.next() else {
+            let Some(found) = l.next() else {
                 if std::mem::take(&mut self.more) {
                     self.list = None;
                     break;
                 }
                 let Some(r) = &mut self.rings else { return Ok((true, true)) };
-                match r.more(c, d, log, q, run)? {
-                    None => self.rings = None,
-                    Some(v) => (*l, self.ver) = (v.into_iter(), r.ver.flatten()),
+                if !r.more(c, d, log, q, run, l)? {
+                    self.rings = None;
                 }
                 break;
             };
-            if let Some(doc) = doc_of(rid) {
+            let rid = found.0;
+            // as it was when it got its place, and then it is known to match
+            let was = match &view {
+                None => l.doc(d, log, found),
+                Some(v) => Was::Lost(Seen { d, log, ts: v.snap.ts, over: over.as_deref() }.doc(rid)),
+            };
+            let (doc, known) = match &was {
+                Was::Now(doc) => (Some(*doc), true),
+                Was::Then(_) if l.live && !d.doc(log, rid).map_or(Ok(false), |now| matches(scan.again(d, run, m), now))? => (None, true),
+                Was::Then(doc) => (Some(&doc[..]), true),
+                Was::Lost(doc) => (*doc, false),
+            };
+            if let Some(doc) = doc {
                 work::spend(1)?;
                 let met = if q.keys { key_met(d, q, &scan.access, doc) } else { vec![] };
                 run.score = scan.hits.as_ref().and_then(|h| h.score(rid));
                 let shown = if q.keys { met.into() } else { like_key(d, &scan.access, q.nulls, doc) };
-                if (same || matches(scan.again(d, run, m), doc)?) && !give.give(rid, doc, &shown, run)? {
-                    return Ok((false, false));
+                if known || matches(scan.again(d, run, m), doc)? {
+                    if !give.give(rid, doc, &shown, run)? {
+                        return Ok((false, false));
+                    }
+                } else {
+                    self.passed = true;
                 }
+            } else {
+                self.passed = true;
             }
         }
         Ok((true, false))

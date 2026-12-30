@@ -2,11 +2,12 @@
 use crate::base::work;
 use crate::base::err::*;
 use crate::commands::users;
+use crate::commands::cmd::buckets::insert_buckets;
 use crate::commands::cmd::context::Cx;
 use crate::commands::cmd::dispatch::BUDGET;
 use crate::commands::cmd::writes::{WriteErrors, writable};
 use crate::engine::exec::{self, Target, find_any};
-use crate::storage::admit::{fit, is_ready, ready};
+use crate::storage::admit::{How, fit, is_ready, ready};
 use crate::storage::oplog;
 use crate::storage::log::PUT;
 use crate::storage::store::{Coll, Made};
@@ -32,7 +33,7 @@ struct Ahead {
 /// So many bytes of documents are looked at ahead: they are still in the processor's cache when they are stored.
 const AHEAD: usize = 256 << 10;
 impl Ahead {
-    fn look<'d>(docs: impl Iterator<Item = (usize, &'d [u8])>, stamp: bool) -> Ahead {
+    fn look<'d>(docs: impl Iterator<Item = (usize, &'d [u8])>, how: How) -> Ahead {
         let (mut a, mut size) = (Ahead::default(), 0);
         for (i, doc) in docs.take(64 * a.bits.len()) {
             if a.n == 0 {
@@ -41,7 +42,7 @@ impl Ahead {
             if i != a.from + a.n || size > AHEAD {
                 break;
             }
-            a.bits[a.n / 64] |= (matches!(is_ready(doc, stamp), Ok(true)) as u64) << (a.n % 64);
+            a.bits[a.n / 64] |= (matches!(is_ready(doc, how), Ok(true)) as u64) << (a.n % 64);
             a.n += 1;
             size += doc.len();
         }
@@ -77,7 +78,7 @@ fn hash_ahead<'d>(db: &crate::storage::store::Db, d: &mut crate::storage::store:
     }
 }
 /// The collection to insert into, made if there is none. None: every document has been reported, and there is nothing left to do.
-fn place_for<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, stamp: bool, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<Option<Arc<Coll>>> {
+fn place_for<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])>>, how: How, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<Option<Arc<Coll>>> {
     let db = &cx.srv.db;
     if let Some(c) = find_any(db, &cx.run, ns)? {
         return Ok(Some(c));
@@ -85,7 +86,7 @@ fn place_for<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item =
     let mut buf = vec![];
     // documents that nothing could store don't make a collection
     while let Some(&(i, doc)) = docs.peek() {
-        let Err(e) = ready(doc, stamp, &mut buf).and_then(crate::storage::store::Data::acceptable) else { break };
+        let Err(e) = ready(doc, how, &mut buf).and_then(crate::storage::store::Data::acceptable) else { break };
         docs.next();
         report(i, Err(e))?;
         if ordered || docs.peek().is_none() {
@@ -122,11 +123,11 @@ fn warm(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &[u8])>) -> Res<()> {
 }
 /// Documents that go into the log as one entry, with what that says of each. An error: they are stored one by one, which then tells
 /// what is wrong with which.
-fn made_ready<'d>(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &'d [u8])>, stamp: bool, unchecked: bool) -> Res<Vec<Made<'d>>> {
+fn made_ready<'d>(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &'d [u8])>, how: How, unchecked: bool) -> Res<Vec<Made<'d>>> {
     let mut all = Vec::with_capacity(left.len());
     let mut buf = vec![];
     for &(i, doc) in left {
-        let x = ready(doc, stamp, &mut buf)?;
+        let x = ready(doc, how, &mut buf)?;
         let own = !std::ptr::eq(x, doc);
         let doc = match fit(c, x, None, unchecked)? {
             Cow::Borrowed(_) if !own => Cow::Borrowed(doc),
@@ -140,17 +141,24 @@ fn made_ready<'d>(cx: &mut Cx, c: &Coll, left: &VecDeque<(usize, &'d [u8])>, sta
     }
     Ok(all)
 }
+/// Refuses to insert into a time series in a transaction. That ends the whole command; `what` is the text for it.
+pub fn no_series_in_txn(cx: &Cx, ns: &str, what: &str) -> Res<()> {
+    if cx.run.view.is_some() && find_any(&cx.srv.db, &cx.run, ns)?.is_some_and(|c| c.series) {
+        return err(OPERATION_NOT_SUPPORTED_IN_TRANSACTION, format!("time-series {what} failed: {ns} :: caused by :: Cannot insert into a time-series collection in a multi-document transaction: {ns}"));
+    }
+    Ok(())
+}
 /// How many documents, or how many bytes of them, may be inserted at the same moment. As in MongoDB.
 const TOGETHER: usize = 500;
 const TOGETHER_BYTES: usize = 256 << 10;
 /// Inserts documents, each with its place in the command, and reports how every one of them fared.
 pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<Item = (usize, &'d [u8])> + Clone>, ordered: bool, report: &mut impl FnMut(usize, Res<()>) -> Res<()>) -> Res<()> {
     let db = &cx.srv.db;
-    let stamp = !opt_bool(cx.body, "bypassEmptyTsReplacement", false);
+    let how = How::of(false, !opt_bool(cx.body, "bypassEmptyTsReplacement", false));
     let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
-    let Some(mut c) = place_for(cx, ns, docs, stamp, ordered, report)? else { return Ok(()) };
-    let stamp = stamp && !c.series;
+    let Some(mut c) = place_for(cx, ns, docs, how, ordered, report)? else { return Ok(()) };
+    let how = How::of(c.series, how.stamp);
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one
     let mut left: VecDeque<(usize, &[u8])> = VecDeque::new();
@@ -188,7 +196,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
             && let Some((i, _)) = left.front().or_else(|| docs.peek())
             && !ahead.covers(*i)
         {
-            ahead = Ahead::look(left.iter().copied().chain(docs.clone()), stamp);
+            ahead = Ahead::look(left.iter().copied().chain(docs.clone()), how);
         }
         let mut d = c.change()?;
         if c.is_dropped() && view.is_none() {
@@ -199,7 +207,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
         let mut wait = false;
         if std::mem::take(&mut fresh) {
             if left.len() > 1 {
-                let all = made_ready(cx, &c, &left, stamp, unchecked);
+                let all = made_ready(cx, &c, &left, how, unchecked);
                 if let Ok(all) = all
                     && let Some(ts) = d.insert_together(&db.log, &c, &all)
                 {
@@ -232,7 +240,7 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
                 hashes = hash_ahead(db, &mut d, left.iter().copied().chain(docs.clone()));
             }
             let hashed = hashes.pop_front();
-            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, stamp, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| {
+            let r = if ahead.ready(i) { Ok(doc) } else { ready(doc, how, &mut buf) }.and_then(|x| fit(&c, x, None, unchecked)).and_then(|x| {
                 // of these very bytes, and not of a document before them that was left out
                 let hashed = hashed.filter(|h| std::ptr::eq(&*x, h.0)).map(|h| h.1);
                 Target::new(&mut d, db, &c, view.as_ref()).insert_hashed(&x, hashed)
@@ -270,6 +278,7 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return r;
     }
     writable(cx)?;
+    no_series_in_txn(cx, &ns, "insert")?;
     let ordered = cx.ordered();
     let (docs, many) = cx.docs("documents")?;
     cx.check_stmts(many)?;
@@ -297,13 +306,17 @@ pub(super) fn insert(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.put_n(0, errs, o);
         return Ok(());
     }
-    insert_all(cx, &ns, &mut docs, ordered, &mut |i, r| match r {
+    let mut report = |i, r| match r {
         Ok(()) => {
             n += 1;
             Ok(())
         }
         Err(e) => errs.add(i, e),
-    })?;
+    };
+    match find_any(&cx.srv.db, &cx.run, &ns)?.filter(|c| c.series && cx.raw()) {
+        Some(c) => insert_buckets(cx, &ns, &c, docs, ordered, &mut report)?,
+        None => insert_all(cx, &ns, &mut docs, ordered, &mut report)?,
+    }
     cx.tally.did[0] = n;
     cx.tally.parts = n as u64 + errs.n as u64;
     cx.put_n(n, errs, o);
@@ -336,15 +349,15 @@ mod tests {
         let all: Vec<Vec<u8>> = (0..1300).map(made).collect();
         // places that begin anywhere, and a gap after 900
         let docs = || all.iter().enumerate().map(|(i, d)| (if i < 900 { i + 3 } else { i + 4 }, &d[..]));
-        for stamp in [true, false] {
+        for how in [How::USUAL, How::AS_IS] {
             let (mut a, mut looks, mut yes) = (Ahead::default(), 0, 0);
             for (n, (i, d)) in docs().enumerate() {
                 if !a.covers(i) {
-                    (a, looks) = (Ahead::look(docs().skip(n), stamp), looks + 1);
+                    (a, looks) = (Ahead::look(docs().skip(n), how), looks + 1);
                 }
                 assert!(a.covers(i) && !a.covers(903));
                 let mut buf = vec![];
-                assert_eq!(a.ready(i), ready(d, stamp, &mut buf).is_ok_and(|x| std::ptr::eq(x, d)), "{n}");
+                assert_eq!(a.ready(i), ready(d, how, &mut buf).is_ok_and(|x| std::ptr::eq(x, d)), "{n}");
                 yes += a.ready(i) as i32;
             }
             assert_eq!(looks, 3); // 512 of them, then up to the gap, then the rest
@@ -352,7 +365,7 @@ mod tests {
         }
         // large ones are looked at a few at a time
         let large = [&[0; AHEAD / 2 + 1][..]; 5];
-        assert_eq!(Ahead::look(large.into_iter().enumerate(), true).n, 2);
-        assert_eq!(Ahead::look(std::iter::empty(), true).n, 0);
+        assert_eq!(Ahead::look(large.into_iter().enumerate(), How::USUAL).n, 2);
+        assert_eq!(Ahead::look(std::iter::empty(), How::USUAL).n, 0);
     }
 }

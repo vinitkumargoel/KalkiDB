@@ -239,6 +239,13 @@ impl Data {
     fn place(&self, rid: u32, off: u64) -> (u64, u64) {
         (off, if self.grown.contains_key(&rid) { self.patched[&rid] } else { 0 })
     }
+    /// A record is about to get another document, or none: those who have found the present one may still want it.
+    #[inline]
+    fn part_with(&self, rid: u32, doc: &[u8]) {
+        if self.earlier.wanted() {
+            self.earlier.keep(rid, self.ver + 1, doc);
+        }
+    }
     /// Makes edits to a document of which the log gets only these. None: that is not possible, and nothing was done.
     fn patch(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<Option<Place>> {
         let off = self.ids.off(rid).unwrap();
@@ -268,6 +275,7 @@ impl Data {
     /// patch() for edits that no index has to hear of.
     fn patch_apart(&mut self, log: &Log, c: &Coll, rid: u32, edits: &[Edit], tells: Tells) -> Res<bool> {
         let old = self.place(rid, self.ids.off(rid).unwrap());
+        self.part_with(rid, self.doc(log, rid).unwrap());
         let Some(p) = self.patch(log, c, rid, edits, tells)? else { return Ok(false) };
         self.0.bytes = self.bytes.wrapping_add_signed(edits.iter().map(Edit::grows).sum());
         self.0.ver += 1;
@@ -390,6 +398,7 @@ impl Data {
         Self::storable(doc)?;
         work::change()?;
         let had = old.len();
+        self.part_with(rid, old);
         let place = self.place(rid, old_off);
         let small = if edits.is_empty() { None } else { self.patch(log, c, rid, edits, tells)? };
         let patched = small.is_some();
@@ -480,6 +489,7 @@ impl Data {
     pub(super) fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
         let off = self.ids.off(rid).unwrap();
         let old = self.at(log, rid, off);
+        self.part_with(rid, old);
         self.0.busy = true;
         let mut freed = vec![];
         work::keyed(0, 1); // of _id

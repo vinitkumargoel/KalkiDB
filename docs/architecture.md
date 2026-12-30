@@ -87,6 +87,7 @@ A stage is the trait `stage::Step`, in a file of its own under `src/pipeline/sta
 | Reading a record at its place | `log/map.rs`, `log/memory.rs` for what is not in memory, `log/packed.rs` and `log/signal.rs` for segments that are compressed |
 | Where a document is, and what an index holds | `ids.rs`; `index.rs` with `spec.rs` for the kinds and `btree.rs` for the keys |
 | What is made of the documents to spare work later | `cols.rs` for columns, `saved.rs` for indexes on disk |
+| What documents were like when a sort found their places | `earlier.rs` |
 | Older versions, sessions and transactions | `mvcc.rs`, `txn.rs`; `oplog.rs` for what other members are told |
 
 ## How a query is read
@@ -100,7 +101,7 @@ A stage is the trait `stage::Step`, in a file of its own under `src/pipeline/sta
 | Which of them costs least | `plan/choose.rs` goes through the steps; `plan/size.rs` counts keys, `plan/compare.rs` compares, `plan/either.rs` tries an `$or` by its branches |
 | An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |
 | Reading on from where the last batch ended | `exec/scan.rs`, with a function for each `Access`: `scan/index.rs`, `scan/collection.rs`, `scan/columns.rs`, `scan/snapshot.rs` |
-| Sorting | `exec/sort.rs` finds a way that spares reading, `exec/sorter.rs` keeps the keys |
+| Sorting | `exec/sort.rs` finds a way that spares reading, `exec/sorter.rs` keeps the keys, `exec/ranks.rs` gives the documents in the order found, as they were then |
 | Finding what to change, and changing it under the write lock | `exec/writes.rs` |
 
 `Run` in `exec/run.rs` goes along with a command from start to end. Each of its parts has one owner: `limits` is set where the command begins, `count` by
