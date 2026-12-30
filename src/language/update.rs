@@ -44,6 +44,7 @@ enum Op {
     Moved(V<'static>),
 }
 type Segs = Vec<Box<[u8]>>;
+#[derive(Clone)]
 pub struct Item {
     segs: Segs,
     op: Op,
@@ -134,13 +135,7 @@ fn conflicts(items: &[Item]) -> Res<()> {
     if items.len() < 2 && !items.iter().any(|i| matches!(i.op, Op::Rename(_))) {
         return Ok(());
     }
-    let mut all: Vec<&Segs> = vec![];
-    for i in items {
-        all.push(&i.segs);
-        if let Op::Rename(to) = &i.op {
-            all.push(&to.segs);
-        }
-    }
+    let all: Vec<&Segs> = items.iter().flat_map(paths).collect();
     let mut sorted = all.clone();
     // sorted, a path comes right before those that lead through it, so neighbours show every clash
     sorted.sort_by(|a, b| path_cmp(a, b));
@@ -433,8 +428,8 @@ impl Update {
                 id_first(new, old)
             }
             Update::Ops { items, positional, filters } => {
-                let there = if *positional { Some(placed(items, if insert { None } else { filter.position(old) })?) } else { None };
-                operated(there.as_deref().unwrap_or(items), filters, old, insert, tells.then_some(&mut told))?
+                let (there, wrong) = if *positional { placed(items, if insert { None } else { filter.position(old) }) } else { (vec![], None) };
+                operated((if *positional { &there } else { items }, wrong), filters, old, insert, tells.then_some(&mut told))?
             }
         };
         self.check_id(old, &new, insert)?;
@@ -516,24 +511,41 @@ impl Update {
         Ok(o)
     }
 }
-/// The operators with the place of the item that the filter found for each "$" in their paths.
-fn placed(items: &[Item], at: Option<usize>) -> Res<Vec<Item>> {
-    let Some(at) = at else { return bad("The positional operator did not find the match needed from the query.") };
+/// A path that an update cannot go to, and why. What is wrong at a path before it is told in its place.
+type Wrong = (Segs, Err);
+/// The operators with the place of the item that the filter found for each "$" in their paths, and what is wrong with them: there is no
+/// such item, or two paths have become one.
+fn placed(items: &[Item], at: Option<usize>) -> (Vec<Item>, Option<Wrong>) {
+    let Some(at) = at else {
+        let to_match = |p: &Segs| p.iter().position(|s| &**s == b"$").map(|k| p[..=k].to_vec());
+        let first = items.iter().flat_map(paths).filter_map(to_match).min_by(|a, b| path_cmp(a, b));
+        return (items.to_vec(), first.map(|p| (p, fault(BAD_VALUE, "The positional operator did not find the match needed from the query."))));
+    };
     let at: Box<[u8]> = at.to_string().into_bytes().into();
     let place = |s: &Box<[u8]>| if &**s == b"$" { at.clone() } else { s.clone() };
     let mut v: Vec<Item> = items.iter().map(|i| Item { segs: i.segs.iter().map(place).collect(), op: i.op.clone(), insert_only: i.insert_only }).collect();
     v.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-    Ok(v)
+    // (those that do nothing in this document count too)
+    let mut all: Vec<&Segs> = v.iter().flat_map(paths).collect();
+    all.sort_by(|a, b| path_cmp(a, b));
+    let one = all.windows(2).find_map(|w| clash(w[0], w[1]).map(|n| w[1][..n].to_vec()));
+    let one = one.map(|p| (p.clone(), fault(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", joined(&p)))));
+    (v, one)
+}
+/// The paths an operator is about: two for a rename.
+fn paths(i: &Item) -> impl Iterator<Item = &Segs> {
+    let to = if let Op::Rename(to) = &i.op { Some(&to.segs) } else { None };
+    [&i.segs].into_iter().chain(to)
 }
 /// What the operators make of a document, and whether that counts as a change even if it is the same. `told` gets what they did.
-fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
+fn operated((items, wrong): (&[Item], Option<Wrong>), filters: &[(String, M)], old: &[u8], insert: bool, told: Option<&mut Told>) -> Res<(Vec<u8>, bool)> {
     let mut list: Vec<&Item> = items.iter().filter(|i| insert || !i.insert_only || i.segs.iter().any(|s| filter_of(s).is_some())).collect();
     let cx = Cx::new(old, filters, insert, told.is_some());
+    let mut wrong = Vec::from_iter(wrong);
     // a rename is an unset and a set, or nothing
     let mut extra = vec![];
     if list.iter().any(|i| matches!(i.op, Op::Rename(_))) {
         // the renames that cannot be done, by where they lead
-        let mut wrong: Vec<(&Segs, Err)> = vec![];
         let mut kept = vec![];
         for i in list {
             if let Op::Rename(to) = &i.op {
@@ -546,12 +558,14 @@ fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, t
                     Ok(Some(v)) => {
                         extra.push(Item { segs: to.segs.clone(), op: Op::Moved(v), insert_only: false });
                         if &*i.segs[0] == b"_id" && !insert {
-                            wrong.push((&to.segs, fault(IMMUTABLE_FIELD, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)))));
+                            // (this shows only once it is at its new place)
+                            let after = to.segs.iter().cloned().chain([Box::default()]).collect();
+                            wrong.push((after, fault(IMMUTABLE_FIELD, format!("Performing an update on the path '{}' would modify the immutable field '_id'", joined(&i.segs)))));
                             continue;
                         }
                     }
                     Err(e) => {
-                        wrong.push((&to.segs, e));
+                        wrong.push((to.segs.clone(), e));
                         continue;
                     }
                 }
@@ -561,11 +575,10 @@ fn operated(items: &[Item], filters: &[(String, M)], old: &[u8], insert: bool, t
         list = kept;
         list.extend(&extra);
         list.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-        if let Some((at, e)) = wrong.into_iter().min_by(|a, b| path_cmp(a.0, b.0)) {
-            // (that of an _id which is renamed shows only once it is at its new place)
-            list.retain(|i| path_cmp(&i.segs, at) != Ordering::Greater);
-            return Err(first_error(&cx, old, &list).unwrap_or(e));
-        }
+    }
+    if let Some((at, e)) = wrong.into_iter().min_by(|a, b| path_cmp(&a.0, &b.0)) {
+        list.retain(|i| path_cmp(&i.segs, &at) == Ordering::Less);
+        return Err(first_error(&cx, old, &list).unwrap_or(e));
     }
     match changed(&cx, old, &list) {
         Ok((o, deeds)) => {

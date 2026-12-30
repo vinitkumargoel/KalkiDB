@@ -72,6 +72,18 @@ refused_by("an expression that cannot be worked out", [FAILING, {"$and": [FAILIN
            {"$expr": {"$or": [{"$toInt": "$a"}, True]}}, {"$expr": {"$and": [{"$toInt": "$a"}, False]}}, {"$expr": {"$gt": [{"$add": ["$a", 1]}, 0]}}],
            [{"_id": 1, "a": 1, "zero": 0}, {"_id": 2, "a": "x", "zero": 0}, {"_id": 3, "a": 1, "zero": 1}, {"_id": 4}])
 
+JOINED = {
+    "anyOf": {"anyOf": [{"bsonType": "string"}, {"maximum": 1}]}, "anyOf of a type": {"anyOf": [{"bsonType": "string", "title": "U"}], "title": "T"}, "oneOf": {"oneOf": [{"maximum": 3}, {"maximum": 1}]},
+    "oneOf of a type": {"oneOf": [{"bsonType": "string"}]}, "allOf": {"allOf": [{"bsonType": "string"}, {"maximum": 1}]}, "not a type": {"not": {"bsonType": "string"}}, "not a maximum": {"not": {"maximum": 3}},
+    "not anything": {"not": {}}, "not more properties": {"not": {"additionalProperties": False}}, "anyOf within anyOf": {"anyOf": [{"anyOf": [{"bsonType": "string"}]}]}, "enum": {"enum": [1]},
+}
+for name, rule in JOINED.items():
+    refused_by(f"a required property that is missing and has {name}", [{"$jsonSchema": s} for t in ({}, {"bsonType": "long"}, {"bsonType": ["object", "date"]}) for s in (
+        {"required": ["z", "a"], "properties": {"a": {**t, **rule}}}, {"required": ["z"], "properties": {"a": {**t, **rule}}},
+        {"required": ["a"], "properties": {"a": {**t, **rule}, "_id": {}}, "additionalProperties": False})], [{"_id": 1}, {"_id": 2, "b": 1}, {"_id": 3, "a": None}, {"_id": 4, "a": 7}])
+refused_by("limits that are exclusive or say that they are not", [{"$jsonSchema": {"properties": {"a": {k: 5, x: f}}}} for k, x in (("maximum", "exclusiveMaximum"), ("minimum", "exclusiveMinimum")) for f in (True, False)],
+           [{"_id": i, "a": v} for i, v in enumerate((1, 5, 9, 5.0))])
+
 # ---------------------------------------------------------------- the first error of an update with several
 
 S = "str"
@@ -105,6 +117,16 @@ RENAMES = {
 }
 for name, change in RENAMES.items():
     operator("$rename", name, said({"update": "c", "updates": [{"q": {}, "u": change}]}), setup={"c": [{"_id": 1, "a": [{"b": 1}], "x": 1}]})
+
+PLACES = {
+    "the item by its number too": {"$set": {"m.0": 1, "m.$": 2}}, "a field of it by its number too": {"$set": {"m.0.x": 1}, "$inc": {"m.$.x": 2}}, "another field of it": {"$set": {"m.$.x": 1, "m.0.y": 2}},
+    "a rename out of it": {"$rename": {"m.0": "q"}, "$set": {"m.$.x": 3}}, "a rename into it": {"$rename": {"n": "m.0"}, "$set": {"m.$.x": 3}}, "a rename of nothing into it": {"$rename": {"none": "m.0"}, "$set": {"m.$.x": 3}},
+    "a rename of nothing": {"$rename": {"none": "w"}, "$set": {"m.$.x": 3}, "$inc": {"b": 1}}, "for inserts only": {"$setOnInsert": {"m.$": 1}, "$set": {"m.0": 1}}, "a type before": {"$set": {"m.$.x": 1}, "$inc": {"b": 1}},
+    "a type after": {"$set": {"m.$.x": 1}, "$inc": {"z": 1}}, "the _id": {"$set": {"m.$.x": 1, "_id": 7}}, "a conflict and a path before": {"$set": {"m.0": 1, "m.$": 2, "b.c": 1}},
+}
+for name, change in PLACES.items():
+    operator("$ (positional)", f"and {name}", *[{"run": {"update": "c", "updates": [{"q": q, "u": change, "upsert": up}]}, "fails": "maybe", "message": True} for q in ({"m.x": 1}, {"m.x": 2}, {"_id": 1}) for up in (False, True)],
+             setup={"c": [{"_id": 1, "m": [{"x": 1}, {"x": 2}], "b": S, "z": S, "n": 5}]})
 
 # ---------------------------------------------------------------- errors that a later stage would hide
 
