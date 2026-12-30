@@ -3,6 +3,8 @@
 You can keep images, films and all the content of a website in KalkiDB. This page says how to lay them out, what limits there are, and
 what a small server with a hard disk can do.
 
+To upload and fetch files by their names, with the libraries for Amazon's S3 and without a program of your own in between, use [the door for files](files.md) instead.
+
 ## What goes where
 
 | Size of a file | Keep it as | Why |

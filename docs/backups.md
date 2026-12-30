@@ -8,6 +8,7 @@ seconds of data, and any moment of the last 7 days can be brought back.
 | Runs | by itself, all the time | when you call it | when you call it |
 | What you can lose | about 10 seconds | everything since the last one | everything since the last one |
 | What you get | any moment of the last days | a copy of the data directory at one moment | the documents and index definitions, for KalkiDB or MongoDB |
+| [Files](files.md) stored over S3's protocol | saved | saved | **not saved**, only their names. Use `aws s3 sync` or one of the others |
 | Where it goes | another disk or machine, or S3, encrypted if you like | the same disk first, then anywhere | anywhere |
 | Restoring | `kalkidb restore --from` | start a server on it | `mongorestore` into a running server |
 
@@ -35,6 +36,7 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
 - **Make a full backup now,** before something risky: `db.adminCommand({ createBackup: 1 })`.
+- **[Files](files.md) are saved too,** each byte once: a file is in the backup before the change that names it, so a restore never finds a name without its content.
 
 ### To S3
 
