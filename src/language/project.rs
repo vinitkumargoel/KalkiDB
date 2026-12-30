@@ -44,6 +44,8 @@ pub struct Proj {
     places: Places,
     /// See keep_places.
     leaves: bool,
+    /// The filters behind it of which a part stands in front of it already.
+    pub led: Vec<String>,
 }
 /// What becomes of the places of fields without a value, see `holes`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -395,7 +397,7 @@ impl Proj {
         let mut all = vec![];
         let mut n = vec![];
         added(d.v, "", d, &mut all).and_then(|_| all.iter().try_for_each(|(p, e)| put(&mut n, p, Child::Expr(expr::parse(e)?)))).map_err(|e| invalid(stage, e))?;
-        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![], places: Places::None, leaves: false })
+        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     pub fn unset(e: &El) -> Res<Proj> {
         const WANT: &str = "$unset specification must be a string or an array";
@@ -414,7 +416,7 @@ impl Proj {
         let mut n = vec![];
         let mut drop = |k: &str| positional(k).and_then(|_| put(&mut n, k, Child::Drop));
         v.iter().try_for_each(|x| drop(key_str(x.str_bytes())?)).map_err(|e| invalid("$unset", e))?;
-        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![], places: Places::None, leaves: false })
+        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     /// `find` allows $slice, $elemMatch and positional projections.
     pub fn parse(d: &[u8], find: bool) -> Res<Proj> {
@@ -433,7 +435,7 @@ impl Proj {
         if include && c.id.is_none() && !n.iter().any(|x| &*x.0 == b"_id") {
             n.insert(0, (b"_id"[..].into(), Child::Keep));
         }
-        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![], places: Places::None, leaves: false })
+        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![], places: Places::None, leaves: false, led: vec![] })
     }
     pub fn positional(&self) -> bool {
         self.first
@@ -711,13 +713,13 @@ impl Proj {
     }
     /// What makes a document of nothing but these fields.
     pub fn made_of(f: Vec<(Box<[u8]>, Ex)>) -> Proj {
-        Proj { mode: Mode::Include, n: f.into_iter().map(|(k, x)| (k, Child::Expr(x))).collect(), first: false, last: vec![], places: Places::None, leaves: false }
+        Proj { mode: Mode::Include, n: f.into_iter().map(|(k, x)| (k, Child::Expr(x))).collect(), first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
     }
     /// An inclusion of these fields and _id.
     pub fn only(names: &[String]) -> Proj {
         let id = Some("_id").filter(|i| !names.iter().any(|n| n == i));
         let n = id.into_iter().chain(names.iter().map(String::as_str)).map(|k| (k.as_bytes().into(), Child::Keep)).collect();
-        Proj { mode: Mode::Include, n, first: false, last: vec![], places: Places::None, leaves: false }
+        Proj { mode: Mode::Include, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
     }
     /// Adds the paths it computes. False: it is a kind of projection that only a find has.
     pub fn computed(&self, out: &mut Vec<String>) -> bool {
@@ -772,6 +774,18 @@ impl Proj {
         match self.n.iter().find(|x| *x.0 == *top.as_bytes()) {
             Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() == 1 => std::str::from_utf8(&p[0]).ok().map(|k| format!("{k}{rest}")),
             _ => self.keeps(path).then(|| path.to_string()),
+        }
+    }
+    /// The same for a path that an expression reads, or one of which a filter asks for a simple value. A copy of a field that is not at
+    /// the top has the values of all items of the arrays on the way as one array, which nothing but those can tell.
+    pub fn source(&self, path: &str) -> Option<String> {
+        let (top, rest) = path.split_at(path.find('.').unwrap_or(path.len()));
+        match self.n.iter().find(|x| *x.0 == *top.as_bytes()) {
+            Some((_, Child::Expr(Ex::Path(None, p)))) if p.len() > 1 => {
+                let p = p.iter().map(|k| std::str::from_utf8(k)).collect::<Result<Vec<_>, _>>().ok()?;
+                Some(format!("{}{rest}", p.join(".")))
+            }
+            _ => self.origin(path),
         }
     }
     /// Can it never fail, whatever is in a document? A field computed inside another may lie too deep.

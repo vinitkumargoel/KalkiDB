@@ -4,7 +4,7 @@ use crate::engine::join::{Asking, Join};
 use crate::language::sort_key::values;
 use crate::language::{args::{fields, path, variables}, expr::{self, Ex}, meta, query::{Cmp, M, P, Path, among}, rewrite::made};
 use crate::types::bson::*;
-use crate::pipeline::{agg::{Agg, nothing}, docs::{cut, each_doc}, elsewhere::{self, Given}, env::{Deep, Env}, memo::{MEMO, Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear::{self, GeoNear}, told}};
+use crate::pipeline::{agg::{self, Agg, nothing}, docs::{cut, each_doc}, elsewhere::{self, Given}, env::{Deep, Env}, memo::{MEMO, Memo, fickle}, parse::{At, In, named, nested}, stage::{Stage, far}, stages::{geonear::{self, GeoNear}, told}};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -13,6 +13,8 @@ pub struct Lookup {
     pub local: Option<Path>,
     pub foreign: Option<Path>,
     pub lets: Vec<(String, Ex)>,
+    /// The values of variables that nothing in the pipeline reads. MongoDB works them out too, so they may fail.
+    pub spare: Vec<Ex>,
     pub pipe: Vec<Stage>,
     pub to: Path,
     pub far: Option<Box<Given>>,
@@ -34,6 +36,23 @@ pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'stat
     v
 }
 impl Lookup {
+    fn spare(&self, doc: &[u8]) -> Res<()> {
+        self.spare.iter().try_for_each(|e| e.run(doc).map(|_| ()))
+    }
+    /// Sets apart the variables that nothing reads.
+    pub(in crate::pipeline) fn sort_out(&mut self) {
+        let far = &self.far;
+        let used = |n: &str| {
+            let vars = [(n.to_string(), V::null())];
+            let name = format!("$${n}");
+            expr::binds(|| self.pipe.clone().iter_mut().for_each(|s| s.bind(&vars))) || far.as_ref().is_some_and(|f| f.pipe.iter().any(|s| s.windows(name.len()).any(|w| w == name.as_bytes())))
+        };
+        let read: Vec<bool> = self.lets.iter().map(|l| used(&l.0)).collect();
+        for (l, read) in std::mem::take(&mut self.lets).into_iter().zip(read) {
+            if read { self.lets.push(l) } else { self.spare.push(l.1) }
+        }
+        self.spare.retain(|e| !matches!(e, Ex::Path(..) | Ex::Const(_)));
+    }
     /// Does it find the same for every document?
     fn alone(&self) -> bool {
         self.far.is_none() && self.lets.is_empty() && self.local.is_none()
@@ -62,12 +81,18 @@ impl Lookup {
     /// The pipeline that finds the documents for this one, and under which key to keep them once all are there.
     fn open(&self, j: &mut Join, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
         work::spend(200)?;
+        self.spare(doc)?;
         if let Some(f) = &self.far {
             return self.open_far(f, doc, env);
         }
         let mut pipe = self.pipe.clone();
         if !self.lets.is_empty() {
             let vars = self.lets.iter().map(|(n, e)| Ok((n.clone(), e.run(doc)?))).collect::<Res<Vec<_>>>()?;
+            if self.local.is_none()
+                && let Some(a) = self.behind(j, &vars, env)?
+            {
+                return Ok((a, None));
+            }
             pipe.iter_mut().for_each(|s| s.bind(&vars));
         }
         if let (Some(l), Some(f)) = (&self.local, &self.foreign) {
@@ -81,6 +106,51 @@ impl Lookup {
         let mut known = j.wake();
         a.pipe.joins(&mut |j| known.next().into_iter().for_each(|k| *j = k));
         Ok((a, None))
+    }
+    /// The pipeline without its first stages, if those read no variables, over what they gave before. Like the whole of one that reads
+    /// none, that is kept from the second time on.
+    fn behind(&self, j: &mut Join, vars: &[(String, V<'static>)], env: &mut Env) -> Res<Option<Agg>> {
+        if !j.holds(env.db, env.run)? && !j.again() {
+            j.part(false);
+            return Ok(None);
+        }
+        let mut pipe = self.pipe.clone();
+        let from = j.watch(env, |e| e.run, |_, e| agg::unfolded(e, &self.from, &mut pipe))?;
+        let n = pipe.iter_mut().position(|s| expr::binds(|| s.bind(vars))).unwrap_or(pipe.len());
+        let Some(from) = from.filter(|_| n > 0) else {
+            j.part(false);
+            return Ok(None);
+        };
+        let mut rest = pipe.split_off(n);
+        j.part(true);
+        let all = match j.front() {
+            Some(all) => all,
+            None => {
+                let mut o = vec![];
+                j.watch(env, |e| e.run, |_, e| {
+                    let mut a = Agg::open(e, Some(&from), pipe, None, &mut nothing)?;
+                    while Join::fits(o.len())
+                        && let Some(d) = a.next(e, 100)?
+                    {
+                        o.extend_from_slice(d);
+                        a.took();
+                    }
+                    Ok(())
+                })?;
+                if Join::fits(o.len()) { j.keep_front(o) } else { j.never_keep() }
+                let Some(all) = j.front().filter(|_| j.may_keep()) else {
+                    j.part(false);
+                    return Ok(None);
+                };
+                all
+            }
+        };
+        // (the first of them has its variables already)
+        rest.iter_mut().skip(1).for_each(|s| s.bind(vars));
+        let mut a = Agg::over_kept(all, rest);
+        let mut known = j.wake();
+        a.pipe.joins(&mut |j| known.next().into_iter().for_each(|k| *j = k));
+        Ok(Some(a))
     }
     /// The same at a router, which has the shards look.
     fn open_far(&self, f: &Given, doc: &[u8], env: &mut Env) -> Res<(Agg, Option<Vec<u8>>)> {
@@ -136,6 +206,7 @@ impl Lookup {
                 }
             }
         } else if self.alone() && holds(j, env)? {
+            self.spare(whole)?;
             let all = j.take();
             for d in iter(all.as_deref().unwrap_or(EMPTY)) {
                 if !one(d.v, env)? {
@@ -213,6 +284,7 @@ impl Lookup {
     pub(in crate::pipeline) fn find<'j>(&self, j: &'j mut Join, doc: &[u8], env: &mut Env) -> Res<V<'j>> {
         let _deep = Deep::enter()?;
         if self.alone() && j.holds(env.db, env.run)? {
+            self.spare(doc)?;
             return Ok(V { t: ARRAY, b: Bytes::Borrowed(j.kept()) });
         }
         if let Some(a) = self.direct(j, doc, env)? {
@@ -287,5 +359,7 @@ pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
     told::place(&mut pipe, asked);
     let far = far(given);
     let memo = far.as_ref().filter(|_| !given.is_some_and(|p| fickle(p.v))).map(|_| Default::default());
-    Ok(Stage::Lookup(Box::new(Lookup { from: from.unwrap_or("").into(), local, foreign, lets, pipe, to, far, memo })))
+    let mut l = Lookup { from: from.unwrap_or("").into(), local, foreign, lets, spare: vec![], pipe, to, far, memo };
+    l.sort_out();
+    Ok(Stage::Lookup(Box::new(l)))
 }

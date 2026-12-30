@@ -26,6 +26,7 @@ pub fn optimize(v: &mut Vec<Stage>) {
     for i in 1..v.len() {
         advance(v, i);
     }
+    ahead_of_copies(v);
     ahead_of_redact(v);
     v.retain(|s| !matches!(s, Stage::Match(M::True) | Stage::Skip(0)));
     let mut moved = false;
@@ -137,7 +138,7 @@ fn sound(l: &Lookup) -> bool {
         Stage::Limit(_) | Stage::Skip(_) => true,
         _ => false,
     };
-    l.lets.iter().all(|x| calm(&x.1)) && l.pipe.iter().all(stage)
+    l.lets.iter().map(|x| &x.1).chain(&l.spare).all(calm) && l.pipe.iter().all(stage)
 }
 /// Can it never fail? As `Ex::safe`, also with the variables that a $lookup gives.
 fn calm(e: &Ex) -> bool {
@@ -203,8 +204,11 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
         (*a, *b) = (all(both), M::True);
         return true;
     }
-    if matches!(v[i], Stage::Match(M::True)) || joins(v, i) {
+    if matches!(v[i], Stage::Match(M::True)) {
         return false;
+    }
+    if let Some(moved) = joins(v, i) {
+        return moved;
     }
     let Stage::Match(m) = &v[i] else { return false };
     // no work to save before it, and no index has the documents that are an error
@@ -241,12 +245,13 @@ fn forward(v: &mut Vec<Stage>, i: usize) -> bool {
     }
     true
 }
-/// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup.
-fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
-    let [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index: None, keep: false }), Stage::Match(m)] = &mut v[..=i] else { return false };
+/// A filter on documents that a $lookup and an $unwind have just added goes into the pipeline of the $lookup. Tells whether the rest
+/// of it went on. None: nothing of it is about those.
+fn joins(v: &mut Vec<Stage>, i: usize) -> Option<bool> {
+    let [.., Stage::Lookup(l), Stage::Unwind(Unwind { path, index: None, keep: false }), Stage::Match(m)] = &mut v[..=i] else { return None };
     // what other shards add goes to them as it was given
     if *path != l.to || matches!(m, M::True) || l.far.is_some() {
-        return false;
+        return None;
     }
     let below = |p: &str| p.strip_prefix(&path.s).and_then(|p| p.strip_prefix('.')).map(str::to_string);
     let (mut go, mut stay) = (vec![], vec![]);
@@ -257,12 +262,12 @@ fn joins(v: &mut Vec<Stage>, i: usize) -> bool {
         }
     }
     if go.is_empty() {
-        return false;
+        return None;
     }
     inside(l, all(go));
     v[i] = Stage::Match(all(stay));
     // the rest may go on, as nothing is left to move here
-    forward(v, i)
+    Some(forward(v, i))
 }
 fn inside(l: &mut Lookup, m: M) {
     l.pipe.push(Stage::Match(m));
@@ -291,6 +296,7 @@ fn before(m: &M, s: &Stage) -> Option<M> {
     let free = |written: &str| !paths.iter().any(|p| head(p) == head(written));
     let passes = match s {
         Stage::Sort(_) => true,
+        Stage::Project(p) if matches!(m, M::Expr(_)) => return m.renamed(&|x| p.source(x)),
         Stage::Project(p) => return m.renamed(&|x| p.origin(x)),
         Stage::Unwind(Unwind { path, index, .. }) => !paths.iter().any(|p| meet(p, &path.s)) && index.as_ref().is_none_or(|p| free(&p.s)),
         Stage::Lookup(l) => free(&l.to.s),
@@ -360,6 +366,46 @@ fn typeless(m: &M) -> bool {
         M::Not(m) | M::Path(_, P::Elem(m)) => typeless(m),
         M::Path(_, P::Exists | P::Type(_)) => false,
         _ => true,
+    }
+}
+/// A filter for simple values of a field that is a copy of one further down. What it finds has them there too, where there may be
+/// an index. But others may be found there as well, so it stays where it is.
+fn ahead_of_copies(v: &mut Vec<Stage>) {
+    let mut i = 1;
+    while i < v.len() {
+        if let [.., Stage::Project(p), Stage::Match(m)] = &mut v[..=i] {
+            let found = parts(m).into_iter().filter_map(|m| Some((of_copy(&m, p)?, format!("{m:?}"))));
+            let (go, names): (Vec<M>, Vec<String>) = found.filter(|x| !p.led.contains(&x.1)).unzip();
+            if !go.is_empty() {
+                p.led.extend(names);
+                v.insert(i - 1, Stage::Match(all(go)));
+                let n = v.len();
+                advance(v, i - 1);
+                i += 1 + v.len() - n;
+            }
+        }
+        i += 1;
+    }
+}
+/// What a filter for simple values behind such a projection says of the documents before it.
+fn of_copy(m: &M, p: &Proj) -> Option<M> {
+    let sure = |v: &V| !matches!(v.t, DOC | ARRAY | NULL | UNDEF | MISSING | MINKEY | MAXKEY);
+    match m {
+        M::And(v) => {
+            let v: Vec<M> = v.iter().filter_map(|m| of_copy(m, p)).collect();
+            (!v.is_empty()).then(|| all(v))
+        }
+        M::Or(v) => v.iter().map(|m| of_copy(m, p)).collect::<Option<Vec<M>>>().map(M::Or),
+        M::Path(at, x) if !at.placed() => {
+            let simple = match x {
+                P::Cmp(_, v) => sure(v),
+                P::In(v, _) => v.iter().all(sure),
+                P::Mod(..) | P::Regex(..) | P::Bits(_) => true,
+                _ => false,
+            };
+            simple.then(|| p.source(&at.s)).flatten().map(|s| M::Path(Path::new(&s), x.clone()))
+        }
+        _ => None,
     }
 }
 /// A $redact can only take away. So whatever a filter after it wants to find has to be there before it as well, and most
@@ -481,7 +527,7 @@ fn fields_read(v: &[Stage], joins: bool, most: usize) -> Option<Vec<String>> {
                 r.extend(l.local.iter().map(|p| p.s.clone()));
                 new.push(l.to.s.clone());
                 // its pipeline sees of these documents what the variables hold
-                l.lets.iter().all(|x| x.1.deps(&mut r))
+                l.lets.iter().map(|x| &x.1).chain(&l.spare).all(|x| x.deps(&mut r))
             }
             Stage::Project(p) => {
                 last = p.includes();

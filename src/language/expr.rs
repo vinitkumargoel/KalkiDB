@@ -357,6 +357,16 @@ pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
     o
 }
 
+thread_local! {
+    /// Has a variable got its value since `binds` began to look?
+    static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Does this put any variable's value in place of its name?
+pub fn binds(f: impl FnOnce()) -> bool {
+    let was = BOUND.replace(false);
+    f();
+    BOUND.replace(was)
+}
 impl Ex {
     /// Does it give the same each time, and need no more than the document?
     pub fn steady(&self) -> bool {
@@ -573,14 +583,17 @@ impl Ex {
     pub fn draws(&self) -> bool {
         matches!(self, Ex::Js(_)) || matches!(self, Ex::Call(f) if !f.op.pure) || self.parts().into_iter().any(Ex::draws)
     }
-    /// Replaces variables with fixed values, before a sub-pipeline runs.
+    /// Replaces variables with fixed values, before a sub-pipeline runs. What is computed from nothing else is a value then as well,
+    /// which an index can look for.
     pub fn bind(&mut self, vars: &[(String, V<'static>)]) {
         let each = |v: &mut [Ex]| v.iter_mut().for_each(|x| x.bind(vars));
         match self {
             Ex::Path(Some(n), segs) => {
                 if let Some((_, v)) = vars.iter().rev().find(|v| v.0 == *n) {
                     *self = Ex::Const(resolve_v(v.clone(), segs));
+                    BOUND.set(true);
                 }
+                return;
             }
             Ex::Const(_) | Ex::Path(..) | Ex::Var(..) | Ex::Held(..) | Ex::Now | Ex::ClusterTime | Ex::Meta(_) => {}
             Ex::Obj(f) => f.iter_mut().for_each(|x| x.1.bind(vars)),
@@ -588,6 +601,18 @@ impl Ex {
             Ex::Compare(_, a) => each(&mut a[..]),
             Ex::Call(f) => each(&mut f.args),
             Ex::Js(f) => f.bind(vars),
+        }
+        let pure = match self {
+            Ex::Call(f) => f.op.pure,
+            Ex::Arr(_) | Ex::Obj(_) | Ex::And(_) | Ex::Or(_) | Ex::Compare(..) => true,
+            _ => false,
+        };
+        // one that fails stays, to fail when it is reached
+        if pure
+            && self.parts().iter().all(|x| matches!(x, Ex::Const(_)))
+            && let Ok(v) = self.run(EMPTY)
+        {
+            *self = Ex::Const(v);
         }
     }
     /// Reads held values in place of the document's fields. `at` tells how many steps up a field is, and its position there.

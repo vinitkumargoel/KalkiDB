@@ -18,7 +18,8 @@ pub struct Agg {
     token: Option<Token>,
     /// That of the event which `next` showed and nobody took yet.
     next: Option<Token>,
-    input: Vec<u8>, // documents from a source stage
+    /// Documents from a source stage.
+    input: Arc<Vec<u8>>,
     pub(super) pipe: Pipe,
     aside: bool,
     pub covered: bool,
@@ -48,7 +49,7 @@ pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
     /// These stages, with nothing to read.
     fn new(stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: vec![], pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Runs stages over what comes from there.
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -126,7 +127,7 @@ impl Agg {
         {
             let input = if n > 0 { stages[0].count(n) } else { vec![] };
             stages.remove(0);
-            return Ok(Agg { counted: Some(n), input, aside, ..Agg::new(stages) });
+            return Ok(Agg { counted: Some(n), input: Arc::new(input), aside, ..Agg::new(stages) });
         }
         let moved = order(env, &c, &mut stages, &mut q)?;
         reads(&stages, &mut q, moved);
@@ -153,7 +154,7 @@ impl Agg {
         if let Some(Stage::Step(s)) = stages.first_mut() {
             s.place(&format!("{}.{}", env.dbname, from.unwrap_or("$cmd.aggregate")));
         }
-        Ok(Agg { input, aside, ..Agg::new(stages) })
+        Ok(Agg { input: Arc::new(input), aside, ..Agg::new(stages) })
     }
     /// Opens the cursor that gives the stages their documents.
     fn read(&mut self, env: &mut Env, c: Arc<Coll>, q: Query, known: Option<&mut Join>) -> Res<()> {
@@ -181,6 +182,10 @@ impl Agg {
     }
     /// Runs stages on these documents.
     pub fn over(input: Vec<u8>, stages: Vec<Stage>) -> Agg {
+        Agg::over_kept(Arc::new(input), stages)
+    }
+    /// The same with documents that others read too.
+    pub fn over_kept(input: Arc<Vec<u8>>, stages: Vec<Stage>) -> Agg {
         Agg { input, aside: true, ..Agg::new(stages) }
     }
     /// Reads input until at least `want` more documents are ready or all is read.
@@ -436,6 +441,16 @@ fn find(env: &mut Env, name: &str) -> Res<Option<Arc<Coll>>> {
         env.run.reads.iter_mut().for_each(|r| join::note(r, (ns.clone(), was.clone())));
     }
     Ok(c)
+}
+/// How a pipeline that runs for each document begins: with the stages of the views it is on. Gives the name of the collection
+/// behind them. None: it reads no collection, or asks what `$meta` knows.
+pub(super) fn unfolded(env: &mut Env, from: &str, stages: &mut Vec<Stage>) -> Res<Option<String>> {
+    if stages.first().is_some_and(Stage::source) {
+        return Ok(None);
+    }
+    let coll = stored(env, Some(from), stages)?;
+    let asks = stages.iter().any(|s| matches!(s, Stage::Step(s) if s.asks() != 0));
+    Ok(coll.filter(|_| !asks).map(|c| c.name().to_string()))
 }
 /// The collection that has the documents. The stages of the views on the way to it go in front of the others.
 fn stored(env: &mut Env, from: Option<&str>, stages: &mut Vec<Stage>) -> Res<Option<Arc<Coll>>> {

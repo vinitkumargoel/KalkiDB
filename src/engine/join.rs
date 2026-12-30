@@ -101,6 +101,10 @@ pub struct Join {
     path: Option<String>,
     /// The array of all results, and the collections it is from.
     kept: Option<Vec<u8>>,
+    /// The documents that the first stages of the pipeline give, where these are the same for all and the others are not.
+    front: Option<Arc<Vec<u8>>>,
+    /// Those of `inner` belong to the other stages alone.
+    parted: bool,
     reads: Vec<Read>,
     notes: bool,
     /// How often it ran for that.
@@ -213,7 +217,7 @@ impl Join {
     /// Is there a result that still holds? Asked only when it is the same for all documents.
     pub fn holds(&mut self, db: &Db, run: &Run) -> Res<bool> {
         self.notes = true;
-        if self.kept.is_none() {
+        if self.kept.is_none() && self.front.is_none() {
             self.reads.clear();
             self.runs = self.runs.saturating_add(1);
             return Ok(false);
@@ -228,7 +232,7 @@ impl Join {
         Ok(true)
     }
     fn forget(&mut self) -> Res<()> {
-        self.kept = None;
+        (self.kept, self.front) = (None, None);
         self.reads.clear();
         self.runs = self.runs.saturating_add(1);
         self.mem.set(0)
@@ -254,6 +258,24 @@ impl Join {
             return Bytes::Borrowed(self.kept.insert(all));
         }
         all.into()
+    }
+    /// What the first stages gave, if that still holds. Asked after `holds`.
+    pub fn front(&self) -> Option<Arc<Vec<u8>>> {
+        self.front.clone()
+    }
+    /// From here on the $lookups inside are those behind the first stages, or all.
+    pub fn part(&mut self, on: bool) {
+        if self.parted != on {
+            (self.parted, self.inner) = (on, vec![]);
+        }
+    }
+    /// Keeps what the first stages gave, unless there is no room for it. Then it is not tried again.
+    pub fn keep_front(&mut self, all: Vec<u8>) {
+        if room(&mut self.mem, all.capacity()) {
+            self.front = Some(Arc::new(all));
+        } else {
+            self.never_keep();
+        }
     }
     pub fn fits(n: usize) -> bool {
         n <= most()
@@ -330,7 +352,7 @@ impl Join {
     pub fn rest(&mut self, inner: Vec<Box<Join>>) {
         self.inner = inner;
         for j in &mut self.inner {
-            (j.kept, j.reads, j.mem) = (None, vec![], Mem::default());
+            (j.kept, j.front, j.reads, j.mem) = (None, None, vec![], Mem::default());
         }
     }
     pub fn wake(&mut self) -> std::vec::IntoIter<Box<Join>> {
