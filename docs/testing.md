@@ -28,6 +28,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/harness/run.py` | runs cases for each of MongoDB's features on both, compares the answers and counts how many match ([how to use it and add cases](../tests/harness/README.md)) |
 | `tests/drivers/run.py` | the same program with eight of MongoDB's drivers and mongoose, and with old versions of three of them ([more](../tests/drivers/README.md)) |
 | `tests/apps/shadow.py` | stands between an application and MongoDB, sends every command to KalkiDB too and compares the answers ([how](../tests/apps/README.md)) |
+| `tests/apps/ticketing/` | a ticket sale by many processes on both, while connections are cut and servers killed ([how, and what it found](../tests/apps/ticketing/README.md)) |
 | `tests/documentdb/suites.py` | runs DocumentDB's 62,000 driver tests and FerretDB's 130,000 checks, which other people wrote ([how](../tests/documentdb/README.md)) |
 | `tests/mongotests/run.py` | runs MongoDB's own server tests, the "jstests", on both and lists those that only MongoDB passes ([how](../tests/mongotests/README.md)) |
 | `tests/driverspecs/run.py` | runs the tests that all of MongoDB's drivers share, with retries and failures made on purpose ([how](../tests/driverspecs/README.md)) |
@@ -45,6 +46,7 @@ What queries answer: against MongoDB, against a simple model, or the same query 
 | `tests/answers/sample.py` | `$sample` must give each document as often as any other (a chi-square test), none twice and as many as asked for: after deletes, in capped collections, time series, views and transactions, and beside writers |
 | `tests/answers/snapscan.py` | random reads in transactions, of snapshots and with open cursors, while others write: they must find what a simple model holds, and indexes of all kinds, also ones made later, what a scan of the same snapshot finds. Run it with a debug build too (`cargo build`): that one checks at each such read that `Extra::replaced` was told of all keys that changed |
 | `tests/answers/filterorder.py` | filters whose conditions stand in any order must find what the conditions find one by one |
+| `tests/answers/counts.py` | random counts that an index can tell without the documents must be those of a scan, whatever types, nulls and missing fields it holds |
 | `tests/answers/pipeorder.py` | random pipelines must answer the same when their stages may not change places |
 | `tests/answers/joins.py` | the same as `tests/answers/lookup.py`, and inner pipelines that find the same for every document, in views, transactions and snapshots, and always with the newest writes. `tests/answers/joinstate.py` changes everything that such a pipeline reads between the batches |
 | `tests/answers/joinrepeat.py` | a `$lookup` keeps what it finds for values that many documents ask for, and reads by `_id` without a plan: random ones must give what the usual way does while the other collection is written to, dropped, renamed, a view, capped or has a collation, each batch of a cursor must show the newest state, and no report may show a document older than when it began |

@@ -4,6 +4,9 @@ The server can be built for macOS 14.4 or later, on Apple silicon and Intel. Thi
 The Intel build was tried under [Darling](https://www.darlinghq.org), which stands in for macOS but is not the same, and the one for Apple silicon
 has only been compiled. Don't keep data there that you have no copy of. On a Mac, the safer way today is the [Docker image](docker.md).
 
+A [release](https://github.com/vinitkumargoel/kalkidb/releases) has a tar file for each. They aren't signed with a developer's certificate, so macOS refuses the
+program until `xattr -d com.apple.quarantine kalkidb` was run on it once. `tools/package.sh macos-aarch64 macos-x86_64` makes these files on Linux with Docker.
+
 ## Building it
 
 On the Mac, with [Rust](https://rustup.rs) and Apple's command line tools (`xcode-select --install`):
