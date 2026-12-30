@@ -158,7 +158,7 @@ def headers(s, s3):
     r, _ = raw(s, s3, "get_object", {"Bucket": B, "Key": "h", "ResponseContentType": "a\r\nSet-Cookie: x=1"})
     assert r.status == 400 and "Set-Cookie" not in r.headers
     # a card can come from elsewhere, as a restore
-    cards = s.db.kalkidb_files.objects
+    cards = s.inside.kalkidb_files.objects
     cards.update_one({"b": B, "k": "h"}, {"$set": {"m": [["a", "ü"], ["b", "x\r\nSet-Cookie: x=1"], ["c d", "1"]], "s": [["crc32", "AAAAAA=="]]}})
     r, _ = raw(s, s3, "get_object", {"Bucket": B, "Key": "h"})
     assert r.headers["x-amz-meta-a"] == "=?UTF-8?B?w7w=?=" and "Set-Cookie" not in r.headers and r.headers["x-amz-meta-b"] == "xSet-Cookie: x=1", r.headers.items()
@@ -169,7 +169,7 @@ def headers(s, s3):
 
 def parts(s, s3):
     """A file with a card as an upload in parts makes it."""
-    bodies, cards = [os.urandom(n) for n in (1_500_000, 1_200_000, 7)], s.db.kalkidb_files.objects
+    bodies, cards = [os.urandom(n) for n in (1_500_000, 1_200_000, 7)], s.inside.kalkidb_files.objects
     pieces = []
     for i, b in enumerate(bodies):
         s3.put_object(Bucket=B, Key=f"p{i}", Body=b)
@@ -263,7 +263,7 @@ def unclear(s, s3):
     assert s3.get_object(Bucket=B, Key="u2")["Body"].read() == b"new"
 
 
-with Server("--setParameter", "enableTestCommands=true") as s:
+with Server("--setParameter", "enableTestCommands=true", inside=True) as s:
     s3 = s.client(request_checksum_calculation="when_required", response_checksum_validation="when_required", max_pool_connections=32)
     # (these clients have no checksums in trailers either: signatures.py is about them)
     client = s.client

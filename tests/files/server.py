@@ -4,6 +4,7 @@ import boto3, pymongo
 from botocore.config import Config
 
 EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
+MEMBERS = "onlyForTheseTests" * 3   # what a key file holds
 
 
 def free_port():
@@ -14,12 +15,18 @@ def free_port():
 
 class Server:
     """`with Server() as s:` gives one with the user root/root. s.s3 is a client of its S3 door, s.db one of the database.
-    s.key and s.secret are those of a key that may do everything, made when they are first needed."""
+    s.key and s.secret are those of a key that may do everything, made when they are first needed. With inside=True, s.inside is a client
+    signed in as a member of a replica set is: only members may change kalkidb_files."""
 
-    def __init__(self, *options, dir=None, env=None):
+    def __init__(self, *options, dir=None, env=None, inside=False):
         self.dir, self.keep = dir or tempfile.mkdtemp(prefix="kalkidb-files-"), dir is not None
         self.port, self.s3_port = free_port(), free_port()
         self.options, self.env = options, {**os.environ, **(env or {})}
+        if inside:
+            name = os.path.join(self.dir, "member.key")
+            with open(os.open(name, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+                f.write(MEMBERS)
+            self.options = (*options, "--keyFile", name)
         self.made, self.own = None, None
         self.start()
 
@@ -41,6 +48,10 @@ class Server:
             pass  # there is one already, or it is a member of a set that has yet to be made
         self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
         self.own = None
+
+    @property
+    def inside(self):
+        return pymongo.MongoClient("127.0.0.1", self.port, username="__system", password=MEMBERS, authSource="local", authMechanism="SCRAM-SHA-256", directConnection=True)
 
     def new_key(self, access=None, **more):
         """Makes a key, and gives its id and its secret."""

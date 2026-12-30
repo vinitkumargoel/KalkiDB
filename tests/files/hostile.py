@@ -23,10 +23,10 @@ def raw(s, data, wait=10):
             c.shutdown(socket.SHUT_WR)
             while x := c.recv(65536):
                 got += x
-        except (ConnectionError, BrokenPipeError):
-            pass
         except TimeoutError:
             raise AssertionError(f"silence for {wait} s after {data[:200]!r}")
+        except OSError:
+            pass   # it has hung up, perhaps before all was sent
     assert SECRET.encode() not in got, "an answer holds the secret"
     assert b"panicked" not in got and b"src/" not in got and s.dir.encode() not in got, got
     return got
