@@ -16,12 +16,14 @@ mod xml;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
-use crate::doors::web_server::{self, Answer, Method, Programs, Request, Rules, Service, Visit};
+use crate::doors::proxies::Proxies;
+use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit};
+pub use keys::command;
 use keys::Level;
 use no::{No, busy, denied, invalid, no, not_here};
 use sign::Signed;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,14 +31,17 @@ const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::fro
 const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
     <Error><Code>SlowDown</Code><Message>The server has too many requests at a time. Again.</Message></Error>";
 
-/// Lets programs in from now on, at the address that it returns and the others.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> {
-    web_server::start(srv, all, "s3", Door, |at, url| {
+/// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
+/// requests come from is believed.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
+    web_server::start(srv, all, "s3", Door { proxies }, |at, url| {
         report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
         web_server::warn_if_open(srv, at, "s3", "programs");
     })
 }
-struct Door;
+struct Door {
+    proxies: Proxies,
+}
 /// A request whose signature is right.
 pub struct Call<'a> {
     pub files: Files,
@@ -156,6 +161,9 @@ impl Service for Door {
     fn rules(&self) -> &'static Rules {
         &RULES
     }
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.has(ip)
+    }
     fn takes_files(&self) -> bool {
         true
     }
@@ -190,7 +198,10 @@ impl Door {
         if r.method == Method::Options {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
-        let signed = sign::check(&srv, r, &q)?;
+        let from = v.peer().clone();
+        let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
+        let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+        signed.key.enter(&srv, &peer)?;
         if !v.known()? {
             return Err(busy());
         }

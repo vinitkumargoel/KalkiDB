@@ -24,7 +24,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 
 /// The database that the cards are in. Everyone with the right may read it, but only the server writes to it.
-pub const DB: &str = "kalkidb_files";
+pub const DB: &str = crate::commands::closed::FILES;
 /// Cards of files, unique by bucket `b` and key `k`.
 pub const OBJECTS: &str = "objects";
 /// {_id: name, at: when it was made} and the settings of the bucket.
