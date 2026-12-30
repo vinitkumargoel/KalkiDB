@@ -3,6 +3,7 @@
 mod files;
 mod logins;
 mod logs;
+mod stored;
 
 use crate::base::err::*;
 use crate::commands::auth::Check;
@@ -22,6 +23,8 @@ use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
 const BSON: &str = "application/bson";
+/// The kind of a file that is stored, whatever it is: its own is in the query.
+const FILE: &str = "application/octet-stream";
 /// The name of its sessions, as other tools show it.
 const NAME: &str = "KalkiDB dashboard";
 const RULES: Rules = Rules { most: 32, most_idle: 4, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(10), programs: None };
@@ -31,6 +34,7 @@ const RULES: Rules = Rules { most: 32, most_idle: 4, idle_time: Duration::from_s
 pub struct Others {
     pub agents: Option<SocketAddr>,
     pub apps: Option<(SocketAddr, Arc<http::Door>)>,
+    pub s3: Option<SocketAddr>,
 }
 struct Dashboard {
     others: Others,
@@ -60,6 +64,9 @@ impl Service for Dashboard {
         if !srv.auth && !local {
             return Ok(refuse("403 Forbidden", "This server doesn't ask for a sign-in, so its dashboard only opens on the machine itself, as http://localhost."));
         }
+        if r.path == "/file" {
+            return self.file(v, r);
+        }
         if r.method != Method::Post {
             v.stay(!r.last && r.len == 0);
             return Ok(files::file(r));
@@ -83,10 +90,28 @@ impl Service for Dashboard {
     }
 }
 
+impl Dashboard {
+    /// The content of a stored file, on its way in or out. Only a page of ours can send this kind of body: another website's browser would
+    /// ask first whether it may.
+    fn file(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
+        let comes = r.method == Method::Post;
+        if !r.from_own_page() || comes && r.kind != FILE {
+            return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
+        }
+        let srv = v.server().clone();
+        let user = self.logins.who(&srv, &r.cookie);
+        if srv.auth && user.is_none() {
+            return Ok(refuse("401 Unauthorized", "Sign in first."));
+        }
+        let mut sess = run::session(&srv, NAME, v.peer(), user.as_ref());
+        if comes { stored::take(v, r, &mut sess) } else { Ok(stored::send(v, r, &mut sess)) }
+    }
+}
+
 /// A request for data, and who sent it.
 struct Ask<'a> {
     board: &'a Dashboard,
-    srv: &'a Server,
+    srv: &'a Arc<Server>,
     /// The connection it came on.
     visit: &'a Visit,
     r: &'a Request,
@@ -118,6 +143,7 @@ impl Ask<'_> {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);
                 self.manage(|sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
+            "/api/files" => self.manage(|sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
             "/api/signout" => {
                 let mut a = reply(|_| {});
@@ -153,6 +179,10 @@ impl Ask<'_> {
             if let Some((at, _)) = &self.board.others.apps {
                 o.str("httpAt", &at.ip().to_string());
                 o.i32("httpPort", at.port() as i32);
+            }
+            if let Some(at) = &self.board.others.s3 {
+                o.str("s3At", &at.ip().to_string());
+                o.i32("s3Port", at.port() as i32);
             }
             if let Some(r) = &srv.repl {
                 o.str("set", &r.name);
@@ -217,7 +247,7 @@ impl Ask<'_> {
             run::end_reply(o, at, r);
         })
     }
-    /// The pages for agents and API keys, which see to the rights themselves. They get the session, the user's name, and where to write.
+    /// The pages for agents, API keys and files, which see to the rights themselves. They get the session, the user's name, and where to write.
     fn manage(&self, f: impl FnOnce(&mut Session, &str, &mut Vec<u8>) -> Res<()>) -> Answer {
         let by = self.user.as_ref().map_or("", |u| &u.0.0);
         reply(|o| {

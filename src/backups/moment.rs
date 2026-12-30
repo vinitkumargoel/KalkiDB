@@ -32,6 +32,13 @@ impl Before {
         }
         crate::types::date_text::read(s.as_bytes(), None, &crate::types::zone::Zone::Utc).map(Before::Time).map_err(|_| wrong())
     }
+    /// By a clock, to the second at least, and not too early.
+    pub(super) fn ms(self) -> i64 {
+        match self {
+            Before::Time(ms) => ms,
+            Before::Optime(ts) => ((ts >> 32) as i64 + 1) * 1000,
+        }
+    }
     /// Is something written then to be left out?
     pub(super) fn reached(self, s: &Stamp) -> bool {
         match self {

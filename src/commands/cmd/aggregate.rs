@@ -132,7 +132,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         read => read?,
     };
     // before any answer that tells what is behind a name
-    if srv.auth {
+    if srv.auth || cx.writes() {
         may_run(cx, &stages, &at)?;
     }
     if other {

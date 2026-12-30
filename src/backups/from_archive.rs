@@ -1,5 +1,6 @@
 //! Restores from what a server saved with --backupTo: the newest full backup before the moment, and the changes after it.
 use crate::backups::archive::{Archive, Full, Line, Part, chain};
+use crate::backups::content::{self, Fetcher, Listed};
 use crate::backups::forward::{Replay, describe};
 use crate::backups::moment::{Before, time, when};
 use crate::backups::restore::{Done, failed_at, text};
@@ -26,6 +27,8 @@ pub(super) struct Wanted {
     pub(super) key: Option<Key>,
     /// None: everything there is.
     pub(super) before: Option<Before>,
+    /// Go on if files are damaged.
+    pub(super) even: bool,
 }
 impl Wanted {
     /// Makes the data in the directory `stage`.
@@ -40,7 +43,7 @@ impl Wanted {
             let mut fulls = self.old_enough(&a, l)?;
             while let Some(f) = fulls.pop() {
                 match fetch(&a, &f, stage) {
-                    Ok(()) => return self.go_on(&a, l, &f, hosts, stage, notes),
+                    Ok(listed) => return self.go_on(&a, l, &f, hosts, (stage, listed), notes),
                     Err(e) if is_damage(&e) => {
                         let made = time(f.wall);
                         if fulls.is_empty() {
@@ -98,7 +101,7 @@ impl Wanted {
         Ok(old)
     }
     /// Makes the changes after a full backup whose files are there.
-    fn go_on(&self, a: &Arc<Archive>, l: &Line, f: &Full, hosts: &[String], stage: &Path, notes: Vec<String>) -> Res<Done> {
+    fn go_on(&self, a: &Arc<Archive>, l: &Line, f: &Full, hosts: &[String], (stage, listed): (&Path, Listed), notes: Vec<String>) -> Res<Done> {
         let logged = f.end.ts > 0;
         let db = Db::open(text(stage)?, logged, None).or_else(|e| failed_at(Path::new(&f.name), e))?;
         let mut done = Done::new(Some(l.name.clone()).filter(|n| !n.is_empty()), notes);
@@ -111,7 +114,11 @@ impl Wanted {
                 done.notes.extend(self.what_lacks(a, l, &db.log.last(), &end, missing)?);
             }
         }
-        let term = done.finish(db, hosts)?;
+        let term = done.finish(db.clone(), hosts)?;
+        let until = self.before.map_or(i64::MAX, Before::ms);
+        done.notes.extend(Fetcher::new(a, stage, listed)?.run(&db, until, self.even)?);
+        // (so that the first start is fast)
+        crate::storage::blobs::Blobs::open(stage)?.write_lists()?;
         if done.is_of_cluster() && self.before.is_none() {
             done.notes.push("WARNING: this is the newest data of this replica set alone. Restore all sets of the cluster to one moment, which kalkidb backup common gives".into());
         }
@@ -158,10 +165,12 @@ fn end_of(a: &Archive, f: &Full) -> Res<Stamp> {
         Err(e) => Err(e.into()),
     }
 }
-/// Fetches the files of a full backup and sees that each is what was saved.
-fn fetch(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
+/// Fetches the files of a full backup and sees that each is what was saved. Gives the list of the volumes that go with it.
+fn fetch(a: &Archive, f: &Full, stage: &Path) -> io::Result<Listed> {
     std::fs::DirBuilder::new().mode(0o700).create(stage)?;
-    let pieces = a.pieces(&f.name)?;
+    let (lists, pieces): (Vec<_>, Vec<_>) = a.pieces(&f.name)?.into_iter().partition(|p| p.file == content::LIST);
+    // (none: it is from before there were files)
+    let listed = lists.first().map(|p| content::read_list(&a.bytes(p)?)).transpose()?.unwrap_or_default();
     let next = AtomicUsize::new(0);
     let bad = Mutex::new(None);
     std::thread::scope(|s| {
@@ -178,7 +187,8 @@ fn fetch(a: &Archive, f: &Full, stage: &Path) -> io::Result<()> {
         }
     });
     bad.into_inner().unwrap().map_or(Ok(()), Err)?;
-    sys::sync_dir(stage)
+    sys::sync_dir(stage)?;
+    Ok(listed)
 }
 /// Makes the changes of these parts that are not there yet, up to the moment asked for.
 fn make_changes(a: &Arc<Archive>, db: &Db, chain: &[&Part], before: Option<Before>, done: &mut Done) -> Res<()> {

@@ -5,7 +5,7 @@
     python3 tests/run.py --only bugs,sweep     some of them; --skip leaves some out, --list shows what there is
     python3 tests/run.py --base origin/main    also builds that version, and compares answers and speed with it (Linux on x86-64)
 
-Builds what they need itself. Needs cargo, cc, node and `pip install pymongo`; what this system can't run is skipped and said so.
+Builds what they need itself. Needs cargo, cc, node and `pip install pymongo boto3 zstandard`; what this system can't run is skipped and said so.
 What each check printed is in target/checks/logs. Exits with 0 only if nothing failed."""
 import argparse, concurrent.futures, dataclasses, os, platform, random, re, shutil, signal, socket, subprocess, sys, threading, time
 
@@ -64,6 +64,7 @@ CHECKS = {
                   ["tiny"], r"^(?:fail|damage): .*", share=.25, linux=True),
     "crash": Check("a minute of kills and power cuts", [[PYTHON, "tests/disk/crash.py", f"{WORK}/tiny", "{port}", "60"]],
                    ["tiny"], share=.5, linux=True),
+    "files": Check("files through S3's protocol", [[PYTHON, "tests/files/run.py", f"{WORK}/tiny", "-j", str(max(2, CORES // 2))]], ["tiny"], r"^\d+ (?:ok|skipped|FAILED|too slow)\b.*", share=.5, minutes=60),
     "kept": Check("data of older versions", [[PYTHON, "tests/disk/upgrade.py", "--kept", f"{WORK}/plain", "{port}"]], ["plain"], share=.25),
     "node": Check("the Node.js package", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "run", "build"], ["npm", "test"]],
                   ["library"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.a"}, folder=f"{ROOT}/packages/node", linux=True),

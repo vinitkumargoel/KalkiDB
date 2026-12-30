@@ -2,6 +2,7 @@
 use crate::backups::archive::{Archive, Line, Part, wrong};
 use crate::backups::keeper::{Keeper, Reach, Told, write_own};
 use crate::backups::moment::{second_of, time};
+use crate::backups::volumes::Sender;
 use crate::backups::writer::Writer;
 use crate::base::clock::now_ms;
 use crate::base::cluster_part;
@@ -15,6 +16,7 @@ use crate::replication::role::Role;
 use crate::storage::log::{NOTE, Rec, SEG, Stamp};
 use crate::storage::oplog;
 use crate::types::bson::*;
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -41,6 +43,8 @@ pub(super) struct At {
     pub(super) done: Stamp,
     /// Where the log goes on behind it.
     next: Next,
+    /// Brings the stored files that the changes name.
+    files: Option<Sender>,
 }
 impl At {
     fn reach(&self) -> Reach {
@@ -81,6 +85,10 @@ impl<'a> Follower<'a> {
     pub(super) fn run(mut self) {
         let k = self.keeper;
         let (mut told, mut wait) = (Told::default(), Duration::ZERO);
+        // from the first moment on, no volume goes that has not been saved (volumes/send.rs)
+        if self.srv.repl.is_some() {
+            self.srv.db.blobs.hold(Some(HashMap::new()));
+        }
         loop {
             let last = k.is_over(); // one more round, for what came last
             match self.round() {
@@ -135,7 +143,8 @@ impl<'a> Follower<'a> {
         if srv.repl.as_ref().is_some_and(|r| r.several()) && !self.writer.is_me(srv, at, primary)? {
             k.set_reach(None);
             // where it goes on from is looked for again when it is this one's turn
-            at.next = NOWHERE;
+            (at.next, at.files) = (NOWHERE, None);
+            srv.db.blobs.hold(None);
             let upto = archive.told(&at.line);
             k.note(|s| s.upto = upto);
             return Err(Halt::Waits(format!("{} saves the changes of this replica set", self.writer.other())));
@@ -144,6 +153,8 @@ impl<'a> Follower<'a> {
             if at.next == NOWHERE {
                 find_next(k, srv, at, limit)?;
             }
+            // `limit` was read before: what the changes up to it name is in the volumes now
+            send_files(k, srv, at)?;
             save(k, srv, at, limit)?;
         }
         k.set_reach(Some(at.reach()));
@@ -151,6 +162,8 @@ impl<'a> Follower<'a> {
         let upto = match () {
             // without a log only full backups save anything, and without a full backup changes are of no use
             _ if set.is_none() || s.full == 0 => s.full,
+            // (a secondary may know a card some moments before it has the content)
+            _ if crate::replication::files::lacks(srv) => s.upto,
             _ if at.done.ts >= newest => now,
             // the rest is not on the disk yet, or no majority has it
             _ => second_of(&at.done).max(s.upto),
@@ -213,6 +226,23 @@ fn find_next(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Result<(), Ha
         _ => skip(k, srv, at, limit),
     }
     Ok(())
+}
+/// Sends what is new of the stored files.
+fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<(), Halt> {
+    let sent = (|| {
+        if at.files.is_none() {
+            at.files = Some(Sender::open(k, srv, &at.archive, &at.line, at.done)?);
+        }
+        let files = at.files.as_mut().unwrap();
+        srv.db.blobs.hold(Some(files.sent()));
+        let r = files.send(k, srv);
+        srv.db.blobs.hold(Some(files.sent()));
+        r
+    })();
+    match sent {
+        Err(_) if k.is_late() => Err(Halt::Waits("the server stops".into())),
+        r => Ok(r?),
+    }
 }
 /// Saves all that there is up to `limit`.
 fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
@@ -311,7 +341,7 @@ struct Finding<'a> {
 }
 impl Finding<'_> {
     fn at(&self, line: String, done: Stamp, next: Next) -> At {
-        At { archive: self.archive.clone(), line, done, next }
+        At { archive: self.archive.clone(), line, done, next, files: None }
     }
     /// Finds the line, or begins a new one. It waits if the server lacks something that others have saved.
     fn line(&self, set: Option<&Standing>) -> Result<At, Halt> {

@@ -1,0 +1,237 @@
+//! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
+//! it. Names of buckets are in the path (`/bucket/key`), not in the name of the host. The files themselves are doors/files.
+mod buckets;
+mod chunked;
+mod conditions;
+mod copy;
+mod cors;
+mod dates;
+mod incoming;
+mod keys;
+mod links;
+mod list;
+mod no;
+mod objects;
+mod sign;
+mod sums;
+mod uploads;
+mod whole;
+mod xml;
+
+pub use buckets::is_name;
+pub use keys::S3Key;
+pub use links::link;
+pub use sign::escape;
+
+use crate::base::report;
+use crate::commands::cmd::Server;
+use crate::doors::files::Files;
+use crate::doors::proxies::Proxies;
+use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit};
+use crate::replication::files;
+pub use keys::command;
+use keys::Level;
+use no::{No, busy, denied, invalid, no, not_here};
+use sign::Signed;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::sync::Arc;
+use std::time::Duration;
+
+const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL }) };
+const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
+    <Error><Code>SlowDown</Code><Message>The server has too many requests at a time. Again.</Message></Error>";
+
+/// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
+/// requests come from is believed.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
+    web_server::start(srv, all, "s3", Door { proxies }, |at, url| {
+        report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
+        web_server::warn_if_open(srv, at, "s3", "programs");
+    })
+}
+struct Door {
+    proxies: Proxies,
+}
+/// A request whose signature is right.
+pub struct Call<'a> {
+    pub files: Files,
+    pub signed: Signed,
+    pub v: &'a mut Visit,
+    pub r: &'a Request,
+    pub q: Query,
+    /// Empty: the request is about all buckets.
+    pub bucket: String,
+    /// Empty: it is about the bucket.
+    pub key: String,
+    /// The word in the query that says which setting it is about, as "acl".
+    pub about: &'static str,
+}
+/// What follows the question mark, taken apart.
+#[derive(Default, Debug)]
+pub struct Query(Vec<(String, String)>);
+impl Query {
+    /// None: it has something that is no text.
+    pub fn read(s: &str) -> Option<Query> {
+        let text = |s: &str| String::from_utf8(unescape(s)).ok();
+        let pair = |p: &str| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            Some((text(k)?, text(v)?))
+        };
+        s.split('&').filter(|p| !p.is_empty()).map(pair).collect::<Option<_>>().map(Query)
+    }
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|p| p.0 == name).map(|p| &p.1[..])
+    }
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+    pub fn all(&self) -> impl Iterator<Item = &(String, String)> {
+        self.0.iter()
+    }
+}
+/// Takes %XX back. A plus sign is a plus sign.
+pub fn unescape(s: &str) -> Vec<u8> {
+    let (b, mut o, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    let digit = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
+    while i < b.len() {
+        match (b[i], digit(i + 1), digit(i + 2)) {
+            (b'%', Some(h), Some(l)) => {
+                o.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                o.push(c);
+                i += 1;
+            }
+        }
+    }
+    o
+}
+/// An answer without a body.
+pub fn plain(code: &'static str, more: String) -> Answer {
+    Answer { code, kind: "", more, body: vec![] }
+}
+
+/// Parts of S3 with a word of their own in the query. Those that KalkiDB has are answered in buckets.rs.
+const WORDS: [&str; 24] = [
+    "acl",
+    "tagging",
+    "location",
+    "versioning",
+    "versions",
+    "cors",
+    "policy",
+    "policyStatus",
+    "lifecycle",
+    "website",
+    "logging",
+    "notification",
+    "encryption",
+    "replication",
+    "requestPayment",
+    "accelerate",
+    "ownershipControls",
+    "publicAccessBlock",
+    "object-lock",
+    "retention",
+    "legal-hold",
+    "torrent",
+    "attributes",
+    "restore",
+];
+type Work = fn(&mut Call) -> Result<Answer, No>;
+/// What a request asks for, and what its key has to be allowed.
+fn work(c: &Call) -> Result<(Work, Level), No> {
+    use Method::*;
+    let copies = c.r.header("x-amz-copy-source").is_some();
+    let has = |w: &str| c.q.has(w);
+    let of_key = !c.key.is_empty();
+    Ok(match c.r.method {
+        Get if c.bucket.is_empty() => (buckets::all, Level::Read),
+        _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
+        Get | Head if !c.about.is_empty() => (buckets::settings, Level::Read),
+        _ if !c.about.is_empty() => (buckets::settings, if of_key { Level::Write } else { Level::Manage }),
+        Get if of_key && has("uploadId") => (uploads::parts, Level::Read),
+        Get | Head if of_key => (objects::get, Level::Read),
+        Put if of_key && has("uploadId") => (if copies { uploads::part_copy } else { uploads::part }, Level::Write),
+        Put if of_key => (if copies { copy::copy } else { objects::put }, Level::Write),
+        Post if of_key && has("uploads") => (uploads::begin, Level::Write),
+        Post if of_key && has("uploadId") => (uploads::finish, Level::Write),
+        Delete if of_key => (if has("uploadId") { uploads::abort } else { objects::remove }, Level::Write),
+        Get if has("uploads") => (uploads::list, Level::Read),
+        Get => (list::files, Level::Read),
+        Head => (buckets::head, Level::Read),
+        Put => (buckets::make, Level::Manage),
+        Delete => (buckets::remove, Level::Manage),
+        Post if has("delete") => (objects::remove_many, Level::Write),
+        _ => return Err(not_here("this kind of request")),
+    })
+}
+impl Service for Door {
+    fn rules(&self) -> &'static Rules {
+        &RULES
+    }
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.has(ip)
+    }
+    fn takes_files(&self) -> bool {
+        true
+    }
+    fn headers(&self) -> &'static str {
+        // a file may be a page: nothing in it may be taken for more than its kind says
+        "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
+    }
+    fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
+        let done = self.enter(v, r);
+        let mut a = done.unwrap_or_else(|no| {
+            // (whoever still sends may never read the answer)
+            if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
+                v.stay(!r.closes);
+            }
+            no.answer(&r.path)
+        });
+        a.more.push_str(&cors::headers(v.server(), r));
+        Ok(a)
+    }
+}
+impl Door {
+    fn enter(&self, v: &mut Visit, r: &Request) -> Result<Answer, No> {
+        let srv = v.server().clone();
+        let text = |s: &str| String::from_utf8(unescape(s)).map_err(|_| invalid("This name is not UTF-8."));
+        let (bucket, key) = r.path[1..].split_once('/').unwrap_or((&r.path[1..], ""));
+        let (bucket, key) = (text(bucket)?, text(key)?);
+        if key.len() > 1024 {
+            return Err(no("400 Bad Request", "KeyTooLongError", "A key can have 1024 bytes."));
+        }
+        if key.contains('\0') || bucket.contains('\0') {
+            return Err(invalid("A name can't have a NUL byte."));
+        }
+        let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
+        if r.method == Method::Options {
+            return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
+        }
+        let from = v.peer().clone();
+        let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
+        let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+        signed.key.enter(&srv, &peer)?;
+        if !v.known()? {
+            return Err(busy());
+        }
+        let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
+        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, about };
+        let (work, level) = work(&c)?;
+        // (whoever asks for all buckets sees those that the key may use)
+        if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
+            return Err(denied("This key may not do that in this bucket."));
+        }
+        // (before its body is read, which would be in vain)
+        if level != Level::Read
+            && let Some(host) = files::elsewhere(&srv)
+        {
+            let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
+            return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
+        }
+        work(&mut c)
+    }
+}

@@ -11,6 +11,7 @@ use crate::commands::cmd::Server;
 use crate::commands::saving::Saving;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,6 +50,8 @@ pub(super) struct Status {
     pub(super) upto: i64,
     /// Bytes written since the start, and what they were before they were made smaller.
     pub(super) sent: u64,
+    /// Those of `sent` that are of stored files.
+    pub(super) files: u64,
     pub(super) fulls: u64,
 }
 /// How far the changes are saved.
@@ -66,7 +69,12 @@ pub(super) struct Keeper {
     reach: Mutex<Option<Reach>>,
     /// A full backup is to be made now.
     asked: AtomicBool,
+    /// Which volumes of stored files are in the archive, by the ids they have there, and how many bytes of each. All that the changes
+    /// up to `reach` need is in them.
+    saved: Mutex<BTreeMap<u64, u64>>,
     over: AtomicBool,
+    /// When the server can't wait for the backup any longer.
+    end: Mutex<Option<Instant>>,
 }
 impl Saving for Keeper {
     fn shown(&self) -> Vec<u8> {
@@ -99,6 +107,7 @@ impl Saving for Keeper {
             o.bool("encrypted", self.plan.key.is_some());
             o.i64("fullBackups", s.fulls as i64);
             o.i64("bytesSaved", s.sent as i64);
+            o.i64("fileBytesSaved", s.files as i64);
         })
     }
     fn make_now(&self) {
@@ -132,6 +141,14 @@ impl Keeper {
     /// Does the server stop?
     pub(super) fn is_over(&self) -> bool {
         self.over.load(Acquire)
+    }
+    /// Does the server stop, and has waited for as long as it can?
+    pub(super) fn is_late(&self) -> bool {
+        self.is_over() && self.end.lock().unwrap().is_some_and(|t| Instant::now() > t)
+    }
+    /// Does something with the list of the volumes that are saved.
+    pub(super) fn saved<T>(&self, f: impl FnOnce(&mut BTreeMap<u64, u64>) -> T) -> T {
+        f(&mut self.saved.lock().unwrap())
     }
     /// Sleeps, but not when the server stops.
     pub(super) fn nap(&self, most: Duration) {
@@ -176,7 +193,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
         Told::default().failed(&plan, e);
     }
     let status = Mutex::new(Status { error, ..Status::default() });
-    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), over: AtomicBool::new(false) });
+    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), over: AtomicBool::new(false), end: Mutex::default() });
     let _ = srv.saving.set(keeper.clone());
     let changes: fn(&Keeper, &Server) = |k, srv| Follower::new(k, srv).run();
     let mut threads = vec![];
@@ -193,8 +210,10 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
 impl Running {
     /// For a server that stops: saves what it wrote last, if that does not take too long.
     pub fn finish(self) {
-        self.keeper.over.store(true, Release);
         let end = Instant::now() + Duration::from_secs(8);
+        // (a large volume must not keep the last changes from being tried)
+        *self.keeper.end.lock().unwrap() = Some(end - Duration::from_secs(3));
+        self.keeper.over.store(true, Release);
         let busy = || self.threads.iter().any(|t| !t.is_finished());
         while busy() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));

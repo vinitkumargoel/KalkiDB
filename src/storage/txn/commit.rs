@@ -212,7 +212,8 @@ impl Changes {
         }
         // Sizes first: once the first record is written there is no way back.
         let (size, entries, entry) = sizes(&ops, note.len(), who);
-        let mut g = match db.log.group(size, entries) {
+        let deletes = note.is_empty() && ops.iter().all(|op| matches!(op.kind, Change::Remove(_)));
+        let mut g = match db.log.group(size, entries, deletes) {
             Ok(g) => g,
             Err(e) => {
                 if let Some(mut c) = cat {

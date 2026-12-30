@@ -17,6 +17,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
+  When the disk is nearly full and there is nothing older to clean, the oldest of them go too (`Db::at_worst`), but not what another member has yet to read, nor the last eighth.
   While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.
 
 ## Transactions
@@ -92,6 +93,13 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   With `--tlsMode preferTLS` or `requireTLS` they talk over TLS, show `--tlsClusterFile` (or the server's certificate) and check the
   other's against `--tlsCAFile`.
 - Whoever ran `replSetInitiate` becomes the first primary.
+
+## Files
+
+- The content of [files](files.md) is not in the log. The log carries a file's card (its name, size and the ids of its content), and the content goes from member to member beside it.
+- **The order makes it safe:** the content is on the disks of a majority first, and only then the card is written, with `w: "majority"`. So a card that a majority has never names content that is lost with one member.
+- A member that finds a card without its content, after a pause, a first copy or a rollback, fetches it from another one.
+- Ids of content are the same on all members, places are not: each packs its volumes as it likes.
 
 ## Settings, locks and messages
 

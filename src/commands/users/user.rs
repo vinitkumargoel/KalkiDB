@@ -143,7 +143,9 @@ pub(super) fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             u.roles = r;
         }
         if let Some(d) = custom {
+            let old = u.clone();
             u.custom = d.v.to_vec();
+            u.keep_secret(&old);
         }
         if let Some(l) = limits {
             u.late = u.limits.is_empty() || u.late;

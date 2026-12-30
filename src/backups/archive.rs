@@ -5,6 +5,7 @@
 //!   archive                    what this place is, readable without the key
 //!   key                        shows whether a key is the right one
 //!   files/<ab>/<name>          data files, named by what is in them, so one that has not changed since the last backup is there once
+//!   volumes/...                content of stored files. volumes.rs says how, and what else it keeps under lines/
 //!   lines/<line>/about         one history of a database. A server goes on with the line that holds its own past, or begins another
 //!   lines/<line>/writer        which member writes to it, and up to when everything is there
 //!   lines/<line>/full/<when>-<optime>.<term>     a full backup: the names of its files
@@ -29,11 +30,11 @@ use std::sync::Arc;
 const FORMAT: i64 = 1;
 
 /// Reads a number as names have it: the optime and the term.
-fn read_place(s: &str) -> Option<Stamp> {
+pub(super) fn read_place(s: &str) -> Option<Stamp> {
     let (ts, term) = s.split_once('.')?;
     Some(Stamp { ts: u64::from_str_radix(ts, 16).ok().filter(|_| ts.len() == 16)?, term: term.parse().ok()?, wall: 0, flags: 0 })
 }
-fn show_place(s: &Stamp) -> String {
+pub(super) fn show_place(s: &Stamp) -> String {
     format!("{:016x}.{}", s.ts, s.term)
 }
 /// A full backup, as its name tells it.
@@ -220,6 +221,17 @@ impl Archive {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not what was saved as {}", p.name, p.file)));
         }
         Ok(())
+    }
+    /// A small file of a full backup, which has to be what was saved.
+    pub(super) fn bytes(&self, p: &Piece) -> io::Result<Vec<u8>> {
+        let mut b = vec![];
+        if p.name.len() >= 3 {
+            self.vault.get(&object_of(&p.name))?.read_to_end(&mut b)?;
+        }
+        if self.vault.name_of(&mut &b[..])? != p.name {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not what was saved as {}", p.name, p.file)));
+        }
+        Ok(b)
     }
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub(super) fn told(&self, line: &str) -> i64 {

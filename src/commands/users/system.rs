@@ -136,7 +136,12 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             cat.roles.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.roles.extend(v);
         }
-        if let Some(v) = users {
+        if let Some(mut v) = users {
+            for x in &mut v {
+                if let Some(old) = cat.users.iter().find(|r| x.name == r.name && x.db == r.db) {
+                    x.keep_secret(old);
+                }
+            }
             cat.users.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
             cat.users.extend(v);
         }
@@ -201,7 +206,10 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
         }
         if roles && let Some(v) = all.iter().map(|d| Role::parse(d)).collect() {
             cat.roles = v;
-        } else if !roles && let Some(v) = all.iter().map(|d| User::parse(d)).collect() {
+        } else if !roles && let Some(mut v) = all.iter().map(|d| User::parse(d)).collect::<Option<Vec<_>>>() {
+            for old in cat.users.iter().filter(|u| u.db == "$external") {
+                v.iter_mut().for_each(|u| u.keep_secret(old));
+            }
             cat.users = v;
         } else {
             return bad(format!("this would leave a document in {ns} that is not a complete {}", if roles { "role" } else { "user" }));
