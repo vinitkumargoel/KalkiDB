@@ -140,13 +140,15 @@ fn what_is_damaged_stays() {
     let b = Blobs::open(&d.0).unwrap();
     let all_of = fill(&b, 2);
     let first = b.volumes().unwrap()[0].path.clone();
-    let hurt = 40;
+    // most of the first volume goes, whatever its size, and one that stays is damaged
+    let gone = all_of.len() / 3;
+    let hurt = gone / 2;
     let off = HEADER + hurt as u64 * crate::storage::blobs::volume::record_size(PIECE / 2) + 100;
     std::fs::File::options().write(true).open(&first).unwrap().write_all_at(&[1, 2, 3], off).unwrap();
-    b.remove(&all_of[..hurt].iter().chain(&all_of[hurt + 1..80]).map(|x| x.0).collect::<Vec<_>>());
+    b.remove(&all_of[..hurt].iter().chain(&all_of[hurt + 1..gone]).map(|x| x.0).collect::<Vec<_>>());
     tidy(&b);
     assert!(first.exists(), "someone may still get something out of it");
-    all_of[80..].iter().for_each(|(id, seed)| assert!(all(&b, id) == content(*seed, PIECE / 2)));
+    all_of[gone..].iter().for_each(|(id, seed)| assert!(all(&b, id) == content(*seed, PIECE / 2)));
     assert!(b.read(&all_of[hurt].0, 0, 1).unwrap().read(&mut [0]).is_err());
     b.remove(&[all_of[hurt].0]);
     assert!(!first.exists());
