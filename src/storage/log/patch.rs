@@ -47,7 +47,7 @@ use super::splice::Edit;
 
 pub(super) const PATCHED: u32 = 2;
 pub(super) const RESIZED: u32 = 8; // (4 is SHARED, see packed.rs)
-pub(super) const UNDOING: u32 = 16;
+pub(super) const UNDOING: u32 = 16; // (32 is STREAMS, see packed.rs)
 /// Set in a patch that says where its base is.
 const PLACED: u32 = 1 << 31;
 /// Smaller documents are written whole. A page of memory for each would be more than they take on the disk.

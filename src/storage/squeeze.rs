@@ -44,9 +44,21 @@ pub struct Writer {
     to_write: CDict<'static>,
 }
 impl Writer {
-    /// Makes a dictionary of texts. None: there are too few.
-    pub fn train(texts: &[u8]) -> Option<Writer> {
-        let most = MOST.min(texts.len() / 8);
+    /// Makes a dictionary: the best of the texts, if there are enough, and all of `common`, which should be short. None: there is nothing for it.
+    pub fn train(texts: &[u8], common: &[u8]) -> Option<Writer> {
+        let common = &common[..common.len().min(MOST / 8)];
+        let mut raw = Self::best_of(texts, MOST - common.len()).unwrap_or_default();
+        raw.extend_from_slice(common);
+        if raw.len() < 64 {
+            return None;
+        }
+        let mut packed = vec![];
+        CCtx::create().compress(&mut behind(&mut packed, 0, zstd_safe::compress_bound(raw.len())), &raw, 12).ok()?;
+        let to_write = CDict::try_create(&raw, LEVEL)?;
+        Some(Writer { dict: Dict::find(hash_bytes(7, &raw), || Some(raw))?, packed, to_write })
+    }
+    fn best_of(texts: &[u8], most: usize) -> Option<Vec<u8>> {
+        let most = most.min(texts.len() / 8);
         if most < 4096 {
             return None;
         }
@@ -56,11 +68,7 @@ impl Writer {
         // What it knows about how often bytes occur is right for no field, as each has bytes of its own.
         // SAFETY: a plain look at our own memory. A result that is no size is an error code, larger than any.
         let head = unsafe { zstd_safe::zstd_sys::ZDICT_getDictHeaderSize(raw.as_ptr().cast(), raw.len()) };
-        raw = raw.get(head..).filter(|r| !r.is_empty())?.to_vec();
-        let mut packed = vec![];
-        CCtx::create().compress(&mut behind(&mut packed, 0, zstd_safe::compress_bound(raw.len())), &raw, 12).ok()?;
-        let to_write = CDict::try_create(&raw, LEVEL)?;
-        Some(Writer { dict: Dict::find(hash_bytes(7, &raw), || Some(raw))?, packed, to_write })
+        raw.get(head..).map(<[u8]>::to_vec)
     }
 }
 /// What a file holds of a dictionary, as it was.

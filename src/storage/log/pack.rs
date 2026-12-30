@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex};
 use super::SHDR;
-use super::packed::{BLOCK, BLOCKS, DHDR, PACKED, Pack, SHARED, START, sum_by};
+use super::packed::{BLOCK, BLOCKS, DHDR, PACKED, Pack, SHARED, STREAMS, START, sum_by};
 use super::record::rec_size;
 use super::recover::header;
 
@@ -71,8 +71,11 @@ fn dictionary(from: &File, len: u64, starts: &dyn Fn(u64) -> usize, sum: shred::
         best = (now, l.dict.clone());
     }
     let mut texts = vec![];
-    some(160, 0)?.iter().for_each(|(d, lead)| shred::texts(d, *lead, &mut texts));
-    if let Some(w) = Writer::train(&texts) {
+    let from = some(160, 0)?;
+    from.iter().for_each(|(d, lead)| shred::texts(d, *lead, &mut texts));
+    let mut common = vec![];
+    [1, 2].iter().for_each(|i| from.get(from.len() * i / 3).iter().for_each(|(d, lead)| shred::common(d, *lead, &mut common)));
+    if let Some(w) = Writer::train(&texts, &common) {
         let r = try_it(Some(&w)) + cost(&w);
         // each reader has to load it, so a little is not enough
         if r < best.0 * 0.98 {
@@ -136,7 +139,7 @@ pub(super) fn write(from: &File, to: &File, stop: impl Fn() -> bool, threads: us
     index.extend_from_slice(&(BLOCK as u32).to_le_bytes());
     let seal = hash_bytes(6, &index);
     index.extend_from_slice(&seal.to_le_bytes());
-    let features = rd32(&h[26..]) | PACKED | SHARED;
+    let features = rd32(&h[26..]) | PACKED | SHARED | STREAMS;
     h[26..30].copy_from_slice(&features.to_le_bytes());
     let seal = hash_bytes(1, &h[8..32]);
     h[32..40].copy_from_slice(&seal.to_le_bytes());

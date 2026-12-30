@@ -7,10 +7,11 @@
 //! that began before (`lead`), whole records, and how many at the end are of one that goes on (`trail`).
 //!
 //! Every element of a document belongs to a node: its parent's node, its type and its name. The elements of an array have no
-//! names, as those are 0, 1, 2... A node has a stream with its values. Another stream says which node comes after which. The one that
+//! names, as those are 0, 1, 2... A node has a stream with its values (streams.rs). Another stream says which node comes after which. The one that
 //! came last time is a 0 there, so documents with the same fields cost next to nothing.
 use crate::base::compress::{ZSTD, expand};
 use crate::storage::squeeze::{Dict, Writer, restore, squeeze};
+use crate::storage::streams::{Back, In, MOST, Out, Parts, SMALL, var, zag};
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use std::collections::HashMap;
 
@@ -22,6 +23,8 @@ const APART: u8 = 2;
 /// its first bytes, which are always the same, and may refer to the dictionary of the file.
 const WHOLE_2: u8 = 3;
 const APART_2: u8 = 4;
+/// Since version 0.1.72 what is taken apart is written as streams.rs has it.
+const APART_3: u8 = 5;
 /// How to read what zstd made: None: as in the older blocks.
 type With<'a> = Option<Option<&'a Dict>>;
 fn read(with: With, z: &[u8], n: usize, out: &mut Vec<u8>) -> bool {
@@ -36,8 +39,7 @@ const DEPTH: usize = 60;
 /// Sizes of a record's header and of the stamp behind a replicated document, as in log.rs.
 const RHDR: usize = 16;
 const STAMP: usize = 24;
-/// Kinds of streams: bytes (0), numbers, numbers with a fixed point, and 16 random bits or more next to each other.
-const INTS: u8 = 1;
+/// Kinds of streams up to APART_2, beside numbers: those with a fixed point, and 16 random bits or more next to each other.
 const POINT: u8 = 2;
 const WIDE: u8 = 3;
 /// Beside a node's type: its values are kept with their lengths, as bytes.
@@ -78,138 +80,9 @@ struct Heads {
 /// Bits beside a record's four bits of kind: its document is taken apart.
 const DOC: u8 = 0x10;
 
-fn zig(v: u64) -> u64 {
-    (v << 1) ^ ((v as i64 >> 63) as u64)
-}
-fn zag(v: u64) -> u64 {
-    (v >> 1) ^ (v & 1).wrapping_neg()
-}
-fn var(o: &mut Vec<u8>, mut v: u64) {
-    while v >= 128 {
-        o.push(v as u8 | 128);
-        v >>= 7;
-    }
-    o.push(v as u8);
-}
-struct In<'a>(&'a [u8]);
-impl<'a> In<'a> {
-    fn var(&mut self) -> Option<usize> {
-        let mut v = 0u64;
-        for i in 0..10 {
-            let b = self.byte()?;
-            v |= ((b & 127) as u64) << (7 * i);
-            if b < 128 {
-                return Some(v as usize);
-            }
-        }
-        None
-    }
-    fn byte(&mut self) -> Option<u8> {
-        self.take(1).map(|b| b[0])
-    }
-    #[inline(always)]
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let (a, b) = self.0.split_at_checked(n)?;
-        self.0 = b;
-        Some(a)
-    }
-}
+// ---- streams up to APART_2 ----
 
-// ---- streams ----
-
-/// Streams shorter than this share one frame, because each frame costs some bytes and tables of its own.
-const SMALL: usize = 200;
-struct Out<'a> {
-    with: Option<&'a Writer>,
-    /// What says how to read the rest: compressed at the end.
-    index: Vec<u8>,
-    small: Vec<u8>,
-    big: Vec<u8>,
-    tmp: Vec<u8>,
-}
-impl<'a> Out<'a> {
-    fn new(with: Option<&'a Writer>) -> Self {
-        Out { with, index: vec![], small: vec![], big: vec![], tmp: vec![] }
-    }
-    /// Size, and size when compressed: 0 when it lies among the small ones, and 1 when it is not compressed.
-    fn bytes(&mut self, b: &[u8]) {
-        var(&mut self.index, b.len() as u64);
-        if b.len() < SMALL {
-            return self.small.extend_from_slice(b);
-        }
-        self.tmp.clear();
-        squeeze(self.with, b, &mut self.tmp);
-        let better = self.tmp.len() < b.len() / 64 * 63;
-        var(&mut self.index, if better { self.tmp.len() as u64 } else { 1 });
-        self.big.extend_from_slice(if better { &self.tmp } else { b });
-    }
-    fn ints(&mut self, v: &[u64]) {
-        self.index.push(INTS);
-        self.nums(v);
-    }
-    /// Numbers, or the differences from one to the next if those are smaller, byte by byte: first the lowest of all of them, and so on.
-    fn nums(&mut self, v: &[u64]) {
-        let size = |x: u64| 64 - zig(x).leading_zeros() as u64;
-        let (mut plain, mut steps, mut before) = (0, 0, 0u64);
-        for &x in v {
-            plain += size(x);
-            steps += size(x.wrapping_sub(before));
-            before = x;
-        }
-        let by_step = steps < plain;
-        before = 0;
-        let z: Vec<u64> = v.iter().map(|&x| zig(if by_step { x.wrapping_sub(std::mem::replace(&mut before, x)) } else { x })).collect();
-        let width = (64 - z.iter().fold(0, |a, b| a | b).leading_zeros()).div_ceil(8) as usize;
-        self.index.push(width as u8 | (by_step as u8) << 4);
-        for k in 0..width {
-            let plane: Vec<u8> = z.iter().map(|x| (x >> (8 * k)) as u8).collect();
-            self.bytes(&plane);
-        }
-    }
-    /// Doubles. Most are decimal numbers with few digits: as whole numbers they are small.
-    fn doubles(&mut self, v: &[u64]) {
-        const TENS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
-        let whole = |x: u64, p: f64| {
-            let n = (f64::from_bits(x) * p).round();
-            (n.abs() < 9e15 && (n / p).to_bits() == x).then_some(n as i64 as u64)
-        };
-        let mut e = 0;
-        let fits = v.iter().all(|&x| {
-            while e < TENS.len() && whole(x, TENS[e]).is_none() {
-                e += 1;
-            }
-            e < TENS.len()
-        });
-        // (what fits with fewer digits need not fit with more)
-        if let Some(n) = fits.then(|| v.iter().map(|&x| whole(x, TENS[e])).collect::<Option<Vec<u64>>>()).flatten() {
-            self.index.extend_from_slice(&[POINT, e as u8]);
-            return self.nums(&n);
-        }
-        self.index.push(WIDE);
-        self.planes(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>(), 8);
-    }
-    fn planes(&mut self, b: &[u8], width: usize) {
-        for k in 0..width {
-            let plane: Vec<u8> = b.iter().skip(k).step_by(width).copied().collect();
-            self.bytes(&plane);
-        }
-    }
-    fn end(self, out: &mut Vec<u8>) {
-        let part = |b: &[u8], out: &mut Vec<u8>| {
-            let mut z = vec![];
-            squeeze(self.with, b, &mut z);
-            var(out, b.len() as u64);
-            var(out, z.len() as u64);
-            out.extend_from_slice(&z);
-        };
-        part(&self.index, out);
-        part(&self.small, out);
-        out.extend_from_slice(&self.big);
-    }
-}
-/// The largest a stream may claim to be, against damaged files: no block is larger.
-const MOST: usize = 128 << 20;
-struct Back<'a> {
+struct Old<'a> {
     with: With<'a>,
     index: In<'a>,
     small: In<'a>,
@@ -220,7 +93,7 @@ fn part(with: With, d: &mut In, out: &mut Vec<u8>) -> Option<()> {
     let z = d.take(z)?;
     (n < MOST && read(with, z, n, out)).then_some(())
 }
-impl Back<'_> {
+impl Old<'_> {
     fn bytes(&mut self, out: &mut Vec<u8>) -> Option<()> {
         let n = self.index.var()?;
         if n < SMALL {
@@ -433,7 +306,7 @@ fn digits(i: usize, o: &mut Vec<u8>) {
 }
 
 /// Where the records in a block are taken apart. None: something in it does not allow it.
-fn apart(d: &[u8], lead: usize, with: Option<&Writer>) -> Option<Vec<u8>> {
+fn apart<'a>(d: &[u8], lead: usize, with: Option<&'a Writer>) -> Option<(Vec<u8>, Out<'a>)> {
     let mut a = Apart { nodes: vec![Node::new(NONE, 0, b"")], ..Default::default() };
     let mut h = Heads::default();
     let mut at = lead;
@@ -469,7 +342,7 @@ fn apart(d: &[u8], lead: usize, with: Option<&Writer>) -> Option<Vec<u8>> {
         }
         at = end;
     }
-    let mut out = vec![APART_2];
+    let mut out = vec![APART_3];
     for n in [d.len(), lead, at, h.kinds.len(), h.lens.len(), h.extra.len(), a.nodes.len(), a.other.len()] {
         var(&mut out, n as u64);
     }
@@ -477,14 +350,14 @@ fn apart(d: &[u8], lead: usize, with: Option<&Writer>) -> Option<Vec<u8>> {
     // (what belongs to records that lie in other blocks too)
     o.bytes(&d[..lead]);
     o.bytes(&d[at..]);
-    o.bytes(&h.kinds);
+    o.nums(&h.kinds.iter().map(|k| *k as u64).collect::<Vec<_>>());
     o.bytes(&h.plain);
     o.bytes(&h.extras);
     for v in [&h.colls, &h.rids, &h.lens, &h.extra].into_iter().chain(&h.stamps) {
-        o.ints(v);
+        o.nums(v);
     }
-    o.bytes(&a.same);
-    o.ints(&a.other);
+    o.flags(&a.same);
+    o.nums(&a.other);
     let mut names = vec![];
     a.nodes.iter().skip(1).for_each(|n| {
         var(&mut names, n.parent as u64);
@@ -496,32 +369,36 @@ fn apart(d: &[u8], lead: usize, with: Option<&Writer>) -> Option<Vec<u8>> {
     for n in &a.nodes[1..] {
         match n.kind {
             1 => {
-                var(&mut o.index, n.nums.len() as u64);
+                o.count(n.nums.len());
                 o.doubles(&n.nums);
             }
             9 | 16 | 17 | 18 => {
-                var(&mut o.index, n.nums.len() as u64);
-                o.ints(&n.nums);
+                o.count(n.nums.len());
+                o.nums(&n.nums);
             }
             7 => {
                 // seconds, five random bytes that a process keeps, and a counter
-                var(&mut o.index, (n.bytes.len() / 12) as u64);
-                let all = || n.bytes.chunks_exact(12);
-                o.ints(&all().map(|b| u32::from_be_bytes(b[..4].try_into().unwrap()) as u64).collect::<Vec<_>>());
-                o.ints(&all().map(|b| u32::from_be_bytes([0, b[9], b[10], b[11]]) as u64).collect::<Vec<_>>());
-                o.bytes(&all().flat_map(|b| &b[4..9]).copied().collect::<Vec<u8>>());
+                o.count(n.bytes.len() / 12);
+                for part in [0..4, 4..9, 9..12] {
+                    let one = |b: &[u8]| b[part.clone()].iter().fold(0, |a, x| a << 8 | *x as u64);
+                    o.nums(&n.bytes.chunks_exact(12).map(one).collect::<Vec<_>>());
+                }
             }
-            2 | 8 | 13 | 14 | 19 => o.bytes(&n.bytes),
+            8 => {
+                o.count(n.bytes.len());
+                o.nums(&n.bytes.iter().map(|b| *b as u64).collect::<Vec<_>>());
+            }
+            2 | 13 | 14 => o.texts(&n.bytes),
+            19 => o.decimals(&n.bytes),
             3 | 4 | 6 | 10 | 127 | 255 => {}
             _ => {
-                var(&mut o.index, n.nums.len() as u64);
-                o.ints(&n.nums);
+                o.count(n.nums.len());
+                o.nums(&n.nums);
                 o.bytes(&n.bytes);
             }
         }
     }
-    o.end(&mut out);
-    Some(out)
+    Some((out, o))
 }
 
 /// Adds what a dictionary for blocks like this one is made of: the texts in it, field by field. Without many, all of it.
@@ -550,6 +427,18 @@ pub fn texts(d: &[u8], lead: usize, out: &mut Vec<u8>) {
     }
 }
 
+/// Adds what this block has in common with others, for the dictionary: how it is to be read, the names and short texts in it, and the
+/// beginning of a record.
+pub fn common(d: &[u8], lead: usize, out: &mut Vec<u8>) {
+    if let Some((_, o)) = apart(d, lead, None) {
+        o.common().for_each(|b| out.extend_from_slice(&b[..b.len().min(COMMON)]));
+        let rest = &d[lead..];
+        out.extend_from_slice(&rest[..rest.len().min(COMMON / 4)]);
+    }
+}
+/// No more than this of anything.
+const COMMON: usize = 3000;
+
 /// How to begin with a block: what was best for the one before.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub enum Way {
@@ -557,15 +446,21 @@ pub enum Way {
     #[default]
     Both,
     Apart,
-    Whole,
+    /// For so many more blocks. Then both are tried again: a single odd value may have spoiled one block, and those after it are as they were.
+    Whole(u8),
 }
 /// Makes a block small. `lead`: where the first record in it begins. The result can be unpacked, and says what it was before.
 pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum, with: Option<&Writer>) -> Vec<u8> {
     let dict = with.map(|w| &*w.dict);
     let mut best: Option<Vec<u8>> = None;
     let mut back = vec![];
-    if *way != Way::Whole {
-        best = apart(d, lead, with).filter(|z| unpack(z, sum, dict, &mut back).is_some() && back == d);
+    let was_apart = *way == Way::Apart;
+    if !matches!(way, Way::Whole(_)) {
+        let z = apart(d, lead, with).map(|(mut z, o)| {
+            o.end(&mut z);
+            z
+        });
+        best = z.filter(|z| unpack(z, sum, dict, &mut back).is_some() && back == d);
     }
     let was = best.as_ref().map_or(usize::MAX, |b| b.len());
     if *way != Way::Apart || best.is_none() {
@@ -578,7 +473,13 @@ pub fn pack(d: &[u8], lead: usize, way: &mut Way, sum: Sum, with: Option<&Writer
         }
     }
     let best = best.filter(|b| b.len() < d.len()).unwrap_or_else(|| [&[RAW], d].concat());
-    *way = if best[0] == APART_2 { Way::Apart } else { Way::Whole };
+    *way = match *way {
+        _ if best[0] == APART_3 => Way::Apart,
+        Way::Whole(n @ 1..) => Way::Whole(n - 1),
+        Way::Whole(0) => Way::Both,
+        _ if was_apart => Way::Both,
+        _ => Way::Whole(15),
+    };
     best
 }
 
@@ -594,6 +495,9 @@ struct Column {
     num: usize,
 }
 impl Column {
+    fn new(parent: u32, kind: u8, name: (usize, usize)) -> Column {
+        Column { parent, kind, name, next: [NONE; 2], bytes: vec![], nums: vec![], at: 0, num: 0 }
+    }
     #[inline(always)]
     fn take(&mut self, n: usize) -> Option<&[u8]> {
         let b = self.bytes.get(self.at..self.at.checked_add(n)?)?;
@@ -701,34 +605,16 @@ pub fn unpack_to(z: &[u8], sum: Sum, dict: Option<&Dict>, enough: usize, out: &m
             let n = d.var()?;
             return (n < MOST && read(with, d.0, n, out)).then_some(());
         }
-        APART | APART_2 => {}
+        APART | APART_2 | APART_3 => {}
         _ => return None,
     }
     let mut head = [0; 8];
     for h in &mut head {
         *h = d.var().filter(|n| *n < MOST)?;
     }
-    let [size, lead, end, records, plains, ops, nodes, others] = head;
-    let (mut index, mut small) = (vec![], vec![]);
-    part(with, &mut d, &mut index)?;
-    part(with, &mut d, &mut small)?;
-    let mut b = Back { with, index: In(&index), small: In(&small), big: d };
-    let mut five: [Vec<u8>; 5] = Default::default();
-    for v in &mut five {
-        b.bytes(v)?;
-    }
-    let [first, last, kinds, plain, extras] = five;
-    let mut tmp = vec![];
-    let mut nums: [Vec<u64>; 8] = Default::default();
-    for (v, n) in nums.iter_mut().zip([records, records, plains, ops, ops, ops, ops, ops]) {
-        b.nums(n, &mut tmp, v)?;
-    }
+    let [size, lead, end, records, ..] = head;
+    let Content { first, last, kinds, plain, extras, nums, same, other, names, cols } = if how == APART_3 { content(dict, d, &head)? } else { content_2(with, d, &head)? };
     let [colls, rids, lens, extra, ts, wall, term, flags] = nums;
-    let (mut same, mut other, mut names) = (vec![], vec![], vec![]);
-    b.bytes(&mut same)?;
-    b.nums(others, &mut tmp, &mut other)?;
-    b.bytes(&mut names)?;
-    let cols = columns(&mut b, &names, nodes, &mut tmp)?;
     if kinds.len() != records || first.len() != lead {
         return None;
     }
@@ -777,17 +663,127 @@ pub fn unpack_to(z: &[u8], sum: Sum, dict: Option<&Dict>, enough: usize, out: &m
     out.extend_from_slice(&last);
     (out.len() - start == size).then_some(())
 }
+/// Everything in a block that was taken apart.
+struct Content {
+    first: Vec<u8>,
+    last: Vec<u8>,
+    kinds: Vec<u8>,
+    plain: Vec<u8>,
+    extras: Vec<u8>,
+    nums: [Vec<u64>; 8],
+    same: Vec<u8>,
+    other: Vec<u64>,
+    names: Vec<u8>,
+    cols: Vec<Column>,
+}
+/// How many there are of each of its numbers.
+fn counts(head: &[usize; 8]) -> [usize; 8] {
+    let [_, _, _, records, plains, ops, ..] = *head;
+    [records, records, plains, ops, ops, ops, ops, ops]
+}
+fn content(dict: Option<&Dict>, mut d: In, head: &[usize; 8]) -> Option<Content> {
+    let parts = Parts::read(dict, &mut d)?;
+    let mut b = Back::new(dict, &parts, d);
+    let [mut first, mut last, mut plain, mut extras, mut same, mut names]: [Vec<u8>; 6] = Default::default();
+    let (mut kinds, mut other) = (vec![], vec![]);
+    b.bytes(&mut first)?;
+    b.bytes(&mut last)?;
+    b.nums(head[3], &mut kinds)?;
+    b.bytes(&mut plain)?;
+    b.bytes(&mut extras)?;
+    let mut nums: [Vec<u64>; 8] = Default::default();
+    for (v, n) in nums.iter_mut().zip(counts(head)) {
+        b.nums(n, v)?;
+    }
+    b.flags(&mut same)?;
+    b.nums(head[7], &mut other)?;
+    b.bytes(&mut names)?;
+    let cols = columns(&mut b, &names, head[6])?;
+    Some(Content { first, last, kinds: kinds.iter().map(|k| *k as u8).collect(), plain, extras, nums, same, other, names, cols })
+}
 /// The tree of fields that the documents had, by their names, and each one's values.
-fn columns(b: &mut Back, names: &[u8], nodes: usize, tmp: &mut Vec<u8>) -> Option<Vec<Column>> {
-    let column = |parent, kind, name| Column { parent, kind, name, next: [NONE; 2], bytes: vec![], nums: vec![], at: 0, num: 0 };
-    let mut cols = vec![column(NONE, 0, (0, 0))];
+fn columns(b: &mut Back, names: &[u8], nodes: usize) -> Option<Vec<Column>> {
+    let mut cols = vec![Column::new(NONE, 0, (0, 0))];
     let mut n = In(names);
     for _ in 1..nodes {
         let (parent, kind) = (n.var()? as u32, n.byte()?);
         let at = names.len() - n.0.len();
         let len = n.0.iter().position(|b| *b == 0)? + 1;
         n.take(len)?;
-        let mut c = column(parent, kind, (at, at + len));
+        let mut c = Column::new(parent, kind, (at, at + len));
+        match kind {
+            1 => {
+                let n = b.count()?;
+                b.doubles(n, &mut c.nums)?;
+            }
+            9 | 16 | 17 | 18 => {
+                let n = b.count()?;
+                b.nums(n, &mut c.nums)?;
+            }
+            7 => {
+                let n = b.count()?;
+                let mut parts: [Vec<u64>; 3] = Default::default();
+                for p in &mut parts {
+                    b.nums(n, p)?;
+                }
+                let [secs, five, count] = parts;
+                c.bytes.reserve(12 * n);
+                for ((s, f), k) in secs.iter().zip(&five).zip(&count) {
+                    c.bytes.extend_from_slice(&s.to_be_bytes()[4..]);
+                    c.bytes.extend_from_slice(&f.to_be_bytes()[3..]);
+                    c.bytes.extend_from_slice(&k.to_be_bytes()[5..]);
+                }
+            }
+            8 => {
+                let (n, mut v) = (b.count()?, vec![]);
+                b.nums(n, &mut v)?;
+                c.bytes.extend(v.iter().map(|x| *x as u8));
+            }
+            2 | 13 | 14 => b.texts(&mut c.bytes)?,
+            19 => b.decimals(&mut c.bytes)?,
+            3 | 4 | 6 | 10 | 127 | 255 => {}
+            _ => {
+                let n = b.count()?;
+                b.nums(n, &mut c.nums)?;
+                b.bytes(&mut c.bytes)?;
+            }
+        }
+        cols.push(c);
+    }
+    Some(cols)
+}
+/// The same, up to APART_2.
+fn content_2(with: With, mut d: In, head: &[usize; 8]) -> Option<Content> {
+    let (mut index, mut small, mut tmp) = (vec![], vec![], vec![]);
+    part(with, &mut d, &mut index)?;
+    part(with, &mut d, &mut small)?;
+    let mut b = Old { with, index: In(&index), small: In(&small), big: d };
+    let mut five: [Vec<u8>; 5] = Default::default();
+    for v in &mut five {
+        b.bytes(v)?;
+    }
+    let [first, last, kinds, plain, extras] = five;
+    let mut nums: [Vec<u64>; 8] = Default::default();
+    for (v, n) in nums.iter_mut().zip(counts(head)) {
+        b.nums(n, &mut tmp, v)?;
+    }
+    let (mut same, mut other, mut names) = (vec![], vec![], vec![]);
+    b.bytes(&mut same)?;
+    b.nums(head[7], &mut tmp, &mut other)?;
+    b.bytes(&mut names)?;
+    let cols = columns_2(&mut b, &names, head[6], &mut tmp)?;
+    Some(Content { first, last, kinds, plain, extras, nums, same, other, names, cols })
+}
+/// The same, up to APART_2.
+fn columns_2(b: &mut Old, names: &[u8], nodes: usize, tmp: &mut Vec<u8>) -> Option<Vec<Column>> {
+    let mut cols = vec![Column::new(NONE, 0, (0, 0))];
+    let mut n = In(names);
+    for _ in 1..nodes {
+        let (parent, kind) = (n.var()? as u32, n.byte()?);
+        let at = names.len() - n.0.len();
+        let len = n.0.iter().position(|b| *b == 0)? + 1;
+        n.take(len)?;
+        let mut c = Column::new(parent, kind, (at, at + len));
         match kind {
             1 | 9 | 16 | 17 | 18 => {
                 let n = b.index.var()?;
@@ -926,7 +922,7 @@ mod tests {
             let (d, starts) = records([3000, 60_000, 400_000][round % 3], &mut r);
             let size = [64, 1000, 32 << 10, 256 << 10][round % 4];
             let mut way = Way::Both;
-            let dict = Writer::train(&d);
+            let dict = Writer::train(&d, &d[..500]);
             let with = dict.as_ref().filter(|_| round % 2 == 0);
             for (i, block) in d.chunks(size).enumerate() {
                 let next = starts[starts.partition_point(|s| *s < i * size)..].first().map_or(block.len(), |s| s - i * size);
@@ -935,6 +931,29 @@ mod tests {
                 assert!(unpack(&z, sum, with.map(|w| &*w.dict), &mut out).is_some() && out[4..] == *block && z.len() <= block.len() + 1, "round {round}, block {i}");
             }
         }
+    }
+    /// A block that can't be taken apart must not keep those after it from it.
+    #[test]
+    fn one_odd_block_does_no_harm() {
+        let (mut o, mut r) = (vec![], Rnd(9));
+        for i in 0..300u32 {
+            let mut d = vec![];
+            let all = d.begin();
+            d.i32("aFieldWithALongName", r.next(200) as i32);
+            d.end(all);
+            let at = o.len();
+            [d.len() as u32 | 1 << 28, 9, i, 0].iter().for_each(|h| o.extend_from_slice(&h.to_le_bytes()));
+            o.extend_from_slice(&d);
+            let s = sum(&o[at..]).unwrap();
+            o[at + 12..at + 16].copy_from_slice(&s.to_le_bytes());
+            o.resize(o.len().next_multiple_of(8), 0);
+        }
+        let mut odd = o.clone();
+        odd[12] ^= 1; // a wrong checksum
+        let mut way = Way::Both;
+        let kinds: Vec<u8> = [&o, &odd, &o, &odd, &odd].into_iter().chain(std::iter::repeat_n(&o, 18)).map(|b| pack(b, 0, &mut way, sum, None)[0]).collect();
+        assert_eq!(kinds[..5], [APART_3, WHOLE_2, APART_3, WHOLE_2, WHOLE_2]);
+        assert_eq!(kinds[22], APART_3, "{kinds:?}");
     }
     /// The same fields again and again have to cost next to nothing.
     #[test]
