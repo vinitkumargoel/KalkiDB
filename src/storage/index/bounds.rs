@@ -104,6 +104,14 @@ pub fn bounds(p: &P, rule: Rule) -> Option<Vec<Iv>> {
         _ => return None,
     })
 }
+/// Those of a field that no document has an array in or above: a value more than MinKey, or less than MaxKey, never has its key then.
+pub fn without_arrays(p: &P, b: Vec<Iv>) -> Vec<Iv> {
+    match p {
+        P::Cmp(Cmp::Gt, v) if v.t == MINKEY => others(vec![Iv::point(&v.el())]),
+        P::Cmp(Cmp::Lt, v) if v.t == MAXKEY => others(vec![Iv::point(&v.el())]),
+        _ => b,
+    }
+}
 /// Index ranges for conditions that seldom narrow an index much, or cannot tell: that a field is there, a rest after division, that
 /// another condition isn't met, and what an expression compares.
 pub fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {

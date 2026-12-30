@@ -1,7 +1,7 @@
 //! Weighs the ways to answer a query against one another.
 use crate::base::err::*;
 use crate::base::work;
-use crate::storage::index::bounds::{Iv, bounds, worded};
+use crate::storage::index::bounds::{Iv, alone, bounds, worded};
 use crate::engine::plan::candidate::{Cand, candidate, candidates};
 use crate::engine::plan::conditions::{Pred, preds};
 use crate::engine::plan::geo::not_natural;
@@ -106,13 +106,16 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
         Kind::Wild(w) if t.hinted.as_ref() == Some(&i.def.name) => Some((i, &**w)),
         _ => None,
     });
+    // what a $nin of several values implies MongoDB doesn't use a wildcard index for either
+    let mut told: Vec<M> = vec![];
     if let Some((i, _)) = wild {
         only_wild(&mut ps);
+        told = all.iter().filter(|m| !matches!(m, M::Not(m) if matches!(alone(m), Some((_, P::In(v, r))) if v.len() + r.len() > 1))).cloned().collect();
         if all.iter().any(|m| matches!(m, M::False)) {
             return nothing(i, None);
         }
     }
-    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| t.may_use(i)).flat_map(|i| candidates(i, all, &ps, w.sort)).collect();
+    let mut c: Vec<Cand> = d.ready().chain(d.by_id.as_deref().filter(|i| i.done())).filter(|i| t.may_use(i)).flat_map(|i| candidates(i, if wild.is_some() { &told } else { all }, &ps, w.sort)).collect();
     if let Some(x) = c.iter().find(|c| c.ranges.is_empty()) {
         return nothing(x.i, x.key_doc.clone());
     }

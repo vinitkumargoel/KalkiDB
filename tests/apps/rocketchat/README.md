@@ -6,6 +6,8 @@ Its source is not copied here. Measured on 30 December 2026 on 4 cores, with Kal
 
 ## Bugs found
 
+**Both are fixed since**; `tests/indexes/rightindex.py` keeps them so. The numbers are from before.
+
 Both give the right answer, but read most of a collection where MongoDB reads a few documents. [`repro/index_choice.py`](repro/index_choice.py) shows them side by side:
 
 | Query, with an index on each field | Documents read by MongoDB | By KalkiDB |

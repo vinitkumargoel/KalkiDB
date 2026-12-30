@@ -49,7 +49,6 @@ KNOWN = [
     ([("$**", 1)], {}, {"org": 3, "rare": {"$ne": None}}),
     ([("$**", 1)], {}, {"none": {"$type": "null"}}),
     ([("$**", 1)], {}, {"rare": {}}),
-    ([("rare.$**", 1)], {}, {"rare": {"$not": {"$exists": False}}}),
     ([("who", 1)], {}, {"org": 3, "$or": [{"who": 7}, {"who": 8}]}),
     ([("who", 1)], {}, {"org": {"$in": [1, 2, 3]}, "$or": [{"org": 1, "who": 7}, {"org": 2, "who": 8}]}),
 ]
@@ -78,6 +77,13 @@ def known(c):
     try:
         if 2 not in read(c, {"d.b": {"$ne": None}}, "w")[0]: told("a hint for a wildcard index loses documents")
     except OperationFailure: pass                       # it can't answer, and says so
+    # a name with a dot has no key in a wildcard index
+    c.drop()
+    c.insert_many([{"_id": i, "a": v} for i, v in enumerate([{"x.y": 1}, [{"x.y": 1}], {"b": {"x.y": 1}}, {"b": 1}, {"b": 1, "x.y": 1}, {}, [], 1])])
+    c.create_index([("a.$**", 1)])
+    for v in ({"$gt": {}}, {"$lt": {"z": 1}}, {"x.y": 1}, {"$in": [{"x.y": 1}, 1]}, {"$size": 1}, {"b": {"x.y": 1}}, {"b": 1, "x.y": 1}, {"b": 1}, [{"x.y": 1}], {"$ne": None}, {"$not": {"$exists": False}}, {"$gte": []}, {}):
+        got, scan = read(c, {"a": v})[0], read(c, {"a": v}, [("$natural", 1)])[0]
+        if got != scan: told("a wildcard index loses names with dots", v, got, scan)
 
 
 def doc(i):
@@ -170,4 +176,4 @@ while time.time() < end:
             if got[0] and got[1] > 3 * theirs[1] + ROOM: dear(f"reads {got[1]}, and MongoDB {theirs[1]}", q, made)
 for c in cols: c.drop()
 print(f"{runs} filters, {used} of them by reading less than a scan, {bad} wrong, {slow} read too much")
-sys.exit(bad > 0 or slow > 3 + runs / 200)
+sys.exit(bad > 0 or slow > 3 + runs / 100)

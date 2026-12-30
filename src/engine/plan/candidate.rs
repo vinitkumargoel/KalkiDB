@@ -1,5 +1,5 @@
 //! The ways in which one index can serve a query.
-use crate::storage::index::bounds::{Iv, Range, after, both, bounds, loose, needs};
+use crate::storage::index::bounds::{Iv, Range, after, both, bounds, loose, needs, without_arrays};
 use crate::engine::plan::conditions::{Pred, implies, wordy};
 use crate::engine::plan::geo::{geo_candidate, places};
 use crate::engine::plan::wild::wild_candidates;
@@ -145,7 +145,10 @@ impl Keys<'_, '_> {
                 if numbered && p.elem.is_some_and(|(_, at)| at == path.segs.len()) {
                     continue;
                 }
-                let Some(b) = bounds(p.p, i.def.rule) else { continue };
+                let Some(mut b) = bounds(p.p, i.def.rule) else { continue };
+                if self.arrays(n) == 0 {
+                    b = without_arrays(p.p, b);
+                }
                 if apart(p.elem) {
                     continue;
                 }
