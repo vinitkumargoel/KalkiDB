@@ -44,8 +44,6 @@ fn rows_are_found_64_at_a_time() {
         assert_eq!(simd::eq16(&c, c[9]), (0..64).fold(0, |m, i| m | bit(i, c[i] == c[9])));
         let (c, set) = (some(|r| (r % 256) as u16), std::array::from_fn(|_| (random() * 256.0) as u8));
         assert_eq!(simd::among(&c, &set), (0..64).fold(0, |m, i| m | bit(i, set[c[i] as usize / 8] >> (c[i] % 8) & 1 != 0)));
-        let h = some(|r| (r % 3) as u32 * 0x4000_0001);
-        assert_eq!(simd::eq32(&h, h[5]), (0..64).fold(0, |m, i| m | bit(i, h[i] == h[5])));
         // numbers are looked for in several times 64
         let mut found = [0; 2];
         let word = |i: usize, is: &dyn Fn(usize) -> bool| (0..64).fold(0, |m, k| m | bit(k, is(i * 64 + k)));
@@ -57,6 +55,11 @@ fn rows_are_found_64_at_a_time() {
         let (lo, hi) = (f64::from_bits(x[1]), f64::from_bits(x[2]));
         simd::real(&x, lo, hi, &mut found);
         assert_eq!(found, [0, 1].map(|i| word(i, &|k| lo <= f64::from_bits(x[k]) && f64::from_bits(x[k]) <= hi)));
+        // and hashes, one after the other
+        let h = [some(|r| (r % 3) as u32 * 0x4000_0001), some(|r| (r % 3) as u32)].concat();
+        found = [0; 2];
+        [h[5], 2].iter().for_each(|x| simd::eq32(&h, *x, &mut found));
+        assert_eq!(found, [0, 1].map(|i| word(i, &|k| h[k] == h[5] || h[k] == 2)));
     }
 }
 /// Values of every type have the places that they have when documents are sorted, or it is known that they may not.

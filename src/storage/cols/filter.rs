@@ -227,7 +227,8 @@ impl Test<'_> {
             _ => false,
         }
     }
-    /// What it says of each of so many words from `w` on, all in one zone. A range of numbers is looked for in all of them at once.
+    /// What it says of each of so many words from `w` on, all in one zone. A range of numbers and a hash are looked for in all of
+    /// them at once.
     pub(super) fn words(&self, w: usize, out: &mut [Two]) {
         let mut found = [0; BLOCK];
         let (n, tags) = match self {
@@ -238,6 +239,11 @@ impl Test<'_> {
             Test::Real(n, lo, hi, tags) => {
                 real(n, w, *lo, *hi, &mut found[..out.len()]);
                 (n, tags)
+            }
+            Test::Hashes(h, set) => {
+                let (h, found) = (&h[w * WORD..(w + out.len()) * WORD], &mut found[..out.len()]);
+                set.iter().for_each(|x| simd::eq32(h, *x, found));
+                return out.iter_mut().zip(found).for_each(|(o, may)| *o = (0, *may));
             }
             _ => return out.iter_mut().enumerate().for_each(|(i, o)| *o = self.word(w + i)),
         };
@@ -318,8 +324,9 @@ impl Test<'_> {
             }
             Test::There(n, tags) => tagged(n, at, !0, tags),
             Test::Hashes(h, set) => {
-                let h = h[at..at + WORD].try_into().unwrap();
-                (0, set.iter().fold(0, |m, x| m | simd::eq32(h, *x)))
+                let mut may = [0];
+                set.iter().for_each(|x| simd::eq32(&h[at..at + WORD], *x, &mut may));
+                (0, may[0])
             }
         }
     }
