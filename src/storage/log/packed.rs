@@ -238,10 +238,16 @@ struct Part {
 thread_local!(static ASIDE: RefCell<Aside> = RefCell::default());
 /// While this lives, what Log::rec() gives this thread may lie in memory of its own. So nothing of it may be in use afterwards.
 pub struct Alone(());
-/// For a command that reads a few documents.
-pub fn alone() -> Alone {
+/// So many blocks a command may unpack for itself: on a network thread, where each takes about 0.03 ms from all other clients, and in the
+/// pool. It must be enough for a request for 100 documents. What is unpacked before it runs out is lost when the command moves.
+const FEW: usize = 128;
+const MANY: usize = 1024;
+/// So much of their memory a thread keeps for the next command.
+const SPARE: usize = 128;
+/// For a command that reads a few documents. `pooled`: no other client waits for this thread.
+pub fn alone(pooled: bool) -> Alone {
     if ANY.load(Relaxed) {
-        ASIDE.with_borrow_mut(|a| a.left = 40);
+        ASIDE.with_borrow_mut(|a| a.left = if pooled { MANY } else { FEW });
     }
     Alone(())
 }
@@ -257,7 +263,7 @@ impl Drop for Alone {
                     p.b.fill(0xDD); // who still reads it is to be found out
                 }
                 p.b.clear();
-                if a.spare.len() < 40 {
+                if a.spare.len() < SPARE {
                     a.spare.push(p.b);
                 }
             }
@@ -291,11 +297,17 @@ impl Packs {
         let news = self.news.load(Acquire);
         ASIDE.with_borrow_mut(|s| {
             let end = from + n as usize;
-            if let Some(p) = s.parts.iter().find(|p| p.packs == me && p.news == news && p.first <= a && (a - p.first) * BLOCK as usize + end <= p.b.len()) {
+            if let Some(p) = s.parts.iter().rev().find(|p| p.packs == me && p.news == news && p.first <= a && (a - p.first) * BLOCK as usize + end <= p.b.len()) {
                 // SAFETY: just looked: it lies within. The memory stays where it is until the command is over.
                 return Some(unsafe { p.b.as_ptr().add((a - p.first) * BLOCK as usize + from) });
             }
             if s.left <= z - a || a / BLOCKS != z / BLOCKS || !self.is_packed(a / BLOCKS) {
+                return None;
+            }
+            // Another document of a block that was unpacked up to the first one: more may follow, as in a scan. So all of it is unpacked now,
+            // and for everybody if there is room.
+            let more = a == z && s.parts.iter().any(|p| p.packs == me && p.news == news && p.first == a);
+            if more && self.held.load(Relaxed) < self.most.load(Relaxed) / 8 * 7 {
                 return None;
             }
             // While there is room, and now and then later, another thread makes it one for all: what is asked for often gets there soon.
@@ -307,7 +319,7 @@ impl Packs {
             let (pack, sum) = self.files[a / BLOCKS].read().unwrap().clone()?;
             let mut b = s.spare.pop().unwrap_or_default();
             for i in a..=z {
-                let enough = if i == z { end - (z - a) * BLOCK as usize } else { usize::MAX };
+                let enough = if i == z && !more { end - (z - a) * BLOCK as usize } else { usize::MAX };
                 match pack.read_part(i % BLOCKS, sum, enough, wait, &mut b) {
                     Ok(true) if b.len() >= end.min((i - a + 1) * BLOCK as usize) => {}
                     // damage is for those to tell of who share it
@@ -362,9 +374,11 @@ pub(super) struct Packs {
     /// How often that has changed.
     news: AtomicU64,
     held: AtomicUsize,
-    /// How many there may be: `half` as a rule.
+    /// How many there may be: `half` as a rule, and more where nothing else has a use for the memory.
     most: AtomicUsize,
     half: usize,
+    /// Bytes in the data files that are not packed. The system's cache has them, so they need room beside the blocks.
+    plain: AtomicU64,
     /// Stretches of unpacked blocks next to each other, about, and how many there may be: each takes up to two mappings.
     runs: AtomicI64,
     most_runs: i64,
@@ -451,6 +465,7 @@ impl Packs {
             // the tests' data would all fit, and nothing would ever go
             most: AtomicUsize::new(half),
             half,
+            plain: AtomicU64::new(0),
             runs: AtomicI64::new(0),
             most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
@@ -588,6 +603,10 @@ impl Packs {
             self.leave(now / 2);
         }
     }
+    /// How much is in the data files that are not packed.
+    pub(super) fn note_plain(&self, bytes: u64) {
+        self.plain.store(bytes, Relaxed);
+    }
     /// Divides the memory between unpacked blocks and the compressed files in the system's cache, and tells how much of the files there
     /// is room for. If all of them fit there, they come first: to unpack a block again takes a tenth of a millisecond, and to read it from a
     /// disk with an arm a hundred times as long. With such a disk they do so too if only a part of them fits: a cached byte of them
@@ -599,12 +618,16 @@ impl Packs {
         }
         let (rest, least) = (all.saturating_sub(sys::own_memory() + all / 16), all / 16);
         let fits = files + least <= rest;
+        // Without this much left, all blocks but a few would go again: see fill(), and measure() in base/work/memory.rs.
+        let free = (files + self.plain.load(Relaxed)).max(all / 32 * 3);
+        // (other programs may be using the machine too)
+        let room = self.held.load(Relaxed) as u64 * BLOCK + work::free().saturating_sub(all / 32 * 5);
         let most = match () {
-            _ if fits => rest - files,
+            _ if fits => (rest - files).min(self.half as u64 * BLOCK).max(rest.saturating_sub(free).min(room)),
             _ if FAR.load(Relaxed) => least,
             _ => self.half as u64 * BLOCK,
         };
-        self.most.store(((most / BLOCK) as usize).clamp(16, self.half), Relaxed);
+        self.most.store(((most / BLOCK) as usize).clamp(16, self.half / 2 * 3), Relaxed);
         (files.min(rest.saturating_sub(most)), fits)
     }
     /// Reads them all if the disk is slow to bring one.

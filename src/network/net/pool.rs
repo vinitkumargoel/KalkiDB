@@ -526,6 +526,8 @@ impl Pool {
             crate::base::spare::put(std::mem::take(&mut msg));
             Outcome::Done(p.lsn)
         } else {
+            // (its reply is complete when this ends)
+            let _packs = crate::storage::log::alone(true);
             handle(srv, &mut sess, stats, &msg, true, until, &mut out)
         };
         work::since(None);
