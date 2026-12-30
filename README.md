@@ -61,6 +61,8 @@ console.log(await birds.findOne({ name: "heron" }));
 await client.close();
 ```
 
+For a busy Node.js server, take [`@kalkidb/client`](packages/client/README.md) instead of `mongodb`: it has the same methods, and one process gets about 10 times as many reads and writes done.
+
 ### Look around in the dashboard
 
 Open <http://localhost:28017>, on the machine that runs the server. The port is always 1000 above the database's.
@@ -116,7 +118,8 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
 
 - **You see the gain under load.** With a single connection, reads of one document and inserts are twice as fast as MongoDB's, and behind one
-  Node.js process the difference is small, because the driver is the bottleneck.
+  Node.js process the difference is small, because MongoDB's driver is the bottleneck. With [our own client](packages/client/README.md) reads, inserts and updates
+  are about 10 times as fast there.
 - **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
@@ -161,7 +164,7 @@ A single server passes all our tests that kill it, cut its power, fill its disk 
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
 - **Indexes must fit in memory.** After a crash, a start also reads and checks all data, so big collections then start more slowly. After a normal stop it takes milliseconds.
-- **Some big queries must fit in memory too.** Big sorts and `$group` stages go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
+- **Some big queries must fit in memory too.** Big sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
 
 If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md).
@@ -185,6 +188,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [In more situations](docs/scenarios.md): hard disks, many connections, transactions, reports, large data, crashes and more, beside MongoDB
 - [On a small server](docs/small-servers.md): 1 core and 1 GB, beside MongoDB, with the drawbacks of both
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
+- [For Node.js servers](packages/client/README.md): a client with the methods of MongoDB's driver, about 10 times as fast
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Keeping going when a server fails](docs/high-availability.md): replica sets, what each failure does, and what is left for you

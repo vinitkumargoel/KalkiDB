@@ -92,7 +92,7 @@ impl Sorter<'_> {
         // the list takes far less than the indexes do, so it must not fail either
         self.held = Mem::default();
         self.held.share();
-        runs.merge(&mut |rid, _| {
+        runs.merge(&mut |_, rid, _| {
             list.push(rid as u32);
             if list.len() % 65536 == 0 {
                 self.held.set(list.len() * 4)?;

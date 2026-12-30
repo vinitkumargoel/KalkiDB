@@ -1,6 +1,7 @@
 """Change streams, transactions, the profiler, API versions and fail points: what differed when MongoDB's own tests and the tests of
 its drivers were run against both servers."""
 import datetime
+import random
 import re
 import uuid
 from bson import Binary, Int64, SON
@@ -102,6 +103,132 @@ ROW = {"_id": 1, "a": 1, "l": [1, 2, 3], "n": {"x": 1, "z": 2}, "y": 1, "z": 1, 
 for title, u in CHANGES.items():
     for t, s in {"": {}, ", raw": {"showRawUpdateDescription": True}, ", expanded": {"showExpandedEvents": True}, ", looked up": {"fullDocument": "updateLookup"}}.items():
         stream(f"an update{t}: {title}", [upd({"_id": 1}, u)], first=[ins(ROW)], stream=s)
+# what counts as a change without changing a value, which items array filters took, and the order of the work: (document, update, filters)
+NAN = float("nan")
+TOLD = {
+    "rename order": ({"m": 1, "n": 1}, {"$unset": {"n": 1}, "$rename": {"m": "zz"}}),
+    "rename order 2": ({"m": 1, "n": {"x": 1}, "b": {"q": 1}, "c": {"r": 1}}, {"$unset": {"n.x": 1, "c.r": 1}, "$rename": {"b.q": "zz", "m": "c.a"}}),
+    "renames many": ({"a": 1, "b": 2, "c": 3, "d": 4}, {"$rename": {"a": "z.k", "b": "y", "c": "x.k", "d": "w"}}),
+    "rename nested src and set": ({"b": {"q": 1, "r": 1}, "a": {"x": 1}, "c": 1}, {"$rename": {"b.q": "z"}, "$set": {"b.r": 2, "a.x": 2, "c": 5}}),
+    "rename onto equal": ({"a": [], "b": []}, {"$rename": {"a": "b"}}),
+    "rename onto other": ({"a": 1, "b": 2}, {"$rename": {"a": "b"}}),
+    "slice keeps part": ({"l": [1]}, {"$push": {"l": {"$each": [2, 3], "$slice": 2}}}),
+    "slice keeps all": ({"l": [1]}, {"$push": {"l": {"$each": [2, 3], "$slice": 5}}}),
+    "slice drops all": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$slice": 2}}}),
+    "slice front": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$slice": -2}}}),
+    "slice -3": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$slice": -3}}}),
+    "slice nothing": ({"l": [1, 2]}, {"$push": {"l": {"$each": [], "$slice": 1}}}),
+    "position end": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$position": 2}}}),
+    "position 9": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$position": 9}}}),
+    "position -1": ({"l": [1, 1]}, {"$push": {"l": {"$each": [1], "$position": -1}}}),
+    "position 1 same": ({"l": [1, 1]}, {"$push": {"l": {"$each": [1], "$position": 1}}}),
+    "push to []": ({"l": []}, {"$push": {"l": {"$each": [3, 4]}}}),
+    "push missing": ({}, {"$push": {"l": 1}}),
+    "push missing deep": ({"a": {}}, {"$push": {"a.b.c": 1}, "$set": {"a.b.d": 2, "a.b.a": 2}}),
+    "push slice 0 missing": ({}, {"$push": {"l": {"$each": [1], "$slice": 0}}}),
+    "push each [] missing": ({}, {"$push": {"l": {"$each": []}}}),
+    "push sort appended": ({"l": [1, 2]}, {"$push": {"l": {"$each": [3], "$sort": 1}}}),
+    "push sort empty": ({"l": []}, {"$push": {"l": {"$each": [], "$sort": 1}}}),
+    "push sort empty with other": ({"l": [], "a": 1}, {"$push": {"l": {"$each": [], "$sort": 1}}, "$set": {"a": 2}}),
+    "push sort empty in a filter": ({"r": [{"u": []}, {"u": [2, 1]}, {"u": []}]}, {"$push": {"r.$[].u": {"$each": [], "$sort": 1}}}),
+    "addToSet []": ({"l": []}, {"$addToSet": {"l": 1}}),
+    "addToSet each": ({"l": [1]}, {"$addToSet": {"l": {"$each": [1, 2, 3]}}}),
+    "addToSet missing": ({}, {"$addToSet": {"l": {"$each": []}}}),
+    "unset null in list": ({"l": [None, 2]}, {"$unset": {"l.0": 1}}),
+    "unset in list": ({"l": [1, 2]}, {"$unset": {"l.1": 1}}),
+    "unset $[]": ({"l": [1, None]}, {"$unset": {"l.$[]": 1}}),
+    "unset nested one": ({"l": [{"a": 1}]}, {"$unset": {"l.$[].a": 1}}),
+    "set past the end": ({"l": [1]}, {"$set": {"l.4": 9}}),
+    "set two past the end": ({"l": [1]}, {"$set": {"l.4": 9, "l.2.x": 1, "l.2.b": 2}}),
+    "set null past": ({"l": [1]}, {"$set": {"l.3": None}}),
+    "created together": ({"a": 1}, {"$set": {"n.z": 1, "n.a.c": 2, "n.a.b": 3}}),
+    "order of paths": ({"9": 1, "10": 1, "b": 1, "a": 1, "l": [1, 2, 3]}, {"$set": {"9": 2, "10": 2, "l.2": 0, "b": 2, "a": 2, "l.0": 0, "z": 1, "y": 1}}),
+    "updates and inner order": ({"a": {"x": 1}, "b": 1, "c": {"x": 1}, "d": 1}, {"$set": {"d": 2, "c.x": 2, "c.n": 1, "b": 2, "a.x": 2}, "$unset": {"a.x2": 1}}),
+    "two filters one item each": ({"l": [{"a": 1, "b": 1}, {"a": 2, "b": 2}]}, {"$set": {"l.$[x].b": 9, "l.$[y].a": 9}}, {"x.a": 1}, {"y.a": 2}),
+    "two filters same item": ({"l": [{"a": 1, "b": 1}, {"a": 2, "b": 2}]}, {"$set": {"l.$[x].b": 9, "l.$[y].a": 9}}, {"x.a": 1}, {"y.b": 1}),
+    "matched two, one noop, $setOnInsert": ({"l": [{"a": 1}, {"a": 2}]}, {"$setOnInsert": {"l.$[].z": 9}, "$set": {"l.$[x].a": 9}}, {"x.a": 1}),
+    "nested filters outer 2": ({"n": [{"k": 1, "s": [{"v": 5, "t": "p"}]}, {"k": 1, "s": [{"v": 6, "t": "q"}]}]}, {"$set": {"n.$[e].s.$[f].v": 9}}, {"e.k": 1}, {"f.t": "p"}),
+    "nested filters outer 1 inner 2": ({"n": [{"k": 1, "s": [{"v": 5}, {"v": 9}]}, {"k": 2, "s": []}]}, {"$set": {"n.$[e].s.$[].v": 9}}, {"e.k": 1}),
+    "nested all changed": ({"n": [{"s": [{"v": 5}, {"v": 1}]}, {"s": []}]}, {"$set": {"n.$[].s.$[].v": 9}}),
+    "push in filter": ({"l": [{"u": [1]}, {"u": [2]}]}, {"$push": {"l.$[x].u": 5}}, {"x.u": 1}),
+    "filter single whole": ({"l": [1, 5]}, {"$set": {"l.$[x]": 7}}, {"x": 1}),
+    "NaN": ({"a": NAN}, {"$inc": {"a": 1}}),
+    "NaN mul nested": ({"a": {"b": NAN}}, {"$mul": {"a.b": 2}, "$set": {"a.c": 1}}),
+    "noop with other": ({"a": 1, "l": [3, 2, 1]}, {"$push": {"l": {"$each": [0], "$slice": 3}}, "$set": {"a": 1}, "$inc": {"n": 1}}),
+    "bit noop": ({"a": 1}, {"$bit": {"a": {"or": 1}}, "$set": {"b": 1}}),
+    "currentDate type": ({"a": 1}, {"$set": {"b": 1}, "$min": {"a": 1}}),
+    "pull none": ({"l": [1], "b": 1}, {"$pull": {"l": 2}, "$set": {"b": 2}}),
+    "pull": ({"l": [1, 2, 1]}, {"$pull": {"l": 1}}),
+    "pop": ({"l": [1, 2]}, {"$pop": {"l": 1}}),
+    "dotted array idx 00": ({"l": [1, 2]}, {"$set": {"l.1": 5}}),
+    "numeric field in doc": ({"o": {"1": 1}}, {"$set": {"o.1": 5, "o.2": 3}}),
+    "pipe moves _id": ({"z": 1, "a": "x" * 20}, [{"$replaceWith": {"$mergeObjects": [{"z": 1}, "$$ROOT"]}}]),
+    "pipe moves _id big": ({"z": 1, "big": big}, [{"$replaceWith": {"$mergeObjects": [{"z": 1}, "$$ROOT"]}}]),
+    "pipe drops _id big": ({"z": 1, "big": big}, [{"$unset": "_id"}]),
+    "pipe drops _id + set big": ({"z": 1, "big": big}, [{"$unset": "_id"}, {"$set": {"z": 2}}]),
+    "pipe moves _id + set big": ({"z": 1, "y": 1, "big": big}, [{"$replaceWith": {"$mergeObjects": [{"z": 1}, "$$ROOT", {"y": 5}]}}]),
+    "pipe _id to end big": ({"z": 1, "y": 1, "big": big}, [{"$replaceWith": {"$mergeObjects": [{"z": 1, "y": 1, "big": big}, "$$ROOT"]}}]),
+    "pipe drops _id small": ({"z": 1}, [{"$unset": "_id"}]),
+    "pipe drops _id 20": ({"z": "x" * 20}, [{"$unset": "_id"}]),
+    "pipe moves _id 60": ({"z": 1, "a": "x" * 60}, [{"$replaceWith": {"$mergeObjects": [{"z": 1}, "$$ROOT"]}}]),
+    "pipe same": ({"z": 1}, [{"$set": {"z": 1}}]),
+    "pipe reorder": ({"z": 1, "y": 2, "big": big}, [{"$replaceWith": {"$mergeObjects": [{"_id": "$_id", "y": 2}, "$$ROOT"]}}]),
+}
+
+
+def told(docs, updates):
+    """Updates of documents by their _id, given as (_id, update, array filters)."""
+    return [upd({"_id": i}, u, **({"arrayFilters": list(f)} if f else {})) for i, u, *f in updates], [ins(*docs)]
+
+
+deeds, first = told([{"_id": n, **d} for n, (d, *_) in TOLD.items()], [(n, u, *f) for n, (d, u, *f) in TOLD.items()])
+for i in range(0, len(deeds), 12):
+    stream(f"what operators and pipelines did: {', '.join(list(TOLD)[i:i + 12])}", deeds[i:i + 12], first=first)
+for t, diff in {"without the _id": {"d": {"_id": False, "a": False}}, "with the _id at the end": {"i": {"_id": 1}}, "with another _id": {"u": {"_id": 2}}, "with another _id and more": {"u": {"a": 5}, "i": {"_id": 2}}}.items():
+    other("applyOps", f"a difference {t}", ins({"_id": 1, "a": 1, "b": 2}), adm({"applyOps": [{"op": "u", "ns": "@db.c", "o2": {"_id": 1}, "o": {"$v": 2, "diff": diff}}]}), {"find": "c"}, fails="maybe")
+    other("applyOps", f"a difference {t}, for a document that isn't there", {"create": "c"}, adm({"applyOps": [{"op": "u", "ns": "@db.c", "b": True, "o2": {"_id": 1}, "o": {"$v": 2, "diff": diff}}]}), {"find": "c", "projection": {"a": 1}}, fails="maybe")
+
+
+def by_chance(seed):
+    """Documents with lists in lists, and updates of them with several operators at once."""
+    r = random.Random(seed)
+    word, few = lambda: r.choice("pqr"), lambda f, n: [f() for _ in range(r.randint(0, n))]
+    item = lambda: r.choice([None, r.randint(0, 3)]) if r.random() < .1 else {"k": word(), "n": r.choice([0, 1, 2, 3, NAN]), "u": few(word, 3), "s": few(lambda: {"v": r.randint(0, 3)}, 3)}
+    doc = lambda i: {"_id": i, "a": r.randint(0, 3), "o": {"x": 1, "y": {"z": word()}}, "l": few(item, 4), "w": few(word, 4), "m": few(lambda: r.randint(0, 4), 4)}
+    paths = {"n": ["a", "o.x", "o.new", "b.c", "l.0.n", "l.2.n", "l.$[].n", "l.$[e].n", "l.$[e].s.$[].v", "l.$[e].s.$[f].v", "m.$[g]", "m.1", "l.$[].new"], "w": ["w", "l.$[].u", "l.$[e].u", "l.1.u", "new.w"], "m": ["m", "o.list"]}
+    paths["any"] = paths["n"] + paths["w"] + ["o.y", "o.y.z", "l.$[e]", "l", "o", "m.6"]
+
+    def push(what):
+        o = {"$each": few(what, 3)}
+        for k, v in {"$slice": r.randint(-3, 3), "$position": r.randint(-2, 5), "$sort": r.choice([1, -1])}.items():
+            if r.random() < .3:
+                o[k] = v
+        return o
+    num = lambda: r.choice([0, 1, 1, 2, 3, NAN])
+    OPS = {"$set": lambda: (r.choice(paths["any"]), r.choice([num, word, item])()), "$unset": lambda: (r.choice(paths["any"]), 1), "$inc": lambda: (r.choice(paths["n"]), num()), "$mul": lambda: (r.choice(paths["n"]), num()), "$min": lambda: (r.choice(paths["n"]), num()), "$max": lambda: (r.choice(paths["n"]), num()),
+           "$push": lambda: r.choice([lambda: (r.choice(paths["w"]), push(word)), lambda: (r.choice(paths["m"]), push(num)), lambda: ("l", push(item))])(), "$addToSet": lambda: (r.choice(paths["w"]), {"$each": few(word, 3)}), "$pull": lambda: r.choice([lambda: (r.choice(paths["w"]), word()), lambda: ("l", {"k": word()}), lambda: ("l.$[].s", {"v": num()})])(),
+           "$pop": lambda: (r.choice(paths["w"] + ["m", "l"]), r.choice([1, -1])), "$rename": lambda: (r.choice(["a", "o.x", "o.y", "w", "b", "m"]), r.choice(["a", "b.d", "o.k", "w", "z", "c"])), "$setOnInsert": lambda: (r.choice(paths["any"]), 1)}
+    STAGES = [{"$unset": ["a", "o.x"]}, {"$unset": "_id"}, {"$set": {"l.n": 1}}, {"$set": {"w": {"$concatArrays": [{"$ifNull": ["$w", []]}, ["p"]]}}}, {"$set": {"o": {"$mergeObjects": [{"x": 5}, "$o"]}}}, {"$replaceWith": {"$mergeObjects": [{"a": 7}, "$$ROOT"]}}, {"$replaceWith": {"$mergeObjects": ["$$ROOT", {"a": 1, "b": "$o"}]}}, {"$project": {"l": 0}}]
+    FILTERS = {"$[e]": lambda: r.choice([{"e.k": word()}, {"e.n": {"$gte": r.randint(0, 3)}}]), "$[f]": lambda: {"f.v": {"$lt": r.randint(0, 4)}}, "$[g]": lambda: {"g": {"$gt": r.randint(0, 4)}}}
+    deeds = []
+    while len(deeds) < 60:
+        if r.random() < .15:
+            u = r.sample(STAGES, r.randint(1, 2))
+        else:
+            u = {}
+            for op in r.sample(list(OPS), r.choice([1, 1, 2, 3])):
+                u[op] = dict(OPS[op]() for _ in range(r.randint(1, 2)))
+        f = [v() for k, v in FILTERS.items() if k in str(u)]
+        deeds.append(upd({"_id": r.randrange(8)}, u, **({"arrayFilters": f} if f else {})))
+        if r.random() < .2:
+            deeds.append(upd({"_id": (d := doc(r.randrange(8)))["_id"]}, d))
+    return deeds, [ins(*map(doc, range(8)))]
+
+
+for seed in range(30):
+    deeds, first = by_chance(seed)
+    stream(f"what updates did, by chance {seed}", deeds, first=first)
+
 stream("images before and after", [upd({"_id": 1}, {"$set": {"a": 5}}, {"b": 1}), {"delete": "c", "deletes": [{"q": {}, "limit": 0}]}], first=[{"collMod": "c", "changeStreamPreAndPostImages": {"enabled": True}}, ins(ROW)], stream={"fullDocument": "required", "fullDocumentBeforeChange": "required"})
 stream("images that nobody kept", [upd({"_id": 1}, {"$set": {"a": 5}})], first=[ins(ROW)], stream={"fullDocumentBeforeChange": "required"})
 stream("images if there are any", [upd({"_id": 1}, {"$set": {"a": 5}})], first=[ins(ROW)], stream={"fullDocument": "whenAvailable", "fullDocumentBeforeChange": "whenAvailable"})

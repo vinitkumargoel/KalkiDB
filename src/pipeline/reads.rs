@@ -1,12 +1,12 @@
 //! What a pipeline reads of the documents it is given, and whether their order matters to it.
 use crate::base::err::*;
 use crate::language::{acc::AccDef, expr::Ex, query::M};
-use crate::pipeline::{groups::Key, pipe::most, stage::Stage, stages::{sample::Sample, unwind::Unwind, window::Window}};
+use crate::pipeline::{groups::Key, pipe::most, stage::Stage, stages::unwind::Unwind};
 
 /// Does a $sort take the documents straight from the collection? It may write what it has to disk, with no lock held.
 pub(super) fn sorts(stages: &[Stage]) -> bool {
     // stages that take everything before they give anything give it when no lock is held any more
-    let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_)) || s.step::<Window>().is_some() || s.step::<Sample>().is_some();
+    let takes = |s: &Stage| matches!(s, Stage::Sort(_) | Stage::Group(..) | Stage::Count(_)) || matches!(s, Stage::Step(s) if s.spills());
     stages.iter().position(takes).is_some_and(|i| matches!(stages[i], Stage::Sort(_)) && !(1..10_000).contains(&most(&stages[i + 1..])))
 }
 /// Fields the pipeline reads from the documents it is given; None when it may need them whole. With `unwind` it looks past

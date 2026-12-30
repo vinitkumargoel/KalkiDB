@@ -1143,6 +1143,78 @@
      "kalkidb_times_better_than": {"mongodb": 49.8, "kalkidb_before": 0.833}
     }
    ]
+  },
+  {
+   "id": "nodejs",
+   "title": "From one Node.js 22 process, 64 requests at a time",
+   "source": "docs/benchmarks.md",
+   "note": "Measured on 30 December 2026 on one machine, in turns, 200,000 documents, a plain build with default settings. kalkidb is with packages/client, all others are with MongoDB's driver 8.0.0. kalkidb_before is commit 8df713e4.",
+   "rows": [
+    {
+     "id": "nodejs.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 177500, "mongodb": 16500, "kalkidb_mongodbs_driver": 19300, "kalkidb_before_mongodbs_driver": 16100},
+     "kalkidb_times_better_than": {"mongodb": 10.8}
+    },
+    {
+     "id": "nodejs.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 230600, "mongodb": 21900, "kalkidb_mongodbs_driver": 32000, "kalkidb_before_mongodbs_driver": 21500},
+     "kalkidb_times_better_than": {"mongodb": 10.5}
+    },
+    {
+     "id": "nodejs.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 227300, "mongodb": 22600, "kalkidb_mongodbs_driver": 31000, "kalkidb_before_mongodbs_driver": 22800},
+     "kalkidb_times_better_than": {"mongodb": 10.1}
+    },
+    {
+     "id": "nodejs.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 184900, "mongodb": 16000, "kalkidb_mongodbs_driver": 20000, "kalkidb_before_mongodbs_driver": 16500},
+     "kalkidb_times_better_than": {"mongodb": 11.6}
+    },
+    {
+     "id": "nodejs.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 21800, "mongodb": 5700, "kalkidb_mongodbs_driver": 5700, "kalkidb_before_mongodbs_driver": 5600},
+     "kalkidb_times_better_than": {"mongodb": 3.82}
+    },
+    {
+     "id": "nodejs.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 27200, "mongodb": 12000, "kalkidb_mongodbs_driver": 17200, "kalkidb_before_mongodbs_driver": 16600},
+     "kalkidb_times_better_than": {"mongodb": 2.27}
+    },
+    {
+     "id": "nodejs.insert-two-processes",
+     "label": "Insert, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 430000, "mongodb": 56300, "kalkidb_mongodbs_driver": 55500, "kalkidb_before_mongodbs_driver": 43600},
+     "kalkidb_times_better_than": {"mongodb": 7.64}
+    },
+    {
+     "id": "nodejs.web-server",
+     "label": "Web server on one core, a read for each page",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 36900, "mongodb": 9100, "kalkidb_mongodbs_driver": 9800, "kalkidb_before_mongodbs_driver": 9300},
+     "kalkidb_times_better_than": {"mongodb": 4.05}
+    }
+   ]
   }
  ],
  "scenarios_note": "MongoDB 9.0.9 and KalkiDB 21a66c9, or 9625c25 in the rows that say so. Both were measured on 29 December 2026 on the same machine, in turns. Rows with before_the_fixes were measured again after the fixes of that day, mostly in one quick round; that field has the first figures of both. Each scenario had a machine of its own, so compare within a row only.",
