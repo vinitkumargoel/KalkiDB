@@ -39,7 +39,7 @@ class Raw:
         return self.last
 
     def pieces(self, content, size, signed, trailers):
-        o = b""
+        o = bytearray()
         for i in [*range(0, len(content), size), None]:
             p = b"" if i is None else content[i : i + size]
             s = ";chunk-signature=" + self.sign("PAYLOAD", f"{EMPTY}\n{hashlib.sha256(p).hexdigest()}") if signed else ""
@@ -48,7 +48,7 @@ class Raw:
         if signed and trailers:
             text = "".join(f"{k}:{v}\n" for k, v in trailers.items())
             o += f"x-amz-trailer-signature:{self.sign('TRAILER', hashlib.sha256(text.encode()).hexdigest())}\r\n".encode()
-        return o + b"\r\n"
+        return bytes(o) + b"\r\n"
 
     def send(self, path, headers, body, method="PUT", chunks=0):
         """Gives the status and the code of the refusal. `chunks`: in HTTP's own chunks of this size."""
