@@ -1,4 +1,5 @@
 mod clean;
+mod mend;
 mod open;
 
 use super::volume::PIECE;
@@ -26,10 +27,10 @@ pub(super) fn put(b: &Arc<Blobs>, content: &[u8]) -> Id {
     assert_eq!(n, content.len() as u64);
     id
 }
-pub(super) fn all(b: &Blobs, id: &Id) -> Vec<u8> {
+pub(super) fn all(b: &Arc<Blobs>, id: &Id) -> Vec<u8> {
     part(b, id, 0, b.len(id).unwrap())
 }
-fn part(b: &Blobs, id: &Id, from: u64, to: u64) -> Vec<u8> {
+fn part(b: &Arc<Blobs>, id: &Id, from: u64, to: u64) -> Vec<u8> {
     let mut o = vec![];
     b.read(id, from, to).unwrap().read_to_end(&mut o).unwrap();
     o
