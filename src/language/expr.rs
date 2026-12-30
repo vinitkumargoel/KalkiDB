@@ -515,7 +515,7 @@ impl Ex {
             let at = o.begin_el(STR, key);
             if f.write(w, c, o)? {
                 end_text(at, o);
-                return work::room(o.len());
+                return work::large(o.len());
             }
             o.truncate(head);
             o.raw(NULL, key, &[]);
@@ -523,7 +523,7 @@ impl Ex {
         }
         let v = self.eval(c)?;
         if v.t != MISSING {
-            work::room(o.len() + v.b.len())?;
+            work::large(o.len() + v.b.len())?;
             o.raw(v.t, key, &v.b);
         }
         Ok(())

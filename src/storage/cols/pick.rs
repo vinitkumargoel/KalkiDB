@@ -37,6 +37,9 @@ impl<'a> Pick<'a> {
     pub fn rows(&self) -> usize {
         self.s.rows
     }
+    pub fn doc(&self, rid: u32) -> Option<&'a [u8]> {
+        self.d.doc(self.log, rid)
+    }
     /// Where a record is.
     pub fn off(&self, rid: u32) -> Option<u64> {
         self.d.version(rid)

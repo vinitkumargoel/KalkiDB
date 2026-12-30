@@ -156,6 +156,23 @@ impl Sum {
             self.kind = I64;
         }
     }
+    /// Adds `coef` * 10^`exp`, which is what `n` decimals add up to whose least exponent is `exp`. It gives what adding them one by one does,
+    /// as no digit is lost on the way. False: that is not sure, and nothing has happened. No partial sum may be over 2^62 in units of the
+    /// least of them.
+    pub fn join_decs(&mut self, coef: i64, exp: i32, n: u64) -> bool {
+        const DIGITS: u32 = 33;
+        let had = self.dec.as_deref().copied().unwrap_or(Dec::int(0));
+        let Dec::Num { coef: c, exp: e, .. } = had else { return false };
+        let up = (e - exp).max(0) as u32;
+        let fits = exp - e <= 0 || exp - e < DIGITS as i32 - 19;
+        if !fits || up > DIGITS || c >= 10u128.pow(DIGITS - up) {
+            return false;
+        }
+        self.dec = Some(Box::new(had.add(Dec::Num { neg: coef < 0, coef: coef.unsigned_abs() as u128, exp })));
+        self.kind = DEC;
+        self.n += n;
+        true
+    }
     /// Memory next to the value itself.
     pub fn held(&self) -> usize {
         self.dec.is_some() as usize * std::mem::size_of::<Dec>()
@@ -373,6 +390,29 @@ mod tests {
         let v = sum(&[V::i64(1 << 62), V::i32(1), V::i64(-(1 << 62))]);
         assert_eq!((v.t, v.el().as_i64()), (I64, Some(1)));
         assert_eq!(sum(&[V::i64(i64::MAX), V::i32(1)]).t, DOUBLE);
+    }
+    #[test]
+    fn decimals_add_up_the_same_in_parts() {
+        let texts = ["0", "-0", "0E+5", "0E-7", "1.5", "1.50", "-1.500", "2E+3", "-7.25", "1E-9", "99999.99"];
+        let starts = ["0", "12.345", "9999999999999999999999999999999999", "1E+30", "1E-40", "NaN", "Infinity"];
+        for round in 0..2000usize {
+            let l: Vec<Dec> = (0..round % 9 + 1).map(|i| Dec::parse(texts[(round * 13 + i * i * 7 + round / 11) % texts.len()]).unwrap()).collect();
+            let mut one = Sum::ZERO;
+            if round % 3 > 0 {
+                one.add(&V::dec(Dec::parse(starts[round / 3 % starts.len()]).unwrap()).el());
+            }
+            let mut all = one.clone();
+            l.iter().for_each(|d| _ = one.add(&V::dec(*d).el()));
+            let parts = l.iter().map(|d| if let Dec::Num { neg, coef, exp } = *d { (if neg { -(coef as i64) } else { coef as i64 }, exp) } else { (0, 0) });
+            let parts: Vec<(i64, i32)> = parts.collect();
+            let exp = parts.iter().map(|p| p.1).min().unwrap();
+            let sum = parts.iter().map(|p| p.0 * 10i64.pow((p.1 - exp) as u32)).sum();
+            if all.join_decs(sum, exp, l.len() as u64) {
+                assert_eq!((all.total().b, all.n), (one.total().b, one.n), "{l:?}");
+            } else {
+                assert!(round % 3 > 0, "{l:?}");
+            }
+        }
     }
     #[test]
     fn what_leaves_a_sum_leaves_no_trace() {

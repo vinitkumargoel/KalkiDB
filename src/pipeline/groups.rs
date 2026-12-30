@@ -287,7 +287,7 @@ impl Groups {
         let Some(runs) = self.runs else { return Ok(()) };
         mem.set(0)?;
         let (mut g, mut last) = (Groups::new(), 0);
-        runs.merge(&mut |_, item| {
+        runs.merge(&mut |_, _, item| {
             let mut r = Unpack(item);
             let id = r.value();
             let hash = id.el().hash();

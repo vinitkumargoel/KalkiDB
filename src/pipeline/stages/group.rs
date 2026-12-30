@@ -63,7 +63,7 @@ pub(in crate::pipeline) fn give(accs: &[AccDef], groups: Groups, buf: &mut Vec<u
             for (a, s) in accs.iter().zip(&mut g.st) {
                 let v = a.finish(s)?;
                 buf.raw(v.t, a.name.as_bytes(), &v.b);
-                work::room(buf.len())?;
+                work::large(buf.len())?;
             }
             buf.end(d);
             made(buf)?;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Sorts and groups that do not fit in memory. Sorts must answer what Python's sort does, groups what they answer without the
-disk, to the last digit, and nothing may stay behind on disk.
+"""Sorts, groups and other stages that do not fit in memory. Sorts must answer what Python's sort does, the others what they answer
+without the disk, to the last digit, and nothing may stay behind on disk.
 usage: spill.py <server binary> <free port> [seed]    Build the server with --features tiny-segments: 1 MB is much for a sort then."""
 import os, random, sys
 import bson
@@ -47,9 +47,41 @@ def groups(rounds):
     # few of many groups are asked for, and a cursor reads the rest a few at a time
     assert len(list(c.t.g.aggregate([{"$group": {"_id": "$_id", "p": {"$push": "$p"}}}, {"$limit": 15000}], batchSize=1000))) == 15000, "$limit"
     c.t.command("profile", 0); assert seen["on disk"] > len(ACCS) and seen["refused"] < rounds, seen; return seen
+def used_disk(coll): return bool(c.t["system.profile"].find_one({"op": "command", "command.aggregate": coll}, sort=[("$natural", -1)]).get("usedDisk"))
+FUNCTIONS = [{"$sum": "$x", "window": {"documents": ["unbounded", "current"]}}, {"$avg": "$n", "window": {"documents": [-3, 5]}}, {"$push": "$n", "window": {"documents": [-2, 1]}}, {"$sum": "$n", "window": {"range": [-40, 25]}}, {"$min": "$x", "window": {"range": [-200, "current"]}}, {"$max": "$n"}, {"$count": {}},
+             {"$first": "$p", "window": {"documents": [-2, 2]}}, {"$last": "$_id"}, {"$shift": {"output": "$x", "by": -1}}, {"$shift": {"output": "$n", "by": 700, "default": "none"}}, {"$documentNumber": {}}, {"$rank": {}}, {"$denseRank": {}}, {"$locf": "$v"}, {"$linearFill": "$h"}, {"$expMovingAvg": {"input": "$n", "N": 5}},
+             {"$expMovingAvg": {"input": "$d", "alpha": 0.3}}, {"$derivative": {"input": "$x", }, "window": {"documents": [-1, 0]}}, {"$integral": {"input": "$n"}, "window": {"range": [-90, 0]}}, {"$addToSet": "$q", "window": {"documents": [-9, 0]}}, {"$topN": {"n": 2, "output": "$_id", "sortBy": {"x": 1}}, "window": {"documents": [-9, 9]}}, {"$sum": {"$meta": "textScore"}, "window": {"documents": [-1, 0]}}]
+def holding(rounds):
+    """Stages that hold all documents: with the disk and without, and $sample as it must be."""
+    n, order = 16000, list(range(16000)); R.shuffle(order)
+    c.t.w.insert_many([{"_id": i, "o": i * 3 + (i % 2), "d": bson.Decimal128("0.5") if i % 5 == 0 else i, "h": i if i % 7 == 0 else None, "q": i % 4, "t": R.choice(["one", "one two", "one one two"]), **{k: v for k, v in grouped(i).items() if k in ("v", "n", "x", "p", "k") and not (k == "k" and isinstance(v, list))}} for i in order]); c.t.w.create_index([("t", "text")]); c.t.command("profile", 2)
+    first = {"$match": {"$text": {"$search": "one"}}}; parts = [None, "$k", {"$mod": ["$_id", 3]}, {"$mod": ["$_id", 4000]}, "$_id", "$nothing", "all", {"a": "$q"}]
+    seen = {"windows": 0, "on disk": 0, "buckets": 0}
+    def same(p):
+        def run(disk):
+            try: return [bytes(d.raw) for d in c.t.get_collection("w", codec_options=raw.codec_options).aggregate(p, allowDiskUse=disk)]
+            except OperationFailure as e: return e.code, e.details["errmsg"]
+        a = run(True); disk = used_disk("w"); b = run(False); assert not used_disk("w") and a == b, (p, "with and without the disk", next(((x, y) for x, y in zip(a, b) if x != y), (len(a), len(b)))); seen["on disk"] += disk; return a, disk
+    jobs = [(f, k) for f in FUNCTIONS for k in (None, {"$mod": ["$_id", 90]})] + [(None, None)] * rounds
+    for f, k in jobs:
+        fs = [f] if f else R.sample(FUNCTIONS, R.randrange(1, 4)); k = k if f else R.choice(parts)
+        p = [first, {"$setWindowFields": {**({"partitionBy": k} if k is not None else {}), "sortBy": {"o": 1 if any("range" in str(x) or "Fill" in str(x) for x in fs) else R.choice([1, -1])}, "output": {f"f{i}": x for i, x in enumerate(fs)}}}]
+        if R.random() < .2: p.append({"$limit": R.randrange(1, 9000)})
+        a, disk = same(p); assert disk or isinstance(a, tuple), ("not on disk", p, str(a)[:300]); seen["windows"] += not isinstance(a, tuple)
+    for k in (None, "$q", {"$mod": ["$_id", 50]}): same([{"$fill": {**({"partitionBy": {"k": k}} if k else {}), "sortBy": {"o": 1}, "output": {"h": {"method": "linear"}, "v": {"method": "locf"}, "k": {"value": 0}}}}])
+    # (of equal values of two types, 1 and 1.0, either one can be the end of a bucket, so there are none here)
+    for _ in range(rounds):
+        by, more = R.choice([("$p", {}), ("$n", {}), ("$nothing", {}), ("$x", {}), ("$n", {"granularity": R.choice(["R5", "1-2-5", "POWERSOF2"])}), ({"$mod": ["$n", 3]}, {})]); out = R.choice([None, {"c": {"$sum": 1}, "s": {"$sum": "$x"}, "l": {"$last": "$p"}}, {"w": {"$push": "$$ROOT"}}, {"m": {"$max": {"$meta": "textScore"}}, "i": {"$push": "$_id"}}])
+        a, _ = same([first, {"$bucketAuto": {"groupBy": by, "buckets": R.choice([1, 3, 20, 3000]), **({"output": out} if out else {}), **more}}]); seen["buckets"] += not isinstance(a, tuple)
+    # a lock is held while the stage takes the documents straight from the collection, and none behind an $unwind
+    for before in ([], [{"$unwind": {"path": "$p", "preserveNullAndEmptyArrays": True}}]):
+        for size in (1, 9000, n, 3 * n):
+            for disk in (True, False): d = [x["_id"] for x in c.t.w.aggregate([*before, {"$sample": {"size": size}}], allowDiskUse=disk)]; assert len(set(d)) == len(d) == min(n, size) and (size < 9 or d != sorted(d)), ("$sample", size, len(d))
+    assert len(list(c.t.w.aggregate([{"$unwind": "$p"}, {"$sample": {"size": n}}]))) == n and used_disk("w"), "$sample on disk"
+    c.t.command("profile", 0); return seen
 c = s.client(); raw = c.t.get_collection("g", codec_options=bson.codec_options.CodecOptions(document_class=bson.raw_bson.RawBSONDocument))
 try:
-    seen = groups(120)
+    held_too = holding(60); seen = groups(120)
     # keys repeat, so that the order of equal ones shows, and a few documents are larger than the buffer of a run
     docs = [{"_id": i, "k": R.randrange(9000), "s": "x" * R.choice([0, 5, 60, R.randrange(900)]), "a": [1, 2]} for i in range(60000)]
     for i in R.sample(range(len(docs)), 12): docs[i]["s"] = "y" * 700_000
@@ -79,5 +111,5 @@ try:
     assert not files() and not held(), (files(), held())
     c.close(); s.kill(); s.start(); c = s.client(); assert not files() and c.t.c.count_documents({}) == 60000
     s.finish()
-    print(f"spill: OK, {n} sorts with limits, groups {seen}, seed {seed}")
+    print(f"spill: OK, {n} sorts with limits, groups {seen}, others {held_too}, seed {seed}")
 except BaseException: print("seed", seed, s.log()[-800:]); raise
