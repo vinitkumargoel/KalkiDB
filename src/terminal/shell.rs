@@ -174,7 +174,7 @@ fn start(args: Vec<String>) -> i32 {
         return lines(&mut e);
     }
     if talks {
-        put_text(&format!("kalkidb shell {}, connected to {shown}\nType help for what there is, and exit to leave.\n", env!("KALKIDB_VERSION")));
+        put_text(&format!("kalkidb shell {}, connected to {shown}\nType help for what there is, and exit to leave.\n", env!("CARGO_PKG_VERSION")));
         // what the server warned about when it started, for those who may see it
         let warned = "(() => { try { return db.adminCommand({ getLog: 'startupWarnings' }).log.map(l => { try { return JSON.parse(l).msg } catch { return l } }).join('\\n') } catch { return '' } })()";
         if let Out::Done(Some(w)) = e.run(warned, Form::Shell, None)

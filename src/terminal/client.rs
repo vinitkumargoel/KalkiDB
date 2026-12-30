@@ -453,7 +453,7 @@ impl Client {
                             "driver",
                             &doc(|o| {
                                 o.str("name", "kalkidb");
-                                o.str("version", env!("KALKIDB_VERSION"));
+                                o.str("version", env!("CARGO_PKG_VERSION"));
                             }),
                         );
                         o.doc("os", &doc(|o| o.str("type", std::env::consts::OS)));

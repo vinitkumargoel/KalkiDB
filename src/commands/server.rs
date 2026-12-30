@@ -39,7 +39,7 @@ pub const COMMANDS: &[Command] = &[
     row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
 ];
 /// What stands where MongoDB has the commit it was built from.
-pub const BUILD: &str = concat!("kalkidb-", env!("KALKIDB_VERSION"));
+pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
 /// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
 const TABLE: &str = include_str!("commands.txt");
 

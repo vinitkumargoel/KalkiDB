@@ -36,9 +36,6 @@ fn main() {
     }
     add(std::env::var("TARGET").unwrap().as_bytes());
     println!("cargo:rustc-env=KALKIDB_SOURCE={h}");
-    // releases are named 0.171, and Cargo wants three numbers
-    let version = std::env::var("CARGO_PKG_VERSION").unwrap();
-    println!("cargo:rustc-env=KALKIDB_VERSION={}", version.strip_suffix(".0").unwrap_or(&version));
     // for --version. The scripts that make packages and images name the commit; nothing else does, as each commit would build all anew
     println!("cargo:rerun-if-env-changed=KALKIDB_COMMIT");
     let commit = std::env::var("KALKIDB_COMMIT").ok().filter(|c| !c.is_empty());

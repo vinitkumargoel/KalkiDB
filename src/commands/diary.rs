@@ -265,7 +265,7 @@ pub fn start(dir: &Path, megabytes: Option<u64>, options: &[u8]) -> io::Result<u
     sys::private_dirs(dir)?;
     let all = megabytes.map_or_else(|| sys::disk(dir).map_or(SIZE, |d| (d.0 / 50).clamp(10 << 20, SIZE)), |m| m << 20);
     let about = doc(|o| {
-        o.str("version", env!("KALKIDB_VERSION"));
+        o.str("version", env!("CARGO_PKG_VERSION"));
         o.str("source", env!("KALKIDB_SOURCE"));
         o.i64("pid", std::process::id() as i64);
         o.date("started", now_ms());
@@ -807,7 +807,7 @@ pub fn tool(what: &str, msg: &str) {
     if p.metadata().is_ok_and(|m| m.len() > 1 << 20) {
         _ = std::fs::remove_file(&p);
     }
-    let attr = doc(|o| o.str("version", env!("KALKIDB_VERSION")));
+    let attr = doc(|o| o.str("version", env!("CARGO_PKG_VERSION")));
     // a home that can't be written to is no reason to say more than the user has been told
     _ = sys::private_to_append(&p).and_then(|mut f| f.write_all(line_of('E', "TOOL", 0, what, &msg, &attr).as_bytes()));
 }

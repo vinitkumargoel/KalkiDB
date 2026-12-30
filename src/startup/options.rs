@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 /// The program and what it was built from: a commit, or without one a number for the source, which is the same for the same source.
-pub const NAME: &str = concat!("kalkidb ", env!("KALKIDB_VERSION"), " (", env!("KALKIDB_BUILD"), ")");
+pub const NAME: &str = concat!("kalkidb ", env!("CARGO_PKG_VERSION"), " (", env!("KALKIDB_BUILD"), ")");
 const USAGE: &str = "kalkidb: a small, fast database that speaks MongoDB's protocol
 
   kalkidb shell [<address>]     type commands to a server, as in mongosh (docs/shell.md); kalkidb shell --help says more

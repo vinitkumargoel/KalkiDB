@@ -143,7 +143,7 @@ impl Ask<'_> {
             if srv.auth && self.user.is_none() {
                 return;
             }
-            o.str("version", env!("KALKIDB_VERSION"));
+            o.str("version", env!("CARGO_PKG_VERSION"));
             o.i32("port", srv.port as i32);
             o.bool("tls", srv.tls.is_some());
             if let Some(at) = self.board.others.agents {

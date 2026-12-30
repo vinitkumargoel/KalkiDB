@@ -12,8 +12,6 @@ cd "$(dirname "$0")/.."
 commit=${KALKIDB_COMMIT:-$(git rev-parse --short=10 HEAD)}
 when=$(git log -1 --format=%ct 2>/dev/null || date +%s)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-# as the program itself says it: 0.171, not 0.171.0
-version=${version%.0}
 out=$PWD/target/packages
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
