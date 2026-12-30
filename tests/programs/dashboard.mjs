@@ -1326,7 +1326,7 @@ const tests = {
     await p.click("dd:has-text('3 files in 3 buckets') [data-act=storage]");
     await p.waitForSelector("#storetiles");
     await p.click("[data-act=hurtfile]");
-    await p.waitForFunction(() => document.querySelector("[name=find]")?.value === "heron.png");
+    await p.waitForFunction(() => document.querySelector(".find [name=text]")?.value === "heron.png");
     same(await names(p), ["heron.png"]);
     await tab("Overview");
     await p.click("tr[data-arg=invoices]");
@@ -1362,7 +1362,7 @@ const tests = {
       await q.fill("[name=user]", user); await q.fill("[name=pwd]", "a long password"); await q.click("form button.main");
       await q.waitForSelector("main .head h1");
       await q.screen("files");
-      if (sees) { await show(q); await q.waitForSelector("#storestate:has-text('All is well')") } else await q.waitForSelector("text=Your user may not do this with files");
+      if (sees) { await show(q); await q.waitForSelector("#storestate:has-text('All is well')") } else await q.waitForSelector("text=Your user may not see files");
       same(await q.evaluate(() => own("storage", { do: "health" }).then(() => true, () => false)), sees);
       await ended(q);
     }

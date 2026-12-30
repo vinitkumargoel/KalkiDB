@@ -5,7 +5,7 @@
 
 /** What the tab shows. `from` holds after which upload each page begins; `now` is the server's time when it looked for uploads. */
 const BS = { bucket: "", settings: {}, writes: false, tells: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0 };
-const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. Changing them takes the role root or readWriteAnyDatabase.", 0) : e });
+const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. " + WHO_GIVES, 0) : e });
 const askTells = (what, more = {}) => cmd("admin", { manageFileEvents: what, bucket: F.bucket, ...more });
 const bsKnows = k => k in BS.settings, bsIs = k => BS.settings[k]?.is;
 /** A text from outside, safe to show. */
