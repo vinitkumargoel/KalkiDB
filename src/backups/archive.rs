@@ -6,8 +6,10 @@
 //!   key                        shows whether a key is the right one
 //!   files/<ab>/<name>          data files, named by what is in them, so one that has not changed since the last backup is there once
 //!   volumes/...                content of stored files. volumes.rs says how, and what else it keeps under lines/
+//!   blobs/...                  which blobs the volumes hold, for a member that takes over (volumes/index.rs)
 //!   lines/<line>/about         one history of a database. A server goes on with the line that holds its own past, or begins another
-//!   lines/<line>/writer        which member writes to it, and up to when everything is there
+//!   lines/<line>/writer        which member writes to it, up to when everything is there, and if some content of stored files is not there
+//!                              yet: the change up to which it is
 //!   lines/<line>/full/<when>-<optime>.<term>     a full backup: the names of its files
 //!   lines/<line>/changes/<day>/<from>-<to>       all records of the log between two optimes, in whole groups
 //!
@@ -18,6 +20,7 @@ use crate::backups::files::belongs;
 use crate::backups::moment::second_of;
 use crate::backups::vault::{self, Key, Vault};
 use crate::base::clock::now_ms;
+use crate::replication::member::get_stamp;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::collections::VecDeque;
@@ -28,6 +31,8 @@ use std::sync::Arc;
 
 /// The newest form of an archive that this program knows.
 const FORMAT: i64 = 1;
+/// The field for it in the document of the writer.
+pub(super) const WHOLE: &str = "filesUpTo";
 
 /// Reads a number as names have it: the optime and the term.
 pub(super) fn read_place(s: &str) -> Option<Stamp> {
@@ -113,6 +118,10 @@ impl Piece {
 /// Says which member writes to a line.
 pub(super) fn writer_of(line: &str) -> String {
     format!("lines/{line}/writer")
+}
+/// What `Archive::whole` gives, out of that document.
+pub(super) fn whole_of(d: &[u8]) -> Option<Stamp> {
+    get(d, WHOLE.as_bytes()).map(|_| get_stamp(d, WHOLE))
 }
 pub(super) fn object_of(piece: &str) -> String {
     format!("files/{}/{piece}", &piece[..2])
@@ -236,6 +245,10 @@ impl Archive {
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub(super) fn told(&self, line: &str) -> i64 {
         self.vault.get_doc(&writer_of(line)).ok().and_then(|d| get(&d, b"upto").map(|e| rd64(e.v) as i64)).unwrap_or(0)
+    }
+    /// If the changes are ahead of the stored files: the last change up to which all content is here that they name.
+    pub(super) fn whole(&self, line: &str) -> Option<Stamp> {
+        whole_of(&self.vault.get_doc(&writer_of(line)).ok()?)
     }
 }
 pub(super) struct Ahead {

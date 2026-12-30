@@ -7,8 +7,10 @@
 //!
 //! A full backup has a file `volumes`, which lists those it needs, and how many bytes of each.
 //!
-//! Volumes are a member's own: another one has the same blobs in others. So when another member goes on with a line, it brings its own
-//! volumes, which may be older than those that the last full backup lists. That is why the stretches are written down.
+//! Volumes are a member's own: another one has the same blobs in others. A member that goes on with a line where another one has left off
+//! looks which blobs are there (volumes/index.rs). It names the volumes that hold them as if they were its own, and sends the rest, in
+//! volumes that are made for the backup. Some that it names may be older than those that the last full backup lists. That is why the
+//! stretches are written down, and why a new one begins when an older volume is named after a full backup.
 //!
 //! needed() says what belongs to a full backup and the changes after it. That is more than the cards of one moment name.
 use crate::backups::archive::{Archive, Full, Piece, object_of, read_place, show_place, wrong};
@@ -16,9 +18,12 @@ use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+use std::sync::Arc;
 
+mod index;
 mod send;
-pub(super) use send::Sender;
+pub(super) use index::wrong_list;
+pub(super) use send::{Sender, who};
 
 /// All volumes lie under this.
 const ALL: &str = "volumes/";
@@ -33,12 +38,12 @@ pub(super) struct Range {
     pub(super) to: u64,
 }
 impl Range {
-    fn name(id: u64, from: u64, to: u64) -> String {
-        format!("{ALL}{id:016x}/{from:016x}-{to:016x}")
+    fn name(under: &str, id: u64, from: u64, to: u64) -> String {
+        format!("{under}{id:016x}/{from:016x}-{to:016x}")
     }
-    fn read(name: String) -> Option<(u64, Range)> {
+    fn read(under: &str, name: String) -> Option<(u64, Range)> {
         let hex = |s: &str| u64::from_str_radix(s, 16).ok().filter(|_| s.len() == 16);
-        let (id, range) = name.strip_prefix(ALL)?.split_once('/')?;
+        let (id, range) = name.strip_prefix(under)?.split_once('/')?;
         let (from, to) = range.split_once('-')?;
         let (id, from, to) = (hex(id)?, hex(from)?, hex(to)?);
         (from < to).then_some((id, Range { name, from, to }))
@@ -94,16 +99,27 @@ impl Read for Joined<'_> {
 }
 /// All volumes in an archive, and what there is of each.
 pub(super) fn all(a: &Archive) -> io::Result<BTreeMap<u64, Vec<Range>>> {
+    ranges(a, ALL)
+}
+/// The lists of blobs that go with them.
+pub(super) fn lists(a: &Archive) -> io::Result<BTreeMap<u64, Vec<Range>>> {
+    index::lists(a)
+}
+/// How many bytes of each volume are there without a gap.
+pub(super) fn ends(a: &Archive) -> io::Result<BTreeMap<u64, u64>> {
+    Ok(all(a)?.into_iter().map(|(id, ranges)| (id, Saved { ranges }.end())).collect())
+}
+fn ranges(a: &Archive, under: &str) -> io::Result<BTreeMap<u64, Vec<Range>>> {
     let mut v: BTreeMap<u64, Vec<Range>> = BTreeMap::new();
-    for (id, r) in a.vault.place.list(ALL)?.into_iter().filter_map(|i| Range::read(i.name)) {
+    for (id, r) in a.vault.place.list(under)?.into_iter().filter_map(|i| Range::read(under, i.name)) {
         v.entry(id).or_default().push(r);
     }
     v.values_mut().for_each(|r| r.sort_by_key(|r| (r.from, r.to)));
     Ok(v)
 }
 
-/// Saves the list of the volumes that a full backup needs, as one of its files.
-pub(super) fn save_list(a: &Archive, list: &BTreeMap<u64, u64>) -> io::Result<Piece> {
+/// Saves the list of the volumes that a full backup needs, as one of its files. `by`: who made it, as in the stretches.
+pub(super) fn save_list(a: &Archive, by: &str, list: &BTreeMap<u64, u64>) -> io::Result<Piece> {
     let one = |(id, bytes): (&u64, &u64)| {
         V::own(
             DOC,
@@ -113,16 +129,20 @@ pub(super) fn save_list(a: &Archive, list: &BTreeMap<u64, u64>) -> io::Result<Pi
             }),
         )
     };
-    let d = doc(|o| o.raw(ARRAY, b"volumes", &V::array(list.iter().map(one)).b));
+    let d = doc(|o| {
+        o.raw(ARRAY, b"volumes", &V::array(list.iter().map(one)).b);
+        o.str("by", by);
+    });
     let name = a.vault.name_of(&mut &d[..])?;
     a.vault.put_doc(&object_of(&name), &d)?;
     Ok(Piece { file: LIST.into(), name, bytes: d.len() as u64, look: 0 })
 }
-fn read_list(a: &Archive, full: &Full) -> io::Result<BTreeMap<u64, u64>> {
-    let Some(p) = a.pieces(&full.name)?.into_iter().find(|p| p.file == LIST) else { return Ok(BTreeMap::new()) };
+/// Who made a full backup (nothing, if that was an older version), and its list.
+fn read_list(a: &Archive, full: &Full) -> io::Result<(String, BTreeMap<u64, u64>)> {
+    let Some(p) = a.pieces(&full.name)?.into_iter().find(|p| p.file == LIST) else { return Ok(Default::default()) };
     let d = a.vault.get_doc(&object_of(&p.name))?;
     let one = |e: El| Some((read_id(opt_str(e.v, "id")?)?, opt_int(e.v, "bytes", 0) as u64));
-    Ok(get(&d, b"volumes").iter().flat_map(|l| l.items()).filter_map(one).collect())
+    Ok((opt_str(&d, "by").unwrap_or("").into(), get(&d, b"volumes").iter().flat_map(|l| l.items()).filter_map(one).collect()))
 }
 fn read_id(s: &str) -> Option<u64> {
     u64::from_str_radix(s, 16).ok().filter(|_| s.len() == 16)
@@ -169,12 +189,12 @@ fn after(all: &[Stretch], end: u64) -> impl Iterator<Item = &Stretch> {
 }
 /// The volumes that a full backup needs, or the changes after it, with the bytes that must be there.
 fn wanted(a: &Archive, stretches: &[Stretch], full: &Full) -> io::Result<BTreeMap<u64, u64>> {
-    let mut v: BTreeMap<u64, u64> = read_list(a, full)?;
+    let (maker, mut v) = read_list(a, full)?;
     let highest = v.keys().next_back().copied();
     for s in after(stretches, full.end.ts) {
-        let ids = s.get(a)?.1;
-        // the member that made the full backup has begun these after it. Another one has come later, with all it had
-        let new = s.began.ts >= full.end.ts && full.end.ts > 0;
+        let (by, ids) = s.get(a)?;
+        // the member that made the full backup has begun these after it. Another one, or the same in a later stretch, has come with all it had
+        let new = s.began.ts >= full.end.ts && full.end.ts > 0 || !maker.is_empty() && by != maker;
         ids.into_iter().filter(|id| new || Some(*id) > highest).for_each(|id| _ = v.entry(id).or_insert(0));
     }
     Ok(v)
@@ -203,12 +223,27 @@ pub(super) fn needed(a: &Archive, line: &str, full: &Full) -> io::Result<Vec<(u6
     Ok(v)
 }
 /// Deletes the volumes that no full backup needs, nor the changes after one. The full backups that are too old are gone already.
+///
+/// Not while this member looks which blobs are there (`Keeper::reusing`): it is about to name some of the volumes. Another member that has
+/// taken over may be about to do so as well. It looks later whether they are still there, and here all is looked at twice.
 pub(super) fn trim(a: &Archive) -> io::Result<()> {
     // Before anything else: a volume is written down before its first byte comes. So one that is here, and is needed, is written down.
-    let there = all(a)?;
-    if there.is_empty() {
+    let (there, lists) = (all(a)?, lists(a)?);
+    if there.is_empty() && lists.is_empty() {
         return Ok(());
     }
+    let mut keep = used(a)?.0;
+    let (again, over) = used(a)?;
+    keep.extend(again);
+    // the lists first: none may tell of what is not there
+    for r in [&lists, &there].into_iter().flat_map(|all| all.iter().filter(|(id, _)| !keep.contains(id)).flat_map(|(_, r)| r.iter().rev())) {
+        // the last range first: what is left when this is cut short has no gap
+        a.vault.place.delete(&r.name)?;
+    }
+    over.iter().try_for_each(|n| a.vault.place.delete(n))
+}
+/// The volumes that are needed, and the stretches that are not.
+fn used(a: &Archive) -> io::Result<(BTreeSet<u64>, Vec<String>)> {
     let (mut keep, mut over) = (BTreeSet::new(), vec![]);
     for l in a.vault.place.groups("lines/")? {
         let fulls = a.fulls(&l)?;
@@ -226,11 +261,7 @@ pub(super) fn trim(a: &Archive) -> io::Result<()> {
         let used: BTreeSet<&str> = after(&stretches, first.end.ts).map(|s| &s.name[..]).collect();
         over.extend(stretches.iter().filter(|s| !used.contains(&s.name[..])).map(|s| s.name.clone()));
     }
-    for r in there.iter().filter(|(id, _)| !keep.contains(id)).flat_map(|(_, r)| r.iter().rev()) {
-        // the last range first: what is left when this is cut short has no gap
-        a.vault.place.delete(&r.name)?;
-    }
-    over.iter().try_for_each(|n| a.vault.place.delete(n))
+    Ok((keep, over))
 }
 
 #[cfg(test)]
