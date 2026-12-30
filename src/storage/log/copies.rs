@@ -29,10 +29,12 @@ const FREE: (u64, u64) = (4 << 30, 10);
 const FAR: Duration = Duration::from_millis(2);
 const END: usize = 16;
 
-fn seal(seq: u64, chain: u64) -> [u8; END] {
+/// `features`: those of the copy. Versions that don't know STREAMS don't look at them, but they delete a copy whose seal is not as they expect.
+fn seal(features: u32, seq: u64, chain: u64) -> [u8; END] {
     let mut b = [0; END];
     b[..8].copy_from_slice(&chain.to_le_bytes());
-    let sum = hash_bytes(10 ^ seq, &b[..8]);
+    let first = if features & packed::STREAMS != 0 { 11 } else { 10 };
+    let sum = hash_bytes(first ^ seq, &b[..8]);
     b[8..].copy_from_slice(&sum.to_le_bytes());
     b
 }
@@ -77,7 +79,7 @@ impl Log {
         let mut end = [0; END];
         file.read_exact_at(&mut end, pack.size)?;
         let sure = self.listed.lock().unwrap().0;
-        if seq == 0 || seq >= sure || rd64(&h[8..]) != seq || pack.len != s.used.load(Acquire) as u64 || end != seal(seq, s.chain.load(Relaxed)) || self.packs.is_packed(slot) {
+        if seq == 0 || seq >= sure || rd64(&h[8..]) != seq || pack.len != s.used.load(Acquire) as u64 || end != seal(rd32(&h[26..]), seq, s.chain.load(Relaxed)) || self.packs.is_packed(slot) {
             return Ok(false);
         }
         self.packs.lay(slot, pack.beside(self.path(slot)), h[25])?;
@@ -178,7 +180,7 @@ impl Log {
         let out = private(&new)?;
         let done = pack::write(&file, &out, || self.stop.load(Relaxed) || self.gone(), threads, one, &self.packs.last, false);
         let chain = self.segs[slot].chain.load(Relaxed);
-        let done = done.and_then(|p| if let Some(p) = &p { out.write_all_at(&seal(seq, chain), p.size).map(|()| true) } else { Ok(false) });
+        let done = done.and_then(|p| if let Some(p) = &p { out.write_all_at(&seal(packed::STREAMS, seq, chain), p.size).map(|()| true) } else { Ok(false) });
         if !matches!(done, Ok(true)) {
             _ = std::fs::remove_file(&new);
             return done;

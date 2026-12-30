@@ -21,6 +21,7 @@ pub mod shred;
 pub mod sorted;
 pub mod spec;
 pub mod squeeze;
+pub mod streams;
 pub mod store;
 pub mod tight;
 pub mod txn;

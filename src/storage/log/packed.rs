@@ -40,6 +40,8 @@ use std::thread::{JoinHandle, Thread};
 pub(super) const PACKED: u32 = 1;
 /// And this: its blocks may refer to a dictionary, and are written in the way of shred.rs that goes with it.
 pub(super) const SHARED: u32 = 4;
+/// And this: its blocks may be written as streams.rs has it, since version 0.1.72.
+pub(super) const STREAMS: u32 = 32;
 /// What comes before a dictionary.
 pub(super) const DHDR: usize = 16;
 /// Blocks in a segment. Larger ones get smaller when packed (64 KB: 5% more than 32 KB), but reading a single document takes longer.

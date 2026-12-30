@@ -76,7 +76,7 @@ use crate::base::sys;
 use crate::base::lock::Mutex;
 use flush::Asks;
 use map::{MAPPED, MAPPED_SLOTS, reserve};
-use packed::{PACKED, Packs, SHARED};
+use packed::{PACKED, Packs, SHARED, STREAMS};
 use patch::{PATCHED, Patches, RESIZED, UNDOING};
 use record::NEVER;
 use std::io;
@@ -116,7 +116,7 @@ const FORMAT: u8 = 2;
 /// The features this program knows, one bit each: what only some segments have, and who doesn't know it can't read them. A segment
 /// has a feature's bit from its beginning, and only if it may use it: once the last of them is cleaned away, older programs can read
 /// the data again.
-const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED | UNDOING;
+const FEATURES: u32 = PACKED | PATCHED | SHARED | RESIZED | UNDOING | STREAMS;
 /// The window grows and shrinks by this much.
 const CHUNK: u64 = if SEG / 128 > sys::PAGE as u64 { SEG / 128 } else { sys::PAGE as u64 };
 /// So much in a second or less, and a segment gets all of its room.
