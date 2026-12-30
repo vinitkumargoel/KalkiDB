@@ -34,6 +34,7 @@ The server:
                      times as fast (docs/columns.md). 0 for none (default: an eighth of the memory)
   --compress         have full data files compressed in the background (docs/compression.md)
   --no-compress      don't, not even those of time series, so that older versions can open them
+  --noscripting      run no JavaScript of clients: $where, $function, $accumulator and mapReduce are refused
   --auth             require users to sign in
   --noAuth           let everyone in without a sign-in, also from other machines. Without this or --auth, --bind_ip only takes
                      addresses of this machine
@@ -107,7 +108,7 @@ Environment:
 /// On a single core they take turns ([crate::base::baton]). On two or three only as many are at work, and the others are spare ([crate::network::net]).
 const LOOPS: usize = 4;
 /// Options that take no value.
-const FLAGS: [&str; 6] = ["--auth", "--noAuth", "--compress", "--no-compress", "--shardsvr", "--configsvr"];
+const FLAGS: [&str; 7] = ["--auth", "--noscripting", "--noAuth", "--compress", "--no-compress", "--shardsvr", "--configsvr"];
 /// The most megabytes that an option for memory takes.
 const MOST_MB: u64 = 1 << 40;
 
@@ -277,6 +278,7 @@ impl Options {
             "--noAuth" => self.open = true,
             "--compress" => self.compress = true,
             "--no-compress" => self.plain = true,
+            "--noscripting" => crate::scripts::function::OFF.store(true, std::sync::atomic::Ordering::Relaxed),
             "--logDir" => self.log_dir = Some(val()),
             "--logSize" => self.log_mb = Some(number(&val(), |n| (10..1 << 20).contains(n), "--logSize needs a number of megabytes from 10")),
             "--slowms" => self.slow_ms = number(&val(), |n| (0..=3_600_000).contains(n), "--slowms needs a number of milliseconds up to 3600000"),

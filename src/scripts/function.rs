@@ -13,6 +13,7 @@ use crate::scripts::vm::value::{Args, DATA, Kind, Src};
 use crate::scripts::vm::{Emit, Js, R, Stop, Vm};
 use crate::types::bson::*;
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 
 /// States that scripts of one command run in. They keep global variables from one document to the next.
@@ -55,6 +56,8 @@ pub fn has_failed() -> bool {
 fn refused<T>(src: &str, msg: &str, place: &str) -> Res<T> {
     err(JS_INTERPRETER_FAILURE, format!("Failed to create JS function :: source = {src}: {msg}, {place}"))
 }
+/// No scripts run here, whoever sends them.
+pub static OFF: AtomicBool = AtomicBool::new(false);
 impl Func {
     /// Compiles the function of a $function or $accumulator.
     pub fn new(src: &str) -> Res<Func> {
@@ -79,6 +82,9 @@ impl Func {
         }
     }
     fn of(src: &str, what: &'static str) -> Res<Func> {
+        if OFF.load(Relaxed) {
+            return bad("Scripts are switched off on this server (--noscripting): $where, $function, $accumulator and mapReduce can't be used");
+        }
         if src.is_empty() {
             return refused(src, "ok message : 'none'", "file : 'none', line : 0, column : 0");
         }

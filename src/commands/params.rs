@@ -307,6 +307,9 @@ fn next_cluster_mode(cx: &Cx, p: &Param, e: &El) -> Res<V<'static>> {
     if STEPS.iter().position(|m| *m == was).is_some_and(|n| i != n + 1) {
         return err(5579202, format!("Illegal state transition for clusterAuthMode from '{was}' to '{to}'"));
     }
+    if i > 0 {
+        return bad(format!("Members show each other the key of --keyFile here and nothing else, so that clusterAuthMode can't be '{to}'"));
+    }
     Ok(V::str(STEPS[i]))
 }
 /// Writes one down with its value.
