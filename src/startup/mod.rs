@@ -259,7 +259,7 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     if let Some(at) = &o.s3 {
-        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default()));
+        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default(), o.s3_domains.take().unwrap_or_default()));
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     files::tend(srv);

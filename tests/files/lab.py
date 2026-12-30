@@ -17,9 +17,9 @@ def kit():
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../target/s3-kit")
     if not shutil.which("npm"):
         return None
-    if not os.path.exists(f"{here}/node_modules/@aws-sdk/lib-storage"):
+    if not os.path.exists(f"{here}/node_modules/@aws-sdk/s3-presigned-post"):
         os.makedirs(here, exist_ok=True)
-        subprocess.run(["npm", "install", "--prefix", here, "--no-audit", "--no-fund", "@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "@aws-sdk/lib-storage"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["npm", "install", "--prefix", here, "--no-audit", "--no-fund", "@aws-sdk/client-s3", "@aws-sdk/s3-request-presigner", "@aws-sdk/lib-storage", "@aws-sdk/s3-presigned-post"], check=True, stdout=subprocess.DEVNULL)
     return os.path.realpath(here)
 
 
