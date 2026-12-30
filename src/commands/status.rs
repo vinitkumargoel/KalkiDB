@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 mod report;
-pub use report::{BACKUP, conn_pool_stats, server_status};
+pub use report::{conn_pool_stats, server_status};
 
 pub const BYTES_IN: usize = 16; // what comes before keeps two threads off one cache line
 pub const BYTES_OUT: usize = 17;

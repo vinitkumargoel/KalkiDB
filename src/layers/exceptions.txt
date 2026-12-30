@@ -24,7 +24,6 @@ storage::oplog -> sharding::shard
 storage::options -> commands::cmd
 storage::options -> commands::session
 storage::options -> pipeline::parse
-storage::options -> replication::repl
 storage::store -> commands::auth
 storage::store -> commands::rights
 storage::txn -> commands::cmd
@@ -34,7 +33,6 @@ storage::txn -> sharding::shard
 ## engine
 
 ## commands
-commands::analyze -> replication::repl
 commands::analyze -> sharding::cluster
 commands::analyze -> sharding::mesh
 commands::analyze -> sharding::router
@@ -42,22 +40,11 @@ commands::bulk -> sharding::router
 commands::cmd -> network::news
 commands::cmd -> network::tls
 commands::cmd -> network::unread
-commands::cmd -> replication::pull
 commands::cmd -> replication::repl
+commands::cmd -> replication::serve
 commands::cmd -> sharding::across
 commands::cmd -> sharding::afar
 commands::cmd -> sharding::mesh
 commands::cmd -> sharding::router
 commands::cmd -> sharding::shard
 commands::session -> sharding::router
-
-## network
-network::peer -> replication::config
-
-## replication
-replication::member -> sharding::mesh
-replication::repl -> sharding::prepare
-
-## backups
-backups::restore -> sharding::mesh
-backups::restore -> sharding::shard

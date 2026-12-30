@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx};
 use crate::base::err::*;
 use crate::types::bson::doc;
-use crate::{replication::repl, sharding::router};
+use crate::sharding::router;
 
 pub const COMMANDS: &[Command] = &[
     row("analyzeShardKey", run, Need::Of("analyzeShardKey"))
@@ -90,7 +90,7 @@ impl<'a> Request<'a> {
             crate::sharding::cluster::check_key(k.v)?;
         }
         cx.fields(&[("key", "o!"), ("keyCharacteristics", "b"), ("readWriteDistribution", "b"), ("sampleRate", "n"), ("sampleSize", "n")])?;
-        if !router::on() && !repl::in_a_set() {
+        if !router::on() && !crate::base::own::in_a_set() {
             return err(ILLEGAL_OPERATION, "Not supported on a standalone mongod");
         }
         let (rate, size) = (get(b, b"sampleRate"), get(b, b"sampleSize"));

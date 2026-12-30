@@ -4,6 +4,7 @@ use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
 use crate::commands::{params, state};
 use crate::commands::cmd::cursors::Cur;
+use crate::commands::saving::Saving;
 use crate::commands::status::{Counters, Stats};
 use crate::engine::exec::{self, Run};
 use crate::network::news::Book;
@@ -75,6 +76,8 @@ pub struct Server {
     pub mesh: Option<Mesh>,
     /// What pipelines ask about collections that may not be here. Not set: all of them are here.
     pub elsewhere: OnceLock<Arc<dyn Elsewhere>>,
+    /// What saves the data in another place, if the server was started with `--backupTo`.
+    pub saving: OnceLock<Arc<dyn Saving>>,
 }
 impl Server {
     /// Where a pipeline runs.
@@ -106,6 +109,7 @@ impl Server {
             compacting: Mutex::default(),
             mesh,
             elsewhere: OnceLock::new(),
+            saving: OnceLock::new(),
         }
     }
     /// Who reads the collections, if this server doesn't do that itself.

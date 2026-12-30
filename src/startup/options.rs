@@ -1,6 +1,6 @@
 //! What the command line and the environment ask of the server: read once, checked, and handed to the start as a whole.
 use crate::base::cluster_part::Part;
-use crate::backups::{archive, vault};
+use crate::backups::{keeper, vault};
 use crate::base::stop::quit;
 use crate::base::{compress, sys};
 use crate::commands::{admin, auth, params};
@@ -145,7 +145,7 @@ pub struct Options {
     /// The config servers of a router's cluster.
     pub config: Option<String>,
     /// None without --backupTo.
-    pub backup: Option<archive::Plan>,
+    pub backup: Option<keeper::Plan>,
     /// The names of all options that were given.
     given: HashSet<String>,
 }
@@ -184,7 +184,7 @@ impl Options {
             backup: None,
             given: HashSet::new(),
         };
-        let (mut save, mut plan) = (None, archive::Plan { to: String::new(), key: None, every: 10, full: 24.0, keep: 7.0 });
+        let (mut save, mut plan) = (None, keeper::Plan { to: String::new(), key: None, every: 10, full: 24.0, keep: 7.0 });
         let mut args = args;
         while let Some(a) = args.next() {
             let (k, v) = a.split_once('=').map_or((a.clone(), None), |(k, v)| (k.into(), Some(v.to_string())));
@@ -201,7 +201,7 @@ impl Options {
                 _ => o.take(&k, &mut val),
             }
         }
-        o.backup = save.map(|to| archive::Plan { to, ..plan });
+        o.backup = save.map(|to| keeper::Plan { to, ..plan });
         o.check();
         if o.part == Part::Router {
             // its few files are gone when it ends
