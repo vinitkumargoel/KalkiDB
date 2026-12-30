@@ -62,7 +62,8 @@ impl Blobs {
         if !std::mem::replace(&mut t.looked, true) {
             // go on with the newest one that a start has found
             let newest = self.known(|k| k.volumes.values().max_by_key(|v| v.id).cloned());
-            if let Some(v) = newest.filter(|v| !v.full()) {
+            // (not with one that has a second name: a backup shares it)
+            if let Some(v) = newest.filter(|v| !v.full() && sys::names(&v.file).is_ok_and(|n| n == 1)) {
                 // what a crash has left behind the last whole record
                 v.file.set_len(v.end())?;
                 (t.pos, t.vol) = (v.end(), Some(v));

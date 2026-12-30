@@ -221,6 +221,17 @@ impl Archive {
         }
         Ok(())
     }
+    /// A small file of a full backup, which has to be what was saved.
+    pub(super) fn bytes(&self, p: &Piece) -> io::Result<Vec<u8>> {
+        let mut b = vec![];
+        if p.name.len() >= 3 {
+            self.vault.get(&object_of(&p.name))?.read_to_end(&mut b)?;
+        }
+        if self.vault.name_of(&mut &b[..])? != p.name {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not what was saved as {}", p.name, p.file)));
+        }
+        Ok(b)
+    }
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub(super) fn told(&self, line: &str) -> i64 {
         self.vault.get_doc(&writer_of(line)).ok().and_then(|d| get(&d, b"upto").map(|e| rd64(e.v) as i64)).unwrap_or(0)

@@ -97,6 +97,24 @@ pub struct Blobs {
     sync: Mutex<()>,
     checks: check::Checks,
 }
+/// The file of a volume in a data directory.
+pub fn volume_file(data: &Path, id: u64) -> PathBuf {
+    data.join(DIR).join(volume::name(id))
+}
+/// The volumes that lie in a data directory, whatever state they are in, oldest first.
+pub fn volumes_in(data: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let files = match std::fs::read_dir(data.join(DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r?,
+    };
+    let mut v = vec![];
+    for f in files {
+        let p = f?.path();
+        v.extend(volume::id_of(&p).map(|id| (id, p)));
+    }
+    v.sort();
+    Ok(v)
+}
 impl Blobs {
     /// Does something with what is known.
     fn known<T>(&self, f: impl FnOnce(&mut Known) -> T) -> T {
