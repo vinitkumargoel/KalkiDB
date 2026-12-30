@@ -154,6 +154,7 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 | `tests/files/crash.py` | kills under uploads, replacements, copies, uploads in parts and deletes: every confirmed file must be there and whole, every deleted one gone, and nothing left over |
 | `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
+| `tests/files/space.py` | the space of deleted files comes back, and nothing else goes: at random with kills, on a full disk, and on members of a set |
 | `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |
 
 ### What people use

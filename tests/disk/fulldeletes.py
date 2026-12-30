@@ -99,7 +99,11 @@ def ttl():
     m.admin.command("setParameter", 1, ttlMonitorSleepSecs=1); fill(c, 0); had = c.count_documents({})
     c.delete_many({"_id": {"$lt": 40}}); assert until(lambda: not full(lambda: c.create_index("at", expireAfterSeconds=0)))
     fill(c, 10**6)
-    if full(lambda: c.update_many({}, {"$set": {"at": datetime.datetime(2020, 1, 1)}})): pass
+    # (on a disk that is full to the last document no change may fit, and then nothing would expire)
+    marked = lambda: [full(lambda: c.update_many({}, {"$set": {"at": datetime.datetime(2020, 1, 1)}})), c.count_documents({"at": {"$exists": True}}) or c.count_documents({}) < had][1]
+    for i in range(40, 1000, 40):
+        if marked(): break
+        c.delete_many({"_id": {"$gte": i, "$lt": i + 40}}); had = c.count_documents({}); time.sleep(.5)
     assert until(lambda: c.count_documents({"at": {"$exists": True}}) == 0) and c.count_documents({}) < had, "TTL took nothing away"
     s.finish(); print("ttl: OK")
 
