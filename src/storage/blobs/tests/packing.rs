@@ -158,7 +158,7 @@ fn a_backup_and_a_repair_take_them_as_they_are() {
 }
 /// Files of one kind: what they share does not get smaller by itself.
 fn letters(n: usize) -> Vec<Vec<u8>> {
-    let (font, logo) = (noise(9000), noise(6000));
+    let (font, logo) = (noise(30_000), noise(12_000));
     (0..n as u64).map(|i| [&text(i, 300)[..], &font, &text(i * 7, 200 + i as usize % 90), &logo, b"end"].concat()).collect()
 }
 #[test]
@@ -174,10 +174,10 @@ fn what_files_share_is_stored_once() {
     tidy(&b);
     let u = b.usage();
     assert!(u.used < u.live / 5 && u.live == before.live && u.damaged == 0, "{u:?}");
-    // one that comes now has it from the beginning, also after a start
+    // One that comes now has it from the beginning, also after a start. (Of 42 KB. What lies between a cut and other bytes is not shared.)
     let more = [&files[3].1[..], b"another"].concat();
     let id = put(&b, &more);
-    assert!(b.known(|k| k.blobs[&id].spots[0].stored) < 2000);
+    assert!(b.known(|k| k.blobs[&id].spots[0].stored) < 12_000);
     files.push((id, more));
     drop(b);
     let b = Blobs::open(&d.0).unwrap();
@@ -187,7 +187,7 @@ fn what_files_share_is_stored_once() {
     let more = [&files[4].1[..], b"and another"].concat();
     let used = b.usage().used;
     files.push((put(&b, &more), more));
-    assert!(b.usage().used < used + 2000);
+    assert!(b.usage().used < used + 12_000);
     // a volume that is written anew takes its dictionary along
     let gone: Vec<Id> = files.iter().take(90).map(|f| f.0).collect();
     b.remove(&gone);
