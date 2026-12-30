@@ -99,6 +99,7 @@ pub const COMMANDS: &[Command] = &[
         .alias(&["mapreduce"])
         .pooled()
         .options(&["map", "reduce", "out", "query", "sort", "collation", "limit", "finalize", "scope", "jsMode", "verbose", "bypassDocumentValidation"])
+        .with(WRITES)
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksShards)
         .usage(8),

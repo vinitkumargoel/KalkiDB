@@ -9,7 +9,7 @@ use crate::commands::{check, state};
 use crate::commands::cmd::count;
 use crate::commands::cmd::args::not_stable;
 use crate::commands::cmd::connection::Session;
-use crate::commands::cmd::context::{Cx, agg_writes, by_uuid, shown};
+use crate::commands::cmd::context::{Cx, by_uuid, shown};
 use crate::commands::cmd::instance::{Listed, OpInfo, Server};
 use crate::commands::cmd::reply::{self, write_error};
 use crate::commands::failpoint::{self, Halt};
@@ -71,6 +71,8 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
     let mut turn = Turn::begin(&mut cx, sent.pooled, test, mark);
     let r = turn.carry_out(&mut cx, &cut, o);
     let r = turn.leave(&mut cx, r);
+    // its reply would not wait for the other members
+    debug_assert!(cx.writes() || work::changes() == turn.changes, "{} has written, but its row in the table of commands does not say so", cx.name);
     let end = match r {
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
@@ -202,6 +204,8 @@ pub(super) struct Turn<'a> {
     pub(super) several: bool,
     /// How far that log went.
     pub(super) wrote: u64,
+    /// How many changes in it are this thread's.
+    changes: u32,
     /// This server's data has been given up: nothing more is written.
     pub(super) gone: bool,
     halt: Halt,
@@ -237,7 +241,7 @@ impl<'a> Turn<'a> {
             Some(_) if replicated => Numbered::Retryable,
             _ => Numbered::No,
         };
-        Turn { pooled, test, mark, part, numbered, replicated, several, wrote, gone: srv.db.log.gone(), halt: Halt::No, listed, clock }
+        Turn { pooled, test, mark, part, numbered, replicated, several, wrote, changes: work::changes(), gone: srv.db.log.gone(), halt: Halt::No, listed, clock }
     }
     /// Has the command pass all that it must, and runs it.
     fn carry_out(&mut self, cx: &mut Cx<'a>, cut: &'a OnceCell<Vec<(&'a str, &'a [u8])>>, o: &mut Vec<u8>) -> Res<()> {
@@ -325,7 +329,7 @@ pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
 /// Whoever waits for news looks again after a command that may have changed something.
 fn tell_waiting(cx: &Cx) {
     let command = cx.command;
-    if command.is_retryable() || command.ends_txn() || cx.name == "aggregate" && agg_writes(cx.body) {
+    if command.is_retryable() || command.ends_txn() || matches!(cx.name, "aggregate" | "mapReduce") && cx.writes() {
         cx.srv.wrote();
     } else if !command.has(QUIET) {
         cx.srv.ring();
