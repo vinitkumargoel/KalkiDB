@@ -1,0 +1,1 @@
+{ "name": "login-platform", "private": true, "type": "module", "dependencies": { "mongodb": "8.0.0", "mongodb-client-encryption": "8.0.0" } }
