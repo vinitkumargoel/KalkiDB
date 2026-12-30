@@ -18,7 +18,7 @@ The programs are in folders by what they are about. `tests/common` has what they
 | `tests/embedded/failing.c` | the library on a disk that fails: every command gets an answer, other databases go on, and what was confirmed is there after opening again |
 | `tests/embedded/bridge.c` | lets the library answer in the place of the server, so that most tests here can run against it: give them `target/bridge` as the server |
 | `tests/bugs/` | programs that each show a bug that was fixed: `python3 tests/bugs/run.py <server binary>` (a debug build with `--features tiny-segments`) runs them all. `text_language_switch` needs an ordinary build, and is skipped on the other |
-| `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`), and the two that talk to a server, `packages/client` and the one for HTTP (`npm test`), behind a proxy that loses answers |
+| `packages/*/test*` | the packages for Python (`pytest packages/python`), Node.js (`npm test`) and Rust (`cargo test --workspace`), and the two that talk to a server, `packages/client` and the one for HTTP (`npm test`), behind a proxy that loses answers. The one for Mongoose is compared with plain Mongoose, and `node packages/mongoose/suite.js` runs Mongoose's own tests with it |
 | `installer/check.py` | the downloads on other Linux systems, in Docker: installing, the basics, a kill, an update and removing |
 
 ### Compared with MongoDB
@@ -183,7 +183,7 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `crash` | a minute of `tests/disk/crash.py` |
 | `kept` | `tests/disk/upgrade.py --kept` |
 | `node`, `python` | the tests of these packages against a debug build of the library |
-| `client` | the tests of `packages/client` against a debug build of the server |
+| `client` | the tests of `packages/client` and `packages/mongoose` against a debug build of the server |
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
 It needs cargo, `cc`, node and pymongo. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.

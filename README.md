@@ -63,7 +63,7 @@ await client.close();
 
 For a busy Node.js server, take [`@kalkidb/client`](packages/client/README.md) instead of `mongodb`: it has the same methods, and one process gets about 10 times as many single reads and writes done.
 
-Mongoose works as it is: only change the address. Reads and writes of single documents get [1.1 to 1.5 times as fast](docs/benchmarks.md#with-mongoose) as with MongoDB, lists of 20 documents come equally fast, and counts, groups and searches without a fitting index 25 to 300 times.
+Mongoose works as it is: only change the address. Reads and writes of single documents get [1.1 to 1.5 times as fast](docs/benchmarks.md#with-mongoose) as with MongoDB, lists of 20 documents come equally fast, and counts, groups and searches without a fitting index 25 to 300 times. For more, add [`@kalkidb/mongoose`](packages/mongoose/README.md): one line, and your models stay as they are.
 
 ### Look around in the dashboard
 
@@ -191,6 +191,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [On a small server](docs/small-servers.md): 1 core and 1 GB, beside MongoDB, with the drawbacks of both
 - [Repairing damaged data](docs/repair.md): what `--repairTo` saves, and what its report means
 - [For Node.js servers](packages/client/README.md): a client with the methods of MongoDB's driver, about 10 times as fast for single reads and writes
+- [For Mongoose](packages/mongoose/README.md): the same models, several times faster, with one more line
 - [Inside your application](docs/embedded.md): Python, Node.js, Rust and C, without a server
 - [KalkiDB or SQLite?](docs/sqlite.md): numbers, features, and which to take when
 - [Keeping going when a server fails](docs/high-availability.md): replica sets, what each failure does, and what is left for you

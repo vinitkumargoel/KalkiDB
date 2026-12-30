@@ -143,6 +143,15 @@ test("what the methods give back", async () => {
   assert.equal(new MongoClient("mongodb://h/shop").db().databaseName, "shop");
 });
 
+test("a filter with an object that says itself what is sent, such as a document of Mongoose", async (t) => {
+  const x = (await open(t, alone.url)).db("shore").collection("own");
+  await x.insertOne({ _id: 1, sub: { n: 1 } });
+  const sub = { toBSON: () => ({ n: 1 }) };
+  sub.self = sub;
+  assert.equal((await x.findOne({ sub }))._id, 1);
+  assert.equal((await x.findOne({ $or: [{ sub }, { _id: 2 }] }))._id, 1);
+});
+
 test("large documents and long results", async () => {
   const big = "ö".repeat(7_500_000);
   await c.insertMany([1, 2, 3, 4, 5].map((_id) => ({ _id, big })));

@@ -30,8 +30,10 @@ const BOTH = {
 };
 // changes nothing that a program could notice, so an address that has it still works
 const NOTHING = ["minPoolSize", "maxIdleTimeMS", "maxConnecting", "compressors", "zlibCompressionLevel", "localThresholdMS", "useNewUrlParser", "useUnifiedTopology", "monitorCommands", "driverInfo", "serverMonitoringMode"];
+// how Node.js itself takes what an encrypted connection needs
+const NODE = ["ca", "cert", "key", "passphrase", "rejectUnauthorized", "checkServerIdentity", "secureContext", "servername", "ciphers", "minVersion", "maxVersion"];
 // what the program says in its own forms
-const PROGRAM = ["auth", "ca", "cert", "key", "passphrase", "writeConcern", "j", "ignoreUndefined", "serializeFunctions", "checkKeys", "promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
+const PROGRAM = ["auth", ...NODE, "writeConcern", "j", "ignoreUndefined", "serializeFunctions", "checkKeys", "promoteLongs", "promoteValues", "promoteBuffers", "useBigInt64", "bsonRegExp", "raw"];
 const names = new Map([...Object.keys(BOTH), ...NOTHING].map((n) => [n.toLowerCase(), n]));
 names.set("ssl", "tls");
 
@@ -97,7 +99,7 @@ const read = (address, options = {}) => {
   const { w, journal: j, wtimeoutMS: wtimeout } = s;
   if (w !== undefined || j !== undefined || wtimeout !== undefined) s.writeConcern = { ...(w === undefined ? {} : { w }), ...(j === undefined ? {} : { j }), ...(wtimeout === undefined ? {} : { wtimeout }) };
 
-  const secret = ["ca", "cert", "key", "passphrase"].filter((n) => options[n] !== undefined);
+  const secret = NODE.filter((n) => options[n] !== undefined);
   const asks = secret.length > 0 || Object.keys(s).some((n) => n.startsWith("tls") && n !== "tls");
   if (s.tls === false && asks) throw new TypeError("there are options for an encrypted connection, but tls is false");
   if (s.tls || asks) {

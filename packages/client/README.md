@@ -54,7 +54,7 @@ In the address or as the second argument, with the names of MongoDB's driver:
 | Option | |
 | --- | --- |
 | `auth`, `authSource`, `authMechanism` | who signs in, with `SCRAM-SHA-256` or `SCRAM-SHA-1` |
-| `tls`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsCertificateKeyFilePassword`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`, `tlsInsecure` | encryption; or `ca`, `cert`, `key` and `passphrase` as Node.js takes them |
+| `tls`, `tlsCAFile`, `tlsCertificateKeyFile`, `tlsCertificateKeyFilePassword`, `tlsAllowInvalidCertificates`, `tlsAllowInvalidHostnames`, `tlsInsecure` | encryption; or `ca`, `cert`, `key`, `passphrase`, `servername` and the like, as Node.js takes them |
 | `replicaSet` | the name that the set must have. Without it, the primary is found too |
 | `directConnection` | stays with the server in the address, also if it isn't the primary |
 | `retryReads`, `retryWrites` | on unless you say otherwise |
@@ -81,7 +81,7 @@ A change stream goes on after the last change by itself.
 
 - Reads go to the primary only.
 - There is no `mongodb+srv://`, X.509 sign-in, compression, client-side encryption, GridFS or events about commands, and no causal consistency in sessions.
-- Mongoose needs MongoDB's driver.
+- Mongoose needs MongoDB's driver. [`@kalkidb/mongoose`](../mongoose/README.md) puts this package beside it, so that Mongoose is fast too.
 - Up to `sharedConnections` + 1 connections come on top of `maxPoolSize`.
 - `signal` ends the wait for an answer. A write that was sent may be done all the same.
 - In a session outside of a transaction, writes to a replica set are numbered apart from it, so that several can be sent at once.

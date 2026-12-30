@@ -67,7 +67,9 @@ CHECKS = {
     "kept": Check("data of older versions", [[PYTHON, "tests/disk/upgrade.py", "--kept", f"{WORK}/plain", "{port}"]], ["plain"], share=.25),
     "node": Check("the Node.js package", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "run", "build"], ["npm", "test"]],
                   ["library"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.a"}, folder=f"{ROOT}/packages/node", linux=True),
-    "client": Check("the Node.js client", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "test"]],
+    # (one after the other: the second uses the first where it is)
+    "client": Check("the Node.js client, and Mongoose with it", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "test"],
+                    ["npm", "install", "--prefix", "../mongoose", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", f"{ROOT}/packages/client"], ["npm", "test", "--prefix", "../mongoose"]],
                     ["plain"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_BINARY": f"{WORK}/plain"}, folder=f"{ROOT}/packages/client"),
     "python": Check("the Python package", [[PYTHON, "-m", "unittest", "discover", "packages/python/tests"]],
                     ["library"], r"^(?:Ran \d+ tests|FAILED.*)", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.so"}, linux=True),
