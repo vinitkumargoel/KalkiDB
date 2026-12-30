@@ -1,6 +1,7 @@
 //! Who sends a request: the signature of version 4, in the header Authorization or in the link itself.
 use super::Query;
 use super::dates::{from_http, from_signature};
+use super::form::Rest;
 use super::keys::S3Key;
 use super::no::{No, denied, invalid, no};
 use super::visitors::unsigned;
@@ -23,6 +24,8 @@ pub enum Payload {
     Sum(String),
     /// It comes in pieces of S3's own (chunked.rs). `trailer`: headers follow the last one.
     Pieces { signed: bool, trailer: bool },
+    /// It is a form, whose fields have been read. The signature covers its policy.
+    Form(Rest),
 }
 /// A signature that is right.
 pub struct Signed {
@@ -85,6 +88,10 @@ fn claim(r: &Request, q: &Query) -> Result<Claim, No> {
         None if q.has("AWSAccessKeyId") && q.has("Signature") => return Err(old()),
         None => return Err(unsigned()),
     };
+    in_scope(c)
+}
+/// Is the scope of the signature that of a request to S3?
+fn in_scope(c: Claim) -> Result<Claim, No> {
     // the day, the region, the service and a fixed word
     let s: Vec<&str> = c.scope.split('/').collect();
     if s.len() != 4 || s[0].len() != 8 || !c.time.starts_with(s[0]) || s[2] != "s3" || s[3] != "aws4_request" {
@@ -125,15 +132,37 @@ fn in_link(q: &Query) -> Result<Claim, No> {
 pub fn check(srv: &Server, r: &Request, q: &Query) -> Result<Signed, No> {
     let c = claim(r, q)?;
     in_time(&c, now_ms())?;
-    let key = S3Key::find(srv, &c.id).ok_or_else(|| no("403 Forbidden", "InvalidAccessKeyId", "There is no key with this id."))?;
+    let key = S3Key::find(srv, &c.id).ok_or_else(no_such_key)?;
     let (made, payload) = proven(&c, &key.secret, r, q)?;
     Ok(Signed { key, payload, made, time: c.time, scope: c.scope, first: c.signature })
+}
+/// The same for a form, which has the signature in its fields. It covers the policy alone, as it stands there, so all else is for the
+/// policy to say. `field`: the value of the field with this name, which is in small letters.
+pub fn of_form<'a>(srv: &Server, field: &dyn Fn(&str) -> Option<&'a str>) -> Result<Signed, No> {
+    let policy = field("policy").ok_or_else(|| denied("The form has no policy. A program with a key has to make one, as generate_presigned_post of boto3 does."))?;
+    if field("x-amz-algorithm").map_or(field("signature").is_some(), |a| a != "AWS4-HMAC-SHA256") {
+        return Err(old());
+    }
+    let part = |name: &str| field(name).ok_or_else(|| invalid(format!("A form with a policy has to have the field {name}.")));
+    let (id, scope) = part("x-amz-credential")?.split_once('/').ok_or_else(|| invalid("The field x-amz-credential has no slash."))?;
+    // (a key for one day holds for a week, whatever the policy says)
+    let c = in_scope(Claim { id: id.into(), scope: scope.into(), headers: vec![], time: part("x-amz-date")?.into(), signature: part("x-amz-signature")?.into(), holds: Some(604_800) })?;
+    in_time(&c, now_ms())?;
+    let key = S3Key::find(srv, &c.id).ok_or_else(no_such_key)?;
+    let made = made(&key.secret, &c.scope);
+    if constant_time::verify_slices_are_equal(hex(&mac(&made, policy.as_bytes())).as_bytes(), c.signature.as_bytes()).is_err() {
+        return Err(no("403 Forbidden", "SignatureDoesNotMatch", "The signature is not that of the form's policy. Look at the secret, and whether the page sends the policy as it was made."));
+    }
+    Ok(Signed { key, payload: Payload::Unsigned, made, time: c.time, scope: c.scope, first: c.signature })
+}
+fn no_such_key() -> No {
+    no("403 Forbidden", "InvalidAccessKeyId", "There is no key with this id.")
 }
 fn in_time(c: &Claim, now: i64) -> Result<(), No> {
     let at = from_signature(&c.time).ok_or_else(|| denied("The time of the signature can't be read."))?;
     match c.holds {
-        Some(s) if now > at + s * 1000 => Err(denied("This link has expired.")),
-        Some(_) if at > now + APART => Err(denied("This link does not hold yet.")),
+        Some(s) if now > at + s * 1000 => Err(denied("This link or form has expired.")),
+        Some(_) if at > now + APART => Err(denied("This link or form does not hold yet.")),
         None if (now - at).abs() > APART => Err(no("403 Forbidden", "RequestTimeTooSkewed", "The clocks of the sender and the server are more than 15 minutes apart.")),
         _ => Ok(()),
     }

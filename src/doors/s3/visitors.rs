@@ -6,6 +6,7 @@
 //!
 //! All buckets have one address, so a page in one of them can do in a browser what a page of any other can. No cookie is ever used here,
 //! so it reads nothing that a stranger can't. Only the pages of a bucket that was made a website may run scripts at all.
+use super::host::Place;
 use super::no::{No, busy, denied};
 use super::sign::Signed;
 use super::{Call, Query, WORDS, buckets, list, objects, plain};
@@ -37,7 +38,7 @@ fn is_closed(word: &str) -> bool {
     changes || WORDS.contains(&word) || matches!(word, "versionId" | "uploads" | "uploadId" | "delete")
 }
 /// Answers a request that nobody has signed. `from`: who sends it.
-pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, bucket: String, key: String) -> Result<Answer, No> {
+pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
     let reads = matches!(r.method, Method::Get | Method::Head) && r.len == 0 && !r.chunked;
     if !reads || !buckets::is_name(&bucket) || q.all().any(|(k, _)| is_closed(k)) {
         return Err(unsigned());
@@ -50,7 +51,7 @@ pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, bucket: String
     let lists = LISTS.iter().any(|w| q.has(w));
     let known = if key.is_empty() { &LISTS[..] } else { &FILES };
     let q = Query(q.all().filter(|(k, _)| known.contains(&&k[..])).cloned().collect());
-    let mut c = Call { files, signed: Signed::nobody(), v, r, q, bucket, key, about: "" };
+    let mut c = Call { files, signed: Signed::nobody(), v, r, q, bucket, key, hosted, about: "" };
     match &open.index {
         _ if c.key.is_empty() && (lists || open.index.is_none()) => match (open.lists(), r.method) {
             (false, _) => Err(unsigned()),
@@ -100,10 +101,15 @@ fn site(c: &mut Call, open: &Public, index: &str) -> Result<Answer, No> {
         None => Err(no),
     }
 }
-/// (The path begins with the name of a bucket that is there, or with the slash of its own domain, so it leads to no other host.)
+/// The same address with a slash behind it. A browser takes two slashes at the beginning, or a backslash as the second, for another host. A
+/// path begins so if the bucket is in the name of ours and the key begins with one, so that one is escaped.
 fn to_folder(r: &Request) -> Answer {
     let query = if r.query.is_empty() { String::new() } else { format!("?{}", r.query) };
-    plain("302 Found", format!("Location: {}/{query}\r\n", r.path))
+    let path = match r.path.as_bytes().get(1) {
+        Some(c @ (b'/' | b'\\')) => format!("/%{c:02X}{}", &r.path[2..]),
+        _ => r.path.clone(),
+    };
+    plain("302 Found", format!("Location: {path}/{query}\r\n"))
 }
 /// The error page, whole: what the request says of parts and conditions was meant for another file.
 fn error_page(c: &mut Call, key: &str, no: No) -> Result<Answer, No> {
@@ -126,6 +132,14 @@ mod tests {
     fn words() {
         assert!(["acl", "versions", "versionId", "uploads", "policy", "response-content-type", "Response-Expires", "x-amz-anything", "X-Amz-Date"].iter().all(|w| is_closed(w)));
         assert!(!["v", "", "utm_source", "prefix", "partNumber", "ü-amz"].iter().any(|w| is_closed(w)));
+    }
+    #[test]
+    fn stays_here() {
+        let to = |path: &str| to_folder(&Request { path: path.into(), query: "a=1".into(), ..Request::default() }).more;
+        assert_eq!(to("/box/docs"), "Location: /box/docs/?a=1\r\n");
+        assert_eq!(to("//evil.com/docs"), "Location: /%2Fevil.com/docs/?a=1\r\n");
+        assert_eq!(to("/\\evil.com/docs"), "Location: /%5Cevil.com/docs/?a=1\r\n");
+        assert_eq!(to(""), "Location: /?a=1\r\n");
     }
     #[test]
     fn signed_in_whatever_way() {

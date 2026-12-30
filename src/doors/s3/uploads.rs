@@ -6,12 +6,12 @@ use super::objects::{MOST, card_of, replace, store};
 use super::sign::escape;
 use super::whole::{known, whole};
 use super::xml::{all, body, malformed, page, put, text};
-use super::{Call, plain};
-use crate::base::err::NO_MATCHING_DOCUMENT;
+use super::{Call, host, plain};
 use crate::base::clock::now_ms;
+use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::{hex, md5};
-use crate::doors::files::uploads::{From, MOST_PARTS, Part, Upload, hold};
 use crate::doors::files::Card;
+use crate::doors::files::uploads::{From, MOST_PARTS, Part, Upload, hold};
 use crate::doors::web_server::Answer;
 use crate::storage::blobs::Id;
 use crate::types::convert_bin::unhex;
@@ -241,7 +241,7 @@ pub fn finish(c: &mut Call) -> Result<Answer, No> {
 }
 fn finished(c: &Call, card: &Card) -> Answer {
     let mut o = String::new();
-    put(&mut o, "Location", &format!("http://{}/{}/{}", c.r.header("host").unwrap_or(""), escape(c.bucket.as_bytes(), true), escape(c.key.as_bytes(), false)));
+    put(&mut o, "Location", &host::address(c));
     put(&mut o, "Bucket", &c.bucket);
     put(&mut o, "Key", &c.key);
     put(&mut o, "ETag", &format!("\"{}\"", card.etag));
