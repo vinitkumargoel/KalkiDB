@@ -161,6 +161,23 @@ The package from npm as it is, Mongoose 9.14.1 with its own driver 7.10.1. Only 
 - **Where the database does the work, the gain is large:** counts, groups and searches over a whole collection, which KalkiDB answers from columns, and updates once enough Node.js processes keep the server busy.
 - **CPU:** under this load KalkiDB used about 0.95 cores and MongoDB about 0.45, because KalkiDB looks out for the next message instead of sleeping. See below.
 
+### With Mongoose and our package for it
+
+[`packages/mongoose`](../packages/mongoose/README.md) puts our client under an unchanged Mongoose, with one more line in the program. It works with MongoDB too, so each database was measured with and without it: one process, 64 requests
+at a time, medians of three rounds of their own, KalkiDB at main `a361f452`.
+
+| Work, /s | MongoDB, plain Mongoose | MongoDB, with the package | KalkiDB, plain Mongoose | KalkiDB, with the package | KalkiDB's lead, the package on both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `findById` | 14,000 | 71,500 | 16,100 | 73,400 | 1.0x |
+| `findById` with `lean()` | 16,200 | 96,700 | 19,400 | 115,000 | 1.2x |
+| `create` | 11,800 | 33,400 | 13,200 | 34,100 | 1.0x |
+| `updateOne` | 20,400 | 62,300 | 27,400 | 127,000 | 2.0x |
+| `findById`, a change, and `save()` | 5,110 | 27,700 | 6,170 | 29,700 | 1.1x |
+| 70% `findById`, 15% `updateOne`, 15% `create` | 9,560 | 50,700 | 9,990 | 50,000 | 1.0x |
+| `find` with an index, 20 documents | 2,620 | 6,820 | 2,640 | 7,050 | 1.0x |
+
+- **Most of the gain is the package's.** It makes Mongoose about 3 to 6 times as fast on either database. With it on both, KalkiDB is ahead for updates and reads with `lean()`, and about level for the rest, where Mongoose's own work is the limit.
+
 ### With MongoDB's driver and with our client
 
 MongoDB's driver 8.0.0 and [`packages/client`](../packages/client/README.md), which has the same methods. The client works with MongoDB too, so each database was measured with both.

@@ -1487,6 +1487,92 @@
    ]
   },
   {
+   "id": "nodejs-mongoose-package",
+   "title": "From Node.js with Mongoose, plain and with KalkiDB's package for it",
+   "source": "docs/benchmarks.md",
+   "note": "The package speeds up MongoDB as well. When kalkidb_with_package is compared with mongodb_plain, both the database and the library differ: show mongodb_with_package beside it.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "the branch of pull request 276 at main a361f452, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on 2 cores, Node.js on the other 2", "mongoose": "9.14.1, with its own mongodb 7.10.1", "figures": "medians of three rounds in which all took turns", "program": "tests/bench/mongoose.js", "kalkidb_mongoose": "packages/mongoose of pull request 276, default settings"},
+   "rows": [
+    {
+     "id": "nodejs-mongoose-package.find-by-id",
+     "label": "findById",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 73400, "mongodb_with_package": 71500, "kalkidb_plain": 16100, "mongodb_plain": 14000},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.03, "both_plain": 1.15, "kalkidb_with_package_against_mongodb_plain": 5.25}
+    },
+    {
+     "id": "nodejs-mongoose-package.find-by-id-lean",
+     "label": "findById with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 115000, "mongodb_with_package": 96700, "kalkidb_plain": 19400, "mongodb_plain": 16200},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.19, "both_plain": 1.19, "kalkidb_with_package_against_mongodb_plain": 7.1}
+    },
+    {
+     "id": "nodejs-mongoose-package.create",
+     "label": "create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 34100, "mongodb_with_package": 33400, "kalkidb_plain": 13200, "mongodb_plain": 11800},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.02, "both_plain": 1.12, "kalkidb_with_package_against_mongodb_plain": 2.9}
+    },
+    {
+     "id": "nodejs-mongoose-package.update-one",
+     "label": "updateOne",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 127000, "mongodb_with_package": 62300, "kalkidb_plain": 27400, "mongodb_plain": 20400},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 2.05, "both_plain": 1.34, "kalkidb_with_package_against_mongodb_plain": 6.26}
+    },
+    {
+     "id": "nodejs-mongoose-package.load-and-save",
+     "label": "findById, a change, and save()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 29700, "mongodb_with_package": 27700, "kalkidb_plain": 6170, "mongodb_plain": 5110},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.07, "both_plain": 1.21, "kalkidb_with_package_against_mongodb_plain": 5.8}
+    },
+    {
+     "id": "nodejs-mongoose-package.mixed",
+     "label": "70% findById, 15% updateOne, 15% create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 50000, "mongodb_with_package": 50700, "kalkidb_plain": 9990, "mongodb_plain": 9560},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 0.986, "both_plain": 1.04, "kalkidb_with_package_against_mongodb_plain": 5.23}
+    },
+    {
+     "id": "nodejs-mongoose-package.find-20",
+     "label": "find with an index, 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 7050, "mongodb_with_package": 6820, "kalkidb_plain": 2640, "mongodb_plain": 2620},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.03, "both_plain": 1.01, "kalkidb_with_package_against_mongodb_plain": 2.69}
+    }
+   ]
+  },
+  {
    "id": "nodejs-libraries-on-mongodb",
    "title": "The libraries for Node.js compared, all on MongoDB",
    "source": "docs/benchmarks.md",
