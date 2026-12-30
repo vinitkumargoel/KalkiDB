@@ -1,6 +1,6 @@
 //! Lists of buckets and of files, for the S3 door and the dashboard, and deleting a bucket, which has to know that no file is in it.
 use super::uploads::From;
-use super::{BUCKETS, Card, Files, OBJECTS};
+use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -28,19 +28,19 @@ pub struct Listing {
     pub next: Option<String>,
 }
 /// Cards are read so many at a time: the fewest, while each is likely to be in another group, and the most.
-const FEW: usize = 16;
-const MANY: usize = 1001;
+pub(super) const FEW: usize = 16;
+pub(super) const MANY: usize = 1001;
 
 /// Held by whoever puts a file into a bucket, and alone by whoever deletes the bucket: without it, a file could come between the look
 /// for files and the end of the bucket, and would be in no bucket. A bucket always has the same one of them. Only the primary writes, so
 /// it is enough to have them in this process.
 static GATES: [RwLock<()>; 16] = [const { RwLock::new(()) }; 16];
-fn gate(bucket: &str) -> &'static RwLock<()> {
+pub(super) fn gate(bucket: &str) -> &'static RwLock<()> {
     &GATES[hash_bytes(0, bucket.as_bytes()) as usize % GATES.len()]
 }
 
 /// The first text after all those that begin with this. None: there is none.
-fn past(s: &str) -> Option<String> {
+pub(super) fn past(s: &str) -> Option<String> {
     let mut o = s.to_string();
     while let Some(c) = o.pop() {
         // (the numbers between these two are no characters)
@@ -53,27 +53,27 @@ fn past(s: &str) -> Option<String> {
     None
 }
 /// Where to go on in the index.
-enum Start {
+pub(super) enum Start {
     /// At this key, or the first after it.
     At(String),
     After(String),
     End,
 }
 impl Start {
-    fn past(group: &str) -> Start {
+    pub(super) fn past(group: &str) -> Start {
         past(group).map_or(Start::End, Start::At)
     }
 }
 impl Wanted<'_> {
     /// The group that a key is in. It has to begin with the prefix.
-    fn group<'k>(&self, key: &'k str) -> Option<&'k str> {
+    pub(super) fn group<'k>(&self, key: &'k str) -> Option<&'k str> {
         if self.delimiter.is_empty() {
             return None;
         }
         let at = self.prefix.len() + key[self.prefix.len()..].find(self.delimiter)?;
         Some(&key[..at + self.delimiter.len()])
     }
-    fn begin(&self) -> Start {
+    pub(super) fn begin(&self) -> Start {
         if self.after < self.prefix || self.after.is_empty() {
             return Start::At(self.prefix.into());
         }
@@ -83,6 +83,19 @@ impl Wanted<'_> {
             None => Start::After(self.after.into()),
         }
     }
+}
+/// The condition for keys with this prefix from there on.
+pub(super) fn range(prefix: &str, from: &Start) -> Vec<u8> {
+    doc(|o| {
+        match from {
+            Start::At(k) => o.str("$gte", k),
+            Start::After(k) => o.str("$gt", k),
+            Start::End => {}
+        }
+        if let Some(end) = past(prefix) {
+            o.str("$lt", &end);
+        }
+    })
 }
 impl Files {
     /// Files of a bucket in the order of their keys' bytes.
@@ -125,22 +138,12 @@ impl Files {
         Ok(o)
     }
     /// The next cards in the order of the index, without what a list doesn't show: the content of a large file is a long list too.
-    fn cards(&mut self, bucket: &str, prefix: &str, from: &Start, most: usize) -> Res<Vec<u8>> {
+    pub(super) fn cards(&mut self, bucket: &str, prefix: &str, from: &Start, most: usize) -> Res<Vec<u8>> {
         self.ask(|o| {
             o.str("find", OBJECTS);
             let filter = doc(|o| {
                 o.str("b", bucket);
-                let range = doc(|o| {
-                    match from {
-                        Start::At(k) => o.str("$gte", k),
-                        Start::After(k) => o.str("$gt", k),
-                        Start::End => {}
-                    }
-                    if let Some(end) = past(prefix) {
-                        o.str("$lt", &end);
-                    }
-                });
-                o.doc("k", &range);
+                o.doc("k", &range(prefix, from));
             });
             o.doc("filter", &filter);
             o.doc("sort", &doc(|o| ["b", "k"].iter().for_each(|k| o.i32(k, 1))));
@@ -189,11 +192,12 @@ impl Files {
         })?;
         Ok(opt_int(&r, "n", 0) > 0)
     }
-    /// Deletes a bucket, and what was begun to be uploaded into it. False: there are files in it, and it stays.
+    /// Deletes a bucket, and what was begun to be uploaded into it. False: there are files in it, or versions of files, and it stays.
     pub fn remove_bucket(&mut self, name: &str) -> Res<bool> {
         let alone = gate(name).write().unwrap_or_else(|e| e.into_inner());
         let in_it = doc(|o| o.str("b", name));
-        if self.find_one(OBJECTS, &in_it)?.is_some() {
+        self.settle_bucket(name)?;
+        if self.find_one(OBJECTS, &in_it)?.is_some() || self.find_one(VERSIONS, &in_it)?.is_some() {
             return Ok(false);
         }
         let begun = self.uploads(name, &From::Key(String::new()), usize::MAX >> 33)?;
@@ -219,14 +223,19 @@ impl Files {
     }
     /// While this is held, the bucket can't be deleted. Whoever puts a card has it. An error with NS_NOT_FOUND: there is no such bucket.
     pub(super) fn hold_bucket(&mut self, name: &str) -> Res<RwLockReadGuard<'static, ()>> {
+        self.enter_bucket(name).map(|b| b.0)
+    }
+    /// The same, and whether the bucket keeps versions, which nobody changes meanwhile either.
+    pub(super) fn enter_bucket(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
         let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
-        if self.bucket(name)?.is_none() {
-            return err(NS_NOT_FOUND, "there is no bucket with this name");
+        match self.bucket(name)? {
+            Some(b) => Ok((held, Keep::of(&b))),
+            None => err(NS_NOT_FOUND, "there is no bucket with this name"),
         }
-        Ok(held)
     }
 }
-fn card(d: &[u8]) -> Res<Card> {
+/// Reads a card that has come without its content.
+pub(super) fn card(d: &[u8]) -> Res<Card> {
     let mut d = d.to_vec();
     d.pop();
     d.raw(ARRAY, b"c", &V::array([]).b);
