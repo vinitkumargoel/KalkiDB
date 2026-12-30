@@ -112,6 +112,26 @@ pub(super) fn long(cx: &Cx, mut coll: Option<Arc<Coll>>, more: usize, code: i32)
     }
     if depth > 0 { parse::few(all, code) } else { Ok(()) }
 }
+/// Refuses a $lookup or $unionWith whose own stages are too many together with those of the view that it reads.
+fn joined(cx: &Cx, p: &El) -> Res<()> {
+    for s in p.items().filter_map(|s| s.items().next()) {
+        let (what, code) = match s.key {
+            b"$lookup" => ("from", 12788402),
+            b"$unionWith" => ("coll", 7749501),
+            b"$facet" => {
+                s.items().try_for_each(|p| joined(cx, &p))?;
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(own) = get(s.v, b"pipeline").filter(|p| s.t == DOC && p.t == ARRAY) else { continue };
+        if let Some(name) = get(s.v, what.as_bytes()).and_then(|e| e.as_str()) {
+            long(cx, find_any(&cx.srv.db, &cx.run, &format!("{}.{name}", cx.db))?, own.items().count(), code)?;
+        }
+        joined(cx, &own)?;
+    }
+    Ok(())
+}
 /// Does this view, or one that it is on, do anything to its documents?
 fn has_stages(cx: &Cx, mut coll: Option<Arc<Coll>>) -> Res<bool> {
     while let Some(v) = coll.as_ref().and_then(|c| c.options().view.clone()) {
@@ -165,6 +185,9 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
         }
     }
     read.iter().filter(|r| r.2 == "find").try_for_each(|r| deep(cx, from, &r.0, &r.1, &mut vec![]))?;
+    if !read.is_empty() {
+        joined(cx, &p)?;
+    }
     if let Some(Stage::Source(n, _)) = stages.first()
         && n == "$changeStream"
         && let Some(n) = from.filter(|n| n.starts_with("system."))

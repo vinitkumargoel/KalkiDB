@@ -470,7 +470,7 @@ impl Fusion {
         }
         // a pipeline without the document counts as 0, and so does a score below that when another pipeline has the document
         let least = |i: usize, x: fn(&Got) -> f64| match f.got[i].as_ref().map(x) {
-            Some(x) if x > 0.0 || f.got.iter().flatten().count() == 1 || x == 0.0 && !f.got[..i].iter().any(Option::is_some) => V::f64(x),
+            Some(x) if x > 0.0 || f.got.iter().flatten().count() == 1 || x == 0.0 && !f.got.iter().zip(&self.inputs).any(|(g, p)| g.is_some() && p.name < self.inputs[i].name) => V::f64(x),
             _ => V::i32(0),
         };
         let value = |i: usize| if f.got[i].as_ref().is_some_and(|g| g.even) { V::i32(0) } else { least(i, |g| g.value) };
