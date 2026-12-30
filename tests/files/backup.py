@@ -27,17 +27,6 @@ class Set(Server):
         until(lambda: self.db.admin.command("hello")["isWritablePrimary"])
 
 
-class Member(Server):
-    """One that has its data, and its users, from another member."""
-
-    def start(self):
-        try:
-            super().start()
-        except pymongo.errors.NotPrimaryError:
-            self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
-            self.s3 = self.client()
-
-
 def until(f, seconds=150):
     end = time.time() + seconds
     while not f():
@@ -233,7 +222,7 @@ def another_member_goes_on():
         a.s3.create_bucket(Bucket="bucket")
         files = {}
         shutil.copy(f"{a.dir}/key", f"{dir}/key")
-        b = Member("--replSet", "rs0", "--keyFile", f"{dir}/key", dir=dir)
+        b = Server("--replSet", "rs0", "--keyFile", f"{dir}/key", dir=dir)
         try:
             admin = a.db.admin
             # (two can't go on without one of them, so the other one needs no vote while there are two)

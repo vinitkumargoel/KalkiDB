@@ -32,6 +32,8 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 2. Open the dashboard's page **Files** and make a key. Choose its buckets, and whether it may read, write, or also make and delete the buckets themselves.
 3. Copy the id and the secret. The secret is shown once.
 
+The same page shows buckets and files, takes uploads and makes links. It works without `--s3` too: only programs and links need that. [More about it](dashboard.md)
+
 ### Keys from a script
 
 Any of MongoDB's drivers can make them, signed in as a user that may manage users:
@@ -47,8 +49,18 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 | `write` | store, replace, copy and delete them too |
 | `manage` | make and delete the bucket too, and change its settings |
 
-`bucket: null` stands for all buckets, also later ones. `expires` (a date) ends a key, and `from: ["10.0.0.0/8"]` says which addresses it may come from. The other actions are `list`, `update`, `renew` (a new secret
-under the same id) and `delete`, each with the `id`. A key that was stopped or deleted is refused from the next request on.
+`bucket: null` stands for all buckets, also later ones. `expires` (a date) ends a key, and `from: ["10.0.0.0/8"]` says which addresses it may come from. Whatever changes about a key counts from the next request on, also for
+links that were made with it:
+
+```js
+db.adminCommand({ manageS3Keys: "list" })                                       // never shows a secret
+db.adminCommand({ manageS3Keys: "update", id: "KALKI…", stopped: true })
+db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })                        // a new secret; the old one ends at once
+db.adminCommand({ manageS3Keys: "delete", id: "KALKI…" })
+```
+
+**Who can get at a secret:** S3's signatures need the secret itself, so the server keeps it, unencrypted, in its data directory. Whoever can read those files has it, and so has whoever gets a backup that was made without `--backupKey`.
+No command shows it, and `mongodump` leaves it out: keys that come back with `mongorestore` have to be renewed.
 
 ## Use it
 
@@ -63,6 +75,8 @@ aws s3 mb s3://photos
 aws s3 sync ./pictures s3://photos/2026
 aws s3 ls s3://photos/2026/
 ```
+
+`aws s3 presign` of version 1 of this program, and boto3, make links with an old kind of signature unless they are told `signature_version = s3v4`, as in the first example. The refusal says so. For the program it goes in `~/.aws/config`, under `s3 =`.
 
 ### JavaScript
 
@@ -88,22 +102,26 @@ aws s3api put-bucket-cors --bucket photos --cors-configuration '{"CORSRules": [{
 await fetch(uploadLink, { method: "PUT", body: file });
 ```
 
-A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped.
+A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped or renewed. The rule for CORS is no lock: it only tells browsers which pages may
+read, and whoever has a link needs no browser.
 
 ### Behind a proxy or a tunnel
 
-The signature covers the address, so a proxy has to pass on the header `Host` as it came: `proxy_set_header Host $http_host;` in nginx. Give nginx `client_max_body_size 0;` and `proxy_request_buffering off;` too, or it
-refuses or stores large uploads itself. Name the proxy with `--s3Proxy` if keys are bound to addresses. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above
+The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone: `proxy_set_header Host $http_host;` in nginx, `ProxyPreserveHost On` in Apache. Caddy and Traefik do
+so by themselves. It must not add headers that begin with `x-amz-`. Give nginx `client_max_body_size 0;` and `proxy_request_buffering off;` too, or it refuses or stores large uploads itself.
+
+Name the proxy with `--s3Proxy 127.0.0.1`, or all requests seem to come from it, and keys that are bound to addresses don't work. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above
 send them by themselves.
 
 ## What is there, and what isn't
 
 | | |
 | --- | --- |
-| **Files** | put, get, head, delete, up to 1,000 deletes in one request, copy, parts of a file (`Range`), conditions (`If-Match` and the others), own headers (`x-amz-meta-…`), `Cache-Control` and its kind |
+| **Files** | put, get, head, delete, up to 1,000 deletes in one request, copy, parts of a file (`Range`), own headers (`x-amz-meta-…`), `Cache-Control` and its kind, also set by a link (`response-content-disposition`) |
+| **Conditions** | `If-None-Match: *` stores a file only if there is none of that name, `If-Match` only if it is still the one you know. Of many who try at once, one wins. Reading has all four |
 | **Large files** | uploads in parts, side by side, up to 10,000 parts of 5 MB to 5 GB, also copied from other files |
 | **Lists** | by page, prefix and delimiter, both versions |
-| **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1 and SHA-256: compared when a file comes, and given back |
+| **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
 | **Signatures** | version 4, in headers, links and pieces |
 | **Buckets** | make, delete, list, CORS |
 
@@ -114,8 +132,9 @@ signatures of version 2. Asked for a setting that it doesn't have, the server an
 | --- | --- |
 | Name of a file | 1,024 bytes of UTF-8 |
 | Name of a bucket | 3 to 63 small letters, digits, dots and dashes |
-| One upload in a single request | 5 GB |
+| One upload or copy in a single request | 5 GB |
 | Parts of an upload | 10,000, each but the last at least 5 MB. An upload that isn't finished is given up after 7 days |
+| Slow lines | An upload or a download may take as long as it likes, at 4 KB a second or more on average. One that is silent for a minute ends |
 | Connections at a time | 256. Past that the answer is 503, and programs try again |
 | Everything together | what the disk holds |
 
@@ -129,22 +148,32 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 ```
 
 - **A file is there when the upload is answered**, on the disk and not only in memory, also after a power cut. An upload that was cut off leaves nothing to see.
+- **Nothing is ever in memory as a whole**, however large it is.
 - **Whoever reads while a file is replaced** gets the old one or the new one, whole.
 - **Files are not compressed**, as images and films hardly shrink. `--compress` changes nothing for them.
-- **Every record has a checksum.** The server reads old files in the background and names damaged ones in the log.
+- **Every record has a checksum.** The server reads old files in the background and names damaged ones in the log. `db.serverStatus().files` counts them (`damaged`), and says how many files there are and how much room they take.
+  `kalkidb --repairTo` [saves files too](repair.md), and names those whose content is lost.
+- **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back when their volume is mostly empty, some time later. Reckon with free disk for that.
 - **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on.
 
 ## Backups
 
-- **`--backupTo` saves files too**, each byte once, and `kalkidb restore` brings them back with the documents of the same moment. [How to set it up](backups.md)
-- **`createBackup`** makes a copy that has them.
-- **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused. To take files elsewhere, use `aws s3 sync`.
+- **`--backupTo` saves files too**, within seconds and each byte once: 100 GB of images take about 100 GB there, however many full backups are kept. Deleted ones go when `--backupKeep` is over. [How to set it up](backups.md)
+- **`kalkidb restore`** brings them back with the documents, to the same moment: files deleted later are there again. If the backup lacks the content of some, it stops and names them. `--evenDamaged` restores the rest.
+- **In a replica set** another member that takes over the saving sends all files once more, as each arranges them in its own way.
+- **`createBackup`** makes a copy that has them. It shares full volumes with the server and copies up to 256 MB of the newest.
+- **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused: leave them out with `--nsExclude 'kalkidb_files.*'`. To take files elsewhere, use `aws s3 sync`.
 
 ## Replica sets
 
-Files are copied to all members. An upload is answered when a majority has it on disk, so nothing that was confirmed is lost with one machine. Send uploads to the primary. A member that has been away fetches what it lacks from the
-others. [Sharded clusters](sharding.md) are not supported: a router has no `--s3`.
+Start every member with `--s3`. An upload is answered when a majority has the file on disk, so nothing that was confirmed is lost with one machine of three. The others get it a moment later.
+
+- **Send uploads to the primary.** The others refuse them with the status 503 and name it. They answer reads, perhaps with a state that is a little old.
+- **A new member**, or one that was away, copies the database first and then the files. Until it has all, `rs.status().files` says how many it lacks, and it reads those from the others.
+- **An upload takes longer** by the time the network needs to bring the file to the next member.
+
+[Sharded clusters](sharding.md) are not supported: a router has no `--s3`.
 
 ## What it costs
 
