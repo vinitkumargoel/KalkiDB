@@ -95,7 +95,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
         }
         "drop" => {
             if !files.remove_bucket(bucket)? {
-                return bad("There are files in this bucket. Delete them first.");
+                return bad("There are files in this bucket, or old versions of files. Delete them first.");
             }
             tell(bucket, "deleted", by);
             Ok(())

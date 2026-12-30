@@ -276,10 +276,7 @@ def clock():
 def versions(s):
     """Old versions and marks of deleted files."""
     b, f = bucket(s, "versions"), s.inside.kalkidb_files
-    if "versions" not in f.list_collection_names():
-        f.versions.create_index([("b", 1), ("k", 1), ("v", 1)], unique=True, name="place")
-        f.versions.create_index([("b", 1), ("k", 1), ("o", -1)], name="newest")
-    f.buckets.update_one({"_id": b}, {"$set": {"versions": "on"}})
+    s.s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
 
     def card(k, o, age, **more):
         v = f"{o:010x}{random.getrandbits(88):022x}" if o else ""
@@ -309,7 +306,7 @@ def versions(s):
     # as the server itself makes them: replaced, deleted by the rule, and in the end nothing is left
     give(s, b, rule(filter={"Prefix": "live"}, Expiration={"Days": 2}, NoncurrentVersionExpiration={"NoncurrentDays": 2}))
     for i in range(3):
-        s.s3.put_object(Bucket=b, Key="live", Body=b"")
+        s.s3.put_object(Bucket=b, Key="live", Body=b"x" * 5000)
     assert len(left()["live"]) == 2
     until(lambda: not f.objects.count_documents({"b": b, "k": "live"}), 20, "the file has gone")
     assert f.versions.find_one({"b": b, "k": "live"}, sort=[("o", -1)])["gone"], "it leaves a mark"

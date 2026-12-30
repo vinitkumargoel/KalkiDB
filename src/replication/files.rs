@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The collections whose documents name blobs, in the field c (doors/files).
-const CARDS: [&str; 2] = ["kalkidb_files.objects", "kalkidb_files.parts"];
+const CARDS: [&str; 3] = ["kalkidb_files.objects", "kalkidb_files.parts", "kalkidb_files.versions"];
 /// Bytes of a blob in one answer.
 const PART: u64 = 4 << 20;
 /// How long another member may take for one of them, and to be reached.
