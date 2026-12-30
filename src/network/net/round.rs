@@ -394,7 +394,7 @@ impl Loop {
         work::from(fd);
         log::missed();
         // (its reply is complete when this ends)
-        let packs = log::alone();
+        let packs = log::alone(false);
         let risky = self.guarded() && self.srv.db.log.short_of_room(m.len());
         let apart = risky && !cmd::only_reads(cmd::name_of(m));
         // the replies before it are lent too then

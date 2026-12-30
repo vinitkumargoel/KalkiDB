@@ -138,6 +138,8 @@ impl Log {
     /// Gives back memory and disk space that writing has not needed for a while. Called once a second.
     pub fn tidy(&self) {
         self.window.tidy();
+        let plain = self.segs.iter().enumerate().filter(|(i, s)| s.seq.load(Relaxed) != 0 && !self.packs.is_packed(*i));
+        self.packs.note_plain(plain.map(|(_, s)| s.used.load(Relaxed) as u64).sum());
         let now = self.written();
         if self.calm.swap(now, Relaxed) != now || self.stands() || !self.all_pushed() || fail::over() {
             return;
