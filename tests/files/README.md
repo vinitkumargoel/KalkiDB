@@ -26,6 +26,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
+| `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
 | `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |

@@ -6,6 +6,7 @@
 //! leaves behind is a blob that no card names, which tend.rs finds.
 mod card;
 mod events;
+mod hurt;
 mod list;
 mod numbers;
 pub mod public;
@@ -314,8 +315,7 @@ impl Files {
             let end = at + p.len;
             if from < end && at < to {
                 let (a, b) = (from.max(at) - at, to.min(end) - at);
-                let here = self.blobs().read(&p.id, a, b).map(|r| Box::new(r) as Box<dyn Read + Send>);
-                all.push(here.or_else(|| Some(Box::new(others::read(&self.srv, &p.id, a, b)?) as _))?);
+                all.push(Box::new(others::read(&self.srv, &p.id, a, b)?) as Box<dyn Read + Send>);
             }
             at = end;
         }

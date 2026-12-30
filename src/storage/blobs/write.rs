@@ -215,7 +215,9 @@ impl Writer {
             k.open.remove(&self.id);
             k.done(self.id);
             // (another member's blob may come a second time)
+            k.bytes += self.len;
             let old = k.blobs.insert(self.id, Blob { len: self.len, spots: self.spots.clone().into() })?;
+            k.bytes -= old.len;
             k.release(&old.spots);
             Some(k.take_dead(volumes_of(&old.spots)))
         });

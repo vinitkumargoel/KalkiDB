@@ -6,16 +6,20 @@
 //! - What a member lacks all the same (it was away, copied everything, went back, or was slower than the majority) it notices when the
 //!   card comes along with the log, or when it looks through all cards after a start. `fill` fetches it, the newest first.
 //!
-//! Until it has a blob, a member reads it from another one (`read`).
+//! Until it has a blob, a member reads it from another one (`read`). The same helps where its own is damaged, until that is mended (mend.rs).
 //!
 //! No lock of this file is held while another member is asked, nor while the state of the member is looked at.
+mod mend;
+
+pub use mend::mend;
+
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::repl;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
-use crate::storage::blobs::{Id, Writer};
+use crate::storage::blobs::{Id, Reader, Writer};
 use crate::storage::log::{PATCH, PUT, Rec};
 use crate::storage::store::Coll;
 use crate::types::bson::*;
@@ -26,7 +30,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The collections whose documents name blobs, in the field c (doors/files).
-const CARDS: [&str; 2] = ["kalkidb_files.objects", "kalkidb_files.parts"];
+const CARDS: [&str; 3] = ["kalkidb_files.objects", "kalkidb_files.parts", "kalkidb_files.versions"];
+/// For the checksum of what goes from one member to another.
+const SUM: u64 = 5;
 /// Bytes of a blob in one answer.
 const PART: u64 = 4 << 20;
 /// How long another member may take for one of them, and to be reached.
@@ -77,6 +83,7 @@ pub(super) struct Shared {
     lines: Mutex<HashMap<String, Vec<Peer>>>,
     /// By the addresses of the other members.
     desks: Mutex<HashMap<String, Arc<Desk>>>,
+    mends: Mutex<mend::Mends>,
 }
 /// The uploads that one member is to be told of.
 #[derive(Default)]
@@ -246,7 +253,8 @@ pub(super) fn take(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("have", have);
     Ok(())
 }
-/// _filesRead: bytes of a blob from an offset on, `most` at most, and how long it is. Nothing: it is not here.
+/// _filesRead: bytes of a blob from an offset on, `most` at most, their checksum, and how long it is. Nothing: it is not here. Fewer bytes:
+/// what comes then is damaged. An error: it is already the first one.
 pub(super) fn give(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     repl(cx)?;
     let blobs = &cx.srv.db.blobs;
@@ -257,8 +265,13 @@ pub(super) fn give(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // (it may have gone since, or the other knows of a longer one)
     let Some(mut r) = blobs.read(&id, from.min(to), to) else { return Ok(()) };
     let mut b = Vec::with_capacity(r.left() as usize);
-    r.read_to_end(&mut b).or_else(|e| err(DAMAGED, e.to_string()))?;
+    if let Err(e) = r.read_to_end(&mut b)
+        && b.is_empty()
+    {
+        return err(DAMAGED, e.to_string());
+    }
     o.i64("n", len as i64);
+    o.i64("s", hash_bytes(SUM, &b) as i64);
     o.bin("b", 0, &b);
     Ok(())
 }
@@ -280,7 +293,7 @@ impl Repl {
     }
 }
 impl Shared {
-    /// Bytes of a blob from another member, and how long it is. None: it doesn't have it.
+    /// Bytes of a blob from another member, at least one if there is one and `most` is not 0, and how long it is. None: it doesn't have it.
     fn part(&self, srv: &Server, host: &str, id: &Id, from: u64, most: u64) -> Res<Option<(u64, Vec<u8>)>> {
         let body = doc(|o| {
             o.raw(OID, b"_filesRead", id);
@@ -289,7 +302,12 @@ impl Shared {
             o.str("$db", "admin");
         });
         let d = self.ask(host, &body, ANSWER, &|| !srv.quit.load(Acquire))?;
-        Ok(get(&d, b"b").filter(|b| b.t == BIN).map(|b| (opt_int(&d, "n", 0) as u64, b.v[5..].to_vec())))
+        let Some(b) = get(&d, b"b").filter(|b| b.t == BIN).map(|b| &b.v[5..]) else { return Ok(None) };
+        // (an older version sends none)
+        if get(&d, b"s").is_some() && opt_int(&d, "s", 0) as u64 != hash_bytes(SUM, b) {
+            return err(DAMAGED, "the content of a file was damaged on its way");
+        }
+        Ok(Some((opt_int(&d, "n", 0) as u64, b.to_vec())))
     }
     /// Gets a blob from another member, if it isn't here. False: nobody has it, or somebody else fetches it now and this one is not to
     /// `wait` for that. An error: it could not be written here.
@@ -311,20 +329,24 @@ impl Shared {
     }
     fn copy(&self, r: &Repl, srv: &Server, id: &Id, first: Option<&str>) -> Res<bool> {
         let mut new: Option<Writer> = None;
-        for host in r.holders(first) {
-            // it is the same everywhere: one goes on where another has left off
-            loop {
-                let at = new.as_ref().map_or(0, |w| w.len());
-                let Ok(Some((len, b))) = self.part(srv, &host, id, at, PART) else { break };
-                let w = new.get_or_insert_with(|| srv.db.blobs.begin_as(*id));
-                w.add(&b)?;
-                if w.len() == len {
-                    new.take().unwrap().finish()?;
-                    return Ok(true);
-                }
-                if b.is_empty() || w.len() > len {
-                    return err(INTERNAL_ERROR, format!("the content of a file is not the same on all members: {host} has {len} bytes of {}", crate::base::hash::hex(id)));
-                }
+        let hosts = r.holders(first);
+        let (mut now, mut in_vain) = (0, 0);
+        // it is the same everywhere: one goes on where another has left off, also where that one's is damaged
+        while in_vain < hosts.len() {
+            let (host, at) = (&hosts[now], new.as_ref().map_or(0, |w| w.len()));
+            let Ok(Some((len, b))) = self.part(srv, host, id, at, PART) else {
+                (now, in_vain) = ((now + 1) % hosts.len(), in_vain + 1);
+                continue;
+            };
+            in_vain = 0;
+            let w = new.get_or_insert_with(|| srv.db.blobs.begin_as(*id));
+            w.add(&b)?;
+            if w.len() == len {
+                new.take().unwrap().finish()?;
+                return Ok(true);
+            }
+            if b.is_empty() || w.len() > len {
+                return err(INTERNAL_ERROR, format!("the content of a file is not the same on all members: {host} has {len} bytes of {}", crate::base::hash::hex(id)));
             }
         }
         Ok(false)
@@ -473,16 +495,23 @@ impl Repl {
 
 // ---- reading what is not here ----
 
-/// Reads bytes from..to of a blob that this member doesn't have yet from one that does. None: nobody has it, or there is no other.
+/// Reads bytes from..to of a blob: here, and from another member what this one doesn't have yet or can't read any more. None: nobody has it.
 pub fn read(srv: &Arc<Server>, id: &Id, from: u64, to: u64) -> Option<Far> {
-    let r = srv.repl.as_ref().filter(|r| r.several())?;
-    let has = |h: &String| r.files.part(srv, h, id, 0, 0).ok().flatten().is_some_and(|(len, _)| to <= len);
-    let host = r.holders(None).into_iter().find(has)?;
-    Some(Far { srv: srv.clone(), host, id: *id, from, to, buf: io::Cursor::default() })
+    let here = srv.db.blobs.read(id, from, to);
+    let mut host = String::new();
+    if here.is_none() {
+        let r = srv.repl.as_ref().filter(|r| r.several())?;
+        let has = |h: &String| r.files.part(srv, h, id, 0, 0).ok().flatten().is_some_and(|(len, _)| to <= len);
+        host = r.holders(None).into_iter().find(has)?;
+    }
+    Some(Far { srv: srv.clone(), here, host, id: *id, from, to, buf: io::Cursor::default() })
 }
-/// Bytes of a blob on another member.
+/// Bytes of a blob, wherever they are.
 pub struct Far {
     srv: Arc<Server>,
+    /// As long as this member can read it.
+    here: Option<Reader>,
+    /// Who had it when the reading began. Empty: this one.
     host: String,
     id: Id,
     from: u64,
@@ -490,22 +519,40 @@ pub struct Far {
     buf: io::Cursor<Vec<u8>>,
 }
 impl Far {
-    /// The next bytes: from here, if the blob has come meanwhile, or from whoever has it now.
+    /// The next bytes: from here, if the blob has come meanwhile or only a piece of it is damaged, or from whoever has it now.
     fn more(&self) -> Option<Vec<u8>> {
         let most = PART.min(self.to - self.from);
         if let Some(mut r) = self.srv.db.blobs.read(&self.id, self.from, self.from + most) {
             let mut b = vec![];
-            return r.read_to_end(&mut b).ok().map(|_| b);
+            // (what comes before the damage is good)
+            if r.read_to_end(&mut b).is_ok() || !b.is_empty() {
+                return Some(b);
+            }
         }
-        let r = self.srv.repl.as_ref()?;
+        let r = self.srv.repl.as_ref().filter(|r| r.several())?;
         let ask = |h: &str| r.files.part(&self.srv, h, &self.id, self.from, most).ok().flatten().map(|p| p.1).filter(|b| !b.is_empty());
-        ask(&self.host).or_else(|| r.holders(None).iter().find_map(|h| ask(h)))
+        // (a member may be away for a moment)
+        (0..5).find_map(|i| {
+            std::thread::sleep(Duration::from_millis(200) * i);
+            Some(&self.host).filter(|h| !h.is_empty()).and_then(|h| ask(h)).or_else(|| r.holders(None).iter().find_map(|h| ask(h)))
+        })
     }
 }
 impl Read for Far {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let mut why = None;
+        if let Some(r) = &mut self.here {
+            match r.read(b) {
+                Ok(n) => {
+                    self.from += n as u64;
+                    return Ok(n);
+                }
+                Err(e) => why = Some(e),
+            }
+            self.here = None;
+        }
         if self.buf.position() == self.buf.get_ref().len() as u64 && self.from < self.to && !b.is_empty() {
-            let new = self.more().ok_or_else(|| io::Error::other("no member has the rest of this file any more"))?;
+            let new = self.more().ok_or_else(|| why.unwrap_or_else(|| io::Error::other("no member has the rest of this file any more")))?;
             self.from += new.len() as u64;
             self.buf = io::Cursor::new(new);
         }
