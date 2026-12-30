@@ -3,13 +3,15 @@ use crate::backups::archive::{Archive, Line, Piece, object_of, spans};
 use crate::backups::common::{Place, common};
 use crate::backups::moment::{cluster_moment, second_of};
 use crate::backups::vault::Key;
+use crate::backups::volumes::{self, Joined, Saved};
 use crate::base::stop::quit;
 use crate::replication::member::order;
 use crate::replication::records;
+use crate::storage::blobs::sound;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, BufReader, Read};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -115,6 +117,10 @@ fn list(a: &Archive) -> io::Result<()> {
         }
         println!("  Changes: {} in {} files", size(parts.iter().map(|p| p.bytes).sum()), parts.len());
     }
+    let volumes = volumes::all(a)?;
+    if !volumes.is_empty() {
+        println!("\nStored files: {} in {} volumes, before they are packed. Each byte of them is there once.", size(volumes.values().flatten().map(|r| r.to - r.from).sum()), volumes.len());
+    }
     let files = a.vault.place.list("files/")?;
     println!("\nData files in all: {} in {} files. Those that several full backups share are there once.", size(files.iter().map(|f| f.bytes).sum()), files.len());
     Ok(())
@@ -129,22 +135,26 @@ struct Check<'a> {
     parts: usize,
     /// Each file once, by its name, and the full backups that need it.
     needed: HashMap<String, (Piece, Vec<String>)>,
+    /// Volumes of stored files.
+    volumes: usize,
 }
 /// Returns how much is wrong.
 fn verify(a: &Arc<Archive>) -> io::Result<usize> {
     let start = Instant::now();
-    let mut c = Check { archive: a, bad: 0, bytes: 0, fulls: 0, parts: 0, needed: HashMap::new() };
+    let mut c = Check { archive: a, bad: 0, bytes: 0, fulls: 0, parts: 0, needed: HashMap::new(), volumes: 0 };
     for l in a.lines()? {
         c.line(&l)?;
     }
     c.files()?;
+    c.stored()?;
     println!(
-        "Read {} of data in {:.1} s: {} full backups in {} files, and {} files with changes. {}",
+        "Read {} of data in {:.1} s: {} full backups in {} files, {} files with changes{}. {}",
         size(c.bytes),
         start.elapsed().as_secs_f64(),
         c.fulls,
         c.needed.len(),
         c.parts,
+        if c.volumes > 0 { format!(", and {} volumes of stored files", c.volumes) } else { String::new() },
         if c.bad == 0 { "All is as it was written.".into() } else { format!("{} of them are damaged.", c.bad) }
     );
     Ok(c.bad)
@@ -175,6 +185,7 @@ impl Check<'_> {
             for p in pieces.unwrap_or_default() {
                 self.needed.entry(p.name.clone()).or_insert((p, vec![])).1.push(time(f.wall));
             }
+            self.note(|| format!("the full backup of {}, or the changes after it", time(f.wall)), volumes::needed(a, &l.id, f))?;
         }
         for (p, b) in parts.iter().zip(a.ahead(parts.iter().map(|p| p.name.clone()).collect())) {
             self.parts += 1;
@@ -206,6 +217,26 @@ impl Check<'_> {
             }
         }
         self.needed = needed;
+        Ok(())
+    }
+    /// The content of stored files: all of it, as also the changes need it.
+    fn stored(&mut self) -> io::Result<()> {
+        let a = self.archive;
+        for (id, ranges) in volumes::all(a)? {
+            self.volumes += 1;
+            let s = Saved { ranges };
+            let what = || format!("volume {id:016x} of the stored files");
+            if !s.whole() {
+                self.wrong(format!("{}: there are only {} bytes of it without a gap", what(), s.end()));
+                continue;
+            }
+            self.bytes += s.end();
+            let Some(found) = self.note(what, sound(id, &mut BufReader::with_capacity(1 << 20, Joined::new(a, &s))))? else { continue };
+            // it is what was sent, as each chunk in the archive has a proof of its own
+            if !found.bad.is_empty() {
+                println!("Note: {} has {} damaged places, the first at byte {}. They were there when it was saved: a crash may leave some that belong to no file", what(), found.bad.len(), found.bad[0]);
+            }
+        }
         Ok(())
     }
 }

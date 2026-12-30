@@ -5,6 +5,7 @@
 //!   archive                    what this place is, readable without the key
 //!   key                        shows whether a key is the right one
 //!   files/<ab>/<name>          data files, named by what is in them, so one that has not changed since the last backup is there once
+//!   volumes/...                content of stored files. volumes.rs says how, and what else it keeps under lines/
 //!   lines/<line>/about         one history of a database. A server goes on with the line that holds its own past, or begins another
 //!   lines/<line>/writer        which member writes to it, and up to when everything is there
 //!   lines/<line>/full/<when>-<optime>.<term>     a full backup: the names of its files
@@ -29,11 +30,11 @@ use std::sync::Arc;
 const FORMAT: i64 = 1;
 
 /// Reads a number as names have it: the optime and the term.
-fn read_place(s: &str) -> Option<Stamp> {
+pub(super) fn read_place(s: &str) -> Option<Stamp> {
     let (ts, term) = s.split_once('.')?;
     Some(Stamp { ts: u64::from_str_radix(ts, 16).ok().filter(|_| ts.len() == 16)?, term: term.parse().ok()?, wall: 0, flags: 0 })
 }
-fn show_place(s: &Stamp) -> String {
+pub(super) fn show_place(s: &Stamp) -> String {
     format!("{:016x}.{}", s.ts, s.term)
 }
 /// A full backup, as its name tells it.
