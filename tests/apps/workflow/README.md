@@ -24,7 +24,7 @@ python3 run.py --db mongo --mongod /path/to/mongod --keep     # the same on Mong
 
 ## What was found on 30 December 2026
 
-Against MongoDB 9.0.9, on commit `8df713e4`. The first is fixed, the others were open then.
+Against MongoDB 9.0.9, on commit `8df713e4`. 1, 3 and 4 have been fixed since; 2 is open.
 
 ### 1. Reports on a replica set waited for other people's writes, and failed (serious, fixed)
 
@@ -55,14 +55,14 @@ also compare it with what the command's own thread put into the log, so that a n
 it uses the index. MongoDB joins neighbouring `$match` stages first. It is the same after `$set` and `$lookup`, and it is what happens when a view ends in a `$match`: a `$lookup` of
 200 runs in such a view of 20,000 steps took 1,609 ms, and 16 ms on MongoDB.
 
-### 3. Change streams say "update" where MongoDB says "replace" (small)
+### 3. Change streams say "update" where MongoDB says "replace" (small, fixed)
 
 `repro.py change_events`
 
 An update with a pipeline that puts a new field before all others is an `update` event when `_id` has 14 characters or more. MongoDB sends `replace`, with
 `fullDocument`. A stream that filters by `operationType` or `fullDocument` misses it. The length of `_id` seems to be counted in the comparison of sizes.
 
-### 4. `removedFields` after `$rename` is in another order (cosmetic)
+### 4. `removedFields` after `$rename` is in another order (cosmetic, fixed)
 
 `repro.py change_events`
 
