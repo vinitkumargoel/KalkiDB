@@ -259,10 +259,11 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     if let Some(at) = &o.s3 {
-        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default()));
+        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default(), o.s3_domains.take().unwrap_or_default()));
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     files::tend(srv);
+    files::events::start(srv, o.events_to.take().unwrap_or_default());
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };

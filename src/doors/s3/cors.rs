@@ -2,7 +2,7 @@
 //! page's address. This is no lock: whoever has a key or a link needs no browser. It keeps pages from using what a visitor could reach.
 use super::no::{No, no, no_bucket};
 use super::xml::{all, body, malformed, page, put as element, unescaped};
-use super::{Call, plain, unescape};
+use super::{Call, plain};
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
 use crate::doors::web_server::{Answer, Request};
@@ -192,18 +192,16 @@ pub struct Unsigned<'a> {
     pub r: &'a Request,
 }
 /// The headers that let a page read the answer to this request, be it a file or a refusal. Empty if it comes from no page, or no rule
-/// is for it. (Every answer of the door has `Vary: Origin`, so that no cache gives one page what was meant for another.)
-pub fn headers(srv: &Arc<Server>, r: &Request) -> String {
+/// is for it. `bucket`: the one that it is about. (Every answer of the door has `Vary: Origin`, so that no cache gives one page what was meant for another.)
+pub fn headers(srv: &Arc<Server>, r: &Request, bucket: &str) -> String {
     // (an answer to OPTIONS has its own)
     let Some(method) = METHODS.iter().find(|m| m.eq_ignore_ascii_case(&format!("{:?}", r.method))) else { return String::new() };
     let Some(origin) = &r.origin else { return String::new() };
-    let bucket = r.path[1..].split('/').next().unwrap_or("");
-    let Ok(bucket) = String::from_utf8(unescape(bucket)) else { return String::new() };
     if bucket.is_empty() || bucket.contains('\0') {
         return String::new();
     }
     // (an answer without them is no worse than one that could not be given at all)
-    let Ok(Some(b)) = Files::new(srv).bucket(&bucket) else { return String::new() };
+    let Ok(Some(b)) = Files::new(srv).bucket(bucket) else { return String::new() };
     rules(&b).iter().find(|r| r.allows(origin, method)).map_or(String::new(), |r| r.tell(origin))
 }
 

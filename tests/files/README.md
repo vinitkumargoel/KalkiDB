@@ -18,6 +18,8 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
+| `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
+| `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |
@@ -26,6 +28,7 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
+| `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |
 | `full_disk.py` | uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `hostile.py` | broken requests, wrong signatures, strange names, crowds of slow senders, random changes |

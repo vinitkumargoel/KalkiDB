@@ -131,6 +131,7 @@ impl Blobs {
             known.volumes.insert(v.id, Arc::new(v));
         }
         known.blobs = all.whole();
+        known.bytes = known.blobs.values().map(|b| b.len).sum();
         Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), checks: Default::default() }))
     }
 }

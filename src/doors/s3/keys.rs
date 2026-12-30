@@ -57,13 +57,18 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(u: &User) -> Option<S3Key> {
-        let d = KIND.settings(u)?;
+        // (one of them is no key: it has what events are signed with)
+        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER)?;
         let key = Key::of(&KIND, u, d)?;
         Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, places: places(d).unwrap_or_default() })
     }
     fn new(by: &str) -> S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
         S3Key { id: id.clone(), secret: secret(), key: Key::with(&KIND, id, by), places: vec![] }
+    }
+    /// One that isn't kept anywhere, has no id and may do nothing.
+    pub fn nobody() -> S3Key {
+        S3Key { id: String::new(), secret: String::new(), key: Key::with(&KIND, String::new(), ""), places: vec![] }
     }
     /// May it do this there? `bucket`: None asks whether it may in all buckets.
     pub fn may(&self, bucket: Option<&str>, level: Level) -> bool {

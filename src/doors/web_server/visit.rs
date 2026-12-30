@@ -8,7 +8,7 @@ use crate::base::work;
 use crate::commands::cmd::Server;
 use crate::network::tls::Secure;
 use std::io::{self, ErrorKind, Read, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -159,6 +159,14 @@ impl Visit {
         }
         if self.move_to(Place::Busy) { Ok(true) } else { Err(late()) } // it has just been ended
     }
+    /// Whoever it is gets something that is for everyone, and one of the places for that. `from`: the address that sends the request, which
+    /// a proxy may have passed on. False: there is none.
+    pub fn guest(&mut self, from: IpAddr) -> io::Result<bool> {
+        if !self.site.welcome(from, self.peer.client) {
+            return Ok(false);
+        }
+        if self.move_to(Place::Guest(from)) { Ok(true) } else { Err(late()) }
+    }
     /// Says whether another request may follow this one.
     pub fn stay(&mut self, yes: bool) {
         self.last = !yes;
@@ -267,7 +275,7 @@ impl Visit {
     fn idle_place(&self, code: &str, large: bool) -> Option<Place> {
         let good = self.site.service.rules().programs.is_some() || matches!(code, "200 OK" | "202 Accepted" | "304 Not Modified");
         let ok = !self.last && !self.unread && good && (!large || self.site.service.takes_files()) && self.quiet() && !self.site.quits();
-        if ok { self.site.rest() } else { None }
+        if ok { self.site.rest(&self.place) } else { None }
     }
     fn send(&mut self, a: Answer) -> io::Result<()> {
         let files = self.site.service.takes_files();

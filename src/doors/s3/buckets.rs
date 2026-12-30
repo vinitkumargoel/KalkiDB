@@ -15,11 +15,11 @@ pub fn is_name(b: &str) -> bool {
     let fits = (3..=63).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-');
     fits && ends(b.bytes().next()) && ends(b.bytes().last()) && !b.contains("..") && b.parse::<std::net::Ipv4Addr>().is_err()
 }
-/// Files are only for those with a key. Whoever wants something else should not believe that it is so.
+/// Access lists open nothing. Whoever wants that should not believe that it is so.
 fn stays_private(c: &Call) -> Result<(), No> {
     let others = c.r.headers.iter().any(|(k, _)| k.starts_with("x-amz-grant-"));
     if others || !matches!(c.r.header("x-amz-acl"), None | Some("private" | "bucket-owner-full-control" | "bucket-owner-read")) {
-        return Err(not_here("access for others than the keys"));
+        return Err(not_here("access lists for others than the keys. A bucket policy can let everyone read"));
     }
     Ok(())
 }
@@ -112,7 +112,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             }
             Ok(plain("200 OK", String::new()))
         }
-        (Method::Delete, "tagging" | "policy" | "lifecycle" | "website" | "encryption" | "replication" | "ownershipControls" | "publicAccessBlock") => nothing_to_delete(c),
+        (Method::Delete, "tagging" | "lifecycle" | "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -128,13 +128,10 @@ fn setting(about: &str) -> Result<Answer, No> {
         "accelerate" => Ok(page("AccelerateConfiguration", "")),
         "requestPayment" => Ok(page("RequestPaymentConfiguration", "<Payer>BucketOwner</Payer>")),
         "acl" => Ok(page("AccessControlPolicy", &full_control())),
-        "policy" | "policyStatus" => none("NoSuchBucketPolicy", "This bucket has no policy."),
         "lifecycle" => none("NoSuchLifecycleConfiguration", "This bucket has no lifecycle."),
-        "website" => none("NoSuchWebsiteConfiguration", "This bucket is no website."),
         "encryption" => none("ServerSideEncryptionConfigurationNotFoundError", "This bucket has no encryption of its own."),
         "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
-        "publicAccessBlock" => none("NoSuchPublicAccessBlockConfiguration", "This bucket has no such rules. Only keys can use it."),
         "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
         "tagging" => none("NoSuchTagSet", "This bucket has no tags."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),
@@ -149,7 +146,7 @@ fn acl(c: &mut Call) -> Result<Answer, No> {
     stays_private(c)?;
     let body = rest(c)?;
     if c.r.header("x-amz-acl").is_none() && (elements(&body, "Permission")[..] != ["FULL_CONTROL"] || body.contains("<URI>")) {
-        return Err(not_here("access for others than the keys"));
+        return Err(not_here("access lists for others than the keys. A bucket policy can let everyone read"));
     }
     Ok(plain("200 OK", String::new()))
 }

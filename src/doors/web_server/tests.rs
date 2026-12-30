@@ -3,7 +3,7 @@ use super::*;
 use crate::storage::store::Db;
 use std::io::{Read, Write};
 
-const RULES: Rules = Rules { most: 64, most_idle: 64, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(5), programs: Some(Programs { full: b"HTTP/1.1 503 Full\r\n\r\n" }) };
+const RULES: Rules = Rules { most: 64, most_idle: 64, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(5), programs: Some(Programs { full: b"HTTP/1.1 503 Full\r\n\r\n", guests: 6 }) };
 /// Gives this many bytes and then an error, or the end if `fine`.
 struct Source {
     left: usize,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 /// Some bytes of a blob, in order.
 pub struct Reader {
+    blobs: Arc<Blobs>,
     id: Id,
     vols: HashMap<u64, Arc<Volume>>,
     spots: Spots,
@@ -20,7 +21,7 @@ pub struct Reader {
 }
 impl Blobs {
     /// Reads bytes from..to of a blob. None: it is not here, or not so long.
-    pub fn read(&self, id: &Id, from: u64, to: u64) -> Option<Reader> {
+    pub fn read(self: &Arc<Self>, id: &Id, from: u64, to: u64) -> Option<Reader> {
         self.known(|k| {
             let b = k.blobs.get(id).filter(|b| from <= to && to <= b.len)?;
             let vols = b.spots.iter().filter_map(|s| Some((s.vol, k.volumes.get(&s.vol)?.clone()))).collect();
@@ -29,7 +30,7 @@ impl Blobs {
                 skip -= s.len as u64;
                 next += 1;
             }
-            Some(Reader { id: *id, vols, spots: b.spots.clone(), next, skip: skip as usize, left: to - from, buf: vec![], at: 0 })
+            Some(Reader { blobs: self.clone(), id: *id, vols, spots: b.spots.clone(), next, skip: skip as usize, left: to - from, buf: vec![], at: 0 })
         })
     }
 }
@@ -47,7 +48,8 @@ impl Read for Reader {
         while self.at == self.buf.len() {
             let gone = || io::Error::new(io::ErrorKind::InvalidData, "a part of this file is missing");
             let s = self.spots.get(self.next).ok_or_else(gone)?;
-            self.buf = self.vols.get(&s.vol).ok_or_else(gone)?.piece(s.off as u64, &self.id)?;
+            let piece = self.vols.get(&s.vol).ok_or_else(gone)?.piece(s.off as u64, &self.id);
+            self.buf = piece.inspect_err(|e| self.blobs.note(&self.id, s, e))?;
             self.at = std::mem::take(&mut self.skip).min(self.buf.len());
             self.next += 1;
         }

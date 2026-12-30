@@ -4,7 +4,7 @@ use crate::backups::{keeper, vault};
 use crate::base::stop::quit;
 use crate::base::{compress, sys};
 use crate::commands::{admin, auth, params};
-use crate::doors::{http, proxies::Proxies};
+use crate::doors::{http, proxies::Proxies, s3::Domains};
 use crate::network::{tls, unread};
 use crate::sharding::mesh;
 use crate::types::bson::{DOC, Write, random_bytes};
@@ -48,6 +48,10 @@ The server:
                      The dashboard's page Files and the command manageS3Keys make their keys (docs/files.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
+  --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
+                     photos.files.example.com is the bucket photos (docs/files.md)
+  --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8;
+                     without this only public ones may (docs/files.md)
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
                      past that the slowest readers are disconnected
@@ -151,6 +155,10 @@ pub struct Options {
     pub s3: Option<String>,
     /// The web servers in front of --s3 that are believed.
     pub s3_proxies: Option<Proxies>,
+    /// Where buckets are in the name of the host.
+    pub s3_domains: Option<Domains>,
+    /// Where events of files may go beside public addresses.
+    pub events_to: Option<Proxies>,
     /// What --http lets in, and the web servers in front of it that are believed.
     pub apps: Arc<http::Door>,
     /// Days for which it is kept what agents have changed.
@@ -197,6 +205,8 @@ impl Options {
             http: None,
             s3: None,
             s3_proxies: None,
+            s3_domains: None,
+            events_to: None,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
             set: None,
@@ -295,6 +305,8 @@ impl Options {
             "--http" => self.http = Some(val()),
             "--s3" => self.s3 = Some(val()),
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
+            "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
+            "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
             "--agentHistory" => self.agent_history = Some(number(&val(), |n| (0..=36_500).contains(n), "--agentHistory needs a number of days from 0 to 36500")),
             "--shardsvr" => self.be(Part::Shard),
@@ -401,6 +413,9 @@ impl Options {
         }
         if self.s3.is_none() && self.given.contains("--s3Proxy") {
             quit("--s3Proxy goes with --s3");
+        }
+        if self.s3.is_none() && self.given.contains("--s3Domain") {
+            quit("--s3Domain goes with --s3");
         }
     }
     /// The options in the form of MongoDB's configuration file.

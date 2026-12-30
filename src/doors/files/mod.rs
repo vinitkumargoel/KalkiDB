@@ -5,9 +5,11 @@
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
 //! leaves behind is a blob that no card names, which tend.rs finds.
 mod card;
-mod events;
+pub mod events;
+mod hurt;
 mod list;
 mod numbers;
+pub mod public;
 mod tend;
 pub mod uploads;
 
@@ -34,6 +36,8 @@ pub const DB: &str = crate::commands::closed::FILES;
 pub const OBJECTS: &str = "objects";
 /// {_id: name, at: when it was made} and the settings of the bucket.
 pub const BUCKETS: &str = "buckets";
+/// What other programs have yet to be told (events.rs).
+pub const TELLS: &str = "tells";
 /// Uploads in parts that have not ended, and their parts.
 pub const UPLOADS: &str = "uploads";
 pub const PARTS: &str = "parts";
@@ -155,6 +159,7 @@ impl Files {
     pub fn put_if(&mut self, card: &Card, old: &[u8]) -> Res<bool> {
         self.spread(card)?;
         let _bucket = self.hold_bucket(&card.bucket)?;
+        let _told = events::before(self, &card.bucket, &[(&card.key, Some(card))]);
         let (new, filter) = (card.write(), place_if(&card.bucket, &card.key, old));
         for again in [true, true, true, false] {
             let r = self.write(|o| {
@@ -186,6 +191,7 @@ impl Files {
     pub fn put_new(&mut self, card: &Card) -> Res<bool> {
         self.spread(card)?;
         let _bucket = self.hold_bucket(&card.bucket)?;
+        let _told = events::before(self, &card.bucket, &[(&card.key, Some(card))]);
         match self.write(|o| {
             o.str("insert", OBJECTS);
             o.raw(ARRAY, b"documents", &V::array([V::own(DOC, card.write())]).b);
@@ -222,6 +228,7 @@ impl Files {
     }
     /// The same, but only if its card has these fields too.
     pub fn remove_if(&mut self, bucket: &str, key: &str, old: &[u8]) -> Res<Option<Card>> {
+        let _told = events::before(self, bucket, &[(key, None)]);
         let r = self.write(|o| {
             o.str("findAndModify", OBJECTS);
             o.doc("query", &place_if(bucket, key, old));
@@ -263,6 +270,8 @@ impl Files {
         if some.is_empty() {
             return;
         }
+        // (they are all of one bucket)
+        let _told = events::before(self, &some[0].1.bucket, &some.iter().map(|(_, c)| (&c.key[..], None)).collect::<Vec<_>>());
         let one = |c: &Card| {
             let same = doc(|o| match c.pieces.first() {
                 // (a blob belongs to one file, so the first one tells)
@@ -313,8 +322,7 @@ impl Files {
             let end = at + p.len;
             if from < end && at < to {
                 let (a, b) = (from.max(at) - at, to.min(end) - at);
-                let here = self.blobs().read(&p.id, a, b).map(|r| Box::new(r) as Box<dyn Read + Send>);
-                all.push(here.or_else(|| Some(Box::new(others::read(&self.srv, &p.id, a, b)?) as _))?);
+                all.push(Box::new(others::read(&self.srv, &p.id, a, b)?) as Box<dyn Read + Send>);
             }
             at = end;
         }

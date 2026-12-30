@@ -8,7 +8,7 @@
 //! - Blobs move only from the parts of an upload to a card, and the card is written before the parts go. So the parts are read first:
 //!   whoever is no longer there is in the cards already.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS};
+use super::{Card, DB, Files, OBJECTS, PARTS, UPLOADS, hurt};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -90,6 +90,8 @@ impl Tending {
             if gate::shut() {
                 continue;
             }
+            let r = hurt::look(&self.srv);
+            self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();
             let due = looked.elapsed() >= self.times.look;
             if more || due || blobs.wanted() {
@@ -105,6 +107,7 @@ impl Tending {
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
                 if blobs.count() > 0 {
+                    blobs.look_again();
                     let r = self.pass();
                     self.tell("looking for files that nobody needs", r);
                 }

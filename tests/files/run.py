@@ -74,7 +74,7 @@ def main():
     if unknown := [n for n in names if n not in there]:
         a.error(f"no such test: {', '.join(unknown)}. There are {', '.join(there)}")
     from lab import kit
-    if {"tools", "signatures"} & set(names):
+    if {"tools", "signatures", "forms"} & set(names):
         kit()   # here, as two at a time would get in each other's way
     env = {**os.environ, "KALKIDB": program, **({"LONG": "1"} if args.long else {})}
     seconds = 7200 if args.long else 600

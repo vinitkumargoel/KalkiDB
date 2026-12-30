@@ -27,19 +27,19 @@ const TRIES: u32 = 5;
 /// The longest answer that is taken into memory: lists have at most 1,000 names.
 const ANSWER: u64 = 16 << 20;
 
-trait Wire: Read + Write + Send {}
+pub(crate) trait Wire: Read + Write + Send {}
 impl<T: Read + Write + Send> Wire for T {}
-type Conn = BufReader<Box<dyn Wire>>;
+pub(crate) type Conn = BufReader<Box<dyn Wire>>;
 
 /// Where requests go.
-struct Host {
+pub(crate) struct Host {
     secure: bool,
-    name: String,
-    port: u16,
+    pub(crate) name: String,
+    pub(crate) port: u16,
 }
 impl Host {
     /// Reads the beginning of an address, and returns what comes after it.
-    fn read(url: &str) -> Result<(Host, &str), String> {
+    pub(crate) fn read(url: &str) -> Result<(Host, &str), String> {
         let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
             (Some(r), _) => (true, r),
             (_, Some(r)) => (false, r),
@@ -55,7 +55,7 @@ impl Host {
         }
         Ok((Host { secure, name: name.into(), port }, path))
     }
-    fn header(&self) -> String {
+    pub(crate) fn header(&self) -> String {
         if self.port == if self.secure { 443 } else { 80 } { self.name.clone() } else { format!("{}:{}", self.name, self.port) }
     }
     fn connect(&self) -> io::Result<Conn> {
@@ -67,23 +67,27 @@ impl Host {
                     s.set_read_timeout(Some(SILENCE))?;
                     s.set_write_timeout(Some(SILENCE))?;
                     s.set_nodelay(true)?;
-                    let w: Box<dyn Wire> = if self.secure {
-                        let name = rustls::pki_types::ServerName::try_from(self.name.clone()).map_err(io::Error::other)?;
-                        let c = ClientConnection::new(crate::network::tls::outside().map_err(io::Error::other)?, name).map_err(io::Error::other)?;
-                        Box::new(StreamOwned::new(c, s))
-                    } else {
-                        Box::new(s)
-                    };
-                    return Ok(BufReader::with_capacity(64 << 10, w));
+                    return self.over(s);
                 }
             }
         }
         Err(last)
     }
+    /// Speaks to it over this connection, encrypted if its address says so.
+    pub(crate) fn over(&self, s: impl Wire + 'static) -> io::Result<Conn> {
+        let w: Box<dyn Wire> = if self.secure {
+            let name = rustls::pki_types::ServerName::try_from(self.name.trim_matches(['[', ']']).to_string()).map_err(io::Error::other)?;
+            let c = ClientConnection::new(crate::network::tls::outside().map_err(io::Error::other)?, name).map_err(io::Error::other)?;
+            Box::new(StreamOwned::new(c, s))
+        } else {
+            Box::new(s)
+        };
+        Ok(BufReader::with_capacity(64 << 10, w))
+    }
 }
 
-struct Answer {
-    code: u16,
+pub(crate) struct Answer {
+    pub(crate) code: u16,
     headers: Vec<(String, String)>,
     left: Left,
     conn: Conn,
@@ -100,6 +104,10 @@ enum Left {
 impl Answer {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|h| h.0 == name).map(|h| &h.1[..])
+    }
+    /// The connection, if it can be used again: the answer has been read to its end.
+    pub(crate) fn spare(self) -> Option<Conn> {
+        (self.stays && matches!(self.left, Left::End | Left::Bytes(0))).then_some(self.conn)
     }
 }
 fn cut() -> io::Error {
@@ -144,7 +152,7 @@ impl Read for Answer {
     }
 }
 /// Sends a request and reads the beginning of the answer.
-fn ask(mut conn: Conn, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Answer> {
+pub(crate) fn ask(mut conn: Conn, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Answer> {
     let mut head = format!("{method} {target} HTTP/1.1\r\n");
     headers.iter().for_each(|(k, v)| head.push_str(&format!("{k}: {v}\r\n")));
     head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
@@ -379,8 +387,8 @@ impl Inner {
         String::from_utf8(b).map_err(|_| io::Error::other("the answer is not text"))
     }
     fn keep(&self, a: Answer) {
-        if a.stays && matches!(a.left, Left::End | Left::Bytes(0)) {
-            self.idle.lock().unwrap().push((a.conn, Instant::now()));
+        if let Some(c) = a.spare() {
+            self.idle.lock().unwrap().push((c, Instant::now()));
         }
     }
     fn send_parts(&self, name: &str, id: &str, first: Vec<u8>, from: &mut dyn Read) -> io::Result<()> {

@@ -1,5 +1,5 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
-//! it. Names of buckets are in the path (`/bucket/key`), not in the name of the host. The files themselves are doors/files.
+//! it. The files themselves are doors/files.
 mod buckets;
 mod chunked;
 mod conditions;
@@ -7,6 +7,8 @@ mod copy;
 mod cors;
 mod dates;
 mod events;
+mod form;
+mod host;
 mod incoming;
 mod keys;
 mod lifecycle;
@@ -20,10 +22,12 @@ mod sums;
 mod tags;
 mod uploads;
 mod versions;
+mod visitors;
 mod whole;
 mod xml;
 
 pub use buckets::is_name;
+pub use host::Domains;
 pub use keys::S3Key;
 pub use links::link;
 pub use sign::escape;
@@ -34,29 +38,31 @@ use crate::doors::files::Files;
 use crate::doors::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit};
 use crate::replication::files;
-pub use keys::command;
+use host::Place;
 use keys::Level;
+pub use keys::command;
 use no::{No, busy, denied, invalid, no, not_here};
-use sign::Signed;
+use sign::{Payload, Signed};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::time::Duration;
 
-const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL }) };
+const RULES: Rules = Rules { most: 256, most_idle: 256, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: Some(Programs { full: FULL, guests: 128 }) };
 const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After: 1\r\nContent-Type: application/xml\r\nContent-Length: 105\r\n\r\n\
     <Error><Code>SlowDown</Code><Message>The server has too many requests at a time. Again.</Message></Error>";
 
 /// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
-/// requests come from is believed.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
-    web_server::start(srv, all, "s3", Door { proxies }, |at, url| {
+/// requests come from is believed. `domains`: names under which the buckets are.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies, domains: Domains) -> io::Result<SocketAddr> {
+    web_server::start(srv, all, "s3", Door { proxies, domains }, |at, url| {
         report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
         web_server::warn_if_open(srv, at, "s3", "programs");
     })
 }
 struct Door {
     proxies: Proxies,
+    domains: Domains,
 }
 /// A request whose signature is right.
 pub struct Call<'a> {
@@ -69,6 +75,8 @@ pub struct Call<'a> {
     pub bucket: String,
     /// Empty: it is about the bucket.
     pub key: String,
+    /// The bucket is in the name of the host, not in the path.
+    pub hosted: bool,
     /// The word in the query that says which setting it is about, as "acl".
     pub about: &'static str,
 }
@@ -154,6 +162,7 @@ fn work(c: &Call) -> Result<(Work, Level), No> {
     let of_key = !c.key.is_empty();
     Ok(match c.r.method {
         Get if c.bucket.is_empty() => (buckets::all, Level::Read),
+        Post if matches!(c.signed.payload, Payload::Form(_)) => (form::store, Level::Write),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
         Get | Head if !c.about.is_empty() => (buckets::settings, Level::Read),
         _ if !c.about.is_empty() => (buckets::settings, if of_key { Level::Write } else { Level::Manage }),
@@ -188,7 +197,9 @@ impl Service for Door {
         "Server: KalkiDB\r\nX-Content-Type-Options: nosniff\r\nVary: Origin\r\n"
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
-        let done = self.enter(v, r);
+        let place = Place::of(r, &self.domains);
+        let bucket = place.as_ref().filter(|p| !p.bucket.contains('\0')).map_or(String::new(), |p| p.bucket.clone());
+        let done = place.ok_or_else(|| invalid("This name is not UTF-8.")).and_then(|p| self.enter(v, r, p));
         let mut a = done.unwrap_or_else(|no| {
             // (whoever still sends may never read the answer)
             if !r.chunked && !r.waits && r.len <= web_server::MAX_WASTE && v.is_unread() && v.waste(r) {
@@ -196,35 +207,48 @@ impl Service for Door {
             }
             no.answer(&r.path)
         });
-        a.more.push_str(&cors::headers(v.server(), r));
+        a.more.push_str(&cors::headers(v.server(), r, &bucket));
         Ok(a)
     }
 }
+fn names_fit(bucket: &str, key: &str) -> Result<(), No> {
+    if key.len() > 1024 {
+        return Err(no("400 Bad Request", "KeyTooLongError", "A key can have 1024 bytes."));
+    }
+    if key.contains('\0') || bucket.contains('\0') {
+        return Err(invalid("A name can't have a NUL byte."));
+    }
+    Ok(())
+}
 impl Door {
-    fn enter(&self, v: &mut Visit, r: &Request) -> Result<Answer, No> {
+    fn enter(&self, v: &mut Visit, r: &Request, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
         let srv = v.server().clone();
-        let text = |s: &str| String::from_utf8(unescape(s)).map_err(|_| invalid("This name is not UTF-8."));
-        let (bucket, key) = r.path[1..].split_once('/').unwrap_or((&r.path[1..], ""));
-        let (bucket, key) = (text(bucket)?, text(key)?);
-        if key.len() > 1024 {
-            return Err(no("400 Bad Request", "KeyTooLongError", "A key can have 1024 bytes."));
-        }
-        if key.contains('\0') || bucket.contains('\0') {
-            return Err(invalid("A name can't have a NUL byte."));
-        }
+        names_fit(&bucket, &key)?;
         let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
         if r.method == Method::Options {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
-        let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+        let of_form;
+        let (r, q, key, signed) = if form::is(r, &q, &bucket, &key) {
+            let f = form::open(v, r, &bucket).map_err(|no| keys::refused(no, &peer))?;
+            names_fit(&bucket, &f.key)?;
+            of_form = f.r;
+            (&of_form, Query::default(), f.key, f.signed)
+        } else {
+            if !visitors::is_signed(r, &q) {
+                return visitors::visit(v, r, &q, peer.client, Place { bucket, key, hosted });
+            }
+            let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
+            (r, q, key, signed)
+        };
         signed.key.enter(&srv, &peer)?;
         if !v.known()? {
             return Err(busy());
         }
         let about = WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
-        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, about };
+        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
         let (work, level) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
