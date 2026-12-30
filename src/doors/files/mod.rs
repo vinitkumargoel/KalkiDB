@@ -21,6 +21,7 @@ pub use numbers::Numbers;
 pub use tend::tend;
 pub use versions::{Keep, Version, Versions, is_id};
 
+use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::Md5;
@@ -101,6 +102,7 @@ impl Files {
             f(o);
             concern(o);
         });
+        cut();
         let not_done = |e: &Err| matches!(e.code, DUP | OUT_OF_DISK_SPACE | NOT_PRIMARY | UNAUTHORIZED | BAD_VALUE);
         self.unclear = r.as_ref().map_or_else(|e| !not_done(e), |r| get(r, b"writeConcernError").is_some());
         let r = r?;
@@ -395,6 +397,15 @@ impl Files {
         }
         let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
         Ok((pieces, md5.done()))
+    }
+}
+/// For tests: a server that is told to dies after one of so many writes, so that all changes that take several are cut off everywhere.
+fn cut() {
+    if cfg!(debug_assertions)
+        && let Some(n) = std::env::var("KALKIDB_FILES_CUT").ok().and_then(|n| n.parse::<u64>().ok())
+        && random_u64().is_multiple_of(n.max(1))
+    {
+        std::process::abort();
     }
 }
 /// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.
