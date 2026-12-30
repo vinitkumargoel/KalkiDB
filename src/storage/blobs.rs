@@ -12,6 +12,7 @@ mod check;
 mod clean;
 mod footer;
 mod open;
+mod pack;
 mod read;
 mod repair;
 mod spots;
@@ -23,6 +24,7 @@ mod write;
 mod tests;
 
 pub use clean::REMEMBERED;
+pub use pack::{MOST, Piece, front};
 pub use repair::repair;
 pub use sound::{FRONT, renamed, sound};
 pub use write::Writer;

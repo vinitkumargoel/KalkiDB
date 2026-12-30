@@ -37,8 +37,8 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
 - **Make a full backup now,** before something risky: `db.adminCommand({ createBackup: 1 })`.
 - **[Files](files.md) are saved too,** each byte once: a file's content is in the backup before the change that names it. Without `--replSet` they come with the full backups.
-  They hardly get smaller, so reckon with their full size. The first time, and when another member of a set takes over the saving, all of them are sent, and no other changes are saved until that is done: with hundreds of GB give
-  the log room for so long (`--oplogSize`).
+  They hardly get smaller, so reckon with their full size. A member of a set that takes over the saving sends only those that the backup lacks. While much is to be sent, as the first time, the database's changes don't wait
+  for it: `changesSavedUpTo` says how far those are, `fileBytesToSend` what is left, and `savedUpTo` up to when both are there. A restore to a later moment names the files that had not come yet, and brings back all else.
 
 ### To S3
 

@@ -75,10 +75,10 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
         }
     }
     // Without a set no changes are saved, and so nobody else sends the stored files. Most of it before the copy, the rest after it.
-    let mut files = if srv.repl.is_none() { Some(Sender::open(k, srv, archive, line, *done)?) } else { None };
-    let mut send_files = || match files.as_mut().map(|f| f.send(k, srv)) {
+    let mut files = if srv.repl.is_none() { Some(Sender::open(k, srv, archive, line, *done, None)?) } else { None };
+    let mut send_files = || match files.as_mut().map(|f| f.send(k, srv, *done, None)) {
         Some(Err(_)) if k.is_late() => Ok(false),
-        r => r.unwrap_or(Ok(())).map(|()| true),
+        r => r.unwrap_or(Ok(true)),
     };
     if !send_files()? {
         return Ok(false);
@@ -98,7 +98,12 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
     // what a card in the copy names was in the volumes before it was made, or came to them until now
     volumes.extend(k.saved(|v| v.clone()));
     if !volumes.is_empty() {
-        sent.pieces.push(volumes::save_list(archive, &volumes)?);
+        // (another member that didn't know yet that this one has taken over may have deleted some)
+        let there = volumes::ends(archive)?;
+        if let Some((id, _)) = volumes.iter().find(|(id, bytes)| there.get(id).copied().unwrap_or(0) < **bytes) {
+            return err(INTERNAL_ERROR, format!("volume {id:016x} of the stored files is not there any more"));
+        }
+        sent.pieces.push(volumes::save_list(archive, &volumes::who(srv, archive)?, &volumes)?);
     }
     let bytes = sent.bytes + volumes.values().sum::<u64>();
     let d = doc(|o| {
@@ -113,7 +118,7 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
     archive.vault.put_doc(&Full::name(line, wall, &end), &d)?;
     k.note(|s| (s.full, s.fulls, s.no_full) = (wall, s.fulls + 1, None));
     say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB beside stored files were new, in {:.1} s", k.plan.to, bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
-    if let Err(e) = trim(k, archive, line) {
+    if let Err(e) = trim(k, srv, archive, line) {
         say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
     }
     Ok(true)
@@ -182,7 +187,7 @@ fn is_writer(k: &Keeper, srv: &Server, line: &str) -> bool {
 }
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.
-fn trim(k: &Keeper, a: &Archive, line: &str) -> Res<()> {
+fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str) -> Res<()> {
     let old = now_ms() - (k.plan.keep * DAY as f64) as i64;
     let fulls = a.fulls(line)?;
     let Some(first) = fulls.iter().rposition(|f| f.wall <= old) else { return Ok(()) };
@@ -213,7 +218,10 @@ fn trim(k: &Keeper, a: &Archive, line: &str) -> Res<()> {
             a.vault.place.delete(&i.name)?;
         }
     }
-    volumes::trim(a)?;
+    // (files are looked for that may be in volumes which nobody has named yet: next time)
+    if srv.repl.is_none() || is_writer(k, srv, line) {
+        k.unless_reusing(|| volumes::trim(a)).transpose()?;
+    }
     Ok(())
 }
 /// A file that is no longer read when the server stops: it may take minutes.

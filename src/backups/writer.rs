@@ -1,10 +1,10 @@
 //! Which of several members saves the changes.
-use crate::backups::archive::writer_of;
+use crate::backups::archive::{WHOLE, whole_of, writer_of};
 use crate::backups::changes::At;
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
-use crate::replication::member::put_stamp;
+use crate::replication::member::{get_stamp, put_stamp};
 use crate::types::bson::*;
 use std::io;
 use std::time::{Duration, Instant};
@@ -30,7 +30,7 @@ impl Writer {
         &self.host
     }
     /// Is it this member's turn? It takes over from one that has been silent for too long.
-    pub(super) fn is_me(&mut self, srv: &Server, at: &At, primary: bool) -> Res<bool> {
+    pub(super) fn is_me(&mut self, srv: &Server, at: &mut At, primary: bool) -> Res<bool> {
         if self.signed.is_some_and(|t| t.elapsed() < SIGN) {
             return Ok(self.me);
         }
@@ -50,6 +50,8 @@ impl Writer {
         let most = if self.seen.is_empty() { Duration::ZERO } else { SILENT } + if primary { SIGN } else { Duration::ZERO };
         self.me = self.since.unwrap().elapsed() >= most;
         if self.me {
+            // It has yet to see which files are there. All that the changes name was, unless the other one said that it was behind
+            at.whole = (!self.seen.is_empty()).then(|| whole_of(&self.seen).unwrap_or_else(|| get_stamp(&self.seen, "end")));
             say('I', "BACKUP", "this member saves the changes of the replica set from now on");
             self.write(srv, at, 0)?;
         }
@@ -62,12 +64,20 @@ impl Writer {
         }
         Ok(())
     }
-    fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
+    /// Has the next sign() say something, however short ago the last one was.
+    pub(super) fn forget(&mut self) {
+        self.signed = None;
+    }
+    /// Says it now. `upto` 0: as it was.
+    pub(super) fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
         let upto = if upto == 0 { at.archive.told(&at.line) } else { upto };
         let d = doc(|o| {
             o.str("host", &srv.host());
             o.date("upto", upto);
             put_stamp(o, "end", &at.done);
+            if let Some(w) = &at.whole {
+                put_stamp(o, WHOLE, w);
+            }
         });
         at.archive.vault.put_doc(&writer_of(&at.line), &d)?;
         self.signed = Some(Instant::now());

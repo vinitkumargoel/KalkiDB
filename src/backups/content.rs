@@ -77,8 +77,9 @@ impl<'a> Fetcher<'a> {
         }
         Ok(Fetcher { archive, stage, listed, there, bad: vec![] })
     }
-    /// Fetches what the cards of the data need. `until`: the moment it is of, in milliseconds. Gives what there is to say about it.
-    pub(super) fn run(mut self, db: &Db, until: i64, even: bool) -> Res<Vec<String>> {
+    /// Fetches what the cards of the data need. `until`: the moment it is of, in milliseconds. `late`: content of the newest files may not
+    /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it.
+    pub(super) fn run(mut self, db: &Db, until: i64, even: bool, late: bool) -> Res<Vec<String>> {
         let mut needed = needed(db)?;
         if needed.is_empty() {
             return Ok(vec![]);
@@ -105,7 +106,8 @@ impl<'a> Fetcher<'a> {
                 hurt = check(self.stage, &needed)?;
             }
         }
-        let mut notes: Vec<String> = verdict(db, &hurt, &self.bad, even)?.into_iter().collect();
+        let late = late && self.bad.is_empty() && is_absent(self.stage, &hurt)?;
+        let mut notes: Vec<String> = verdict(db, &hurt, &self.bad, even, late)?.into_iter().collect();
         if hurt.is_empty() && !self.bad.is_empty() {
             notes.push(format!("WARNING: the backup is damaged, but no file that was restored needs what is lost: {}", self.bad.join("; ")));
         }
@@ -254,8 +256,17 @@ fn check(data: &Path, needed: &[(Id, u64)]) -> Res<HashSet<Id>> {
     })?;
     Ok(hurt.into_inner().unwrap())
 }
-/// Says which files are hurt, as an error or, if the restore is to go on `even` so, as a note. None: all is well.
-fn verdict(db: &Db, hurt: &HashSet<Id>, why: &[String], even: bool) -> Res<Option<String>> {
+/// Are these not here at all? Else some are damaged.
+fn is_absent(data: &Path, hurt: &HashSet<Id>) -> Res<bool> {
+    if hurt.is_empty() {
+        return Ok(true);
+    }
+    let blobs = Blobs::open(data)?;
+    Ok(hurt.iter().all(|id| blobs.len(id).is_none()))
+}
+/// Says which files are hurt, as an error or, if the restore is to go on `even` so, as a note. `late`: they had not been saved yet.
+/// None: all is well.
+fn verdict(db: &Db, hurt: &HashSet<Id>, why: &[String], even: bool, late: bool) -> Res<Option<String>> {
     if hurt.is_empty() {
         return Ok(None);
     }
@@ -268,15 +279,16 @@ fn verdict(db: &Db, hurt: &HashSet<Id>, why: &[String], even: bool) -> Res<Optio
     })?;
     files.sort();
     let n = files.len();
-    let mut m = format!("the content of {n} {} is missing or damaged", if n == 1 { "file" } else { "files" });
+    let what = if late { "had not been saved yet when the backup ended" } else { "is missing or damaged" };
+    let mut m = format!("the content of {n} {} {what}", if n == 1 { "file" } else { "files" });
     if !why.is_empty() {
         m += &format!(" ({}{})", why[..why.len().min(3)].join("; "), if why.len() > 3 { "; ..." } else { "" });
     }
-    if !even {
+    if !even && !late {
         files.truncate(NAMES);
     }
     m += &format!(":\n  {}", files.join("\n  "));
-    if even {
+    if even || late {
         return Ok(Some(format!("WARNING: {m}\nThey are still listed, but can't be read: delete them or store them again. All others are whole.")));
     }
     if n > NAMES {
@@ -309,7 +321,7 @@ pub(super) fn gather(from: &[&Path], stage: &Path, bring: impl Fn(&Path, &Path) 
 }
 /// Sees whether a data directory has the content of all its files.
 pub(super) fn verify(db: &Arc<Db>, stage: &Path, even: bool) -> Res<Option<String>> {
-    verdict(db, &check(stage, &needed(db)?)?, &[], even)
+    verdict(db, &check(stage, &needed(db)?)?, &[], even, false)
 }
 
 #[cfg(test)]

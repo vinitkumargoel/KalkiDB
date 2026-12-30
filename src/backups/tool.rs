@@ -110,6 +110,9 @@ fn list(a: &Archive) -> io::Result<()> {
         if spans.is_empty() {
             println!("    none{}", if fulls.is_empty() { ": there is no full backup yet" } else { ", only the full backups: the server runs without --replSet" });
         }
+        if let Some(w) = a.whole(&l.id).filter(|w| parts.last().is_some_and(|p| p.to.ts > w.ts)) {
+            println!("  Not all stored files are there yet: some that changed after {} may lack their content", moment(&w));
+        }
         println!("  Full backups: {}", fulls.len());
         for f in &fulls {
             let bytes = a.vault.get_doc(&f.name).map(|d| size(opt_int(&d, "bytes", 0) as u64)).unwrap_or_else(|e| format!("can't be read: {e}"));
@@ -222,6 +225,8 @@ impl Check<'_> {
     /// The content of stored files: all of it, as also the changes need it.
     fn stored(&mut self) -> io::Result<()> {
         let a = self.archive;
+        // (the lists first: a volume is written before the list that tells of it)
+        let lists = volumes::lists(a)?;
         for (id, ranges) in volumes::all(a)? {
             self.volumes += 1;
             let s = Saved { ranges };
@@ -231,7 +236,11 @@ impl Check<'_> {
                 continue;
             }
             self.bytes += s.end();
-            let Some(found) = self.note(what, sound(id, &mut BufReader::with_capacity(1 << 20, Joined::new(a, &s))))? else { continue };
+            let mut has = vec![];
+            let Some(found) = self.note(what, sound(id, &mut BufReader::with_capacity(1 << 20, Joined::new(a, &s)), &mut |p| has.push(p)))? else { continue };
+            if let Some(m) = volumes::wrong_list(a, lists.get(&id).map_or(&[], |l| &l[..]), s.end(), &has)? {
+                self.wrong(format!("the list of {}: {m}", what()));
+            }
             // it is what was sent, as each chunk in the archive has a proof of its own
             if !found.bad.is_empty() {
                 println!("Note: {} has {} damaged places, the first at byte {}. They were there when it was saved: a crash may leave some that belong to no file", what(), found.bad.len(), found.bad[0]);

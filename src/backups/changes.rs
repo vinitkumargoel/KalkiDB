@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bytes of records in one object, about.
 const PART: usize = 8 << 20;
@@ -29,6 +29,8 @@ const KNOWN: &str = "saved-to";
 /// What a server without a replica set knows itself by in an archive.
 const OWN_ID: &str = "archive-id";
 const STAMP0: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
+/// So long files are sent before the changes get their turn again. Much less than another member waits before it takes over (writer.rs).
+const TURN: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 1 } else { 3 });
 /// Where a log goes on, as `Log::walk` takes it.
 type Next = (u64, u64);
 /// It has to be looked for.
@@ -43,6 +45,8 @@ pub(super) struct At {
     pub(super) done: Stamp,
     /// Where the log goes on behind it.
     next: Next,
+    /// The changes are ahead of the stored files, whose content is there up to this one. None: they are not.
+    pub(super) whole: Option<Stamp>,
     /// Brings the stored files that the changes name.
     files: Option<Sender>,
 }
@@ -112,7 +116,9 @@ impl<'a> Follower<'a> {
             if last {
                 return;
             }
-            k.nap(wait.max(Duration::from_secs(k.plan.every)));
+            // (there is more to do)
+            let behind = self.at.as_ref().is_some_and(|a| a.whole.is_some() && a.files.is_some());
+            k.nap(if behind { Duration::from_millis(10) } else { wait.max(Duration::from_secs(k.plan.every)) });
         }
     }
     /// Saves what is new.
@@ -143,7 +149,7 @@ impl<'a> Follower<'a> {
         if srv.repl.as_ref().is_some_and(|r| r.several()) && !self.writer.is_me(srv, at, primary)? {
             k.set_reach(None);
             // where it goes on from is looked for again when it is this one's turn
-            (at.next, at.files) = (NOWHERE, None);
+            (at.next, at.files, at.whole) = (NOWHERE, None, None);
             srv.db.blobs.hold(None);
             let upto = archive.told(&at.line);
             k.note(|s| s.upto = upto);
@@ -153,15 +159,38 @@ impl<'a> Follower<'a> {
             if at.next == NOWHERE {
                 find_next(k, srv, at, limit)?;
             }
+            if at.files.is_none() {
+                // as long as it is not known what of them is there
+                k.reuse(true);
+                srv.db.blobs.hold(Some(HashMap::new()));
+                at.whole = at.archive.whole(&at.line);
+                let upto = at.archive.told(&at.line);
+                k.note(|s| s.upto = s.upto.max(upto));
+            }
+            if at.whole.is_some() {
+                // files take long now, and the changes don't wait for them
+                save(k, srv, at, limit)?;
+            }
             // `limit` was read before: what the changes up to it name is in the volumes now
-            send_files(k, srv, at)?;
+            let sent = send_files(k, srv, at);
+            let was = at.whole;
+            at.whole = if matches!(sent, Ok(true)) { None } else { was.or(Some(at.done)) };
+            if at.whole.is_some() && was.is_none() {
+                // first of all the archive has to say so
+                self.writer.write(srv, at, 0)?;
+            }
             save(k, srv, at, limit)?;
+            if at.whole.is_none() && was.is_some() {
+                self.writer.forget();
+            }
+            sent?;
         }
         k.set_reach(Some(at.reach()));
         let s = k.status();
         let upto = match () {
             // without a log only full backups save anything, and without a full backup changes are of no use
             _ if set.is_none() || s.full == 0 => s.full,
+            _ if at.whole.is_some() => s.upto,
             // (a secondary may know a card some moments before it has the content)
             _ if crate::replication::files::lacks(srv) => s.upto,
             _ if at.done.ts >= newest => now,
@@ -169,7 +198,8 @@ impl<'a> Follower<'a> {
             _ => second_of(&at.done).max(s.upto),
         };
         self.writer.sign(srv, at, upto)?;
-        k.note(|s| s.upto = upto);
+        let changes = if at.done.ts >= newest { now } else { second_of(&at.done).max(s.changes) };
+        k.note(|s| (s.upto, s.changes) = (upto, if set.is_some() { changes } else { 0 }));
         if s.full == 0 {
             return Err(Halt::Waits("the first full backup is not done yet, and nothing can be restored without one".into()));
         }
@@ -227,15 +257,15 @@ fn find_next(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Result<(), Ha
     }
     Ok(())
 }
-/// Sends what is new of the stored files.
-fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<(), Halt> {
+/// Sends what is new of the stored files, for a while. True: that was all.
+fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<bool, Halt> {
     let sent = (|| {
         if at.files.is_none() {
-            at.files = Some(Sender::open(k, srv, &at.archive, &at.line, at.done)?);
+            at.files = Some(Sender::open(k, srv, &at.archive, &at.line, at.done, at.whole)?);
         }
         let files = at.files.as_mut().unwrap();
         srv.db.blobs.hold(Some(files.sent()));
-        let r = files.send(k, srv);
+        let r = files.send(k, srv, at.done, Some(Instant::now() + TURN));
         srv.db.blobs.hold(Some(files.sent()));
         r
     })();
@@ -251,7 +281,10 @@ fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
         at.archive.vault.put(&Part::name(&at.line, &at.done, &f.to), &mut &f.records[..])?;
         k.note(|s| s.sent += f.records.len() as u64);
         (at.done, at.next) = (f.to, f.next);
-        k.set_reach(Some(at.reach()));
+        // (no full backup before it is known which volumes hold the files)
+        if at.files.is_some() {
+            k.set_reach(Some(at.reach()));
+        }
     }
     Ok(())
 }
@@ -341,7 +374,7 @@ struct Finding<'a> {
 }
 impl Finding<'_> {
     fn at(&self, line: String, done: Stamp, next: Next) -> At {
-        At { archive: self.archive.clone(), line, done, next, files: None }
+        At { archive: self.archive.clone(), line, done, next, whole: None, files: None }
     }
     /// Finds the line, or begins a new one. It waits if the server lacks something that others have saved.
     fn line(&self, set: Option<&Standing>) -> Result<At, Halt> {
