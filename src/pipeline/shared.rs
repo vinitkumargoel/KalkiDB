@@ -99,7 +99,7 @@ fn receive(op: &mut Op, p: &Part, accs: &[AccDef], all: &Listed) -> Res<()> {
 /// cursor still has afterwards is for this thread alone, which keeps its place among the busy meanwhile.
 pub(super) fn together(cu: &mut Cursor, pipe: &mut Pipe, env: &mut Env, soon: &mut Soon) -> Res<Option<Crew>> {
     let Some((at, accs)) = shareable(pipe) else { return Ok(None) };
-    let places = cu.places(env.run)?.filter(|n| *n >= SHARED && !scripts(&cu.q.filter));
+    let places = cu.places(env.run)?.filter(|n| *n >= SHARED && env.run.view.is_none() && !scripts(&cu.q.filter));
     let Some(places) = places else { return Ok(None) };
     if cfg!(feature = "tiny-segments") {
         env.run.heavy()?;

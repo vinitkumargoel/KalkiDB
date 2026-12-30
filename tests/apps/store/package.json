@@ -1,0 +1,1 @@
+{ "name": "kalkidb-store-test", "private": true, "type": "module", "dependencies": { "mongodb": "8.0.0" } }

@@ -12,7 +12,7 @@ pub(super) const TOP: usize = 1000;
 /// Reads for all pipelines, if each begins with a stage that columns do for.
 pub(super) fn by_columns(cu: &mut Cursor, names: &[(String, Vec<Stage>)], pipes: &mut [Pipe], env: &mut Env) -> Res<()> {
     // (an index that stands in for the documents has null for missing fields)
-    if cu.fills() || !able(cu, env.run) {
+    if cu.fills() || !able(cu) {
         return Ok(());
     }
     let mut all = Wants { any_order: true, sure: true, more: pipes.len().min(8) - 1, ..Default::default() };

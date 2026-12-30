@@ -29,8 +29,6 @@ pub trait Caller {
     fn heavy(&mut self) -> Res<()>;
     /// Is there no other thread for it?
     fn stays(&self) -> bool;
-    /// Does it read a snapshot, of which columns know nothing?
-    fn reads_old(&self) -> bool;
     /// How many documents it has read.
     fn docs(&self) -> u64;
     /// Takes note of what was not in memory, for tick().
@@ -57,9 +55,6 @@ impl Caller for Alone<'_> {
     }
     fn stays(&self) -> bool {
         true
-    }
-    fn reads_old(&self) -> bool {
-        false
     }
     fn docs(&self) -> u64 {
         0

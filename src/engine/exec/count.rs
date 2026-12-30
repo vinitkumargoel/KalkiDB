@@ -63,10 +63,13 @@ impl Cursor {
         const MADE: usize = 128;
         let asked = q.hint.is_some() || q.bounds.is_some() || !q.sort.is_empty() || scan.keys || self.rids || self.skip != 0 || self.left != -1 || self.tells();
         let begun = self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.done || scan.leap.is_some() || scan.branch > 0 || scan.at.n > 0 || scan.at.begun;
-        if asked || begun || run.view.is_some() || self.c.capped.is_some() || self.gone(run) {
+        if asked || begun || self.c.capped.is_some() {
             return Ok(false);
         }
         let d = self.c.look()?;
+        if self.outdated(&d, run) {
+            return Ok(false);
+        }
         let mut all = names.to_vec();
         cols::fields(&q.filter, &mut all);
         let made = !self.records(&d, run, &mut Some((0, vec![])), 0, &mut vec![]) && d.cols.at_hand(&d, &q.filter, &all, names.len());
@@ -89,7 +92,7 @@ impl Cursor {
             let mut from = Some(lo.clone());
             while let Some(key) = from.take() {
                 let d = self.c.look()?;
-                let Some(ix) = d.index(name).filter(|_| !self.gone(run)) else { return Ok(None) };
+                let Some(ix) = d.index(name).filter(|_| !self.outdated(&d, run)) else { return Ok(None) };
                 let (some, next) = ix.tree.count_on(&key, hi, STEP);
                 drop(d);
                 n += some as u64;
@@ -107,7 +110,7 @@ impl Cursor {
         let Cursor { scan, q, .. } = self;
         let [Access::Index { name, ranges, skip: 0, back: false, dedup: false, covered: false, .. }] = &scan.access[..] else { return false };
         let fresh = self.skip == 0 && self.left == -1 && !self.rids && !self.tells() && !self.done && self.order.list.is_none() && self.order.rings.is_none() && !scan.done && scan.leap.is_none() && scan.seen.is_none() && scan.branch == 0 && scan.at.n == 0 && !scan.at.begun && !scan.keys;
-        let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| fresh && run.view.is_none() && !self.gone(run)) else { return false };
+        let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| fresh && !self.outdated(d, run)) else { return false };
         while let Some((r, key)) = at {
             let Some((lo, hi)) = ranges.get(*r) else {
                 *at = None;
@@ -132,7 +135,7 @@ impl Cursor {
         const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
         let Cursor { scan, q, left, .. } = self;
         let [Access::Index { name, ranges, skip: 0, dedup, .. }] = &scan.access[..] else { return Ok(None) };
-        if run.view.is_some() || self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+        if self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
             return Ok(None);
         }
         let skip = self.skip.max(0) as usize;
@@ -148,7 +151,7 @@ impl Cursor {
                 let d = self.c.look()?;
                 // each time, as others may have written since: an array, say
                 let ix = d.index(name);
-                let Some(ix) = ix.filter(|i| !self.gone(run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
+                let Some(ix) = ix.filter(|i| !self.outdated(&d, run) && i.tells(&q.filter, lo, hi)) else { return Ok(None) };
                 let (some, next) = ix.tree.count_on(&key, hi, STEP.min(want - n));
                 drop(d);
                 n += some;
@@ -177,7 +180,7 @@ impl Cursor {
             let mut from = Some(lo.clone());
             while let Some(key) = from.take().filter(|_| once < want) {
                 let d = self.c.look()?;
-                let Some(ix) = d.index(name).filter(|i| !self.gone(run) && i.leads(&self.q.filter, lo, hi)) else { return Ok(None) };
+                let Some(ix) = d.index(name).filter(|i| !self.outdated(&d, run) && i.leads(&self.q.filter, lo, hi)) else { return Ok(None) };
                 let had = rids.len();
                 from = ix.tree.rids(&key, hi, had + STEP.min((want - once).max(1024)), &mut rids);
                 drop(d);

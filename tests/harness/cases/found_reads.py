@@ -97,6 +97,29 @@ reads("find", {
 reads("find", {f"options given as null: {k}": find(**{k: None}) for k in ("filter", "projection", "sort", "limit", "skip", "batchSize", "collation", "let", "hint", "singleBatch", "comment")}, setup=KEYS, fails="maybe")
 reads("count", {f"options given as null: {k}": {"count": "c", k: None} for k in ("query", "limit", "skip", "hint", "collation")}, setup=KEYS, fails="maybe")
 
+# ---------------------------------------------------------------- distinct, and which way it reads
+
+# An index has null for a missing field, documents have nothing: so the answer shows which of the two was read.
+SOME = [{"_id": 0, "a": 1, "b": 1, "n": 1}, {"_id": 1, "a": 2, "b": 2, "n": 2}, {"_id": 2, "b": 1, "n": 1}, {"_id": 3, "a": "x", "b": 3}, {"_id": 4, "a": "X", "b": 1}]
+LISTS_TOO = [*SOME, {"_id": 5, "a": []}, {"_id": 6, "a": [5, [6, 7]]}]
+LONG_TOO = [*SOME, {"_id": 5, "a": "k" * 3000, "b": 1}, {"_id": 6, "a": "k" * 1010}, {"_id": 7, "a": "k" * 1020, "n": 3}]
+BY = {"no index": [], "an index": [{"key": {"a": 1}, "name": "a"}], "two fields": [{"key": SON([("a", 1), ("b", 1)]), "name": "ab"}], "as the second field": [{"key": SON([("b", 1), ("a", 1)]), "name": "ba"}],
+      "one that serves the filter as well": [{"key": SON([("a", 1), ("n", 1)]), "name": "an"}, {"key": SON([("a", 1), ("b", 1)]), "name": "ab"}]}
+ASKED = {"no filter": None, "an empty filter": {}, "an empty $and": {"$and": [{}]}, "$expr true": {"$expr": True}, "$nin of nothing": {"a": {"$nin": []}}, "only a comment": {"$comment": "x"}, "not equal": {"a": {"$ne": 1}}, "at least": {"a": {"$gte": 1}},
+         "null": {"a": None}, "there": {"a": {"$exists": True}}, "the other field": {"b": 1}, "a range of long texts": {"a": {"$gt": "k" * 1010}}, "not a long text": {"a": {"$ne": "k" * 3000}}}
+distinct = lambda q, **more: {"distinct": "c", "key": "a", **({} if q is None else {"query": q}), **more}
+for how, indexes in BY.items():
+    for what, docs in {"plain values": SOME, "arrays": LISTS_TOO, "long texts": LONG_TOO}.items():
+        for kind, options in {"": {}, ", clustered": {"clusteredIndex": {"key": {"_id": 1}, "unique": True}}}.items():
+            reads("distinct", {f"{how}, {what}{kind}: {t}": distinct(q) for t, q in ASKED.items()}, setup={"c": {"options": options, "docs": docs, "indexes": indexes}}, sets=["values"])
+    reads("distinct", {f"{how}, a collation: {t}": distinct(q, collation={"locale": "en", "strength": 2}) for t, q in ASKED.items()}, setup={"c": {"docs": SOME, "indexes": indexes}}, sets=["values"])
+    TIMED = {"c": {"options": {"timeseries": {"timeField": "t", "metaField": "m"}}, "docs": [{**d, "t": datetime.datetime(2026, 1, 1)} for d in SOME], "indexes": indexes}}
+    reads("distinct", {f"{how}, a time series: {t}": distinct(q) for t, q in ASKED.items()}, setup=TIMED, sets=["values"], state=False)
+reads("distinct", {f"many documents: {t}": {**distinct(q), "key": k} for k in ("a", "b") for t, q in {f"{k}, no filter": None, f"{k}, not equal": {k: {"$ne": 3}}}.items()},
+      setup={"c": {"docs": [{"_id": i, **{k: i % 40 for k in "ab" if (i + ord(k)) % 7}} for i in range(5000)], "indexes": BY["two fields"] + BY["as the second field"]}}, sets=["values"])
+PAIRS = {"c": {"docs": [{"_id": 0, "b": 1}, {"_id": 1, "a": None, "b": 1}, {"_id": 2, "a": "k" * 3000, "b": 1}, {"_id": 3, "a": 1}], "indexes": BY["two fields"]}}
+stages("$group", {"pairs out of an index with long texts": agg({"$match": {"a": {"$ne": 1}}}, {"$group": {"_id": {"a": "$a", "b": "$b"}}}, {"$count": "n"})}, setup=PAIRS)
+
 # ---------------------------------------------------------------- explain
 
 EXPLAINED = ["executionStats.executionSuccess", "executionStats.errorMessage", "executionStats.errorCode", "executionStats.failed", "queryPlanner.namespace"]

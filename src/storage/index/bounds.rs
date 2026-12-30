@@ -121,7 +121,7 @@ pub fn loose(m: &M, path: &str, i: &Index, arrays: bool) -> Option<Vec<Iv>> {
                 Cmp::Eq => return None,
             }])
         }
-        M::Not(m) if !i.cut => {
+        M::Not(m) => {
             let (p, x) = alone(m)?;
             // the keys left out must be those of this very value
             let own = |v: &V| !matches!(v.t, ARRAY | REGEX | MINKEY | MAXKEY) && !(arrays && v.t == NULL);
