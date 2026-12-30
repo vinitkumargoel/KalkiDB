@@ -64,7 +64,8 @@ No command shows it, and `mongodump` leaves it out: keys that come back with `mo
 
 ## Use it
 
-Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses, unless the server has [`--s3Domain`](#buckets-in-the-name-of-the-host): buckets are in the path (`http://host:31017/photos/cat.jpg`), not in
+Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses, unless the server has [`--s3Domain`](#buckets-in-the-name-of-the-host): buckets
+are in the path (`http://host:31017/photos/cat.jpg`), not in
 the name of the host.
 
 ### aws cli
@@ -76,7 +77,8 @@ aws s3 sync ./pictures s3://photos/2026
 aws s3 ls s3://photos/2026/
 ```
 
-`aws s3 presign` of version 1 of this program, and boto3, make links with an old kind of signature unless they are told `signature_version = s3v4`, as in the first example. The refusal says so. For the program it goes in `~/.aws/config`, under `s3 =`.
+`aws s3 presign` of version 1 of this program, and boto3, make links with an old kind of signature unless they are told `signature_version = s3v4`, as in the first example. The refusal says so. For the program it goes in
+`~/.aws/config`, under `s3 =`.
 
 ### JavaScript
 
@@ -124,7 +126,9 @@ form = s3.generate_presigned_post("photos", "uploads/${filename}", ExpiresIn=600
 </form>
 ```
 
-`createPresignedPost` of `@aws-sdk/s3-presigned-post` does the same in JavaScript. Unlike a link, a form can limit how large the file is (`content-length-range`). The file has to be the last field that counts, and every other field needs a condition: one that nobody signed is refused. The browser then goes to `success_action_redirect`, with `bucket`, `key` and `etag` added to it. Without that, the answer is 204, or 200 or 201 if `success_action_status` says so. A form holds for a week at most.
+`createPresignedPost` of `@aws-sdk/s3-presigned-post` does the same in JavaScript. Unlike a link, a form can limit how large the file is (`content-length-range`). The file has to be the last field that counts, and every other
+field needs a condition: one that nobody signed is refused. The browser then goes to `success_action_redirect`, with `bucket`, `key` and `etag` added to it. Without that, the answer is 204, or 200 or 201 if `success_action_status`
+says so. A form holds for a week at most.
 
 ### Older versions
 
@@ -188,7 +192,8 @@ aws s3 website s3://www --index-document index.html --error-document 404.html
 
 It needs a policy that opens the files, too. `http://host:31017/www/` shows `index.html`, and so does each folder. Links in the pages have to be relative, since the address begins with the name of the bucket.
 
-Pages run scripts only in a bucket that is a website: elsewhere a browser shows them without. All websites of a server have the same address, so scripts of one can reach what another keeps in the browser. Don't put pages of people you don't trust there, and give the port another host name than the dashboard has.
+Pages run scripts only in a bucket that is a website: elsewhere a browser shows them without. All websites of a server have the same address, so scripts of one can reach what another keeps in the browser. Don't put pages of people
+you don't trust there, and give the port another host name than the dashboard has.
 
 ### Tell a program of new files
 
@@ -206,7 +211,8 @@ db.adminCommand({ manageFileEvents: "create", bucket: "photos", url: "https://sh
               "s3": {"bucket": {"name": "photos"}, "object": {"key": "2026/my+cat.jpg", "size": 48213, "eTag": "9f…", "sequencer": "00064B…"}}}]}
 ```
 
-As with S3, the key is escaped as in a form (`urllib.parse.unquote_plus` in Python). The other names are `ObjectCreated:CompleteMultipartUpload`, `ObjectRemoved:Delete` and `ObjectRemoved:DeleteMarkerCreated`. A copy counts as `Put`; new tags alone are not told.
+As with S3, the key is escaped as in a form (`urllib.parse.unquote_plus` in Python). The other names are `ObjectCreated:CompleteMultipartUpload`, `ObjectRemoved:Delete` and `ObjectRemoved:DeleteMarkerCreated`. A copy counts as
+`Put`; new tags alone are not told.
 
 **Check who sends it.** The header `X-KalkiDB-Signature: t=<seconds>,v1=<hex>` has the HMAC-SHA256 of `<seconds>.<body>` with the secret:
 
@@ -216,12 +222,16 @@ mine = hmac.new(secret.encode(), t.encode() + b"." + body, "sha256").hexdigest()
 ok = hmac.compare_digest(mine, v1) and abs(time.time() - int(t)) < 300
 ```
 
-- **Answer with a status from 200 to 299 within 10 seconds**, and do long work afterwards. Anything else counts as a no, redirects too, and the message comes again: after 1, 2, 4 seconds and so on, up to every 15 minutes, for a day. Then it is dropped, and the log says so.
+- **Answer with a status from 200 to 299 within 10 seconds**, and do long work afterwards. Anything else counts as a no, redirects too, and the message comes again: after 1, 2, 4 seconds and so on, up to every 15 minutes, for a
+  day. Then it is dropped, and the log says so.
   At most about 100,000 wait for one address; beyond that the oldest are dropped.
-- **Every change is told at least once**, across restarts, power cuts and a change of the primary. So the same message can come twice: its `sequencer` is the same then. Messages of one file come in order. Uploads never wait for the program that is told.
-- **What can be missing:** if the server is killed within moments of a change, and the same file was changed twice in that time, only the later change may be told. If the database's own room on the disk is full, too, a delete is remembered only in memory until there is room. If a bucket or an address is
+- **Every change is told at least once**, across restarts, power cuts and a change of the primary. So the same message can come twice: its `sequencer` is the same then. Messages of one file come in order. Uploads never wait for
+  the program that is told.
+- **What can be missing:** if the server is killed within moments of a change, and the same file was changed twice in that time, only the later change may be told. If the database's own room on the disk is full, too, a delete is
+  remembered only in memory until there is room. If a bucket or an address is
   deleted, what still waits for it goes too.
-- **Only public addresses.** An address that leads to this machine or into a private network is refused, whatever name it has, as others could use the server to reach what they can't. `--fileEventsTo 127.0.0.1,10.0.0.0/8` names those that are allowed.
+- **Only public addresses.** An address that leads to this machine or into a private network is refused, whatever name it has, as others could use the server to reach what they can't. `--fileEventsTo 127.0.0.1,10.0.0.0/8` names
+  those that are allowed.
 - A copy of the server that is made from a backup tells the same addresses. Start it without a way to them, or switch them off, if you only want to look at it.
 
 ```js
@@ -295,14 +305,16 @@ Some programs only know addresses like `photos.files.example.com/cat.jpg`. Name 
 kalkidb --auth --s3 0.0.0.0:31017 --s3Domain files.example.com
 ```
 
-Point both `files.example.com` and `*.files.example.com` to the server, and give programs the address `http://files.example.com:31017`. Addresses with the bucket in the path go on working. With TLS, the certificate needs `*.files.example.com` beside `files.example.com`. A star stands for one part of a name only, so a bucket with a dot in its name, as `my.photos`, needs path style there.
+Point both `files.example.com` and `*.files.example.com` to the server, and give programs the address `http://files.example.com:31017`. Addresses with the bucket in the path go on working. With TLS, the certificate needs
+`*.files.example.com` beside `files.example.com`. A star stands for one part of a name only, so a bucket with a dot in its name, as `my.photos`, needs path style there.
 
 ## What is there, and what isn't
 
 | | |
 | --- | --- |
 | **Files** | put, get, head, delete, up to 1,000 deletes in one request, copy, parts of a file (`Range`), own headers (`x-amz-meta-…`), `Cache-Control` and its kind, also set by a link (`response-content-disposition`) |
-| **Conditions** | `If-None-Match: *` stores a file only if there is none of that name, `If-Match` only if it is still the one you know. Of many who try at once, one wins. Reading has all four |
+| **Conditions** | `If-None-Match: *` stores a file only if there is none of that name, `If-Match` only if it is still the one you know. Of many who try at once, one wins. Reading has all four. Deleting has `If-Match`, and time and size |
+| **Rename** | another name in the same bucket, in one step and without copying (`aws s3api rename-object`). Not in a bucket that keeps versions |
 | **Large files** | uploads in parts, side by side, up to 10,000 parts of 5 MB to 5 GB, also copied from other files |
 | **Lists** | by page, prefix and delimiter, both versions |
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
@@ -315,7 +327,11 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
 **Not there:** object lock, lifecycle rules, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
-Asked for a setting that it doesn't have, the server answers as S3 does when none is made, and refuses to set it.
+
+**Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
+key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
+
+Accepted without effect: the storage class (there is only one), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
 
 | Limit | |
 | --- | --- |
@@ -349,7 +365,9 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
   So the volumes take up to twice what the files in them have. With `--backupTo`, a volume stays until the backup has it.
-- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left. Delete files, and uploads work again: one that comes meanwhile waits up to 10 s for the room.
+- **When the disk or the system fails** in the middle of something, that upload or delete is refused or the server ends with a reason in the log. What was confirmed before stays whole.
+- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left. Delete files, and uploads work again: one that comes meanwhile waits up
+  to 10 s for the room.
 
 ## Backups
 
@@ -365,7 +383,8 @@ Start every member with `--s3`. An upload is answered when a majority has the fi
 
 - **Send uploads to the primary.** The others refuse them with the status 503 and name it. They answer reads, perhaps with a state that is a little old.
 - **A new member**, or one that was away, copies the database first and then the files. Until it has all, `rs.status().files` says how many it lacks, and it reads those from the others.
-- **An upload takes longer** by the time the network needs to bring the file to the next member.
+- **An upload takes longer** by the time the network needs to bring the file to the next member. With 100 Mbit/s and 20 ms there and back between three members, a small file takes 71 ms and one of 100 MB 18 s; with 10 Mbit/s and
+  80 ms, a small one takes 0.25 s and one of 10 MB 17 s.
 
 [Sharded clusters](sharding.md) are not supported: a router has no `--s3`.
 
@@ -381,6 +400,7 @@ Measured on 30 December 2026 with a release build, on a virtual machine with 4 c
 | A list of the 1,000 files of a folder | 3 ms |
 | A list of the 1,000 folders | 23 ms |
 | Start after a stop, and after a kill | 0.16 s |
+| With all of them in one folder: a page of the list, wherever it is | 3 ms |
 
 | Other work | |
 | --- | ---: |
@@ -398,7 +418,8 @@ The database beside it, one client that reads and updates single documents in tu
 
 - **Memory:** about 140 bytes for each file, however large it is. Files that come in parts take more, for each part.
 - **Room:** the size of the files, plus what deleted ones still hold: up to as much again, and 384 MB that stay free for the database and for moving files.
-- **A hard disk or a disk in the network** is slower than all of this, because an upload is answered only when it is on the disk. We have not measured one with files.
+- **A disk that needs long to make a write safe**, as hard disks and those in a network do, slows down small uploads, because each is answered only when it is on the disk. Those that come at once share the wait. With 8 ms for
+  each time, 58 files of 10 KB a second go in one after the other, 290 with 8 at a time, and 870 with 64. A file of 200 MB goes in at 240 MB/s.
 
 `tests/files/many.py 1000000` and `tests/files/mix.py` measure most of this on your machine.
 
