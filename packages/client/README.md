@@ -14,17 +14,21 @@ await client.close();
 
 MongoDB's own driver works with KalkiDB too. But one Node.js process is busy with it long before the database is, so KalkiDB is hardly faster there than MongoDB.
 
-| One Node.js process, 64 requests at a time | MongoDB 9.0.9, its driver | KalkiDB, MongoDB's driver | KalkiDB, this package | against MongoDB |
+| One Node.js process, 64 requests at a time, /s | MongoDB 9.0.9, its driver | MongoDB, this package | KalkiDB, MongoDB's driver | KalkiDB, this package |
 | --- | ---: | ---: | ---: | ---: |
-| Read by id, /s | 16,500 | 19,300 | 177,500 | 10.8x |
-| Insert, /s | 21,900 | 32,000 | 230,600 | 10.5x |
-| Update, /s | 22,600 | 31,000 | 227,300 | 10.1x |
-| 70% reads, 30% writes, /s | 16,000 | 20,000 | 184,900 | 11.6x |
-| Query for 20 documents, /s | 5,700 | 5,700 | 21,800 | 3.8x |
-| Read by id, one request at a time, /s | 12,000 | 17,200 | 27,200 | 2.3x |
-| Web server, a read for each page, /s | 9,100 | 9,800 | 36,900 | 4.0x |
+| Read by id | 15,600 | 89,200 | 18,800 | 186,000 |
+| Insert | 21,900 | 77,600 | 27,400 | 228,000 |
+| Update | 22,600 | 49,700 | 32,700 | 223,000 |
+| 70% reads, 30% writes | 16,200 | 79,400 | 19,800 | 180,000 |
+| Query for 20 documents | 5,300 | 21,400 | 5,780 | 21,800 |
+| Read by id, one request at a time | 11,900 | 16,500 | 17,500 | 26,100 |
+| Web server, a read for each page | 8,850 | 33,400 | 9,550 | 34,800 |
 
-[How this was measured, and why the last three stay below 10x](../../docs/benchmarks.md#from-nodejs)
+So this package on KalkiDB does about 10 times the single reads and writes of MongoDB's driver on MongoDB. With this package on both, KalkiDB is 2 to 4.5 times as fast, and level for the lists and pages.
+
+Mongoose brings its own driver and doesn't use this package. [What it gets from KalkiDB](../../docs/benchmarks.md#with-mongoose)
+
+[How this was measured, and why the last three gain less](../../docs/benchmarks.md#with-mongodbs-driver-and-with-our-client)
 
 It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-client-0.1.0.tgz`, which `npm install <path>` puts into any project.
 
