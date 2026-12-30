@@ -87,6 +87,24 @@ pub struct Blobs {
     /// Held during a flush: whoever comes meanwhile waits, and often finds that his bytes went along.
     sync: Mutex<()>,
 }
+/// The file of a volume in a data directory.
+pub fn volume_file(data: &Path, id: u64) -> PathBuf {
+    data.join(DIR).join(volume::name(id))
+}
+/// The volumes that lie in a data directory, whatever state they are in, oldest first.
+pub fn volumes_in(data: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+    let files = match std::fs::read_dir(data.join(DIR)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r?,
+    };
+    let mut v = vec![];
+    for f in files {
+        let p = f?.path();
+        v.extend(volume::id_of(&p).map(|id| (id, p)));
+    }
+    v.sort();
+    Ok(v)
+}
 impl Blobs {
     /// Does something with what is known.
     fn known<T>(&self, f: impl FnOnce(&mut Known) -> T) -> T {
@@ -110,8 +128,14 @@ impl Blobs {
     /// All volumes, oldest first, as far as they are on disk. Blobs that are whole when this is called are in them.
     pub fn volumes(&self) -> std::io::Result<Vec<Info>> {
         self.flush()?;
-        let tail = self.tail.lock().unwrap().vol.as_ref().map(|v| v.id);
-        let mut all: Vec<Info> = self.known(|k| k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.synced(), full: tail != Some(v.id) }).collect());
+        let t = self.tail.lock().unwrap();
+        let (tail, looked) = (t.vol.as_ref().map(|v| v.id), t.looked);
+        let mut all: Vec<Info> = self.known(|k| {
+            // after a start nobody has decided yet whether the newest one is gone on with
+            let tail = if looked { tail } else { k.volumes.keys().max().copied() };
+            k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.synced(), full: tail != Some(v.id) }).collect()
+        });
+        drop(t);
         all.sort_by_key(|v| v.id);
         Ok(all)
     }

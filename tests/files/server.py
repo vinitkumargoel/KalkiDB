@@ -36,8 +36,8 @@ class Server:
                 time.sleep(0.05)
         try:
             pymongo.MongoClient("127.0.0.1", self.port, directConnection=True).admin.command("createUser", "root", pwd="root", roles=["root"])
-        except pymongo.errors.OperationFailure:
-            pass  # there is one already
+        except (pymongo.errors.OperationFailure, pymongo.errors.NotPrimaryError):
+            pass  # there is one already, or a replica set has to be begun first
         self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
         self.s3 = self.client()
 
