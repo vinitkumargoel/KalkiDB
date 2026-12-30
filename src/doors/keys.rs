@@ -2,6 +2,7 @@
 //! own, so that the rights hold for it as for everybody else, and both are copied to other members like those of anyone. What rights can't
 //! say, such as when a key ends, is kept in the user's customData.
 use super::run::ask;
+use super::web_server::lock;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::hex;
@@ -11,9 +12,12 @@ use crate::storage::people::User;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use aws_lc_rs::{constant_time, digest};
+use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
-/// What keys are for. There is one of these for agents and one for programs.
+/// What keys are for. There is one of these for agents, one for programs and one for files.
 pub struct Kind {
     /// The names of their users and roles begin with this.
     pub user: &'static str,
@@ -70,9 +74,13 @@ impl Kind {
 impl Key {
     /// A new one, which nobody has yet, and what its owner has to send.
     pub fn new(kind: &'static Kind, owner: &str) -> (Key, String) {
-        let mut k = Key { kind, id: hex(&random_bytes::<6>()), user: [0; 16], label: String::new(), owner: owner.into(), sum: vec![], created: now_ms(), expires: None, stopped: false };
+        let mut k = Key::with(kind, hex(&random_bytes::<6>()), owner);
         let key = k.renew();
         (k, key)
+    }
+    /// A new one with this id, for a kind that has secrets of its own.
+    pub fn with(kind: &'static Kind, id: String, owner: &str) -> Key {
+        Key { kind, id, user: [0; 16], label: String::new(), owner: owner.into(), sum: vec![], created: now_ms(), expires: None, stopped: false }
     }
     /// Takes the place of the old key.
     pub fn renew(&mut self) -> String {
@@ -101,7 +109,9 @@ impl Key {
     pub fn put(&self, o: &mut Vec<u8>) {
         o.str("label", &self.label);
         o.str("owner", &self.owner);
-        o.raw(BIN, b"key", &[&(self.sum.len() as u32).to_le_bytes()[..], &[0], &self.sum].concat());
+        if !self.sum.is_empty() {
+            o.raw(BIN, b"key", &[&(self.sum.len() as u32).to_le_bytes()[..], &[0], &self.sum].concat());
+        }
         self.put_times(o);
     }
     fn put_times(&self, o: &mut Vec<u8>) {
@@ -196,6 +206,30 @@ impl Key {
 }
 fn sum(key: &str) -> Vec<u8> {
     digest::digest(&digest::SHA256, key.as_bytes()).as_ref().to_vec()
+}
+
+/// Keys that are being changed. Each change reads the key and writes all of it, so two at once could undo each other: a key that was
+/// stopped would be open again. Static, because the commands have no way to the doors; ids are random, so databases that share a process don't
+/// get into each other's way.
+static CHANGING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static CHANGED: Condvar = Condvar::new();
+pub struct Changing(String);
+impl Changing {
+    pub fn begin(id: &str) -> Res<Changing> {
+        let all = lock(&CHANGING);
+        let (mut all, late) = CHANGED.wait_timeout_while(all, Duration::from_secs(10), |a| a.contains(id)).unwrap_or_else(|e| e.into_inner());
+        if late.timed_out() {
+            return bad("Another change of this key is still under way. Try again.");
+        }
+        all.insert(id.into());
+        Ok(Changing(id.into()))
+    }
+}
+impl Drop for Changing {
+    fn drop(&mut self) {
+        lock(&CHANGING).remove(&self.0);
+        CHANGED.notify_all();
+    }
 }
 
 // ---- the addresses it may come from ----
