@@ -15,6 +15,8 @@ KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly,
 | `basic.py` | storing, reading, replacing and deleting, and a kill |
 | `objects.py` | parts of files, conditions, headers, copies, many deletes, and writes that the other members don't confirm |
 | `uploads.py` | uploads in parts: any order, twice, given up, at once, 10,000 parts, kills |
+| `honest.py` | every action and every parameter of S3 that boto3 knows is done or refused, never passed over in silence. Whoever adds one moves it from `REFUSED` to `DONE` there |
+| `rename.py` | new names for files, with kills, among writers and readers, and on three members |
 | `lists.py` | lists against a simple model, buckets that are deleted under uploads, settings, CORS. `--many 1000000` measures |
 | `tags.py` | tags of files and buckets: limits, copies, links, rights, and changes while others store the same file |
 | `cors_page.py` | a page in Chromium that reads and uploads from another address. Needs playwright |

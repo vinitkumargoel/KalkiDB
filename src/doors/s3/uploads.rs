@@ -1,6 +1,6 @@
 //! Uploads in parts: a large file comes as up to 10,000 requests, in any order and several at a time, and one more makes the file.
 use super::copy::{copied, source};
-use super::dates::iso;
+use super::dates::{from_http, iso};
 use super::no::{No, invalid, no, no_bucket};
 use super::objects::{MOST, card_of, replace, store};
 use super::sign::escape;
@@ -197,7 +197,14 @@ fn made(c: &Call, up: &Upload, parts: &[&Part], etag: String) -> Result<Card, No
     if c.r.header("x-amz-mp-object-size").is_some_and(|n| n.parse() != Ok(card.size)) {
         return Err(bad("InvalidRequest", format!("The parts have {} bytes together, not what x-amz-mp-object-size says.", card.size)));
     }
+    let of_other = |h: &str| h.strip_prefix("x-amz-checksum-").is_some_and(|k| k != "type" && k != "algorithm" && up.sum.as_ref().is_none_or(|s| s.0 != k));
+    if let Some((h, _)) = c.r.headers.iter().find(|h| of_other(&h.0)) {
+        return Err(bad("InvalidRequest", format!("The upload was not begun with the checksum in {h}, so it can't be compared.")));
+    }
     if let Some((name, full)) = &up.sum {
+        if c.r.header("x-amz-checksum-type").is_some_and(|t| !t.eq_ignore_ascii_case(type_of(*full))) {
+            return Err(bad("InvalidRequest", "The upload was begun with another type of checksum."));
+        }
         let sums: Vec<_> = parts.iter().map(|p| (p.sums.iter().find(|s| s.0 == *name).map(|s| &s.1[..]), p.size)).collect();
         if let Some(sum) = whole(name, *full, &sums) {
             let said = c.r.header(&format!("x-amz-checksum-{name}"));
@@ -205,6 +212,8 @@ fn made(c: &Call, up: &Upload, parts: &[&Part], etag: String) -> Result<Card, No
                 return Err(bad("BadDigest", "The checksum of the whole file is another one."));
             }
             card.sums = vec![(name.clone(), sum)];
+        } else if c.r.header(&format!("x-amz-checksum-{name}")).is_some() {
+            return Err(bad("InvalidRequest", "The checksum of the whole file can't be compared, as a part came without one."));
         }
     }
     Ok(card)
@@ -269,6 +278,13 @@ fn finished(c: &Call, card: &Card) -> Answer {
 /// DELETE ?uploadId
 pub fn abort(c: &mut Call) -> Result<Answer, No> {
     let id = id_of(c)?;
+    if let Some(t) = c.r.header("x-amz-if-match-initiated-time") {
+        let at = from_http(t).ok_or_else(|| invalid("The time in x-amz-if-match-initiated-time can't be read."))?;
+        let up = c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
+        if up.card.at.div_euclid(1000) != at / 1000 {
+            return Err(no("412 Precondition Failed", "PreconditionFailed", "The upload was begun at another time."));
+        }
+    }
     if !c.files.abort_upload(&c.bucket, &c.key, &id)? {
         return Err(no_upload());
     }

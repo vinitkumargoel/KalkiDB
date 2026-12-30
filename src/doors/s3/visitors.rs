@@ -9,7 +9,8 @@
 use super::host::Place;
 use super::no::{No, busy, denied};
 use super::sign::Signed;
-use super::{Call, Query, WORDS, buckets, list, objects, plain};
+use super::asked::WORDS;
+use super::{Call, Query, buckets, list, objects, plain};
 use crate::doors::files::Files;
 use crate::doors::files::public::Public;
 use crate::doors::web_server::{Answer, Method, Request, Visit};

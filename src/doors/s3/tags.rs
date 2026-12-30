@@ -71,6 +71,10 @@ fn sent_as_xml(xml: &str) -> Result<Tags, No> {
     let set = *all(whole, "TagSet").first().ok_or_else(malformed)?;
     all(set, "Tag").into_iter().map(|t| Some((text(t, "Key")?, text(t, "Value")?))).collect::<Option<_>>().ok_or_else(malformed)
 }
+/// Those that a bucket is made with.
+pub fn of_new_bucket(xml: &str) -> Result<Tags, No> {
+    checked(all(xml, "Tag").into_iter().map(|t| Some((text(t, "Key")?, text(t, "Value")?))).collect::<Option<_>>().ok_or_else(malformed)?, OF_BUCKET)
+}
 fn checked(tags: Tags, most: usize) -> Result<Tags, No> {
     let code = if tags.len() > most { "BadRequest" } else { "InvalidTag" };
     tags::check(&tags, most).map_err(|e| no("400 Bad Request", code, e.msg))?;

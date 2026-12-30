@@ -336,8 +336,9 @@ class Worker:
                 self.know[k] = self.stored(k, s3.put_object(Bucket=self.bucket, Key=k, Body=b)["VersionId"], sha(b))
             end = lambda: s3.complete_multipart_upload(Bucket=self.bucket, Key=k, UploadId=u, MultipartUpload={"Parts": tags})
             if once:
-                # (NoSuchUpload: all was done but the answer)
-                assert code_of(end) in (None, "NoSuchUpload")
+                # (NoSuchUpload: all was done but the answer. InvalidPart: the parts had gone but not yet the upload, and another file is there now)
+                code = code_of(end)
+                assert code in (None, "NoSuchUpload") or code == "InvalidPart" and self.know[k][0][1] != sum, code
             else:
                 self.know[k] = self.stored(k, end()["VersionId"], sum)
         self.open = []

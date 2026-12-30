@@ -90,6 +90,9 @@ def members(R):
             [t.join() for t in threads]
             assert not (wrong := [x for w in workers for x in w.wrong]), wrong
             for s in all:
+                # (the one that was to die by itself may have lost its place as primary first. It must not do it later on)
+                if s is not old and s.process in cutting and s.process.poll() is None:
+                    s.stop(kill=True)
                 if s.process.poll() is not None and s is not old:
                     s.start()
             until(settled, 60, "another one takes files")
@@ -97,12 +100,6 @@ def members(R):
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(lambda x: (x[0].check(x[1]), x[0].finish(x[1])), zip(workers, clients)))
             old.start()
-        # (one that was to die by itself may have lost its place as primary before that, and would do it now)
-        for s in all:
-            if s.process in cutting and s.process.poll() is None:
-                s.stop()
-                s.start()
-        until(settled, 60, "the primary takes files")
         # all is on every member, and nothing else
         def whole(s):
             st = s.root().admin.command("replSetGetStatus")
