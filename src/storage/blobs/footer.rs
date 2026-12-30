@@ -9,7 +9,7 @@
 use super::volume::{HEADER, Volume};
 use super::walk::Found;
 use super::{Blobs, Id, Spot};
-use crate::base::sys::FileExt;
+use crate::base::sys::{self, FileExt};
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use std::io;
 use std::sync::Arc;
@@ -150,7 +150,8 @@ impl Blobs {
     }
     /// The same for one volume, if it is not the newest: that one may still be added to.
     pub(super) fn write_list_of(&self, v: &Volume) -> io::Result<()> {
-        if v.full() {
+        // a backup in this file system has the same file under a second name, and must stay as it is
+        if v.full() || sys::names(&v.file)? > 1 {
             return Ok(());
         }
         // (nobody may choose it for writing meanwhile)

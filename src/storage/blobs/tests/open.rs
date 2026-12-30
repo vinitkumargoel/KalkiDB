@@ -157,6 +157,11 @@ fn lists_are_made_up_for() {
     File::options().write(true).open(&first.path).unwrap().set_len(first.bytes).unwrap();
     let b = Blobs::open(&d.0).unwrap();
     there(&b);
+    let link = d.0.join("backup");
+    std::fs::hard_link(&first.path, &link).unwrap();
+    b.write_lists().unwrap();
+    assert_eq!(std::fs::metadata(&link).unwrap().len(), first.bytes);
+    std::fs::remove_file(&link).unwrap();
     b.write_lists().unwrap();
     there(&b);
     assert!(std::fs::read(&first.path).unwrap() == with_list && b.known(|k| k.volumes.values().filter(|v| v.full()).count()) == 1);
