@@ -198,6 +198,14 @@ const tests = {
     }
     same(Object.keys(declared).length > 100, true);
     same(Object.entries(declared).filter(([, f]) => f.length > 1), []);
+    // nor do two sections give one class a look, as the later one would change the pages of the other. These three are shared on purpose
+    const styled = {};
+    for (const f of [...(await (await fetch(server.base + "/")).text()).matchAll(/href="([^"]+\.css)"/g)].map(m => m[1]).filter(f => f !== "app.css")) {
+      const text = (await (await fetch(`${server.base}/${f}`)).text()).replace(/\/\*[^]*?\*\//g, "");
+      for (const [, rule] of text.matchAll(/([^{}]+)\{/g)) for (const one of rule.replace(/\([^)]*\)/g, "").split(",")) { const c = /^\s*(?:dialog)?\.([\w-]+)(?![\w.-])/.exec(one)?.[1]; if (c) (styled[c] ??= new Set()).add(f) }
+    }
+    same(Object.keys(styled).length > 100, true);
+    same(Object.entries(styled).filter(([c, f]) => f.size > 1 && !["tip", "stats", "log-bars"].includes(c)).map(([c, f]) => [c, ...f]), []);
     // what each script puts into the shared lists, looked at after each of them
     await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
     await p.route("**/*.js", async r => {
@@ -1049,12 +1057,12 @@ const tests = {
     await p.click("[data-act=newfolder]");
     await p.fill("dialog [name=folder]", "2026/may");
     await p.click("dialog button.main");
-    await p.waitForSelector(".path b:text('may')");
+    await p.waitForSelector(".f-path b:text('may')");
     await p.evaluate(() => { const d = new DataTransfer(); d.items.add(new File(["one"], "one.txt", { type: "text/plain" })); d.items.add(new File(["two"], "two.txt")); for (const t of ["dragover", "drop"]) document.querySelector("main").dispatchEvent(new DragEvent(t, { dataTransfer: d, bubbles: true, cancelable: true })) });
     await stored(p, 2);
     await p.waitForSelector("tr:has-text('two.txt')");
     same([await names(p), await p.locator("main.drop").count()], [["one.txt", "two.txt"], 0]);
-    await p.click(".path a:text('photos')");
+    await p.click(".f-path a:text('photos')");
     await p.waitForSelector("tr[data-act=folder]:has-text('2026/')");
     await p.fill("[name=text]", "HERO"); // (it looks by itself, a moment after the last letter)
     await p.waitForFunction(() => document.querySelectorAll("#fblist tbody tr").length === 1);
@@ -1141,7 +1149,7 @@ const tests = {
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
     same([readFileSync(await d.path(), "utf8"), await p.locator("main img[src=x], #side img[src=x]").count()], [`${evil}/${evil}`, 0]);
     await p.click("[data-act=close]");
-    await p.click(".path a");
+    await p.click(".f-path a");
     await p.click("tr[data-act=folder]:has-text('n/')");
     const seen = [], page = n => p.waitForSelector(`text=on page ${n}`);
     for (const n of [1, 2, 3]) { await page(n); seen.push(...await names(p)); if (n < 3) await p.dblclick("button:text('Next')") }
@@ -1189,7 +1197,7 @@ const tests = {
     same(await names(p), ["a/", "c/", "n/", "film.webm", "odd.jpg", "zz\\.*"]);
     await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
     await p.waitForSelector("tr:has-text('invoice.txt')");
-    same(await p.locator(".path b").textContent(), "b");
+    same(await p.locator(".f-path b").textContent(), "b");
     await p.goBack();
     await p.waitForSelector("tr:has-text('film.webm')");
     // a bucket that is not there: no other one is opened in its place
@@ -1235,7 +1243,7 @@ const tests = {
     // in a folder: from there on down
     await p.click("[data-act=deep]");
     await p.click("tr[data-act=folder]:has-text('a/')");
-    await p.waitForSelector(".path b:text('a')");
+    await p.waitForSelector(".f-path b:text('a')");
     await p.click("[data-act=deep]");
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=All files in this folder and those in it, in this order");
@@ -1488,7 +1496,7 @@ const tests = {
     for (let i = 0; i < 5; i++) await put(`many/${i}`, "x");
     await p.evaluate(() => newFolder());
     await p.click("tr[data-act=folder]:has-text('a/')");
-    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .did") }, rows = () => p.locator("#olds .did").count(), nth = n => p.locator("#olds .did").nth(n);
+    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .f-did") }, rows = () => p.locator("#olds .f-did").count(), nth = n => p.locator("#olds .f-did").nth(n);
     await open();
     same([await rows(), /The file now.*Shown above/s.test(await nth(0).innerText())], [3, true]);
     await p.shot("files-versions");
@@ -1504,7 +1512,7 @@ const tests = {
     // the first is the file again, and what was there becomes older
     await nth(2).locator("text=Bring back").click();
     await p.toast("It is the file now");
-    await p.waitForFunction(() => document.querySelectorAll("#olds .did").length === 4);
+    await p.waitForFunction(() => document.querySelectorAll("#olds .f-did").length === 4);
     same(await now("a/note.txt"), "the first");
     await nth(1).locator("text=Delete").click();
     await p.click("dialog button.danger");
@@ -1522,7 +1530,7 @@ const tests = {
     await p.waitForSelector("tr[data-act=gonefile]");
     same(await names(p), ["note.txt"]);
     await p.click("tr[data-act=gonefile]");
-    await p.waitForSelector("#side:has-text('This file was deleted') #olds .did:nth-of-type(4)");
+    await p.waitForSelector("#side:has-text('This file was deleted') #olds .f-did:nth-of-type(4)");
     await p.shot("files-deleted");
     await p.click("#side >> [data-act=undelete]");
     await p.toast("The file is there again");
@@ -1932,7 +1940,7 @@ const tests = {
     same((await p.textContent("dialog .connsteps li code")).trim(), `mongodb://localhost:${server.port}/shop`);
     const program = createConnection(server.port, "127.0.0.1");
     await p.waitForSelector(".connwatch:has-text('connect')");
-    await p.waitForSelector(".connwatch .dot.on");
+    await p.waitForSelector(".connwatch .c-dot.on");
     program.destroy();
     await p.keyboard.press("Escape");
     // the theme that was chosen stays
