@@ -1,0 +1,28 @@
+---
+import Symbol from "./Symbol.astro";
+---
+
+<section class="wrap hero">
+  <div class="words">
+    <h1>Keep your MongoDB code. Change one line.</h1>
+    <p class="lead">KalkiDB is a small, fast database that speaks MongoDB's protocol. Your drivers, queries and tools already know how to talk to it.</p>
+    <div class="buttons">
+      <a class="button main" href="/guide">Read the guide</a>
+      <a class="button" href="/numbers">See the numbers</a>
+    </div>
+    <p class="beta">In beta: try it beside MongoDB, not yet instead of it. <a href="#before">What to know first</a></p>
+  </div>
+  <div class="symbol"><Symbol /></div>
+</section>
+
+<style>
+  .hero { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; padding-block: clamp(2.5rem, 6vw, 5.5rem) clamp(2.5rem, 5vw, 4.5rem); }
+  .lead { margin-top: 1.5rem; max-width: 34rem; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
+  .beta { margin-top: 1.5rem; color: var(--muted); font-size: var(--text-small); }
+  .symbol { justify-self: end; width: min(100%, 29rem); }
+  @media (max-width: 56rem) {
+    .hero { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
+    .symbol { order: -1; justify-self: start; width: 11rem; margin-left: -0.5rem; }
+  }
+</style>

@@ -1,0 +1,115 @@
+---
+title: Server options
+description: Every option of the server, and the settings in the environment.
+group: Reference
+order: 50
+---
+
+Options go behind the program's name, as `--port 27018` or `--port=27018`. An option that comes twice, has an empty value or can't do anything is refused. `kalkidb --help` prints this list for your version.
+
+## Basics
+
+| Option | |
+| --- | --- |
+| `--dbpath <dir>` | where the data is kept (default: `./data`) |
+| `--port <n>` | the port (default: 27017) |
+| `--bind_ip <addresses>` | addresses to listen on, with commas (default: `127.0.0.1`; `0.0.0.0` for all) |
+| `--auth` | users have to sign in |
+| `--noAuth` | let everyone in, also from other machines |
+| `--noscripting` | run no JavaScript of clients |
+| `--setParameter <name>=<value>` | set a parameter. `getParameter` lists them |
+| `--help`, `--version` | |
+
+## Resources
+
+| Option | |
+| --- | --- |
+| `--memoryLimit <n>` | megabytes for indexes, 0 for any amount (default: three quarters of the memory) |
+| `--columnMemory <n>` | megabytes for [columns](performance.md#queries-over-a-whole-collection), 0 for none (default: an eighth) |
+| `--replyMemory <n>` | megabytes of replies that wait for slow clients (default: a sixth) |
+| `--threads <n>` | event loops (default: one for each core, at least 4) |
+| `--maxConns <n>` | most clients at a time |
+| `--compress` | [compress](performance.md#save-disk-space) data and stored files |
+| `--no-compress` | not even time series |
+| `--networkMessageCompressors <names>` | `snappy,zstd,zlib`, or `disabled` |
+
+## Doors
+
+| Option | |
+| --- | --- |
+| `--dashboard <address:port>` | the [dashboard](dashboard.md) (default: 1000 above the port, this machine only), or `off` |
+| `--mcp <address:port>` | [AI agents](ai-agents.md) |
+| `--agentHistory <days>` | how long their changes are kept, 0 for ever (default: 365) |
+| `--http <address:port>` | the [HTTP API](http-api.md) |
+| `--httpProxy <addresses>` | web servers in front of it that are believed |
+| `--s3 <address:port>` | [file storage](files.md) |
+| `--s3Proxy <addresses>` | web servers in front of it that are believed |
+| `--s3Domain <names>` | domains below which each bucket has a name of its own |
+| `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files) |
+
+A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`.
+
+## Log
+
+| Option | |
+| --- | --- |
+| `--logDir <dir>` | where the [log files](monitoring.md#the-log) go, or `off` |
+| `--logSize <n>` | megabytes for all of them (default: 200) |
+| `--slowms <n>` | from when on an operation is slow (default: 100) |
+| `--s3Log` | a line for each request to the file storage |
+
+## Backups and repair
+
+| Option | |
+| --- | --- |
+| `--backupTo <place>` | [save every change](backups.md) to a directory or `s3://bucket/prefix` |
+| `--backupKey <file>` | encrypt it |
+| `--backupEvery <seconds>` | default: 10 |
+| `--backupFull <hours>` | default: 24 |
+| `--backupKeep <days>` | default: 7 |
+| `--repairTo <dir>` | [save what can be read](recovery.md#damaged-files) of a damaged database, and end |
+
+## Replica sets and clusters
+
+| Option | |
+| --- | --- |
+| `--replSet <name>` | be a member of this [replica set](replica-sets.md) |
+| `--keyFile <file>` | the secret of the members. Turns on `--auth` |
+| `--oplogSize <n>` | megabytes of changes that are kept (default: 990) |
+| `--shardsvr`, `--configsvr` | be a part of a [cluster](sharding.md) |
+| `--configdb <set/host:port,…>` | be a router |
+
+## TLS
+
+| Option | |
+| --- | --- |
+| `--tlsMode <mode>` | `disabled`, `allowTLS`, `preferTLS` or `requireTLS` |
+| `--tlsCertificateKeyFile <file>` | the server's certificate and private key |
+| `--tlsCertificateKeyFilePasswordFile <file>` | what the key is locked with |
+| `--tlsCAFile <file>` | who may sign clients' certificates |
+| `--tlsCRLFile <file>` | certificates that no longer count |
+| `--tlsClusterFile`, `--tlsClusterPasswordFile`, `--tlsClusterCAFile` | the same for members of a set |
+| `--tlsAllowConnectionsWithoutCertificates` | clients need no certificate |
+| `--tlsAllowInvalidCertificates` | let in clients whose certificate doesn't hold |
+| `--tlsDisabledProtocols <list>` | `TLS1_2` or `TLS1_3` |
+| `--tlsLogVersions <list>` | note who uses these in the log |
+
+## Environment
+
+| Variable | |
+| --- | --- |
+| `KALKIDB_ROOT_USERNAME`, `KALKIDB_ROOT_PASSWORD` | the first user. Turns on `--auth` |
+| `KALKIDB_ROOT_PASSWORD_FILE` | a file with the password instead |
+| `KALKIDB_URI`, `KALKIDB_PASSWORD` | for the [shell](shell.md) and the [command line](command-line.md) |
+| `KALKIDB_READ_ONLY` | the command line changes nothing |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3` | for `--backupTo s3://…` |
+
+## The program's other commands
+
+| Command | |
+| --- | --- |
+| `kalkidb shell` | [a prompt](shell.md) |
+| `kalkidb help` | [operations for scripts](command-line.md) |
+| `kalkidb logs` | [the log of a time frame](monitoring.md#send-the-log-to-someone) |
+| `kalkidb backup list`, `verify`, `common` | [look at a backup](backups.md#is-it-working) |
+| `kalkidb restore` | [bring it back](backups.md#the-machine-is-lost) |
