@@ -1,5 +1,6 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. The files themselves are doors/files.
+mod allow;
 mod asked;
 mod buckets;
 mod chunked;
@@ -20,8 +21,10 @@ mod objects;
 mod public;
 mod rename;
 mod sign;
+mod sts;
 mod sums;
 mod tags;
+mod temp;
 pub mod traffic;
 mod uploads;
 mod versions;
@@ -35,6 +38,7 @@ pub use conditions::{Part, range};
 pub use cors::set_rules as set_cors;
 pub use host::Domains;
 pub use keys::S3Key;
+pub use temp::command::command as temporary;
 pub use links::link;
 pub use sign::escape;
 pub use sums::crc32;
@@ -199,6 +203,7 @@ impl Service for Door {
         // (programs write it to their logs)
         let id = hex(&random_bytes::<8>()).to_ascii_uppercase();
         let place = Place::of(r, &self.domains);
+        let for_key = Query::read(&r.query).is_some_and(|q| sts::is(r, &q, place.as_ref().is_some_and(|p| p.bucket.is_empty() && p.key.is_empty())));
         let bucket = place.as_ref().filter(|p| !p.bucket.contains('\0')).map_or(String::new(), |p| p.bucket.clone());
         let done = place.ok_or_else(|| invalid("This name is not UTF-8.")).and_then(|p| self.enter(v, r, p, &mut trace));
         let mut a = done.unwrap_or_else(|no| {
@@ -207,7 +212,7 @@ impl Service for Door {
                 v.stay(!r.closes);
             }
             trace.refused(no.code);
-            no.answer(&r.path, &id)
+            if for_key { sts::refusal(no, &id) } else { no.answer(&r.path, &id) }
         });
         a.more.push_str(&format!("x-amz-request-id: {id}\r\n"));
         a.more.push_str(&cors::headers(v.server(), r, &bucket));
@@ -236,7 +241,8 @@ impl Door {
         let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
         let about = asked::WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
         trace.about(r, &q, &bucket, &key, about);
-        if r.method == Method::Options {
+        let for_key = sts::is(r, &q, bucket.is_empty() && key.is_empty());
+        if r.method == Method::Options && !for_key {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
         // (a key may have been deleted, or a file closed or replaced, and this member doesn't know of it)
@@ -247,6 +253,9 @@ impl Door {
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
         trace.from(peer.client);
+        if for_key {
+            return sts::enter(v, r, &q, &peer);
+        }
         let of_form;
         let (r, q, key, signed) = if form::is(r, &q, &bucket, &key) {
             let f = form::open(v, r, &bucket).map_err(|no| keys::refused(no, &peer))?;
@@ -264,7 +273,7 @@ impl Door {
         trace.key(&signed.key);
         signed.key.enter(&srv, &peer)?;
         // (a form is signed by a key and sent by anyone, as a link is)
-        let id = signed.key.id.clone();
+        let id = signed.key.behind();
         let who = if r.header("authorization").is_some() { Who::Key(id) } else { Who::Link(id, peer.client) };
         if !v.known_as(who)? {
             return Err(busy());

@@ -63,6 +63,46 @@ db.adminCommand({ manageS3Keys: "delete", id: "KALKI…" })
 **Who can get at a secret:** S3's signatures need the secret itself, so the server keeps it, unencrypted, in its data directory. Whoever can read those files has it, and so has whoever gets a backup that was made without `--backupKey`.
 No command shows it, and `mongodump` leaves it out: keys that come back with `mongorestore` have to be renewed.
 
+### Temporary keys
+
+A phone, a visitor or a build job shouldn't hold a secret that lasts. It can have a key that ends by itself after 15 minutes to 12 hours, or 7 days if it comes from a lasting key. The requests are those of
+Amazon's Security Token Service, `AssumeRole` and `AssumeRoleWithWebIdentity`, at the same address as the files, as with MinIO. So Amazon's and MinIO's libraries know them.
+
+**From a lasting key**, which stays on your server:
+
+```python
+sts = boto3.client("sts", endpoint_url="http://localhost:31017", region_name="us-east-1", aws_access_key_id="KALKI…", aws_secret_access_key="…")
+upload_only = '{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::photos/phone-7/*"}]}'
+key = sts.assume_role(RoleArn="arn:aws:iam::000000000000:role/any", RoleSessionName="phone-7", DurationSeconds=900, Policy=upload_only)["Credentials"]
+
+phone = boto3.client("s3", endpoint_url="http://localhost:31017", region_name="us-east-1", config=Config(signature_version="s3v4"),
+                     aws_access_key_id=key["AccessKeyId"], aws_secret_access_key=key["SecretAccessKey"], aws_session_token=key["SessionToken"])
+phone.put_object(Bucket="photos", Key="phone-7/cat.jpg", Body=b"...")
+```
+
+**From a sign-in**, without any lasting key: a program shows the id token that Google, Okta, Keycloak or another provider gave it. [Single sign-on](dashboard.md#single-sign-on) has to be set up, also where the dashboard is off,
+and the person needs a user in the database, as there. A token that was made for another application than the dashboard counts if `KALKIDB_SSO_AUDIENCE` names that.
+
+```bash
+aws sts assume-role-with-web-identity --endpoint-url http://localhost:31017 --role-arn arn:aws:iam::000000000000:role/any --role-session-name sam --web-identity-token "$ID_TOKEN"
+```
+
+**By hand**, on the dashboard's page **Buckets**, tab **Keys**, or with a command. Any user can make one for what they may do themselves:
+
+```js
+db.adminCommand({ temporaryS3Keys: "create", label: "visitor", seconds: 3600 })     // { id: 'KALKT…', secret: '…', token: '…', expires: …, ok: 1 }
+db.adminCommand({ temporaryS3Keys: "list" })                                        // never shows a secret
+db.adminCommand({ temporaryS3Keys: "end", id: "KALKT…" })                           // or of: "KALKI…" or of: "sam@admin", for all that came from there until now
+```
+
+- **It never does more than its parent,** the key or user that it was made for. What the parent may do is looked up at each request, so a right that the parent loses is lost at once. A policy takes more away, and gives nothing.
+  A temporary key can't make another.
+- **It ends early** when the parent is stopped, deleted, gets a new secret or password, has expired, or may not be used from that address, and links and forms that it signed end with it.
+- **The session token has to come with every request.** Programs take it as `aws_session_token` or `AWS_SESSION_TOKEN`.
+- **Nothing is stored** when one is made. All members of a replica set know it, and it outlives a restart. The first one ever made for a user, and ending one early, take the primary. The list has those that this server made or
+  was shown since it started.
+- `RoleArn` can be anything, as there are no roles here. Tags, `PolicyArns`, `ExternalId` and codes of a second step are refused.
+
 ## Use it
 
 Every program needs the same four things: the address, the id, the secret, and the region `us-east-1`. If it asks, choose **path style** addresses, unless the server has [`--s3Domain`](#buckets-in-the-name-of-the-host): buckets
@@ -337,6 +377,7 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Lists** | by page, prefix and delimiter, both versions |
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back, also for a copy and for each part |
 | **Signatures** | version 4, in headers, links and pieces |
+| **Temporary keys** | `AssumeRole` and `AssumeRoleWithWebIdentity`, each with a policy that narrows it. [More about them](#temporary-keys) |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
 | **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |

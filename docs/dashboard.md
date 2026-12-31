@@ -109,6 +109,7 @@ are set in the server's environment, and needs `--auth`:
 | `KALKIDB_SSO_CLIENT_SECRET`, or `…_FILE` | its secret, or a file that holds it |
 | `KALKIDB_SSO_NAME` | what the button says after "Sign in with". Default: single sign-on |
 | `KALKIDB_SSO_CLAIM` | which part of the provider's answer is the user's name. Default: `email`, which the provider has to say it has checked |
+| `KALKIDB_SSO_AUDIENCE` | ids of other applications at the provider, with commas between them, whose tokens also give [a temporary key for files](files.md#temporary-keys) |
 | `KALKIDB_SSO_REDIRECT` | the address to come back to, if it is not the one in the browser, as behind a proxy |
 
 Register `https://<the dashboard>/sso/callback` with the provider as the redirect address. Signing in makes no users: create one first,
@@ -126,7 +127,7 @@ has its own.
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
-  roles, collections, indexes, settings, alerts, shards and the replica set, and that restore a backup.
+  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, and that restore a backup.
 - **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
   which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
 - Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.

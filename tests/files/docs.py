@@ -1,7 +1,8 @@
 """Every command and every piece of code in docs/files.md, run as it stands there, with only the keys and the port of this server put in.
 A new one that has no check here fails the test. Run: python3 tests/files/docs.py. Those for aws need its program, those for JavaScript npm."""
 import hashlib, hmac, html.parser, http.server, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.request
-import pymongo
+import boto3, pymongo
+from botocore.config import Config
 from lab import EXE, kit, refused, sign, until
 from server import Server, free_port
 
@@ -125,6 +126,36 @@ def keys(text, s):
     id, secret = s.new_key()
     out = shell(text.replace("KALKI…", id), s)
     assert secret not in out and id not in [k["id"] for k in s.db.admin.command("manageS3Keys", "list")["keys"]]
+
+
+@check("python", "sts.assume_role(")
+def temporary(text, s):
+    fresh(s, "cat.jpg")
+    names = {"boto3": boto3, "Config": Config}
+    exec(fill(text, s), names)
+    assert s.s3.get_object(Bucket="photos", Key="phone-7/cat.jpg")["Body"].read() == b"..."
+    try:
+        names["phone"].get_object(Bucket="photos", Key="phone-7/cat.jpg")
+    except names["phone"].exceptions.ClientError:
+        return
+    raise AssertionError("it reads, too")
+
+
+@check("bash", "aws sts assume-role-with-web-identity", "aws")
+def temporary_of_sign_in(text, s):
+    # (temporary.py plays the provider; here the server has none, and says so)
+    try:
+        bash("export AWS_DEFAULT_REGION=us-east-1 ID_TOKEN=a.b.c; " + fill(text, s), s)
+    except (AssertionError, subprocess.CalledProcessError) as e:
+        assert "InvalidIdentityToken" in str(e) + str(getattr(e, "stderr", "")), e
+
+
+@check("js", 'temporaryS3Keys: "create"')
+def temporary_by_hand(text, s):
+    made = shell(text.split("\n")[0], s)
+    id = re.search(r"KALKT\w{15}", made).group()
+    out = shell("\n".join(text.split("\n")[1:]).replace("KALKT…", id), s)
+    assert id in out and id not in str(s.db.admin.command("temporaryS3Keys", "list")["keys"])
 
 
 @check("bash", "aws s3 sync ./pictures", "aws")

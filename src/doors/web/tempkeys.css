@@ -1,0 +1,4 @@
+/* Temporary keys, on the tab "Keys" of the page Buckets. */
+.tk { margin-top: 24px }
+.tk-none { padding: 4px 0 }
+.tk-long code { max-height: 96px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap }
