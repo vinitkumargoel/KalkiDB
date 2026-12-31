@@ -94,9 +94,10 @@ pub struct Call<'a> {
 #[derive(Default, Debug)]
 pub struct Query(Vec<(String, String)>);
 impl Query {
-    /// None: it has something that is no text.
+    /// None: it has something that is no text. A plus sign is a space here, as S3 takes it and as `URLSearchParams` of JavaScript writes it:
+    /// links by aws4fetch come so. Who means a plus sign sends %2B.
     pub fn read(s: &str) -> Option<Query> {
-        let text = |s: &str| String::from_utf8(unescape(s)).ok();
+        let text = |s: &str| String::from_utf8(unescape(&s.replace('+', " "))).ok();
         let pair = |p: &str| {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
             Some((text(k)?, text(v)?))
@@ -113,7 +114,7 @@ impl Query {
         self.0.iter()
     }
 }
-/// Takes %XX back. A plus sign is a plus sign.
+/// Takes %XX back. A plus sign is a plus sign, as in the path; only the query has it for a space (`Query::read`).
 pub fn unescape(s: &str) -> Vec<u8> {
     let (b, mut o, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
     let digit = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
