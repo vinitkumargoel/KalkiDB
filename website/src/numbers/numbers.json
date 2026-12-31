@@ -4,6 +4,10 @@
     {
       "id": "reads",
       "title": "Reads by id",
+      "pair": [
+        238700,
+        37000
+      ],
       "value": 238700,
       "unit": "a second",
       "line": "MongoDB 37,000",
@@ -14,6 +18,10 @@
     {
       "id": "inserts",
       "title": "Inserts",
+      "pair": [
+        202100,
+        32500
+      ],
       "value": 202100,
       "unit": "a second",
       "line": "MongoDB 32,500",
@@ -24,6 +32,10 @@
     {
       "id": "memory",
       "title": "Own memory",
+      "pair": [
+        12,
+        702
+      ],
       "value": 12,
       "unit": "MB",
       "line": "MongoDB 702 MB",
