@@ -88,6 +88,9 @@ def some_files(s, bucket="docs"):
 def folder():
     home = tempfile.mkdtemp(prefix="kalkidb-targets-")
     os.chmod(home, 0o755)
+    # (run.py gives each test a folder that only root may enter)
+    if not os.geteuid() and os.path.basename(os.path.dirname(home)).startswith("files-"):
+        os.chmod(os.path.dirname(home), 0o755)
     try:
         yield home
     finally:
