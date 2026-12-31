@@ -8,6 +8,7 @@ mod content;
 mod find;
 mod parts;
 mod past;
+mod query;
 mod zip;
 
 pub(super) use content::{send, take};
@@ -54,7 +55,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     let text = |k| opt_str(body, k).unwrap_or("");
     let (what, bucket) = (text("do"), text("bucket"));
     match what {
-        "buckets" | "list" | "find" | "card" | "there" | "zip" | "versions" | "deleted" => may_read(srv, sess, body)?,
+        "buckets" | "list" | "find" | "card" | "query" | "there" | "zip" | "versions" | "deleted" => may_read(srv, sess, body)?,
         "link" => {
             if opt_bool(body, "stores", false) { may_write(srv, sess, body)? } else { may_read(srv, sess, body)? }
             // it is signed with a key, so it takes the right to see keys as well
@@ -82,6 +83,14 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.bool("locks", locks::has(&b));
             o.bool("opens", locks::has(&b) && may_write(srv, sess, body).is_ok() && super::bucket::may_open(srv, sess, body));
             Ok(())
+        }
+        "query" => {
+            let version = text("version");
+            let c = if version.is_empty() { files.card(bucket, text("key"))? } else { files.version(bucket, text("key"), version)?.filter(|c| !c.gone) };
+            match c {
+                Some(c) => query::query(&mut files, &c, body, o),
+                None => bad("This file is not there any more."),
+            }
         }
         "there" => {
             let mut there = vec![];
@@ -227,7 +236,11 @@ fn link(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     if !content::is_key(text("key")) {
         return bad("A file's name is UTF-8, with at most 1024 bytes and no NUL.");
     }
-    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores) {
+    let changed = opt_str(body, "function").filter(|f| !f.is_empty());
+    if stores && changed.is_some() {
+        return bad("A function changes files that are read, not those that are stored.");
+    }
+    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores, changed) {
         Some(l) => o.str("link", &l),
         None => return bad(format!("This key may not {} this bucket.", if stores { "store files in" } else { "read" })),
     }

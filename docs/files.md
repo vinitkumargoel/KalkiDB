@@ -334,6 +334,76 @@ for change in client.kalkidb_files.objects.watch([{"$match": {"operationType": {
 
 Keep `change["_id"]` and pass it as `resume_after`, and nothing is missed while the program is away. A delete has only the `_id` of the document, not the name of the file.
 
+### Ask a file with SQL
+
+A CSV or JSON file can be asked for just the lines and fields that you need, as with S3 Select. The server reads the file, and only the answer goes over the line:
+
+```bash
+printf 'name,town,age\nAnn,Oslo,31\nBob,Rome,9\n' | aws s3 cp - s3://photos/people.csv
+aws s3api select-object-content --bucket photos --key people.csv --expression-type SQL \
+  --expression "SELECT s.name FROM S3Object s WHERE s.town = 'Oslo' AND CAST(s.age AS INT) > 18" \
+  --input-serialization '{"CSV": {"FileHeaderInfo": "USE"}}' --output-serialization '{"JSON": {}}' found.json
+```
+
+- **Files:** CSV with any separator, quotes and comments, JSON with one record a line (`LINES`) or as one document (`DOCUMENT`), as they are or packed with GZIP. Parquet and BZIP2 are refused with `NotImplemented`.
+- **SQL:** `SELECT` of fields, sums and terms, `WHERE`, `LIMIT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST`, and the functions for text and time that S3 Select has. There is no `GROUP BY`, `ORDER BY` or join, as there is none in S3.
+  In JSON, a path goes into the document: `FROM S3Object[*].rows[*] r`. A text that is a number is compared as one, also without `CAST`.
+- **A part of a large file** can be asked for with `ScanRange`, if it is not packed. Each line is then in exactly one of the parts.
+- **It takes the right to read that file,** and the time of a processor: about a second for 100 MB. Two questions for each processor run at a time; past that the answer is 503. One ends after 30 minutes, or when its
+  reader leaves. A line or a record can have 1 MB.
+
+The dashboard has the same under "Query", beside a file.
+
+### Change a file as it is read
+
+A web service of yours can change files while they are read: hide names, make a picture smaller, turn CSV into JSON. The stored file stays as it is. This is what S3 calls Object Lambda, in the way that MinIO does it, so services
+made for that work here. An administrator (`root` or `clusterAdmin`) says once where the service is, here or on the dashboard's page Buckets, tab Functions:
+
+```js
+db.adminCommand({ manageFileFunctions: "create", name: "upper", url: "https://shop.example.com/upper" })
+// { name: 'upper', arn: 'arn:minio:s3-object-lambda::upper:webhook', url: …, on: true, secret: '…', ok: 1 }
+```
+
+A program names it when it reads, with `lambdaArn` in the signed query. Here it makes a link:
+
+```python
+from minio import Minio
+files = Minio("localhost:31017", "KALKI…", "…", region="us-east-1", secure=False)
+print(files.get_presigned_url("GET", "photos", "note.txt", extra_query_params={"lambdaArn": "arn:minio:s3-object-lambda::upper:webhook"}))
+```
+
+The service then gets a `POST` with JSON, in which `inputS3Url` is a link to the file for ten minutes. It answers with what the reader is to have, and with two headers that say to which request that belongs:
+
+```python
+from flask import Flask, make_response, request
+import requests
+
+app = Flask(__name__)
+
+@app.post("/upper")
+def upper():
+    context = request.json["getObjectContext"]
+    text = requests.get(context["inputS3Url"]).text
+    answer = make_response(text.upper())
+    answer.headers["x-amz-request-route"] = context["outputRoute"]
+    answer.headers["x-amz-request-token"] = context["outputToken"]
+    return answer
+```
+
+- **What the service is told:** beside that link, the reader's address and headers (`userRequest`), such as `Range`, and the id of the key (`userIdentity`). Signatures and cookies are left out.
+- **What it can say:** headers of the file as `x-amz-fwd-header-content-type`, `x-amz-fwd-header-x-amz-meta-by` and so on, a status as `x-amz-fwd-status: 206`, and a refusal with `x-amz-fwd-error-code` and `x-amz-fwd-error-message`.
+  Other headers don't reach the reader. A page that it makes runs no scripts in a browser.
+- **Nobody gets the unchanged file that way.** If the service is away, breaks off or answers something else, the reader gets an error. `HEAD`, parts by their number, copies and requests without a key are refused with this word in their query. `Range` goes to the
+  service, which may pass over it and send all.
+- **It hides nothing from the key itself:** whoever has a key that may read the file can read it without the service. Give people links instead, or a program between them and the key.
+- **Check who sends it,** as with [events](#tell-a-program-of-new-files): `X-KalkiDB-Signature` is made with the secret above. There is no token to set as in MinIO, and no certificate for the server to show.
+- **Only public addresses,** as with events: `--fileEventsTo` names those in private networks that may be asked.
+- **The way back:** the link leads to the address from which the server asks. If a proxy or another name is between the two, or the server takes only encrypted connections, say how the service reaches it: `server: "https://files.example.com"`. A key that may only come [from
+  some addresses](#keys-from-a-script) has to allow that of the service.
+- The service has a minute to begin its answer, and may be silent for as long in between. 64 of them are asked at a time; past that the answer is 503.
+
+`"list"`, `"update"` (`url`, `server`, `on: false` to switch it off), `"renew"` for a new secret, `"test"` and `"delete"` take the `name`, but for `"list"`.
+
 ### Behind a proxy or a tunnel
 
 The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone. It must not add headers that begin with `x-amz-`. Start the server with
@@ -408,6 +478,8 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
 | **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files). With `put-bucket-notification-configuration` also [Kafka, Redis, PostgreSQL and RabbitMQ](event-targets.md) |
+| **Questions** | SQL about one CSV or JSON file. [More about them](#ask-a-file-with-sql) |
+| **Functions** | web services that change a file as it is read. [More about them](#change-a-file-as-it-is-read) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
 **Not there:** access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
@@ -429,6 +501,7 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
 | [Event targets](event-targets.md) of a server, and rules of a bucket that name them | 50, and 100 |
+| Functions that change files | 100, of which 64 are asked at a time |
 | Everything together | what the disk holds |
 
 ### Who gets a connection

@@ -1,6 +1,6 @@
 """Every command and every piece of code in docs/files.md, run as it stands there, with only the keys and the port of this server put in.
 A new one that has no check here fails the test. Run: python3 tests/files/docs.py. Those for aws need its program, those for JavaScript npm."""
-import hashlib, hmac, html.parser, http.server, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.request
+import hashlib, hmac, html.parser, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, types, urllib.error, urllib.request
 import boto3, pymongo
 from botocore.config import Config
 from lab import EXE, kit, refused, sign, until
@@ -340,6 +340,65 @@ def events(text, s):
         shell(line, s)
     assert not s.db.admin.command("manageFileEvents", "list", bucket="photos")["addresses"]
     h.shutdown()
+
+
+@check("bash", "select-object-content", "aws")
+def ask_with_sql(text, s):
+    fresh(s, "x")
+    bash(text, s)
+    with open(f"{work}/found.json") as f:
+        assert f.read() == '{"name":"Ann"}\n'
+
+
+@check("js", 'manageFileFunctions: "create"')
+def functions(text, s):
+    """All blocks about functions: the service there runs with stand-ins for its packages, and the link leads through it."""
+    fresh(s, "x")
+    s.s3.put_object(Bucket="photos", Key="note.txt", Body=b"hello")
+    assert re.search(r"secret: '([^']+)'", shell(text, s))
+
+    class Hear(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            r = self.rfile.read(int(self.headers["Content-Length"]))
+            said, code = [], next(t for lang, t in BLOCKS if lang == "python" and "outputToken" in t)
+            app = types.SimpleNamespace(post=lambda path: said.append)
+            flask = types.SimpleNamespace(Flask=lambda _: app, request=types.SimpleNamespace(json=json.loads(r)), make_response=lambda t: types.SimpleNamespace(text=t, headers={}))
+            web = types.SimpleNamespace(get=lambda url: types.SimpleNamespace(text=urllib.request.urlopen(url).read().decode()))
+            before = {n: sys.modules.get(n) for n in ("flask", "requests")}
+            sys.modules.update(flask=flask, requests=web)
+            try:
+                exec(code, {"__name__": "docs"})
+            finally:
+                for n, m in before.items():
+                    sys.modules.pop(n) if m is None else sys.modules.update({n: m})
+            a = said[0]()
+            self.send_response(200)
+            for k, v in a.headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(a.text.encode())
+
+        def log_message(self, *_):
+            pass
+    h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hear)
+    threading.Thread(target=h.serve_forever, daemon=True).start()
+    s.db.admin.command("manageFileFunctions", "update", name="upper", url=f"http://127.0.0.1:{h.server_port}/upper")
+    try:
+        import minio  # noqa: F401
+    except ImportError:
+        MISSING.append("minio")
+        return
+    said = []
+    reads = next(t for lang, t in BLOCKS if lang == "python" and "from minio" in t)
+    exec(fill(reads.replace('"…"', f'"{s.secret}"'), s), {"print": said.append})
+    assert urllib.request.urlopen(said[0]).read() == b"HELLO"
+    h.shutdown()
+
+
+@check("python", "outputToken")
+@check("python", "from minio import")
+def with_functions(text, s):
+    """See `functions`."""
 
 
 @check("json", '"Records"')

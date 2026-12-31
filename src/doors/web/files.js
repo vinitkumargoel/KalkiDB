@@ -8,7 +8,7 @@
  *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
 const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
-const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
+const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|query|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
 const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}`;
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
@@ -72,7 +72,7 @@ const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.los
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
-const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", functions: "Functions", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
 /** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
 const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };

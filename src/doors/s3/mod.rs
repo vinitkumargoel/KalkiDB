@@ -13,6 +13,7 @@ mod form;
 mod host;
 mod incoming;
 mod keys;
+mod lambda;
 mod lifecycle;
 mod links;
 mod list;
@@ -23,6 +24,7 @@ mod people;
 pub mod policy;
 mod public;
 mod rename;
+mod select;
 mod sign;
 mod sts;
 mod sums;
@@ -73,6 +75,7 @@ const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After
 /// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
 /// requests come from is believed. `domains`: names under which the buckets are.
 pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies, domains: Domains) -> io::Result<SocketAddr> {
+    lambda::open_at(all.first());
     web_server::start(srv, all, "s3", Door { proxies, domains }, |at, url| {
         report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
         web_server::warn_if_open(srv, at, "s3", "programs");
@@ -163,9 +166,13 @@ fn work(c: &Call) -> Result<(Work, Act, Option<Asks>), No> {
     Ok(match c.r.method {
         // (an address that begins with two slashes must not pass for the list of buckets: a program would save that as the file)
         _ if c.bucket.is_empty() && !c.key.is_empty() => return Err(no("400 Bad Request", "InvalidBucketName", "The address names no bucket. Does it begin with two slashes?")),
+        // (whatever it is: nobody who asks for a changed file may get the file itself, or believe that it was changed)
+        _ if lambda::is_asked(&c.q) => read(lambda::get, if old { Act::GetObjectVersion } else { Act::GetObject }),
         Get if c.bucket.is_empty() => read(buckets::all, Act::ListAllMyBuckets),
         Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, Act::PutObject, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
+        // (it comes with POST, as the question is its body, and only reads)
+        Post if of_key && c.about == "select" => read(select::select, if old { Act::GetObjectVersion } else { Act::GetObject }),
         m if !c.about.is_empty() => {
             let reads = matches!(m, Get | Head);
             let act = Act::of_setting(c.about, of_key, reads, m == Delete);

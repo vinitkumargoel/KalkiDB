@@ -12,7 +12,7 @@ DONE = """AbortMultipartUpload CompleteMultipartUpload CopyObject CreateBucket C
 GetBucketAccelerateConfiguration GetBucketAcl GetBucketCors GetBucketLocation GetBucketLogging GetBucketNotification GetBucketNotificationConfiguration
 GetBucketRequestPayment GetBucketVersioning GetObject GetObjectAcl GetObjectAttributes GetObjectTagging HeadBucket HeadObject ListBuckets
 ListMultipartUploads ListObjectVersions ListObjects ListObjectsV2 ListParts PutBucketCors PutBucketLifecycle PutBucketLifecycleConfiguration PutBucketPolicy PutBucketTagging PutBucketVersioning PutBucketWebsite
-PutObject PutObjectTagging PutPublicAccessBlock RenameObject UploadPart UploadPartCopy""".split()
+PutObject PutObjectTagging PutPublicAccessBlock RenameObject SelectObjectContent UploadPart UploadPartCopy""".split()
 # Taking away what a bucket doesn't have: it is gone afterwards.
 NOTHING_THERE = """DeleteBucketEncryption DeleteBucketLifecycle DeleteBucketOwnershipControls DeleteBucketPolicy DeleteBucketReplication DeleteBucketTagging
 DeleteBucketWebsite DeleteObjectTagging DeletePublicAccessBlock""".split()
@@ -127,6 +127,8 @@ class Actions:
         if name in own:
             s3.create_bucket(Bucket=f"own{self.n}")
             p = {**p, **own[name], "Bucket": f"own{self.n}"}
+        if name == "SelectObjectContent":
+            p |= {"Expression": "SELECT * FROM S3Object", "ExpressionType": "SQL", "InputSerialization": {"CSV": {}}, "OutputSerialization": {"CSV": {}}}
         if name == "PutBucketCors":
             p["CORSConfiguration"] = {"CORSRules": [{"AllowedMethods": ["GET"], "AllowedOrigins": ["*"]}]}
         return p

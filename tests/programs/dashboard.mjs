@@ -7,6 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -2033,6 +2034,123 @@ const tests = {
     await ended(p);
   },
 
+  async "questions in SQL about a file"() {
+    const server = await serve("--auth"), p = await begin(server, "files");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "data" }); F.bucket = "data";
+      const put = (k, body) => fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body });
+      const pack = t => new Response(new Blob([t]).stream().pipeThrough(new CompressionStream("gzip"))).blob();
+      await put("people.csv", "name;age;note\nAnn;31;<img src=x>\nBob;9;\"two\nlines\"\nCem;45;12345678901234567890\n");
+      await put("list.json", '[{"id":12345678901234567890,"who":{"n":"a"}},{"id":2,"who":null}]');
+      await put("log.jsonl.gz", await pack(Array.from({ length: 5000 }, (_, i) => `{"i":${i},"even":${i % 2 === 0}}\n`).join("")));
+      await put("cat.png", "no picture");
+    });
+    await p.reload(); await p.screen("files/data");
+    const cells = () => p.evaluate(() => [...document.querySelectorAll("#fq-got tr")].map(r => [...r.children].map(c => c.textContent)));
+    const run = async sql => { await p.fill("#fq-sql", sql); await p.press("#fq-sql", "Control+Enter"); await wait(400); return cells() };
+    const ask = async name => { await p.click(`tr[data-act=file]:has-text('${name}')`); await p.waitForSelector(`#side h2:text('${name}')`); if (!name.endsWith("gz")) await p.waitForSelector("#look pre", { state: "attached" }); await p.click("#side [data-act=fqopen]"); await p.waitForSelector("#fq-got .csv") };
+    await ask("people.csv");
+    same([await p.inputValue("#fq-by"), await cells()], [";", [["name", "age", "note"], ["Ann", "31", "<img src=x>"], ["Bob", "9", "two\nlines"], ["Cem", "45", "12345678901234567890"]]]);
+    same(await run("SELECT s.name FROM S3Object s WHERE s.age > 10"), [["name"], ["Ann"], ["Cem"]]);
+    same(await run("SELECT COUNT(*) AS n, SUM(CAST(s.age AS INT)) AS years FROM S3Object s"), [["n", "years"], ["3", "85"]]);
+    await run("SELECT nonsense");
+    await p.waitForSelector("#fq-got .say.bad");
+    await run("SELECT * FROM S3Object s");
+    await p.shot("files-query");
+    await p.uncheck("#fq-head"); await p.click("[data-act=fqrun]"); await wait(400);
+    same((await cells())[1], ["name", "age", "note"]);
+    await p.click(".fq-dlg [data-act=cancel]");
+    await ask("list.json");
+    same(await cells(), [["id", "who"], ["12345678901234567890", '{"n":"a"}'], ["2", "null"]]);
+    await p.click(".fq-dlg [data-act=cancel]");
+    await ask("log.jsonl.gz");
+    same((await run("SELECT s.i FROM S3Object s WHERE s.even = true")).length, 201);
+    await p.waitForSelector("#fq-got >> text=The first 200 rows");
+    await p.click(".fq-dlg [data-act=cancel]");
+    await p.click("tr[data-act=file]:has-text('cat.png')");
+    await p.waitForSelector("#side h2:text('cat.png')");
+    same(await p.locator("#side [data-act=fqopen]").count(), 0);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+      await p.setViewportSize({ width, height: 800 }); await p.emulateMedia({ colorScheme: theme }); await wait(350);
+      await p.evaluate(() => { closeSide(); return fqOpen("people.csv", "") });
+      const e = await p.evaluate(() => { const d = document.querySelector("dialog"); return Math.max(0, d.scrollWidth - d.clientWidth) });
+      same([theme, width, e, await p.evaluate(contrast)], [theme, width, 0, []]);
+      await p.shot(`files-query-${theme}-${width}`);
+      await p.click(".fq-dlg [data-act=cancel]");
+    }
+    // whoever may not see files may not ask about them
+    await p.run('{ createUser: "guest", pwd: "a long password", roles: ["read"] }', "admin");
+    const guest = await openAs(server, "guest", "a long password");
+    same(await guest.evaluate(() => askFiles("query", { bucket: "data", key: "people.csv", sql: "SELECT * FROM S3Object", format: "csv" }).then(() => "answered", e => e.message.slice(0, 27))), "Your user may not see files");
+    guest.wrong = [];
+    await ended(guest); await ended(p);
+  },
+  async "functions that change files as they are read"() {
+    const asked = [], web = createHttp((q, a) => { let b = ""; q.on("data", d => b += d); q.on("end", async () => { const c = JSON.parse(b).getObjectContext; asked.push(b); const t = await (await fetch(c.inputS3Url)).text(); a.writeHead(200, { "x-amz-request-route": c.outputRoute, "x-amz-request-token": c.outputToken }); a.end(t.toUpperCase()) }) });
+    await new Promise(r => web.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${web.address().port}/upper`, free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`, "--fileEventsTo", "127.0.0.1"), p = await begin(server, "files");
+    try {
+      await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }); await askS3Keys("create", { label: "Shop", access: [{ bucket: null, level: "read" }] }) });
+      await bucketsTab(p, "Functions");
+      await p.waitForSelector("text=No functions yet");
+      await p.shot("functions-none");
+      await p.click("main [data-act=fnnew]");
+      await p.fill("dialog [name=name]", "upper");
+      await p.fill("dialog [name=url]", "http://10.0.0.1/");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog .err:text('--fileEventsTo')");
+      await p.fill("dialog [name=url]", url);
+      await p.shot("functions-new");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog:has-text('Copy the secret now')");
+      const secret = (await p.textContent("dialog .copy code")).trim();
+      await p.click("text=I have the secret");
+      await p.waitForSelector("tr[data-act=fnshow]:has-text('upper')");
+      await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+      await p.click("tr[data-act=fnshow]");
+      await p.waitForSelector("#side >> text=arn:minio:s3-object-lambda::upper:webhook");
+      await p.shot("functions");
+      await p.click("#side [data-act=fntest]");
+      await p.toast("It can be reached");
+      // a link through it
+      await p.screen("files");
+      await p.click("tr[data-act=file]");
+      await p.click("#side >> text=Share");
+      await p.selectOption("dialog [name=function]", "upper");
+      await p.shot("functions-link");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog h2:text('The link')");
+      const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
+      same([await get(link), (await get(link.replace("lambdaArn", "x")))[0], asked.length], [[200, "HELLO"], 403, 1]);
+      await p.click("dialog [aria-label=Close]");
+      await bucketsTab(p, "Functions");
+      for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+        await p.setViewportSize({ width, height: 800 }); await p.emulateMedia({ colorScheme: theme }); await wait(350);
+        await p.evaluate(() => fnShow(FN.all[0]));
+        same([theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [theme, width, 0, []]);
+        await p.shot(`functions-${theme}-${width}`);
+        await p.evaluate(() => closeSide());
+        await p.shot(`functions-list-${theme}-${width}`);
+      }
+      await p.setViewportSize({ width: 1360, height: 860 });
+      await p.click("tr[data-act=fnshow]");
+      await p.click("#side >> text=Switch off");
+      await p.toast("Off");
+      same((await get(link))[0], 404);
+      await p.click("tr[data-act=fnshow]");
+      await p.click("#side >> text=Delete");
+      await p.click("dialog button.danger");
+      await p.toast("Function deleted");
+      await p.waitForSelector("text=No functions yet");
+      // who may do all with files, but does not run the server, sees none
+      await p.run('{ createUser: "clerk", pwd: "a long password", roles: ["readWriteAnyDatabase"] }', "admin");
+      const clerk = await openAs(server, "clerk", "a long password");
+      await bucketsTab(clerk, "Functions");
+      await clerk.waitForSelector("text=Your user may not see functions");
+      clerk.wrong = [];
+      await ended(clerk); await ended(p);
+    } finally { web.close() }
+  },
   async "how file storage is doing, and why a request was refused"() {
     const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
     const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();

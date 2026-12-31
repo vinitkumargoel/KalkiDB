@@ -192,7 +192,7 @@ impl Ask<'_> {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);
                 self.noted("API key", &["list"], |sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
-            "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
+            "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "query", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
             "/api/bucket" => self.noted("bucket", &["settings", "uploads"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
             "/api/storage" => self.noted("storage", &["health", "usage", "requests"], |sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
