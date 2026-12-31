@@ -54,6 +54,14 @@ async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
   await p.goto(server.base + "/" + hash);
   return p;
 }
+/** Asks in the page, again and again, until the answer is yes. (waitForFunction takes the promise of an async function for a yes.) */
+async function until(p, ask, most = 8000) {
+  for (const end = Date.now() + most; ; await wait(250)) {
+    let wrong = "it never said yes";
+    try { if (await p.evaluate(ask)) return } catch (e) { wrong = e.message }
+    if (Date.now() > end) throw Error(`${wrong}: ${ask}`.slice(0, 300));
+  }
+}
 /** The first user of a server with --auth, and the page after that. */
 async function begin(server, screen) {
   const p = await open(server);
@@ -1178,7 +1186,7 @@ const tests = {
     await p.waitForFunction(() => F.ups[0]?.parts?.some(p => p.state === "done"));
     await p.click("[data-act=stopup]");
     await p.waitForSelector(".up:has-text('Stopped')");
-    await p.waitForFunction(async () => (await api("look", { count: "uploads", $db: "kalkidb_files" })).n === 0);
+    await until(p, async () => (await api("look", { count: "uploads", $db: "kalkidb_files" })).n === 0);
     same([await right(), await p.evaluate(() => localStorage.length)], [want, 0]);
     same(p.wrong.filter(w => !/ERR_/.test(w)), []);
   },
@@ -1410,8 +1418,8 @@ const tests = {
   async "how file storage is doing, and why a request was refused"() {
     const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
     const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
-    await tab("Monitoring");
     await p.waitForSelector("text=There are no buckets yet");
+    await tab("Monitoring"); await p.waitForSelector("#storetiles");
     await p.evaluate(async () => { for (const b of ["invoices", "photos", "empty"]) await askFiles("make", { bucket: b }); F.bucket = "photos" });
     const put = (bucket, name, as = name) => p.evaluate(async ([bucket, key, b]) => { const r = await fetch(`/file?bucket=${bucket}&key=${encodeURIComponent(key)}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: Uint8Array.from(atob(b), c => c.charCodeAt(0)) }); if (!r.ok) throw Error(await r.text()) }, [bucket, as, Buffer.from(files.all[name]).toString("base64")]);
     await put("photos", "large.bin", "2026/film.bin"); await put("photos", "heron.png", "2026/heron.png"); await put("invoices", "invoice.pdf", "2026/12/invoice.pdf");
@@ -1507,9 +1515,9 @@ const tests = {
     // each member has all, and one that is away says nothing
     const a = await open(one);
     await a.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${one.port}", priority: 5 }, { _id: 1, host: "127.0.0.1:${two.port}" }] } }`);
-    await a.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), null, { timeout: 40000, polling: 500 });
+    await until(a, async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), 40000);
     // (on a busy machine the first primary may lose its place again)
-    await a.waitForFunction(async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, null, { timeout: 40000, polling: 1000 });
+    await until(a, async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, 40000);
     await a.screen("files");
     await show(a);
     await a.waitForFunction(() => (document.querySelector("#storehealth")?.textContent.match(/Has all files/g) || []).length === 2, null, { timeout: 20000 });
@@ -2080,7 +2088,7 @@ const tests = {
     await p.click("[data-act=qtab][data-arg=waits]");
     same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
     await p.click("button:text('Create index')");
-    await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
+    await until(p, async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
