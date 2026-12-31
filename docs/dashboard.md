@@ -10,6 +10,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, and whole databases deleted. The forms show the same as a command for the shell |
 | Collections | documents as a table or as JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; update or delete all that a filter finds, after it says how many; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines, with the documents after each stage; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes; sizes. Each collection and tab has its own address. Deleting a collection or a database needs its name typed |
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
+| Console | a shell like mongosh in the browser: [what it can do](#console) |
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
 | Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
@@ -28,6 +29,17 @@ collection", leads to a tab ("orders indexes"), shows a collection's size and la
 
 The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
 the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
+
+## Console
+
+The page **Console** runs the same language as [`kalkidb shell`](shell.md): `show dbs`, `use shop`, `db.orders.find({ paid: false })`, loops, variables and functions.
+`Enter` runs a line, `Shift Enter` starts a new one, `Tab` completes names, and the arrows bring back earlier lines.
+
+- **Rights:** every command runs as the user who has signed in, so the console can do what that user can do with a driver, and nothing more.
+- **The machine is out of reach:** there is no `load()`, no environment, no `connect()` to another server and no signing in as another user.
+- **Limits:** a line runs for up to 60 seconds, and **Stop** ends it. What a session keeps may take 128 MB, and an answer is cut at 512 KB. A session
+  that is not used for 15 minutes is closed; up to 3 per user and 8 in all are open at a time.
+- A server started with `--noscripting` has no console.
 
 ## Metrics
 

@@ -7,7 +7,7 @@ pub mod http;
 mod keys;
 mod limits;
 pub mod proxies;
-mod run;
+pub mod run;
 pub mod s3;
 pub mod web_server;
 
