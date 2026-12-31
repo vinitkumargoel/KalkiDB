@@ -12,7 +12,7 @@ KalkiDB is a single program, a server, with nothing to install beside it. Choose
 | Debian, Ubuntu, Red Hat, Fedora, openSUSE | [the package](#linux-package) or [the installer](#linux-installer) |
 | Alpine | [the installer](#linux-installer), from the Alpine download |
 | Windows | Docker, or [Linux inside WSL 2](#run-it-on-windows) |
-| macOS | Docker, or [the experimental build](#run-it-on-macos) |
+| macOS | Docker (not tried on a Mac), or [the experimental build](#run-it-on-macos) |
 | Rust, and a few minutes | [the source](#build-from-source-with-rust) |
 
 ## Run it with Docker
@@ -25,6 +25,8 @@ docker run -d --name kalkidb -v kalkidb-data:/data \
   -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD=change-me \
   ghcr.io/vinitkumargoel/kalkidb:latest --dashboard 0.0.0.0:28017
 ```
+
+The image is for x86-64 processors. On 64-bit ARM, take the [installer](#linux-installer) or the [package](#linux-package).
 
 The image always asks for a sign-in, so the command makes a first user, `admin`, with the password `change-me`: choose your own. The [dashboard](dashboard.md) is at <http://localhost:28017>. Open a shell in the container, and type the password at the prompt:
 
@@ -114,7 +116,7 @@ Server options go into the settings file, on one line:
 KALKIDB_OPTIONS="--auth --compress"
 ```
 
-It needs glibc 2.27 or later (Debian 10, Ubuntu 18.04, Red Hat 8 and newer), on x86-64 or 64-bit ARM. On Alpine, use `rc-service kalkidb status` and `rc-service kalkidb restart`, and read the log in `/var/log/kalkidb.log`.
+It needs glibc 2.27 or later (Debian 10, Ubuntu 18.04, Red Hat 8 and newer), on x86-64 or 64-bit ARM. The ARM build has been tested on emulated processors only. On Alpine, use `rc-service kalkidb status` and `rc-service kalkidb restart`, and read the log in `/var/log/kalkidb.log`.
 
 To remove it, and keep the data and the settings: `sudo sh /usr/local/share/kalkidb/uninstall.sh`. [Update KalkiDB](updating.md) says how to take a newer version.
 
@@ -146,7 +148,7 @@ The last line starts the server. The program is `target/release/kalkidb`: copy i
 
 ## Run it on Windows
 
-Use Docker, or the Linux download inside WSL 2:
+Use Docker, or the Linux download inside WSL 2. We tried it with WSL's kernel and Ubuntu, but not on Windows itself:
 
 1. In PowerShell, run `wsl --install`, and open Ubuntu.
 2. Unpack the `linux-x86_64` download in your Linux home directory, not under `/mnt/c`, and run `sudo ./install.sh`.
