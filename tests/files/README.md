@@ -26,8 +26,12 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
 | `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `copies.py` | live copies of a bucket on another server: what is sent, S3's own setting, one that is away, kills on both sides, large files that break off, two that copy to each other, another primary. `MINIO=<its program>` copies to MinIO too |
+| `select.py` | questions in SQL about CSV and JSON files, packed or not, against the same in Python; broken ones, limits, a reader who leaves |
+| `functions.py` | programs that change files as they are read: what they get, what the reader gets, that nobody gets the unchanged file that way |
 | `targets.py` | the same events sent to Kafka, Redis, PostgreSQL, RabbitMQ and a web address by S3's own setting: real servers of the test's own, with passwords, TLS, stops and kills. Needs those that it shall test, and `KAFKA` with the folder of one |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
+| `temporary.py` | keys that end by themselves, from lasting keys, from the tokens of a provider that the test plays, and by hand: never more than the parent, ended with it, on three members, with Amazon's and MinIO's programs |
+| `gates.py` | limited keys, temporary keys, locked files, S3 Select and functions together: none of them is a way around another. And locks on three members whose primary dies or changes while keys try to delete what is locked |
 | `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
 | `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
@@ -39,6 +43,7 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
 | `rules.py` | old files, versions and unfinished uploads go by the rules of their buckets, and nothing else does: with files that are replaced, rules that change, a clock that jumps, a new primary. `--many 1000000` measures |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
+| `locks.py` | locked files: every request, and every way that could end a locked version before its time, with rules, a lock and a delete at once, a kill, and a clock that is set |
 | `versions.py` | versions: every request, lists in pages, many writers of one file, and changes at random against a model, with kills and with a server that dies between any two writes |
 | `versions_members.py` | the same on three members whose primary dies again and again, and after restores to earlier moments |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |

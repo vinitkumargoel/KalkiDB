@@ -7,7 +7,7 @@
 use super::room::{self, What};
 use super::which::Which;
 use super::list::gate;
-use super::{Card, Files, PARTS, Piece, UPLOADS, place};
+use super::{Card, Files, PARTS, locks, Piece, UPLOADS, place};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::sha256;
@@ -189,6 +189,7 @@ impl Files {
     pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>, by: &str) -> Res<Id> {
         // (while the bucket is held it can't go, and whoever deletes it finds this upload)
         let (_bucket, b) = self.enter(&card.bucket)?;
+        locks::fits(&b, card)?;
         let id = new_id();
         let card = card.write();
         let new = doc(|o| {

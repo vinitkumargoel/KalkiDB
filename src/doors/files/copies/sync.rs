@@ -3,7 +3,9 @@
 use super::remote::{Body, Look, Remote, There, Wrong, about};
 use super::settings::Target;
 use super::{COPIES, FREE, STATE, events, id_of};
+use crate::base::clock::now_ms;
 use crate::base::err::*;
+use crate::doors::files::locks::Mode;
 use crate::doors::files::{Card, Files};
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
@@ -180,8 +182,9 @@ impl Sync<'_> {
             Ok(a == b)
         };
         if about(c) == t.about {
-            if same_tags()? {
-                return Ok(Some(Did::Nothing));
+            let (tagged, locked) = (same_tags()?, self.lock(c, t)?);
+            if tagged {
+                return Ok(Some(if locked { Did::Sent(0) } else { Did::Nothing }));
             }
             self.there.set_tags(self.key, &c.tags)?;
         } else if c.size > SMALL && c.size <= MOST_IN_ONE && !c.etag.contains('-') {
@@ -191,6 +194,21 @@ impl Sync<'_> {
             return Ok(None);
         }
         Ok(Some(Did::Sent(0)))
+    }
+    /// Locks the file there at least as long and as firmly as here. A lock there that lasts longer stays: whoever set it may have meant that.
+    /// (Some servers keep only whole seconds.) True: something was missing.
+    fn lock(&self, c: &Card, t: &There) -> Result<bool, Wrong> {
+        let missing = c.lock.until.filter(|u| u.1 > now_ms()).filter(|(mode, end)| t.lock.until.is_none_or(|(m, e)| e + 999 < *end || m == Mode::Governance && *mode == Mode::Compliance));
+        if let Some((mode, end)) = missing {
+            // (neither the mode nor the time goes back)
+            let was = t.lock.until.filter(|u| u.1 > now_ms());
+            let mode = if was.is_some_and(|w| w.0 == Mode::Compliance) { Mode::Compliance } else { mode };
+            self.there.lock_until(self.key, (mode, was.map_or(end, |w| w.1.max(end))))?;
+        }
+        if c.lock.held != t.lock.held {
+            self.there.hold(self.key, c.lock.held)?;
+        }
+        Ok(missing.is_some() || c.lock.held != t.lock.held)
     }
     fn part_of(&self, c: &Card, from: u64, to: u64) -> Option<Box<dyn Read>> {
         if from == to { Some(Box::new(std::io::empty())) } else { self.files.read(c, from, to).map(|r| r as Box<dyn Read>) }

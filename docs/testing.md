@@ -154,6 +154,7 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 
 | Test | What it does |
 | --- | --- |
+| `tests/files/temporary.py` | temporary keys: from a lasting key, a sign-in and the command, with aws cli, boto3 and MinIO's library; what they may do, when they end, and on every member of a set. Needs `pip install cryptography`; without aws cli or `minio` it leaves those out |
 | `tests/files/tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings: sync, copy, move, large files, odd names, links |
 | `tests/files/crash.py` | kills under uploads, replacements, copies, uploads in parts and deletes: every confirmed file must be there and whole, every deleted one gone, and nothing left over |
 | `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |

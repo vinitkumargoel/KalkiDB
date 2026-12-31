@@ -132,7 +132,7 @@ db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://
 
 - Each change goes there within moments. If the other server is away, changes wait, and are copied when it is back.
 - Files that you delete here stay there, unless you add `deletes: true`.
-- Only the newest state of each file is copied, with its headers and tags. Older versions are not.
+- Only the newest state of each file is copied, with its headers, tags and locks. Older versions are not.
 - Two servers may copy to each other. Nothing goes in circles.
 - Addresses in private networks are refused unless `--bucketCopiesTo` names them, as `--bucketCopiesTo 10.0.0.0/8`.
 

@@ -91,7 +91,7 @@ impl Host {
 
 pub(crate) struct Answer {
     pub(crate) code: u16,
-    headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, String)>,
     left: Left,
     conn: Conn,
     /// The connection can be used again.
@@ -110,6 +110,14 @@ impl Answer {
     }
     pub(crate) fn headers(&self) -> &[(String, String)] {
         &self.headers
+    }
+    /// How many bytes are left of its body. None: that shows when they end.
+    pub(crate) fn len(&self) -> Option<u64> {
+        match self.left {
+            Left::Bytes(n) => Some(n),
+            Left::End => Some(0),
+            Left::Chunks(_) | Left::Close => None,
+        }
     }
     /// The connection, if it can be used again: the answer has been read to its end.
     pub(crate) fn spare(self) -> Option<Conn> {

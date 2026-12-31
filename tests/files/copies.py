@@ -156,6 +156,55 @@ def sending():
         assert files(a.s3, "near").keys() <= files(b.s3, "far").keys() and there(b.s3, "far", "old name") == there(a.s3, "near", "old name")
 
 
+def locked():
+    """Lock dates and legal holds go along, and a lock there never becomes shorter."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    day = lambda n: now + timedelta(days=n)
+    with Server(*OPEN) as a, Server() as b:
+        a.s3.create_bucket(Bucket="near", ObjectLockEnabledForBucket=True)
+        b.s3.create_bucket(Bucket="far", ObjectLockEnabledForBucket=True)
+        b.s3.create_bucket(Bucket="unlocked")
+        key, secret = b.new_key([{"bucket": "far", "level": "manage"}])
+        id = manage(a, "create", bucket="near", url=f"http://127.0.0.1:{b.s3_port}", to="far", accessKey=key, secretKey=secret, deletes=True)["id"]
+
+        def same(k):
+            settled(a, "near")
+            x, y = a.s3.head_object(Bucket="near", Key=k), b.s3.head_object(Bucket="far", Key=k)
+            its = lambda h: [h.get(n) for n in ("ObjectLockMode", "ObjectLockRetainUntilDate", "ObjectLockLegalHoldStatus")]
+            assert its(x) == its(y), (k, its(x), its(y))
+            return its(y)
+        until = lambda n, mode="GOVERNANCE": {"ObjectLockMode": mode, "ObjectLockRetainUntilDate": day(n)}
+        a.s3.put_object(Bucket="near", Key="small", Body=b"1", **until(5))
+        a.s3.put_object(Bucket="near", Key="held", Body=b"1", ObjectLockLegalHoldStatus="ON")
+        in_parts(a.s3, "near", "large", [os.urandom(5 << 20), b"x"], **until(9, "COMPLIANCE"))
+        assert same("small") == ["GOVERNANCE", day(5), None] and same("held")[2] == "ON" and same("large")[:2] == ["COMPLIANCE", day(9)]
+        # later: a lock, a longer one, a hold and its end. Nothing is sent again for that, so there is one version there
+        a.s3.put_object(Bucket="near", Key="later", Body=b"1")
+        assert same("later") == [None] * 3
+        a.s3.put_object_retention(Bucket="near", Key="later", Retention={"Mode": "GOVERNANCE", "RetainUntilDate": day(2)})
+        assert same("later")[1] == day(2)
+        a.s3.put_object_retention(Bucket="near", Key="later", Retention={"Mode": "COMPLIANCE", "RetainUntilDate": day(3)})
+        a.s3.put_object_legal_hold(Bucket="near", Key="later", LegalHold={"Status": "ON"})
+        assert same("later") == ["COMPLIANCE", day(3), "ON"]
+        a.s3.put_object_legal_hold(Bucket="near", Key="later", LegalHold={"Status": "OFF"})
+        assert same("later")[2] is None
+        assert len(b.s3.list_object_versions(Bucket="far", Prefix="later")["Versions"]) == 1
+        # ended early here: it stays there
+        a.s3.put_object_retention(Bucket="near", Key="small", Retention={}, BypassGovernanceRetention=True)
+        settled(a, "near")
+        assert b.s3.head_object(Bucket="far", Key="small")["ObjectLockRetainUntilDate"] == day(5) and state(a, "near")["refused"] == 0
+        # what is deleted here gets a marker there, and the version stays
+        a.s3.delete_object(Bucket="near", Key="large")
+        settled(a, "near")
+        assert there(b.s3, "far", "large") is None and len(b.s3.list_object_versions(Bucket="far", Prefix="large")["Versions"]) == 1
+        # a bucket without locks takes no locked files, and it says so
+        manage(a, "delete", bucket="near", id=id)
+        copy_to(a, b, "near", "unlocked")
+        s = globals()["until"]("the locked ones are refused", lambda: (s := state(a, "near"))["refused"] == 2 and s)
+        assert {f["key"] for f in s["files"]} == {"held", "later"} and there(b.s3, "unlocked", "small") == b"1", s
+
+
 def settings():
     with Server(*OPEN) as a, Server() as b, Server() as shut:
         a.s3.create_bucket(Bucket="near")
@@ -599,7 +648,7 @@ def minio():
         shutil.rmtree(home)
 
 
-PARTS = [sending, settings, existing, away, refused, both_ways, killed, members, many, minio]
+PARTS = [sending, locked, settings, existing, away, refused, both_ways, killed, members, many, minio]
 if __name__ == "__main__":
     for f in PARTS:
         if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]:

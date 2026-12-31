@@ -4,7 +4,7 @@ use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
 use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, lifecycle, names_fit, plain, replication, tags, xml};
+use super::{Call, dates, lifecycle, locks, names_fit, plain, replication, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
@@ -18,7 +18,7 @@ use std::io::Read;
 /// The largest file that comes in one request. A larger one comes in parts.
 pub const MOST: u64 = 5 << 30;
 /// Headers that are kept and go back as they came.
-const KEPT: [&str; 5] = crate::doors::files::HEADERS;
+pub const KEPT: [&str; 5] = crate::doors::files::HEADERS;
 /// A file is read from its sender in parts of this size.
 const PART: usize = 256 << 10;
 /// When so much more has come than was said, it is asked whether the bucket has room for it.
@@ -92,6 +92,7 @@ pub fn card_of(c: &Call) -> Result<Card, No> {
         headers: KEPT.iter().filter_map(|h| Some((h.to_string(), kept(h, c.r.header(h)?)))).filter(|h| !h.1.is_empty()).collect(),
         meta,
         tags: tags::of_request(c)?,
+        lock: locks::of_request(c)?,
         at: now_ms(),
         ..Card::default()
     })
@@ -135,9 +136,10 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 }
 /// PUT /bucket/key
 pub fn put(c: &mut Call) -> Result<Answer, No> {
-    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
     let mut card = card_of(c)?;
+    crate::doors::files::locks::fits(&bucket, &card)?;
     let s = store(c, None)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
@@ -150,13 +152,13 @@ pub fn put(c: &mut Call) -> Result<Answer, No> {
 // ---- reading ----
 
 /// A line of an answer's head. What could end the line, or is no name of a header, is left out: cards may have come another way.
-fn line(o: &mut String, name: &str, value: &str) {
+pub fn line(o: &mut String, name: &str, value: &str) {
     if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)) {
         o.extend([name, ": "].into_iter().chain(value.split(|c: char| c.is_control() && c != '\t')).chain(["\r\n"]));
     }
 }
 /// What a sender has said of a file. A header can't have other letters than those of ASCII for sure: S3 sends them as RFC 2047 has it.
-fn meta(o: &mut String, name: &str, value: &str) {
+pub fn meta(o: &mut String, name: &str, value: &str) {
     let name = format!("x-amz-meta-{name}");
     if value.is_ascii() {
         line(o, &name, value)
@@ -205,7 +207,7 @@ fn same(card: &Card) -> String {
     o
 }
 /// A link can say with which headers its file comes, for example under which name it is to be saved.
-fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
+pub fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
     for name in KEPT.iter().chain(&["content-type"]) {
         let Some(v) = c.q.get(&format!("response-{name}")) else { continue };
         if v.contains(|c: char| c.is_control()) {
@@ -223,7 +225,7 @@ fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
 /// What keeps a file from doing more in a browser than being shown. A file may come from anyone who can upload into the bucket, and all buckets
 /// have one address. So only the pages of a bucket that was made a website may run scripts: any other is no part of this address, however it
 /// was opened. That changes nothing for files that other pages use. (Browsers don't show a PDF then, and it can do nothing.)
-fn guard(c: &Call, card: &Card, site: bool) -> String {
+pub fn guard(c: &Call, card: &Card, site: bool) -> String {
     let mut o = String::new();
     if !site && card.kind != "application/pdf" {
         line(&mut o, "Content-Security-Policy", "sandbox");
@@ -285,7 +287,7 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
             }
         }
         let number = c.q.get("partNumber");
-        let (mut code, mut more) = ("200 OK", about(&card) + &guard(c, &card, site));
+        let (mut code, mut more) = ("200 OK", about(&card) + &locks::headers(c, &card) + &guard(c, &card, site));
         match versions::wanted(c.q.get("versionId")) {
             // (rules on files are for the one that is there now)
             None => more.push_str(&(lifecycle::expires(&bucket, &card) + &replication::status(&mut c.files, &bucket, &card))),
@@ -343,7 +345,8 @@ struct Only<'a> {
 fn remove_one(c: &mut Call, key: &str, only: &Only, version: Option<&str>) -> Result<Removed, No> {
     let fields = conditions::only(only.tag, only.time, only.size)?;
     if let Some(v) = versions::wanted(version) {
-        return versions::remove(&mut c.files, &c.bucket, key, v, |card| conditions::is_only(card, only.tag, only.time, only.size));
+        let past = locks::passes(c, key)?;
+        return versions::remove(&mut c.files, &c.bucket, key, v, past, |card| conditions::is_only(card, only.tag, only.time, only.size));
     }
     let was = match &fields {
         Some(fields) => c.files.remove_if(&c.bucket, key, fields),

@@ -6,7 +6,7 @@ mod files;
 mod logins;
 mod logs;
 mod second;
-mod sso;
+pub mod sso;
 mod storage;
 mod stored;
 
@@ -149,10 +149,7 @@ impl Dashboard {
             Ok(n) => n,
             Err(a) => return a,
         };
-        // a user that is made for this is of $external, which has no passwords; one that is there already may sign in too
-        let user = srv.db.catalog().ok().and_then(|c| {
-            ["$external", "admin"].iter().find_map(|db| c.users.iter().find(|u| u.db == *db && u.name == name && u.settings_field().is_none()).cloned())
-        });
+        let user = srv.db.catalog().ok().and_then(|c| sso::user(&c, &name).cloned());
         let Some(u) = user else { return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one.")) };
         sso::go("/", self.logins.open(&u, encrypted) + &sso.done(encrypted))
     }
@@ -195,7 +192,7 @@ impl Ask<'_> {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);
                 self.noted("API key", &["list"], |sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
-            "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
+            "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "query", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
             "/api/bucket" => self.noted("bucket", &["settings", "uploads"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
             "/api/storage" => self.noted("storage", &["health", "usage", "requests"], |sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),

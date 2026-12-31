@@ -5,11 +5,14 @@ use super::REPLICA;
 use super::settings::allowed;
 use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask_with, escape, passing, signed, tag, unescape};
 use crate::base::base64::base64;
-use crate::base::clock::now_ms;
+use crate::base::clock::{iso, now_ms};
 use crate::base::hash::{hex, md5};
 use crate::doors::files::events::post;
+use crate::doors::files::locks::{Lock, Mode};
 use crate::doors::files::{Card, HEADERS};
+use crate::doors::s3::time_of_lock;
 use crate::doors::web_server::lock;
+use crate::types::convert_bin::unhex;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read};
 use std::net::TcpStream;
@@ -54,6 +57,7 @@ pub(super) struct There {
     /// As `about` gives them.
     pub(super) about: Vec<(String, String)>,
     pub(super) tags: usize,
+    pub(super) lock: Lock,
 }
 pub(super) enum Look {
     There(There),
@@ -77,6 +81,20 @@ fn tagging(tags: &[(String, String)]) -> String {
 }
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// What S3 calls the lock of a file. A date that has passed says nothing any more, and nobody takes it.
+const LOCK: [&str; 3] = ["x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-object-lock-legal-hold"];
+fn locked(l: &Lock) -> Vec<(String, String)> {
+    let mut o = vec![];
+    if let Some((mode, t)) = l.until.filter(|u| u.1 > now_ms()) {
+        o.push((LOCK[0].into(), mode.name().to_ascii_uppercase()));
+        o.push((LOCK[1].into(), iso(t).replace("+00:00", "Z")));
+    }
+    if l.held {
+        o.push((LOCK[2].into(), "ON".into()));
+    }
+    o
 }
 
 /// Tells a file that can't be read from a connection that breaks.
@@ -266,6 +284,8 @@ impl Remote {
         t.tags = a.header("x-amz-tagging-count").and_then(|n| n.parse().ok()).unwrap_or(0);
         t.about = a.headers().iter().filter(|(k, v)| k == "content-type" || HEADERS.contains(&&k[..]) && !v.is_empty() || k.starts_with("x-amz-meta-")).cloned().collect();
         t.about.sort();
+        let until = || Some((Mode::named(&a.header(LOCK[0])?.to_ascii_lowercase())?, time_of_lock(a.header(LOCK[1])?)?));
+        t.lock = Lock { until: until(), held: a.header(LOCK[2]) == Some("ON") };
         let code = a.code;
         self.read(a)?;
         match code {
@@ -288,9 +308,21 @@ impl Remote {
         let b = format!("<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet>{all}</TagSet></Tagging>").into_bytes();
         self.good(self.small("PUT", key, "tagging=", &[("content-md5", base64(&md5(&b))), replica], &b)?).map(|_| ())
     }
+    /// Locks the newest version there until a time.
+    pub(super) fn lock_until(&self, key: &str, (mode, t): (Mode, i64)) -> Done<()> {
+        self.lock(key, "retention=", format!("<Retention><Mode>{}</Mode><RetainUntilDate>{}</RetainUntilDate></Retention>", mode.name().to_ascii_uppercase(), iso(t).replace("+00:00", "Z")))
+    }
+    pub(super) fn hold(&self, key: &str, held: bool) -> Done<()> {
+        self.lock(key, "legal-hold=", format!("<LegalHold><Status>{}</Status></LegalHold>", if held { "ON" } else { "OFF" }))
+    }
+    fn lock(&self, key: &str, what: &str, xml: String) -> Done<()> {
+        let b = xml.as_bytes();
+        self.good(self.small("PUT", key, what, &[("content-md5", base64(&md5(b))), (REPLICA, "1".into())], b)?).map(|_| ())
+    }
     /// The headers with which a file is stored.
     fn headers(card: &Card) -> Vec<(String, String)> {
         let mut h = about(card);
+        h.extend(locked(&card.lock));
         if !card.tags.is_empty() {
             h.push(("x-amz-tagging".into(), tagging(&card.tags)));
         }
@@ -299,6 +331,11 @@ impl Remote {
     }
     pub(super) fn put(&self, card: &Card, body: &Body) -> Done<()> {
         let mut h = Remote::headers(card);
+        // (S3 wants it with a lock)
+        let mut sum = [0; 16];
+        if card.etag.len() == 32 && unhex(card.etag.as_bytes(), &mut sum).is_ok() {
+            h.push(("content-md5".into(), base64(&sum)));
+        }
         // (those that every server knows, and only those of the whole file)
         if let Some((k, v)) = card.sums.iter().find(|s| ["crc32", "crc32c", "sha1", "sha256"].contains(&&s.0[..]) && !s.1.contains('-')) {
             h.push((format!("x-amz-checksum-{k}"), v.clone()));

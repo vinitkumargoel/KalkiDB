@@ -22,7 +22,7 @@ mod keeper;
 pub(super) mod post;
 pub mod rules;
 mod sender;
-mod settings;
+pub(super) mod settings;
 pub mod targets;
 
 pub use settings::{KEEPER, command};

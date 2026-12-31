@@ -85,7 +85,9 @@ fn sums_of(c: &Call, old: &Card, new: Option<Sums>) -> Vec<(String, String)> {
 }
 /// PUT with x-amz-copy-source
 pub fn copy(c: &mut Call) -> Result<Answer, No> {
-    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    // (the lock of the source doesn't come along, as in S3)
+    crate::doors::files::locks::fits(&bucket, &objects::card_of(c)?)?;
     let anew = match c.r.header("x-amz-metadata-directive") {
         None | Some("COPY") => false,
         Some("REPLACE") => true,

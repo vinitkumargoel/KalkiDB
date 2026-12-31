@@ -10,11 +10,14 @@ mod describe;
 pub mod events;
 mod hurt;
 mod list;
+pub mod locks;
 mod numbers;
 pub mod public;
 mod rename;
 pub mod room;
 pub mod rules;
+pub mod functions;
+pub mod sql;
 pub mod status;
 pub mod tags;
 mod tend;
@@ -168,9 +171,12 @@ impl Files {
         }
         Ok(())
     }
-    /// Makes a bucket. False: it was there already.
-    pub fn make_bucket(&mut self, name: &str) -> Res<bool> {
+    /// Makes a bucket. False: it was there already. `locks`: its files can be locked from the beginning, and it keeps versions.
+    pub fn make_bucket_with(&mut self, name: &str, locks: bool) -> Res<bool> {
         self.prepare()?;
+        if locks {
+            self.prepare_versions()?;
+        }
         self.may_go_on()?;
         self.forget(name);
         // (many programs make theirs each time. An insert that fails would be told of in the log)
@@ -181,6 +187,10 @@ impl Files {
             o.str("_id", name);
             o.raw(OID, b"id", &new_oid());
             o.date("at", now_ms());
+            if locks {
+                versions::put_new(o);
+                locks::put_new(o);
+            }
         });
         match self.write(|o| {
             o.str("insert", BUCKETS);
@@ -209,7 +219,8 @@ impl Files {
     /// The same, but only if the old card has these fields too. False: it doesn't, or there is none, and nothing was done.
     pub fn put_if(&mut self, card: &Card, old: &[u8]) -> Res<bool> {
         self.spread(card)?;
-        let (_bucket, keep) = self.enter_bucket(&card.bucket)?;
+        let (_bucket, keep, card) = self.enter_to_put(card)?;
+        let card = &*card;
         if keep != Keep::Never {
             return self.put_version(card, Some(old), keep);
         }
@@ -244,7 +255,8 @@ impl Files {
     /// The same, but only if there is no file of this name. False: there is one, and nothing was done.
     pub fn put_new(&mut self, card: &Card) -> Res<bool> {
         self.spread(card)?;
-        let (_bucket, keep) = self.enter_bucket(&card.bucket)?;
+        let (_bucket, keep, card) = self.enter_to_put(card)?;
+        let card = &*card;
         if keep != Keep::Never {
             return self.put_version(card, None, keep);
         }

@@ -1,5 +1,5 @@
 """What several tests of files share: requests that a test signs itself, and what the server process takes."""
-import datetime, hashlib, hmac, http.client, os, shutil, subprocess, sys, time, urllib.parse
+import datetime, hashlib, hmac, http.client, os, shutil, subprocess, sys, tempfile, time, urllib.parse
 from botocore.exceptions import BotoCoreError, ClientError
 from server import EXE  # noqa: F401  (tests start tools beside it)
 
@@ -102,3 +102,42 @@ class Line:
         self.c.request(method, address, body, h)
         r = self.c.getresponse()
         return r.status, r.headers, r.read()
+
+
+SHIM = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+int clock_gettime(clockid_t id, struct timespec *t) {
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
+    int r = real(id, t);
+    long by = 0;
+    FILE *f = id == CLOCK_REALTIME ? fopen(getenv("CLOCK_FILE"), "r") : 0;
+    if (f) { if (fscanf(f, "%ld", &by) != 1) by = 0; fclose(f); }
+    t->tv_sec += by;
+    return r;
+}
+"""
+
+
+def clock_of():
+    """What sets the clock of a server by so many seconds while it runs, and the environment that this server needs. (None, {}) without a C compiler."""
+    d = tempfile.mkdtemp(prefix="kalkidb-files-")
+    lib, at = os.path.join(d, "clock.so"), os.path.join(d, "clock")
+    with open(lib + ".c", "w") as f:
+        f.write(SHIM)
+    try:
+        subprocess.run(["cc", "-shared", "-fPIC", "-o", lib, lib + ".c", "-ldl"], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None, {}
+
+    def set(seconds):
+        with open(at + ".new", "w") as f:
+            f.write(str(seconds))
+        os.rename(at + ".new", at)
+
+    set(0)
+    return set, {"LD_PRELOAD": lib, "CLOCK_FILE": at}

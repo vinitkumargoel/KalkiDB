@@ -86,6 +86,7 @@ For collections, indexes, the server and replica sets. Run them with `db.runComm
 | `manageFileEvents` | [tell a program of new files](file-buckets.md#tell-a-program-of-new-files) |
 | `manageFileTargets` | [send events to Kafka, Redis, PostgreSQL or RabbitMQ](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq) |
 | `manageBucketCopies` | [keep a copy of a bucket on another server](file-buckets.md#keep-a-copy-on-another-server) |
+| `manageFileFunctions` | services that [change files as they are read](files.md) |
 | `filesStatus` | how [file storage](files.md) is doing |
 
 ## Transactions and sign-in commands

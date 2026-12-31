@@ -13,9 +13,11 @@ mod form;
 mod host;
 mod incoming;
 mod keys;
+mod lambda;
 mod lifecycle;
 mod links;
 mod list;
+mod locks;
 mod no;
 mod objects;
 mod people;
@@ -23,9 +25,12 @@ pub mod policy;
 mod public;
 mod rename;
 mod replication;
+mod select;
 mod sign;
+mod sts;
 mod sums;
 mod tags;
+mod temp;
 pub mod traffic;
 mod uploads;
 mod versions;
@@ -40,7 +45,9 @@ pub use conditions::{Part, range};
 pub use cors::set_rules as set_cors;
 pub use host::Domains;
 pub use keys::S3Key;
+pub use temp::command::command as temporary;
 pub use links::link;
+pub use locks::time as time_of_lock;
 pub use sign::escape;
 pub use sums::crc32;
 
@@ -71,6 +78,7 @@ const FULL: &[u8] = b"HTTP/1.1 503 Slow Down\r\nConnection: close\r\nRetry-After
 /// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
 /// requests come from is believed. `domains`: names under which the buckets are.
 pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies, domains: Domains) -> io::Result<SocketAddr> {
+    lambda::open_at(all.first());
     web_server::start(srv, all, "s3", Door { proxies, domains }, |at, url| {
         report::say('I', "CONTROL", &format!("programs can store files at {url} with S3's protocol"));
         web_server::warn_if_open(srv, at, "s3", "programs");
@@ -161,9 +169,13 @@ fn work(c: &Call) -> Result<(Work, Act, Option<Asks>), No> {
     Ok(match c.r.method {
         // (an address that begins with two slashes must not pass for the list of buckets: a program would save that as the file)
         _ if c.bucket.is_empty() && !c.key.is_empty() => return Err(no("400 Bad Request", "InvalidBucketName", "The address names no bucket. Does it begin with two slashes?")),
+        // (whatever it is: nobody who asks for a changed file may get the file itself, or believe that it was changed)
+        _ if lambda::is_asked(&c.q) => read(lambda::get, if old { Act::GetObjectVersion } else { Act::GetObject }),
         Get if c.bucket.is_empty() => read(buckets::all, Act::ListAllMyBuckets),
         Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, Act::PutObject, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
+        // (it comes with POST, as the question is its body, and only reads)
+        Post if of_key && c.about == "select" => read(select::select, if old { Act::GetObjectVersion } else { Act::GetObject }),
         m if !c.about.is_empty() => {
             let reads = matches!(m, Get | Head);
             let act = Act::of_setting(c.about, of_key, reads, m == Delete);
@@ -200,6 +212,7 @@ fn needs(c: &Call, act: Act) -> Vec<Need> {
     if act == Act::PutObject && c.r.header("x-amz-tagging").is_some_and(|t| !t.is_empty()) {
         all.push(need(Act::PutObjectTagging, &c.bucket, &c.key));
     }
+    all.extend(locks::needs(c, act).into_iter().map(|a| need(a, &c.bucket, &c.key)));
     all
 }
 impl Service for Door {
@@ -221,6 +234,7 @@ impl Service for Door {
         // (programs write it to their logs)
         let id = hex(&random_bytes::<8>()).to_ascii_uppercase();
         let place = Place::of(r, &self.domains);
+        let for_key = Query::read(&r.query).is_some_and(|q| sts::is(r, &q, place.as_ref().is_some_and(|p| p.bucket.is_empty() && p.key.is_empty())));
         let bucket = place.as_ref().filter(|p| !p.bucket.contains('\0')).map_or(String::new(), |p| p.bucket.clone());
         let done = place.ok_or_else(|| invalid("This name is not UTF-8.")).and_then(|p| self.enter(v, r, p, &mut trace));
         let mut a = done.unwrap_or_else(|no| {
@@ -229,7 +243,7 @@ impl Service for Door {
                 v.stay(!r.closes);
             }
             trace.refused(no.code);
-            no.answer(&r.path, &id)
+            if for_key { sts::refusal(no, &id) } else { no.answer(&r.path, &id) }
         });
         a.more.push_str(&format!("x-amz-request-id: {id}\r\n"));
         a.more.push_str(&cors::headers(v.server(), r, &bucket));
@@ -258,7 +272,8 @@ impl Door {
         let q = Query::read(&r.query).ok_or_else(|| invalid("The query is not UTF-8."))?;
         let about = asked::WORDS.iter().find(|w| q.has(w)).copied().unwrap_or("");
         trace.about(r, &q, &bucket, &key, about);
-        if r.method == Method::Options {
+        let for_key = sts::is(r, &q, bucket.is_empty() && key.is_empty());
+        if r.method == Method::Options && !for_key {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
         }
         // (a key may have been deleted, or a file closed or replaced, and this member doesn't know of it)
@@ -270,6 +285,9 @@ impl Door {
         let proxied = self.proxies.has(from.client);
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
         trace.from(peer.client);
+        if for_key {
+            return sts::enter(v, r, &q, &peer);
+        }
         let of_form;
         let (r, q, key, signed) = if form::is(r, &q, &bucket, &key) {
             let f = form::open(v, r, &bucket).map_err(|no| keys::refused(no, &peer))?;
@@ -287,7 +305,7 @@ impl Door {
         trace.key(&signed.key);
         signed.key.enter(&srv, &peer)?;
         // (a form is signed by a key and sent by anyone, as a link is)
-        let id = signed.key.id.clone();
+        let id = signed.key.behind();
         let who = if r.header("authorization").is_some() { Who::Key(id) } else { Who::Link(id, peer.client) };
         if !v.known_as(who)? {
             return Err(busy());

@@ -25,7 +25,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The user that keeps the key. S3 keys have names with this beginning too.
 pub const KEEPER: &str = "s3.events";
 /// The server, for the command, which has only a reference to it. Static, as a command has no other way to the doors.
-pub(super) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
+pub(in crate::doors::files) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
 /// Addresses that are not public and may be told all the same.
 pub(super) static ALLOWED: OnceLock<Proxies> = OnceLock::new();
 /// The field in the document of a bucket.
@@ -34,7 +34,7 @@ const FIELD: &str = "tells";
 const MOST: usize = 10;
 const KINDS: [&str; 2] = ["stored", "deleted"];
 
-pub(super) fn allowed() -> &'static Proxies {
+pub(in crate::doors::files) fn allowed() -> &'static Proxies {
     ALLOWED.get_or_init(Proxies::default)
 }
 /// A place that is told.
@@ -110,12 +110,12 @@ impl Address {
 
 // ---- the key of the server ----
 
-fn server_key(srv: &Server) -> Res<Option<Vec<u8>>> {
+pub(in crate::doors::files) fn server_key(srv: &Server) -> Res<Option<Vec<u8>>> {
     let cat = srv.db.catalog()?;
     let u = cat.users.iter().find(|u| u.name == KEEPER && u.db == "$external");
     Ok(u.and_then(|u| Some(opt_str(get(&u.custom, KEEPS.field.as_bytes())?.v, KEEPS.secret)?.as_bytes().to_vec())))
 }
-fn make_server_key(srv: &Arc<Server>) -> Res<()> {
+pub(in crate::doors::files) fn make_server_key(srv: &Arc<Server>) -> Res<()> {
     if server_key(srv)?.is_some() {
         return Ok(());
     }
