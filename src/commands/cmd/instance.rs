@@ -86,6 +86,8 @@ pub struct Server {
     pub elsewhere: OnceLock<Arc<dyn Elsewhere>>,
     /// What saves the data in another place, if the server was started with `--backupTo`.
     pub saving: OnceLock<Arc<dyn Saving>>,
+    /// Who changed what. Not set: nothing is noted, as inside an application.
+    pub history: OnceLock<crate::commands::history::History>,
 }
 impl Server {
     /// Where a pipeline runs.
@@ -122,6 +124,7 @@ impl Server {
             profiles: Profiles::default(),
             elsewhere: OnceLock::new(),
             saving: OnceLock::new(),
+            history: OnceLock::new(),
         }
     }
     /// Who reads the collections, if this server doesn't do that itself.

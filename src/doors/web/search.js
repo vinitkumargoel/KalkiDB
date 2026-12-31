@@ -13,8 +13,10 @@ for (const [k, v] of Object.entries({
 /** What a page is for, and other words that people look for it by. */
 const ABOUT = {
   overview: ["How the server is doing right now, and what needs you.", "home dashboard health"],
-  metrics: ["Charts of up to a day: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
+  metrics: ["Charts of up to 30 days: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
   logs: ["What the server wrote down: warnings, errors, and who came.", "log messages errors warnings events"],
+  console: ["A shell like mongosh: type commands and see what comes back.", "shell mongosh terminal command repl query script"],
+  alerts: ["Get told by email, Slack or webhook when something is wrong.", "notifications email slack webhook smtp disk backup member down"],
   databases: ["Every database with its size, and the collections in it.", "db size"],
   collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete remove drop aggregate"],
   "slow-queries": ["What took long, why, and the index that would help.", "performance profiler index explain"],
@@ -24,18 +26,23 @@ const ABOUT = {
   "api-keys": ["Keys for programs that use the database over HTTP.", "http token rest worker"],
   agents: ["AI agents: what each may see and change, and what waits for you.", "ai mcp claude cursor approve"],
   replication: ["The members of the replica set, and how far behind they are.", "replica set secondary primary"],
+  sharding: ["Shards, the balancer, and where each collection and database is.", "shard cluster router chunk zone scale"],
+  changes: ["Who changed what, and when.", "audit history trail who changed"],
   server: ["Settings, disk, certificate, log and backups.", "settings backup version tls restore"],
 };
 /** Commands: name, what it does, other words for it, its sign, what runs, and whether there is a use for it here. */
 const COMMANDS = [
   ["connect", "Connect a program", "The address, with steps for your language, the shell, files, HTTP and AI agents.", "connection string uri driver mongosh compass code", "link", () => openConnect()],
   ["uri", "Copy the connection string", "The address of this server, for any MongoDB driver.", "uri address url", "copy", () => ACT.copy(uri("<password>"))],
+  ["backup", "Back up now", "A backup of the server, from the tab Backup.", "backup copy dump save snapshot", "download", () => { S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
   ["coll", "New collection", "In a database that is there, or in a new one.", "create add database", "plus", () => ACT.newcoll()],
   ["bucket", "New bucket", "A place for files, beside the database.", "create add s3 storage", "plus", () => atPage("buckets", "newbucket", () => F.all = "buckets"), () => F.writes],
   ["user", "Add a user", "A name and a password, and what they open.", "create new role access", "plus", () => atPage("users", "adduser"), () => ME.auth],
+  ["role", "New role", "Permissions on databases and collections, to give to users.", "create add custom permissions access rbac", "plus", () => atPage("roles", "newrole"), () => ME.auth],
   ["key", "New API key", "For a program that uses the database over HTTP.", "create add token", "plus", () => atPage("api-keys", "newkey"), () => ME.auth],
   ["agent", "New agent", "A key for an AI agent, with what it may see and change.", "create add mcp ai claude", "plus", () => atPage("agents", "newagent"), () => ME.auth],
   ["theme", "Change between light and dark", "This browser remembers what you choose.", "theme mode appearance colour color", "moon", () => ACT.theme()],
+  ["import", "Import documents", "A JSON or CSV file, into the collection you are looking at.", "upload file load csv json", "upload", () => atPage("collections", "ximport"), () => !!S.coll],
   ["csv", "Download the metrics", "What the charts show, as a CSV file for a spreadsheet.", "export csv excel", "metrics", () => atPage("metrics", "savemetrics")],
   ["out", "Sign out", "Ends your sign-in in this browser.", "logout leave exit", "out", () => ACT.signout(), () => ME.auth],
 ];

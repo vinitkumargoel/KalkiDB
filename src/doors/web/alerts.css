@@ -1,0 +1,10 @@
+/* The page Alerts. Its names begin with al-. */
+.al-list{list-style:none;margin:0;padding:0;display:grid}.al-list li{display:grid;grid-template-columns:32px minmax(0,1fr) auto auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}.al-list li:first-child{border:0;padding-top:0}.al-list li:last-child{padding-bottom:0}.al-list b{font-weight:500}.al-why{overflow-wrap:anywhere}
+.al-pic{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--panel);color:var(--muted)}
+.al-rules+.err+.row{justify-content:flex-end;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
+.al-control{display:flex;gap:16px;align-items:center;justify-content:flex-end}.al-number{display:flex;gap:8px;align-items:center;margin:0;font-weight:400}.al-number input{width:88px;margin:0;text-align:right}.al-number span{width:104px}
+.al-rules input[role=switch]{appearance:none;flex:none;width:34px;height:20px;min-height:0;border:0;border-radius:10px;background:light-dark(#8b93a0,#6b7481);position:relative;cursor:pointer;margin:0;padding:0}
+.al-rules input[role=switch]::before{content:"";position:absolute;width:16px;height:16px;left:2px;top:2px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0004}.al-rules input[role=switch]:checked{background:var(--ok)}.al-rules input[role=switch]:checked::before{left:16px;background:light-dark(#fff,#0b1a12)}
+.al-two{display:grid;grid-template-columns:2fr 1fr;gap:10px}
+.al-history td.help{overflow-wrap:anywhere}
+@media(max-width:560px){.al-list li{grid-template-columns:32px minmax(0,1fr)}.al-list li>span:not(.al-pic),.al-list li>.row{grid-column:2;justify-self:start}.al-control{justify-content:flex-start}}

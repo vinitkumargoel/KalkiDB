@@ -79,8 +79,8 @@ const showNumbers = () => $$(".ov-numbers button").forEach(b => { const [now, pe
 function ovNote() {
   if (S.paused && S.range === "live" && OV.stopped) return `Paused at ${clock(OV.stopped, "live")}`;
   if (ovRange(OV.chart) !== S.range) return "Only live: the server keeps no past of this";
-  const up = Number(D.now?.up || 0), [, secs, step] = RANGES[S.range];
-  return S.range === "live" ? "" : [up < secs * 1000 && `Recording since ${clock(Date.now() - up, "")}`, step === 60 && "Each point is the mean of a minute"].filter(Boolean).join(". ");
+  const first = D.past[S.range]?.[0]?.t ?? Date.now() - Number(D.now?.up || 0), [, secs, step] = RANGES[S.range];
+  return S.range === "live" ? "" : [first > Date.now() - secs * 1000 + 2000 * step && `Recording since ${chartTime(first, "")}`, step === 60 ? "Each point is the mean of a minute" : step === 900 && "Each point is the mean of 15 minutes"].filter(Boolean).join(". ");
 }
 const ovChart = () => { const c = CHARTS[OV.chart]; return `<div class="chart" data-chart="${OV.chart}"><div class="ov-legend"><div class="legend"></div><span class="help" id="ovnote">${ovNote()}</span><a class="more" href="#metrics">All metrics</a></div><div class="draw"><svg role="img" aria-label="${c.title}: ${c.names.join(", ").toLowerCase()}"></svg><div class="tip" hidden></div></div></div>` };
 

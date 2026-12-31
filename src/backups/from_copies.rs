@@ -126,7 +126,7 @@ fn no_log<T>(dir: &Path) -> Res<T> {
     err(INTERNAL_ERROR, format!("{} has no operation log, which says when each change was made: the server has to run with --replSet, if only as a set of one member", dir.display()))
 }
 /// Makes sure that a directory holds a database which nobody changes, now or while the file returned is open.
-fn hold(dir: &Path) -> Res<Option<File>> {
+pub(super) fn hold(dir: &Path) -> Res<Option<File>> {
     if !dir.join(CATALOG).exists() {
         return err(INTERNAL_ERROR, format!("{} is no backup: it has no file \"catalog\"", dir.display()));
     }
@@ -148,7 +148,7 @@ fn hold(dir: &Path) -> Res<Option<File>> {
 }
 /// Gives a directory a file of another one: a link where that is possible, because the log never writes to a file with a second
 /// name, or else a copy.
-fn bring(file: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn bring(file: &Path, to: &Path) -> io::Result<()> {
     let to = to.join(file.file_name().unwrap());
     // a file that is not to be written to could not be opened under the new name either
     if !sys::is_read_only(&file.metadata()?) && std::fs::hard_link(file, &to).is_ok() {

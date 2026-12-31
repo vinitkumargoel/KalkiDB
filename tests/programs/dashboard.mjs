@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -17,13 +17,13 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "server"];
 
 const servers = [];
 async function serve(...options) {
   const free = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
   const home = mkdtempSync(tmpdir() + "/dashboard-"), port = await free(), at = await free();
-  const process = spawn(binary, ["--dbpath", home, "--port", port, "--dashboard", `127.0.0.1:${at}`, ...options], { stdio: ["ignore", "ignore", "pipe"] });
+  const process = spawn(binary, [...options.includes("--configdb") ? [] : ["--dbpath", home], "--port", port, "--dashboard", `127.0.0.1:${at}`, ...options], { stdio: ["ignore", "ignore", "pipe"] });
   const server = { home, port, process, base: `http://localhost:${at}`, log: "" };
   servers.push(server);
   process.stderr.on("data", d => server.log += d);
@@ -208,8 +208,11 @@ const tests = {
     same(Object.entries(styled).filter(([c, f]) => f.size > 1 && !["tip", "stats", "log-bars"].includes(c)).map(([c, f]) => [c, ...f]), []);
     // what each script puts into the shared lists, looked at after each of them
     await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
+    // one after the other: r.fetch() has a connection for each, and they would be more than the dashboard answers at a time. A browser has six
+    let before = Promise.resolve();
+    const inTurn = r => before = before.then(() => r.fetch());
     await p.route("**/*.js", async r => {
-      const got = await r.fetch(), f = new URL(r.request().url()).pathname.slice(1);
+      const got = await inTurn(r), f = new URL(r.request().url()).pathname.slice(1);
       await r.fulfill({ response: got, body: `${await got.text()}\n;{ const l = {}; try { l.ACT = ACT } catch { } try { l.FORMS = FORMS } catch { } try { l.V = V } catch { } noted(${JSON.stringify(f)}, l) }` });
     });
     await p.goto(server.base + "/");
@@ -253,6 +256,96 @@ const tests = {
     const off = await serve(), q = await open(off, { hash: "#server" });
     await q.waitForSelector("text=start with --backupTo");
     same(q.wrong, []);
+  },
+  async "a backup now, to a folder"() {
+    const server = await serve(), p = await open(server);
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("text=The server's log tells of none");
+    const name = await p.inputValue("[name=dir]");
+    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.click("button:text('Back up now')");
+    await p.toast("Backup made");
+    same(existsSync(`${server.home}/${name}/catalog`), true);
+    await p.waitForSelector(`td:text-matches("${name}$")`);
+    // one that can't be made says why, and keeps what was typed
+    await p.fill("[name=dir]", "somewhere");
+    await p.click("button:text('Back up now')");
+    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("absolute path"));
+    same(await p.inputValue("[name=dir]"), "somewhere");
+    await ended(p);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+      const q = await open(server, { width, theme, hash: "#server" });
+      await q.waitForSelector("[role=tab]:text('Backup')");
+      await q.click("[role=tab]:text('Backup')");
+      await q.waitForSelector("[name=dir]");
+      same([theme, width, "too wide by", await q.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [theme, width, "too wide by", 0]);
+      same([theme, width, await q.evaluate(contrast)], [theme, width, []]);
+      await q.shot(`backup-folder-${theme}-${width}`);
+      await ended(q);
+    }
+  },
+  async "a full backup now, where the server saves all the time"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    await p.waitForSelector(".head h1");
+    await p.run("{ replSetInitiate: {} }");
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop").catch(async () => { await wait(2000); await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop") });
+    await until(p, async () => (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup.state === "ok", 30000);
+    await p.reload();
+    await p.click("[role=tab]:text('Backup')");
+    const before = await p.evaluate(() => +D.saved.lastFullBackup);
+    await p.click("button:text('Back up now')");
+    await p.toast("Full backup made");
+    same(await p.evaluate(() => +D.saved.lastFullBackup) > before, true);
+    await p.shot("backup-full");
+    await ended(p);
+  },
+  async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
+    const server = await serve("--auth"), p = await begin(server);
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }, { _id: 2 }] }", "shop");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.click("button:text('Back up now')");
+    await p.toast("Backup made");
+    await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
+    await p.click("[data-act=restorecopy]");
+    await p.fill("dialog [name=suffix]", "_back");
+    await p.shot("restore");
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("#rst-state :text('2 documents')");
+    same(await p.evaluate(async () => (await list("shop_back", { find: "birds" })).length), 2);
+    await p.shot("restored");
+    await p.run('{ manageAlerts: "setRules", rules: { disk: { on: true, value: 80 } } }');
+    await p.run('{ manageAlerts: "get" }');
+    await p.screen("console");
+    const line = p.locator("main textarea").first();
+    await line.fill("db.getSiblingDB('shop').notes.insertOne({ _id: 7 })");
+    await line.press("Enter");
+    await until(p, async () => (await list("shop", { find: "notes" })).length === 1);
+    await p.screen("changes");
+    const rows = (await p.locator("#changes tbody tr").allTextContents()).join("\n");
+    for (const t of ["Restored a backup", "Changed the alerts", "KalkiDB console", "shop.notes"]) same([t, rows.includes(t)], [t, true]);
+    same(rows.split("Changed the alerts").length, 2);   // looking at them is no change
+    await p.shot("changes");
+    await ended(p);
+  },
+  async "a backup needs the right to make one"() {
+    const server = await serve("--auth"), boss = await begin(server), say = "a long password";
+    await boss.run(`{ createUser: "reader", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);
+    await ended(boss);
+    const p = await open(server);
+    await p.fill("[name=user]", "reader");
+    await p.fill("[name=pwd]", say);
+    await p.click("form button.main");
+    await p.waitForSelector("main .head h1");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("text=may not read the server's log");
+    await p.click("button:text('Back up now')");
+    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("may not make backups"));
+    same(p.wrong.filter(w => !/40[13]/.test(w)), []);
+    await p.context().close();
   },
   async "the log of a time frame"() {
     const server = await serve(), p = await open(server, { hash: "#logs" });
@@ -669,6 +762,131 @@ const tests = {
     await ended(p);
   },
 
+  async "saved filters and pipelines are still there after a reload"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 9 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}" }`)}] }`, "shop");
+    await p.run(`{ insert: "people", documents: [{ _id: 1 }] }`, "shop");
+    await p.screen("collections/shop/orders");
+    await p.waitForSelector("tr[data-row]");
+    const saved = "[data-act=xsaved][data-arg=filter]", named = async (name, button = "Save") => { await p.fill("dialog [name=name]", name); await p.click(`dialog .end button:text-is('${button}')`); await p.toast(`Saved ${name}.`) };
+    // with no filter there is nothing to save yet
+    await p.click(saved);
+    same(await p.locator("#pop [data-act=xsavednew]").count(), 0);
+    await p.keyboard.press("Escape");
+    // the filter as typed, also before Find
+    await p.click("[data-act=xraw]");
+    await p.fill("#xbar [name=filter]", '{ status: "paid" }');
+    await p.fill("#xbar [name=sort]", "{ _id: -1 }");
+    await p.click(saved);
+    await p.click("#pop [data-act=xsavednew]");
+    await named("Paid <b>orders</b>");
+    await p.reload();
+    await p.waitForSelector("tr[data-row]");
+    same(await p.evaluate(() => S.filter), "");
+    await p.click(saved);
+    await p.shot("saved-filters");
+    await p.click("#pop .sv-use");
+    await p.waitForSelector("#xfoot :text('of 3')");
+    same(await p.evaluate(() => [S.filter, S.sort]), ['{ status: "paid" }', "{ _id: -1 }"]);
+    // what was found lately is kept too
+    await p.reload();
+    await p.waitForSelector("[data-act=xrecent]");
+    // another collection has its own
+    await p.screen("collections/shop/people");
+    await p.waitForSelector("tr[data-row]");
+    await p.click(saved);
+    same(await p.locator("#pop .sv-use").count(), 0);
+    await p.keyboard.press("Escape");
+    // a pipeline: loading it doesn't run it, and there is a way back
+    await p.screen("collections/shop/orders/pipeline");
+    await p.fill("[name=pipe]", '[\n  { $group: { _id: "$status" } }\n]');
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.click("#pop [data-act=xsavednew]");
+    await named("By status");
+    await p.reload();
+    await p.waitForSelector("[name=pipe]");
+    const before = await p.inputValue("[name=pipe]");
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.shot("saved-pipelines");
+    await p.click("#pop .sv-use");
+    same(await p.inputValue("[name=pipe]"), '[\n  { $group: { _id: "$status" } }\n]');
+    same(await p.evaluate(() => D.piped), null);
+    await p.click("#toast [data-act=xundo]");
+    same(await p.inputValue("[name=pipe]"), before);
+    // deleted only after asking
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.click("#pop [data-act=xsaveddrop]");
+    await p.click("dialog .end button:text-is('Delete')");
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    same(await p.locator("#pop .sv-use").count(), 0);
+    await ended(p);
+  },
+
+  async "all that a filter finds is updated or deleted"() {
+    const server = await serve(), p = await open(server);
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 300 }, (_, i) => `{ _id: ${i}, status: "${i % 3 ? "paid" : "open"}", total: ${i} }`)}] }`, "shop");
+    await p.goto(server.base + "/#collections/shop/orders");
+    await p.waitForSelector("#xgrid");
+    const count = f => p.evaluate(async f => Number((await cmd("shop", { count: "orders", query: parse(f) })).n), f), menu = async t => { await p.click(".bulk-open"); await p.click(`#pop button:has-text('${t}')`) };
+    same(await p.locator(".bulk-open").count(), 0); // nothing is offered without a filter
+    await p.click("[data-act=xraw]");
+    await p.fill("#xbar [name=filter]", '{ status: "open" }');
+    await p.click("#xbar form button.main");
+    await p.waitForSelector(".bulk-open");
+    // an update names the number, refuses a whole document, and changes every page
+    await p.shot("bulk-button");
+    await menu("Update all");
+    await p.waitForSelector("dialog h2:text('Update 100 documents')");
+    await p.shot("bulk-update");
+    await p.fill("dialog [name=change]", '{ status: "shipped" }');
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('operators')");
+    same(await count('{ status: "open" }'), 100);
+    await p.fill("dialog [name=change]", '{ $set: { checked: true } }');
+    await p.click("dialog button.main");
+    await p.toast("100 documents changed");
+    same([await count("{ checked: true }"), await count("{}")], [100, 300]);
+    // a delete asks for the name, and asks again when the number has changed
+    await menu("Delete all");
+    await p.waitForSelector("dialog h2:text('Delete 100 documents')");
+    await p.fill("dialog [name=name]", "wrong");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('That is not orders')");
+    await p.run(`{ insert: "orders", documents: [{ _id: 900, status: "open" }] }`, "shop");
+    await p.fill("dialog [name=name]", "orders");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('101 documents match now')");
+    same(await count("{}"), 301);
+    await p.shot("bulk-delete");
+    await p.click("dialog button.danger");
+    await p.toast("101 documents deleted");
+    same([await count("{}"), await count('{ status: "open" }')], [200, 0]);
+    await p.waitForSelector("text=No document matches");
+    await menu("Delete all");
+    await p.toast("No document matches this filter");
+    // on a phone the toolbar fits, also with a filter, a long name in the order, and a hidden column
+    for (const width of [360, 390, 540]) {
+      const q = await open(server, { width, hash: "#collections/shop/orders" });
+      await q.waitForSelector("#xgrid");
+      await q.evaluate(() => { localStorage.setItem("explorer.cols", JSON.stringify({ "shop.orders": { hide: ['["total"]'], split: [], wide: {}, first: [] } })) });
+      await q.reload();
+      await q.waitForSelector("#xgrid");
+      await q.click("[data-act=xraw]");
+      await q.fill("#xbar [name=filter]", '{ status: "paid" }');
+      await q.fill("#xbar [name=sort]", "{ a_rather_long_name_of_a_field: -1, total: 1 }");
+      await q.click("#xbar form button.main");
+      await q.waitForSelector(".bulk-open");
+      await q.click("#xbar [data-act=xraw]");
+      await q.waitForSelector("[data-act=xsorts]");
+      await q.waitForSelector(".bulk-open");
+      await q.shot("bulk-" + width);
+      same([width, await q.evaluate(() => [...document.querySelectorAll(".x-tools button")].filter(b => b.checkVisibility() && (b.scrollWidth > b.clientWidth + 1 || b.getBoundingClientRect().right > innerWidth)).map(b => b.textContent.trim()))], [width, []]);
+      same(await q.getByRole("button", { name: "Change all" }).count(), 1);
+      await ended(q);
+    }
+    await ended(p);
+  },
   async "documents are found, changed, chosen and deleted in the grid"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
@@ -766,6 +984,72 @@ const tests = {
     await ended(p);
   },
 
+  async "documents come in from JSON and CSV files, and all of them go out again"() {
+    const server = await serve(), p = await open(server), dir = mkdtempSync(tmpdir() + "/transfer-");
+    await p.run('{ insert: "people", documents: [{ _id: 1, name: "Kept" }] }', "shop");
+    await p.screen("collections/shop/people");
+    const file = (name, text) => { writeFileSync(`${dir}/${name}`, text); return `${dir}/${name}` };
+    const choose = async path => {
+      const [picker] = await Promise.all([p.waitForEvent("filechooser"), (async () => { await p.click("[data-act=xmore]"); await p.click("[data-act=ximport]") })()]);
+      await picker.setFiles(path);
+      await p.waitForSelector("dialog[open] h2");
+    };
+    const count = async filter => Number(await p.evaluate(f => cmd("shop", { count: "people", query: parse(f) }).then(r => r.n), filter));
+    const submit = () => p.click("dialog .end button.main");
+
+    // a list in Extended JSON; one _id is taken, and what was there stays
+    await choose(file("a.json", '\ufeff[\n {"_id": 1, "name": "New"},\n {"_id": {"$oid": "0123456789abcdef01234567"}, "at": {"$date": "2026-01-02T03:04:05Z"}, "n": {"$numberLong": "9007199254740993"}, "d": 5.0, "i": 5, "s": "a ] } \\" b"}\n]\n'));
+    await p.shot("import-json");
+    await submit();
+    await p.waitForSelector("text=Not every document was added");
+    await p.click("dialog .end button.main");
+    same(await count("{}"), 2);
+    same(await count('{ _id: 1, name: "Kept" }'), 1);
+    same(await count('{ _id: ObjectId("0123456789abcdef01234567"), at: ISODate("2026-01-02T03:04:05Z"), n: Long("9007199254740993"), d: { $type: "double" }, i: { $type: "int" } }'), 1);
+
+    // one document on each line; a file that is broken further down changes nothing
+    await choose(file("broken.jsonl", '{"x": 1}\n'.repeat(1500) + '{"x": \n'));
+    await submit();
+    await p.waitForSelector("dialog .err:not([hidden])");
+    same(await count("{}"), 2);
+    await p.click("dialog [data-act=cancel]");
+    await choose(file("cut.json", '[{"x": 1}, {"x": 2}'));
+    await p.waitForSelector("dialog:has-text('before the list does')");
+    same(await count("{}"), 2);
+    await p.click("dialog [data-act=cancel]");
+
+    // CSV: what is not surely a number stays text, and a column can be said to be text
+    await choose(file("b.csv", 'name,code,age,joined,address.city,zip\r\n"Ada, the ""first""",007,36,2026-01-02,Pune,411001\r\nGrace,"two\nlines",,,,\r\n'));
+    await p.selectOption("dialog [data-column='5']", "string");
+    await p.shot("import-csv");
+    await submit();
+    await p.toast("2 documents imported");
+    same(await count('{ name: \'Ada, the "first"\', code: "007", age: 36, joined: ISODate("2026-01-02T00:00:00Z"), "address.city": "Pune", zip: "411001" }'), 1);
+    same(await count('{ name: "Grace", code: "two\\nlines", age: { $exists: false }, zip: { $exists: false } }'), 1);
+
+    // more than the 10,000 that export stopped at
+    await p.run('{ drop: "people" }', "shop");
+    await choose(file("many.jsonl", Array.from({ length: 23000 }, (_, i) => JSON.stringify(i < 22000 ? { _id: i, a: "x" } : { _id: i, a: "x", late: [i] })).join("\n")));
+    await submit();
+    await p.toast("23,000 documents imported");
+    const out = async how => {
+      await p.waitForSelector("dialog[open]", { state: "hidden" });
+      await p.click("[data-act=xmore]"); await p.click("[data-act=xexportmenu]");
+      const [got] = await Promise.all([p.waitForEvent("download", { timeout: 60000 }), p.click(`[data-act=xsaveas][data-arg="${how} all"]`)]);
+      return readFileSync(await got.path(), "utf8");
+    };
+    const json = JSON.parse(await out("json"));
+    same([json.length, json[22999]], [23000, { _id: 22999, a: "x", late: [22999] }]);
+    const csv = (await out("csv")).trimEnd().split("\n");
+    same([csv.length, csv[0], csv[1], csv[23000]], [23001, "_id,a,late", "0,x,", "22999,x,[22999]"]);
+
+    // and what went out comes in again
+    await choose(file("back.csv", csv.join("\n")));
+    await submit();
+    await p.waitForSelector("text=Not every document was added");
+    same(await count("{}"), 23000);
+    same(p.wrong, []);
+  },
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
@@ -1557,6 +1841,71 @@ const tests = {
     same(await q.evaluate(async v => { const no = (...d) => askFiles(...d).then(() => "yes", e => /may not change/.test(e.message) ? "no" : e.message); return [await no("bringBack", { bucket: "box", key: "a/note.txt", version: v }), await no("endVersion", { bucket: "box", key: "a/note.txt", version: v }), await no("undelete", { bucket: "box", keys: ["a/note.txt"] }), (await fetch(`/file?bucket=box&key=a/note.txt&version=${v}`)).status, (await fetch(`/file?bucket=box&key=a/note.txt&version=00`)).status > 399] }, ids[1]), ["no", "no", "no", 200, true]);
     await q.context().close();
     p.wrong = p.wrong.filter(w => !/404/.test(w));
+    await ended(p);
+  },
+  async "roles of one's own, for one collection"() {
+    const server = await serve("--auth"), p = await begin(server), click = t => p.click(t);
+    for (const c of ['{ insert: "orders", documents: [{ n: 1 }] }', '{ insert: "secrets", documents: [{ n: 2 }] }']) await p.run(c, "shop");
+    await p.screen("users");
+    await click("[role=tab]:text-is('Roles')");
+    await p.waitForSelector("h2:text('No roles of your own yet')");
+    await click("main .empty button");
+    await p.fill("dialog [name=role]", "ordersReader");
+    await click("dialog button.main");   // the line was left empty
+    await p.waitForSelector("dialog .err:text('Add a permission')");
+    await p.fill("dialog [name=pdb]", "shop");
+    await p.fill("dialog [name=pcoll]", "orders");
+    await p.shot("roles-new");
+    await click("dialog button.main");
+    await p.toast("created");
+    const stored = () => p.evaluate(async () => (await look("admin", { rolesInfo: "ordersReader", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, [...x.actions].sort().join()]));
+    same(await stored(), [["shop", "orders", "changeStream,collStats,find,killCursors,listIndexes"]]);
+    // given to a new user, who then sees that collection and no other
+    await p.screen("users");
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "clerk");
+    await p.fill("dialog [name=pwd]", "another password");
+    await p.check("dialog [name=custom]");
+    await click("dialog button.main");
+    await p.toast("added");
+    const clerk = await openAs(server, "clerk", "another password");
+    await clerk.screen("collections");
+    await clerk.waitForSelector("main >> text=orders");
+    same(await clerk.locator("text=secrets").count(), 0);
+    same(await clerk.evaluate(() => look("shop", { find: "secrets" }).then(() => "read", e => e.code)), 13);
+    await clerk.shot("roles-clerk");
+    // more is allowed: what mongosh added is kept, and a second place is added
+    await p.run('{ grantPrivilegesToRole: "ordersReader", privileges: [{ resource: { db: "shop", collection: "orders" }, actions: ["compact"] }, { resource: { cluster: true }, actions: ["serverStatus"] }] }');
+    await p.screen("roles");
+    await click("tr:has-text('ordersReader')");
+    await p.waitForSelector("#side >> text=clerk");
+    await p.shot("roles-side");
+    await click("#side >> text=Edit");
+    await p.check("dialog [name=can-insert]");
+    await click("dialog >> text=Add permission");
+    await p.fill("dialog [name=pdb] >> nth=1", "All databases");
+    await p.shot("roles-edit");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same((await stored()).sort(), [[undefined, undefined, "serverStatus"], ["", "", "changeStream,collStats,dbStats,find,killCursors,listCollections,listIndexes"], ["shop", "orders", "changeStream,collStats,compact,find,insert,killCursors,listIndexes"]].sort());
+    // the form of the user keeps it, and taking it away works
+    await p.screen("users");
+    await click("tr:has-text('clerk')");
+    await click("#side >> text=Edit access");
+    same(await p.isChecked("dialog [name=custom]"), true);
+    same(await p.locator("dialog [name=other]").count(), 0);
+    await p.shot("roles-user");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles.map(r => r.role)), ["ordersReader"]);
+    await p.screen("roles");
+    await p.shot("roles-list");
+    await click("tr:has-text('ordersReader')");
+    await click("#side >> text=Delete");
+    await p.fill("dialog input", "ordersReader");
+    await click("dialog button.danger");
+    await p.toast("deleted");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles), []);
     await ended(p);
   },
   async "rights for files are given on the page Users"() {
@@ -2407,6 +2756,99 @@ const tests = {
     await p.waitForSelector(`text=127.0.0.1:${server.port}`);
     await p.waitForSelector("text=/primary/i");
     await p.shot("replica-set");
+    await ended(p);
+  },
+  async "replica set members from the page"() {
+    const first = await serve("--replSet", "r"), second = await serve("--replSet", "r"), p = await open(first), at = s => `127.0.0.1:${s.port}`;
+    await p.waitForSelector("main .head h1");
+    p.refused = true;   // the set has no members yet
+    await p.screen("replication");
+    await p.click("[data-act=rsbegin]");
+    await p.fill("dialog [name=host]", at(first));
+    await p.click("dialog button.main");
+    await p.click("[data-act=rsadd]", { timeout: 20000 });
+    await p.fill("dialog [name=host]", at(second));
+    await p.click("dialog button.main");
+    await p.waitForSelector(`.a-member:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
+    await p.shot("replica-set-two");
+    await p.click(`[aria-label="Actions for ${at(second)}"]`);
+    await p.click("#pop >> text=Remove from set");
+    await p.fill("dialog [name=name]", at(second));
+    await p.click("dialog button.danger");
+    await p.toast("removed");
+    same(await p.locator(".a-member").count(), 1);
+    await ended(p);
+  },
+
+  async "a sharded cluster from its router"() {
+    const config = await serve("--configsvr", "--replSet", "config"), shard = await serve("--shardsvr", "--replSet", "a");
+    const router = await serve("--configdb", `config/127.0.0.1:${config.port}`);
+    for (const [server, set, more] of [[config, "config", "configsvr: true, "], [shard, "a", ""]]) {
+      const p = await open(server);
+      await p.waitForSelector("main .head h1");
+      await p.run(`{ replSetInitiate: { _id: "${set}", ${more}members: [{ _id: 0, host: "127.0.0.1:${server.port}" }] } }`);
+      await p.context().close();
+    }
+    await wait(3000);
+    const p = await open(router);
+    await p.waitForSelector("main .head h1");
+    await p.screen("sharding");
+    await p.click("[data-act=shadd]");
+    await p.fill("dialog [name=at]", `a/127.0.0.1:${shard.port}`);
+    await p.click("dialog button.main");
+    await p.toast("Shard a added");
+    await p.click("[data-act=shshard]");
+    await p.fill("dialog [name=ns]", "shop.orders");
+    await p.fill("dialog [name=key]", "{ customer: 1 }");
+    await p.click("dialog button.main");
+    await p.toast("shop.orders is sharded");
+    await p.click("tr[data-act=shcoll]");
+    await p.click("#side [aria-label='Actions for this chunk']");
+    await p.click("#pop >> text=Split");
+    await p.fill("dialog [name=at]", "{ customer: 10 }");
+    await p.click("dialog button.main");
+    await p.waitForSelector("#side h3:text('2 chunks')");
+    await p.shot("sharding-chunks");
+    await p.click("#side [aria-label=Close]");
+    await p.click("[role=switch][name=balancer]");
+    await p.toast("Balancer off");
+    await p.shot("sharding");
+    await ended(p);
+  },
+
+  async "validation rules of a collection: add, check, save and remove"() {
+    const server = await serve(), p = await open(server);
+    await p.run(`{ insert: "people", documents: [{ _id: 1, name: "Ada", born: 1815.0 }, { _id: 2 }] }`, "shop");
+    const options = () => p.run(`{ listCollections: 1, filter: { name: "people" }, cursor: {} }`, "shop").then(r => r.replace(/\s+/g, " "));
+    await p.screen("collections/shop/people/details");
+    await p.click("[data-act=vredit]");
+    await p.click("dialog [data-act=vrschema]");
+    await p.click("dialog [data-act=vrcheck]");
+    await p.waitForSelector("#vr-found:has-text(\"1 document doesn't follow\")");
+    // Enter makes a new line, and doesn't save; a mistake is told, and nothing is saved
+    await p.fill("dialog [name=rules]", "{ born: ");
+    await p.press("dialog [name=rules]", "Enter");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('at character')");
+    same((await options()).includes("validator"), false);
+    await p.fill("dialog [name=rules]", "{ born: { $ne: 1.0 } }");
+    await p.selectOption("dialog [name=action]", "warn");
+    await p.press("dialog [name=rules]", "Control+Enter");
+    await p.toast("Rules saved.");
+    await p.waitForSelector("main section:has-text('accepted, and the log gets a warning') pre");
+    // what was not touched stays as it is, with its types
+    await p.click("[data-act=vredit]");
+    same(await p.inputValue("dialog [name=rules]"), await p.evaluate(() => show(parse("{ born: { $ne: 1.0 } }"), true)));
+    await p.selectOption("dialog [name=level]", "moderate");
+    await p.click("dialog button.main");
+    await p.waitForSelector("main section:has-text('followed the rules before')");
+    const kept = await options();
+    for (const part of ["$ne: 1.0", 'validationLevel: "moderate"', 'validationAction: "warn"']) same([part, kept.includes(part)], [part, true]);
+    await p.click("[data-act=vrremove]");
+    await p.click("dialog button.main");
+    await p.toast("Rules removed.");
+    await p.waitForSelector("main section:has-text('Any document is accepted.')");
+    same((await options()).includes("validator"), false);
     await ended(p);
   },
 };

@@ -1,0 +1,7 @@
+/* Users › Roles */
+.r-manage .danger{margin-left:auto}
+.r-line{display:grid;grid-template-columns:16px minmax(0,1fr);gap:0 10px;align-items:center}.r-line svg{color:var(--muted)}.r-line b{font-weight:500;overflow-wrap:anywhere}.r-line .help{grid-column:2}
+.r-privs{display:grid;gap:12px}.r-priv{display:grid;gap:10px;border:1px solid var(--line);border-radius:8px;padding:12px}.r-priv .help.mono{overflow-wrap:anywhere}
+.r-place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px;gap:10px;align-items:end}
+.r-can{display:flex;flex-wrap:wrap;gap:8px 16px}
+@media(max-width:560px){.r-place{grid-template-columns:minmax(0,1fr) 44px}.r-place>label{grid-column:1}.r-place>button.only{grid-column:2;grid-row:1;width:44px}.r-can{display:grid;grid-template-columns:1fr 1fr}}

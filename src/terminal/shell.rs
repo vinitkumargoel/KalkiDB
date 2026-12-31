@@ -1,5 +1,6 @@
 //! `kalkidb shell`: a prompt for the commands that people know from mongosh, and a way to run them from a script. The language is that
 //! of src/scripts/, which the server uses for $where and $function; src/terminal/shell/lib.js gives it `db` and all that belongs to it.
+pub mod console;
 mod edit;
 mod script;
 mod show;

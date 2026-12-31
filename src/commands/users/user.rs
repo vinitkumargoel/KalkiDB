@@ -74,7 +74,7 @@ pub(super) fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        let new = User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false };
+        let new = User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false, two_step: vec![] };
         if !cx.sess.makes_keys && new.settings_field().is_some_and(|f| get(&new.custom, f.as_bytes()).is_some()) {
             return err(UNAUTHORIZED, KEY);
         }

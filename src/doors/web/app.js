@@ -55,7 +55,7 @@ async function pollNow(first) {
 }
 async function pollPast() {
   const range = S.range; // the one asked for: another may be chosen while the answer is on its way
-  const r = await own("past", { day: /^day/.test(range) }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
+  const r = await own("past", tierOf(range)), of = pastOf(r), now = Date.now();
   if (range !== "live") D.past[range] = of;
   else if (!(now - D.live.at(-1)?.t < 4000)) D.live = of.slice(-24); // empty, or left alone while another page was open
 }

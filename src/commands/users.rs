@@ -16,6 +16,7 @@ mod listing;
 mod role;
 mod said;
 mod system;
+mod two_step;
 mod user;
 mod views;
 pub use listing::listed;
@@ -27,6 +28,10 @@ use listing::{roles_info, users_info};
 use role::{create_role, drop_role, drop_roles, role_parts, update_role};
 use system::merge;
 use user::{create_user, drop_user, drop_users, update_user, user_roles};
+
+fn no_such<T>(name: &str, db: &str) -> Res<T> {
+    err(USER_NOT_FOUND, format!("User {name}@{db} not found"))
+}
 
 /// A user or a role: its name and its database.
 type Name = (String, String);
@@ -60,6 +65,7 @@ pub const COMMANDS: &[Command] = &[
         .options(&["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"])
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksConfig),
+    change("twoStep", two_step::run, Need::Signed, &["off", "set"]).with(SECRET),
     row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
     row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES).secondary(OnSecondary::Refuses),
 ];
@@ -74,6 +80,10 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
     let r = f(&mut cat);
+    // only the command for it changes the second step: a user that another command has written anew keeps it
+    if cx.name != "twoStep" {
+        cat.users.iter_mut().filter(|u| u.two_step.is_empty()).for_each(|u| if let Some(o) = old.0.iter().find(|o| (&o.db, &o.name) == (&u.db, &u.name)) { u.two_step = o.two_step.clone() });
+    }
     if !cx.sess.makes_keys {
         // (whichever command it was)
         cat.users.iter_mut().filter(|u| u.settings_field().is_some()).for_each(|u| u.keep_settings(old.0.iter().find(|o| (&o.db, &o.name) == (&u.db, &u.name))));

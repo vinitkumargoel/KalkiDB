@@ -40,7 +40,12 @@ pub struct User {
     pub limits: Vec<u8>,
     /// They came after the user was made. MongoDB then shows them after the roles.
     pub late: bool,
+    /// What the second step of a sign-in to the dashboard needs (doors/dashboard/second.rs); empty: there is none. It is kept with the user,
+    /// so that every member of a set asks for it, and shown to nobody.
+    pub two_step: Vec<u8>,
 }
+/// The field of a stored user that holds it.
+const TWO_STEP: &str = "twoStep";
 impl User {
     pub fn cred(&self, m: Mech) -> Option<&Cred> {
         match m {
@@ -117,14 +122,17 @@ impl User {
     }
     /// The document of system.users.
     pub fn to_doc(&self) -> Vec<u8> {
-        self.written(&self.shown())
+        self.written(&self.shown(), &[])
     }
-    fn written(&self, custom: &[u8]) -> Vec<u8> {
+    fn written(&self, custom: &[u8], two_step: &[u8]) -> Vec<u8> {
         let mut o = vec![];
         let d = o.begin();
         self.put_name(&mut o);
         self.put_creds(&mut o);
         self.put_parts(&mut o, custom, true);
+        if !two_step.is_empty() {
+            o.doc(TWO_STEP, two_step);
+        }
         o.end(d);
         o
     }
@@ -153,6 +161,7 @@ impl User {
         let limits = get(d, b"authenticationRestrictions").map_or(Some(vec![]), |l| limits("createUser", &l).ok())?;
         let late = iter(d).position(|e| e.key == b"authenticationRestrictions") > iter(d).position(|e| e.key == b"roles");
         let u = User {
+            two_step: get(d, TWO_STEP.as_bytes()).filter(|t| t.t == DOC).map_or(vec![], |t| t.v.to_vec()),
             late,
             id: id.unwrap_or_else(|| steady_id(&db, &name)),
             sha1: cred(Mech::Sha1)?,
@@ -236,12 +245,12 @@ fn old_user(d: &[u8]) -> Option<User> {
     let (db, name) = (opt_str(d, "db")?.to_string(), opt_str(d, "user")?.to_string());
     let c = Cred { rounds: opt_int(d, "iter", 0) as u32, salt: bin(b"salt")?, stored: bin(b"stored")?, server: bin(b"server")? };
     let id = steady_id(&db, &name);
-    Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, db, name })
+    Some(User { id, sha1: None, sha256: Some(c), roles: read_roles(d), custom: opt_doc(d, "custom").to_vec(), limits: vec![], late: false, two_step: vec![], db, name })
 }
 /// How the catalog and the replication log keep them.
 impl User {
     pub fn entry(&self) -> Vec<u8> {
-        self.written(&self.custom)
+        self.written(&self.custom, &self.two_step)
     }
     pub fn from_entry(e: &[u8]) -> Res<User> {
         let u = if get(e, b"credentials").is_none() { old_user(e) } else { User::parse(e) };
@@ -290,7 +299,8 @@ mod tests {
                 );
             })
         };
-        let u = User { db: "$external".into(), name: "s3.K".into(), id: [1; 16], sha1: None, sha256: None, roles: vec![], custom: custom(Some("hush")), limits: vec![], late: false };
+        let u = User { db: "$external".into(), name: "s3.K".into(), id: [1; 16], sha1: None, sha256: None, roles: vec![], custom: custom(Some("hush")), limits: vec![], late: false, two_step: doc(|o| o.str("secret", "seed")) };
+        assert!(User::from_entry(&u.entry()).unwrap().two_step == u.two_step && !has(&u.to_doc(), b"seed"));
         assert!(User::from_entry(&u.entry()).unwrap().custom == u.custom);
         let mut o = vec![];
         u.put_rest(&mut o, true, true);

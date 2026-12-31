@@ -5,7 +5,7 @@ use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::base::events::{self, Event};
 use crate::base::lock::Mutex;
-use crate::commands::{check, state};
+use crate::commands::{check, history, state};
 use crate::commands::cmd::count;
 use crate::commands::cmd::aggregate::may_see;
 use crate::commands::cmd::args::not_stable;
@@ -95,6 +95,7 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Ok(()) => reply::succeeded(&turn, &mut cx, o),
     };
     count::note(&turn, &mut cx, end.error(), o.len() - mark);
+    history::note(&cx, end.error(), &o[mark..]);
     waits::over();
     tell_waiting(&cx);
     if cx.fault.close || matches!(turn.halt, Halt::After(_)) {
