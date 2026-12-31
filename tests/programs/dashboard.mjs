@@ -89,9 +89,9 @@ const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`)
 const names = p => p.locator("#fblist tbody td.cut").allTextContents();
 /** Something in the menu of the panel of a file. */
 const more = async (p, t) => {
-  // (a menu closes when what is behind it scrolls, so the panel is scrolled first)
-  await p.locator("#side [data-act=sidemenu]").evaluate(e => new Promise(r => { e.scrollIntoView({ block: "center" }); requestAnimationFrame(() => requestAnimationFrame(r)) }));
-  await p.click("#side [data-act=sidemenu]"); await p.click(`#pop button:has-text('${t}')`);
+  // (a menu closes when what is behind it scrolls, as it does when the button had to be brought into view first)
+  for (let i = 0; i < 3 && !await p.locator("#pop.menu").isVisible(); i++) { await p.click("#side [data-act=sidemenu]"); await p.waitForTimeout(100) }
+  await p.click(`#pop button:has-text('${t}')`);
 };
 /** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
  *  numbers of the look, the document of filesStatus and that of the health, and changes them. */

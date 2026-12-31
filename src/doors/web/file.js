@@ -259,7 +259,7 @@ const ONE_FILE_ACTS = {
   bigfile: key => openLarge(key),
   largeinfo: key => { dlg.close(); return openFile(key) },
   getfile: key => fetchFrom(fileUrl(key)),
-  editkey: async key => { F.file = (await askFiles("card", { bucket: F.bucket, key })).file; editFile() },
+  describe: async key => { F.file = (await askFiles("card", { bucket: F.bucket, key })).file; editFile() },
   sidemenu: (key, b) => fileMenu([["edit", "Rename", "renameone", key], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editfile"], null, ["trash", "Delete", "delfile", key, { danger: true }]], b),
   lookas: (a, b) => { const box = b.closest(".look"); $$("[data-act=lookas]", box).forEach(x => x.setAttribute("aria-pressed", x === b)); $(".csv", box).hidden = a !== "csv"; $(".code", box).parentNode.hidden = a === "csv" },
   placebucket: bucket => { $("[name=name]", dlg).value = ""; showBecomes(); return showPlaces(bucket, "") },
