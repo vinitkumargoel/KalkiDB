@@ -36,9 +36,9 @@ const lkSoft = (f, opens) => opens && !f.lock.held && f.lock.mode === "governanc
 /** The part of the panel about the lock. `r`: the answer for a card. */
 function lkPart(r, key, version) {
   if (!r.locks) return "";
-  const l = r.file.lock || {}, on = l.until && l.until > Date.now(), id = JSON.stringify([key, version, r.opens]), b = [];
-  if (F.writes) b.push(btn("lkuntil", on ? "Change date" : "Lock until a date", "small", id));
-  if (r.opens) b.push(btn("lkhold", l.held ? "Take hold off" : "Place legal hold", "small", id));
+  const l = r.file.lock || {}, on = l.until && l.until > Date.now(), can = r.may || [], id = JSON.stringify([key, version, can.includes("ends")]), b = [];
+  if (can.includes("locks")) b.push(btn("lkuntil", on ? "Change date" : "Lock until a date", "small", id));
+  if (can.includes("holds")) b.push(btn("lkhold", l.held ? "Take hold off" : "Place legal hold", "small", id));
   return `<section><h3>Lock</h3>${l.on ? facts([on && ["Until", exactly(l.until)], on && ["Mode", lkMode(l.mode)], ["Legal hold", l.held ? state("info", "On") : "Off"]]) : `<p class="help">${l.until ? `Its lock ended on ${day(l.until)}.` : "Not locked."} This version can be deleted.</p>`}<div class="row">${b.join("")}</div></section>`;
 }
 /** A day in a field, as people see it where they are. */
@@ -84,7 +84,7 @@ async function lkNow(key) {
 }
 /** Asks before a version is deleted, and once more, in the same dialog, if a lock is passed by. */
 async function lkEndVersion(key, version) {
-  const r = await askFiles("card", { bucket: F.bucket, key, version }).catch(() => null), f = r?.file, why = f && lkWhy(f), soft = why && lkSoft(f, r.opens);
+  const r = await askFiles("card", { bucket: F.bucket, key, version }).catch(() => null), f = r?.file, why = f && lkWhy(f), soft = why && lkSoft(f, r.may?.includes("ends"));
   if (why && !soft) return ask("This version is locked", `<pre>${esc(plain(key))}</pre><p>${why}. ${f.lock.held ? "It can't be deleted before the hold is taken off." : f.lock.mode === "compliance" ? "Nobody can delete it before that." : "Only someone who manages file storage can delete it before that."}</p>`, "Close", () => {}, "main");
   ask("Delete this version?", `<pre>${esc(plain(key))}</pre>${soft ? alert(`<label class="check"><input type="checkbox" name="past" value="1"><span>${why}. Delete it all the same.</span></label>`, "warn") : ""}<p>This version can't be brought back then. The others stay.</p>`, "Delete version", async g => {
     if (soft && !g.get("past")) throw Error("This version is locked. Confirm that you mean to delete it.");

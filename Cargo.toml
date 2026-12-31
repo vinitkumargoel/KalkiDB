@@ -15,6 +15,11 @@ stringprep.workspace = true
 zeroize.workspace = true
 zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
+# SSH for --sftp: a protocol whose cryptography must not be home-made. This one does it with the same library as TLS above. It is only in the server, not
+# in the library for applications, and nothing of it runs without --sftp
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem"] }
+# which it runs on
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util"] }
 
 # Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
 # another one may take more memory: measure that before moving on. dependabot tells of new ones

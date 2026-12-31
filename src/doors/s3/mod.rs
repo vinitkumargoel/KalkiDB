@@ -25,6 +25,7 @@ mod people;
 pub mod policy;
 mod public;
 mod rename;
+mod replication;
 mod select;
 mod sign;
 mod sts;
@@ -47,6 +48,7 @@ pub use host::Domains;
 pub use keys::S3Key;
 pub use temp::command::command as temporary;
 pub use links::link;
+pub use locks::time as time_of_lock;
 pub use sign::escape;
 pub use sums::crc32;
 
@@ -54,13 +56,15 @@ use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
+use crate::doors::files::copies::REPLICA;
 use crate::doors::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::replication::files;
 use crate::types::bson::random_bytes;
 use host::Place;
 pub use keys::command;
-pub use people::command as access;
+pub use people::{command as access, of_name as rights_of};
+pub use public::{forget_policy, policy_of, set_policy};
 use no::{No, busy, invalid, no, not_here};
 use sign::{Payload, Signed};
 use std::io;
@@ -204,9 +208,13 @@ fn work(c: &Call) -> Result<(Work, Act, Option<Asks>), No> {
 /// take, and a list of files to delete which ones.)
 fn needs(c: &Call, act: Act) -> Vec<Need> {
     if act.kind() == allow::Kind::File && c.key.is_empty() {
-        return vec![Need { act, bucket: c.bucket.clone(), key: None }];
+        let all = [act, Act::ReplicateObject];
+        return all[..1 + usize::from(c.files.replica)].iter().map(|&act| Need { act, bucket: c.bucket.clone(), key: None }).collect();
     }
     let mut all = vec![need(act, &c.bucket, &c.key)];
+    if c.files.replica && act.kind() == allow::Kind::File {
+        all.push(need(Act::ReplicateObject, &c.bucket, &c.key));
+    }
     if act == Act::PutObject && c.r.header("x-amz-tagging").is_some_and(|t| !t.is_empty()) {
         all.push(need(Act::PutObjectTagging, &c.bucket, &c.key));
     }
@@ -295,7 +303,7 @@ impl Door {
             (&of_form, Query::default(), f.key, f.signed)
         } else {
             if !visitors::is_signed(r, &q) {
-                return visitors::visit(v, r, &q, peer.client, Place { bucket, key, hosted });
+                return visitors::visit(v, r, &q, peer, proxied, Place { bucket, key, hosted });
             }
             let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
             (r, q, key, signed)
@@ -311,6 +319,8 @@ impl Door {
         let own = asked::unfolded(r, &q)?;
         let r = own.as_ref().unwrap_or(r);
         let mut c = Call { files: Files::new(&srv), signed, v, peer, facts: Facts::default(), r, q, bucket, key, hosted, about };
+        // (a form is sent by someone without a key, whose headers nobody has signed)
+        c.files.replica = r.header(REPLICA).is_some() && r.header("authorization").is_some();
         c.facts = Facts::of(&c, proxied);
         if batch::is_one(&c) {
             return batch::answer(&mut c);

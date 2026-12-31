@@ -4,7 +4,7 @@ use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
 use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, lifecycle, locks, names_fit, plain, tags, xml};
+use super::{Call, dates, lifecycle, locks, names_fit, plain, replication, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
@@ -299,7 +299,7 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
         let (mut code, mut more) = ("200 OK", about(&card) + &locks::headers(c, &card) + &guard(c, &card, site));
         match versions::wanted(c.q.get("versionId")) {
             // (rules on files are for the one that is there now)
-            None => more.push_str(&lifecycle::expires(&bucket, &card)),
+            None => more.push_str(&(lifecycle::expires(&bucket, &card) + &replication::status(&mut c.files, &bucket, &card))),
             Some(_) if card.order == 0 => line(&mut more, "x-amz-version-id", card.version_id()),
             Some(_) => {}
         }

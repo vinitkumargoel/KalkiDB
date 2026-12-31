@@ -17,16 +17,18 @@ const bjDid = j => Number(j.done) + Number(j.passed) + Number(j.failed);
 const bjShare = j => j.files == null ? 0 : Number(j.files) ? 100 * bjDid(j) / Number(j.files) : 100;
 /** How far it is, as a line of numbers. */
 const bjFar = j => j.files == null ? bjOver(j) ? "" : "Looking for the files" : `${num(bjDid(j))} of ${many(j.files, "file")}`;
+/** May this user change files somewhere? (The server asks again, for each file.) */
+const bjMay = () => !!F.buckets?.some(b => (b.may || []).some(m => m === "upload" || m === "delete"));
 function jobsPage() {
   if (BJ.wrong) return alert(esc(BJ.wrong));
-  return !BJ.all ? "" : !BJ.all.length ? empty("clock", "No jobs yet", "A job copies or deletes many files on the server, and goes on when you close this page.", F.writes ? btn("bjnew", "New job", "main") : "") : `<div id="bjlist">${bjTable()}</div><p class="help">Jobs that have ended stay in this list for 90 days.</p>`;
+  return !BJ.all ? "" : !BJ.all.length ? empty("clock", "No jobs yet", "A job copies or deletes many files on the server, and goes on when you close this page.", bjMay() ? btn("bjnew", "New job", "main") : "") : `<div id="bjlist">${bjTable()}</div><p class="help">Jobs that have ended stay in this list for 90 days.</p>`;
 }
 const bjTable = () => table(["Job", "State", "Progress", ">Size", "Started"], BJ.all.map(j => `<tr data-act="bjjob" data-arg="${esc(j.id)}" class="${BJ.open === j.id && !side.hidden ? "on" : ""}"><td class="bk-two bj-what">${bkOpener(bjTitle(j))}<span class="help">${bjText(j.kind === "copy" ? `Copy from ${bjFrom(j)}` : `Delete in ${bjFrom(j)}`)}</span></td><td class="nowrap">${bjState(j)}</td><td class="wide bj-far"><span>${bjFar(j)}</span>${bjOver(j) ? "" : meter(0).replace('data-width="0"', `data-width="${bjShare(j)}"`)}</td><td class="n">${size(j.bytes)}</td><td class="nowrap">${since(j.at)}</td></tr>`), "", "bk-tall");
 const jobsTick = n => BJ.all?.some(j => !bjOver(j)) ? n % 2 ? [] : [loadJobs(), ...BJ.open && !side.hidden ? [bjSee()] : []] : n % 10 ? [] : [loadJobs()];
 function jobsShow() { if (!$("#bjlist") !== !BJ.all?.length) return draw(); put("bjlist", bjTable()) }
 
 // ---- one job ----
-const bjPart = ({ job: j, failures }) => `<div class="row">${bjOver(j) ? F.writes ? btn("bjforget", "Remove from the list", "", j.id) : "" : F.writes ? btn("bjstop", "Stop", "danger", j.id) : ""}</div>${j.why ? alert(bjText(j.why), j.state === "failed" ? "bad" : "info") : ""}
+const bjPart = ({ job: j, failures }) => `<div class="row">${bjOver(j) ? bjMay() ? btn("bjforget", "Remove from the list", "", j.id) : "" : bjMay() ? btn("bjstop", "Stop", "danger", j.id) : ""}</div>${j.why ? alert(bjText(j.why), j.state === "failed" ? "bad" : "info") : ""}
 ${j.files == null || bjOver(j) ? "" : `<div class="bj-far"><span>${bjFar(j)}</span>${meter(bjShare(j))}</div>`}
 ${facts([["State", bjState(j)], j.kind === "copy" ? ["Copies from", bjText(bjFrom(j))] : ["Deletes in", bjText(bjFrom(j))], j.kind === "copy" && ["To", bjText(bjTo(j))], j.list && ["Only the files in", bjText(`${j.list.bucket}/${j.list.key}`)], j.tags?.length && ["Only with tags", j.tags.map(([k, v]) => `${bjText(k)}=${bjText(v)}`).join(", ")], (j.over != null || j.under != null) && ["Only files", bsSized(j)], j.days != null && ["Only files stored", `${many(Number(j.days), "day")} ago or earlier`], j.kind === "copy" && ["Files that are there", j.replace ? "Are replaced" : "Stay"],
   [j.kind === "copy" ? "Copied" : "Deleted", `${many(j.done, "file")}, ${size(j.bytes)}`], ["Nothing to do", Number(j.passed) ? `${many(j.passed, "file")}<br><span class="help">${j.kind === "copy" ? "They were there already, or gone from the source." : "They were gone already, or changed since."}</span>` : "None"], ["Failed", Number(j.failed) ? many(j.failed, "file") : "None"], ["Started", `${stamp(j.at)}${j.by ? ` by ${bjText(j.by)}` : ""}`], j.ended && ["Ended", stamp(j.ended)]])}

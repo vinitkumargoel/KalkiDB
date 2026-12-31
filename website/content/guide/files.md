@@ -50,6 +50,8 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 | `write` | also store, replace, copy, rename, tag and delete them |
 | `manage` | also make and delete the bucket, change its settings, and delete older versions for good |
 
+For one folder, single actions or conditions, use [finer access rights](security.md#limit-a-key-to-a-folder).
+
 A key can end on a day (`expires`) and be limited to addresses (`from: ["10.0.0.0/8"]`). In a container, add `--s3 0.0.0.0:31017` to the server's options and publish the port, for example with `-p 127.0.0.1:31017:31017`.
 
 A phone or a build job shouldn't hold a secret that lasts. Your server can trade its key for one that ends after minutes, with `AssumeRole` of Amazon's libraries, or you make one on the dashboard's page **Buckets**, tab **Keys**, under **Temporary keys**. It never does more than the key or user that it comes from.
@@ -139,6 +141,17 @@ rclone ls kalkidb:photos
 
 This also moves files from another S3: give rclone both, and `rclone sync old:photos kalkidb:photos`. `sync` deletes from the target what the source doesn't have.
 
+## Use SFTP, FileZilla and scp
+
+Start the server with `--sftp 33017` as well, and programs for SFTP reach the same buckets with the same keys. The id is the user name, and the secret the password:
+
+```bash
+sftp -P 33017 KEY_ID@localhost
+scp -P 33017 photo.jpg KEY_ID@localhost:/photos/
+```
+
+In FileZilla or WinSCP, choose the protocol SFTP and fill in the host, the port, the id and the secret. The folders on top are your buckets. A key can do no more here than over S3, and there is no shell. A file appears once it has arrived as a whole.
+
 ## Share a file with a presigned link
 
 A presigned link lets whoever has it get or store one file, without an access key, until it ends. Your server makes it, with the `s3` client from above:
@@ -217,9 +230,9 @@ db.adminCommand({ filesStatus: 1 })
 
 ## What works with S3's protocol, and what doesn't
 
-Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
+Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites, events and copies on other servers.
 
-**Not there:** access lists beyond `private`, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
+**Not there:** access lists beyond `private`, replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 
 A request to change something the server can't do is refused with the code `NotImplemented`, and nothing is changed. [Every S3 action by name, and the limits](s3-compatibility.md)
 
@@ -253,7 +266,7 @@ For addresses such as `photos.files.example.com`, start with `--s3Domain files.e
 - **Your files must survive the loss of a building or an account.** Amazon S3 keeps them in several data centres. Here they are on one disk, or on those of your replica set, and a backup elsewhere is up to you.
 - **They don't fit on one machine.** Files can't be spread over several here.
 - **Many people far away download them.** A service with a network of its own, or a cache in front of this server, is faster.
-- **You need** policies for many different users, or another part that is missing above.
+- **You need** another part that is missing above.
 
 The protocol is the same, so moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.
 

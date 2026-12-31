@@ -9,6 +9,7 @@ use super::visitors::unsigned;
 use crate::base::clock::{civil, now_ms};
 use crate::base::hash::hex;
 use crate::commands::cmd::Server;
+use crate::doors::files::copies::REPLICA;
 use crate::doors::web_server::{Method, Request};
 use crate::types::date::DAY;
 use aws_lc_rs::{constant_time, digest, hmac};
@@ -208,7 +209,7 @@ fn signed_as(c: &Claim, secret: &str, r: &Request, q: &Query, said: &str) -> Res
     }
     // else whoever is in between could add one. The first two are in the signed text anyway, and the last is added by a proxy of Amazon's
     let free = ["x-amz-date", "x-amz-content-sha256", "x-amz-cf-id"];
-    if let Some((h, _)) = r.headers.iter().find(|(h, _)| h.starts_with("x-amz-") && !has(h) && (c.holds.is_some() && h == "x-amz-date" || !free.contains(&&h[..]))) {
+    if let Some((h, _)) = r.headers.iter().find(|(h, _)| (h.starts_with("x-amz-") || h == REPLICA) && !has(h) && (c.holds.is_some() && h == "x-amz-date" || !free.contains(&&h[..]))) {
         return Err(denied(format!("The signature has to cover the header {h}.")));
     }
     let made = made(secret, &c.scope);

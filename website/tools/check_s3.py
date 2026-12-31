@@ -111,8 +111,13 @@ with Server() as s:
     does("GetBucketPolicy", **B)
     expect(does("GetBucketPolicyStatus", **B)["PolicyStatus"]["IsPublic"], "GetBucketPolicyStatus", "not public")
     does("DeleteBucketPolicy", **B)
-    for more in [{"Effect": "Deny"}, {"Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}}, {"Principal": {"AWS": "arn:aws:iam::1:root"}}, {"Action": "s3:PutObject"}]:
+    does("PutBucketPolicy", **B, Policy=policy(Effect="Deny", Condition={"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}))
+    does("DeleteBucketPolicy", **B)
+    for more in [{"Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}}, {"Action": "s3:PutObject"}]:
         refuses("PutBucketPolicy", **B, Policy=policy(**more))
+    for more in [{"NotPrincipal": "*"}, {"Principal": {"AWS": "arn:aws:iam::123456789012:root"}}]:
+        got = code_of(lambda: s3.put_bucket_policy(**B, Policy=policy(**more)))
+        expect(got in ("MalformedPolicy", "NotImplemented"), "PutBucketPolicy should be refused", got)
 
     does("PutBucketWebsite", **B, WebsiteConfiguration={"IndexDocument": {"Suffix": "index.html"}, "ErrorDocument": {"Key": "404.html"}})
     does("GetBucketWebsite", **B)

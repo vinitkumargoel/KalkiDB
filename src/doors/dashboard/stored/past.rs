@@ -1,8 +1,10 @@
 //! Files as they were: older versions, and files that were deleted, in buckets that keep them (doors/files/versions.rs).
+use super::who::May;
 use super::{PAGE, shown};
 use crate::base::err::*;
 use crate::doors::files::locks::Mode;
 use crate::doors::files::{Card, Files, Version};
+use crate::doors::s3::allow::Act;
 use crate::types::bson::*;
 use std::time::{Duration, Instant};
 
@@ -39,13 +41,13 @@ fn put_all(o: &mut Vec<u8>, all: &[Version]) {
     };
     o.raw(ARRAY, b"files", &V::array(all.iter().map(|v| V::own(DOC, one(v)))).b);
 }
-/// `opens`: he may also end locks that aren't firm, and holds.
-pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], opens: bool, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+pub(super) fn manage(files: &mut Files, may: &May, what: &str, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (bucket, key, version) = (text("bucket"), text("key"), text("version"));
     match what {
         // of one file, the newest first
         "versions" => {
+            may.need_list(Act::ListBucketVersions, bucket, key)?;
             let l = files.versions(bucket, key, after(body), PAGE)?;
             let (all, others): (Vec<_>, Vec<_>) = l.all.into_iter().partition(|v| v.card.key == key);
             put_all(o, &all);
@@ -54,8 +56,13 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], opens: bool, 
             }
             Ok(())
         }
-        "deleted" => deleted(files, bucket, text("prefix"), after(body), o),
+        "deleted" => {
+            may.need_list(Act::ListBucketVersions, bucket, text("prefix"))?;
+            deleted(files, bucket, text("prefix"), after(body), o)
+        }
         "undelete" => {
+            // (it takes away what says that the file is deleted, which is a version too)
+            keys.iter().try_for_each(|k| may.need(Act::DeleteObjectVersion, bucket, k))?;
             let mut n = 0;
             for k in keys {
                 n += undelete(files, bucket, k)? as i32;
@@ -63,38 +70,46 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], opens: bool, 
             o.i32("n", n);
             Ok(())
         }
-        "bringBack" => files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(())),
-        "lock" | "hold" => lock(files, what == "hold", opens, body),
-        _ => files.remove_version_past(bucket, key, version, &|_| true, passes(opens, body)?)?.map_or_else(gone, |_| Ok(())),
+        "bringBack" => {
+            may.need(Act::GetObjectVersion, bucket, key)?;
+            may.need(Act::PutObject, bucket, key)?;
+            files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(()))
+        }
+        "lock" | "hold" => lock(files, may, what == "hold", body),
+        _ => {
+            may.need(Act::DeleteObjectVersion, bucket, key)?;
+            files.remove_version_past(bucket, key, version, &|_| true, passes(may, body)?)?.map_or_else(gone, |_| Ok(()))
+        }
     }
 }
 /// Does the page want to pass by a lock that isn't firm (`body.past`)? An error: this user may not.
-fn passes(opens: bool, body: &[u8]) -> Res<bool> {
+fn passes(may: &May, body: &[u8]) -> Res<bool> {
     let past = opt_bool(body, "past", false);
-    if past && !opens { may_not() } else { Ok(past) }
+    if past && !may.beyond(Act::BypassGovernanceRetention, opt_str(body, "bucket").unwrap_or(""), opt_str(body, "key").unwrap_or("")) { may_not() } else { Ok(past) }
 }
 fn may_not<T>() -> Res<T> {
     err(UNAUTHORIZED, "Your user may not end the lock of a file, nor hold it.")
 }
 /// Locks a version until `body.until` in the way of `body.mode`, or without these ends its lock. `hold`: holds it, or lets it go.
-fn lock(files: &mut Files, hold: bool, opens: bool, body: &[u8]) -> Res<()> {
+fn lock(files: &mut Files, may: &May, hold: bool, body: &[u8]) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (bucket, key, version) = (text("bucket"), text("key"), text("version"));
     // (the page always says which version it means: the file may be another one by now)
     let version = Some(version);
     let done: Option<Card> = if hold {
         // (it takes the same right to place one, as at the S3 door)
-        if !opens {
+        if !may.beyond(Act::PutObjectLegalHold, bucket, key) {
             return may_not();
         }
         files.hold_version(bucket, key, version, opt_bool(body, "held", true))?
     } else {
+        may.need(Act::PutObjectRetention, bucket, key)?;
         let to = match (get(body, b"until").filter(|e| !e.is_nullish()), Mode::named(text("mode"))) {
             (None, _) => None,
             (Some(t), Some(mode)) if t.t == DATE => Some((mode, t.millis())),
             _ => return bad("Until when it is to be locked can't be read."),
         };
-        files.lock_until(bucket, key, version, to, passes(opens, body)?)?
+        files.lock_until(bucket, key, version, to, passes(may, body)?)?
     };
     done.map_or_else(gone, |_| Ok(()))
 }

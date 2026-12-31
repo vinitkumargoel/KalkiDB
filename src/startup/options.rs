@@ -46,6 +46,10 @@ The server:
                      The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
   --s3 <address:port>         let programs store files with S3's protocol (default: off); needs --auth.
                      The dashboard's page Buckets and the command manageS3Keys make their keys (docs/files.md)
+  --sftp <address:port>       let programs such as FileZilla, WinSCP, scp and rclone use the same files over SFTP (default: off); needs
+                     --auth. They sign in with a key for files, or as a user (docs/sftp.md)
+  --metrics <address:port>    let Prometheus read the server's numbers at /metrics, and load balancers ask at /health whether it can be
+                     used (default: off). With --auth, /metrics asks for a user with the role clusterMonitor (docs/metrics.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
@@ -54,6 +58,7 @@ The server:
                      Kafka, Redis, PostgreSQL and RabbitMQ, or change files as they are read,
                      or take old ones as cheaper storage, as 127.0.0.1,10.0.0.0/8;
                      without this only public ones may (docs/files.md, docs/event-targets.md)
+  --bucketCopiesTo <addresses>  the same for servers that get a live copy of a bucket (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
@@ -156,12 +161,16 @@ pub struct Options {
     pub mcp: Option<String>,
     pub http: Option<String>,
     pub s3: Option<String>,
+    pub sftp: Option<String>,
+    /// Where Prometheus reads the numbers.
+    pub metrics: Option<String>,
     /// The web servers in front of --s3 that are believed.
     pub s3_proxies: Option<Proxies>,
     /// Where buckets are in the name of the host.
     pub s3_domains: Option<Domains>,
     /// Where events of files may go beside public addresses.
     pub events_to: Option<Proxies>,
+    pub copies_to: Option<Proxies>,
     /// The log gets a line for each request there.
     pub s3_log: bool,
     /// What --http lets in, and the web servers in front of it that are believed.
@@ -209,9 +218,12 @@ impl Options {
             mcp: None,
             http: None,
             s3: None,
+            sftp: None,
+            metrics: None,
             s3_proxies: None,
             s3_domains: None,
             events_to: None,
+            copies_to: None,
             s3_log: false,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
@@ -316,10 +328,13 @@ impl Options {
             "--mcp" => self.mcp = Some(val()),
             "--http" => self.http = Some(val()),
             "--s3" => self.s3 = Some(val()),
+            "--sftp" => self.sftp = Some(val()),
+            "--metrics" => self.metrics = Some(val()),
             "--s3Log" => self.s3_log = true,
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
             "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
+            "--bucketCopiesTo" => self.copies_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--bucketCopiesTo: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
             "--agentHistory" => self.agent_history = Some(number(&val(), |n| (0..=36_500).contains(n), "--agentHistory needs a number of days from 0 to 36500")),
             "--shardsvr" => self.be(Part::Shard),
@@ -421,6 +436,12 @@ impl Options {
         }
         if self.s3.is_some() && in_cluster {
             quit("--s3 can't be used with --shardsvr, --configsvr or --configdb yet");
+        }
+        if self.sftp.is_some() && !self.auth {
+            quit("--sftp needs --auth: without a sign-in, anyone who reaches the port may do everything");
+        }
+        if self.sftp.is_some() && in_cluster {
+            quit("--sftp can't be used with --shardsvr, --configsvr or --configdb yet");
         }
         if self.http.is_none() && self.given.contains("--httpProxy") {
             quit("--httpProxy goes with --http");

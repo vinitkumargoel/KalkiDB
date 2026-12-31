@@ -89,6 +89,7 @@ kalkidb --auth --bind_ip 0.0.0.0
 | --- | --- | --- |
 | 27017 | the database | your applications |
 | 31017 | file storage, if you give `--s3 0.0.0.0:31017` | your applications, or whoever downloads files |
+| 33017 | the same files over SFTP, if you give `--sftp 0.0.0.0:33017` | your applications, or whoever sends files |
 | 30017 | the HTTP API, if you give `--http 0.0.0.0:30017` | your applications |
 | 29017 | AI agents, if you give `--mcp 0.0.0.0:29017` | the machines that run your agents |
 | 28017 | the dashboard | nobody. Use a tunnel: `ssh -L 28017:localhost:28017 <server>` |
@@ -145,6 +146,23 @@ db.adminCommand({ manageS3Keys: "list" })
 ```
 
 The first prints the `id` and the `secret`, this once. The second never shows a secret. If one has leaked, `db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })` gives the key a new secret and ends the old one at once.
+
+### Limit a key to a folder
+
+`folder` and `can` say where a key works and what it may do there: any of `read`, `upload` and `delete`.
+
+```js title="shell auth"
+db.adminCommand({ manageS3Keys: "create", label: "scanner", access: [{ bucket: "photos", folder: "scans/", can: ["read", "upload"] }] })
+```
+
+For conditions, or to refuse something, make a policy in the form of S3's. A refusal (`Deny`) always wins over a permission. This one refuses every deletion, and gives that to a group:
+
+```js title="shell auth"
+db.adminCommand({ manageS3Access: "setPolicy", name: "never-delete", policy: { Version: "2012-10-17", Statement: [{ Effect: "Deny", Action: "s3:Delete*", Resource: "*" }] } })
+db.adminCommand({ manageS3Access: "setGroup", name: "photo-team", access: [{ bucket: "photos", level: "write" }], policies: ["never-delete"] })
+```
+
+Put a key into the group with `groups: ["photo-team"]`, or a database user with `manageS3Access: "setUser"`. The server refuses to save a policy with anything in it that it doesn't understand. The [dashboard](dashboard.md) has all of this under Buckets, in the tab Access, with a check of who may do what.
 
 ## Replica sets and clusters
 

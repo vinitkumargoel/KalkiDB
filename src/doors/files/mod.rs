@@ -5,6 +5,7 @@
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
 //! leaves behind is a blob that no card names, which tend.rs finds. A bucket may keep the files that are replaced and deleted: versions.rs.
 mod card;
+pub mod copies;
 mod duplicate;
 mod describe;
 pub mod events;
@@ -44,7 +45,7 @@ use crate::base::err::*;
 use crate::base::hash::Md5;
 use crate::commands::auth;
 use crate::commands::cmd::{Server, Session};
-use crate::doors::run;
+use crate::doors::{run, s3};
 use crate::replication::files as others;
 use crate::storage::blobs::{Blobs, Id};
 use crate::types::bson::*;
@@ -60,6 +61,8 @@ pub const OBJECTS: &str = "objects";
 pub const BUCKETS: &str = "buckets";
 /// What other programs have yet to be told (events.rs).
 pub const TELLS: &str = "tells";
+/// What other servers have yet to get (copies.rs).
+pub const COPIES: &str = "copies";
 /// Uploads in parts that have not ended, and their parts.
 pub const UPLOADS: &str = "uploads";
 pub const PARTS: &str = "parts";
@@ -93,10 +96,12 @@ pub struct Files {
     /// It is not for one request, and none is noted there.
     lasts: bool,
     still: Option<Still>,
+    /// What it changes comes from another server that keeps a copy here, and doesn't go on from here (copies.rs).
+    pub replica: bool,
 }
 impl Files {
     pub fn new(srv: &Arc<Server>) -> Files {
-        Files { srv: srv.clone(), sess: own(srv), unclear: false, made: None, room: None, free: None, seen: vec![], lasts: false, still: None }
+        Files { srv: srv.clone(), sess: own(srv), unclear: false, made: None, room: None, free: None, seen: vec![], lasts: false, still: None, replica: false }
     }
     pub fn blobs(&self) -> &Arc<Blobs> {
         &self.srv.db.blobs
@@ -182,6 +187,8 @@ impl Files {
         if self.bucket(name)?.is_some() {
             return Ok(false);
         }
+        // (one that was deleted in another way than here has left it)
+        s3::forget_policy(&self.srv, name)?;
         let new = doc(|o| {
             o.str("_id", name);
             o.raw(OID, b"id", &new_oid());

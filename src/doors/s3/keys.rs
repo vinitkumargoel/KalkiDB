@@ -62,8 +62,8 @@ impl S3Key {
     /// None: an ordinary user.
     fn of(cat: &Catalog, u: &User) -> Option<S3Key> {
         // (some of them are no keys: they keep what events are signed with and where they go, the settings of alerts,
-        // policies and groups, the secret of temporary keys, and those of cheaper storage)
-        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER, temp::KEEPER, files::tiers::KEEPER].contains(&&u.name[..]))?;
+        // policies and groups, the secret of temporary keys, those of cheaper storage, and the keys of other servers that get copies)
+        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER, temp::KEEPER, files::tiers::KEEPER].contains(&&u.name[..]) && !files::copies::is_keeper(&u.name))?;
         let key = Key::of(&KIND, u, d)?;
         let (places, policies, groups) = (places(d).unwrap_or_default(), people::words(d, "policies"), people::words(d, "groups"));
         let rights = people::rights(cat, &key.id, &places, &policies, &groups);
@@ -72,6 +72,10 @@ impl S3Key {
     /// One that is kept nowhere but in its token.
     pub(super) fn temporary(id: &str, secret: String, key: Key, rights: Rights, temp: Temp) -> S3Key {
         S3Key { secret, key, rights, temp: Some(temp), ..S3Key::empty(id.into(), "") }
+    }
+    /// Is there a key with this id, whether or not it may come in?
+    pub fn is_there(cat: &Catalog, id: &str) -> bool {
+        KIND.user(cat, id).is_ok_and(|u| S3Key::of(cat, u).is_some())
     }
     fn new(by: &str) -> S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));

@@ -78,6 +78,10 @@ impl Request {
     pub fn bearer(&self) -> Option<&str> {
         self.auth.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("bearer")).map(|(_, k)| k.trim())
     }
+    /// The name and the password that it shows, as they were sent: in base64, with a colon between them.
+    pub fn basic(&self) -> Option<&str> {
+        self.auth.split_once(' ').filter(|(k, _)| k.eq_ignore_ascii_case("basic")).map(|(_, k)| k.trim())
+    }
     /// The first header with this name, which is in small letters. For a service that takes files.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|h| h.0 == name).map(|h| &h.1[..])

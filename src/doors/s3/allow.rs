@@ -33,7 +33,10 @@ const UPLOAD: Can = 2;
 const DELETE: Can = 4;
 const MANAGE: Can = 8;
 const WRITE: Can = READ | UPLOAD | DELETE;
-const EVERYTHING: Can = WRITE | MANAGE;
+/// How a bucket is set, for whom it is open, what goes when, and whose pages may use it: that is for whoever sets it, and for people who read
+/// the database where all of this is.
+const LOOK: Can = 16;
+const EVERYTHING: Can = WRITE | MANAGE | LOOK;
 
 macro_rules! acts {
     ($($name:ident $word:literal $kind:ident $can:ident,)*) => {
@@ -76,6 +79,8 @@ acts! {
     PutObjectRetention "s3:PutObjectRetention" File UPLOAD,
     AbortMultipartUpload "s3:AbortMultipartUpload" File UPLOAD,
     DeleteObject "s3:DeleteObject" File DELETE,
+    // (whoever says that a change is itself a copy: it is not copied on)
+    ReplicateObject "s3:ReplicateObject" File DELETE,
     // (what these take away is gone for good, so whoever only stores files can't do that)
     DeleteObjectVersion "s3:DeleteObjectVersion" File MANAGE,
     PutObjectLegalHold "s3:PutObjectLegalHold" File MANAGE,
@@ -95,14 +100,13 @@ acts! {
     GetAccelerateConfiguration "s3:GetAccelerateConfiguration" Bucket READ,
     GetBucketRequestPayment "s3:GetBucketRequestPayment" Bucket READ,
     GetBucketOwnershipControls "s3:GetBucketOwnershipControls" Bucket READ,
-    // (what these say is for whoever sets them: for whom the bucket is open, what goes when, and whose pages may use it)
-    GetBucketPolicy "s3:GetBucketPolicy" Bucket MANAGE,
-    GetBucketPolicyStatus "s3:GetBucketPolicyStatus" Bucket MANAGE,
-    GetBucketPublicAccessBlock "s3:GetBucketPublicAccessBlock" Bucket MANAGE,
-    GetBucketWebsite "s3:GetBucketWebsite" Bucket MANAGE,
-    GetBucketCORS "s3:GetBucketCORS" Bucket MANAGE,
-    GetLifecycleConfiguration "s3:GetLifecycleConfiguration" Bucket MANAGE,
-    GetBucketTagging "s3:GetBucketTagging" Bucket MANAGE,
+    GetBucketPolicy "s3:GetBucketPolicy" Bucket LOOK,
+    GetBucketPolicyStatus "s3:GetBucketPolicyStatus" Bucket LOOK,
+    GetBucketPublicAccessBlock "s3:GetBucketPublicAccessBlock" Bucket LOOK,
+    GetBucketWebsite "s3:GetBucketWebsite" Bucket LOOK,
+    GetBucketCORS "s3:GetBucketCORS" Bucket LOOK,
+    GetLifecycleConfiguration "s3:GetLifecycleConfiguration" Bucket LOOK,
+    GetBucketTagging "s3:GetBucketTagging" Bucket LOOK,
     CreateBucket "s3:CreateBucket" Bucket MANAGE,
     DeleteBucket "s3:DeleteBucket" Bucket MANAGE,
     PutBucketVersioning "s3:PutBucketVersioning" Bucket MANAGE,
@@ -134,8 +138,7 @@ impl Act {
         1 << self as u32
     }
     pub fn changes(self) -> bool {
-        // (some that only look need the right to manage)
-        self.can() & (UPLOAD | DELETE) != 0 || self.can() & MANAGE != 0 && !self.name().starts_with("s3:Get")
+        self.can() & (UPLOAD | DELETE | MANAGE) != 0
     }
     /// The one for a version of a file by its id.
     pub fn of_version(self) -> Act {
@@ -239,7 +242,9 @@ impl Facts {
             _ if c.r.header("authorization").is_some() => "REST-HEADER",
             _ => "REST-QUERY-STRING",
         };
-        f = f.with("s3:authtype", how);
+        if !c.signed.key.id.is_empty() {
+            f = f.with("s3:authtype", how);
+        }
         for (name, word) in [("s3:delimiter", "delimiter"), ("s3:max-keys", "max-keys"), ("s3:versionid", "versionId")] {
             if let Some(v) = c.q.get(word) {
                 f = f.with(name, v);
@@ -374,10 +379,14 @@ pub fn need(act: Act, bucket: &str, key: &str) -> Need {
 pub struct Rights {
     /// For ${aws:username}: the id of a key, or the name of a user.
     pub name: String,
+    /// The same as a Principal in the policy of a bucket has it: a user of another database than admin has that before the name.
+    pub principal: String,
     pub places: Vec<Place>,
     pub policies: Vec<Arc<Policy>>,
     /// All of these have to allow it as well. They give nothing.
     pub within: Vec<Arc<Policy>>,
+    /// What the policies of buckets say for this one. Each counts in its own bucket only.
+    pub buckets: Vec<(String, Arc<Policy>)>,
     /// A policy or a group that should count can't be read. It may be one that denies something, so nothing is allowed.
     pub broken: bool,
 }
@@ -388,7 +397,10 @@ impl Rights {
             return self.allows(Act::GetBucketLocation, bucket, "", facts) || self.allows(Act::ListBucket, bucket, "", facts);
         }
         let says = |p: &Arc<Policy>| p.verdict(act, bucket, key, &self.name, facts);
-        let said: Vec<Verdict> = self.policies.iter().map(says).collect();
+        let mut said: Vec<Verdict> = self.policies.iter().map(says).collect();
+        // (whoever may set the policy of a bucket can always take it away again: it could shut out everyone for good)
+        let sets = matches!(act, Act::GetBucketPolicy | Act::PutBucketPolicy | Act::DeleteBucketPolicy);
+        said.extend(self.of_bucket(bucket).map(says).filter(|v| !(sets && *v == Verdict::Denied)));
         // (whoever asks for all buckets gets those that he may see, so nobody has to allow that)
         let granted = act.kind() == Kind::All || said.contains(&Verdict::Allowed) || self.places.iter().any(|p| p.allows(act, bucket, key, facts));
         let within = self.within.iter().map(says).all(|v| v == Verdict::Allowed || act.kind() == Kind::All && v == Verdict::Nothing);
@@ -398,28 +410,36 @@ impl Rights {
     /// to his own, and buckets with something for him. It opens nothing, so each step still has to be asked for.
     pub fn reaches(&self, bucket: &str, begin: &str, facts: &Facts) -> bool {
         let list = facts.clone().list(begin);
-        let denied = || self.policies.iter().chain(&self.within).any(|p| p.verdict(Act::ListBucket, bucket, "", &self.name, &list) == Verdict::Denied);
+        let denied = || self.policies.iter().chain(&self.within).chain(self.of_bucket(bucket)).any(|p| p.verdict(Act::ListBucket, bucket, "", &self.name, &list) == Verdict::Denied);
         let may = |p: &Arc<Policy>| {
             let any = |a: &Act| a.kind() == Kind::File && p.may_allow(*a, bucket, begin, &self.name);
             Act::ALL.iter().any(any) || p.verdict(Act::ListBucket, bucket, "", &self.name, &list) == Verdict::Allowed
         };
-        !self.broken && (self.places.iter().any(|p| p.reaches(bucket, begin)) || self.policies.iter().any(may)) && self.within.iter().all(may) && !denied()
+        !self.broken && (self.places.iter().any(|p| p.reaches(bucket, begin)) || self.policies.iter().chain(self.of_bucket(bucket)).any(may)) && self.within.iter().all(may) && !denied()
     }
-    /// Could this be allowed for some file of the bucket?
-    pub fn might(&self, act: Act, bucket: &str) -> bool {
-        let place = |p: &Place| p.bucket.as_deref().is_none_or(|b| b == bucket) && act.can() & !p.can == 0;
-        let policy = |p: &Arc<Policy>| p.may_allow(act, bucket, "", &self.name);
-        !self.broken && (self.places.iter().any(place) || self.policies.iter().any(policy)) && self.within.iter().all(policy)
+    /// Could this be allowed for some file of the bucket whose name begins so?
+    pub fn might(&self, act: Act, bucket: &str, begin: &str) -> bool {
+        let place = |p: &Place| p.reaches(bucket, begin) && act.can() & !p.can == 0;
+        let policy = |p: &Arc<Policy>| p.may_allow(act, bucket, begin, &self.name);
+        !self.broken && (self.places.iter().any(place) || self.policies.iter().chain(self.of_bucket(bucket)).any(policy)) && self.within.iter().all(policy)
+    }
+    /// What the policy of this bucket says for this one.
+    fn of_bucket<'a>(&'a self, bucket: &'a str) -> impl Iterator<Item = &'a Arc<Policy>> {
+        self.buckets.iter().filter(move |b| b.0 == bucket).map(|b| &b.1)
+    }
+    /// Does the policy of the bucket refuse this to everyone, also to those without a key?
+    pub fn is_refused(&self, act: Act, bucket: &str, key: &str, facts: &Facts) -> bool {
+        self.broken || self.of_bucket(bucket).any(|p| p.verdict(act, bucket, key, &self.name, facts) == Verdict::Denied)
     }
     pub fn has(&self, n: &Need, facts: &Facts) -> bool {
         match &n.key {
             Some(k) => self.allows(n.act, &n.bucket, k, facts),
-            None => self.might(n.act, &n.bucket),
+            None => self.might(n.act, &n.bucket, ""),
         }
     }
     /// Can anything be changed with these?
     pub fn changes(&self) -> bool {
-        self.places.iter().any(|p| p.can & !READ != 0) || self.policies.iter().any(|p| p.changes())
+        self.places.iter().any(|p| p.can & !(READ | LOOK) != 0) || self.policies.iter().any(|p| p.changes())
     }
     /// What the roles of a database user allow: whoever may read the database of the files sees all of them, and whoever may write there
     /// changes them. (dashboard/stored.rs has asked for these rights since there are files.)
@@ -428,7 +448,7 @@ impl Rights {
         let can = match () {
             _ if !all("find") => return vec![],
             _ if ["insert", "update", "remove"].iter().all(|a| all(a)) => EVERYTHING,
-            _ => READ,
+            _ => READ | LOOK,
         };
         vec![Place { bucket: None, folder: String::new(), can }]
     }
@@ -488,10 +508,15 @@ mod tests {
         let f = |p: &str| Facts::default().list(p);
         assert!(r.allows(Act::GetObject, "a", "in/x", &f("")) && r.allows(Act::PutObject, "a", "in/x", &f("")) && !r.allows(Act::DeleteObject, "a", "in/x", &f("")));
         assert!(!r.allows(Act::GetObject, "a", "inn", &f("")) && !r.allows(Act::GetObject, "a", "x", &f("in/")));
-        assert!(r.allows(Act::ListBucket, "a", "", &f("in/")) && r.allows(Act::ListBucketVersions, "a", "", &f("in/b")) && !r.allows(Act::ListBucket, "a", "", &f("")) && !r.allows(Act::ListBucket, "a", "", &Facts::default()));
+        assert!(
+            r.allows(Act::ListBucket, "a", "", &f("in/"))
+                && r.allows(Act::ListBucketVersions, "a", "", &f("in/b"))
+                && !r.allows(Act::ListBucket, "a", "", &f(""))
+                && !r.allows(Act::ListBucket, "a", "", &Facts::default())
+        );
         assert!(r.allows(Act::HeadBucket, "a", "", &f("")) && !r.allows(Act::GetBucketAcl, "a", "", &f("")) && !r.allows(Act::GetBucketPolicy, "a", "", &f("in/")));
         assert!(r.reaches("a", "", &f("")) && r.reaches("a", "in/", &f("")) && r.reaches("a", "in/deep/", &f("")) && !r.reaches("a", "out/", &f("")) && !r.reaches("b", "", &f("")));
-        assert!(r.might(Act::PutObject, "a") && !r.might(Act::DeleteObject, "a"));
+        assert!(r.might(Act::PutObject, "a", "") && !r.might(Act::DeleteObject, "a", ""));
     }
     #[test]
     fn a_refusal_wins() {
@@ -505,8 +530,19 @@ mod tests {
         let only = Arc::new(Policy::read(r#"{"Statement":{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::a/*"}}"#).unwrap());
         let less = Rights { within: vec![only.clone()], ..r };
         assert!(less.allows(Act::GetObject, "a", "x", &f) && !less.allows(Act::PutObject, "a", "x", &f) && !less.allows(Act::GetObject, "a", "secret/x", &f) && !less.allows(Act::GetObject, "b", "x", &f));
-        assert!(less.reaches("a", "", &f) && !less.reaches("b", "", &f) && less.might(Act::GetObject, "a") && !less.might(Act::DeleteObject, "a"));
+        assert!(less.reaches("a", "", &f) && !less.reaches("b", "", &f) && less.might(Act::GetObject, "a", "") && !less.might(Act::DeleteObject, "a", ""));
         assert!(!Rights { within: vec![only], ..Rights::default() }.allows(Act::GetObject, "a", "x", &f));
+    }
+    #[test]
+    fn the_policy_of_a_bucket() {
+        let f = Facts::default().list("");
+        let p =
+            |effect: &str, act: &str| Arc::new(Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"{effect}","Principal":"*","Action":"{act}","Resource":["arn:aws:s3:::a","arn:aws:s3:::a/*"]}}}}"#), "a").unwrap());
+        let given = Rights { buckets: vec![("a".into(), p("Allow", "s3:GetObject"))], ..Rights::default() };
+        assert!(given.allows(Act::GetObject, "a", "x", &f) && !given.allows(Act::GetObject, "b", "x", &f) && !given.allows(Act::PutObject, "a", "x", &f) && given.reaches("a", "", &f) && !given.reaches("b", "", &f));
+        let taken = Rights { buckets: vec![("a".into(), p("Deny", "s3:*"))], ..of(vec![place(None, "", EVERYTHING)], &[]) };
+        assert!(!taken.allows(Act::GetObject, "a", "x", &f) && taken.allows(Act::GetObject, "b", "x", &f) && !taken.reaches("a", "", &f) && taken.allows(Act::DeleteBucketPolicy, "a", "", &f));
+        assert!(taken.is_refused(Act::GetObject, "a", "x", &f) && !given.is_refused(Act::GetObject, "a", "x", &f));
     }
     #[test]
     fn mistakes_open_nothing() {

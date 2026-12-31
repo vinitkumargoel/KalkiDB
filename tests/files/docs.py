@@ -116,7 +116,7 @@ def start(text, s):
     running(text, lambda door, port: None)
 
 
-@check("js", 'manageS3Keys: "create"')
+@check("js", 'label: "photo upload"')
 def make_key(text, s):
     assert re.search(r"id: 'KALKI\w+', secret: '[^']+', ok: 1", " ".join(shell(text, s).split()))
 
@@ -126,6 +126,36 @@ def keys(text, s):
     id, secret = s.new_key()
     out = shell(text.replace("KALKI…", id), s)
     assert secret not in out and id not in [k["id"] for k in s.db.admin.command("manageS3Keys", "list")["keys"]]
+
+
+@check("js", 'label: "scanner"')
+def one_folder(text, s):
+    id, secret = re.search(r"id: '(KALKI\w+)', secret: '([^']+)'", " ".join(shell(text, s).split())).groups()
+    fresh(s, "a.jpg", "scans/a.jpg")
+    c = s.client(id, secret)
+    c.put_object(Bucket="photos", Key="scans/b.jpg", Body=CAT)
+    assert c.get_object(Bucket="photos", Key="scans/b.jpg")["Body"].read() == CAT
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+    refused(lambda: c.delete_object(Bucket="photos", Key="scans/b.jpg"), "AccessDenied")
+
+
+@check("js", 'manageS3Access: "setPolicy"')
+def own_folder(text, s):
+    fresh(s, "a.jpg")
+    id, secret = re.search(r"id: '(KALKI\w+)', secret: '([^']+)'", " ".join(shell(text, s).split())).groups()
+    c = s.client(id, secret)
+    c.put_object(Bucket="photos", Key=f"{id}/a.jpg", Body=CAT)
+    assert [o["Key"] for o in c.list_objects_v2(Bucket="photos", Prefix=f"{id}/")["Contents"]] == [f"{id}/a.jpg"]
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+
+
+@check("js", 'manageS3Access: "setUser"')
+def team(text, s):
+    s.db.admin.command("createUser", "ann", pwd="ann", roles=[])
+    out = shell(text, s)
+    assert "photo-team" in out and "ann" in out, out
+    may = lambda file, action: s.db.admin.command("manageS3Access", "check", user="ann", action=action, bucket="photos", file=file)["allowed"]
+    assert may("a.jpg", "s3:DeleteObject") and not may("a.jpg", "s3:DeleteObjectVersion")
 
 
 @check("python", "sts.assume_role(")
@@ -318,7 +348,20 @@ def by_tag(text, s):
     """See `tags`."""
 
 
-@check("bash", "put-bucket-policy", "aws")
+@check("bash", "user/KALKI…", "aws")
+def policy_for_some(text, s):
+    fresh(s, "a.jpg", "private/a.jpg")
+    id, secret = s.new_key([{"bucket": "elsewhere", "level": "read"}])
+    c = s.client(id, secret)
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+    bash(text.replace("KALKI…", id), s)
+    assert c.get_object(Bucket="photos", Key="a.jpg")["Body"].read() == CAT
+    for who in c, s.s3:
+        refused(lambda: who.get_object(Bucket="photos", Key="private/a.jpg"), "AccessDenied")
+    s.s3.delete_bucket_policy(Bucket="photos")
+
+
+@check("bash", "aws s3api delete-bucket-policy", "aws")
 def policy(text, s):
     fresh(s, "public/cat.jpg", "cat.jpg")
     begin, end = text.split("aws s3api delete-bucket-policy")
@@ -337,7 +380,7 @@ def website(text, s):
     for k in ["index.html", "404.html", "a/index.html"]:
         s.s3.put_object(Bucket="www", Key=k, Body=k.encode(), ContentType="text/html")
     bash(text, s)
-    bash(next(t for lang, t in BLOCKS if "put-bucket-policy" in t).split("aws s3api delete")[0].replace("photos/public", "www").replace("photos", "www"), s)
+    bash(next(t for lang, t in BLOCKS if "delete-bucket-policy" in t).split("aws s3api delete")[0].replace("photos/public", "www").replace("photos", "www"), s)
     at = f"http://127.0.0.1:{s.s3_port}/www/"
     assert get(at) == (200, b"index.html") and get(at + "a/") == (200, b"a/index.html") and get(at + "none") == (404, b"404.html")
 
@@ -441,6 +484,34 @@ def with_events(text, s):
     """See `events`."""
 
 
+@check("js", 'manageBucketCopies: "create"')
+def copies(text, s):
+    """All blocks about copies: to a second server here, in place of the one of the text."""
+    fresh(s, "x")
+    with Server() as far:
+        far.s3.create_bucket(Bucket="photos-copy")
+        for was, now in [("https://files.eu.example.com", f"http://127.0.0.1:{far.s3_port}"), ("KALKI…", far.key), ('"…"', f'"{far.secret}"')]:
+            assert was in text, was
+            text = text.replace(was, now)
+        id = re.search(r"\bid: '([^']+)'", shell(text, s))[1]
+        s.s3.put_object(Bucket="photos", Key="cat.jpg", Body=CAT)
+        until(lambda: s.s3.head_object(Bucket="photos", Key="cat.jpg")["ReplicationStatus"] == "COMPLETED", 20, "the copy")
+        assert far.s3.get_object(Bucket="photos-copy", Key="cat.jpg")["Body"].read() == CAT
+        s.s3.put_bucket_replication(Bucket="photos", ReplicationConfiguration={"Role": "", "Rules": [{"Status": "Enabled", "Prefix": "", "Destination": {"Bucket": "arn:aws:s3:::photos-copy"}}]})
+        lines = next(t for lang, t in BLOCKS if 'manageBucketCopies: "list"' in t).replace("4f0c…", id).splitlines()
+        for line, said in [(lines[0], "waiting: "), (lines[1], "reached: true")]:
+            out = shell(line, s)
+            assert said in out, out
+        for line in lines[2:]:
+            shell(line, s)
+        assert not s.db.admin.command("manageBucketCopies", "list", bucket="photos")["copies"]
+
+
+@check("js", 'manageBucketCopies: "list"')
+def with_copies(text, s):
+    """See `copies`."""
+
+
 @check("python", "client.kalkidb_files.objects.watch(")
 def watch(text, s):
     with Server("--replSet", "one", inside=True) as r:
@@ -508,7 +579,7 @@ def main():
     os.chdir(work)
     without = {None: False, "aws": not shutil.which("aws"), "npm": not kit()}
     seen = {}
-    with Server("--fileEventsTo", "127.0.0.1", "--backupTo", f"{work}/backup") as s:
+    with Server("--fileEventsTo", "127.0.0.1", "--bucketCopiesTo", "127.0.0.1", "--backupTo", f"{work}/backup") as s:
         for lang, text in BLOCKS:
             its = [c for c in CHECKS if c[0] == lang and c[1] in text]
             assert len(its) == 1, f"{len(its)} checks for this {lang} in docs/files.md:\n{text}"
@@ -524,7 +595,7 @@ def main():
             assert "undefined" not in out and "ok: 0" not in out, f"{text}: {out}"
             print("ok ", text, flush=True)
         known = subprocess.run([EXE, "--help"], capture_output=True, text=True).stdout
-        for option in sorted(set(re.findall(r"--(?:s3|file|backup|repair|comp|repl|key|tls)[A-Z]\w*", TEXT))):
+        for option in sorted(set(re.findall(r"--(?:s3|file|bucket|backup|repair|comp|repl|key|tls)[A-Z]\w*", TEXT))):
             assert re.search(rf"^ *{option}\b", known, re.M), f"{option} is not in --help"
     gone = [w for _, w, _, _ in CHECKS if w not in seen]
     assert not gone, f"no longer in docs/files.md: {gone}"

@@ -92,10 +92,11 @@ def dashboard(s, port):
     assert one(owner) == one(files) == 200 and one(both) == 401, (one(owner), one(files), one(both))
 
 
-port = free_port()
-with Server("--dashboard", port) as s:
-    settings(s)
-    dashboard(s, port)
-    log = open(s.log.name, errors="replace").read()
-    assert "panicked" not in log, log[-3000:]
-print("ok")
+if __name__ == "__main__":
+    port = free_port()
+    with Server("--dashboard", port) as s:
+        settings(s)
+        dashboard(s, port)
+        log = open(s.log.name, errors="replace").read()
+        assert "panicked" not in log, log[-3000:]
+    print("ok")

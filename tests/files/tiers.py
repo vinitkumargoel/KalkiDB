@@ -5,7 +5,7 @@ import concurrent.futures, datetime, os, shutil, sys, tempfile, time
 import pymongo
 from clouds import HERE, LOCAL, Google, Kalki
 from lab import code_of, refused, until
-from server import MEMBERS, Server
+from server import MEMBERS, Server, free_port
 
 KEY = os.path.join(tempfile.mkdtemp(prefix="kalkidb-key-"), "key")
 with open(os.open(KEY, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
@@ -389,6 +389,55 @@ def together():
     return "locks hold there as here, and a moved file can be asked and get another name"
 
 
+def elsewhere():
+    """Live copies of a bucket, and SFTP: both get what was moved, and that it was moved is no change to be copied."""
+    cloud = Kalki()
+    sftp = free_port()
+    with Server(*LOCAL, "--bucketCopiesTo", "127.0.0.1", "--sftp", str(sftp), env=HURRY) as s, Server() as far:
+        s3, b = s.s3, "near"
+        tier(s, cloud)
+        far.s3.create_bucket(Bucket="far")
+        s3.create_bucket(Bucket=b)
+        one, parts = os.urandom(300 * KB), [os.urandom(5 * MB), os.urandom(200 * KB)]
+        s3.put_object(Bucket=b, Key="d/one", Body=one)
+        up = s3.create_multipart_upload(Bucket=b, Key="d/parts")["UploadId"]
+        done = [{"PartNumber": n, "ETag": s3.upload_part(Bucket=b, Key="d/parts", UploadId=up, PartNumber=n, Body=p)["ETag"]} for n, p in enumerate(parts, 1)]
+        s3.complete_multipart_upload(Bucket=b, Key="d/parts", UploadId=up, MultipartUpload={"Parts": done})
+        give(s, b, rule())
+        moved(s, b, "d/one", "d/parts")
+        copies = lambda what, **more: s.db.admin.command("manageBucketCopies", what, bucket=b, **more)
+        copies("create", url=f"http://127.0.0.1:{far.s3_port}", to="far", accessKey=far.key, secretKey=far.secret)
+        same = lambda k: tried(lambda: far.s3.head_object(Bucket="far", Key=k)["ETag"]) == s3.head_object(Bucket=b, Key=k)["ETag"]
+        until(lambda: same("d/one") and same("d/parts"), 40, "what has moved is copied")
+        assert content(far, "far", "d/one") == one and content(far, "far", "d/parts") == b"".join(parts)
+        s3.put_object(Bucket=b, Key="d/new", Body=one)
+        until(lambda: same("d/new") and copies("list")["copies"][0]["waiting"] == 0, 40, "a new one is copied")
+        sent = copies("list")["copies"][0]["sent"]
+        moved(s, b, "d/new")
+        time.sleep(3)
+        assert copies("list")["copies"][0]["sent"] == sent, "the move was sent on"
+        try:
+            import paramiko
+        except ImportError:
+            return "live copies get what was moved (SFTP left out: no paramiko)"
+        t = paramiko.Transport(("127.0.0.1", sftp))
+        t.connect(username=s.key, password=s.secret)
+        c = paramiko.SFTPClient.from_transport(t)
+        read = lambda path: c.open(path, "rb").read()
+        assert read(f"/{b}/d/parts") == b"".join(parts)
+        # to a new name in the same bucket, and to another bucket, which takes a copy
+        c.posix_rename(f"/{b}/d/new", f"/{b}/d/newer")
+        s3.create_bucket(Bucket="other")
+        c.rename(f"/{b}/d/one", "/other/one")
+        with c.open(f"/{b}/d/newer", "ab") as f:
+            f.write(b"more")
+        t.close()
+        time.sleep(4)   # (long enough for what no file needs to go there)
+        assert content(s, "other", "one") == one and content(s, b, "d/newer") == one + b"more" and classes(s, "other") == {"one": "STANDARD"}
+    cloud.end()
+    return "live copies and SFTP get what was moved"
+
+
 def tried(f):
     try:
         return f()
@@ -397,7 +446,7 @@ def tried(f):
 
 
 def main():
-    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, together, members]}
+    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, together, elsewhere, members]}
     chosen = sys.argv[1:] or list(tests)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         all = {n: pool.submit(tests[n]) for n in chosen}

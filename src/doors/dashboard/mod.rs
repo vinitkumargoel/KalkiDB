@@ -44,6 +44,8 @@ pub struct Others {
     pub agents: Option<SocketAddr>,
     pub apps: Option<(SocketAddr, Arc<http::Door>)>,
     pub s3: Option<SocketAddr>,
+    pub sftp: Option<SocketAddr>,
+    pub metrics: Option<SocketAddr>,
     /// What runs the lines of the page Console, where the program has it.
     pub console: Option<Box<dyn Console>>,
 }
@@ -122,7 +124,7 @@ impl Dashboard {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
         let mut sess = run::session(&srv, NAME, v.peer(), user.as_ref());
-        sess.person = true;
+        (sess.person, sess.safe) = (true, v.encrypted());
         if !comes {
             return Ok(stored::send(v, r, &mut sess));
         }
@@ -193,7 +195,7 @@ impl Ask<'_> {
                 self.noted("API key", &["list"], |sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
             "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "query", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
-            "/api/bucket" => self.noted("bucket", &["settings", "uploads"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
+            "/api/bucket" => self.noted("bucket", &["settings", "uploads", "policy"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
             "/api/storage" => self.noted("storage", &["health", "usage", "requests"], |sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
             "/api/console" => self.console(),
@@ -209,7 +211,7 @@ impl Ask<'_> {
     }
     fn session(&self) -> Session {
         let mut s = run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref());
-        s.person = true;
+        (s.person, s.safe) = (true, self.visit.encrypted());
         s
     }
     /// Changes a setting of the server's, and notes that in the change log.
@@ -274,6 +276,14 @@ impl Ask<'_> {
             if let Some(at) = &self.board.others.s3 {
                 o.str("s3At", &at.ip().to_string());
                 o.i32("s3Port", at.port() as i32);
+            }
+            if let Some(at) = &self.board.others.sftp {
+                o.str("sftpAt", &at.ip().to_string());
+                o.i32("sftpPort", at.port() as i32);
+            }
+            if let Some(at) = &self.board.others.metrics {
+                o.str("metricsAt", &at.ip().to_string());
+                o.i32("metricsPort", at.port() as i32);
             }
             if let Some(r) = &srv.repl {
                 o.str("set", &r.name);

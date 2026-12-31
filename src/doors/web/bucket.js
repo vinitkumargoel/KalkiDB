@@ -17,9 +17,11 @@ async function loadBucketTab() {
   const mine = ++BS.turn, bucket = F.bucket;
   if (BS.bucket !== bucket) Object.assign(BS, { bucket, from: [], settings: {}, tells: null, goals: [], ups: [] });
   if (!bucket) return;
+  const copies = loadCopies(bucket);
   try {
-    const [r, u, all, t, , g, tiers] = await Promise.all([askBucket("settings"), askBucket("uploads", BS.from.at(-1)), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys(), ME.auth ? may(look("admin", { manageFileTargets: "list" })) : null, ME.auth ? may(askTiers("list")) : null]);
-    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), goals: g?.targets || [], tiers: tiers?.tiers, tells: t?.addresses.map(a => a.target ? { ...a, goal: g?.targets.find(x => x.name === a.target) } : a), ups: u.uploads, more: u.more, now: u.now, wrong: "" });
+    const [r, u, all, t, , g, , tiers] = await Promise.all([askBucket("settings"), may(askBucket("uploads", BS.from.at(-1))), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys(), ME.auth ? may(look("admin", { manageFileTargets: "list" })) : null, grPolicy.load(bucket), ME.auth ? may(askTiers("list")) : null]);
+    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), goals: g?.targets || [], tiers: tiers?.tiers, tells: t?.addresses.map(a => a.target ? { ...a, goal: g?.targets.find(x => x.name === a.target) } : a), ups: u?.uploads || [], more: u?.more, now: u?.now, wrong: "" });
+    await copies;
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === BS.turn) BS.wrong = e.message }
   if (BS.to) setTimeout(() => { $(`[data-group="${BS.to}"]`)?.scrollIntoView({ block: "start" }); BS.to = "" }, 50); // (once it is drawn)
 }
@@ -38,10 +40,11 @@ const bsNone = (look, text, right = "") => `<div class="bs-none">${sign(look)}<s
 const bsBtn = (...a) => BS.writes ? btn(...a) : "";
 /** The same for what opens the bucket to everyone, which takes more than the right to change files. */
 const bsOpenBtn = (...a) => BS.opens ? btn(...a) : "";
-const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => lkBucket(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
+const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => grPolicy(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => lkBucket(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
 function bucketTab() {
   if (BS.wrong) return `<div class="settings">${alert(esc(BS.wrong))}</div>`;
   const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) ? ["bad", "A webhook is failing"] : BS.tells?.some(t => t.goal?.on && t.goal.failing) && ["bad", "An event target is failing"] };
+  ills["Live copies"] = bcIll();
   const groups = Object.entries(BS_GROUPS).map(([t, [icon, all]]) => [t, icon, all.map(f => f()).join("")]).filter(g => g[2]);
   return `<div class="with-toc bs-page"><nav class="toc bs-nav" aria-label="Parts of this page">${groups.map(([t, look], i) => `<button type="button" data-act="jump" data-arg="${t}" ${i ? "" : 'aria-current="true"'}>${sign(look)}<span>${t}</span>${ills[t] ? `<span class="${ills[t][0]}">${icon(ills[t][0])}<span class="hidden">${ills[t][1]}</span></span>` : ""}</button>`).join("")}</nav><div class="col settings">${BS.writes ? "" : alert("Your user may see these settings, but not change them.", "info")}${Object.entries(ills).filter(([, x]) => x).map(([t, [k, text]]) => `<div class="bs-ill">${alert(`${text}. ${btn("jump", "Show", "link", t)}`, k)}</div>`).join("")}${groups.map(([t, , html]) => `<div class="bs-group" data-group="${t}" role="group" aria-label="${t}">${html}</div>`).join("")}</div></div>`;
 }
@@ -61,17 +64,15 @@ function bsGeneral() {
   const s = BS.has, b = F.buckets.find(b => b.name === F.bucket), old = Number(s?.oldBytes || 0), parts = Number(s?.partBytes || 0);
   return bsPart("General", "What programs need to use this bucket.", "", `${s?.files == null ? "" : bkTiles([["Storage used", size(bkRoom(s)), old ? `${size(old)} in older versions` : ""], ["Files", num(s.files)], ["Older versions", num(s.oldFiles || 0)], ["Incomplete uploads", size(parts)]])}${facts([["S3 address", bkCopy(bkUrl(F.bucket), "the address of the bucket")], ["Endpoint", bkCopy(s3Url(), "the endpoint")], ["Region", 'us-east-1 <span class="help">Any region is accepted.</span>'], ["Created", b?.at ? day(b.at) : "Not known"]])}${ME.s3Port ? "" : '<p class="help">The addresses work once the server is started with --s3.</p>'}`);
 }
-const bsDrop = () => { const holds = bkHolds(BS.has); return F.writes ? bsPart("Delete this bucket", holds ? `It still holds ${holds}. Only an empty bucket can be deleted.` : "The bucket is empty. Deleting it can't be undone.", holds ? btn("storebucket", "Go to files", "", F.bucket) + btn("dropbucket", "Delete bucket", "danger").replace("<button ", "<button disabled ") : btn("dropbucket", "Delete bucket", "danger"), "", "bs-danger") : "" };
-const bsMine = k => k.access.filter(a => a.bucket == null || a.bucket === F.bucket);
+const bsDrop = () => { const holds = bkHolds(BS.has); return F.buckets.find(b => b.name === F.bucket)?.drops ? bsPart("Delete this bucket", holds ? `It still holds ${holds}. Only an empty bucket can be deleted.` : "The bucket is empty. Deleting it can't be undone.", holds ? btn("storebucket", "Go to files", "", F.bucket) + btn("dropbucket", "Delete bucket", "danger").replace("<button ", "<button disabled ") : btn("dropbucket", "Delete bucket", "danger"), "", "bs-danger") : "" };
 function bsKeys() {
   const help = "Programs that may use this bucket. Each signs its requests with a key.";
   if (!ME.auth) return bsPart("Keys", help, "", s3NoAuth());
   if (!F.keys) return bsPart("Keys", help, "", `<p class="help">${F.noKeys}</p>`);
-  const levels = Object.keys(S3_MAY), rows = F.keys.flatMap((k, i) => {
-    const here = bsMine(k);
-    if (!here.length) return [];
-    const most = levels[Math.max(...here.map(a => levels.indexOf(a.level)))];
-    return [`<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(bsText(k.label || "Unnamed"))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td>${S3_MAY[most] || ""}</td><td class="nowrap bk-less">${here.some(a => a.bucket == null) ? "All buckets" : "This one"}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since server start</span>'}</td></tr>`];
+  const rows = F.keys.flatMap((k, i) => {
+    const here = grSame(k, F.bucket);
+    if (!here) return [];
+    return [`<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(bsText(k.label || "Unnamed"))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td>${here}</td><td class="nowrap bk-less">${!k.access.some(a => a.bucket === F.bucket) ? k.access.some(a => a.bucket == null) ? "All buckets" : "" : "This one"}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since server start</span>'}</td></tr>`];
   });
   return bsPart("Keys", help, btn("bskey", "Create key"), rows.length ? table(["Key", "State", "Permissions", "Buckets", "Last used"], rows, "", "bk-tall") : bsNone("api-keys", "No key may use this bucket."));
 }
@@ -305,7 +306,7 @@ function bsTellFrom(f) {
 const BUCKET_ACTS = {
   jump: a => $(`[data-group="${a}"]`)?.scrollIntoView({ block: "start" }),
   bspage: a => { const last = BS.ups.at(-1); if (+a < 0) BS.from.pop(); else if (BS.more && last) BS.from.push({ key: last.key, id: last.id }); else return; BS.more = false; return load(true, loadBucketTab) },
-  bskey: () => ask("New key", s3Form({ access: [{ bucket: F.bucket, level: "write" }] }), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
+  bskey: () => askKeyForm("New key", { access: [{ bucket: F.bucket, level: "write" }] }, "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
 
   bssite: () => ask("Allow my website", `<p>Its pages may then get files and upload them, with links that your server signs.</p><label>Address of the website<input name="origins" placeholder="https://shop.example" autocomplete="off" spellcheck="false" required><span class="help">As it stands in the browser. While you develop, perhaps http://localhost:3000 too, after a comma.</span></label>`, "Allow", async f => {
     const origins = bsOrigins(f.get("origins"));

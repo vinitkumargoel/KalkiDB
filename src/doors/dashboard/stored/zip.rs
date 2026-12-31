@@ -1,12 +1,14 @@
 //! Several files, or a folder, as one zip. It is made while it is sent, and nothing of it is kept: files are stored in it as they are, since
 //! images and films hardly shrink. Its length is known before the first byte goes, so a browser shows how far it is, and one that breaks
 //! off is never taken for a whole one.
-use super::content::BOXED;
+use super::content::{BOXED, refused};
+use super::who::May;
 use crate::base::clock::civil;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::commands::cmd::Server;
 use crate::doors::files::{Files, Wanted};
+use crate::doors::s3::allow::Act;
 use crate::doors::s3::{self, crc32};
 use crate::doors::web_server::{Answer, Visit, lock, refuse};
 use crate::types::bson::random_bytes;
@@ -33,6 +35,8 @@ struct Entry {
     at: i64,
 }
 struct Plan {
+    /// The name of the user who has asked for it.
+    by: String,
     bucket: String,
     /// Of the zip, without its ending.
     name: String,
@@ -80,9 +84,10 @@ impl Names {
     }
 }
 /// Gets a zip ready of these files and folders, all without `base` in their names, and says by which word it can be fetched.
-pub(super) fn prepare(files: &mut Files, bucket: &str, base: &str, keys: &[&str], folders: &[&str]) -> Res<(String, usize, u64)> {
+pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base: &str, keys: &[&str], folders: &[&str]) -> Res<(String, usize, u64)> {
     let (mut all, mut names) = (vec![], Names::default());
     let mut add = |key: &str, size: u64, at: i64| {
+        may.need(Act::GetObject, bucket, key)?;
         if all.len() == MOST {
             return bad(format!("A zip can have {MOST} files. Take fewer at a time, or fetch them with a program: aws s3 sync."));
         }
@@ -98,6 +103,7 @@ pub(super) fn prepare(files: &mut Files, bucket: &str, base: &str, keys: &[&str]
         }
     }
     for prefix in folders {
+        may.need_list(Act::ListBucket, bucket, prefix)?;
         let mut after = String::new();
         loop {
             let l = files.list(bucket, &Wanted { prefix, delimiter: "", after: &after, most: 1000 })?;
@@ -115,7 +121,7 @@ pub(super) fn prepare(files: &mut Files, bucket: &str, base: &str, keys: &[&str]
         _ => bucket,
     };
     let len = length(&all);
-    let plan = Plan { bucket: bucket.into(), name: name.into(), files: all, len };
+    let plan = Plan { by: by.into(), bucket: bucket.into(), name: name.into(), files: all, len };
     let (id, n) = (hex(&random_bytes::<16>()), plan.files.len());
     let mut plans = lock(&PLANS);
     plans.retain(|p| p.1.elapsed() < WAITS);
@@ -126,10 +132,13 @@ pub(super) fn prepare(files: &mut Files, bucket: &str, base: &str, keys: &[&str]
     Ok((id, n, len))
 }
 /// GET /file?zip=..
-pub(super) fn send(v: &mut Visit, srv: &Arc<Server>, id: &str) -> Answer {
+pub(super) fn send(v: &mut Visit, srv: &Arc<Server>, may: May, by: &str, id: &str) -> Answer {
     // (it stays for a while: a browser may ask twice)
-    let plan = lock(&PLANS).iter().find(|p| p.0 == id && p.1.elapsed() < WAITS).map(|p| p.2.clone());
+    let plan = lock(&PLANS).iter().find(|p| p.0 == id && p.2.by == by && p.1.elapsed() < WAITS).map(|p| p.2.clone());
     let Some(plan) = plan else { return refuse("404 Not Found", "This zip is not ready any more. Ask for it again on the page.") };
+    if let Err(e) = plan.files.iter().try_for_each(|f| may.need(Act::GetObject, &plan.bucket, &f.key)) {
+        return refused(&e);
+    }
     let more = format!("Content-Disposition: attachment; filename*=UTF-8''{}.zip\r\nCache-Control: private, no-store\r\n{BOXED}", s3::escape(plan.name.as_bytes(), true));
     v.stream(plan.len, Box::new(Zip { files: Files::new(srv), at: 0, now: None, ready: io::Cursor::new(vec![]), sent: 0, central: vec![], over: false, plan }));
     Answer { code: "200 OK", kind: "application/zip", more, body: vec![] }
@@ -389,7 +398,7 @@ mod tests {
     fn it_is_as_long_as_was_said() {
         for files in [vec![entry("a", 1)], vec![entry("d/", 0), entry("d/e", 0), entry("ü", 300_000)], (0..70_000).map(|i| entry(&i.to_string(), i % 3)).collect()] {
             let len = length(&files);
-            let mut z = Zip { files: Zeros, at: 0, now: None, ready: io::Cursor::new(vec![]), sent: 0, central: vec![], over: false, plan: Arc::new(Plan { bucket: "".into(), name: "".into(), files, len }) };
+            let mut z = Zip { files: Zeros, at: 0, now: None, ready: io::Cursor::new(vec![]), sent: 0, central: vec![], over: false, plan: Arc::new(Plan { by: "".into(), bucket: "".into(), name: "".into(), files, len }) };
             let (mut b, mut n) = (vec![0; 1 << 20], 0);
             loop {
                 match z.read(&mut b).unwrap() {

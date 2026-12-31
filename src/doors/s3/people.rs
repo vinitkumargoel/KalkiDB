@@ -1,5 +1,5 @@
-//! Policies with a name, the groups that get them, and what database users may do with files beside their roles: the command manageS3Access,
-//! with which the dashboard and scripts change them. What a key gets itself is kept with the key (keys.rs), and names these.
+//! Policies with a name, the groups that get them, the policies of buckets, and what database users may do with files beside their roles: the
+//! command manageS3Access, with which the dashboard and scripts change them. What a key gets itself is kept with the key (keys.rs), and names these.
 //!
 //! All of it is in one document, in customData of a user of its own whom nobody can sign in as, like the keys: so it is in the catalog,
 //! where each request finds it without a read, every member of a set has it, and it changes in one step.
@@ -30,6 +30,8 @@ pub const KEEPER: &str = "s3.access";
 const MOST: usize = 500;
 /// One can be in so many groups, and have so many policies.
 const MOST_OF_ONE: usize = 50;
+/// The bytes of all of it: a document has 16 MB at most.
+const LONGEST_OF_ALL: usize = 12 << 20;
 
 // ---- what is kept ----
 
@@ -79,6 +81,9 @@ fn entry_of<'a>(d: &'a [u8], u: &User) -> Option<&'a [u8]> {
 
 /// Policies that have been read, by their texts: each request needs them.
 static READ: LazyLock<Mutex<HashMap<String, Arc<Policy>>>> = LazyLock::new(Mutex::default);
+/// The same for those of buckets, by the mark that each gets when it is saved.
+type Marked = HashMap<([u8; 12], String), Option<Arc<Policy>>>;
+static OF_BUCKETS: LazyLock<Mutex<Marked>> = LazyLock::new(Mutex::default);
 fn read(text: &str) -> Result<Arc<Policy>, String> {
     if let Some(p) = lock(&READ).get(text) {
         return Ok(p.clone());
@@ -94,9 +99,38 @@ fn read(text: &str) -> Result<Arc<Policy>, String> {
 
 // ---- who may do what ----
 
+/// What the policies of buckets say for this one, which is all for whoever has nothing else. Empty: someone without a key.
+pub fn named(cat: &Catalog, name: &str, principal: String) -> Rights {
+    let mut all = Rights { name: name.into(), principal, ..Rights::default() };
+    for e in entries(kept(cat), "buckets") {
+        let bucket = opt_str(e, "name").unwrap_or("");
+        let mark = get(e, b"mark").filter(|m| m.t == OID).and_then(|m| m.v.try_into().ok()).unwrap_or([0; 12]);
+        // (someone's part of it, as that is all that is asked for)
+        let which = (mark, all.principal.clone());
+        let known = lock(&OF_BUCKETS).get(&which).cloned();
+        let one = match known.filter(|_| mark != [0; 12]) {
+            Some(p) => p,
+            None => match Policy::of_bucket(opt_str(e, "policy").unwrap_or(""), bucket) {
+                Ok(p) => {
+                    let p = p.for_one(&all.principal).map(Arc::new);
+                    let mut kept = lock(&OF_BUCKETS);
+                    if kept.len() > 20_000 {
+                        kept.clear();
+                    }
+                    kept.insert(which, p.clone());
+                    p
+                }
+                Err(_) => Some(Arc::new(Policy::shut())),
+            },
+        };
+        all.buckets.extend(one.map(|p| (bucket.to_string(), p)));
+    }
+    all
+}
 /// All that comes of this for whoever has this name.
 pub fn rights(cat: &Catalog, name: &str, own: &[Place], policies: &[String], groups: &[String]) -> Rights {
-    let mut all = Rights { name: name.into(), places: own.to_vec(), ..Rights::default() };
+    let mut all = named(cat, name, name.into());
+    all.places = own.to_vec();
     if policies.is_empty() && groups.is_empty() {
         return all;
     }
@@ -123,11 +157,25 @@ pub fn rights(cat: &Catalog, name: &str, own: &[Place], policies: &[String], gro
 }
 /// What was given to a database user, and to the groups that the user is in. What the roles say comes on top (`Rights::of_user`).
 pub fn of_user(cat: &Catalog, u: &User) -> Rights {
-    let Some(e) = entry_of(kept(cat), u) else { return Rights { name: u.name.clone(), ..Rights::default() } };
+    let principal = principal_of(u);
+    let Some(e) = entry_of(kept(cat), u) else { return named(cat, &u.name, principal) };
     let given = Given::read(e);
     let mut all = rights(cat, &u.name, given.as_ref().map_or(&[], |g| &g.places), given.as_ref().map_or(&[], |g| &g.policies), &words(e, "groups"));
     all.broken |= given.is_err();
+    let of = named(cat, &u.name, principal);
+    (all.principal, all.buckets) = (of.principal, of.buckets);
     all
+}
+/// The same for whoever has signed in under this name. Not every user is one of ours (a directory can know others): for those there are only
+/// the policies of buckets.
+pub fn of_name(cat: &Catalog, name: &str, db: &str, id: &[u8; 16]) -> Rights {
+    match cat.users.iter().find(|u| u.name == name && u.db == db && u.id == *id) {
+        Some(u) => of_user(cat, u),
+        None => named(cat, name, format!("{db}/{name}")),
+    }
+}
+fn principal_of(u: &User) -> String {
+    if u.db == "admin" { u.name.clone() } else { format!("{}/{}", u.db, u.name) }
 }
 /// Are there policies and groups with these names?
 pub fn there(cat: &Catalog, policies: &[String], groups: &[String]) -> Res<()> {
@@ -218,7 +266,7 @@ fn entry_is(e: &[u8], u: &User) -> bool {
 fn list(srv: &Server, o: &mut Vec<u8>) -> Res<()> {
     let cat = srv.db.catalog()?;
     let d = kept(&cat);
-    for name in ["policies", "groups"] {
+    for name in ["policies", "groups", "buckets"] {
         o.raw(ARRAY, name.as_bytes(), &V::array(entries(d, name).map(|e| V::own(DOC, e.to_vec()))).b);
     }
     // (with the names that they have now, and without those who are gone)
@@ -251,13 +299,22 @@ fn text_of(body: &[u8]) -> Res<String> {
 fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8]) -> Res<()> {
     // whoever gives rights on files needs the right to give them, as with keys
     run::with_rights(srv, sess, body, files::DB, |cx| cx.need(On::Db(files::DB), "grantRole"))?;
+    let whom = write(srv, sess, |cat| changed(cat, what, by, body))?;
+    report::say('I', "ACCESS", &format!("access to files: {whom} {} by {by}", if what.starts_with("delete") { "deleted" } else { "saved" }));
+    Ok(())
+}
+/// Changes what is kept: `f` makes all of it anew.
+fn write<T>(srv: &Server, sess: &mut Session, f: impl FnOnce(&Catalog) -> Res<(Vec<u8>, T)>) -> Res<T> {
     let _alone = Changing::begin(KEEPER)?;
     // (the command that writes it needs the catalog, so this has let go of it by then)
-    let (all, there, whom) = {
+    let (all, there, said) = {
         let cat = srv.db.catalog()?;
-        let (all, whom) = changed(&cat, what, by, body)?;
-        (all, cat.users.iter().any(|u| u.name == KEEPER && u.db == "$external"), whom)
+        let (all, said) = f(&cat)?;
+        (all, cat.users.iter().any(|u| u.name == KEEPER && u.db == "$external"), said)
     };
+    if all.len() > LONGEST_OF_ALL {
+        return bad("All policies and groups together are too long. Delete some that nobody needs.");
+    }
     let body = doc(|o| {
         o.str(if there { "updateUser" } else { "createUser" }, KEEPER);
         if !there {
@@ -267,7 +324,46 @@ fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8]) -
         o.str("$db", "$external");
     });
     ask_for_key(srv, sess, &body)?;
-    report::say('I', "ACCESS", &format!("access to files: {whom} {} by {by}", if what.starts_with("delete") { "deleted" } else { "saved" }));
+    Ok(said)
+}
+
+// ---- the policies of buckets ----
+
+/// The part of a bucket's policy that is more than "anyone may read" (public.rs has that).
+pub fn of_bucket(srv: &Server, bucket: &str) -> Res<Option<String>> {
+    let cat = srv.db.catalog()?;
+    Ok(entry(kept(&cat), "buckets", bucket).and_then(|e| opt_str(e, "policy")).map(String::from))
+}
+/// Sets it, or takes it away. The caller has seen to it that whoever wants this may do it. It has to be right, and to name keys and users
+/// that there are: one with a wrong name would let nobody in, or refuse nobody.
+pub fn set_of_bucket(srv: &Server, bucket: &str, policy: Option<&str>, by: &str) -> Res<()> {
+    if policy.is_none() && of_bucket(srv, bucket)?.is_none() {
+        return Ok(());
+    }
+    write(srv, &mut run::own_session(srv), |cat| {
+        let d = kept(cat);
+        if let Some(text) = policy {
+            let p = Policy::of_bucket(text, bucket).map_err(|why| fault(BAD_VALUE, why))?;
+            let is = |n: &str| cat.users.iter().any(|u| u.settings_field().is_none() && principal_of(u) == n) || S3Key::is_there(cat, n);
+            if let Some(n) = p.named().find(|n| !is(n)) {
+                return bad(format!("There is no key and no user \"{n}\". A key is named by its id, and a user of another database than admin with that before the name, as shop/ann."));
+            }
+            if entry(d, "buckets", bucket).is_none() && entries(d, "buckets").count() >= MOST {
+                return bad(format!("{MOST} buckets can have a policy that says more than that anyone may read."));
+            }
+        }
+        let new = policy.map(|text| {
+            doc(|o| {
+                o.str("name", bucket);
+                o.str("policy", text);
+                o.raw(OID, b"mark", &new_oid());
+                o.date("at", now_ms());
+                o.str("by", by);
+            })
+        });
+        Ok((with(d, "buckets", &|e| opt_str(e, "name") == Some(bucket), new), ()))
+    })?;
+    report::say('I', "ACCESS", &format!("access to files: the policy of the bucket {bucket} {} by {by}", if policy.is_some() { "set" } else { "deleted" }));
     Ok(())
 }
 /// All that is to be kept after this change, and whom it is about.
@@ -344,7 +440,7 @@ fn changed(cat: &Catalog, what: &str, by: &str, body: &[u8]) -> Res<(Vec<u8>, St
 /// All of it, with `new` in the place of what `is` it in one of the lists.
 fn with(d: &[u8], list: &str, is: &dyn Fn(&[u8]) -> bool, new: Option<Vec<u8>>) -> Vec<u8> {
     doc(|o| {
-        for name in ["policies", "groups", "users"] {
+        for name in ["policies", "groups", "users", "buckets"] {
             let mut these: Vec<Vec<u8>> = entries(d, name).filter(|e| name != list || !is(e)).map(<[u8]>::to_vec).collect();
             these.extend(new.iter().filter(|_| name == list).cloned());
             these.sort_by_key(|e| opt_str(e, "name").unwrap_or("").to_lowercase());

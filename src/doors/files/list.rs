@@ -3,6 +3,7 @@ use super::uploads::From;
 use super::which::Which;
 use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
+use crate::doors::s3;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
 
@@ -224,6 +225,8 @@ impl Files {
         }
         let begun = self.uploads(name, &From::Key(String::new()), usize::MAX >> 33)?;
         self.delete(BUCKETS, &Which::of(&b).filter(name), 1)?;
+        // (if this can't be done now, it is before there is a bucket with this name again)
+        let _ = s3::forget_policy(&self.srv, name);
         // (not before: whoever ends an upload holds it, and waits for the gate. What is left if this fails is given up in time)
         drop(alone);
         for u in begun {

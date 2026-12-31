@@ -37,10 +37,11 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketTagging` `PutBucketTagging` `DeleteBucketTagging` | **Works.** Tag buckets. Up to 50 for a bucket. |
 | `GetPublicAccessBlock` `PutPublicAccessBlock` `DeletePublicAccessBlock` | **Works.** Keep a bucket from being opened. |
 | `GetBucketLifecycleConfiguration` `PutBucketLifecycleConfiguration` `DeleteBucketLifecycle` `GetBucketLifecycle` `PutBucketLifecycle` | **Partly.** Delete old files by rules. Rules delete files, old versions and unfinished uploads. Rules can also [move files to cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) that you have named. |
-| `GetBucketPolicy` `PutBucketPolicy` `DeleteBucketPolicy` `GetBucketPolicyStatus` | **Partly.** Set a bucket policy. A policy can let everyone read files (`s3:GetObject`) or list them (`s3:ListBucket`). `Deny`, conditions, named users and other actions are refused. |
+| `GetBucketPolicy` `PutBucketPolicy` `DeleteBucketPolicy` `GetBucketPolicyStatus` | **Partly.** Set a bucket policy. `Allow` and `Deny` for named keys and users, single actions, folders and conditions. For everyone, a policy can allow reading (`s3:GetObject`) and listing (`s3:ListBucket`), and refuse anything. `NotPrincipal`, groups and conditions on tags are refused. |
 | `GetBucketWebsite` `PutBucketWebsite` `DeleteBucketWebsite` | **Partly.** Host a website. Index and error page. Redirects and routing rules are refused. |
 | `GetBucketAcl` `PutBucketAcl` `GetObjectAcl` `PutObjectAcl` | **Partly.** Set access lists (ACL). Only `private` and what means the same here. Use access keys, or a policy for public files. |
 | `GetBucketNotification` `PutBucketNotification` `GetBucketNotificationConfiguration` `PutBucketNotificationConfiguration` | **Partly.** Be told of new files, with [targets of the server](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq): Kafka, Redis, PostgreSQL, RabbitMQ and web addresses. Amazon's own queues, topics and functions are refused. |
+| `GetBucketReplication` `PutBucketReplication` `DeleteBucketReplication` | **Partly.** Keep a copy elsewhere. Rules by prefix, tag and priority. The other server is [set here first](file-buckets.md#keep-a-copy-on-another-server). Only the newest state of a file is copied. Choosing a storage class, copying the deletion of single versions, and guaranteed times are refused. |
 
 ## Signing, links and checksums
 
@@ -62,7 +63,6 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | --- | --- |
 | `GetObjectLockConfiguration` `PutObjectLockConfiguration` `GetObjectRetention` `PutObjectRetention` `GetObjectLegalHold` `PutObjectLegalHold` | **Works.** Lock versions until a date in the modes `GOVERNANCE` and `COMPLIANCE`, legal holds, and a default for new files. The bucket has to keep versions, and can't stop that again. |
 | `GetBucketEncryption` `PutBucketEncryption` `DeleteBucketEncryption` `UpdateObjectEncryption` | **Not there.** Encrypt a bucket. Encrypt the disk. |
-| `GetBucketReplication` `PutBucketReplication` `DeleteBucketReplication` | **Not there.** Replicate to another place. Use a [replica set](replica-sets.md), and a [backup](backups.md) elsewhere. |
 | `GetBucketOwnershipControls` `PutBucketOwnershipControls` `DeleteBucketOwnershipControls` | **Not there.** Let other accounts own files. Everything belongs to the server. |
 | `GetBucketLogging` `PutBucketLogging` | **Not there.** Write access logs to a bucket. `--s3Log` writes each request to the [log](monitoring.md). |
 | `RestoreObject` `GetBucketDefaultStorageClass` `PutBucketDefaultStorageClass` `GetBucketIntelligentTieringConfiguration` `PutBucketIntelligentTieringConfiguration` `DeleteBucketIntelligentTieringConfiguration` `ListBucketIntelligentTieringConfigurations` | **Not there.** Default classes, tiers that move files by how often they are read, archive and restore. Files in cheaper storage can be read at once, without a restore. |

@@ -5,10 +5,10 @@
 //! What is sent carries a checksum that the service compares, so what it has taken is what was sent.
 use super::settings::{Kind, Tier};
 use super::{azure, google};
-use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask, escape, passing, signed, tag, unescape};
+use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask, escape, passing, sha, signed, tag, unescape};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
-use crate::base::hash::md5;
+use crate::base::hash::{hex, md5};
 use crate::doors::files::events::{allowed, may_reach};
 use crate::doors::web_server::lock;
 use std::io::{self, ErrorKind, Read};
@@ -93,7 +93,7 @@ impl Cloud {
         let path = if q.name.is_empty() { self.root.clone() } else { format!("{}/{}", self.root, escape(&format!("{}{}", self.tier.prefix, q.name), true)) };
         let target = if q.query.is_empty() { path.clone() } else { format!("{path}?{}", q.query) };
         let headers = match self.tier.kind {
-            Kind::S3 => signed(&Keys::given(&self.tier.id, &self.tier.secret), &self.tier.region, &self.host.header(), q.method, &path, &q.query, q.body, &q.headers, now_ms()),
+            Kind::S3 => signed(&Keys::given(&self.tier.id, &self.tier.secret), &self.tier.region, &self.host.header(), q.method, &path, &q.query, &hex(&sha(q.body)), &q.headers, now_ms()),
             Kind::Google => google::signed(self, q)?,
             Kind::Azure => azure::signed(self, q, &path)?,
         };

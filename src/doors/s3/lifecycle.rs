@@ -143,7 +143,8 @@ fn write(r: &Rule) -> String {
 /// An element has at most so many others in it.
 const MOST_INSIDE: usize = 20;
 
-/// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too.
+/// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too. (Also for
+/// replication.rs and batch.rs, which have the same form.)
 pub(super) fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     let (mut all, mut left, mut others) = (vec![], xml.trim_start(), 0);
     while !left.is_empty() {
