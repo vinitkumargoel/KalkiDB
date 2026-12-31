@@ -93,10 +93,13 @@ Give an address that others can reach, and encrypt it:
 
 ```bash
 kalkidb --dbpath ./data --auth --mcp 0.0.0.0:29017 \
-  --tlsMode requireTLS --tlsCertificateKeyFile server.pem
+  --tlsMode requireTLS --tlsCertificateKeyFile server.pem --tlsCAFile ca.pem \
+  --tlsAllowConnectionsWithoutCertificates
 ```
 
-[Encrypt connections](security.md#encrypt-connections) says how to get the certificate. A web server with HTTPS in front works too. In a replica set, start each member with `--mcp`: the agents are the same on all of them.
+The address then begins with `https`.
+
+[Encrypt connections](security.md#encrypt-connections) explains these files. A web server with HTTPS in front works too. In a replica set, start each member with `--mcp`: the agents are the same on all of them.
 
 ## If it doesn't connect
 
