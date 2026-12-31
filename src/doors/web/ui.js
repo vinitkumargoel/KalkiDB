@@ -35,7 +35,7 @@ const copy = t => `<div class="copy"><code>${esc(t)}</code>${btn("copy", "Copy",
 const head = (t, sub, right = "") => `<div class="head"><div><h1>${t}</h1>${sub ? `<p>${sub}</p>` : ""}</div><div class="row">${right}</div></div>`;
 const facts = all => `<dl>${all.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
 /** A bar gets its width in finish(), because the server lets no style attributes through. */
-const bar = share => `<span class="bar ${share > 0 ? "" : "none"}" data-width="${Math.max(0, Math.min(100, share))}"></span>`;
+const bar = share => `<span class="bar ${share > 0 ? "" : "zero"}" data-width="${Math.max(0, Math.min(100, share))}"></span>`;
 const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart); $$(".scroll table", e).forEach(t => { const names = $$("th", t).map(h => h.textContent.trim()); $$("tbody tr", t).forEach(r => [...r.cells].forEach((c, i) => { if (c.colSpan === 1) c.dataset.name = names[i] })) }); $$(".tabs", e).forEach(t => { const on = $("[aria-selected=true]", t); if (on) t.scrollLeft = on.offsetLeft - t.offsetLeft - 40 }) };
 /** What was in focus before its part of the page was drawn anew is in focus again: found by its id, its address, or what it does. */
 const focusKey = e => e.id ? `#${CSS.escape(e.id)}` : e.dataset.act ? `[data-act="${CSS.escape(e.dataset.act)}"][data-arg="${CSS.escape(e.dataset.arg ?? "")}"]` : e.getAttribute("href") ? `[href="${CSS.escape(e.getAttribute("href"))}"]` : "";
@@ -113,12 +113,23 @@ const say = t => { const e = $("#toast"); e.textContent = t; e.classList.add("on
 function ask(title, body, yes, done, cls = "main", { shape = "", help = "" } = {}) {
   dlg.className = shape;
   dlg.innerHTML = `<form method="dialog"><div class="ask-top"><div><h2>${title}</h2>${help ? `<p class="help">${help}</p>` : ""}</div>${signBtn("cancel", "close", "Close")}</div><div class="ask-body">${body}<p class="err" role="alert" hidden></p></div><div class="end">${btn("cancel", "Cancel")}<button class="${cls}">${yes}</button></div></form>`;
-  dlg.done = done; dlg.showModal(); ($("input,textarea,select", dlg) || $(".end button:last-child", dlg)).focus();
+  dlg.done = done; dlg.showModal(); ($("input,textarea,select", dlg) || $(cls === "danger" ? ".end [data-act=cancel]" : ".end button:last-child", dlg)).focus(); // so that Enter alone never destroys
 }
 const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>Type <b>${esc(name)}</b> to confirm<input name="name" autocomplete="off"></label>`, yes, f => { if (f.get("name") !== name) throw Error(`That is not ${name}.`); return done() }, "danger");
 /** The panel at the right. `cls`: a class of its own, `right`: buttons beside its title. */
-function openSide(title, body, from, { cls = "", right = "" } = {}) { side.className = cls; back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2><div class="row">${right}${signBtn("close", "close", "Close", "", "ghost")}</div></div>${body}`; side.hidden = false; side.scrollTop = 0; $("button", side).focus() }
-function closeSide() { if (!side.hidden) { side.hidden = true; $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+function openSide(title, body, from, { cls = "", right = "" } = {}) { side.className = cls; back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2><div class="row">${right}${signBtn("close", "close", "Close", "", "ghost")}</div></div>${body}`; side.hidden = false; side.scrollTop = 0; behind(true); side.focus({ preventScroll: true }) }
+/** On a phone the panel covers the page, which can't be reached meanwhile. */
+const behind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 860 };
+/** The first field of the panel that holds something other than at the start. What only searches doesn't count. */
+const unsaved = () => side.hidden ? null : $$("input:not([type=search]),textarea", side).find(e => !e.readOnly && (/^(checkbox|radio)$/.test(e.type) ? e.checked !== e.defaultChecked : e.value !== e.defaultValue));
+/** Closes the panel for a person, then does `next`. What they have written there isn't lost without a word. */
+function leaveSide(next) {
+  const field = unsaved(), leave = () => { closeSide(); next?.(); if (document.activeElement === document.body) $("main")?.focus({ preventScroll: true }) };
+  if (!field) return leave();
+  field.focus(); // where one is again after "Cancel"
+  ask("Throw your changes away?", "<p>What you changed here isn't saved yet.</p>", "Throw away", leave, "danger");
+}
+function closeSide() { if (!side.hidden) { side.hidden = true; behind(false); $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
 /** Waits for something a form started, and says below its fields what went wrong. */
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
@@ -129,15 +140,15 @@ async function submit(form, work) {
 // ---- menus, popovers and tips ----
 /** What floats: #pop holds a menu or a small form, #tip a name. They are in the dialog while one is open, because nothing else works then. */
 const pop = $("#pop"), tipBox = $("#tip");
-let popFrom = null;
+let popFrom = null, popEnd = null, popRight = false, popAt = 0;
 const popLeft = (e, box, right) => { const w = e.offsetWidth, h = e.offsetHeight, x = right ? box.right - w : box.left, y = box.bottom + 6; e.style.left = Math.max(8, Math.min(x, innerWidth - w - 8)) + "px"; e.style.top = (y + h > innerHeight - 8 && box.top - h - 6 > 8 ? box.top - h - 6 : Math.max(8, Math.min(y, innerHeight - h - 8))) + "px" };
 /** Opens a popover with `html` at a button, or at a point { x, y }. `right`: its right edge is that of the button. */
 function openPop(at, html, { right = false, menu = false, name = "" } = {}) {
-  closePop();
+  closePop(); popAt = performance.now(); popEnd = at instanceof Element ? at : null; popRight = right;
   const box = at.getBoundingClientRect?.() || { left: at.x, right: at.x, top: at.y, bottom: at.y - 6 };
   (dlg.open ? dlg : document.body).append(pop);
   pop.innerHTML = html; pop.className = menu ? "menu" : ""; pop.setAttribute("role", menu ? "menu" : "dialog"); pop.setAttribute("aria-label", name || at.ariaLabel || at.textContent?.trim() || "Menu");
-  pop.showPopover(); finish(pop); popLeft(pop, box, right);
+  pop.style.minWidth = menu && !right && box.width > 180 ? box.width + "px" : ""; pop.showPopover(); finish(pop); popLeft(pop, box, right);
   popFrom = at instanceof Element ? at : document.activeElement; if (at instanceof Element) at.setAttribute("aria-expanded", true);
   $("[role^=menuitem]:not(:disabled),input,select,textarea,button", pop)?.focus({ preventScroll: true });
 }
@@ -159,7 +170,7 @@ document.addEventListener("click", e => {
   const b = e.target.closest("[data-menu]");
   if (b) { e.stopPropagation(); if (popFrom === b) return closePop(true); openPop(b, b.nextElementSibling.innerHTML, { menu: true, right: b.dataset.menu === "right" }); return }
   const from = popFrom;
-  if (e.target.closest("#pop [role^=menuitem]")) setTimeout(() => popFrom === from && closePop());
+  if (e.target.closest("#pop [role^=menuitem]")) { from?.focus?.({ preventScroll: true }); setTimeout(() => popFrom === from && closePop()) } // a dialog that opens now gives the focus back to there
   else if (from && !e.target.closest("#pop")) { closePop(); if (from.contains(e.target)) e.stopPropagation() } // a second click on its button only closes it
 }, true);
 document.addEventListener("keydown", e => {
@@ -172,7 +183,12 @@ document.addEventListener("keydown", e => {
   else if (/^\S$/.test(e.key) && !e.ctrlKey && !e.metaKey) { const next = [...all.slice(now + 1), ...all.slice(0, now + 1)].find(i => i.textContent.trim().toLowerCase().startsWith(e.key.toLowerCase())); next?.focus() }
 }, true);
 addEventListener("resize", () => closePop());
-addEventListener("scroll", e => { if (popFrom && !pop.contains(e.target)) closePop() }, true);
+// it goes along with its button, until that leaves the view; one at a point goes away
+addEventListener("scroll", e => {
+  if (!popFrom || pop.contains(e.target)) return;
+  const box = popEnd?.getBoundingClientRect();
+  if (!box ? performance.now() - popAt > 150 : !popEnd.isConnected || box.bottom < 0 || box.top > innerHeight) closePop(); else if (box) popLeft(pop, box, popRight);
+}, true);
 
 /** The name of what has data-tip, for a pointer that rests on it and for the keyboard. */
 let tipTimer = 0;
@@ -186,5 +202,7 @@ function showTip(e) {
   else popLeft(tipBox, { left: box.left + box.width / 2 - tipBox.offsetWidth / 2, top: box.top, bottom: box.bottom });
 }
 document.addEventListener("pointerover", e => { const t = e.target.closest?.("[data-tip]"); hideTip(); if (t && e.pointerType === "mouse") tipTimer = setTimeout(showTip, 350, t) });
-document.addEventListener("focusin", e => { hideTip(); if (e.target.matches("[data-tip]:focus-visible")) showTip(e.target) });
+let tabbed = false; // only a person who goes there by key sees it, not one whose focus was put there
+document.addEventListener("keydown", e => { tabbed = e.key === "Tab"; if (e.key === "Escape") hideTip() }, true);
+document.addEventListener("focusin", e => { hideTip(); if (tabbed && e.target.matches("[data-tip]:focus-visible")) showTip(e.target); tabbed = false });
 document.addEventListener("pointerdown", hideTip);

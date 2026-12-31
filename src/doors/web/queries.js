@@ -2,7 +2,7 @@
 // Slow queries: the list, each query with why it is slow and what helps, and what operations waited for. The server keeps the last slow
 // operations, see src/commands/recent.rs. What other pages use of it is in the first line of the code.
 
-const { took, loadSlow, missing, advice, building, indexFor, moments } = (() => {
+const { took, loadSlow, missing, advice, building, indexFor, timeMarks } = (() => {
 // ---- what the server tells ----
 const KIND = { query: "find", remove: "delete" };
 /** A filter without its values: alike ones look the same. */
@@ -150,7 +150,7 @@ const narrowed = () => Q.text || Q.place || Q.kind || Q.need || Q.to || Q.last;
 
 // ---- the chart: every operation, by when it ran and how long it took ----
 /** Round moments between two others, at most so many. */
-function moments(from, to, most) {
+function timeMarks(from, to, most) {
   const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800].map(s => s * 1000).find(s => (to - from) / s <= most) || (to - from) / 3, off = new Date(from).getTimezoneOffset() * 60000, o = [];
   for (let t = Math.ceil((from - off) / step) * step + off; t <= to; t += step) o.push(t);
   return o;
@@ -168,7 +168,7 @@ function drawDots(box) {
   const x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * Math.log(Math.max(v, low) / low) / lg, ticks = [];
   for (let p = 10 ** Math.floor(Math.log10(low)); p < high; p *= 10) for (const m of lg > 5 ? [1] : lg > 3.2 ? [1, 3] : [1, 2, 5]) if (p * m > low && p * m < high) ticks.push(p * m);
   let o = ticks.map(v => `<path d="M${L} ${y(v).toFixed(1)}H${R}" stroke="var(--grid)"/><text x="${L - 10}" y="${(y(v) + 4).toFixed(1)}" text-anchor="end">${ms(round(v))}</text>`).join("") + `<path d="M${L} ${B}H${R}" stroke="var(--edge)"/>`;
-    for (const t of moments(start, end, wide ? 7 : 3)) o += `<path d="M${x(t).toFixed(1)} ${B}v4" stroke="var(--edge)"/><text x="${Math.max(L + 14, Math.min(R - 18, x(t))).toFixed(1)}" y="${H - 5}" text-anchor="middle">${end - start > 72e6 ? new Date(t).toLocaleString("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit" }) : clock(t, t % 60000 ? "live" : "")}</text>`;
+    for (const t of timeMarks(start, end, wide ? 7 : 3)) o += `<path d="M${x(t).toFixed(1)} ${B}v4" stroke="var(--edge)"/><text x="${Math.max(L + 14, Math.min(R - 18, x(t))).toFixed(1)}" y="${H - 5}" text-anchor="middle">${end - start > 72e6 ? new Date(t).toLocaleString("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit" }) : clock(t, t % 60000 ? "live" : "")}</text>`;
   if (Q.to && !one) o += `<rect x="${x(Math.max(start, Q.from)).toFixed(1)}" y="${T}" width="${Math.max(2, x(Math.min(end, Q.to)) - x(Math.max(start, Q.from))).toFixed(1)}" height="${B - T}" fill="var(--ink)" fill-opacity=".05" stroke="var(--muted)" stroke-dasharray="3 3"/>`;
   const spots = base.map(p => ({ ...p, px: x(p.t), py: y(p.y), on: on.has(p) })).sort((a, b) => a.on - b.on);
   o += spots.map(p => p.on ? `<circle cx="${p.px.toFixed(1)}" cy="${p.py.toFixed(1)}" r="${one ? 5 : 4}" fill="var(--c${p.kind})" fill-opacity=".72" stroke="var(--card)"/>` : `<circle cx="${p.px.toFixed(1)}" cy="${p.py.toFixed(1)}" r="3" fill="var(--edge)" fill-opacity=".55"/>`).join("");
@@ -444,5 +444,5 @@ Object.assign(ACT, {
 });
 document.addEventListener("input", e => { if (e.target.id === "qtext") { Q.text = e.target.value; refresh() } if (e.target.id === "qneed") { Q.need = e.target.checked; refresh() } });
 addEventListener("resize", () => drawAll());
-return { took, loadSlow, missing, advice, building, indexFor, moments };
+return { took, loadSlow, missing, advice, building, indexFor, timeMarks };
 })();
