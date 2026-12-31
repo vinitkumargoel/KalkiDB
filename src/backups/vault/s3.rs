@@ -55,6 +55,9 @@ impl Host {
         }
         Ok((Host { secure, name: name.into(), port }, path))
     }
+    pub(crate) fn of(name: &str, port: u16, secure: bool) -> Host {
+        Host { secure, name: name.into(), port }
+    }
     pub(crate) fn header(&self) -> String {
         if self.port == if self.secure { 443 } else { 80 } { self.name.clone() } else { format!("{}:{}", self.name, self.port) }
     }
