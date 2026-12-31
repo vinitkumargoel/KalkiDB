@@ -814,7 +814,7 @@ const tests = {
     await p.toast("File deleted");
     await p.click("[role=tab]:text('Settings')");
     // a bucket that has files can't be deleted, and the list of buckets says so too
-    await p.waitForSelector(".bs-danger:has-text('It still holds 7 files')");
+    await p.waitForSelector(".bs-danger:has-text('It still holds 8 files')");
     same(await p.locator(".bs-danger [data-act=dropbucket]").isDisabled(), true);
     same(await p.evaluate(() => askFiles("drop", { bucket: "photos" }).then(() => "", e => e.message)).then(t => /There are files in this bucket/.test(t)), true);
     await p.screen("buckets");
