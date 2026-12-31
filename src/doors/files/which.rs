@@ -54,7 +54,7 @@ impl Files {
     pub fn only_while(&mut self, still: Still) {
         self.still = Some(still);
     }
-    pub(super) fn may_go_on(&self) -> Res<()> {
+    pub fn may_go_on(&self) -> Res<()> {
         self.still.as_ref().map_or(Ok(()), |s| s())
     }
     /// The document of a bucket, if there is one of this name. Once it was found, a new one with the same name is another bucket, and not

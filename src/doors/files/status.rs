@@ -20,11 +20,12 @@ const MOST: i32 = 100_000;
 /// {filesStatus: 1}, for whoever may read the database of the cards. It says nothing of what is in a key or a signature.
 pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     [OBJECTS, BUCKETS].iter().try_for_each(|c| cx.need(On::Ns(DB, c), "find"))?;
-    let done = run::as_sender(cx, "filesStatus", |srv, _, o| show(srv, &mut own(srv), o))?;
+    let places = cx.may(&On::Cluster, "serverStatus");
+    let done = run::as_sender(cx, "filesStatus", |srv, _, o| show(srv, &mut own(srv), places, o))?;
     o.extend(done);
     Ok(())
 }
-fn show(srv: &Server, sess: &mut Session, o: &mut Vec<u8>) -> Res<()> {
+fn show(srv: &Server, sess: &mut Session, places: bool, o: &mut Vec<u8>) -> Res<()> {
     let u = srv.db.blobs.usage();
     for (k, n) in [("blobs", u.blobs), ("bytes", u.live), ("volumeBytes", u.used), ("deadBytes", u.dead), ("damaged", u.damaged)] {
         o.i64(k, n as i64);
@@ -38,6 +39,7 @@ fn show(srv: &Server, sess: &mut Session, o: &mut Vec<u8>) -> Res<()> {
             }),
         );
     }
+    super::drives::put(srv, places, o);
     let all = counted(srv)?;
     if all.is_none() {
         // (just after a start, with very many files: what follows lacks the numbers)

@@ -4,12 +4,13 @@
 use super::no::{No, no, no_bucket, not_here};
 use super::xml::{body, malformed, page, put as element, unescaped};
 use super::{Call, dates, escape, plain};
-use crate::doors::files::rules::{self, Rule};
+use crate::doors::files::rules::{self, Move, Rule};
+use crate::doors::files::tiers;
 use crate::doors::files::{Card, Files};
 use crate::doors::web_server::{Answer, Method};
 use crate::types::date::{DAY, days};
 
-/// There is one kind of storage, so nothing is moved whatever its size. Programs look for this word.
+/// Files below 128 KB stay where they are, unless a rule says something of sizes (files/rules.rs). Programs look for this word.
 const SMALLEST: &str = "x-amz-transition-default-minimum-object-size: all_storage_classes_128K\r\n";
 
 /// GET, PUT and DELETE ?lifecycle
@@ -29,6 +30,15 @@ pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
         Method::Put => {
             let all = read(&sent)?;
             rules::check(&all).map_err(refused)?;
+            if c.r.header("x-amz-transition-default-minimum-object-size").is_some_and(|s| s != "all_storage_classes_128K") {
+                return Err(not_here("another size from which on files are moved: say it in the rule, with ObjectSizeGreaterThan"));
+            }
+            let there = tiers::all(&c.files.srv)?;
+            if let Some(t) = rules::tiers_of(&all).find(|t| there.iter().all(|x| x.name != *t)) {
+                let names: Vec<_> = there.iter().map(|t| &t.name[..]).collect();
+                let has = if names.is_empty() { "has none yet: an administrator adds it".to_string() } else { format!("has {}", names.join(", ")) };
+                return Err(no("400 Bad Request", "InvalidStorageClass", format!("There is no cheaper storage {t} that files could be moved to. This server {has}.")));
+            }
             if !rules::set(&mut c.files, &c.bucket, Some(all))? {
                 return Err(no_bucket());
             }
@@ -98,6 +108,22 @@ fn write(r: &Rule) -> String {
         }
         o.push_str("</Expiration>");
     }
+    for m in &r.moves {
+        o.push_str("<Transition>");
+        days(&mut o, "Days", m.days);
+        if let Some(d) = m.date {
+            element(&mut o, "Date", &dates::iso(d));
+        }
+        element(&mut o, "StorageClass", &m.to);
+        o.push_str("</Transition>");
+    }
+    for m in &r.old_moves {
+        o.push_str("<NoncurrentVersionTransition>");
+        days(&mut o, "NoncurrentDays", m.days);
+        days(&mut o, "NewerNoncurrentVersions", m.kept);
+        element(&mut o, "StorageClass", &m.to);
+        o.push_str("</NoncurrentVersionTransition>");
+    }
     if r.old_days.is_some() {
         o.push_str("<NoncurrentVersionExpiration>");
         days(&mut o, "NoncurrentDays", r.old_days);
@@ -117,8 +143,9 @@ fn write(r: &Rule) -> String {
 /// An element has at most so many others in it.
 const MOST_INSIDE: usize = 20;
 
-/// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too.
-fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
+/// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too. (Also for
+/// replication.rs and batch.rs, which have the same form.)
+pub(super) fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     let (mut all, mut left, mut others) = (vec![], xml.trim_start(), 0);
     while !left.is_empty() {
         if let Some(r) = left.strip_prefix("<!--") {
@@ -130,7 +157,7 @@ fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
         let name = open.split_ascii_whitespace().next().filter(|n| !n.starts_with(['/', '!', '?'])).ok_or_else(malformed)?;
         let short = name.rsplit(':').next().unwrap_or(name);
         // (rules and tags are counted where they are checked, and of all else no element has nearly so many)
-        others += !matches!(short, "Rule" | "Tag") as usize;
+        others += !matches!(short, "Rule" | "Tag" | "Transition" | "NoncurrentVersionTransition") as usize;
         if others > MOST_INSIDE {
             return Err(unknown(short));
         }
@@ -139,35 +166,38 @@ fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
             left = rest.trim_start();
             continue;
         }
-        // (none of the elements here has one of its own name in it)
-        let end = rest.find(&format!("</{name}")).ok_or_else(malformed)?;
-        let (_, behind) = rest[end..].split_once('>').filter(|(t, _)| t[2 + name.len()..].trim().is_empty()).ok_or_else(malformed)?;
+        // (none of the elements here has one of its own name in it, but one whose name only begins so, as Report has a ReportScope)
+        let is_end = |at: &usize| rest[at + 2 + name.len()..].split_once('>').is_some_and(|t| t.0.trim().is_empty());
+        let end = rest.match_indices(&format!("</{name}")).map(|m| m.0).find(is_end).ok_or_else(malformed)?;
+        let (_, behind) = rest[end..].split_once('>').ok_or_else(malformed)?;
         all.push((short, &rest[..end]));
         left = behind.trim_start();
     }
     Ok(all)
 }
 /// The text of an element, with the spaces around it: they can be a part of a prefix or a tag.
-fn text(s: &str) -> Result<String, No> {
+pub(super) fn text(s: &str) -> Result<String, No> {
     unescaped(s).ok_or_else(malformed)
 }
-fn number(name: &str, s: &str) -> Result<Option<i64>, No> {
+pub(super) fn number(name: &str, s: &str) -> Result<Option<i64>, No> {
     let n = text(s)?.trim().parse::<i64>().ok().filter(|n| *n >= 0);
     n.map(Some).ok_or_else(|| no("400 Bad Request", "InvalidArgument", format!("{name} has to be a whole number.")))
 }
+/// What there can be several of.
+const MANY: [&str; 4] = ["Tag", "Rule", "Transition", "NoncurrentVersionTransition"];
 /// A word that must not be there twice, or it is not clear which one holds.
 fn once(all: &[(&str, &str)]) -> Result<(), No> {
-    let twice = all.iter().enumerate().any(|(i, (n, _))| *n != "Tag" && *n != "Rule" && all[..i].iter().any(|(m, _)| m == n));
+    let twice = all.iter().enumerate().any(|(i, (n, _))| !MANY.contains(n) && all[..i].iter().any(|(m, _)| m == n));
     if twice { Err(malformed()) } else { Ok(()) }
 }
 /// The elements in this one, each once.
-fn parts(xml: &str) -> Result<Vec<(&str, &str)>, No> {
+pub(super) fn parts(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     let all = inside(xml)?;
     once(&all)?;
     Ok(all)
 }
 fn unknown(name: &str) -> No {
-    no("400 Bad Request", "MalformedXML", format!("A rule for old files can't have {name} here."))
+    no("400 Bad Request", "MalformedXML", format!("There can't be {name} here."))
 }
 /// Reads what a program sends.
 fn read(xml: &str) -> Result<Vec<Rule>, No> {
@@ -223,7 +253,8 @@ fn rule(xml: &str) -> Result<Rule, No> {
                     }
                 }
             }
-            "Transition" | "NoncurrentVersionTransition" => return Err(not_here("moving old files to another storage class, as there is only one: rules can delete them")),
+            "Transition" => r.moves.push(moves(x, "Days", "Date", "")?),
+            "NoncurrentVersionTransition" => r.old_moves.push(moves(x, "NoncurrentDays", "", "NewerNoncurrentVersions")?),
             _ => return Err(unknown(name)),
         }
     }
@@ -233,6 +264,20 @@ fn rule(xml: &str) -> Result<Rule, No> {
     }
     r.on = on.ok_or_else(malformed)?;
     Ok(r)
+}
+/// When files are moved, and where to. The names of what it can have.
+fn moves(xml: &str, days: &str, day: &str, kept: &str) -> Result<Move, No> {
+    let mut m = Move::default();
+    for (name, x) in parts(xml)? {
+        match name {
+            "StorageClass" => m.to = text(x)?.trim().into(),
+            n if n == days => m.days = number(name, x)?,
+            n if n == day => m.date = Some(date(&text(x)?)?),
+            n if n == kept => m.kept = number(name, x)?,
+            _ => return Err(unknown(name)),
+        }
+    }
+    Ok(m)
 }
 /// One condition, or several in And.
 fn filter(xml: &str, r: &mut Rule) -> Result<(), No> {
@@ -266,7 +311,7 @@ fn condition(name: &str, x: &str, r: &mut Rule) -> Result<(), No> {
     }
     Ok(())
 }
-fn yes(x: &str) -> Result<bool, No> {
+pub(super) fn yes(x: &str) -> Result<bool, No> {
     match text(x)?.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -309,6 +354,14 @@ mod tests {
             Rule { id: "c".into(), on: true, over: Some(0), old_days: Some(4), old_kept: Some(5), ..Rule::default() },
             Rule { id: "d".into(), on: true, tags: vec![("a".into(), "".into()), ("b".into(), "&".into())], under: Some(9), days: Some(1), ..Rule::default() },
             Rule { id: "e".into(), on: true, prefix: "x".into(), markers: true, ..Rule::default() },
+            Rule {
+                id: "f".into(),
+                on: true,
+                moves: vec![Move { days: Some(0), to: "WARM".into(), ..Move::default() }, Move { days: Some(30), to: "COLD".into(), ..Move::default() }],
+                old_moves: vec![Move { days: Some(2), kept: Some(3), to: "COLD".into(), ..Move::default() }],
+                ..Rule::default()
+            },
+            Rule { id: "g".into(), on: true, moves: vec![Move { date: Some(20_000 * DAY), to: "COLD".into(), ..Move::default() }], ..Rule::default() },
         ];
         assert_eq!(read(&whole(&all.iter().map(write).collect::<String>())).unwrap(), all);
     }
@@ -341,8 +394,11 @@ mod tests {
             assert!(with(bad).is_err(), "{bad}");
         }
         let code = |x: &str| one(&format!("<Filter/><Status>Enabled</Status>{x}")).unwrap_err().code;
-        assert_eq!(code("<Transition><Days>1</Days><StorageClass>GLACIER</StorageClass></Transition>"), "NotImplemented");
-        assert_eq!(code("<NoncurrentVersionTransition/>"), "NotImplemented");
+        assert_eq!(one("<Filter/><Status>Enabled</Status><Transition><Days>1</Days><StorageClass>COLD</StorageClass></Transition>").unwrap().moves[0].to, "COLD");
+        assert_eq!(code("<Transition><Days>1</Days></Transition>"), "InvalidRequest");
+        assert_eq!(code("<NoncurrentVersionTransition/>"), "InvalidRequest");
+        assert_eq!(code("<Transition><Days>1</Days><Hours>1</Hours><StorageClass>COLD</StorageClass></Transition>"), "MalformedXML");
+        assert_eq!(code("<Transition><Days>5</Days><StorageClass>COLD</StorageClass></Transition><Expiration><Days>5</Days></Expiration>"), "InvalidRequest");
         assert_eq!(code(""), "InvalidRequest");
         assert_eq!(code("<Expiration><Days>0</Days></Expiration>"), "InvalidRequest");
         assert_eq!(code("<Expiration><Days>1.5</Days></Expiration>"), "InvalidArgument");

@@ -262,12 +262,20 @@ fn make_dir(to: &Path) -> Res<bool> {
 pub(super) fn failed_at<T>(p: &Path, e: io::Error) -> Res<T> {
     err(INTERNAL_ERROR, format!("{}: {e}", p.display()))
 }
+/// A file with this name says that the directory was restored. The server that the backup is of may still run, and have files in cheaper storage
+/// that are those of this one too: doors/files/tiers/left.rs sees to it that neither takes them from the other.
+pub const RESTORED: &str = "restored";
+
+pub(super) fn mark(dir: &Path) -> Res<()> {
+    std::fs::write(dir.join(RESTORED), "This is a backup, or was restored from one. A server that is started here deletes this file when it has seen that.\n").or_else(|e| failed_at(dir, e))
+}
 /// Moves what has been made to its place.
 fn put_in_place(stage: &Path, to: &Path) -> Res<()> {
     // the catalog comes last: without it no server takes the rest for a database
     for f in files::of(stage)?.iter().filter(|f| !files::is_named(f, CATALOG)) {
         std::fs::rename(f, to.join(f.file_name().unwrap()))?;
     }
+    mark(to)?;
     match std::fs::rename(stage.join(DIR), to.join(DIR)) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         r => r?,

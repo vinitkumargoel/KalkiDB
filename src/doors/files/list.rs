@@ -3,6 +3,7 @@ use super::uploads::From;
 use super::which::Which;
 use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
+use crate::doors::s3;
 use crate::types::bson::*;
 use std::sync::{RwLock, RwLockReadGuard};
 
@@ -154,6 +155,23 @@ impl Files {
             o.bool("singleBatch", true);
         })
     }
+    /// The same as cards, with their tags. The last one says where to go on, if there were as many as asked for.
+    pub(super) fn cards_with_tags(&mut self, bucket: &str, prefix: &str, from: &Start, most: usize) -> Res<Vec<Card>> {
+        let r = self.ask(|o| {
+            o.str("find", OBJECTS);
+            let filter = doc(|o| {
+                o.str("b", bucket);
+                o.doc("k", &range(prefix, from));
+            });
+            o.doc("filter", &filter);
+            o.doc("sort", &doc(|o| ["b", "k"].iter().for_each(|k| o.i32(k, 1))));
+            o.doc("projection", &doc(|o| ["h", "m", "s", "cs", "c"].iter().for_each(|k| o.i32(k, 0))));
+            o.i32("limit", most as i32);
+            o.i32("batchSize", most as i32);
+            o.bool("singleBatch", true);
+        })?;
+        get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).map(|d| card(d.v)).collect()
+    }
     /// All buckets, by name, and when each was made.
     pub fn buckets(&mut self) -> Res<Vec<(String, i64)>> {
         let (mut all, mut last) = (vec![], String::new());
@@ -207,6 +225,8 @@ impl Files {
         }
         let begun = self.uploads(name, &From::Key(String::new()), usize::MAX >> 33)?;
         self.delete(BUCKETS, &Which::of(&b).filter(name), 1)?;
+        // (if this can't be done now, it is before there is a bucket with this name again)
+        let _ = s3::forget_policy(&self.srv, name);
         // (not before: whoever ends an upload holds it, and waits for the gate. What is left if this fails is given up in time)
         drop(alone);
         for u in begun {

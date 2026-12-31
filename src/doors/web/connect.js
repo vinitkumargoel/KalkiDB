@@ -5,10 +5,10 @@
 const { openConnect, usePage } = (() => {
 /** `kind` and `lang` are what is chosen. `pwd` stays in this page and goes when it closes. `from`: what was connected when it opened. */
 const C = { kind: "db", lang: {}, host: "", db: "", coll: "", bucket: "", pwd: "", env: "", back: "", open: null, from: null, came: null, timer: 0 };
-const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], agents: ["AI agents", "MCP server", "agents"] };
+const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], sftp: ["Files over SFTP", "sftp, FileZilla", "folder"], agents: ["AI agents", "MCP server", "agents"], metrics: ["Monitoring", "Prometheus, health", "metrics"] };
 for (const [k, x] of Object.entries({ terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.4 5.7 12 3z"/>' })) SIGNS[k] ??= x;
-/** How each of the four doors is: its port if it is open, the option that opens it, and where it listens. */
-const doorOf = k => ({ http: { port: ME.httpPort, at: ME.httpAt, option: "--http", usual: 3000 }, files: { port: ME.s3Port, at: ME.s3At, option: "--s3", usual: 4000 }, agents: { port: ME.agentsPort, at: ME.agentsAt, option: "--mcp", usual: 2000 } })[k] || { port: ME.port, at: C.open, option: "--bind_ip" };
+/** How each door is: its port if it is open, the option that opens it, and where it listens. */
+const doorOf = k => ({ http: { port: ME.httpPort, at: ME.httpAt, option: "--http", usual: 3000 }, files: { port: ME.s3Port, at: ME.s3At, option: "--s3", usual: 4000 }, sftp: { port: ME.sftpPort, at: ME.sftpAt, option: "--sftp", usual: 6000 }, metrics: { port: ME.metricsPort, at: ME.metricsAt, option: "--metrics", usual: 5000 }, agents: { port: ME.agentsPort, at: ME.agentsAt, option: "--mcp", usual: 2000 } })[k] || { port: ME.port, at: C.open, option: "--bind_ip" };
 const HOLE = "<password>", secret = () => C.pwd ? encodeURIComponent(C.pwd).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()) : HOLE;
 /** The address with the host and the database that are chosen. */
 function reachUri(password, db = C.db) {
@@ -36,6 +36,8 @@ const LANGS = {
   shell: () => ({ mongosh: "mongosh", kalkidb: "kalkidb shell", compass: "Compass", backup: "Backup", imports: "Import" }),
   http: () => ({ curl: "curl", js: "JavaScript", python: "Python", go: "Go", php: "PHP" }),
   files: () => ({ aws: "AWS CLI", js: "JavaScript", python: "Python" }),
+  sftp: () => ({ sftp: "sftp", apps: "FileZilla and others", rclone: "rclone" }),
+  metrics: () => ({ prometheus: "Prometheus", health: "Health check" }),
   agents: () => ({ claude: "Claude Code", codex: "Codex", cursor: "Cursor and others" }),
 };
 /** The steps: title, a line of help, code, and what else stands there. */
@@ -78,6 +80,20 @@ const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang],
       python: [["Get the package", "", code("pip install boto3", "sh", "Terminal")], ["Store a file", "", code(`import boto3\nfrom botocore.config import Config\n\ns3 = boto3.client("s3", endpoint_url=${js(url)}, region_name="us-east-1",\n    aws_access_key_id="KEY_ID", aws_secret_access_key="SECRET",\n    config=Config(s3={"addressing_style": "path"}))\ns3.upload_file("photo.jpg", ${js(b)}, "photo.jpg", ExtraArgs={"ContentType": "image/jpeg"})`, "py", "main.py")]],
     }[lang], ["What other programs ask for", "", null, facts([["Endpoint", `<code>${esc(url)}</code>`], ["Region", "<code>us-east-1</code>, or any other"], ["Bucket names", "In the path, also called path style"]])]];
   },
+  sftp(lang) {
+    const host = new URL(urlOf(ME.sftpAt, 1, "")).hostname.replace(/^\[|\]$/g, ""), port = ME.sftpPort || ME.port + 6000, b = C.bucket;
+    return [keyStep("buckets", "news3key", "The same keys as for S3. The id is the user name, and the secret is the password."), ...{
+      sftp: [["Connect", "It asks for the secret. The first time it shows the server's own key, which is in the server's log too.", code(`sftp -P ${port} KEY_ID@${host}`, "sh", "Terminal")], ["Store and list files", "Buckets are the folders on top.", code(`cd ${sh(b)}\nput photo.jpg\nls -l\nget photo.jpg copy.jpg`, "text", "sftp")]],
+      apps: [["Add a connection", "In FileZilla, WinSCP, Cyberduck or another program for files.", null, facts([["Protocol", "SFTP"], ["Host", `<code>${esc(host)}</code>`], ["Port", `<code>${port}</code>`], ["User name", "<code>KEY_ID</code>"], ["Password", "<code>SECRET</code>"], ["Folder", `<code>/${esc(b)}</code>`]])]],
+      rclone: [["Set up the command", "Once for each machine.", code(`rclone config create kalkidb sftp host=${host} port=${port} user=KEY_ID pass=SECRET`, "sh", "Terminal")], ["Copy a folder", "Only what is new or different is sent.", code(`rclone sync photos ${sh(`kalkidb:/${b}/photos`)}`, "sh", "Terminal")]],
+    }[lang]];
+  },
+  metrics(lang) {
+    const url = urlOf(ME.metricsAt, ME.metricsPort || ME.port + 5000, ""), { protocol, host } = new URL(url);
+    if (lang === "health") return [["Ask for it", "It needs no sign-in, and answers 200 while the server can be used, else 503.", code(`curl -i ${url}/health`, "sh", "Terminal")], ["Restart only what hangs", "Use this address where a wrong answer restarts the server.", code(`${url}/health/live`, "uri", "Address")]];
+    return [...ME.auth ? [["Make a user for it", "It may see the numbers and none of your data.", code('db.getSiblingDB("admin").createUser({ user: "prometheus", pwd: passwordPrompt(), roles: ["clusterMonitor"] })', "js", "mongosh")]] : [],
+      ["Tell Prometheus", ME.auth ? "Put the password into the file that is named there." : "", code(`scrape_configs:\n  - job_name: kalkidb\n${protocol === "https:" ? "    scheme: https\n" : ""}${ME.auth ? "    basic_auth:\n      username: prometheus\n      password_file: /etc/prometheus/kalkidb-password\n" : ""}    static_configs:\n      - targets: ["${host}"]`, "yaml", "prometheus.yml")]];
+  },
   agents(lang) {
     const url = agentsUrl(), auth = "Authorization: Bearer KEY";
     return [keyStep("agents", "newagent", "You choose the collections, the fields it doesn't get, and which changes wait for your yes."), ...{
@@ -90,7 +106,7 @@ const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang],
 const keyStep = (page, make, help) => ["Make a key", help, null, ME.auth ? `<div class="row">${btn("connkey", `${sign("plus")}${make === "newagent" ? "New agent" : "New key"}`, "small", `${page} ${make}`)}${C.from?.length ? `<span class="help">${many(C.from.length, make === "newagent" ? "agent" : "key")} so far</span>` : ""}</div>` : `<p class="help">The button for it is here once you have signed in.</p>`];
 
 // ---- code in colours, with what is still to be filled in marked ----
-const CODE_WORDS = { js: "import|from|const|let|await|async|new|return|export", py: "import|from|print|for|in|def|return", go: "package|import|func|var|if|nil|defer|map|any|string|return", java: "import|public|class|static|void|new|try|String", rust: "use|async|fn|let|await|pub|mut", php: "require|new|true|false", cs: "using|var|new|await", sh: "export|npm|pip|go|cargo|composer|pecl|dotnet|curl|node|python|php|aws|claude|mongosh|kalkidb|mongodump|mongorestore|mongoimport" };
+const CODE_WORDS = { js: "import|from|const|let|await|async|new|return|export", py: "import|from|print|for|in|def|return", go: "package|import|func|var|if|nil|defer|map|any|string|return", java: "import|public|class|static|void|new|try|String", rust: "use|async|fn|let|await|pub|mut", php: "require|new|true|false", cs: "using|var|new|await", sh: "export|npm|pip|go|cargo|composer|pecl|dotnet|curl|node|python|php|aws|claude|mongosh|kalkidb|mongodump|mongorestore|mongoimport|sftp|rclone" };
 const HOLES = /&#60;password&#62;|\b(KEY_ID|SECRET|KEY)\b/g;
 function tint({ text, lang }) {
   const holes = s => esc(s).replace(HOLES, m => `<mark>${m}</mark>`);
@@ -112,11 +128,14 @@ function connFields() {
   const db = choice("db", "Database", dbs.length ? dbs : [C.db], C.db), coll = choice("coll", "Collection", colls.length ? colls : [C.coll], C.coll);
   const host = `<label>Host<input name="host" data-conn value="${esc(C.host)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>`;
   const pwd = ME.auth ? `<label>Password of ${esc(plain(ME.user))}<input name="pwd" type="password" data-conn value="${esc(C.pwd)}" autocomplete="off" placeholder="Optional"></label>` : "";
-  const all = { db: host + db + coll + pwd, shell: host + db + coll, http: db + coll, files: choice("bucket", "Bucket", F.buckets?.length ? F.buckets.map(b => b.name) : [C.bucket], C.bucket), agents: "" }[k];
+  const bucket = choice("bucket", "Bucket", F.buckets?.length ? F.buckets.map(b => b.name) : [C.bucket], C.bucket);
+  const all = { db: host + db + coll + pwd, shell: host + db + coll, http: db + coll, files: bucket, sftp: bucket }[k];
   return all ? `<div class="connfields">${all}</div>` : "";
 }
 /** Whether what is chosen has to be turned on first. */
-const isOff = () => !["db", "shell"].includes(C.kind) && (!ME.auth || !doorOf(C.kind).port);
+const isOff = () => !["db", "shell"].includes(C.kind) && (needsAuth() || !doorOf(C.kind).port);
+/** Whether there is no sign-in yet, which every way needs that is turned on, but for the numbers. */
+const needsAuth = () => !ME.auth && C.kind !== "metrics";
 /** What stands in the way of programs elsewhere, if anything does. */
 function connState() {
   const d = doorOf(C.kind);
@@ -124,10 +143,10 @@ function connState() {
   const how = C.kind === "db" || C.kind === "shell" ? `${ME.auth ? "" : "--auth "}--bind_ip 0.0.0.0` : `${d.option} 0.0.0.0:${d.port}`;
   return `<p class="near">${icon("info")}<span>Only programs on the server's own machine can connect. For others, start it with <code>${how}</code></span></p>`;
 }
-const turnOn = () => { const d = doorOf(C.kind); return ["Turn it on", `Add this to the command that starts the server, and restart it.${ME.auth ? "" : " From then on it asks for a sign-in, and this page has you create the first user."}`, code(`${ME.auth ? "" : "--auth "}${d.option} ${ME.port + d.usual}`, "text", "Server option")] };
+const turnOn = () => { const d = doorOf(C.kind); return ["Turn it on", `Add this to the command that starts the server, and restart it.${!needsAuth() ? "" : " From then on it asks for a sign-in, and this page has you create the first user."}`, code(`${needsAuth() ? "--auth " : ""}${d.option} ${ME.port + d.usual}`, "text", "Server option")] };
 const connSteps = () => `<ol class="connsteps">${[...isOff() ? [turnOn()] : [], ...STEPS[C.kind](langNow())].map(([t, help, c, more]) => `<li><div class="steph"><div><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}</div>${c ? more || "" : ""}</div>${c ? block(c) : more || ""}</li>`).join("")}</ol>`;
 const langNow = () => { const all = LANGS[C.kind](); return C.lang[C.kind] in all ? C.lang[C.kind] : Object.keys(all)[0] };
-const connWatch = () => isOff() || C.kind === "shell" && langNow() !== "mongosh" && langNow() !== "kalkidb" && langNow() !== "compass" || !C.from ? "" : C.came ? `<span class="c-dot on">${icon("ok")}</span><span><b>${C.came}</b></span>` : `<span class="c-dot"></span><span><b>Waiting for ${{ db: "your program", shell: "the shell", http: "the first request", files: "the first request", agents: "the first call" }[C.kind]}</b> <span class="help">This changes by itself once it is there.</span></span>`;
+const connWatch = () => isOff() || C.kind === "shell" && langNow() !== "mongosh" && langNow() !== "kalkidb" && langNow() !== "compass" || !C.from ? "" : C.came ? `<span class="c-dot on">${icon("ok")}</span><span><b>${C.came}</b></span>` : `<span class="c-dot"></span><span><b>Waiting for ${{ db: "your program", shell: "the shell", http: "the first request", files: "the first request", sftp: "the first sign-in", agents: "the first call" }[C.kind]}</b> <span class="help">This changes by itself once it is there.</span></span>`;
 const connBody = () => `<div class="langs" role="tablist" aria-label="Language or program">${Object.entries(LANGS[C.kind]()).map(([k, t]) => `<button type="button" role="tab" aria-controls="steps-${C.kind}" data-act="connlang" data-arg="${k}" aria-selected="${k === langNow()}" tabindex="${k === langNow() ? 0 : -1}">${t}</button>`).join("")}</div><div class="conndoor">${connState()}</div><div class="connform">${connFields()}</div><div class="connlist" role="tabpanel" id="steps-${C.kind}" aria-label="Steps">${connSteps()}</div>`;
 /** Does something for one of the ways, whichever is chosen in the dialog. The tab of the page Buckets always shows files. */
 const as = (kind, f) => { const was = C.kind; C.kind = kind; try { return f() } finally { C.kind = was } };
@@ -156,7 +175,7 @@ async function openConnect(kind, more = {}) {
   if (!(kind in WAYS)) kind = C.kind in WAYS ? C.kind : "db";
   Object.assign(C, { kind, pwd: "", host: "", lang: C.lang || {} });
   connNames(more);
-  const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && ME.auth ? "" : '<span class="c-off">Off</span>' };
+  const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && (ME.auth || k === "metrics") ? "" : '<span class="c-off">Off</span>' };
   dlg.innerHTML = `<div class="conn"><header><div><h2 id="connt" tabindex="-1">Connect to KalkiDB</h2><p class="help"><code>${esc(address())}</code>${ME.set ? ` · replica set ${esc(ME.set)}` : ""}${ME.tls ? " · encrypted" : ""} · version ${esc(ME.version || "")}</p></div><button type="button" class="only" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
 <label class="waypick"><span class="hidden">Way to connect</span><select data-change="connway">${Object.entries(WAYS).map(([k, [t, sub]]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${t}: ${sub}${port(k) ? " (off)" : ""}</option>`).join("")}</select></label><nav aria-label="Ways to connect">${Object.entries(WAYS).map(([k, [t, sub, s]]) => `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>`).join("")}</nav>
 <div class="connbody" data-connbody=""></div><footer class="connwatch" role="status" hidden></footer></div>`;
@@ -180,9 +199,12 @@ const ARRIVED = {
   },
   http: async () => (await askKeys("list")).keys.map(k => ({ id: String(k.id), n: Number(k.calls || 0), t: `The first request came with the key ${esc(plain(k.label))}` })),
   files: async () => (await look("admin", { manageS3Keys: "list" })).keys.map(k => ({ id: k.id, n: Number(k.calls || 0), t: `The first request came with the key ${esc(plain(k.label || k.id))}` })),
+  // (nobody counts who reads the numbers)
+  metrics: async () => null,
   agents: async () => { const [r, log] = await Promise.all([askAgents("list"), askAgents("log")]), n = new Map(log.last.map(l => [l._id, l.calls])); return r.agents.map(a => ({ id: a.id, n: Number(n.get(a.id) || 0), t: `${esc(plain(a.label))} made its first call` })) },
 };
 ARRIVED.shell = ARRIVED.db;
+ARRIVED.sftp = ARRIVED.files;
 async function watchConn(first) {
   clearTimeout(C.timer);
   const kind = C.kind, here = () => C.kind === kind && $(".conn .connwatch");
@@ -210,7 +232,7 @@ Object.assign(ACT, {
   connway: a => { C.kind = a; keepConn(); drawConn(true); $(".connbody", dlg).scrollTop = 0; return watchConn(true) },
   connlang: (a, b) => { const e = b.closest(".conn"); C.lang[$(".connbody", e).dataset.connbody || C.kind] = a; keepConn(); drawConn(true); $(".langs [aria-selected=true]", e)?.focus() },
   connenv: (a, b) => { const e = b.closest(".conn"); C.env = a; keepConn(); drawConn(); $(".connlist .seg [aria-pressed=true]", e)?.focus() },
-  connkey: async a => { const [page, make] = a.split(" "); const kind = page === "buckets" ? "files" : page === "agents" ? "agents" : "http", { db, coll, bucket } = C;
+  connkey: async a => { const [page, make] = a.split(" "); const kind = page === "buckets" ? dlg.open && C.kind === "sftp" ? "sftp" : "files" : page === "agents" ? "agents" : "http", { db, coll, bucket } = C;
     dlg.close(); await atPage(page, make, page === "buckets" ? () => F.all = "keys" : undefined);
     if (dlg.open) dlg.addEventListener("close", () => setTimeout(() => { if (!dlg.open) openConnect(kind, { db, coll, bucket }) }), { once: true }); // back to the steps, which need the key
   },

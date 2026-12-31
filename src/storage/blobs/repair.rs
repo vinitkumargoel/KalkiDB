@@ -1,10 +1,11 @@
 //! Saves what can be read of damaged volumes to a new data directory, for `--repairTo`.
 use super::open::paths;
 use super::shared::is_shared;
-use super::volume::{FORMAT, HEAD, HEADER, Volume, id_of, readable};
+use super::volume::{FORMAT, HEAD, HEADER, Volume, id_of, name, readable};
 use super::walk::Found;
 use super::{Blobs, DIR};
-use crate::base::sys::{self, FileExt};
+use crate::base::sys;
+use crate::storage::spread::{Body, Drives, Local};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -19,17 +20,31 @@ pub struct Saved {
 }
 /// Copies the intact pieces of all volumes in the data directory `from` to new volumes in `to`. Changes nothing in `from`.
 pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
-    let (old, new) = (paths(&from.join(DIR))?, to.join(DIR));
+    let (dir, new) = (from.join(DIR), to.join(DIR));
+    let mut old: Vec<_> = paths(&dir)?.into_iter().map(|p| (p, None)).collect();
+    let mut away = 0;
+    if let Some(d) = Drives::load(&dir, Arc::new(Local), true)? {
+        old.extend(d.open_all()?.into_iter().map(|s| (dir.join(name(s.id())), Some(s))));
+        old.sort_by(|a, b| a.0.cmp(&b.0));
+        away = d.shown().away;
+    }
     if !old.is_empty() {
         sys::private_dirs(&new)?;
         sys::sync_dir(to)?;
     }
     let mut bad = vec![];
-    for p in old {
+    if away > 0 {
+        bad.push(format!("{away} volumes of stored files, of which too many drives are missing,"));
+    }
+    for (p, spread) in old {
         // its id is in its name too, so nothing depends on its beginning
         let id = id_of(&p).unwrap_or(0);
-        let mut v = Volume::of(id, id, FORMAT, p.clone(), File::open(&p)?);
-        let len = v.file.metadata()?.len();
+        let file = match spread {
+            Some(s) => Body::Many(s),
+            None => File::open(&p)?.into(),
+        };
+        let mut v = Volume::of(id, id, FORMAT, p.clone(), file);
+        let len = v.file.len()?;
         if len <= HEADER {
             continue; // a crash left it before anything was in it
         }

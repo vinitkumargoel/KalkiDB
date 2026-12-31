@@ -31,9 +31,16 @@ What a server needs before other machines may reach it, the most important first
 - **TLS:** `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`. Without it, passwords are never sent as they are, but whoever is in between reads the data and can act
   in the name of who is signed in. `preferTLS` and `allowTLS` still take plain connections. Clients have to check the certificate: `--tlsAllowInvalidCertificates` gives up most of what TLS is for.
 - **Certificates of clients:** a server with a `--tlsCAFile` asks each client for one, unless `--tlsAllowConnectionsWithoutCertificates` is there. The dashboard can't ask for it, so it needs `--auth` as well.
-- **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, and use TLS here too: whoever reads a signed link on its way can use it until it ends.
+- **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, or for [one folder with only what it does](files.md#folders-single-actions-and-conditions), and use TLS here too: whoever reads a signed link on its way can use it until it ends.
   [More about keys](files.md#keys-from-a-script)
-- **Web addresses that are told of new files** can't lead to this machine or into a private network, unless `--fileEventsTo` names them. Name single addresses, not whole networks: who may set them could look around there.
+- **Files over SFTP:** the port of `--sftp` takes the same keys as `--s3`, and users with their password, who may do no more there than elsewhere. It gives no shell. The file `sftp_host_key` in the data folder is what programs know the server by, so keep it to yourself.
+  [More](sftp.md)
+- **Prometheus:** the numbers at `--metrics` need a user with the role `clusterMonitor`. Its password comes with every request, so use TLS when Prometheus is on another machine. `/health` answers everyone, with nothing but yes or no.
+  [More](metrics.md)
+- **Web addresses that are told of new files, and cheaper storage for old ones,** can't lead to this machine or into a private network, unless `--fileEventsTo` names them. Name single addresses, not whole networks: who may set them could look around there.
+  The same holds for [event targets](event-targets.md), such as Kafka and PostgreSQL. A password goes to them over TLS, or without it only to addresses that are named there.
+- **Copies of buckets on other servers** have the same limit, with `--bucketCopiesTo`. Give a copy a key of the other server that may only use that one bucket.
+- **Services that change files as they are read** get those files, so only an administrator can say where they are, and the same rule holds for their addresses. [More about them](files.md#change-a-file-as-it-is-read)
 
 ## Replica sets and clusters
 

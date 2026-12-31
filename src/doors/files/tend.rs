@@ -14,7 +14,7 @@
 //! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
 //!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, numbers, rules};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, locks, numbers, rules};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -54,7 +54,7 @@ pub(super) fn hurries() -> bool {
     cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
 }
 impl Times {
-    fn new() -> Times {
+    pub(super) fn new() -> Times {
         let s = Duration::from_secs;
         if hurries() {
             return Times { first: s(1), every: s(2), margin: s(12), look: s(1) };
@@ -68,6 +68,7 @@ impl Times {
 }
 /// Begins with it, in a thread of its own. Costs nothing on a server that has no files.
 pub fn tend(srv: &Arc<Server>) {
+    locks::now(); // (a jump of the clock is one from here on)
     let srv = srv.clone();
     if let Err(e) = std::thread::Builder::new().name("files".into()).stack_size(4 << 20).spawn(move || Tending::new(srv).run()) {
         say('W', "STORAGE", &format!("the space of deleted files will not be freed before a restart: {e}"));
@@ -114,6 +115,7 @@ impl Tending {
                 rules.clock_was_set(by);
             }
             clock = (Instant::now(), now_ms());
+            locks::now();
             // while somebody copies the data directory, it rests
             if gate::shut() {
                 continue;
@@ -122,8 +124,12 @@ impl Tending {
             let r = hurt::look(&self.srv);
             self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();
+            let r = blobs.tend_drives().map_err(Err::from);
+            let heals = matches!(r, Ok(true));
+            self.tell("looking after the drives with stored files", r.map(|_| ()));
             let due = looked.elapsed() >= self.times.look;
-            if more || due || blobs.wanted() {
+            // (with fewer pieces than there should be, those come before all else)
+            if (more || due) && !heals || blobs.wanted() {
                 if due && !more {
                     let r = blobs.check_some(CHECKED).map_err(Err::from);
                     self.tell("checking files", r);
@@ -133,6 +139,7 @@ impl Tending {
                 self.tell("freeing the space of deleted files", r.map(|_| ()));
                 looked = Instant::now();
             }
+            more |= heals;
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
                 blobs.look_again();

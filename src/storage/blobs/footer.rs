@@ -11,7 +11,6 @@ use super::volume::{HEADER, PLAIN, Volume, front};
 use super::walk::Found;
 use super::{Blobs, Id, Spot};
 use crate::base::report::say;
-use crate::base::sys::{self, FileExt};
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use std::io;
 use std::sync::Arc;
@@ -67,6 +66,10 @@ impl Volume {
                 self.list.store(at, Release);
                 self.end.store(end, Release);
                 self.synced.store(end, Release);
+                // (without that a start only takes longer)
+                if let Err(e) = self.file.seal() {
+                    eprintln!("{}: the index of its parts could not be written: {e}", self.path.display());
+                }
             }
             Ok(None) => {}
             // (a full disk, for one)
@@ -172,7 +175,7 @@ impl Blobs {
         let all: Vec<Arc<Volume>> = self.known(|k| k.volumes.values().filter(|v| v.headless.load(Relaxed)).cloned().collect());
         for v in all {
             // (see write_list_of)
-            if sys::names(&v.file)? == 1 {
+            if v.file.can_mend_front()? {
                 let was = front(v.born, v.format);
                 v.file.write_all_at(&if v.born == v.id { was } else { super::renamed(&was, v.id) }, 0)?;
                 v.file.sync_data()?;
@@ -189,9 +192,12 @@ impl Blobs {
     }
     /// The same for one volume, if it is not the newest: that one may still be added to.
     pub(super) fn write_list_of(&self, v: &Volume) -> io::Result<()> {
+        if v.file.spread().is_some() && !v.full() && v.synced() < v.end() && v.file.may_end()? && v.file.sync_all().is_ok() {
+            v.synced.store(v.end(), Release);
+        }
         // a backup in this file system has the same file under a second name, and must stay as it is
         // (and one that could not be flushed to its end can't be trusted to be on disk)
-        if v.full() || v.unsure.load(Acquire) || v.synced() < v.end() || sys::names(&v.file)? > 1 {
+        if v.full() || v.unsure.load(Acquire) || v.synced() < v.end() || !v.file.may_end()? {
             return Ok(());
         }
         // (nobody may choose it for writing meanwhile)

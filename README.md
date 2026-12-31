@@ -113,6 +113,9 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Let AI agents use the data, with approval for changes, and look at slow queries | `--mcp 29017`, together with `--auth`, then [make a key](docs/mcp.md) in the dashboard |
 | Let Cloudflare Workers and other programs use the data over HTTP | `--http 30017`, together with `--auth`, then [make a key](docs/http.md) in the dashboard |
 | Store files too, with the programs and libraries for Amazon's S3 | `--s3 31017`, together with `--auth`, then [make a key](docs/files.md) in the dashboard |
+| Keep stored files when a disk fails | `--filesOn` with [the drives to spread them over](docs/drives.md), or a replica set |
+| Let FileZilla, `scp` and others use the same files over SFTP | `--sftp 33017`, together with `--auth`, then [connect with a key](docs/sftp.md) |
+| Let Prometheus and load balancers watch the server | `--metrics 32017`, then [tell Prometheus](docs/metrics.md) |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `kalkidb shell` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
@@ -166,7 +169,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
 | **[AI agents](docs/mcp.md)** | MCP in the server itself: reading, hidden fields, changes with approval, and a record of each | a key only, so programs that need OAuth, such as ChatGPT on the web, can't connect; not in a sharded cluster |
 | **[HTTP](docs/http.md)** | MongoDB's queries as web requests, with a key for each program | not tried on Vercel or AWS Amplify themselves; no change streams, and not in a sharded cluster |
-| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; no object lock, and not in a sharded cluster |
+| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; not in a sharded cluster |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
 Of the 561 features we test, 538 give MongoDB's answer in every case and 23 differ in part. None is missing.
@@ -196,6 +199,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [AI agents over MCP](docs/mcp.md): Claude Code, Codex, Gemini CLI and others, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Storing files, as with S3](docs/files.md): images, documents and backups in the same server, with aws cli, boto3, JavaScript and browsers
+- [Stored files on several drives](docs/drives.md): some of them may fail and no file is lost
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [The log](docs/logs.md): errors, crashes and slow queries, and how to send those of a time frame to someone
 - [Compatibility](docs/compatibility.md): what works, feature by feature
@@ -213,6 +217,9 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [On Windows](docs/windows.md): how to build it, what is different, and what nobody has tried yet
 - [On macOS](docs/macos.md): how to build it, what is different, and what nobody has tried yet
 - [Alerts](docs/alerts.md): being told by email, Slack or webhook when the disk fills up, a backup fails or a member goes down
+- [Files over SFTP](docs/sftp.md): FileZilla, `scp` and others on the same buckets
+- [Metrics for Prometheus](docs/metrics.md), and a health check for load balancers
+- [Event targets](docs/event-targets.md): telling Kafka, Redis, PostgreSQL, RabbitMQ or a webhook when files change
 - [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database

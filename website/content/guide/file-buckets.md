@@ -37,6 +37,42 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 
 The first rule deletes files under `logs/` after 30 days. The second deletes old versions after 90 days, and uploads that were never finished after 2. Rules can choose files by the beginning of the name, tags and size. The server looks once an hour, so a file goes up to an hour after its time.
 
+## Move old files to cheaper storage
+
+Old files can leave your disk for Amazon S3 or a service like it, Google Cloud Storage or Azure Blob Storage. Programs read them from KalkiDB as before. Say where they go on the dashboard's page **Buckets**, tab **Cheaper storage**, or with a command:
+
+```js
+db.adminCommand({ manageFileTiers: "create", name: "COLD", kind: "s3", endpoint: "https://s3.eu-central-1.example.com", region: "eu-central-1", bucket: "old-files", id: "AKIA…", secret: "…" })
+```
+
+Then name it in a rule as the storage class:
+
+```python
+s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"Rules": [
+    {"ID": "old", "Status": "Enabled", "Filter": {"Prefix": "2024/"}, "Transitions": [{"Days": 90, "StorageClass": "COLD"}]}]})
+```
+
+- The copy on your disk goes only when the moved one has been checked.
+- While the other service is away, reading a moved file is refused with 503. Everything else goes on.
+- Files under 128 KB stay on your disk, unless the rule has a size of its own.
+- To bring a file back, copy it onto itself with `--storage-class STANDARD`.
+- **A backup doesn't hold the content of moved files.** Set `keepDays` to at least as long as you keep backups.
+- There is no way back to an older KalkiDB once files have moved.
+
+Google and Azure need [other fields](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/files.md#moving-old-files-to-cheaper-storage).
+
+## Copy or delete many files at once
+
+A job runs on the server, and goes on when your program ends or the server restarts. Make one on the dashboard's page **Buckets**, tab **Jobs**, or with a command:
+
+```js
+db.adminCommand({ manageFileJobs: "create", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive" })
+db.adminCommand({ manageFileJobs: "create", kind: "expire", bucket: "photos", prefix: "tmp/", days: 30 })
+db.adminCommand({ manageFileJobs: "list" })
+```
+
+`expire` deletes files, as a program would: a bucket that keeps versions keeps them as old ones. A copy leaves files that are there already, unless you say `replace: true`. `manageFileJobs: "get"` with the `id` names each file that failed, and why.
+
 ## Tag files and find them
 
 A tag is a name with a value that you give a file, such as `project=zoo`.
@@ -61,6 +97,15 @@ aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", 
 ```
 
 `http://host:31017/photos/public/cat.jpg` then works without a key. `aws s3api delete-bucket-policy --bucket photos` closes it again.
+
+A bucket policy can also name access keys and users, and refuse something to all. This one closes a folder, whatever else a key may do:
+
+```bash title="aws"
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::photos/private/*"}]}'
+```
+
+To name a key or a user, write `"Principal": {"AWS": "arn:aws:iam:::user/KALKI…"}` with the id of the key or the name of the user. [More about access rights](security.md#limit-a-key-to-a-folder)
 
 ## Host a static website from a bucket
 
@@ -101,5 +146,41 @@ ok = hmac.compare_digest(mine, v1) and abs(time.time() - int(t)) < 300
 - Addresses in private networks are refused unless `--fileEventsTo` names them, as `--fileEventsTo 127.0.0.1,10.0.0.0/8`.
 
 `{ manageFileEvents: "test", … }` sends a test message, and `"renew"` makes a new secret.
+
+## Send events to Kafka, Redis, PostgreSQL or RabbitMQ
+
+Make a target once for the server, on the dashboard's page **Event targets** or with a command. Then name it in a bucket's settings, or in S3's own notification setting:
+
+```js title="shell auth"
+db.adminCommand({ manageFileTargets: "create", target: { name: "stream", kind: "kafka", host: "kafka.example.com:9092", topic: "files" } })
+db.adminCommand({ manageFileTargets: "list" })
+```
+
+```python
+s3.put_bucket_notification_configuration(Bucket="photos", NotificationConfiguration={"QueueConfigurations": [
+    {"QueueArn": "arn:kalkidb:sqs::stream:kafka", "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]}]})
+```
+
+- The kinds are `kafka`, `redis`, `postgresql`, `amqp` (RabbitMQ) and `webhook`. MySQL, NATS, MQTT, NSQ and Elasticsearch are not among them.
+- Redis and PostgreSQL can also hold a mirror: one entry for each file that is there.
+- Messages wait for up to a day while a target is away, and uploads never wait for it.
+
+[All settings of targets](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/event-targets.md) are in the source's documentation.
+
+## Keep a copy on another server
+
+A bucket can have live copies on up to ten other servers: KalkiDB, MinIO, Amazon S3 or any other that speaks S3. Make the bucket there, and a key that may read and write it. Then choose "Add a copy" in the bucket's settings on the dashboard, or run:
+
+```js title="JavaScript"
+db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://files.eu.example.com", to: "photos-copy", accessKey: "KALKI…", secretKey: "…" })
+```
+
+- Each change goes there within moments. If the other server is away, changes wait, and are copied when it is back.
+- Files that you delete here stay there, unless you add `deletes: true`.
+- Only the newest state of each file is copied, with its headers, tags and locks. Older versions are not.
+- Two servers may copy to each other. Nothing goes in circles.
+- Addresses in private networks are refused unless `--bucketCopiesTo` names them, as `--bucketCopiesTo 10.0.0.0/8`.
+
+`{ manageBucketCopies: "list", … }` says how many files wait and what went wrong. `"update"` with `on: false` pauses a copy, `"compare"` looks through all files, and `"delete"` ends it. For rules by prefix and tag, use S3's own `put-bucket-replication` afterwards.
 
 **Next:** [keep small images in the database](small-files.md), or [back up the files](backups.md).

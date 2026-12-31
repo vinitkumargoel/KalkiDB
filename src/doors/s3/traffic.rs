@@ -18,7 +18,7 @@ use std::time::Instant;
 const KEPT: usize = 200;
 /// The places of the sums behind Event::Files. status/report.rs has them in this order, too.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Sum {
+pub enum Sum {
     /// Requests that have begun, and those that have ended. All others are only of the latter.
     Begun,
     Ended,
@@ -72,6 +72,22 @@ impl Trace {
         add(Sum::Begun, 1);
         let none = String::new;
         Trace(Some(Passing { at: now_ms(), begun: Instant::now(), key: (none(), none()), from, what: "unknown", sum: None, bucket: none(), file: none(), status: "", code: "", bytes: [0; 2], took: 0 }))
+    }
+    /// Something that is done over SFTP. `key`: the label and the id of a key, or the name of a user. It has been done to its end when it is told
+    /// how it was answered.
+    #[cfg(not(feature = "embed"))]
+    pub fn of_sftp(from: IpAddr, key: (String, String), what: &'static str, sum: Option<Sum>, bucket: &str, file: &str) -> Trace {
+        let mut t = Trace::begin(from);
+        t.set(|p| (p.key, p.what, p.sum, p.bucket, p.file) = (key, what, sum, bucket.into(), file.into()));
+        // (a file that is written has its answer when it is closed)
+        let left = matches!(sum, Some(Sum::Writes));
+        t.set(|p| (p.status, p.code) = if left { ("400 Bad Request", "IncompleteBody") } else { ("200 OK", "") });
+        t
+    }
+    /// Nothing that counts.
+    #[cfg(not(feature = "embed"))]
+    pub fn none() -> Trace {
+        Trace(None)
     }
     fn set(&mut self, f: impl FnOnce(&mut Passing)) {
         if let Some(p) = &mut self.0 {
@@ -171,7 +187,9 @@ fn what(m: Method, q: &Query, bucket: &str, file: &str, about: &'static str, cop
     match m {
         Options => ("preflight", None),
         Get if about == "versions" => ("list versions", lists),
+        Post if about == "select" => ("select", reads),
         _ if !about.is_empty() => (about, None),
+        Post if bucket.is_empty() => ("temporary key", None),
         Get if bucket.is_empty() => ("list buckets", lists),
         Get if file.is_empty() => (if q.has("uploads") { "list uploads" } else { "list" }, lists),
         Get => {
@@ -236,6 +254,7 @@ mod tests {
         assert_eq!(of(Method::Post, "delete", "b", ""), ("delete many", Some(Sum::Deletes)));
         assert_eq!(of(Method::Delete, "uploadId=a", "b", "k"), ("give up upload", None));
         assert_eq!(what(Method::Put, &Query::default(), "b", "", "cors", false), ("cors", None));
+        assert_eq!(what(Method::Post, &Query::default(), "b", "k", "select", false), ("select", Some(Sum::Reads)));
         assert_eq!(what(Method::Get, &Query::default(), "b", "", "versions", false), ("list versions", Some(Sum::Lists)));
     }
     #[test]

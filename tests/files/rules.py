@@ -1,10 +1,10 @@
 """Whether old files go by the rules of their buckets, and nothing else does. Run: python3 tests/files/rules.py [--many 1000000]
 Needs a debug build: with KALKIDB_FILES_HURRY a day of a rule lasts two seconds, and an hour between two runs does too.
 --many: how long a run takes with so many files, and what others notice of it."""
-import concurrent.futures, datetime, os, random, re, subprocess, sys, tempfile, threading, time
+import concurrent.futures, datetime, os, random, re, sys, tempfile, threading, time
 import pymongo
 from bson import ObjectId
-from lab import code_of, keys_of, refused, until
+from lab import clock_of, code_of, keys_of, refused, until
 from server import Server, free_port
 
 HURRY = {"KALKIDB_FILES_HURRY": "1"}
@@ -61,7 +61,7 @@ def forms(s):
     [r] = s3.get_bucket_lifecycle_configuration(Bucket=b)["Rules"]
     assert r["Filter"] == {"Prefix": "old/"} and r["ID"] and r["Expiration"] == {"Days": 9}, r
     kept = s3.get_bucket_lifecycle_configuration(Bucket=b)["Rules"]
-    refused(lambda: give(s, b, rule(Transitions=[{"Days": 1, "StorageClass": "GLACIER"}])), "NotImplemented")
+    refused(lambda: give(s, b, rule(Transitions=[{"Days": 1, "StorageClass": "GLACIER"}])), "InvalidStorageClass")   # see tiers.py
     for bad in [
         [rule(), rule()],
         [rule(Expiration={"Days": 0})],
@@ -218,43 +218,12 @@ def busy_writers(s, seconds=20):
     until(lambda: not keys_of(s.s3, b), 20, "all are gone in the end")
 
 
-SHIM = """
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-int clock_gettime(clockid_t id, struct timespec *t) {
-    static int (*real)(clockid_t, struct timespec *);
-    if (!real) real = dlsym(RTLD_NEXT, "clock_gettime");
-    int r = real(id, t);
-    long by = 0;
-    FILE *f = id == CLOCK_REALTIME ? fopen(getenv("CLOCK_FILE"), "r") : 0;
-    if (f) { if (fscanf(f, "%ld", &by) != 1) by = 0; fclose(f); }
-    t->tv_sec += by;
-    return r;
-}
-"""
-
-
 def clock():
     """A clock that is set while the server runs. Left out without a C compiler."""
-    d = tempfile.mkdtemp(prefix="kalkidb-files-")
-    lib, at = os.path.join(d, "clock.so"), os.path.join(d, "clock")
-    with open(lib + ".c", "w") as f:
-        f.write(SHIM)
-    try:
-        subprocess.run(["cc", "-shared", "-fPIC", "-o", lib, lib + ".c", "-ldl"], check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError):
+    set, env = clock_of()
+    if not set:
         return "no clock was set (no C compiler)"
-
-    def set(seconds):
-        with open(at + ".new", "w") as f:
-            f.write(str(seconds))
-        os.rename(at + ".new", at)
-
-    set(0)
-    with Server(inside=True, env={**HURRY, "LD_PRELOAD": lib, "CLOCK_FILE": at}) as s:
+    with Server(inside=True, env={**HURRY, **env}) as s:
         b = bucket(s, "clock", a=0, b=0)
         old = bucket(s, "clock-old", a=LONG_AGO)
         give(s, b, rule())

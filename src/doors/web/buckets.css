@@ -24,7 +24,7 @@ main section>.bk-tiles.strip{margin:-16px -20px 0;border-width:0 0 1px;border-ra
 .bk-copy{display:inline-flex;max-width:100%;align-items:center;gap:2px;border:1px solid var(--line);border-radius:7px;background:var(--panel);padding-left:10px;height:30px;vertical-align:middle}.bk-copy code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bk-copy button.only{width:28px;height:28px;min-width:0;min-height:0;border:0;background:none;box-shadow:none;color:var(--muted)}.bk-copy button.only:hover{color:var(--ink)}
 /* its settings */
-.bs-page>.settings{max-width:920px}.bs-nav button>span:last-child:not(:only-of-type){margin-left:auto}.bs-nav button{gap:10px}
+.bs-page>.settings{max-width:920px;display:grid;grid-template-columns:minmax(0,1fr)}.bs-nav button>span:last-child:not(:only-of-type){margin-left:auto}.bs-nav button{gap:10px}
 .bs-group{display:grid;gap:16px;scroll-margin-top:84px}main .settings{gap:32px}
 .settings section>.head{flex-wrap:nowrap;align-items:start}.settings section>.head>div:first-child{max-width:600px}.settings section>.head p{margin-top:2px}.settings section>.head>.row{flex:none}.bs-is{font-weight:500;color:var(--muted)}
 .bs-none{display:flex;flex-wrap:wrap;gap:10px;align-items:center;color:var(--muted);}.bs-none>span{max-width:100%}.bs-none .row{flex-basis:100%}
@@ -32,6 +32,7 @@ main section>.bk-tiles.strip{margin:-16px -20px 0;border-width:0 0 1px;border-ra
 .bs-rules{border-top:1px solid var(--line);margin:4px -20px -16px}.bs-rule{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:14px;align-items:start;padding:14px 20px}.bs-rule+.bs-rule{border-top:1px solid var(--line)}.bs-rule>div:first-child{grid-column:1/3}.bs-rule dl{margin-top:8px;gap:3px 16px;font-size:13px}.bs-tell{cursor:pointer}.bs-tell:hover{background:var(--hover)}.bs-tell .did{border:0;padding:0;font-size:13px}.bs-tell .did>span{line-height:22px;padding:0 8px 0 6px;border-radius:11px}.bs-tell .err{margin-top:2px;font-weight:400}.bs-rule b{font-weight:500}.bs-rule p b{color:var(--ink)}
 .bs-uses{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 32px}.bs-use{display:grid;gap:8px;align-content:start}.bs-use>div{display:flex;justify-content:space-between;gap:12px}.bs-use b{font-weight:500}
 .bs-tag{display:inline-flex;max-width:100%;border:1px solid var(--line);border-radius:6px;font-size:13px;line-height:24px;overflow:hidden}.bs-tag>*{padding:0 8px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.bs-tag span{background:var(--panel);color:var(--muted);border-right:1px solid var(--line)}
+#bcside{display:grid;gap:20px}.bc-now{display:grid;gap:6px}.bc-now+.bc-now,.bc-files>div+div{margin-top:12px}.bc-now>div{display:flex;justify-content:space-between;gap:12px}.bc-now span{overflow-wrap:anywhere}.bc-now .help{flex:none}.bc-files{margin-top:12px}.bc-files b{font-weight:500;overflow-wrap:anywhere}.bc-files .err{font-weight:400}
 main .bs-danger{border-color:color-mix(in srgb,var(--error) 35%,var(--card))}
 /* a new bucket */
 @media(min-width:861px){dialog:has(.bk-new){width:560px}}

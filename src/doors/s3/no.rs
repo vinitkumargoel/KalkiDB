@@ -1,7 +1,7 @@
 //! Refusals, with the codes that programs for S3 know.
 use super::xml::escaped;
 use crate::base::err::*;
-use crate::doors::files::room;
+use crate::doors::files::{locks, room};
 use crate::base::report;
 use crate::doors::limits::Meter;
 use crate::doors::web_server::{Answer, lock};
@@ -55,9 +55,12 @@ impl From<Err> for No {
             // what a full disk gives
             14031 => no("507 Insufficient Storage", "InsufficientStorage", "The server's disk is full."),
             room::FULL => no("403 Forbidden", "QuotaExceeded", e.msg),
+            locks::LOCKED => denied(e.msg),
+            locks::NO_LOCKS => no("400 Bad Request", "InvalidRequest", "Bucket is missing Object Lock Configuration"),
+            locks::NEEDS_VERSIONS => no("409 Conflict", "InvalidBucketState", e.msg),
             NS_NOT_FOUND => no_bucket(),
             WRITE_CONFLICT => no("409 Conflict", "OperationAborted", e.msg),
-            NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
+            NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN | HOST_UNREACHABLE => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
             // (who began this has lost his right to it meanwhile: files/which.rs)
             UNAUTHORIZED => denied(e.msg),
             _ => broken(&e.msg),
@@ -70,6 +73,8 @@ impl From<io::Error> for No {
         match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => no("400 Bad Request", "IncompleteBody", "The body of the request is not as its headers say."),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => no("400 Bad Request", "RequestTimeout", "Nothing of the body came for too long."),
+            // (drives with files are missing: storage/spread)
+            io::ErrorKind::NotConnected => no("503 Service Unavailable", "ServiceUnavailable", "Too many of the drives with stored files are missing."),
             _ => Err::from(e).into(),
         }
     }

@@ -18,12 +18,13 @@ use super::{Id, Spot, packing, shared};
 use crate::base::clock::now_ms;
 use crate::base::report::say;
 use crate::base::sys::{self, FileExt, private};
+use crate::storage::spread::{Body, Drives};
 use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 /// The most bytes that a volume has. Small in crash tests.
@@ -44,7 +45,7 @@ pub(super) struct Volume {
     pub(super) born: u64,
     pub(super) format: u8,
     pub(super) path: PathBuf,
-    pub(super) file: File,
+    pub(super) file: Body,
     /// Where its records end, and how far they are on disk.
     pub(super) end: AtomicU64,
     pub(super) synced: AtomicU64,
@@ -138,10 +139,10 @@ pub(super) fn born_of(header: &[u8]) -> u64 {
         born => born,
     }
 }
-/// The id that a file name says, if it is one of ours.
+/// The id that a file name says, if it is one of ours. (None has 0: that file lists the drives, see spread/conf.rs.)
 pub(super) fn id_of(p: &Path) -> Option<u64> {
     let n = p.file_name()?.to_str()?.strip_suffix(".vol")?;
-    u64::from_str_radix(n, 16).ok().filter(|_| n.len() == 16)
+    u64::from_str_radix(n, 16).ok().filter(|id| n.len() == 16 && *id != 0)
 }
 /// The header of a new volume.
 pub(super) fn front(id: u64, format: u8) -> [u8; HEADER as usize] {
@@ -155,24 +156,29 @@ pub(super) fn front(id: u64, format: u8) -> [u8; HEADER as usize] {
     h
 }
 impl Volume {
-    pub(super) fn of(id: u64, born: u64, format: u8, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, format, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, unsure: AtomicBool::new(false), headless: AtomicBool::new(false), shared: Mutex::default(), failed: Mutex::new(false) }
+    pub(super) fn of(id: u64, born: u64, format: u8, path: PathBuf, file: impl Into<Body>) -> Volume {
+        Volume { id, born, format, path, file: file.into(), end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, unsure: AtomicBool::new(false), headless: AtomicBool::new(false), shared: Mutex::default(), failed: Mutex::new(false) }
     }
     /// Puts it on disk. Not after this has failed once: the system tells of what it could not write a single time, so another flush would
     /// say that all is well.
     pub(super) fn sync(&self) -> io::Result<()> {
         let mut failed = self.failed.lock().unwrap();
-        if *failed {
+        // (one on several drives knows itself which of them could not do it, and never asks those again)
+        if *failed && self.file.spread().is_none() {
             return Err(super::clean::unsafe_volume());
         }
         let r = self.file.sync_data();
         *failed = r.is_err();
         r
     }
-    /// Begins a new one, whose name is on disk when this returns. `after`: the newest there is.
-    pub(super) fn create(dir: &Path, after: u64, format: u8) -> io::Result<Volume> {
+    /// Begins a new one, whose name is on disk when this returns, on these drives if there are some. `after`: the newest there is.
+    pub(super) fn create(dir: &Path, after: u64, format: u8, drives: Option<&Arc<Drives>>) -> io::Result<Volume> {
         let now = now_ms() as u64;
-        Volume::create_as(dir, (now << 20 | (u32::from_le_bytes(random_bytes::<4>()) >> 12) as u64).max(after + 1), format)
+        let id = (now << 20 | (u32::from_le_bytes(random_bytes::<4>()) >> 12) as u64).max(after + 1);
+        let Some(drives) = drives else { return Volume::create_as(dir, id, format) };
+        let file = Body::Many(drives.begin(id)?);
+        file.write_all_at(&front(id, format), 0).and_then(|()| file.sync_all()).inspect_err(|_| _ = file.remove(dir))?;
+        Ok(Volume::of(id, id, format, dir.join(name(id)), file))
     }
     /// The same with an id that it had elsewhere.
     pub(super) fn create_as(dir: &Path, id: u64, format: u8) -> io::Result<Volume> {
@@ -186,8 +192,11 @@ impl Volume {
     /// Opens one that is there. None: a crash left it before it had a header, or nothing in it can be read. Such a file stays where it is.
     /// (One bad place must not keep the server, with the database and all other files, from starting.)
     pub(super) fn open(path: &Path) -> io::Result<Option<Volume>> {
-        let file = File::options().read(true).write(true).open(path)?;
-        let len = file.metadata()?.len();
+        Volume::open_file(path, File::options().read(true).write(true).open(path)?.into())
+    }
+    /// The same for one whose bytes are somewhere else. `path`: what it is called.
+    pub(super) fn open_file(path: &Path, file: Body) -> io::Result<Option<Volume>> {
+        let len = file.len()?;
         let mut h = [0; HEADER as usize];
         // (the header is on disk before the first record comes, so one with records had one)
         if len < HEADER || len == HEADER && file.read_exact_at(&mut h, 0).is_ok() && h.iter().all(|&b| b == 0) {

@@ -1,5 +1,6 @@
 //! Large files come in parts, so that a line that breaks costs one part and not all of them. They are uploads as those of S3
 //! (doors/files/uploads.rs): what is never ended is given up after some days, and other members of a replica set know them too.
+use super::who::May;
 use super::content::{blob, is_key, kind_of, still_may};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -8,6 +9,7 @@ use crate::commands::cmd::{Server, Session};
 use crate::doors::files::room::What;
 use crate::doors::files::uploads::{MOST_PARTS, Part, hold};
 use crate::doors::files::{Card, Files, Piece};
+use crate::doors::s3::allow::Act;
 use crate::doors::web_server::{Request, Visit};
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
@@ -22,9 +24,18 @@ fn id_of(s: &str) -> Res<Id> {
     let mut id = [0; 12];
     if s.len() == 24 && unhex(s.as_bytes(), &mut id).is_ok() { Ok(id) } else { bad("This is no upload.") }
 }
-pub(super) fn manage(files: &mut Files, what: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+pub(super) fn manage(files: &mut Files, may: &May, what: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (bucket, key) = (text("bucket"), text("key"));
+    may.need(
+        match what {
+            "parts" => Act::ListMultipartUploadParts,
+            "giveUp" => Act::AbortMultipartUpload,
+            _ => Act::PutObject,
+        },
+        bucket,
+        key,
+    )?;
     if what == "begin" {
         if files.bucket(bucket)?.is_none() {
             return bad("This bucket is not there any more.");
@@ -68,7 +79,7 @@ pub(super) fn take(v: &mut Visit, r: &Request, srv: &Arc<Server>, sess: &mut Ses
     let room = files.coming(bucket, What::Part(&id, n), r.len as u64)?;
     let (pieces, md5) = blob(v, r, &files)?;
     drop(room);
-    still_may(srv, sess, &files, &pieces)?;
+    still_may(srv, sess, bucket, key, &files, &pieces)?;
     let part = Part { n, size: pieces.iter().map(|p| p.len).sum(), etag: hex(&md5), sums: vec![], at: now_ms(), pieces };
     if files.put_part(bucket, key, &id, &part)? { Ok(()) } else { gone() }
 }

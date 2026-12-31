@@ -10,7 +10,7 @@ const FREE: u32 = 10;
 const WHILE: Duration = Duration::from_secs(60);
 const LONGEST: u64 = 30;
 /// So many wrong ones on one connection, and it is closed.
-pub(super) const EACH: u32 = 5;
+pub const EACH: u32 = 5;
 /// Addresses that are remembered.
 const MOST: usize = 100_000;
 
@@ -18,7 +18,7 @@ const MOST: usize = 100_000;
 static WRONG: Mutex<Option<HashMap<IpAddr, (u32, Instant)>>> = Mutex::new(None);
 
 /// Notes a wrong password. How long its sender has to wait for the answer.
-pub(super) fn wrong(from: IpAddr) -> Duration {
+pub fn wrong(from: IpAddr) -> Duration {
     let mut all = WRONG.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
     if all.len() >= MOST {
@@ -33,6 +33,12 @@ pub(super) fn wrong(from: IpAddr) -> Duration {
     }
     *w = (w.0.saturating_add(1), Instant::now());
     pause(w.0)
+}
+/// How long this address still has to wait, for a door that says so instead of letting it wait there.
+pub fn waits(from: IpAddr) -> Option<Duration> {
+    let all = WRONG.lock().unwrap_or_else(|e| e.into_inner());
+    let (n, last) = *all.as_ref()?.get(&household(from))?;
+    pause(n).checked_sub(last.elapsed()).filter(|d| !d.is_zero())
 }
 fn pause(n: u32) -> Duration {
     Duration::from_secs(n.checked_sub(FREE + 1).map_or(0, |over| (1 << over.min(10)).min(LONGEST)))

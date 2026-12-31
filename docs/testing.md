@@ -154,15 +154,19 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 
 | Test | What it does |
 | --- | --- |
+| `tests/files/temporary.py` | temporary keys: from a lasting key, a sign-in and the command, with aws cli, boto3 and MinIO's library; what they may do, when they end, and on every member of a set. Needs `pip install cryptography`; without aws cli or `minio` it leaves those out |
 | `tests/files/tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings: sync, copy, move, large files, odd names, links |
 | `tests/files/crash.py` | kills under uploads, replacements, copies, uploads in parts and deletes: every confirmed file must be there and whole, every deleted one gone, and nothing left over |
 | `tests/files/full_disk.py` | files fill a small disk: uploads are refused, all else goes on, and room comes back after deletes. Needs root |
 | `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
 | `tests/files/space.py` | the space of deleted files comes back, and nothing else goes: at random with kills, on a full disk, and on members of a set |
 | `tests/files/powercut.py`, `failing.py` | power cuts, and system calls that fail one after another, under all kinds of changes: every confirmed file is whole afterwards |
+| `tests/files/drives.py` | files on [several drives](drives.md) with a real server: drives that go, come back, are emptied, damaged, replaced, added and taken away, kills in the middle of uploads, backups, and drives lent by other servers that are killed. With `KALKIDB_DRIVES=4` the other tests keep their files on four drives. `src/storage/spread/tests.rs` does it all by chance on drives that only exist in memory: `SPREAD_ROUNDS=2000 cargo test --features tiny-segments whatever_happens` |
 | `tests/files/network.py`, `slowdisk.py`, `clocks.py` | members that are cut off or have slow lines, a disk with slow flushes, a clock that jumps |
 | `tests/files/front.py`, `dump.py` | nginx and Apache as [files.md](files.md#behind-a-proxy-or-a-tunnel) sets them up, TLS, and `mongodump` beside files |
 | `tests/files/together.py` | versions, tags, rules, forms, public files, events and renames in one bucket |
+| `tests/files/tiers.py`, `jobs.py` | old files go to cheaper storage and are read from there, with kills between all steps, and jobs copy and delete many files. Google's service is a stand-in |
+| `tests/files/copies.py` | live copies on another server: one that is away, kills on both sides, large files that break off, two that copy to each other, another primary, MinIO |
 | `tests/files/docs.py` | every command and piece of code in [files.md](files.md), run as it stands there |
 | `tests/files/odd.py` | 600 clients at once, 10,000 buckets, a million files in one folder, the longest names |
 | `tests/files/hostile.py` | broken requests, wrong signatures, strange names, huge heads, crowds of slow senders, and good requests with random changes |

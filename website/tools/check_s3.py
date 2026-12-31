@@ -5,7 +5,7 @@
 
 "Works" has to be done, "Not there" has to be refused, and "Partly" has to do the one and refuse the other. Ends with 1 if the page is wrong.
 """
-import json, os, pathlib, re, sys
+import datetime, json, os, pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 os.environ["KALKIDB"] = str(pathlib.Path(sys.argv[1]).resolve())
@@ -31,7 +31,7 @@ def expect(good, what, got):
         wrong.append(f"{what}: {got}")
 
 
-with Server() as s:
+with Server("--bucketCopiesTo", "127.0.0.1") as s:
     s3 = s.client(inject_host_prefix=False)
     model, method = s3.meta.service_model, {v: k for k, v in s3.meta.method_to_api_mapping.items()}
     known = set(model.operation_names)
@@ -103,14 +103,21 @@ with Server() as s:
         does(put, **B, **{word: rules})
         does(get, **B)
         does("DeleteBucketLifecycle", **B)
-    refuses("PutBucketLifecycleConfiguration", **B, LifecycleConfiguration=rule(Transitions=[{"Days": 30, "StorageClass": "GLACIER"}]))
+    # (a rule moves files only to cheaper storage that somebody has named here)
+    got = code_of(lambda: s3.put_bucket_lifecycle_configuration(**B, LifecycleConfiguration=rule(Transitions=[{"Days": 30, "StorageClass": "GLACIER"}])))
+    expect(got == "InvalidStorageClass", "a rule that moves files to nowhere should be refused", got)
 
     does("PutBucketPolicy", **B, Policy=policy())
     does("GetBucketPolicy", **B)
     expect(does("GetBucketPolicyStatus", **B)["PolicyStatus"]["IsPublic"], "GetBucketPolicyStatus", "not public")
     does("DeleteBucketPolicy", **B)
-    for more in [{"Effect": "Deny"}, {"Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}}, {"Principal": {"AWS": "arn:aws:iam::1:root"}}, {"Action": "s3:PutObject"}]:
+    does("PutBucketPolicy", **B, Policy=policy(Effect="Deny", Condition={"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}))
+    does("DeleteBucketPolicy", **B)
+    for more in [{"Condition": {"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}}}, {"Action": "s3:PutObject"}]:
         refuses("PutBucketPolicy", **B, Policy=policy(**more))
+    for more in [{"NotPrincipal": "*"}, {"Principal": {"AWS": "arn:aws:iam::123456789012:root"}}]:
+        got = code_of(lambda: s3.put_bucket_policy(**B, Policy=policy(**more)))
+        expect(got in ("MalformedPolicy", "NotImplemented"), "PutBucketPolicy should be refused", got)
 
     does("PutBucketWebsite", **B, WebsiteConfiguration={"IndexDocument": {"Suffix": "index.html"}, "ErrorDocument": {"Key": "404.html"}})
     does("GetBucketWebsite", **B)
@@ -138,6 +145,36 @@ with Server() as s:
     refuses("PutBucketVersioning", **B, VersioningConfiguration={"Status": "Enabled", "MFADelete": "Enabled"}, MFA="1 2")
     does("DeleteObject", **K)
     does("DeleteObjects", **B, Delete={"Objects": [{"Key": "c.txt"}]})
+
+    csv, out = {"CSV": {"FileHeaderInfo": "USE"}}, {"JSON": {}}
+    ask = dict(Bucket="box", Key="t.csv", Expression="SELECT s.n FROM S3Object s WHERE s.a = 'x'", ExpressionType="SQL")
+    s3.put_object(Bucket="box", Key="t.csv", Body=b"a,n\nx,1\ny,2\n")
+    rows = b"".join(e["Records"]["Payload"] for e in does("SelectObjectContent", **ask, InputSerialization=csv, OutputSerialization=out).get("Payload", []) if "Records" in e)
+    expect(rows == b'{"n":"1"}\n', "SelectObjectContent", rows)
+    refuses("SelectObjectContent", **ask, InputSerialization={"Parquet": {}}, OutputSerialization=out)
+
+    locked, held = {"Bucket": "locked"}, {"Bucket": "locked", "Key": "a.txt"}
+    s3.create_bucket(**locked, ObjectLockEnabledForBucket=True)
+    by_default = {"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}}
+    does("PutObjectLockConfiguration", **locked, ObjectLockConfiguration=by_default)
+    expect(does("GetObjectLockConfiguration", **locked).get("ObjectLockConfiguration") == by_default, "GetObjectLockConfiguration", "another setting")
+    version = s3.put_object(**held, Body=b"kept")["VersionId"]
+    does("PutObjectRetention", **held, Retention={"Mode": "COMPLIANCE", "RetainUntilDate": datetime.datetime(2100, 1, 1)})
+    expect(does("GetObjectRetention", **held).get("Retention", {}).get("Mode") == "COMPLIANCE", "GetObjectRetention", "another mode")
+    does("PutObjectLegalHold", **held, LegalHold={"Status": "ON"})
+    expect(does("GetObjectLegalHold", **held).get("LegalHold") == {"Status": "ON"}, "GetObjectLegalHold", "no hold")
+    got = code_of(lambda: s3.delete_object(**held, VersionId=version, BypassGovernanceRetention=True))
+    expect(got == "AccessDenied", "a locked version should stay", got)
+
+    with Server() as other:
+        other.s3.create_bucket(Bucket="copy")
+        arn = s.db.admin.command("manageBucketCopies", "create", bucket="box", url=f"http://127.0.0.1:{other.s3_port}", to="copy", accessKey=other.key, secretKey=other.secret)["arn"]
+        copies = lambda **more: {"Role": "", "Rules": [{"ID": "a", "Priority": 1, "Status": "Enabled", "Filter": {"Prefix": ""}, "DeleteMarkerReplication": {"Status": "Disabled"}, "Destination": {"Bucket": arn}, **more}]}
+        does("PutBucketReplication", **B, ReplicationConfiguration=copies())
+        expect(does("GetBucketReplication", **B).get("ReplicationConfiguration", {}).get("Rules", [{}])[0].get("Destination") == {"Bucket": arn}, "GetBucketReplication", "another place")
+        refuses("PutBucketReplication", **B, ReplicationConfiguration=copies(SourceSelectionCriteria={"ReplicaModifications": {"Status": "Enabled"}}))
+        does("DeleteBucketReplication", **B)
+
     s3.create_bucket(Bucket="gone")
     does("DeleteBucket", Bucket="gone")
     s3.put_object(**K, Body=b"there")

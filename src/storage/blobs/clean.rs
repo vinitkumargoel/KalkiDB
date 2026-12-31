@@ -12,7 +12,6 @@ use super::walk::Found;
 use super::write::spare;
 use super::{Blobs, Id, Known, Spot, packing};
 use crate::base::report::say;
-use crate::base::sys;
 use crate::storage::gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -43,7 +42,11 @@ pub(super) struct Needs {
     /// An upload waits for space.
     wanted: bool,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
-    stuck: HashSet<u64>,
+    pub(super) stuck: HashSet<u64>,
+    /// Since when there are some (drives.rs).
+    pub(super) stuck_at: Option<Instant>,
+    /// When volumes of which not all could be read were looked at once more (drives.rs).
+    pub(super) doubted_at: Option<Instant>,
     /// Volumes that would hardly get smaller by compressing what is in them.
     pub(super) dense: HashSet<u64>,
     /// The volume at the end, and where it ended when that was looked at last.
@@ -133,9 +136,15 @@ impl Known {
     pub(super) fn tail(&self) -> Option<u64> {
         self.needs.tail.unwrap_or_else(|| self.volumes.keys().max().copied())
     }
+    /// The volumes that could be written anew, whether or not that wins anything, and how many bytes in each live.
+    pub(super) fn movable(&mut self) -> Vec<(Arc<Volume>, u64)> {
+        let tail = self.tail();
+        let all: Vec<_> = self.volumes.values().filter(|v| Some(v.id) != tail && !v.doubt && !v.unsure.load(Acquire) && !self.needs.stuck.contains(&v.id) && !self.has_twins(v.id)).cloned().collect();
+        all.into_iter().filter_map(|v| self.uses().get(&v.id).copied().filter(|u| u.open == 0 && u.live > 0).map(|u| (v, u.live))).collect()
+    }
     fn dead(&mut self, vol: u64) -> bool {
         let u = self.uses().get(&vol).copied().unwrap_or_default();
-        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt && !v.unsure.load(Acquire));
+        let dead = u.live == 0 && u.open == 0 && !self.has_twins(vol) && self.volumes.get(&vol).is_none_or(|v| !v.doubt && !v.unsure.load(Acquire));
         debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
         dead
     }
@@ -223,7 +232,11 @@ impl Blobs {
     }
     /// Whoever knows the cards says that every blob that one of them names is here. So what can't be made out in the volumes was nobody's.
     pub fn all_there(&self) {
-        self.known(|k| k.volumes.values().for_each(|v| v.unsure.store(false, Release)));
+        self.known(|k| {
+            k.volumes.values().for_each(|v| v.unsure.store(false, Release));
+            k.rest.clear();
+        });
+        self.drives().iter().for_each(|d| d.all_there());
     }
     /// Forgets all blobs begun before `second` (since 1970), and done before it, that nobody needs. Those being written stay.
     pub fn keep(&self, needed: &dyn Fn(&Id) -> bool, second: u32) -> Kept {
@@ -240,7 +253,7 @@ impl Blobs {
         let mut r = Ok(());
         for v in dead {
             // (while somebody copies the data directory, nothing in it goes)
-            let gone = if gate::shut() { Err(None) } else { sys::remove(&v.path).map_err(Some) };
+            let gone = if gate::shut() { Err(None) } else { v.file.remove(&v.path).map_err(Some) };
             match gone {
                 Err(Some(e)) if e.kind() != io::ErrorKind::NotFound => {
                     self.known(|k| k.volumes.insert(v.id, v));
@@ -279,7 +292,7 @@ impl Blobs {
     }
     /// Is there so little room that uploads are refused, or will be soon?
     fn tight(&self) -> bool {
-        sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < spare(all) + SIZE)
+        self.disk().is_ok_and(|d| d.is_some_and(|(all, free)| free < spare(all) + SIZE))
     }
     /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then
     /// from a thread of its own, by one at a time.
@@ -292,7 +305,7 @@ impl Blobs {
             self.end_tail()?;
         }
         packing::rest();
-        let Some(v) = self.easiest(tight).map_or_else(|| self.loose(), |v| Ok(Some(v)))? else { return Ok(false) };
+        let Some(v) = self.easiest(tight).map_or_else(|| self.loose(), |v| Ok(Some(v)))?.or_else(|| self.misplaced()) else { return Ok(false) };
         self.empty(&v, !tight)?;
         Ok(true)
     }
@@ -303,7 +316,7 @@ impl Blobs {
         let worth = |v: &Volume, u: Use| !v.doubt && !v.unsure.load(Acquire) && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
         self.known(|k| {
             let tail = k.tail();
-            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
+            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id) && !k.has_twins(v.id)).cloned().collect();
             all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live).map(|x| x.1)
         })
     }
@@ -324,7 +337,12 @@ impl Blobs {
         loop {
             let (next, tail) = self.known(|k| {
                 let tail = k.tail();
-                let all: Vec<_> = k.volumes.values().filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
+                let all: Vec<_> = k
+                    .volumes
+                    .values()
+                    .filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id) && !k.has_twins(v.id))
+                    .cloned()
+                    .collect();
                 let fits = |v: &Arc<Volume>| k.uses().get(&v.id).is_some_and(|u| u.open == 0 && u.live > 0 && u.live <= room);
                 (all.into_iter().filter(fits).min_by_key(|v| v.id), tail)
             });

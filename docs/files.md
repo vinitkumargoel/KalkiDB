@@ -33,7 +33,7 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 3. Copy the id and the secret. The secret is shown once.
 
 The same page finds, shows, uploads, moves and copies files, brings back older versions and deleted files, gives several as one zip, and has the settings of each bucket. It works without `--s3` too: only programs and links need
-that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives under "Bucket access". [More about it](dashboard.md#files)
+that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives under "Bucket access", or [some buckets and folders](#folders-single-actions-and-conditions). [More about it](dashboard.md#buckets-and-files)
 
 ### Keys from a script
 
@@ -60,8 +60,88 @@ db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })                      
 db.adminCommand({ manageS3Keys: "delete", id: "KALKI…" })
 ```
 
+### Folders, single actions and conditions
+
+A key can get less than a whole bucket. `folder` names one folder, and `can` takes the place of `level` with any of `read`, `upload` and `delete`:
+
+```js
+db.adminCommand({ manageS3Keys: "create", label: "scanner", access: [{ bucket: "photos", folder: "scans/", can: ["read", "upload"] }] })
+```
+
+What a key gets in several entries adds up. For more than that there are **policies** in the form that S3 has, as documents or as JSON. A policy has a name and counts for whoever gets it:
+
+```js
+db.adminCommand({ manageS3Access: "setPolicy", name: "own-folder", about: "A folder for each", policy: { Version: "2012-10-17", Statement: [
+  { Effect: "Allow", Action: ["s3:GetObject", "s3:PutObject"], Resource: "arn:aws:s3:::photos/${aws:username}/*" },
+  { Effect: "Allow", Action: "s3:ListBucket", Resource: "arn:aws:s3:::photos", Condition: { StringLike: { "s3:prefix": "${aws:username}/*" } } },
+  { Effect: "Deny", Action: "s3:*", Resource: "arn:aws:s3:::photos/*", Condition: { NotIpAddress: { "aws:SourceIp": ["10.0.0.0/8", "127.0.0.1"] } } }] } })
+db.adminCommand({ manageS3Keys: "create", label: "phone", access: [], policies: ["own-folder"] })
+```
+
+**Groups** give the same to many keys, and to users of the database, who then see just that on the dashboard's page Buckets:
+
+```js
+db.adminCommand({ manageS3Access: "setGroup", name: "photo-team", access: [{ bucket: "photos", level: "write" }], policies: [] })
+db.adminCommand({ manageS3Access: "setUser", user: "ann", access: [{ bucket: "photos", folder: "scans/", level: "read" }], groups: ["photo-team"] })
+db.adminCommand({ manageS3Access: "check", user: "ann", action: "s3:DeleteObject", bucket: "photos", file: "a.jpg" })     // may Ann do this?
+db.adminCommand({ manageS3Access: "list" })
+```
+
+- **A refusal always wins.** `Deny` counts whatever else allows it, in a policy, in a group or in the policy of a bucket. What nothing allows is refused.
+- **What the server doesn't understand is not saved:** an unknown action, condition or word is an error that names it. Nothing is passed over, since a rule that is half read could allow too much.
+- **A change counts from the next request on,** also for links that were made with a key. A policy or a group that is in use can't be deleted.
+- `setPolicy`, `setGroup` and `setUser` replace what was there. They take the right to manage all users, as `userAdminAnyDatabase` or `root` has it.
+- **`${aws:username}`** is the id of the key, or the name of the user.
+- **Conditions** look at `aws:SourceIp`, `aws:CurrentTime`, `aws:EpochTime`, `aws:SecureTransport`, `aws:username`, `aws:Referer`, `aws:UserAgent` and `s3:authType`; for lists also at `s3:prefix`, `s3:delimiter` and `s3:max-keys`,
+  for versions at `s3:VersionId`, and for uploads at `s3:x-amz-acl`, `s3:x-amz-storage-class`, `s3:x-amz-metadata-directive` and `s3:x-amz-server-side-encryption`. There are none on tags, and no `ForAllValues` or `ForAnyValue`.
+- Roles count as before, and what is given here comes on top. Somebody with the role `read` on `kalkidb_files` can read the list of all files in mongosh, whatever a policy refuses.
+- There can be 500 policies and 500 groups, and 50 of each for one key or user.
+- `list` never shows a secret, and the dashboard's page Buckets has all of this in its tab **Access**.
+
+### Where the secrets are
+
 **Who can get at a secret:** S3's signatures need the secret itself, so the server keeps it, unencrypted, in its data directory. Whoever can read those files has it, and so has whoever gets a backup that was made without `--backupKey`.
 No command shows it, and `mongodump` leaves it out: keys that come back with `mongorestore` have to be renewed.
+
+### Temporary keys
+
+A phone, a visitor or a build job shouldn't hold a secret that lasts. It can have a key that ends by itself after 15 minutes to 12 hours, or 7 days if it comes from a lasting key. The requests are those of
+Amazon's Security Token Service, `AssumeRole` and `AssumeRoleWithWebIdentity`, at the same address as the files, as with MinIO. So Amazon's and MinIO's libraries know them.
+
+**From a lasting key**, which stays on your server:
+
+```python
+sts = boto3.client("sts", endpoint_url="http://localhost:31017", region_name="us-east-1", aws_access_key_id="KALKI…", aws_secret_access_key="…")
+upload_only = '{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::photos/phone-7/*"}]}'
+key = sts.assume_role(RoleArn="arn:aws:iam::000000000000:role/any", RoleSessionName="phone-7", DurationSeconds=900, Policy=upload_only)["Credentials"]
+
+phone = boto3.client("s3", endpoint_url="http://localhost:31017", region_name="us-east-1", config=Config(signature_version="s3v4"),
+                     aws_access_key_id=key["AccessKeyId"], aws_secret_access_key=key["SecretAccessKey"], aws_session_token=key["SessionToken"])
+phone.put_object(Bucket="photos", Key="phone-7/cat.jpg", Body=b"...")
+```
+
+**From a sign-in**, without any lasting key: a program shows the id token that Google, Okta, Keycloak or another provider gave it. [Single sign-on](dashboard.md#single-sign-on) has to be set up, also where the dashboard is off,
+and the person needs a user in the database, as there. A token that was made for another application than the dashboard counts if `KALKIDB_SSO_AUDIENCE` names that.
+
+```bash
+aws sts assume-role-with-web-identity --endpoint-url http://localhost:31017 --role-arn arn:aws:iam::000000000000:role/any --role-session-name sam --web-identity-token "$ID_TOKEN"
+```
+
+**By hand**, on the dashboard's page **Buckets**, tab **Keys**, or with a command. Any user can make one for what they may do themselves:
+
+```js
+db.adminCommand({ temporaryS3Keys: "create", label: "visitor", seconds: 3600 })     // { id: 'KALKT…', secret: '…', token: '…', expires: …, ok: 1 }
+db.adminCommand({ temporaryS3Keys: "list" })                                        // never shows a secret
+db.adminCommand({ temporaryS3Keys: "end", id: "KALKT…" })                           // or of: "KALKI…" or of: "sam@admin", for all that came from there until now
+```
+
+- **It never does more than its parent,** the key or user that it was made for. What the parent may do is looked up at each request, so a right that the parent loses is lost at once. A policy takes more away, and gives nothing.
+  A temporary key can't make another.
+- **It ends early** when the parent is stopped, deleted, gets a new secret or password, has expired, or may not be used from that address, and links and forms that it signed end with it.
+- **The session token has to come with every request.** Programs take it as `aws_session_token` or `AWS_SESSION_TOKEN`.
+- **Nothing is stored** when one is made. All members of a replica set know it, and it outlives a restart. The first one ever made for a user, and ending one early, take the primary. The list has those that this server made or
+  was shown since it started.
+- `RoleArn` can be anything, as there are no roles here. Tags, `PolicyArns`, `ExternalId` and codes of a second step are refused.
 
 ## Use it
 
@@ -149,6 +229,27 @@ aws s3api delete-object --bucket photos --key cat.jpg --version-id …          
 - **Only a key with the level `manage` deletes a version by its id.** One with `write` can replace and delete files, and what they were stays. Give programs `write`, and keep the other one elsewhere. A bucket that is paused, or a rule
   for old versions, takes them all the same.
 
+### Locked files
+
+A version of a file can be locked until a date. Until then nobody deletes it: no key, no person on the dashboard, no rule. That is S3's Object Lock, for backups that a thief with your keys can't destroy, and for records that you have to keep.
+
+```bash
+aws s3api create-bucket --bucket records --object-lock-enabled-for-bucket
+aws s3api put-object-lock-configuration --bucket records --object-lock-configuration '{"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 30}}}'
+aws s3api put-object --bucket records --key 2026.pdf --body cat.jpg --object-lock-mode COMPLIANCE --object-lock-retain-until-date 2036-12-31T00:00:00Z
+aws s3api put-object-legal-hold --bucket records --key 2026.pdf --legal-hold Status=ON
+aws s3api get-object-retention --bucket records --key 2026.pdf
+```
+
+- **`COMPLIANCE` holds for everyone.** The date can only be moved further away. If you lock a large file for 100 years by mistake, it takes its room for 100 years.
+- **`GOVERNANCE` can be passed by** with `--bypass-governance-retention`, by a key with the level `manage` or a policy that has `s3:BypassGovernanceRetention`. Any key that writes can lock files and make a lock longer.
+- **A legal hold** has no date. It stays until a key with the level `manage` takes it off.
+- **The default of a bucket** is for new files that don't say themselves until when they are locked, however they come: also copies, uploads in parts, forms and those of the dashboard. Files that are there already stay as they are.
+- **Locks need versions.** A bucket that is there gets locks by the second command, once it keeps versions. From then on versions can't be paused, and locks can't be switched off.
+- **A file that is deleted or replaced** without the id of a version is locked all the same: it stays as an older version. What is said of a locked version can't be changed either, except its tags.
+- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. After a restart the server believes the clock, so keep that of the machine right, and out of the hands of others.
+- **Whoever has the machine can delete its files,** locked or not. Have a [replica set](replication.md) or a [backup](backups.md) that they can't reach. An older KalkiDB doesn't know locks, and would delete locked versions.
+
 ### Deleting old files by themselves
 
 ```python
@@ -161,8 +262,76 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 - Rules go by prefix, tags and size. Days are counted to the midnight (UTC) that follows, as in S3, and the server looks once an hour, so a file goes up to an hour after its time.
 - Answers say when a file will go (`x-amz-expiration`), and the log says what each rule has deleted.
 - In a bucket that keeps versions, a rule on files leaves the old version, which goes by `NoncurrentVersionExpiration`.
-- There is one kind of storage, so rules that move files to another are refused.
+- A rule can also [move files to cheaper storage](#moving-old-files-to-cheaper-storage) in place of deleting them.
+- A rule passes by [locked](#locked-files) versions, and deletes them once their lock has ended.
 - If the server's clock is set forward by more than a day while it runs, rules wait for a day.
+
+### Moving old files to cheaper storage
+
+Old files can leave your disk for a service that costs less, and programs read them here as before. First say where that is, with a user that has the role `root` or `clusterAdmin`, or on the dashboard's page Buckets, tab "Cheaper storage":
+
+```js
+db.adminCommand({ manageFileTiers: "create", name: "COLD", kind: "s3", endpoint: "https://s3.eu-central-1.example.com", region: "eu-central-1", bucket: "old-files", id: "AKIA…", secret: "…" })
+```
+
+Then a rule of a bucket names it as its storage class. Any program for S3's rules can set it:
+
+```python
+s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"Rules": [
+    {"ID": "old", "Status": "Enabled", "Filter": {"Prefix": "2024/"}, "Transitions": [{"Days": 90, "StorageClass": "COLD"}],
+     "NoncurrentVersionTransitions": [{"NoncurrentDays": 7, "StorageClass": "COLD"}]}]})
+```
+
+| `kind` | What it needs |
+| --- | --- |
+| `s3` | Amazon S3 and all that speaks its protocol, another KalkiDB too: `bucket`, `id`, `secret`, and `endpoint` unless it is Amazon's own, `region` if it is not `us-east-1` |
+| `google` | Google Cloud Storage: `bucket`, and as `secret` the text of the JSON key file of a service account that may write there |
+| `azure` | Azure Blob Storage: the container as `bucket`, the name of the storage account as `id`, and its key as `secret` |
+
+`prefix` is a folder there, `class` the storage class that files get there, such as `STANDARD_IA`, `NEARLINE` or `Cool`. Classes from which a file can't be read at once, such as Glacier's Deep Archive, are refused.
+
+- **The copy here goes last.** The file is copied, and the service compares its checksum. Then the server asks how long it is there, and reads its beginning and end back. Only when that is right and written down does the content here go.
+  Whatever breaks in between, the file is still here.
+- **Name, tags, `ETag` and versions stay here**, so lists are as fast as before, and lists and answers name the storage class. Reading a moved file takes the way to the other service, and what that costs. Each read goes through this server.
+- **When the other service is away**, reading a moved file is refused with 503, and all else goes on. The dashboard and `manageFileTiers: "list"` say since when, and why.
+- **Files under 128 KB stay here**, as with Amazon, because each costs more there than it saves. A rule with a size of its own (`ObjectSizeGreaterThan`) moves them too.
+- **To bring a file back**, copy it onto itself: `aws s3 cp s3://photos/a.jpg s3://photos/a.jpg --storage-class STANDARD`. A rule that still fits moves it again. Every other copy, and each new file, begins here, whatever class it asks for.
+- **Give it a bucket of its own there**, and change nothing in it by hand: the content is nowhere else. Files lie there under names of the server's own, as they are, without KalkiDB's compression, so encryption is a setting of that bucket.
+- **Only public addresses**, unless `--fileEventsTo` names others, as with [events](#tell-a-program-of-new-files). The secret is kept [like those of keys](#keys-from-a-script), and nobody is shown it.
+- **Moved files don't come back to an older KalkiDB.** Once files have moved, an older program can't read them.
+
+```js
+db.adminCommand({ manageFileTiers: "list" })                                    // files, bytes, failing: {since, why}, never a secret
+db.adminCommand({ manageFileTiers: "test", name: "COLD" })                      // stores a small file there, reads and deletes it: { works: true }
+db.adminCommand({ manageFileTiers: "update", name: "COLD", keepDays: 14 })      // or another secret, address, class
+db.adminCommand({ manageFileTiers: "delete", name: "COLD" })                    // only when no file is there and no rule names it
+```
+
+**With backups:** a backup has the documents of moved files, not their content, which stays where it is. So set `keepDays` to at least as long as you keep backups: that is how long the content of a deleted file stays there. A server that comes
+from `kalkidb restore` or `createBackup` reads moved files, but moves and deletes none there, since the server that the backup is of may still need them. When that one is gone for good, say `manageFileTiers: "takeOver"`, or select "Take
+over" on the dashboard. **A data directory that you copied by hand doesn't know that it is a copy:** don't run both with the same cheaper storage.
+
+### Copying or deleting many files at once
+
+A job does one thing with many files, on the server: it goes on when your program ends, and after a restart. Make one on the dashboard's page Buckets, tab Jobs, or with a command:
+
+```js
+db.adminCommand({ manageFileJobs: "count", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive" })       // { files, bytes }: for how many it would be
+db.adminCommand({ manageFileJobs: "create", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive", toPrefix: "photos/2024/" })
+db.adminCommand({ manageFileJobs: "create", kind: "expire", bucket: "photos", prefix: "tmp/", days: 30, tags: [["state", "done"]] })
+db.adminCommand({ manageFileJobs: "list" })                                     // each with its id, state, files, done, passed and failed
+```
+
+`kind` is `copy` or `expire`. `prefix`, `tags`, `over` and `under` (bytes) and `days` (since a file was stored) say which files. For a copy, `toPrefix` takes the place of `prefix`, and files that are there already stay, unless you say `replace: true`.
+`manageFileJobs: "get"` with the `id` names each file that failed, and why, up to 10,000. `"stop"` ends a job, and `"delete"` takes one that has ended off the list, from which it goes by itself after 90 days.
+
+- **A job is for the files that are there when it is made.** Those that come later stay as they are, so it never meets its own copies.
+- **`expire` deletes as a program would:** in a bucket that keeps versions, each file stays as an older version.
+- **A job has the rights of whoever makes it**, and asks for them again before each file. When they are gone, it ends.
+- Three jobs run at a time, those with a higher `priority` first.
+
+Programs for **S3 Batch Operations** can make copies too (`create_job` of boto3's `s3control`, with this server as `endpoint_url`): `S3PutObjectCopy` for the files of a CSV manifest or below one prefix, with `ConfirmationRequired`, priority,
+`describe_job`, `list_jobs` and `update_job_status`. Such a copy replaces what is there, as with Amazon. Other operations are refused, and so is a report as a file: send `"Report": {"Enabled": false}`. Account and role can be anything.
 
 ### Tags
 
@@ -193,12 +362,26 @@ aws s3api delete-bucket-policy --bucket photos      # private again, from the ne
 ```
 
 - `photos/*` opens all files. A second statement with `s3:ListBucket` on `arn:aws:s3:::photos` lets anyone list the names of **all** files of the bucket, also of those they can't read.
-- That is all that a policy can do here. One that says more is refused as a whole.
+- For everyone, a policy can allow no more than that. For keys and users it can do [more](#a-policy-of-a-bucket-for-some).
 - `aws s3api put-public-access-block` with `BlockPublicPolicy=true` keeps a bucket from being opened, and `RestrictPublicBuckets=true` closes one whatever its policy says.
 - `acl public-read` is refused: use a policy.
 - The key needs the level `manage`. On the dashboard it takes the right to manage the database `kalkidb_files`, as `dbAdmin` there or `root` has it, not only the right to write files. The log names who has opened a bucket.
 - Downloads that are running go on when a bucket is closed, and copies in browsers and proxies stay as long as `Cache-Control` says.
 - People without a key can't take all connections: [how many they get](#who-gets-a-connection).
+
+### A policy of a bucket, for some
+
+The policy of a bucket can also name keys and users, allow them any action, and refuse something to all. This one lets another key read, and closes a folder to everybody, whatever else they may do:
+
+```bash
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam:::user/KALKI…"}, "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"]},
+  {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::photos/private/*"}]}'
+```
+
+- After `user/` stands the id of a key or the name of a user. A user of another database than `admin` has it in front: `user/shop/ann`. Whoever is named has to be there when the policy is saved. A user who gets the same name later has the same rights.
+- [Actions and conditions](#folders-single-actions-and-conditions) are the same as in other policies. `NotPrincipal` and groups are refused, and so is a condition on what everyone may do.
+- A bucket can't lock out its owner: whoever may manage the bucket can always read, change and delete its policy.
 
 ### A website
 
@@ -260,7 +443,43 @@ db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" }) 
 db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 ```
 
-S3's own setting (`put-bucket-notification-configuration`) names queues and functions of Amazon, which the server can't reach. It is refused.
+**To Kafka, Redis, PostgreSQL or RabbitMQ,** or to one web address for many buckets: make an [event target](event-targets.md), and name it in S3's own setting (`put-bucket-notification-configuration`).
+Amazon's queues, topics and functions are refused there, as the server can't reach them.
+
+### Keep a copy on another server
+
+A bucket can have live copies on up to ten other servers: KalkiDB, MinIO, Amazon S3 or any other that speaks S3. A replica set keeps all data on several machines that belong together. This is for one bucket, and for a server that has
+nothing else to do with this one. Make the bucket and a key for it there with the level `write` (in a policy, its actions and `s3:ReplicateObject`), then name both here, or in the bucket's settings on the dashboard:
+
+```js
+db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://files.eu.example.com", to: "photos-copy", accessKey: "KALKI…", secretKey: "…" })
+// { id: '4f0c2a9b7e11', arn: 'arn:kalkidb:replication::4f0c2a9b7e11:photos-copy', ok: 1 }     once the other server was reached with this key
+```
+
+More fields: `prefix` copies only names that begin so. `deletes: true` deletes there what is deleted here from then on; without it, files stay there. `existing: false` leaves out files that were here before. `region` is for clouds that have them.
+
+- **What is copied** is each file as it is now, with its type, headers, own headers, tags and [lock](#locked-files), within moments of a change. Large files go in the same parts, so the ETag is the same too. Older versions stay here. If the bucket there
+  keeps versions, it keeps its own.
+- **Uploads never wait** for the other server. If it is away, what changed is remembered, across restarts, kills and a change of the primary, and is copied when it is back. A large file goes on where it broke off. A file
+  that changed many times meanwhile is sent once.
+- **If the other server refuses a file**, the rest goes on, and that file is tried again, at last every 15 minutes. `list` and the dashboard say which and why.
+- **Files that only the other server has** are never touched. `compare` looks through all files and sends what is missing or different there. It compares content, not headers and tags.
+- **Two servers may copy to each other.** What came as a copy is not copied on, so nothing goes in circles, nor from a second server to a third. If the same file is changed on both within moments, it can end up different on each: write it on one side.
+- **Locks** go along if the bucket there has locks too; otherwise it refuses locked files. A lock there never becomes shorter. For legal holds, the key there has to have the level `manage`.
+- **Only public addresses**, as for events. `--bucketCopiesTo 10.0.0.0/8` names private ones that are allowed.
+- The secret is kept as those of S3 keys are, and never shown. A copy of the server that is made from a backup copies to the same places: start it without a way to them, if you only want to look at it.
+
+```js
+db.adminCommand({ manageBucketCopies: "list", bucket: "photos" })       // waiting, last (when a file was copied), failing: {since, why}, refused, files: [{key, why}]
+db.adminCommand({ manageBucketCopies: "test", bucket: "photos", id: "4f0c…" })                    // { reached: true }
+db.adminCommand({ manageBucketCopies: "update", bucket: "photos", id: "4f0c…", on: false })       // or prefix, deletes, region, accessKey and secretKey
+db.adminCommand({ manageBucketCopies: "update", bucket: "photos", id: "4f0c…", on: true })        // copies what changed meanwhile
+db.adminCommand({ manageBucketCopies: "compare", bucket: "photos", id: "4f0c…" })
+db.adminCommand({ manageBucketCopies: "delete", bucket: "photos", id: "4f0c…" })                  // the files there stay
+```
+
+S3's own setting has the rules: which prefixes and tags go where, with priorities. Programs read and set it with `get-bucket-replication` and `put-bucket-replication`, once the other server is known here. As `Destination` they give its ARN from
+above, or `arn:aws:s3:::photos-copy` if only one place has this bucket name. `head-object` says `ReplicationStatus`: `PENDING`, `COMPLETED` or `FAILED`.
 
 **From a program that is connected to the database**, a change stream on the files does the same without a web address. It needs a replica set, which can have a single member (`--replSet`, with a `--keyFile`), and a user who may read `kalkidb_files`:
 
@@ -270,6 +489,76 @@ for change in client.kalkidb_files.objects.watch([{"$match": {"operationType": {
 ```
 
 Keep `change["_id"]` and pass it as `resume_after`, and nothing is missed while the program is away. A delete has only the `_id` of the document, not the name of the file.
+
+### Ask a file with SQL
+
+A CSV or JSON file can be asked for just the lines and fields that you need, as with S3 Select. The server reads the file, and only the answer goes over the line:
+
+```bash
+printf 'name,town,age\nAnn,Oslo,31\nBob,Rome,9\n' | aws s3 cp - s3://photos/people.csv
+aws s3api select-object-content --bucket photos --key people.csv --expression-type SQL \
+  --expression "SELECT s.name FROM S3Object s WHERE s.town = 'Oslo' AND CAST(s.age AS INT) > 18" \
+  --input-serialization '{"CSV": {"FileHeaderInfo": "USE"}}' --output-serialization '{"JSON": {}}' found.json
+```
+
+- **Files:** CSV with any separator, quotes and comments, JSON with one record a line (`LINES`) or as one document (`DOCUMENT`), as they are or packed with GZIP. Parquet and BZIP2 are refused with `NotImplemented`.
+- **SQL:** `SELECT` of fields, sums and terms, `WHERE`, `LIMIT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST`, and the functions for text and time that S3 Select has. There is no `GROUP BY`, `ORDER BY` or join, as there is none in S3.
+  In JSON, a path goes into the document: `FROM S3Object[*].rows[*] r`. A text that is a number is compared as one, also without `CAST`.
+- **A part of a large file** can be asked for with `ScanRange`, if it is not packed. Each line is then in exactly one of the parts.
+- **It takes the right to read that file,** and the time of a processor: about a second for 100 MB. Two questions for each processor run at a time; past that the answer is 503. One ends after 30 minutes, or when its
+  reader leaves. A line or a record can have 1 MB.
+
+The dashboard has the same under "Query", beside a file.
+
+### Change a file as it is read
+
+A web service of yours can change files while they are read: hide names, make a picture smaller, turn CSV into JSON. The stored file stays as it is. This is what S3 calls Object Lambda, in the way that MinIO does it, so services
+made for that work here. An administrator (`root` or `clusterAdmin`) says once where the service is, here or on the dashboard's page Buckets, tab Functions:
+
+```js
+db.adminCommand({ manageFileFunctions: "create", name: "upper", url: "https://shop.example.com/upper" })
+// { name: 'upper', arn: 'arn:minio:s3-object-lambda::upper:webhook', url: …, on: true, secret: '…', ok: 1 }
+```
+
+A program names it when it reads, with `lambdaArn` in the signed query. Here it makes a link:
+
+```python
+from minio import Minio
+files = Minio("localhost:31017", "KALKI…", "…", region="us-east-1", secure=False)
+print(files.get_presigned_url("GET", "photos", "note.txt", extra_query_params={"lambdaArn": "arn:minio:s3-object-lambda::upper:webhook"}))
+```
+
+The service then gets a `POST` with JSON, in which `inputS3Url` is a link to the file for ten minutes. It answers with what the reader is to have, and with two headers that say to which request that belongs:
+
+```python
+from flask import Flask, make_response, request
+import requests
+
+app = Flask(__name__)
+
+@app.post("/upper")
+def upper():
+    context = request.json["getObjectContext"]
+    text = requests.get(context["inputS3Url"]).text
+    answer = make_response(text.upper())
+    answer.headers["x-amz-request-route"] = context["outputRoute"]
+    answer.headers["x-amz-request-token"] = context["outputToken"]
+    return answer
+```
+
+- **What the service is told:** beside that link, the reader's address and headers (`userRequest`), such as `Range`, and the id of the key (`userIdentity`). Signatures and cookies are left out.
+- **What it can say:** headers of the file as `x-amz-fwd-header-content-type`, `x-amz-fwd-header-x-amz-meta-by` and so on, a status as `x-amz-fwd-status: 206`, and a refusal with `x-amz-fwd-error-code` and `x-amz-fwd-error-message`.
+  Other headers don't reach the reader. A page that it makes runs no scripts in a browser.
+- **Nobody gets the unchanged file that way.** If the service is away, breaks off or answers something else, the reader gets an error. `HEAD`, parts by their number, copies and requests without a key are refused with this word in their query. `Range` goes to the
+  service, which may pass over it and send all.
+- **It hides nothing from the key itself:** whoever has a key that may read the file can read it without the service. Give people links instead, or a program between them and the key.
+- **Check who sends it,** as with [events](#tell-a-program-of-new-files): `X-KalkiDB-Signature` is made with the secret above. There is no token to set as in MinIO, and no certificate for the server to show.
+- **Only public addresses,** as with events: `--fileEventsTo` names those in private networks that may be asked.
+- **The way back:** the link leads to the address from which the server asks. If a proxy or another name is between the two, or the server takes only encrypted connections, say how the service reaches it: `server: "https://files.example.com"`. A key that may only come [from
+  some addresses](#keys-from-a-script) has to allow that of the service.
+- The service has a minute to begin its answer, and may be silent for as long in between. 64 of them are asked at a time; past that the answer is 503.
+
+`"list"`, `"update"` (`url`, `server`, `on: false` to switch it off), `"renew"` for a new secret, `"test"` and `"delete"` take the `name`, but for `"list"`.
 
 ### Behind a proxy or a tunnel
 
@@ -337,20 +626,27 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Lists** | by page, prefix and delimiter, both versions |
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back, also for a copy and for each part |
 | **Signatures** | version 4, in headers, links and pieces |
+| **Temporary keys** | `AssumeRole` and `AssumeRoleWithWebIdentity`, each with a policy that narrows it. [More about them](#temporary-keys) |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
-| **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
+| **Locks** | versions that nobody can delete before a date (`GOVERNANCE`, `COMPLIANCE`), legal holds, and a default for each bucket. [More about them](#locked-files) |
+| **Rules** | delete old files, old versions and unfinished uploads, or [move them to cheaper storage](#moving-old-files-to-cheaper-storage). [More about them](#deleting-old-files-by-themselves) |
+| **Jobs** | copy or delete many files at once, also as S3 Batch Operations has it. [More about them](#copying-or-deleting-many-files-at-once) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
+| **Rights** | for keys, users and groups, down to a folder, an action or a condition. [More about them](#folders-single-actions-and-conditions) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
-| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
+| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files). With `put-bucket-notification-configuration` also [Kafka, Redis, PostgreSQL and RabbitMQ](event-targets.md) |
+| **Copies** | live copies of a bucket on other servers, with S3's rules. [More about them](#keep-a-copy-on-another-server) |
+| **Questions** | SQL about one CSV or JSON file. [More about them](#ask-a-file-with-sql) |
+| **Functions** | web services that change a file as it is read. [More about them](#change-a-file-as-it-is-read) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
-**Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+**Not there:** access lists, encryption with keys of your own, signatures of version 2.
 
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
-key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
+key of your own for encryption or `aws:kms` never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
 
-Accepted without effect: the storage class (there is only one), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
+Accepted without effect: the storage class of a new file (it begins here, and [a rule](#moving-old-files-to-cheaper-storage) moves it later), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
 
 | Limit | |
 | --- | --- |
@@ -363,6 +659,12 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
+| Cheaper storage | 50 services or buckets |
+| Jobs that have not ended | 100 |
+| Everything together | what the disk holds, and what has moved to cheaper storage |
+| [Event targets](event-targets.md) of a server, and rules of a bucket that name them | 50, and 100 |
+| Copies of a bucket on other servers | 10 |
+| Functions that change files | 100, of which 64 are asked at a time |
 | Everything together | what the disk holds |
 
 ### Who gets a connection
@@ -379,7 +681,7 @@ An address is the first 64 bits of one with IPv6, and the server's own machine i
 
 ## How files are kept
 
-The content lies beside the database's log, in `files/` of the data directory, in volumes of 256 MB. What is known of a file (name, size, type, headers) is a document in the database `kalkidb_files`. You can query it like any
+The content lies beside the database's log, in `files/` of the data directory, in volumes of 256 MB, or [spread over several drives](drives.md), of which some may fail. What is known of a file (name, size, type, headers) is a document in the database `kalkidb_files`. You can query it like any
 other, and only the server can change it:
 
 ```js
@@ -423,6 +725,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **While many files are on their way**, as the first time, the database's changes are saved all the same. `db.serverStatus().kalkidb.backup` has `fileBytesToSend` then, and `savedUpTo` says up to when everything is there
   with its files. A restore to a later moment names the files that had not come yet.
 - **`createBackup`** makes a copy that has them. It shares full volumes with the server and copies up to 256 MB of the newest.
+- **Files in cheaper storage stay there**, and a backup only knows where. [What that takes](#moving-old-files-to-cheaper-storage)
 - **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused: leave them out with `--nsExclude 'kalkidb_files.*'`. To take files elsewhere, use `aws s3 sync`.
 
 ## Replica sets
@@ -476,8 +779,8 @@ The database beside it, one client that reads and updates single documents in tu
 ## When a real S3 is better
 
 - **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
-- **They don't fit on one machine.** Files can't be spread over several here.
+- **They don't fit on one machine.** Files can't be spread over several here. Old ones can [move elsewhere](#moving-old-files-to-cheaper-storage).
 - **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
-- **You need** object lock, policies for many different users, or one of the other parts that are missing above.
+- **You need** one of the other parts that are missing above.
 
 Since the protocol is the same, moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.

@@ -1,15 +1,16 @@
 //! Storing, reading and deleting a file.
+use super::allow::{Act, need};
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
-use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, lifecycle, names_fit, plain, tags, xml};
+use super::{Call, dates, lifecycle, locks, names_fit, plain, replication, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
 use crate::doors::files::public::Public;
 use crate::doors::files::room::What;
+use crate::doors::files::tiers::AWAY;
 use crate::doors::files::{Card, Piece};
 use crate::doors::web_server::{Answer, Method, MAX_WASTE};
 use crate::storage::blobs::Id;
@@ -18,7 +19,7 @@ use std::io::Read;
 /// The largest file that comes in one request. A larger one comes in parts.
 pub const MOST: u64 = 5 << 30;
 /// Headers that are kept and go back as they came.
-const KEPT: [&str; 5] = crate::doors::files::HEADERS;
+pub const KEPT: [&str; 5] = crate::doors::files::HEADERS;
 /// A file is read from its sender in parts of this size.
 const PART: usize = 256 << 10;
 /// When so much more has come than was said, it is asked whether the bucket has room for it.
@@ -92,6 +93,7 @@ pub fn card_of(c: &Call) -> Result<Card, No> {
         headers: KEPT.iter().filter_map(|h| Some((h.to_string(), kept(h, c.r.header(h)?)))).filter(|h| !h.1.is_empty()).collect(),
         meta,
         tags: tags::of_request(c)?,
+        lock: locks::of_request(c)?,
         at: now_ms(),
         ..Card::default()
     })
@@ -135,9 +137,10 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 }
 /// PUT /bucket/key
 pub fn put(c: &mut Call) -> Result<Answer, No> {
-    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
     let mut card = card_of(c)?;
+    crate::doors::files::locks::fits(&bucket, &card)?;
     let s = store(c, None)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
@@ -150,13 +153,13 @@ pub fn put(c: &mut Call) -> Result<Answer, No> {
 // ---- reading ----
 
 /// A line of an answer's head. What could end the line, or is no name of a header, is left out: cards may have come another way.
-fn line(o: &mut String, name: &str, value: &str) {
+pub fn line(o: &mut String, name: &str, value: &str) {
     if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)) {
         o.extend([name, ": "].into_iter().chain(value.split(|c: char| c.is_control() && c != '\t')).chain(["\r\n"]));
     }
 }
 /// What a sender has said of a file. A header can't have other letters than those of ASCII for sure: S3 sends them as RFC 2047 has it.
-fn meta(o: &mut String, name: &str, value: &str) {
+pub fn meta(o: &mut String, name: &str, value: &str) {
     let name = format!("x-amz-meta-{name}");
     if value.is_ascii() {
         line(o, &name, value)
@@ -191,6 +194,10 @@ pub fn about(card: &Card) -> String {
     if !card.tags.is_empty() {
         line(&mut o, "x-amz-tagging-count", &card.tags.len().to_string());
     }
+    // (S3 leaves it out for the usual one, too)
+    if card.far.is_some() {
+        line(&mut o, "x-amz-storage-class", card.class());
+    }
     o
 }
 /// Those of them that go with the word that nothing has changed, too.
@@ -205,7 +212,7 @@ fn same(card: &Card) -> String {
     o
 }
 /// A link can say with which headers its file comes, for example under which name it is to be saved.
-fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
+pub fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
     for name in KEPT.iter().chain(&["content-type"]) {
         let Some(v) = c.q.get(&format!("response-{name}")) else { continue };
         if v.contains(|c: char| c.is_control()) {
@@ -223,7 +230,7 @@ fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
 /// What keeps a file from doing more in a browser than being shown. A file may come from anyone who can upload into the bucket, and all buckets
 /// have one address. So only the pages of a bucket that was made a website may run scripts: any other is no part of this address, however it
 /// was opened. That changes nothing for files that other pages use. (Browsers don't show a PDF then, and it can do nothing.)
-fn guard(c: &Call, card: &Card, site: bool) -> String {
+pub fn guard(c: &Call, card: &Card, site: bool) -> String {
     let mut o = String::new();
     if !site && card.kind != "application/pdf" {
         line(&mut o, "Content-Security-Policy", "sandbox");
@@ -265,6 +272,10 @@ impl Read for Begun {
 fn hurt() -> No {
     no("500 Internal Server Error", "InternalError", "The content of this file is damaged on the server's disk.")
 }
+/// The storage that it was moved to has begun to answer, and then stopped.
+fn away() -> No {
+    no("503 Service Unavailable", "ServiceUnavailable", AWAY)
+}
 /// GET and HEAD /bucket/key
 pub fn get(c: &mut Call) -> Result<Answer, No> {
     let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
@@ -285,10 +296,10 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
             }
         }
         let number = c.q.get("partNumber");
-        let (mut code, mut more) = ("200 OK", about(&card) + &guard(c, &card, site));
+        let (mut code, mut more) = ("200 OK", about(&card) + &locks::headers(c, &card) + &guard(c, &card, site));
         match versions::wanted(c.q.get("versionId")) {
             // (rules on files are for the one that is there now)
-            None => more.push_str(&lifecycle::expires(&bucket, &card)),
+            None => more.push_str(&(lifecycle::expires(&bucket, &card) + &replication::status(&mut c.files, &bucket, &card))),
             Some(_) if card.order == 0 => line(&mut more, "x-amz-version-id", card.version_id()),
             Some(_) => {}
         }
@@ -319,11 +330,11 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
                 _ => {}
             }
         }
-        let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.read(&card, from, to) };
+        let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.open(&card, from, to)? };
         // (without its content if it has been replaced meanwhile: then there is a new card)
         let Some(content) = content else { continue };
         // (so that damage right at the beginning still gets an answer that says so)
-        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|_| hurt())?) };
+        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|e| if card.far.is_some() { away() } else if e.kind() == std::io::ErrorKind::NotConnected { e.into() } else { hurt() })?) };
         c.v.stream(to - from, content);
         c.v.stay(!c.r.closes);
         return Ok(plain(code, more));
@@ -343,7 +354,8 @@ struct Only<'a> {
 fn remove_one(c: &mut Call, key: &str, only: &Only, version: Option<&str>) -> Result<Removed, No> {
     let fields = conditions::only(only.tag, only.time, only.size)?;
     if let Some(v) = versions::wanted(version) {
-        return versions::remove(&mut c.files, &c.bucket, key, v, |card| conditions::is_only(card, only.tag, only.time, only.size));
+        let past = locks::passes(c, key)?;
+        return versions::remove(&mut c.files, &c.bucket, key, v, past, |card| conditions::is_only(card, only.tag, only.time, only.size));
     }
     let was = match &fields {
         Some(fields) => c.files.remove_if(&c.bucket, key, fields),
@@ -377,15 +389,29 @@ pub fn remove_many(c: &mut Call) -> Result<Answer, No> {
     }
     let keys = files.iter().map(|f| xml::text(f, "Key").filter(|k| !k.is_empty())).collect::<Option<Vec<_>>>().ok_or_else(xml::malformed)?;
     let mut done: Vec<Result<Removed, No>> = keys.iter().map(|k| names_fit("", k).map(|()| Removed::default())).collect();
+    // (each file is asked for alone, and only those that may go are asked for again while others are deleted)
+    let mut goes = vec![];
+    for (i, f) in files.iter().enumerate() {
+        let act = if versions::wanted(xml::text(f, "VersionId").as_deref()).is_some() { Act::DeleteObjectVersion } else { Act::DeleteObject };
+        if done[i].is_err() {
+            continue;
+        }
+        if c.allow(act, &c.bucket, &keys[i]).is_ok() {
+            goes.push(need(act, &c.bucket, &keys[i]));
+        } else if act == Act::DeleteObjectVersion {
+            done[i] = Err(denied("This key may not delete versions of files in this bucket: that needs one that may manage it, or s3:DeleteObjectVersion in a policy."));
+        } else {
+            done[i] = Err(denied("This key may not delete this file."));
+        }
+    }
+    c.only_while(goes);
     let mut together = vec![];
     for (i, f) in files.iter().enumerate().filter(|(i, _)| done[*i].is_ok()).collect::<Vec<_>>() {
         let text = |name: &str| xml::text(f, name);
         let (tag, time, size, version) = (text("ETag"), text("LastModifiedTime"), text("Size"), text("VersionId"));
         if tag.is_some() || time.is_some() || size.is_some() || versions::wanted(version.as_deref()).is_some() {
             let only = Only { tag: tag.as_deref(), time: time.as_deref(), size: size.as_deref() };
-            // (see `work` in mod.rs: one version of a file goes for good)
-            let may = versions::wanted(version.as_deref()).is_none() || c.signed.key.may(Some(&c.bucket), Level::Manage);
-            done[i] = if may { remove_one(c, &keys[i], &only, version.as_deref()) } else { Err(denied("This key may not delete versions of files in this bucket: that needs one that may manage it.")) };
+            done[i] = remove_one(c, &keys[i], &only, version.as_deref());
         } else {
             together.push(i);
         }

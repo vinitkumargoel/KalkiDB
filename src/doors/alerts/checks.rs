@@ -3,7 +3,9 @@ use super::settings::{Config, RULES};
 use crate::base::clock::now_ms;
 use crate::base::sys;
 use crate::commands::cmd::{Server, Session};
+use crate::doors::files::drives::summary;
 use crate::doors::run;
+use crate::storage::spread::How;
 use crate::types::bson::*;
 use std::path::Path;
 use std::sync::atomic::Ordering::*;
@@ -146,6 +148,12 @@ fn files(srv: &Server, all: &mut Vec<Found>) -> bool {
             text: format!("{n} pieces of stored files don't match their checksums. The page Buckets says which files."),
             after: 0,
         });
+    }
+    if let Some(s) = srv.db.blobs.shown_drives() {
+        for d in s.drives.iter().filter(|d| !d.leaves && d.how != How::Good) {
+            let text = format!("The drive {} can't be used: {}. {}.", d.place, d.why, summary(&s).1);
+            all.push(Found { key: format!("files:drive:{:x}", d.id), rule: "files", title: "A drive with stored files is missing".into(), text, after: 0 });
+        }
     }
     true
 }

@@ -3,7 +3,7 @@ Needs root, for a disk of its own in memory. Run: python3 tests/files/full_disk.
 import atexit, os, subprocess, sys, tempfile, time
 import pymongo
 from lab import code_of, refused, sha, skip
-from server import Server
+from server import DRIVES, Server
 
 MB = int(sys.argv[1]) if len(sys.argv) > 1 else 700
 disk = tempfile.mkdtemp(prefix="kalkidb-full-")
@@ -41,7 +41,8 @@ with Server("--oplogSize", "990", dir=disk) as s:
         MB = 3000   # volumes of the usual 256 MB need a larger disk to be moved about
         subprocess.run(["mount", "-o", f"remount,size={MB}m", disk], check=True)
     files = fill(s, "a")
-    held = len(files) * 4
+    TWICE = 2 if DRIVES else 1   # (with four drives, half of it is there to spare)
+    held = len(files) * 4 * TWICE
     print(f"full after {held} MB of files on a disk of {MB} MB", flush=True)
     assert held > MB - 450, "refused much too early"   # the server keeps some for the database, and for moving files
     whole(s, files)
@@ -71,7 +72,7 @@ with Server("--oplogSize", "990", dir=disk) as s:
     while back < held * .25:
         some = fill(s, f"c{back}-")
         files.update(some)
-        back += len(some) * 4
+        back += len(some) * 4 * TWICE
         assert time.monotonic() - since < 60, f"only {back} MB fit a minute after {held // 2} MB were deleted"
         time.sleep(.2)
     all = time.monotonic() - since

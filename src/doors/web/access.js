@@ -3,7 +3,7 @@
 // the pieces that all pages are made of, and app.js what asks the server.
 
 /** Only these are for other scripts; all else has its names for itself, so that no other script can take one of them. */
-const { agentsUrl, askAgents, askKeys, door, here, plain, pollWaiting, pretty, urlOf, words } = (() => {
+const { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words } = (() => {
 Object.assign(SIGNS, {
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
   disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
@@ -120,14 +120,14 @@ const filesOf = s => s.full || s.files === "readWrite" || s.grants.some(g => g.d
 const FILES_TOLD = { "": '<span class="help">None</span>', read: "View", readWrite: "View and edit" };
 const USER_KINDS = [["", "All", () => true], ["full", "Full access", u => u.has.full], ["some", "Limited", u => !u.has.full]];
 async function loadUsers() {
-  const [r, , two] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null, loadRoles(), ME.auth ? may(own("twostep", { do: "who" })) : null]);
+  const [r, , two] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null, loadRoles(), ME.auth ? may(own("twostep", { do: "who" })) : null, grLoad()]);
   D.twoStep = new Set(two?.users);
   D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app|s3)\./.test(u.user))).map(u => ({ ...u, has: rolesIn(u.roles) }));
 }
 function userRows() {
   const q = (S.userq || "").toLowerCase(), kind = USER_KINDS.find(k => k[0] === (S.userkind || ""))[2];
   const rows = D.users.map((u, i) => [u, i]).filter(([u]) => (!q || `${u.user} ${u.db} ${u.roles.map(r => `${r.role} ${r.db}`).join(" ")}`.toLowerCase().includes(q)) && kind(u));
-  return table(["User", "Database access", "Bucket access"], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? ' <span class="tag">You</span>' : "") + (D.twoStep.has(`${u.db}.${u.user}`) ? ' <span class="tag">Two-step</span>' : ""), u.db === "admin" ? "" : `Signs in on ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : tagsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td>${FILES_TOLD[filesOf(u.has)]}</td></tr>`), "No user matches.");
+  return table(["User", "Database access", "Bucket access"], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? ' <span class="tag">You</span>' : "") + (D.twoStep.has(`${u.db}.${u.user}`) ? ' <span class="tag">Two-step</span>' : ""), u.db === "admin" ? "" : `Signs in on ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : tagsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td>${filesOf(u.has) !== "readWrite" && grOf(u) ? '<span class="tag">Chosen buckets</span>' : FILES_TOLD[filesOf(u.has)]}</td></tr>`), "No user matches.");
 }
 function usersPage() {
   const all = D.users || [];
@@ -141,7 +141,7 @@ const EVERY = "All databases";
 const grantRow = (g = {}) => `<div class="a-grant"><label>Database<input name="grantdb" list="dbs" value="${esc(g.db === "*" ? EVERY : g.db || "")}" placeholder="Name" autocomplete="off" spellcheck="false"></label><label>Permission<select name="grantrole">${Object.entries(GRANTS).map(([k, t]) => `<option value="${k}" ${k === (g.role || "read") ? "selected" : ""}>${t}</option>`).join("")}</select></label><button type="button" class="only" data-act="dropgrant" aria-label="Remove this database">${sign("close")}</button></div>`;
 const rightsForm = s => { const { html, other } = customRoles(s); return `${formPart("Access", "", `<div class="choices">${choice("preset", "some", "Specific databases", "For programs, and most people", !s.full)}${choice("preset", "full", "Full access", "Everything, including users and settings", s.full)}</div>`)}
 <div class="a-some">${formPart("Databases", "You can name a database that doesn't exist yet. Permissions on the same database add up.", `<div class="a-grants">${(s.grants.length ? s.grants : [{}]).map(grantRow).join("")}</div><div>${btn("addgrant", "Add database", "small")}</div><datalist id="dbs"><option>${EVERY}</option>${D.dbs.filter(d => !HIDDEN.has(d)).map(d => `<option>${esc(d)}</option>`).join("")}</datalist>`)}
-${formPart("Bucket access", "To the files in all buckets, on this dashboard. Programs need an S3 key instead.", oneOf("files", [["", "None"], ["read", "View"], ["readWrite", "View and edit"]], s.files))}
+${formPart("Bucket access", "To the files in all buckets, on this dashboard. For some buckets or folders only, choose None and use Bucket access beside the user afterwards. Programs need an S3 key.", oneOf("files", [["", "None"], ["read", "View"], ["readWrite", "View and edit"]], s.files))}
 ${html}
 ${formPart("Server", "", tick("monitor", s.monitor, "Can view monitoring", "Metrics, connections, slow queries and the log. These can include values from other users' queries."))}
 ${other.length ? formPart("Other roles", "Granted with mongosh or by another program. Untick one to remove it.", other.map(r => `<label class="check"><input type="checkbox" name="other" value="${s.other.indexOf(r)}" checked><span><span class="mono">${esc(r.role)}</span> on ${esc(r.db)}</span></label>`).join("")) : ""}</div>` };
@@ -174,7 +174,7 @@ async function openUser(i, tr) {
   const u = D.users[i], r = await may(look(u.db, { usersInfo: { user: u.user, db: u.db }, showPrivileges: true })), rights = r?.users[0]?.inheritedPrivileges, dbs = [...new Set([...D.dbs, ...u.has.grants.map(g => g.db)])].filter(d => d !== "*" && !HIDDEN.has(d)).slice(0, 30);
   const old = ME.user;
   openSide(esc(u.user), `<div class="a-id">${face(u.user)}<div>${u.has.full ? fullTag : "<b>Limited access</b>"}<p class="help">${isMe(u) ? "This is you. " : ""}Signs in on the database ${esc(u.db)}${u.mechanisms?.length ? ` with ${esc(u.mechanisms.join(" or "))}` : ""}.</p></div></div>
-${manageRow(btn("rights", "Edit access", "", i), btn("password", "Change password", "", i), D.twoStep.has(`${u.db}.${u.user}`) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
+${manageRow(btn("rights", "Edit access", "", i), btn("password", "Change password", "", i), ME.auth ? btn("gruser", "Bucket access", "", JSON.stringify([u.db, u.user])) : "", D.twoStep.has(`${u.db}.${u.user}`) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
 ${rights && dbs.length ? `<section><h3>Effective access</h3>${table(["Database", ...DOES.map(d => d[0])], dbs.map(d => `<tr><td><span class="named">${sign("databases")}<b>${esc(d)}</b></span></td>${reach(rights, d).map(k => `<td>${REACHED()[k]}</td>`).join("")}</tr>`), "", "wideonly a-matrix")}</section>` : ""}
 <section><h3>Roles</h3><div class="row">${u.roles.map(r => `<span class="tag mono" title="${esc(r.role)} on ${esc(r.db)}">${esc(r.role)}<span class="help"> on ${esc(r.db)}</span></span>`).join("") || '<span class="help">None, so this user can sign in and do nothing.</span>'}</div></section>
 ${ME.auth ? `<section><h3>Connection string</h3>${copy(uri("<password>").replace(`//${encodeURIComponent(old)}:`, `//${encodeURIComponent(u.user)}:`).replace(/authSource=[^&]*/, `authSource=${encodeURIComponent(u.db)}`))}<p class="help">Replace &lt;password&gt; with the password of this user.</p></section>` : ""}`, tr);
@@ -421,7 +421,7 @@ function replication() {
 }
 
 // ---- the server ----
-const SERVER_TABS = [["general", "General"], ["security", "Security"], ["settings", "Settings"], ["backup", "Backup"]];
+const SERVER_TABS = [["general", "General"], ["security", "Security"], ["settings", "Settings"], ["drives", "Drives"], ["backup", "Backup"]];
 /** What can be set while the server runs: name, title, help, unit. */
 const TUNE = [
   ["Documents that expire", [["ttlMonitorEnabled", "Delete expired documents", "Off keeps them, for example while you look into a wrong clock."], ["ttlMonitorSleepSecs", "Check for expired documents every", "A shorter time deletes them closer to the moment.", "seconds"]]],
@@ -450,7 +450,7 @@ const generalTab = () => `<div id="res">${resources()}</div><section><h2>This se
 /** The address that the dashboard was given: without one, it is this machine. */
 const dashboardAt = () => { const all = D.opts?.argv || [], i = all.findIndex(a => /^--dashboard(=|$)/.test(a)), v = i < 0 ? "" : all[i].split("=")[1] ?? all[i + 1] ?? ""; return v.includes(":") ? v.replace(/:\d+$/, "").replace(/^\[|\]$/g, "") : here() ? "127.0.0.1" : "0.0.0.0" };
 /** The doors of this server: what listens where. */
-const doors = () => { const at = ip => onlyHere(ip) ? "This machine only" : `Other machines (${/^(0\.0\.0\.0|::)$/.test(ip) ? "every address" : esc(ip)})`, bind = D.opts?.parsed.net?.bindIp; return [["databases", "MongoDB protocol", ME.port, bind == null ? "Unknown" : bind.split(",").every(onlyHere) ? at("127.0.0.1") : at(bind.split(",").find(b => !onlyHere(b))), ""], ["overview", "Dashboard", location.port || (location.protocol === "https:" ? 443 : 80), at(dashboardAt()), ""], ["buckets", "S3 protocol", ME.s3Port, at(ME.s3At), "--s3"], ["api-keys", "Commands over HTTP", ME.httpPort, at(ME.httpAt), "--http"], ["agents", "Agents, over MCP", ME.agentsPort, at(ME.agentsAt), "--mcp"]] };
+const doors = () => { const at = ip => onlyHere(ip) ? "This machine only" : `Other machines (${/^(0\.0\.0\.0|::)$/.test(ip) ? "every address" : esc(ip)})`, bind = D.opts?.parsed.net?.bindIp; return [["databases", "MongoDB protocol", ME.port, bind == null ? "Unknown" : bind.split(",").every(onlyHere) ? at("127.0.0.1") : at(bind.split(",").find(b => !onlyHere(b))), ""], ["overview", "Dashboard", location.port || (location.protocol === "https:" ? 443 : 80), at(dashboardAt()), ""], ["buckets", "S3 protocol", ME.s3Port, at(ME.s3At), "--s3"], ["folder", "Files over SFTP", ME.sftpPort, at(ME.sftpAt), "--sftp"], ["metrics", "Numbers for Prometheus", ME.metricsPort, at(ME.metricsAt), "--metrics"], ["api-keys", "Commands over HTTP", ME.httpPort, at(ME.httpAt), "--http"], ["agents", "Agents, over MCP", ME.agentsPort, at(ME.agentsAt), "--mcp"]] };
 function audit() {
   const till = certificate(), left = till && Math.floor((till - Date.now()) / 86400000), o = [];
   o.push(ME.auth ? ["ok", "Everyone has to sign in", "Programs and people need a user or a key."] : ["warn", "Nobody has to sign in", "Whoever reaches the port may do everything. Create a user, then start the server with <code>--auth</code>."]);
@@ -477,9 +477,9 @@ function settingsTab() {
 }
 const SERVER_PAGE = {
   load: loadServer,
-  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, backup: backupPage }[tab]() },
-  tick: () => S.servertab === "backup" ? backupTick() : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
-  show: () => S.servertab === "backup" ? backupShow() : put("res", resources()),
+  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, drives: DRIVES.tab, backup: backupPage }[tab]() },
+  tick: n => S.servertab === "backup" ? backupTick() : S.servertab === "drives" ? DRIVES.tick(n) : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
+  show: () => S.servertab === "backup" ? backupShow() : S.servertab === "drives" ? DRIVES.show() : put("res", resources()),
 };
 const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v % 60 ? `${num(v)} ${unit}` : v % 3600 ? many(v / 60, "minute") : many(v / 3600, "hour");
 const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);
@@ -578,5 +578,5 @@ const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => 
 document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
 
-return { agentsUrl, askAgents, askKeys, door, here, plain, pollWaiting, pretty, urlOf, words };
+return { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words };
 })();

@@ -33,6 +33,9 @@ def cut(data, shadow, R):
     segments(data, shadow, R)
     volumes(f"{data}/files", f"{shadow}/files", R)
     for f in os.listdir(data):
+        if f.startswith("drive"):   # the drives of tests with KALKIDB_DRIVES
+            volumes(f"{data}/{f}", f"{shadow}/{f}", R)
+    for f in os.listdir(data):
         if not f.endswith(".idx") or R.random() < .3:
             continue  # it stays as it was at the start, or away
         b = bytearray(read(f"{data}/{f}"))
@@ -69,6 +72,7 @@ def volumes(data, shadow, R):
     """Those of files. A new one, and one that is gone, may or may not have been written down in the directory, which was not flushed since."""
     if not os.path.exists(shadow):
         return  # nor was the directory above them
+    renamed = {f[5:] for f in os.listdir(shadow) if f.startswith(".new-") and os.path.exists(f"{shadow}/{f[5:]}")}   # (either is there as a whole)
     for f in os.listdir(shadow):
         path = f"{shadow}/{f}"
         if f.startswith(".new-"):
@@ -77,7 +81,7 @@ def volumes(data, shadow, R):
             os.unlink(path)
     for f in os.listdir(data) if os.path.exists(data) else []:
         a, b = f"{data}/{f}", f"{shadow}/{f}"
-        if not os.path.exists(b):
+        if not os.path.exists(b) or f in renamed:
             continue
         live, old, chance = read(a), read(b), R.choice([0, .5, .95])
         out = some_pages(live, old, lambda: R.random() < chance)

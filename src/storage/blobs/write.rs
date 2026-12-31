@@ -6,7 +6,7 @@ use super::shared::{Dict, Shared};
 use super::volume::{FORMAT, HEAD, HEADER, Head, PIECE, PLAIN, SIZE, Volume, sum};
 use super::{Blob, Blobs, Id, Spot, Tail, packing};
 use crate::base::lock::Mutex;
-use crate::base::sys::{self, FileExt};
+use crate::base::sys;
 use crate::storage::log;
 use crate::types::bson::new_oid;
 use std::collections::VecDeque;
@@ -173,13 +173,13 @@ impl Blobs {
             (_, true) => (spare_of_log(all) + SIZE / 8).min(spare(all)),
             _ => spare(all),
         };
-        if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
+        if self.disk()?.is_some_and(|(all, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
         self.look(t)?;
         // (a dictionary that isn't there yet comes too)
         let more = |v: &Volume| with.filter(|s| !v.shared.lock().unwrap().contains_key(&s.hash)).map_or(0, |s| 2 * s.head.size());
-        if let Some(v) = t.vol.as_ref().filter(|v| !packed || v.format > PLAIN).filter(|v| t.pos + size + more(v) <= SIZE || t.pos == HEADER && v.end() == HEADER) {
+        if let Some(v) = t.vol.as_ref().filter(|v| (!packed || v.format > PLAIN) && !v.file.spread().is_some_and(|s| s.wants_end())).filter(|v| t.pos + size + more(v) <= SIZE || t.pos == HEADER && v.end() == HEADER) {
             return Ok(v.clone());
         }
         self.close(t)?;
@@ -187,8 +187,9 @@ impl Blobs {
             sys::private_dirs(&self.dir)?;
             sys::sync_dir(self.dir.parent().unwrap())?;
         }
+        let drives = self.drives().filter(|d| d.is_on());
         let format = if packed || self.may_be_packed() { FORMAT } else { PLAIN };
-        let v = Arc::new(Volume::create(&self.dir, self.known(|k| k.volumes.keys().max().copied().unwrap_or(0).max(k.needs.highest)), format)?);
+        let v = Arc::new(Volume::create(&self.dir, self.known(|k| k.volumes.keys().max().copied().unwrap_or(0).max(k.needs.highest)), format, drives.as_ref())?);
         self.known(|k| {
             k.needs.tail = Some(Some(v.id));
             k.volumes.insert(v.id, v.clone())
@@ -198,11 +199,11 @@ impl Blobs {
     }
     /// So many bytes of files still fit on the disk before uploads are refused, and how large the disk is.
     pub fn left(&self) -> Option<(u64, u64)> {
-        sys::disk(self.dir.parent().unwrap()).map(|(all, _, free)| (free.saturating_sub(spare(all)), all))
+        self.disk().unwrap_or(Some((0, 0))).map(|(all, free)| (free.saturating_sub(spare(all)), all))
     }
     /// How much may be written to win space: so much that the database doesn't notice. Where it has no room any more, nearly all.
     pub(super) fn room_to_clean(&self) -> u64 {
-        let Some((all, _, free)) = sys::disk(self.dir.parent().unwrap()) else { return u64::MAX };
+        let Some((all, free)) = self.disk().unwrap_or(Some((0, 0))) else { return u64::MAX };
         let log = spare_of_log(all);
         free.saturating_sub(if free > log + log::SEG { log } else { LEAST })
     }
@@ -214,7 +215,7 @@ impl Blobs {
         let newest = self.known(|k| {
             let newest = k.volumes.values().max_by_key(|v| v.id);
             // (not with one that has a second name: a backup shares it)
-            let v = newest.filter(|v| !v.full() && !v.doubt && sys::names(&v.file).is_ok_and(|n| n == 1)).cloned();
+            let v = newest.filter(|v| !v.full() && !v.doubt && self.is_its_place(v) && v.file.goes_on().unwrap_or(false)).cloned();
             k.needs.tail = Some(v.as_ref().map(|v| v.id));
             v
         });

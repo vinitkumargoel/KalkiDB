@@ -19,6 +19,8 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         Some(e) => target(&cx.srv.db.dir, Path::new(e.as_str().unwrap_or("")))?,
     };
     let snapshot::Size { bytes, copied } = snapshot::take_all(&cx.srv.db, &to)?;
+    // (a server that is started with it is told so)
+    crate::backups::restore::mark(&to)?;
     crate::base::report::say('I', "COMMAND", &format!("backup: {bytes} bytes in {}, {copied} of them copied", to.display()));
     o.str("backupDir", &to.to_string_lossy());
     o.i64("bytes", bytes as i64);

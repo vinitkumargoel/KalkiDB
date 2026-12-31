@@ -273,6 +273,7 @@ impl Keeper {
         let State { lanes, term: Some(term), .. } = &mut *s else { return };
         // (what is known of an address that nobody has for long is of no use)
         lanes.retain(|_, l| !l.is_over());
+        lanes.values_mut().for_each(Lane::rest);
         let now = Instant::now();
         let mut free = SENDERS.saturating_sub(lanes.values().filter(|l| l.running).count());
         let mut due: Vec<_> = lanes.iter_mut().filter(|(_, l)| l.waits() && l.due <= now).collect();
@@ -293,7 +294,7 @@ fn is_so(d: &[u8], card: Option<&Card>) -> bool {
         (None, None) => true,
         (Some(at), Some(c)) => {
             let first: Option<Id> = get(d, b"blob").and_then(|i| i.v.try_into().ok());
-            c.at == at && Some(&c.etag[..]) == opt_str(d, "e") && c.pieces.first().map(|p| p.id) == first
+            c.at == at && Some(&c.etag[..]) == opt_str(d, "e") && c.first() == first
         }
         _ => false,
     }
@@ -337,13 +338,13 @@ pub(super) fn lane<T>(to: &str, f: impl FnOnce(&mut Lane) -> T) -> T {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{message, settings::Address};
+    use super::super::{Ear, message, settings::Address};
     use super::*;
     use crate::doors::files::Piece;
     #[test]
     fn the_file_shows_what_is_true() {
         let c = Card { bucket: "b".into(), key: "k".into(), etag: "e".into(), at: 5, pieces: vec![Piece { id: [1; 12], len: 1 }], ..Card::default() };
-        let of = |now: Option<&Card>| message(1, &Address::default(), "b", "k", "", now);
+        let of = |now: Option<&Card>| message(1, &Ear::Address(Address::default()), "b", "k", "", now);
         let (stored, deleted) = (of(Some(&c)), of(None));
         assert!(is_so(&stored, Some(&c)) && !is_so(&stored, None) && is_so(&deleted, None) && !is_so(&deleted, Some(&c)));
         for other in [Card { at: 6, ..c.clone() }, Card { etag: "f".into(), ..c.clone() }, Card { pieces: vec![], ..c.clone() }, Card { pieces: vec![Piece { id: [2; 12], len: 1 }], ..c.clone() }] {

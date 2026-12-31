@@ -1,9 +1,8 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
-use super::keys::Level;
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, events, lifecycle, objects, plain, public, tags, versions};
+use super::{Call, cors, dates, events, lifecycle, locks, objects, plain, public, replication, tags, versions};
 use crate::base::base64::base64;
 use crate::doors::files::Card;
 use crate::doors::web_server::{Answer, Method};
@@ -34,9 +33,7 @@ pub fn make(c: &mut Call) -> Result<Answer, No> {
         return Err(no("400 Bad Request", "InvalidBucketName", "A bucket's name has 3 to 63 small letters, digits, dots and dashes, and begins and ends with a letter or a digit."));
     }
     stays_private(c)?;
-    if c.r.header("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
-        return Err(not_here("locked files"));
-    }
+    let locks = c.r.header("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     if !matches!(c.r.header("x-amz-object-ownership"), None | Some("BucketOwnerEnforced")) {
         return Err(not_here("files that belong to others than the bucket's owner"));
     }
@@ -49,7 +46,7 @@ pub fn make(c: &mut Call) -> Result<Answer, No> {
     if elements(&body, "Type").iter().any(|t| t.trim() == "Directory") {
         return Err(not_here("directory buckets"));
     }
-    if !c.files.make_bucket(&c.bucket)? {
+    if !c.files.make_bucket_with(&c.bucket, locks)? {
         return Err(no("409 Conflict", "BucketAlreadyOwnedByYou", "This bucket is there already."));
     }
     if !tags.is_empty() {
@@ -68,7 +65,7 @@ pub fn all(c: &mut Call) -> Result<Answer, No> {
     let (most, prefix) = (if c.q.has("max-buckets") { most(c, "max-buckets")? } else { usize::MAX }, c.q.get("prefix").unwrap_or(""));
     let after = c.q.get("continuation-token").map_or(Ok(String::new()), |t| untoken("", t))?;
     let here = c.q.get("bucket-region").is_none_or(|r| matches!(r, "" | REGION));
-    let seen = |b: &(String, i64)| here && b.0.starts_with(prefix) && b.0 > after && c.signed.key.may(Some(&b.0), Level::Read);
+    let seen = |b: &(String, i64)| here && b.0.starts_with(prefix) && b.0 > after && c.signed.key.rights.reaches(&b.0, "", &c.facts);
     let mut all: Vec<_> = c.files.buckets()?.into_iter().filter(seen).collect();
     let more = all.len() > most;
     all.truncate(most);
@@ -100,14 +97,20 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
 pub fn settings(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     if !c.key.is_empty() {
-        return if c.about == "tagging" { tags::of_file(c) } else { of_file(c) };
+        return match c.about {
+            "tagging" => tags::of_file(c),
+            "retention" | "legal-hold" => locks::of_file(c),
+            _ => of_file(c),
+        };
     }
     match c.about {
         "versions" | "versioning" => versions::of_bucket(c),
         "lifecycle" => lifecycle::of_bucket(c),
+        "object-lock" => locks::of_bucket(c),
         "tagging" => tags::of_bucket(c),
         "policy" | "policyStatus" | "publicAccessBlock" | "website" => public::of_bucket(c),
         "notification" => events::of_bucket(c),
+        "replication" => replication::of_bucket(c),
         _ => usual(c),
     }
 }
@@ -122,7 +125,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             setting(c.about)
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Delete, "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
+        (Method::Delete, "encryption" | "ownershipControls") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -138,9 +141,7 @@ fn setting(about: &str) -> Result<Answer, No> {
         "requestPayment" => Ok(page("RequestPaymentConfiguration", "<Payer>BucketOwner</Payer>")),
         "acl" => Ok(page("AccessControlPolicy", &full_control())),
         "encryption" => none("ServerSideEncryptionConfigurationNotFoundError", "This bucket has no encryption of its own."),
-        "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
-        "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),
     }
 }
@@ -171,7 +172,6 @@ fn of_file(c: &mut Call) -> Result<Answer, No> {
             rest(c)?;
             match about {
                 "acl" => Ok(page("AccessControlPolicy", &full_control())),
-                "retention" | "legal-hold" => Err(no("404 Not Found", "NoSuchObjectLockConfiguration", "This file is not locked.")),
                 "attributes" => attributes(c, &card),
                 _ => Err(not_here(&format!("{about} of a file"))),
             }
@@ -191,7 +191,7 @@ fn attributes(c: &Call, card: &Card) -> Result<Answer, No> {
     for w in wanted {
         match w {
             "ETag" => put(&mut o, "ETag", &card.etag),
-            "StorageClass" => put(&mut o, "StorageClass", "STANDARD"),
+            "StorageClass" => put(&mut o, "StorageClass", card.class()),
             "ObjectSize" => put(&mut o, "ObjectSize", &card.size.to_string()),
             // (what is not known is left out, as S3 does)
             "Checksum" if card.sums.is_empty() => {}
@@ -217,7 +217,7 @@ fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     let Some(all) = card.parts() else { return Ok(()) };
     let number = |h: &str, usual: usize| c.r.header(h).filter(|n| !n.is_empty()).map_or(Ok(usual), |n| n.parse::<u32>().map(|n| n as usize).map_err(|_| invalid(format!("{h} has to be a number."))));
     let (most, after) = (number("x-amz-max-parts", 1000)?.min(1000), number("x-amz-part-number-marker", 0)?);
-    let some: Vec<_> = card.pieces.iter().enumerate().skip(after).take(most).collect();
+    let some: Vec<_> = card.lens().into_iter().enumerate().skip(after).take(most).collect();
     let last = some.last().map_or(after, |p| p.0 + 1);
     o.push_str("<ObjectParts>");
     for (name, n) in [("PartsCount", all), ("PartNumberMarker", after), ("NextPartNumberMarker", last), ("MaxParts", most)] {
@@ -225,7 +225,7 @@ fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     }
     put(o, "IsTruncated", if last < all { "true" } else { "false" });
     for (i, p) in some {
-        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size>", i + 1, p.len));
+        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size>", i + 1, p));
         if let Some((name, sum)) = card.part_sum(i) {
             put(o, &format!("Checksum{}", name.to_ascii_uppercase()), &base64(sum));
         }

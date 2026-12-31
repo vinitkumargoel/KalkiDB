@@ -47,6 +47,7 @@ function storeChecks() {
     left <= 0 ? "Delete files or other things on this disk, or give it more room. Uploads then work again by themselves. Reading and deleting go on." : storeTight() ? "After that, uploads are refused. Delete what nobody needs, or give the disk more room." : ""]);
   all.push(["Content", damaged ? "bad" : "ok", damaged ? `${many(damaged, "damaged piece")} of files` : "No damage found", damaged
     ? `${inSet() ? "The server gets whole copies from other members. For files that stay in this list, no member has one: store" : "Store"} them again, or take them from a backup. Look at the disk too, as it may be failing.${d.hurt?.length ? `<br>${hurtNames()}` : ""}` : "The server reads old files in the background and compares their checksums."]);
+  all.push(DRIVES.check());
   for (const m of inSet() ? h.members : []) {
     const n = Number(m.missing || 0), there = m.missing != null;
     all.push([`Member ${esc(m.name)}`, !there || n ? "warn" : m.looking ? "info" : "ok", !there ? "Can't be reached" : n ? `Lacks the content of ${many(n, "piece")}` : m.looking ? "Looks for what it lacks" : "Has all files",
@@ -100,7 +101,7 @@ function putRequests() {
 }
 /** Why a request is refused, and what helps, by the word in the answer. */
 const REFUSALS = {
-  AccessDenied: "The key may not do this here, comes from an address that it is not allowed to use, or has ended. The request may also have no signature, or its link has expired. Look at the key in the tab Keys: which buckets it may use, and whether it may only read.",
+  AccessDenied: "The key may not do this here, comes from an address that it is not allowed to use, or has ended. The request may also have no signature, or its link has expired. Look at the key in the tab Keys: which buckets it may use, and whether it may only read. If the program deletes a version, that may be locked: the panel of the file says until when.",
   InvalidAccessKeyId: "There is no key with this id. Compare the id in the program with those in the tab Keys.",
   SignatureDoesNotMatch: "The secret in the program is not the one of this key, or a proxy changes the request on its way, most often the header Host. If the secret is lost, make a new one in the tab Keys.",
   RequestTimeTooSkewed: "The clocks of the program's machine and the server are more than 15 minutes apart. Set the wrong one right.",

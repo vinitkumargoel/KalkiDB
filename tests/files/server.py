@@ -5,6 +5,8 @@ from botocore.config import Config
 
 EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
 MORE = os.environ.get("KALKIDB_OPTIONS", "").split()   # for all servers, such as --compress
+DRIVES = int(os.environ.get("KALKIDB_DRIVES", 0))      # so many directories take the files of each server (--filesOn)
+LOST = bool(os.environ.get("KALKIDB_LOST"))            # and one of them goes as soon as the server runs, for good
 MEMBERS = "onlyForTheseTests" * 3   # what a key file holds
 
 
@@ -32,7 +34,12 @@ class Server:
         self.start()
 
     def start(self):
-        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", *([] if "--dashboard" in self.options else ["--dashboard", "off"]), "--s3", self.s3_port, *self.options, *[m for m in MORE if m not in self.options]]
+        more = [m for m in MORE if m not in self.options]
+        if DRIVES and "--filesOn" not in self.options:
+            drives = [os.path.join(self.dir, f"drive{i}") for i in range(DRIVES)]
+            [os.makedirs(d, exist_ok=True) for d in drives]
+            more += ["--filesOn", ",".join(drives)]
+        args = [EXE, "--dbpath", self.dir, "--port", self.port, "--auth", *([] if "--dashboard" in self.options else ["--dashboard", "off"]), "--s3", self.s3_port, *self.options, *more]
         self.log = open(os.path.join(self.dir, "out.log"), "ab")
         self.process = subprocess.Popen([str(a) for a in args], env=self.env, stdout=self.log, stderr=self.log)
         for _ in range(200):
@@ -49,6 +56,8 @@ class Server:
             pass  # there is one already, or it is a member of a set that has yet to be made
         self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
         self.own = None
+        if LOST and DRIVES and os.path.exists(os.path.join(self.dir, "drive1", "kalkidb.drive")):
+            shutil.rmtree(os.path.join(self.dir, "drive1"), ignore_errors=True)
 
     @property
     def inside(self):

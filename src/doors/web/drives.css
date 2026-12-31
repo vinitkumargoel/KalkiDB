@@ -1,0 +1,5 @@
+/* The tab "Drives" of the page "Server": drives.js. Colours and what all pages share are in app.css. */
+.dr{display:grid;gap:16px}.dr-all{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.dr-one{display:grid;gap:8px;align-content:start;min-width:0;border:1px solid var(--line);border-radius:10px;padding:14px 16px}.dr-one.ill{border-color:var(--error)}
+.dr-one h3{margin:0;font-size:15px;font-weight:600}.dr-one .head{flex-wrap:wrap;gap:4px 12px}.dr-one .help{font-size:13px;margin:0}.dr-room{display:grid;gap:5px}
+.dr>.say.ok{border-color:var(--line);background:var(--card)}.dr>.say.ok svg{color:var(--ok)}

@@ -21,6 +21,7 @@ pub mod search_defs;
 pub mod shred;
 pub mod sorted;
 pub mod spec;
+pub mod spread;
 pub mod squeeze;
 pub mod streams;
 pub mod store;

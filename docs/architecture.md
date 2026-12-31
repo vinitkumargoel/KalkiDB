@@ -11,7 +11,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | `scripts` | the engine for JavaScript: source is read (`parse`), turned into instructions (`compile`) and run (`run`); `vm` holds the values, `library` what scripts can use |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
 | `search` | [search and vector search](search.md): definitions, analyzers, operators and their scores |
-| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, what is stored of users and roles, and the content of files (`blobs`) |
+| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, what is stored of users and roles, and the content of files (`blobs`, and `spread` for those on [several drives](drives.md)) |
 | `engine` | plans, scans, cursors, joins |
 | `pipeline` | the stages of aggregation |
 | `commands` | which command does what and who may send it, sessions, administration |
@@ -19,7 +19,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | `replication` | [replica sets](replication.md) |
 | `backups` | [backup and restore](backups.md) |
 | `sharding` | router, shards and config servers ([sharded clusters](sharding.md)) |
-| `doors` | the [dashboard](dashboard.md), the [HTTP API](http.md), [agents](mcp.md), and files with S3's protocol (`files`, `s3`) |
+| `doors` | the [dashboard](dashboard.md), the [HTTP API](http.md), [agents](mcp.md), files with S3's protocol (`files`, `s3`) and [over SFTP](sftp.md) (`sftp`), and the numbers for [Prometheus](metrics.md) (`metrics`) |
 | `terminal` | the [shell](shell.md) and the [command line](cli.md), which the library leaves out |
 | `embedded` | the [library](embedded.md) and its interface for C, which the server leaves out |
 | `startup` | options, signals, and how a server starts and ends |

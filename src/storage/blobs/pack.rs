@@ -45,7 +45,7 @@ impl Blobs {
         let (from, mut all) = (from.max(HEADER), vec![]);
         if !whole
             && v.full()
-            && let Some(l) = v.file.metadata().ok().and_then(|m| v.find_list(m.len()))
+            && let Some(l) = v.file.len().ok().and_then(|n| v.find_list(n))
             && v.read_list(&l, |e| all.push(Piece { id: e.id, n: e.n, last: e.last, len: e.spot.len, stored: e.spot.stored, at: e.spot.off as u64 }))
         {
             all.retain(|p| !is_shared(&p.id) && p.at >= from && p.end() <= upto);

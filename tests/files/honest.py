@@ -12,7 +12,7 @@ DONE = """AbortMultipartUpload CompleteMultipartUpload CopyObject CreateBucket C
 GetBucketAccelerateConfiguration GetBucketAcl GetBucketCors GetBucketLocation GetBucketLogging GetBucketNotification GetBucketNotificationConfiguration
 GetBucketRequestPayment GetBucketVersioning GetObject GetObjectAcl GetObjectAttributes GetObjectTagging HeadBucket HeadObject ListBuckets
 ListMultipartUploads ListObjectVersions ListObjects ListObjectsV2 ListParts PutBucketCors PutBucketLifecycle PutBucketLifecycleConfiguration PutBucketPolicy PutBucketTagging PutBucketVersioning PutBucketWebsite
-PutObject PutObjectTagging PutPublicAccessBlock RenameObject UploadPart UploadPartCopy""".split()
+PutObject PutObjectTagging PutPublicAccessBlock RenameObject SelectObjectContent UploadPart UploadPartCopy""".split()
 # Taking away what a bucket doesn't have: it is gone afterwards.
 NOTHING_THERE = """DeleteBucketEncryption DeleteBucketLifecycle DeleteBucketOwnershipControls DeleteBucketPolicy DeleteBucketReplication DeleteBucketTagging
 DeleteBucketWebsite DeleteObjectTagging DeletePublicAccessBlock""".split()
@@ -22,7 +22,7 @@ DeleteBucketWebsite DeleteObjectTagging DeletePublicAccessBlock""".split()
 CRYPT = "SSECustomerAlgorithm SSECustomerKey SSECustomerKeyMD5".split()
 LOCK = "ObjectLockMode ObjectLockRetainUntilDate ObjectLockLegalHoldStatus".split()
 GRANTS = "GrantFullControl GrantRead GrantReadACP GrantWriteACP".split()
-NEW_FILE = CRYPT + LOCK + GRANTS + "WebsiteRedirectLocation SSEKMSKeyId SSEKMSEncryptionContext".split()
+NEW_FILE = CRYPT + GRANTS + "WebsiteRedirectLocation SSEKMSKeyId SSEKMSEncryptionContext".split()
 SOURCE_CRYPT = ["CopySource" + c for c in CRYPT]
 REFUSED = {
     "PutObject": NEW_FILE + ["WriteOffsetBytes"],
@@ -31,11 +31,11 @@ REFUSED = {
     "UploadPart": CRYPT,
     "UploadPartCopy": CRYPT + SOURCE_CRYPT,
     "CompleteMultipartUpload": CRYPT,
-    "CreateBucket": GRANTS + ["GrantWrite", "ObjectLockEnabledForBucket"],
+    "CreateBucket": GRANTS + ["GrantWrite"],
 }
 COMMON = "ExpectedBucketOwner ExpectedSourceBucketOwner RequestPayer".split()
 SUMS = "ChecksumAlgorithm ChecksumCRC32 ChecksumCRC32C ChecksumCRC64NVME ChecksumSHA1 ChecksumSHA256 ChecksumSHA512 ChecksumMD5 ContentMD5 ContentLength".split()
-FILE = COMMON + "ACL CacheControl ContentDisposition ContentEncoding ContentLanguage ContentType Expires Metadata ServerSideEncryption StorageClass BucketKeyEnabled".split()
+FILE = COMMON + LOCK + "ACL CacheControl ContentDisposition ContentEncoding ContentLanguage ContentType Expires Metadata ServerSideEncryption StorageClass BucketKeyEnabled".split()
 SOURCE = "CopySourceIfMatch CopySourceIfModifiedSince CopySourceIfNoneMatch CopySourceIfUnmodifiedSince".split()
 FINE = {
     "PutObject": FILE + SUMS + ["IfMatch", "IfNoneMatch", "Tagging"],
@@ -47,7 +47,7 @@ FINE = {
     "DeleteObject": COMMON + "MFA VersionId BypassGovernanceRetention IfMatch IfMatchLastModifiedTime IfMatchSize".split(),
     "DeleteObjects": COMMON + "MFA BypassGovernanceRetention ChecksumAlgorithm".split(),
     "AbortMultipartUpload": COMMON + ["IfMatchInitiatedTime"],
-    "CreateBucket": "ACL CreateBucketConfiguration ObjectOwnership BucketNamespace".split(),
+    "CreateBucket": "ACL CreateBucketConfiguration ObjectLockEnabledForBucket ObjectOwnership BucketNamespace".split(),
     "RenameObject": "DestinationIfMatch DestinationIfNoneMatch DestinationIfModifiedSince DestinationIfUnmodifiedSince SourceIfMatch SourceIfNoneMatch SourceIfModifiedSince SourceIfUnmodifiedSince ClientToken".split(),
 }
 
@@ -127,6 +127,8 @@ class Actions:
         if name in own:
             s3.create_bucket(Bucket=f"own{self.n}")
             p = {**p, **own[name], "Bucket": f"own{self.n}"}
+        if name == "SelectObjectContent":
+            p |= {"Expression": "SELECT * FROM S3Object", "ExpressionType": "SQL", "InputSerialization": {"CSV": {}}, "OutputSerialization": {"CSV": {}}}
         if name == "PutBucketCors":
             p["CORSConfiguration"] = {"CORSRules": [{"AllowedMethods": ["GET"], "AllowedOrigins": ["*"]}]}
         return p
@@ -190,7 +192,7 @@ def values(a):
     s3.put_object(**key, Body=b"old")
     no = lambda f, **p: refused(lambda: f(**{**key, **p}), "NotImplemented")
     for p in [{"ACL": "public-read"}, {"ServerSideEncryption": "aws:kms"}, {"ServerSideEncryption": "aws:kms:dsse"}, {"BucketKeyEnabled": True}, {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": "k" * 32},
-              {"ObjectLockMode": "GOVERNANCE", "ObjectLockRetainUntilDate": datetime.datetime(2030, 1, 1, tzinfo=UTC)}, {"GrantRead": "uri=http://acs.amazonaws.com/groups/global/AllUsers"}]:
+              {"GrantRead": "uri=http://acs.amazonaws.com/groups/global/AllUsers"}]:
         no(s3.put_object, Body=b"new", **p)
         no(s3.copy_object, CopySource="box/there", **p)
         no(s3.create_multipart_upload, **p)

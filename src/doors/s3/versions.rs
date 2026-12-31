@@ -98,16 +98,23 @@ impl Removed {
         }
     }
 }
-/// Deletes a version for good. `fits`: is it as the request wants it? One that is not there is deleted already.
-pub fn remove(files: &mut Files, bucket: &str, key: &str, v: &str, fits: impl Fn(&Card) -> bool) -> Result<Removed, No> {
+/// Deletes a version for good. `fits`: is it as the request wants it? `past`: also if it is locked, but not firmly (locks.rs). One that is not
+/// there is deleted already.
+pub fn remove(files: &mut Files, bucket: &str, key: &str, v: &str, past: bool, fits: impl Fn(&Card) -> bool) -> Result<Removed, No> {
     if !is_id(v) {
         return Err(none());
     }
     let other = Cell::new(false);
-    let was = files.remove_version(bucket, key, v, &|card| {
-        other.set(!fits(card));
-        !other.get()
-    })?;
+    let was = files.remove_version_past(
+        bucket,
+        key,
+        v,
+        &|card| {
+            other.set(!fits(card));
+            !other.get()
+        },
+        past,
+    )?;
     if other.get() {
         return Err(super::conditions::other());
     }
@@ -163,7 +170,7 @@ fn list(c: &mut Call) -> Result<Answer, No> {
         if !c.gone {
             put(&mut o, "ETag", &format!("\"{}\"", c.etag));
             put(&mut o, "Size", &c.size.to_string());
-            put(&mut o, "StorageClass", "STANDARD");
+            put(&mut o, "StorageClass", c.class());
         }
         o.push_str(buckets::OWNER);
         o.push_str(&format!("</{of}>"));

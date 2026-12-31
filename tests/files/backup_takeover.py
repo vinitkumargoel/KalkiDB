@@ -449,7 +449,7 @@ def old_ones_go():
         load.go = False
         load.join()
         assert not load.bad, load.bad
-        time.sleep(keep / 2)
+        time.sleep(keep / 2 + (20 if os.environ.get("KALKIDB_DRIVES") else 0))   # (volumes on several drives go a little later: they are made whole first)
         go = False
         maker.join()
         quiet()

@@ -14,7 +14,13 @@ aws-lc-sys.workspace = true
 stringprep.workspace = true
 zeroize.workspace = true
 zstd-safe.workspace = true
+reed-solomon-erasure.workspace = true
 psm = { workspace = true, optional = true }
+# SSH for --sftp: a protocol whose cryptography must not be home-made. This one does it with the same library as TLS above. It is only in the server, not
+# in the library for applications, and nothing of it runs without --sftp
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-gcm", "cipher-aes-ctr", "kex-mlkem"] }
+# which it runs on
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util"] }
 
 # Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
 # another one may take more memory: measure that before moving on. dependabot tells of new ones
@@ -65,6 +71,8 @@ stringprep = "0.1"
 zeroize = "1"
 # compression with zstd: the standard library for it, which is faster than what we had of our own
 zstd-safe = { version = "7", default-features = false, features = ["std", "experimental", "zdict_builder"] }
+# spare pieces of stored files on several drives (--filesOn): the mathematics that MinIO and others use too
+reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
 # commands of an application run on stacks of our own, because its threads may have small ones
 psm = "0.1"
 

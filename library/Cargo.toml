@@ -23,6 +23,7 @@ aws-lc-sys.workspace = true
 stringprep.workspace = true
 zeroize.workspace = true
 zstd-safe.workspace = true
+reed-solomon-erasure.workspace = true
 psm.workspace = true
 
 [features]

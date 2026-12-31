@@ -1,0 +1,278 @@
+//! Makes one file at the other side what it is here: sends it, gives it other headers or tags, or deletes it. What is right already is
+//! left alone, so it does no harm to look at a file for nothing.
+use super::remote::{Body, Look, Remote, There, Wrong, about};
+use super::settings::Target;
+use super::{COPIES, FREE, STATE, events, id_of};
+use crate::base::clock::now_ms;
+use crate::base::err::*;
+use crate::doors::files::locks::Mode;
+use crate::doors::files::{Card, Files};
+use crate::doors::web_server::lock;
+use crate::types::bson::*;
+use std::io::Read;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
+
+/// The largest file that can be sent in one request.
+const MOST_IN_ONE: u64 = 5 << 30;
+/// The parts of a larger one that came in one here. (S3 takes 10,000.)
+const PART: u64 = 64 << 20;
+const MOST_PARTS: u64 = 10_000;
+/// A file that has only got new headers is sent again if it is smaller. A larger one is copied there onto itself.
+const SMALL: u64 = 1 << 20;
+/// So long a file may be held by those who change it before another one gets its turn.
+const HELD: Duration = Duration::from_secs(5);
+
+/// What a copier has done with a file.
+#[derive(Debug, PartialEq)]
+pub(super) enum Did {
+    Sent(u64),
+    Deleted,
+    /// It was right already.
+    Nothing,
+}
+/// One file, on its way to one place.
+pub(super) struct Sync<'a> {
+    pub(super) files: &'a mut Files,
+    pub(super) to: &'a Target,
+    pub(super) there: &'a Remote,
+    pub(super) bucket: &'a str,
+    pub(super) key: &'a str,
+    /// May it go on?
+    pub(super) goes_on: &'a dyn Fn() -> bool,
+    /// How many bytes are over, of how many.
+    pub(super) progress: &'a dyn Fn(u64, u64),
+}
+/// Errors of the database are no fault of the file, nor of the other side.
+fn here(_: Err) -> Wrong {
+    Wrong::Later
+}
+/// Which card it is, for the upload that was begun with it.
+fn identity(c: &Card) -> String {
+    format!("{}@{}", c.etag, c.at)
+}
+/// Where the parts of a file end that is sent in parts. None: it goes in one. The same parts as here, so that it has the same ETag there.
+fn cuts(c: &Card) -> Option<Vec<u64>> {
+    let sum = |at: &mut u64, n: u64| {
+        *at += n;
+        Some(*at)
+    };
+    if let Some(n) = c.etag.split_once('-').and_then(|(_, n)| n.parse::<usize>().ok())
+        && let lens = c.lens()
+        && n == lens.len()
+        && n > 0
+        && lens.iter().all(|n| *n <= MOST_IN_ONE)
+    {
+        return Some(lens.into_iter().scan(0, sum).collect());
+    }
+    (c.size > MOST_IN_ONE).then(|| {
+        let part = PART.max(c.size.div_ceil(MOST_PARTS));
+        (1..=c.size.div_ceil(part)).map(|i| (i * part).min(c.size)).collect()
+    })
+}
+/// Has the file there the content of the one here?
+pub(super) fn same_content(c: &Card, size: u64, etag: &str) -> bool {
+    size == c.size && etag == c.etag
+}
+
+impl Sync<'_> {
+    /// Works through the mark of the file, and takes it away.
+    pub(super) fn run(&mut self) -> Result<Did, Wrong> {
+        let mut did = Did::Nothing;
+        loop {
+            let Some(mark) = self.files.find_one(COPIES, &doc(|o| o.str("_id", &id_of(&self.to.id, self.key)))).map_err(here)? else { return Ok(did) };
+            if !(self.goes_on)() || !self.free() {
+                return Err(Wrong::Later);
+            }
+            let card = self.card()?;
+            if let d @ (Did::Sent(_) | Did::Deleted) = self.bring(card.as_ref(), &mark)? {
+                did = d;
+            }
+            let one = doc(|o| {
+                o.doc(
+                    "q",
+                    &doc(|o| {
+                        o.str("_id", &id_of(&self.to.id, self.key));
+                        o.i64("n", opt_int(&mark, "n", 0));
+                    }),
+                );
+                o.i32("limit", 1);
+            });
+            let r = events::write(self.files, |o| {
+                o.str("delete", COPIES);
+                o.raw(ARRAY, b"deletes", &V::array([V::own(DOC, one)]).b);
+            });
+            if opt_int(&r.map_err(here)?, "n", 0) > 0 {
+                return Ok(did);
+            }
+            // (it has changed meanwhile, so once more)
+        }
+    }
+    /// Waits until nobody changes the file any more.
+    fn free(&self) -> bool {
+        let (k, end) = ((self.bucket.to_string(), self.key.to_string()), Instant::now() + HELD);
+        let mut s = lock(&STATE);
+        while s.held.contains_key(&k) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            s = FREE.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+    /// The file as it is now. In a replica set only what a majority has goes out: a primary that has been cut off may hold a change that
+    /// will be taken back.
+    fn card(&mut self) -> Result<Option<Card>, Wrong> {
+        let now = self.files.card(self.bucket, self.key).map_err(here)?;
+        if self.files.srv.repl.as_ref().is_some_and(|r| r.several()) {
+            let r = self.files.ask(|o| {
+                o.str("find", crate::doors::files::OBJECTS);
+                o.doc("filter", &crate::doors::files::place(self.bucket, self.key));
+                o.i32("limit", 1);
+                o.bool("singleBatch", true);
+                o.doc("readConcern", &doc(|o| o.str("level", "majority")));
+                o.i32("maxTimeMS", 10_000);
+            });
+            let r = r.map_err(here)?;
+            let all = get(opt_doc(&r, "cursor"), b"firstBatch").and_then(|b| b.items().next().and_then(|d| Card::read(d.v)));
+            if all != now {
+                return Err(Wrong::Later);
+            }
+        }
+        Ok(now)
+    }
+    fn bring(&mut self, card: Option<&Card>, mark: &[u8]) -> Result<Did, Wrong> {
+        let begun = opt_str(mark, "up").filter(|_| card.is_none_or(|c| opt_str(mark, "of") != Some(&identity(c))));
+        if let Some(id) = begun {
+            // (of a file that is not there any more)
+            self.there.abort(self.key, id);
+            self.begun("", "")?;
+        }
+        let Some(rule) = self.to.rule_for(self.key, card.map(|c| &c.tags[..])) else { return Ok(Did::Nothing) };
+        let Some(c) = card else {
+            if !rule.deletes || matches!(self.there.look(self.key)?, Look::None) {
+                return Ok(Did::Nothing);
+            }
+            return self.there.delete(self.key).map(|()| Did::Deleted);
+        };
+        if let Look::There(t) = self.there.look(self.key)?
+            && same_content(c, t.size, &t.etag)
+            && let Some(did) = self.describe(c, &t)?
+        {
+            return Ok(did);
+        }
+        match cuts(c) {
+            None => {
+                (self.progress)(0, c.size);
+                self.there.put(c, &Body { len: c.size, open: &|| self.part_of(c, 0, c.size) })?;
+            }
+            Some(ends) => self.in_parts(c, &ends, opt_str(mark, "up").filter(|_| begun.is_none()))?,
+        }
+        Ok(Did::Sent(c.size))
+    }
+    /// The content is right there: is all else? None: the file has to be sent once more.
+    fn describe(&self, c: &Card, t: &There) -> Result<Option<Did>, Wrong> {
+        let same_tags = || -> Result<bool, Wrong> {
+            if c.tags.len() != t.tags || c.tags.is_empty() {
+                return Ok(c.tags.len() == t.tags);
+            }
+            let (mut a, mut b) = (c.tags.clone(), self.there.tags(self.key)?);
+            a.sort();
+            b.sort();
+            Ok(a == b)
+        };
+        if about(c) == t.about {
+            let (tagged, locked) = (same_tags()?, self.lock(c, t)?);
+            if tagged {
+                return Ok(Some(if locked { Did::Sent(0) } else { Did::Nothing }));
+            }
+            self.there.set_tags(self.key, &c.tags)?;
+        } else if c.size > SMALL && c.size <= MOST_IN_ONE && !c.etag.contains('-') {
+            // (a file in parts would get another ETag by that)
+            self.there.describe(c)?;
+        } else {
+            return Ok(None);
+        }
+        Ok(Some(Did::Sent(0)))
+    }
+    /// Locks the file there at least as long and as firmly as here. A lock there that lasts longer stays: whoever set it may have meant that.
+    /// (Some servers keep only whole seconds.) True: something was missing.
+    fn lock(&self, c: &Card, t: &There) -> Result<bool, Wrong> {
+        let missing = c.lock.until.filter(|u| u.1 > now_ms()).filter(|(mode, end)| t.lock.until.is_none_or(|(m, e)| e + 999 < *end || m == Mode::Governance && *mode == Mode::Compliance));
+        if let Some((mode, end)) = missing {
+            // (neither the mode nor the time goes back)
+            let was = t.lock.until.filter(|u| u.1 > now_ms());
+            let mode = if was.is_some_and(|w| w.0 == Mode::Compliance) { Mode::Compliance } else { mode };
+            self.there.lock_until(self.key, (mode, was.map_or(end, |w| w.1.max(end))))?;
+        }
+        if c.lock.held != t.lock.held {
+            self.there.hold(self.key, c.lock.held)?;
+        }
+        Ok(missing.is_some() || c.lock.held != t.lock.held)
+    }
+    fn part_of(&self, c: &Card, from: u64, to: u64) -> Option<Box<dyn Read>> {
+        if from == to { Some(Box::new(std::io::empty())) } else { self.files.read(c, from, to).map(|r| r as Box<dyn Read>) }
+    }
+    /// Notes the upload that was begun, so that it goes on where it was after the other side was away or this server was started anew.
+    fn begun(&mut self, id: &str, of: &str) -> Result<(), Wrong> {
+        let set = doc(|o| {
+            o.str("up", id);
+            o.str("of", of);
+        });
+        let one = doc(|o| {
+            o.doc("q", &doc(|o| o.str("_id", &id_of(&self.to.id, self.key))));
+            o.doc("u", &doc(|o| o.doc("$set", &set)));
+        });
+        let r = events::write(self.files, |o| {
+            o.str("update", COPIES);
+            o.raw(ARRAY, b"updates", &V::array([V::own(DOC, one)]).b);
+        });
+        r.map(|_| ()).map_err(here)
+    }
+    fn in_parts(&mut self, c: &Card, ends: &[u64], begun: Option<&str>) -> Result<(), Wrong> {
+        let there = match begun.filter(|b| !b.is_empty()) {
+            Some(id) => self.there.parts(self.key, id)?.map(|all| (id.to_string(), all)),
+            None => None,
+        };
+        let (id, has) = match there {
+            Some(t) => t,
+            None => {
+                let id = self.there.begin(c)?;
+                self.begun(&id, &identity(c))?;
+                (id, Default::default())
+            }
+        };
+        let (mut from, mut etags) = (0, vec![]);
+        for (i, to) in ends.iter().enumerate() {
+            if !(self.goes_on)() {
+                return Err(Wrong::Later);
+            }
+            (self.progress)(from, c.size);
+            let n = i as u32 + 1;
+            etags.push(match has.get(&n).filter(|p| p.0 == to - from) {
+                Some(p) => p.1.clone(),
+                None => self.there.part(self.key, &id, n, &Body { len: to - from, open: &|| self.part_of(c, from, *to) })?,
+            });
+            from = *to;
+        }
+        self.there.finish(self.key, &id, &etags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doors::files::Piece;
+    #[test]
+    fn parts_stay_as_they_are() {
+        let of = |etag: &str, all: &[u64]| Card { etag: etag.into(), size: all.iter().sum(), pieces: all.iter().map(|n| Piece { id: [0; 12], len: *n }).collect(), ..Card::default() };
+        assert_eq!(cuts(&of("ab", &[7])), None);
+        assert_eq!(cuts(&of("ab-3", &[5, 5, 2])), Some(vec![5, 10, 12]));
+        // (a file in several blobs that came in one)
+        assert_eq!(cuts(&of("ab", &[5, 5])), None);
+        let large = cuts(&of("ab", &[MOST_IN_ONE + 1])).unwrap();
+        assert_eq!((large.len(), large[0], *large.last().unwrap()), (81, PART, MOST_IN_ONE + 1));
+        assert_eq!(cuts(&of("ab", &[5 << 40])).unwrap().len(), MOST_PARTS as usize);
+    }
+}
