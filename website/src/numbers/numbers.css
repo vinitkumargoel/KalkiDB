@@ -140,8 +140,8 @@
 .n-ledger { list-style: none; margin: 0; padding: 0; border-block: 1px solid var(--line); }
 .n-ledger li { display: grid; grid-template-columns: 10rem 19rem minmax(0, 1fr); align-items: baseline; gap: 0.25rem 1.5rem; padding-block: 1.1rem; }
 .n-ledger li + li { border-top: 1px solid var(--line); }
-.n-ledger strong, .n-homefiles strong { font-family: var(--display); font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; letter-spacing: -0.035em; line-height: 1.1; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.n-ledger small, .n-homefiles small { font: 400 1rem var(--sans); letter-spacing: 0; color: var(--muted); }
+.n-ledger strong { font-family: var(--display); font-size: clamp(2rem, 4vw, 3.25rem); font-weight: 600; letter-spacing: -0.035em; line-height: 1.1; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.n-ledger small { font: 400 1rem var(--sans); letter-spacing: 0; color: var(--muted); }
 .n-test { color: var(--muted); }
 .n-split { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 2.5rem clamp(2rem, 5vw, 4rem); margin-top: 1rem; }
 .n-split > div { min-width: 0; }
@@ -218,14 +218,6 @@
 
 .n-home h2 { margin-bottom: 2rem; }
 .n-home .numbers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
-.n-homefiles { display: grid; gap: 1.5rem; }
-.n-homefiles-head { display: grid; gap: 0.4rem; }
-.n-homefiles-head p { color: var(--muted); }
-.n-homefiles ul { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-block: 1px solid var(--line); }
-.n-homefiles li { display: flex; flex-direction: column; gap: 0.3rem; padding: 1.25rem 1.5rem; border-left: 1px solid var(--line); }
-.n-homefiles li:first-child { border-left: 0; padding-left: 0; }
-.n-homefiles li > span { color: var(--muted); font-size: var(--text-small); }
-.n-home .n-more { margin-top: 1.75rem; }
 
 @media (max-width: 62rem) {
   .n-trio { grid-template-columns: minmax(0, 1fr); }
@@ -247,9 +239,6 @@
   .n-leads tbody td[data-name] { order: 3; font-size: 0.8125rem; }
   .n-plot > span::before { top: 0; bottom: 0; }
   .n-leads tbody td[data-name]::before { content: attr(data-name) " "; color: var(--muted); }
-  .n-homefiles ul { grid-template-columns: 1fr; }
-  .n-homefiles li, .n-homefiles li:first-child { border-left: 0; padding-inline: 0; }
-  .n-homefiles li + li { border-top: 1px solid var(--line); }
   .n-ledger li { grid-template-columns: minmax(0, 1fr); }
   /* a row is its name, and the two figures and the gap under it */
   .n-slower, .n-slower tbody { display: block; }
