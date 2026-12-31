@@ -190,6 +190,12 @@ def boto(s):
     assert s3.head_object(Bucket="box", Key="link")["Metadata"] == {"by": "me"}
     assert "SignatureDoesNotMatch" in code(lambda: put(url, Content_Type="text/x-b", x_amz_meta_by="me"))
     assert "AccessDenied" in code(lambda: put(link("put_object"), x_amz_meta_by="me"))
+    # a space in a link may come as a plus sign, as aws4fetch writes it, and a plus sign as %2B
+    s3.put_object(Bucket="box", Key="link", Body=b"by link")
+    named = link("get_object", ResponseContentDisposition='attachment; filename="My a+b plan.pdf"').replace("%20", "+")
+    assert "My+a%2Bb+plan" in named
+    r = urllib.request.urlopen(named)
+    assert (r.read(), r.headers["content-disposition"]) == (b"by link", 'attachment; filename="My a+b plan.pdf"')
     url = link("get_object", 1)
     time.sleep(2.1)
     assert "expired" in code(lambda: urllib.request.urlopen(url))

@@ -341,7 +341,7 @@ pub mod tests {
             ("/b/%c3%bc(1)*'!~", "/b/%C3%BC%281%29%2A%27%21~", ""),
             ("/b/100%", "/b/100%25", ""),
             ("/b?acl", "/b", "acl="),
-            ("/b?uploads=&prefix=a%2Fb+c&a", "/b", "a=&prefix=a%2Fb%2Bc&uploads="),
+            ("/b?uploads=&prefix=a%2Fb+c%2Bd%20e&a", "/b", "a=&prefix=a%2Fb%20c%2Bd%20e&uploads="),
             ("/b?a-b=1&a=2&a=1&A=3", "/b", "A=3&a=1&a=2&a-b=1"),
         ] {
             let mut r = request(Method::Get, target, &[("host", "h"), ("x-amz-date", "20130524T000000Z"), ("x-amz-content-sha256", EMPTY)]);
