@@ -3,6 +3,8 @@ import Page from "../layouts/Page.astro";
 import HomeNumbers from "../components/HomeNumbers.astro";
 import Hero from "../home/Hero.astro";
 import OneLine from "../home/OneLine.astro";
+import Agents from "../home/Agents.astro";
+import Serverless from "../home/Serverless.astro";
 import Together from "../home/Together.astro";
 import Doors from "../home/Doors.astro";
 import Dashboard from "../home/Dashboard.astro";
@@ -14,8 +16,12 @@ import Start from "../home/Start.astro";
 
 <Page title="KalkiDB: MongoDB-compatible database and S3 storage in one server" description="One server, written in Rust, for your documents and your files. It speaks MongoDB's protocol and S3's, so the drivers and libraries you have work as they are.">
   <Hero />
-  <OneLine />
-  <Together />
+  <div class="sections">
+    <Agents />
+    <OneLine />
+    <Together />
+    <Serverless />
+  </div>
   <HomeNumbers />
   <div class="sections">
     <Doors />
