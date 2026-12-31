@@ -18,7 +18,7 @@ export const actions = (state: State) => all.filter((row) => row.state === state
 
 /** Measured figures, from "What it costs" in docs/files.md. */
 const cell = (name: string) => {
-  const value = docs.split("\n## What it costs\n")[1]?.split("\n## ")[0].split("\n").find((line) => line.startsWith(`| ${name} |`))?.split("|")[2].trim();
+  const value = docs.split("\n## What it costs\n")[1]?.split("\n## ")[0].split("\n").find((line) => line.startsWith(`| ${name} |`))?.split("|")[2].trim().replace(" a second", "/s");
   if (!value) throw new Error(`docs/files.md: there is no figure for "${name}"`);
   return value;
 };

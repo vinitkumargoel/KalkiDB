@@ -125,7 +125,7 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
   .keys li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.625rem; border-top: 1px solid var(--line); }
   .keys strong { font-weight: 500; }
 
-  .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
+  .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
   .next li :global(a) { display: block; padding-block: 0.75rem; border-top: 1px solid var(--line); font-weight: 500; }
 
 

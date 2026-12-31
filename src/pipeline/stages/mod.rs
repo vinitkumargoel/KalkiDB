@@ -13,6 +13,7 @@ pub mod merge;
 pub mod out;
 pub mod redact;
 pub mod sample;
+pub mod search;
 pub mod slide;
 pub mod sort;
 pub mod split;
