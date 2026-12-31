@@ -3,11 +3,12 @@ import icon from "../../../docs/brand/icon.svg?url";
 import logoDark from "../../../docs/brand/logo-dark.svg?url";
 import logoLight from "../../../docs/brand/logo-light.svg?url";
 import { allPages, href } from "../guide/pages";
-import { published, repository } from "../site";
+import { published, repository, summary } from "../site";
 
 // The most important pages of the guide. Their titles come from the guide itself, and a page that is gone stops the build.
 const map = [
   { name: "Start here", ids: ["introduction", "install", "first-steps", "connect", "move-from-mongodb"] },
+  { name: "Connect", ids: ["ai-agents", "http-api", "dashboard", "shell", "embedded"] },
   { name: "Database", ids: ["documents", "aggregation", "indexes", "search", "transactions"] },
   { name: "File storage", ids: ["files", "file-buckets", "small-files"] },
   { name: "Running it", ids: ["security", "backups", "replica-sets", "monitoring", "performance"] },
@@ -22,7 +23,7 @@ const columns = map.map(({ name, ids }) => ({
     return { href: href(page), label: page.data.title };
   }),
 }));
-columns.at(-1)!.links.push({ href: "/numbers", label: "Numbers" }, { href: "/guide", label: "The whole guide" });
+columns.at(-1)!.links.push({ href: "/#compatible", label: "MongoDB compatibility" }, { href: "/numbers", label: "Numbers" }, { href: "/guide", label: "The whole guide" });
 if (published) columns.at(-1)!.links.push({ href: repository, label: "GitHub" });
 
 // The logo has Kalki in it, and DESIGN.md keeps him off error pages: there the icon and the name stand in its place.
@@ -42,7 +43,7 @@ const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
           </>
         )}
       </a>
-      <p>KalkiDB is a MongoDB-compatible database and S3-compatible file storage in one server, written in Rust. It is in beta.</p>
+      <p>{summary}</p>
     </div>
 
     <nav aria-label="Site map">
@@ -62,8 +63,8 @@ const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
 
 <style>
   footer { border-top: 1px solid var(--line); padding-block: clamp(2.5rem, 6vw, 4rem) 2rem; color: var(--muted); font-size: var(--text-small); }
-  .wrap { display: grid; gap: 2.5rem 3rem; }
-  .about { display: grid; align-content: start; justify-items: start; gap: 1.25rem; }
+  .wrap { display: grid; gap: 2.5rem; }
+  .about { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem 3rem; }
   .home { display: block; min-height: 2.75rem; border-radius: var(--round-small); text-decoration: none; }
   /* the file has its own empty edge; the margin takes it back, so that the logo lines up with the text */
   .logo { width: 12rem; height: auto; margin-left: -0.5rem; }
@@ -75,18 +76,16 @@ const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
   :global(:root[data-theme="dark"]) .light { display: none; }
   :global(:root[data-theme="dark"]) .dark { display: block; }
   .name { display: flex; align-items: center; gap: 0.625rem; color: var(--ink); font-size: 1.125rem; font-weight: 600; }
-  .about p { max-width: 22rem; color: var(--ink); font-size: 1rem; text-wrap: balance; }
+  .about p { flex: 1 1 18rem; max-width: var(--measure); color: var(--ink); font-size: 1rem; }
 
-  nav { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); align-content: start; gap: 2rem 1.5rem; }
+  nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 2rem 1.5rem; }
   h2 { margin-bottom: 0.5rem; color: var(--ink); font-size: var(--text-small); letter-spacing: 0; }
   ul { margin: 0; padding: 0; list-style: none; }
   nav a { display: flex; align-items: center; min-height: 2rem; line-height: 1.35; padding-block: 0.25rem; text-decoration: none; }
   nav a:hover { color: var(--ink); text-decoration: underline; }
   @media (pointer: coarse) { nav a { min-height: 2.75rem; } }
 
-  .legal { grid-column: 1 / -1; padding-top: 1.5rem; border-top: 1px solid var(--line); line-height: 1.6; }
-  @media (min-width: 72rem) {
-    .wrap { grid-template-columns: 17rem minmax(0, 1fr); }
-    nav { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  }
+  .legal { padding-top: 1.5rem; border-top: 1px solid var(--line); line-height: 1.6; }
+  @media (min-width: 40rem) { nav { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (min-width: 68rem) { nav { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 </style>

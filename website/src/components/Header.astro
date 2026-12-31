@@ -3,10 +3,9 @@ import icon from "../../../docs/brand/icon.svg?url";
 import { nav, published, repository, start } from "../site";
 const here = Astro.url.pathname.replace(/(.)\/$/, "$1");
 // Only the longest entry that the address lies under is marked, so that /guide/files does not mark "Guide" too.
-// An entry that leads to a part of a page ("/#compatible") is never the current page.
 const best = nav
   .map((item) => item.href)
-  .filter((href) => !href.includes("#") && (here === href || here.startsWith(href + "/")))
+  .filter((href) => here === href || here.startsWith(href + "/"))
   .sort((a, b) => b.length - a.length)[0];
 const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
 ---
@@ -47,12 +46,9 @@ const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
     } catch {}
   });
 
-  // a link to a part of the same page loads nothing anew, so the menu has to be closed by hand
+  // the menu has no place beside the row of links
   const menu = document.getElementById("menu")!;
-  menu.addEventListener("click", (e) => {
-    if ((e.target as Element).closest("a")) menu.hidePopover();
-  });
-  matchMedia("(min-width: 52rem)").addEventListener("change", (wide) => {
+  matchMedia("(min-width: 56rem)").addEventListener("change", (wide) => {
     if (wide.matches && menu.matches(":popover-open")) menu.hidePopover();
   });
 </script>
@@ -86,11 +82,11 @@ const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
   }
   :global(:root[data-theme="dark"]) .sun { display: inline; }
   :global(:root[data-theme="dark"]) .moon { display: none; }
-  @media (max-width: 51.999rem) {
+  @media (max-width: 55.999rem) {
     .row { display: none; }
     .toggle { display: grid; }
   }
-  @media (min-width: 52rem) { #menu:popover-open { display: none; } }
+  @media (min-width: 56rem) { #menu:popover-open { display: none; } }
   @media (max-width: 22.25rem) {
     .start { display: none; }
     #menu .narrow { display: flex; }
