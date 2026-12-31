@@ -15,6 +15,9 @@ The dashboard is a web page that the server serves itself, to look at your data 
 
 There is nothing to install, and the page loads nothing from the internet. To see something on it, [store a few documents](first-steps.md). With Docker, publish port 28017 and add `--dashboard 0.0.0.0:28017`, as in [Install](install.md#run-it-with-docker).
 
+<img src="/guide/dashboard-collections-light.png" alt="The dashboard page Collections, showing 240 orders of a shop as a table with their item, city, amount and price" width="1280" height="720" loading="lazy">
+<img src="/guide/dashboard-collections-dark.png" alt="The dashboard page Collections, showing 240 orders of a shop as a table with their item, city, amount and price" width="1280" height="720" loading="lazy">
+
 ## What you can do on each page
 
 | Page | What you can do there |
