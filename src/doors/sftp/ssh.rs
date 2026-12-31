@@ -1,0 +1,330 @@
+//! Connections: who is let in, how many of them there may be, and the way of SFTP's messages between SSH and the thread that answers them.
+use super::guest::Guest;
+use super::talk::{ASKED, Talk};
+use super::wire::MOST;
+use crate::base::report;
+use crate::base::threads::STACK;
+use crate::commands::cmd::Server;
+use crate::doors::web_server::{Peer, lock};
+use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session, start_stream};
+use russh::{Channel, ChannelId, ChannelStream, Disconnect, Pty};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
+use tokio::time::{sleep, timeout};
+
+/// Connections at a time, and those of them that have not signed in: all, and from one address.
+const MOST_ALL: usize = 512;
+const MOST_NEW: usize = 128;
+const MOST_NEW_EACH: usize = 32;
+/// Sessions of SFTP, each with a thread: all, and those of one key or user.
+const SESSIONS: usize = 256;
+const SESSIONS_EACH: usize = 64;
+/// Channels of one connection.
+pub const CHANNELS: usize = 10;
+/// So long has a program to sign in, and after that to begin a session.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// So long may it take to read an answer.
+const SLOWEST: Duration = Duration::from_secs(300);
+/// Answers go together up to this size.
+const TOGETHER: usize = 64 << 10;
+
+pub struct Door {
+    srv: Arc<Server>,
+    config: Arc<Config>,
+    rt: Handle,
+    all: AtomicUsize,
+    /// Those that have not signed in, by their address.
+    new: Mutex<HashMap<IpAddr, usize>>,
+    /// Sessions, by the id of their guest.
+    sessions: Mutex<HashMap<String, usize>>,
+}
+impl Door {
+    pub fn new(srv: Arc<Server>, config: Config, rt: Handle) -> Door {
+        Door { srv, config: Arc::new(config), rt, all: AtomicUsize::new(0), new: Mutex::default(), sessions: Mutex::default() }
+    }
+}
+/// One more under this name, if there may be one: so many of all names, and of this one.
+fn enter<K: std::hash::Hash + Eq>(all: &Mutex<HashMap<K, usize>>, k: K, most: usize, each: usize) -> bool {
+    let mut all = lock(all);
+    if all.values().sum::<usize>() >= most || all.get(&k).is_some_and(|n| *n >= each) {
+        return false;
+    }
+    *all.entry(k).or_default() += 1;
+    true
+}
+fn leave<K: std::hash::Hash + Eq>(all: &Mutex<HashMap<K, usize>>, k: &K) {
+    let mut all = lock(all);
+    if let Some(n) = all.get_mut(k) {
+        *n -= 1;
+        if *n == 0 {
+            all.remove(k);
+        }
+    }
+}
+
+/// What a connection and its sessions know of each other.
+struct Line {
+    door: Arc<Door>,
+    peer: Peer,
+    /// It counts among the new ones.
+    new: AtomicBool,
+    /// Its sessions, and when the last one ended or it signed in.
+    sessions: AtomicUsize,
+    idle: Mutex<Instant>,
+}
+impl Line {
+    fn known(&self) {
+        if self.new.swap(false, AcqRel) {
+            leave(&self.door.new, &self.peer.client);
+        }
+        *lock(&self.idle) = Instant::now();
+    }
+}
+impl Drop for Line {
+    fn drop(&mut self) {
+        self.known();
+        self.door.all.fetch_sub(1, AcqRel);
+    }
+}
+
+pub async fn accept(door: Arc<Door>, l: TcpListener) {
+    loop {
+        let Ok((sock, from)) = l.accept().await else {
+            // (as when no more files can be open: some will be closed)
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        if door.srv.quit.load(Acquire) {
+            return;
+        }
+        let client = from.ip().to_canonical();
+        if door.all.fetch_add(1, AcqRel) >= MOST_ALL || !enter(&door.new, client, MOST_NEW, MOST_NEW_EACH) {
+            door.all.fetch_sub(1, AcqRel);
+            continue;
+        }
+        let server = sock.local_addr().map_or(client, |a| a.ip().to_canonical());
+        let line = Arc::new(Line {
+            door: door.clone(),
+            peer: Peer { addr: from.to_string(), client, server },
+            new: AtomicBool::new(true),
+            sessions: AtomicUsize::new(0),
+            idle: Mutex::new(Instant::now()),
+        });
+        tokio::spawn(serve(line, sock));
+    }
+}
+async fn serve(line: Arc<Line>, sock: TcpStream) {
+    _ = sock.set_nodelay(true);
+    let visitor = Visitor { line: line.clone(), guest: None, channels: HashMap::new() };
+    let Ok(Ok((handle, session))) = timeout(PATIENCE, start_stream(line.door.config.clone(), sock, visitor)).await else { return };
+    let watch = async {
+        loop {
+            sleep(ASKED).await;
+            let idle = line.sessions.load(Acquire) == 0 && lock(&line.idle).elapsed() > PATIENCE;
+            if idle || line.door.srv.quit.load(Acquire) {
+                _ = timeout(ASKED, handle.disconnect(Disconnect::ByApplication, "Nothing was asked for.".into(), "en".into())).await;
+                // (whoever doesn't take his leave is dropped)
+                return sleep(ASKED).await;
+            }
+        }
+    };
+    tokio::select! {
+        _ = session => {}
+        () = watch => {}
+    }
+}
+
+struct Visitor {
+    line: Arc<Line>,
+    guest: Option<Guest>,
+    /// Those that have not said yet what they are for.
+    channels: HashMap<ChannelId, Channel<Msg>>,
+}
+impl Visitor {
+    /// Someone wants a shell, or a command to run.
+    fn only_sftp(&mut self, id: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        self.channels.remove(&id);
+        session.channel_success(id)?;
+        session.extended_data(id, 1, &b"This server stores files. It speaks SFTP, and has no shell and no other commands.\r\n"[..])?;
+        session.exit_status_request(id, 1)?;
+        session.eof(id)?;
+        session.close(id)
+    }
+}
+impl Handler for Visitor {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, russh::Error> {
+        let (srv, peer, user, password) = (self.line.door.srv.clone(), self.line.peer.clone(), user.to_string(), zeroize::Zeroizing::new(password.to_string()));
+        // (it takes some milliseconds of a processor, which the other connections shall not wait for)
+        let found = tokio::task::spawn_blocking(move || Guest::sign_in(&srv, &peer, &user, &password)).await;
+        match found {
+            Ok(Ok(g)) => {
+                self.guest = Some(g);
+                self.line.known();
+                Ok(Auth::Accept)
+            }
+            r => {
+                if let Ok(Err(wait)) = r {
+                    sleep(wait).await;
+                }
+                Ok(Auth::reject())
+            }
+        }
+    }
+    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), russh::Error> {
+        if self.guest.is_some() {
+            self.channels.insert(channel.id(), channel);
+            reply.accept().await;
+        }
+        Ok(())
+    }
+    async fn channel_close(&mut self, id: ChannelId, _: &mut Session) -> Result<(), russh::Error> {
+        self.channels.remove(&id);
+        Ok(())
+    }
+    async fn pty_request(&mut self, id: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(Pty, u32)], session: &mut Session) -> Result<(), russh::Error> {
+        session.channel_failure(id)
+    }
+    async fn env_request(&mut self, id: ChannelId, _: &str, _: &str, session: &mut Session) -> Result<(), russh::Error> {
+        session.channel_failure(id)
+    }
+    async fn x11_request(&mut self, id: ChannelId, _: bool, _: &str, _: &str, _: u32, session: &mut Session) -> Result<(), russh::Error> {
+        session.channel_failure(id)
+    }
+    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> Result<(), russh::Error> {
+        self.only_sftp(id, session)
+    }
+    async fn exec_request(&mut self, id: ChannelId, _: &[u8], session: &mut Session) -> Result<(), russh::Error> {
+        self.only_sftp(id, session)
+    }
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), russh::Error> {
+        let (Some(guest), Some(channel)) = (self.guest.clone().filter(|_| name == "sftp"), self.channels.remove(&id)) else { return session.channel_failure(id) };
+        let who = guest.id();
+        if !enter(&self.line.door.sessions, who.clone(), SESSIONS, SESSIONS_EACH) {
+            return session.channel_failure(id);
+        }
+        self.line.sessions.fetch_add(1, AcqRel);
+        let place = Seat { line: self.line.clone(), who };
+        let talk = Conversation { talk: Talk::new(guest), rt: self.line.door.rt.clone(), line: channel.into_stream(), ssh: session.handle(), id, _seat: place };
+        // (when it can't begin, its place is given back)
+        match std::thread::Builder::new().name("sftp session".into()).stack_size(STACK).spawn(move || {
+            // (the end of a channel is told to the client by a task, and a task needs to know its runtime)
+            let rt = talk.rt.clone();
+            let _in = rt.enter();
+            talk.hold()
+        }) {
+            Ok(_) => session.channel_success(id),
+            Err(_) => session.channel_failure(id),
+        }
+    }
+}
+/// The place of a session among all.
+struct Seat {
+    line: Arc<Line>,
+    who: String,
+}
+impl Drop for Seat {
+    fn drop(&mut self) {
+        leave(&self.line.door.sessions, &self.who);
+        *lock(&self.line.idle) = Instant::now();
+        self.line.sessions.fetch_sub(1, AcqRel);
+    }
+}
+
+struct Conversation {
+    talk: Talk,
+    rt: Handle,
+    line: ChannelStream<Msg>,
+    ssh: russh::server::Handle,
+    id: ChannelId,
+    _seat: Seat,
+}
+impl Conversation {
+    fn hold(mut self) {
+        let well = self.messages();
+        let (ssh, id, rt) = (self.ssh.clone(), self.id, self.rt.clone());
+        if self.talk.ended {
+            report::say('I', "ACCESS", &format!("sftp: closed a session of {} from {}: it was stopped, has expired, is gone or has another password", self.talk.guest.id(), self.talk.guest.peer.client));
+            let bye = ssh.disconnect(Disconnect::ByApplication, "This key or user is not let in any more.".into(), "en".into());
+            _ = rt.block_on(async { timeout(ASKED, bye).await });
+            return;
+        }
+        let end = async {
+            _ = ssh.exit_status_request(id, !well as u32).await;
+            _ = ssh.eof(id).await;
+            _ = ssh.close(id).await;
+        };
+        _ = rt.block_on(async { timeout(ASKED * 5, end).await });
+    }
+    /// Answers messages until the program has no more of them. False: something went wrong before that.
+    fn messages(&mut self) -> bool {
+        let (mut came, mut at, mut o) = (Vec::with_capacity(TOGETHER), 0, vec![]);
+        loop {
+            while let Some(m) = message(&came[at..]) {
+                let Some(m) = m else { return false };
+                at += 4 + m.len();
+                if !self.talk.answer(m, &mut o) {
+                    return false;
+                }
+                if o.len() >= TOGETHER && !self.send(&mut o) {
+                    return false;
+                }
+            }
+            came.drain(..at);
+            at = 0;
+            if !self.send(&mut o) {
+                return false;
+            }
+            came.reserve(TOGETHER);
+            match self.rt.block_on(async { timeout(ASKED, self.line.read_buf(&mut came)).await }) {
+                Ok(Ok(0)) => return came.is_empty(),
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => return false,
+                // nothing has come: is he still welcome?
+                Err(_) => _ = self.talk.stay_now_and_then(),
+            }
+            if self.talk.ended || self.talk.guest.srv.quit.load(Acquire) {
+                return false;
+            }
+        }
+    }
+    fn send(&mut self, o: &mut Vec<u8>) -> bool {
+        let r = o.is_empty() || matches!(self.rt.block_on(async { timeout(SLOWEST, self.line.write_all(o)).await }), Ok(Ok(())));
+        o.clear();
+        // (an answer with content is large, and most have none)
+        o.shrink_to(TOGETHER);
+        r
+    }
+}
+/// The first message in there, if all of it has come. Some(None): it is longer than any may be, or has nothing in it.
+fn message(b: &[u8]) -> Option<Option<&[u8]>> {
+    let n = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+    if n == 0 || n > MOST { Some(None) } else { b.get(4..4 + n).map(Some) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn messages_are_taken_apart() {
+        assert_eq!([message(&[]), message(&[0, 0, 0]), message(&[0, 0, 0, 2, 9])], [None, None, None]);
+        assert_eq!(message(&[0, 0, 0, 2, 9, 8, 7]), Some(Some(&[9u8, 8][..])));
+        assert_eq!([message(&[0; 4]), message(&[255; 4])], [Some(None), Some(None)]);
+    }
+    #[test]
+    fn places_are_given_back() {
+        let all = Mutex::new(HashMap::new());
+        assert!(enter(&all, 1, 3, 2) && enter(&all, 1, 3, 2) && !enter(&all, 1, 3, 2) && enter(&all, 2, 3, 2) && !enter(&all, 3, 3, 2));
+        leave(&all, &1);
+        assert!(enter(&all, 3, 3, 2));
+        (0..5).for_each(|k| (0..2).for_each(|_| leave(&all, &k)));
+        assert!(lock(&all).is_empty());
+    }
+}

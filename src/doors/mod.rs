@@ -14,6 +14,8 @@ mod passwords;
 pub mod proxies;
 pub mod run;
 pub mod s3;
+#[cfg(not(feature = "embed"))]
+pub mod sftp;
 pub mod web_server;
 
 use crate::commands::table::{ADMIN, Command, Need, row};

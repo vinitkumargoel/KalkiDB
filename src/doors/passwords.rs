@@ -2,14 +2,17 @@
 use super::run::{self, Known};
 use super::web_server::Peer;
 use crate::commands::admin::guesses;
-use crate::commands::auth::Check;
+use crate::commands::auth::{self, Check, Mech};
 use crate::commands::cmd::{Server, Session};
 use crate::commands::status;
+use crate::storage::people::User;
 use std::time::Duration;
 
-/// Who has signed in.
+/// Who has signed in, and what was kept of the password then: a new one ends what the old one had opened.
+#[derive(Clone)]
 pub struct Person {
     pub user: Known,
+    password: Vec<u8>,
 }
 impl Person {
     /// The one with this name and password. A name is that of a user of `admin`, or else it says the database behind an @, as bob@shop. It takes
@@ -29,12 +32,20 @@ impl Person {
             let known = holds && check.admit(&cat, &mut sess).is_ok();
             status::signed_in(check.mech.name(), false, Some(known));
             let u = cat.users.iter().find(|u| known && sess.ids == [u.id])?;
-            Some(Person { user: ((u.name.clone(), u.db.clone()), u.id) })
+            Some(Person { user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u) })
         };
         find().ok_or_else(|| guesses::wrong(peer.client))
+    }
+    /// Is this user still there, with the same password, and welcome from there?
+    pub fn is_there(&self, srv: &Server, peer: &Peer) -> bool {
+        srv.db.catalog().is_ok_and(|c| c.users.iter().any(|u| u.id == self.user.1 && kept(u) == self.password && auth::admits(&c, u, peer.client, peer.server)))
     }
     /// A session with the rights that this user has at each moment.
     pub fn session(&self, srv: &Server, door: &str, peer: &Peer) -> Session {
         run::session(srv, door, peer, Some(&self.user))
     }
+}
+/// What tells a user's password from the next one.
+fn kept(u: &User) -> Vec<u8> {
+    Mech::ALL.into_iter().filter_map(|m| u.cred(m)).flat_map(|c| c.stored.clone()).collect()
 }
