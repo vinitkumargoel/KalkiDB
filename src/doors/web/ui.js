@@ -117,9 +117,9 @@ function ask(title, body, yes, done, cls = "main", { shape = "", help = "" } = {
 }
 const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>Type <b>${esc(name)}</b> to confirm<input name="name" autocomplete="off"></label>`, yes, f => { if (f.get("name") !== name) throw Error(`That is not ${name}.`); return done() }, "danger");
 /** The panel at the right. `cls`: a class of its own, `right`: buttons beside its title. */
-function openSide(title, body, from, { cls = "", right = "" } = {}) { side.className = cls; back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2><div class="row">${right}${signBtn("close", "close", "Close", "", "ghost")}</div></div>${body}`; side.hidden = false; side.scrollTop = 0; behind(true); side.focus({ preventScroll: true }) }
+function openSide(title, body, from, { cls = "", right = "" } = {}) { side.className = cls; back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2><div class="row">${right}${signBtn("close", "close", "Close", "", "ghost")}</div></div>${body}`; side.hidden = false; side.scrollTop = 0; stillBehind(true); side.focus({ preventScroll: true }) }
 /** On a phone the panel covers the page, which can't be reached meanwhile. */
-const behind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 860 };
+const stillBehind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 860 };
 /** The first field of the panel that holds something other than at the start. What only searches doesn't count. */
 const unsaved = () => side.hidden ? null : $$("input:not([type=search]),textarea", side).find(e => !e.readOnly && (/^(checkbox|radio)$/.test(e.type) ? e.checked !== e.defaultChecked : e.value !== e.defaultValue));
 /** Closes the panel for a person, then does `next`. What they have written there isn't lost without a word. */
@@ -129,7 +129,7 @@ function leaveSide(next) {
   field.focus(); // where one is again after "Cancel"
   ask("Throw your changes away?", "<p>What you changed here isn't saved yet.</p>", "Throw away", leave, "danger");
 }
-function closeSide() { if (!side.hidden) { side.hidden = true; behind(false); $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+function closeSide() { if (!side.hidden) { side.hidden = true; stillBehind(false); $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
 /** Waits for something a form started, and says below its fields what went wrong. */
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
