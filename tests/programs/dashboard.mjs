@@ -293,7 +293,7 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
-    await click("text=Sign out");
+    await click(".who"); await click("#pop >> text=Sign out");
     await p.waitForSelector("form");
     await p.fill("[name=user]", "reader");
     await p.fill("[name=pwd]", "wrong");
@@ -1391,6 +1391,38 @@ const tests = {
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
+  },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);
