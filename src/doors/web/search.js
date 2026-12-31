@@ -16,7 +16,7 @@ const ABOUT = {
   overview: ["How the server is doing right now, and what needs you.", "home dashboard health"],
   metrics: ["Charts of up to a day: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
   databases: ["Every database with its size, and the collections in it.", "db size"],
-  collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete aggregate"],
+  collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete remove drop aggregate"],
   "slow-queries": ["What took long, why, and the index that would help.", "performance profiler index explain"],
   connections: ["Which programs are connected, and what runs now.", "clients operations kill"],
   buckets: ["Stored files, the keys of programs, and how storage is doing.", "files s3 storage objects r2"],
@@ -88,7 +88,7 @@ function score(p, words) {
     if (own && !(own.loose && best >= 30)) at.push(...own.at);
     n += best;
   }
-  return { ...p, score: n / words.length - p.name.length / 100, loose, at: new Set(at) };
+  return { ...p, score: n / words.length - (at.length ? p.name.length / 100 : 1 / (2 + Number(p.n || 0))), loose, at: new Set(at) };
 }
 const TABS_OF = { indexes: "Indexes", fields: "Fields" };
 /** All that fits, the best first. What fits only loosely comes when nothing else does. "orders indexes" leads to that tab of the collection. */

@@ -44,7 +44,7 @@ const STEPS = {
 const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang], whole = reachUri(secret()), u = env => C.env ? env : lang === "php" ? php(whole) : js(whole);
     const set = { "": () => code(whole, "uri", "Connection string"), sh: () => code(`export KALKIDB_URI=${sh(whole)}`, "sh", "macOS and Linux"), ps: () => code(`$env:KALKIDB_URI = '${whole}'`, "text", "Windows PowerShell") }[C.env] || (() => code(whole, "uri", "Connection string"));
     return [
-      ["Copy the connection string", !ME.auth ? "" : C.pwd ? "Special characters in the password are escaped for you. It never leaves this page." : "Type the password above, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
+      ["Copy the connection string", !ME.auth ? "" : C.pwd ? `Special characters in the password are escaped for you.${C.env ? "" : " Don't commit code that has it: a shell variable is safer."}` : "Type the password above, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
       ["Get the driver", where, code(install, as, where ? "pom.xml" : "Terminal")],
       ["Read a document", "", code(text(u, C.db, C.coll), kind, file)],
       ...run ? [["Run it", "", code(run, "sh", "Terminal")]] : [],
@@ -157,12 +157,12 @@ async function openConnect(kind, more = {}) {
   Object.assign(C, { kind, pwd: "", host: "", lang: C.lang || {} });
   connNames(more);
   const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && ME.auth ? "" : '<span class="off">Off</span>' };
-  dlg.innerHTML = `<div class="conn"><header><div><h2 id="connt">Connect to KalkiDB</h2><p class="help"><code>${esc(address())}</code>${ME.set ? ` · replica set ${esc(ME.set)}` : ""}${ME.tls ? " · encrypted" : ""} · version ${esc(ME.version || "")}</p></div><button type="button" class="only" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
+  dlg.innerHTML = `<div class="conn"><header><div><h2 id="connt" tabindex="-1">Connect to KalkiDB</h2><p class="help"><code>${esc(address())}</code>${ME.set ? ` · replica set ${esc(ME.set)}` : ""}${ME.tls ? " · encrypted" : ""} · version ${esc(ME.version || "")}</p></div><button type="button" class="only" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
 <label class="waypick"><span class="hidden">Way to connect</span><select data-change="connway">${Object.entries(WAYS).map(([k, [t, sub]]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${t}: ${sub}${port(k) ? " (off)" : ""}</option>`).join("")}</select></label><nav aria-label="Ways to connect">${Object.entries(WAYS).map(([k, [t, sub, s]]) => `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>`).join("")}</nav>
 <div class="connbody" data-connbody=""></div><footer class="connwatch" role="status" hidden></footer></div>`;
   dlg.className = "connect"; dlg.setAttribute("aria-labelledby", "connt"); dlg.showModal();
   C.open = null; C.from = C.came = null;
-  drawConn(true); $("[data-act=connway][aria-current=true]", dlg)?.focus();
+  drawConn(true); [$("[data-act=connway][aria-current=true]", dlg), $("#connt")].find(e => e?.checkVisibility())?.focus();
   await Promise.all([formNames().catch(() => {}), F.buckets ? null : may(askFiles("buckets").catch(() => null)).then(r => { if (r) { F.buckets = r.buckets; F.writes = r.writes } }),
     may(look("admin", { getCmdLineOpts: 1 })).then(r => C.open = r?.parsed?.net?.bindIp || null)]);
   if (dlg.className !== "connect") return;

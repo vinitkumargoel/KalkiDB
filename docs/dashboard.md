@@ -18,8 +18,11 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Replication | the members of a replica set and how far behind they are |
 | Server | settings, disk, certificate, the log and [a file with that of a time frame](logs.md), whether [the backup](backups.md) gets everything, and the commands for one |
 
-**Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
-the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
+**Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
+collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
+
+**Connect** has the steps for a program, with this server's address and names filled in: for eight languages, the shell, backups, [HTTP](http.md), [files](files.md) and
+[AI agents](mcp.md). A password that you type there stays in the browser. While the window is open, it says when a new connection or the first request arrives. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
 
 ## Signing in
 

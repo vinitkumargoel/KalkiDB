@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url), { chromium } = require("playwright");
@@ -1423,6 +1423,32 @@ const tests = {
     await p.waitForSelector(".hit:has-text('orders')");
     await p.keyboard.press("Enter");
     await p.waitForSelector("h1:has-text('shop.orders')");
+    // with a typing error, to a tab, and to a document by its _id
+    for (const [q, want] of [["ordres", "orders"], ["orders indexes", "Indexes"], ["photos", "photos"], ["connect", "Connect a program"]]) {
+      await p.keyboard.press("Control+k");
+      await p.fill("#q", q);
+      await p.waitForSelector(`.hit[aria-selected=true]:has-text('${want}')`);
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("dialog", { state: "hidden" });
+    }
+    await p.run(`{ insert: "skus", documents: [{ _id: "TEA-1", price: 4 }] }`, "shop");
+    await p.keyboard.press("Control+k");
+    await p.waitForFunction(() => D.colls.shop?.some(c => c.name === "skus"));
+    await p.fill("#q", "TEA-1");
+    await p.waitForSelector(".hit:has-text('shop.skus')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h1:has-text('shop.skus')");
+    // how a program connects: the names of this server are in the code, and a program that comes is seen
+    await p.click(".top [data-act=connect]");
+    await p.waitForSelector(".connwatch:has-text('Waiting')");
+    await p.click("dialog [role=tab]:text('Python')");
+    await p.waitForSelector("dialog .code:has-text('[\"shop\"][\"skus\"]')");
+    same((await p.textContent("dialog .connsteps li code")).trim(), `mongodb://localhost:${server.port}/shop`);
+    const program = createConnection(server.port, "127.0.0.1");
+    await p.waitForSelector(".connwatch:has-text('connect')");
+    await p.waitForSelector(".connwatch .dot.on");
+    program.destroy();
+    await p.keyboard.press("Escape");
     // the theme that was chosen stays
     const dark = () => p.evaluate(() => getComputedStyle(document.body).backgroundColor), was = await dark();
     await p.click("[data-act=theme]");

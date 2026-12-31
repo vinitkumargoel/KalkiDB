@@ -89,6 +89,9 @@ The names are light and dark in one, with `light-dark()`. Only the panel beside 
 - **Tiles:** a label, one number and one line about it. A small line under it shows how the number went.
 - **Icons:** lines of 1.7 on a grid of 24, 16 px large, from the list in `pages.js`. They stand beside words, never in place of them; only the menu and light or dark have a name for screen readers alone.
 - **Focus:** a 2 px `accent` ring, 2 px away from the control. Never remove it.
+- **Search:** one field, the kinds under it, results in groups at the left and what the chosen one is at the right. Whatever a person can go to or start is in it, in `search.js`.
+- **Steps:** numbered, each with a title, one line of help and at most one block of code. What the person has to fill in is marked in the code.
+- **Code:** a block with the name of the file or program above it and "Copy" at the right, which says "Copied" in its place.
 - **Empty states:** say what goes here and give the one action or command that fills it.
 - **Destroying data:** the person types the name of the collection or database to confirm.
 - **Motion:** 150 ms or less, and none under `prefers-reduced-motion`.
