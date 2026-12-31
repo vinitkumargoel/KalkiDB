@@ -3,27 +3,65 @@ import Page from "../layouts/Page.astro";
 import HomeNumbers from "../components/HomeNumbers.astro";
 import Hero from "../home/Hero.astro";
 import OneLine from "../home/OneLine.astro";
+import Agents from "../home/Agents.astro";
+import Serverless from "../home/Serverless.astro";
+import Together from "../home/Together.astro";
 import Doors from "../home/Doors.astro";
 import Dashboard from "../home/Dashboard.astro";
 import Compatibility from "../home/Compatibility.astro";
 import Before from "../home/Before.astro";
+import Questions from "../home/Questions.astro";
 import Start from "../home/Start.astro";
+import { questions } from "../home/questions";
+import { address } from "../seo";
+import { tagline } from "../site";
+
+const title = "KalkiDB: AI-first, MongoDB and S3 compatible database";
+const description = "AI-first, MongoDB-compatible and S3-compatible database: one server, written in Rust, with MCP for AI agents and HTTP for serverless built in.";
+const home = Astro.site && address("/", Astro.site);
+// only what the page shows; no download address while there is nothing to download
+const data = [
+  { "@type": "WebSite", name: "KalkiDB", url: home, description: tagline },
+  {
+    "@type": "SoftwareApplication",
+    name: "KalkiDB",
+    url: home,
+    image: Astro.site && address("/share.png", Astro.site),
+    description: tagline,
+    applicationCategory: "DeveloperApplication",
+    applicationSubCategory: "Database",
+    operatingSystem: "Linux",
+    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+  },
+  {
+    "@type": "FAQPage",
+    mainEntity: questions.map(({ question, answer }) => ({ "@type": "Question", name: question, acceptedAnswer: { "@type": "Answer", text: answer } })),
+  },
+];
 ---
 
-<Page title="KalkiDB: a small, fast database for your MongoDB code" description="KalkiDB speaks MongoDB's protocol, so your drivers, queries and tools work as they are. One small program, written in Rust.">
+<Page {title} {description} {data}>
   <Hero />
-  <OneLine />
+  <div class="sections first">
+    <Agents />
+    <OneLine />
+    <Together />
+    <Serverless />
+  </div>
   <HomeNumbers />
   <div class="sections">
     <Doors />
     <Dashboard />
     <Compatibility />
     <Before />
+    <Questions />
   </div>
   <Start />
 </Page>
 
 <style>
   .sections { display: grid; gap: var(--section); padding-bottom: var(--section); } /* the numbers above bring their own space */
+  .first { padding-bottom: 0; }
   .sections > :global(*) { min-width: 0; }
 </style>

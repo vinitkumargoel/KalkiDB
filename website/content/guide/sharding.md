@@ -1,6 +1,7 @@
 ---
 title: Sharding
-description: Spread a collection over several replica sets when one machine is no longer enough.
+description: "Set up a sharded cluster: spread a collection over several replica sets with shards, config servers and a router."
+seo: "Set up a sharded database cluster | KalkiDB"
 group: Run it
 order: 44
 ---
@@ -8,7 +9,7 @@ order: 44
 > [!WARNING]
 > Sharding is the newest part of KalkiDB's database. It passes tests that kill servers while data moves, but nobody has used it for real yet. Use a single server or a replica set where you can.
 
-A cluster has three parts, all of them the same program:
+Sharding splits one collection over several servers, so that each holds a part. A cluster has three parts, all of them the same program:
 
 | Part | Started with | Does |
 | --- | --- | --- |
@@ -18,12 +19,14 @@ A cluster has three parts, all of them the same program:
 
 Shards and config servers are ordinary [replica sets](replica-sets.md).
 
-## Try it on one machine
+## Set up a sharded cluster on one machine
+
+This starts four servers: the config server, two shards of one member each, and the router. They listen on this machine only.
 
 ```bash title="run cluster"
-kalkidb --configsvr --replSet config --port 27019 --dbpath /data/config &
-kalkidb --shardsvr --replSet a --port 27018 --dbpath /data/a &
-kalkidb --shardsvr --replSet b --port 27020 --dbpath /data/b &
+kalkidb --configsvr --replSet config --port 27019 --dbpath cluster/config &
+kalkidb --shardsvr --replSet a --port 27018 --dbpath cluster/a &
+kalkidb --shardsvr --replSet b --port 27020 --dbpath cluster/b &
 
 kalkidb shell --port 27019 --eval 'rs.initiate({ _id: "config", configsvr: true, members: [{ _id: 0, host: "localhost:27019" }] })'
 kalkidb shell --port 27018 --eval 'rs.initiate({ _id: "a", members: [{ _id: 0, host: "localhost:27018" }] })'
@@ -32,7 +35,7 @@ kalkidb shell --port 27020 --eval 'rs.initiate({ _id: "b", members: [{ _id: 0, h
 kalkidb --configdb config/localhost:27019 --port 27017 &
 ```
 
-Then, at the router:
+Each `rs.initiate` answers `ok: 1`. If one can't connect yet, wait a second and run it again. Then open a shell at the router (`kalkidb shell --port 27017`):
 
 ```js title="cluster"
 sh.addShard("a/localhost:27018")
@@ -42,9 +45,11 @@ db.adminCommand({ listShards: 1 }).shards
 db.getSiblingDB("shop").orders.getShardDistribution()
 ```
 
-Clients connect to the router as to any server. Start several, and name all of them in the address.
+`listShards` shows `a` and `b`, and `getShardDistribution` how much each holds. When you are done, `kill %1 %2 %3 %4` in the first terminal stops the four. Clients connect to the router as to any server. Start several, and name all of them in the address.
 
 ## Choose the shard key
+
+The shard key is the field, or fields, of a document that the cluster sorts documents by.
 
 It decides on which shard a document lies, so it decides how well this works.
 
@@ -58,7 +63,7 @@ It decides on which shard a document lies, so it decides how well this works.
 db.adminCommand({ reshardCollection: "shop.orders", key: { region: 1, customer: 1 } })
 ```
 
-## Look after it
+## Balance, back up and remove shards
 
 - **The balancer** moves data by itself, so that shards stay equally full. `sh.stopBalancer()` and `sh.startBalancer()` stop and start it.
 - **Zones** keep ranges of the key on certain shards, for example customers of a country in that country: `sh.addShardToZone` and `sh.updateZoneKeyRange`.
@@ -68,4 +73,4 @@ db.adminCommand({ reshardCollection: "shop.orders", key: { region: 1, customer: 
 
 ## What doesn't work in a cluster
 
-AI agents, the HTTP API, file storage, and sharded time series. A cluster can't contain MongoDB servers.
+AI agents, the HTTP API, [S3 file storage](files.md) (a cluster's servers refuse `--s3`), and sharded time series. A cluster can't contain MongoDB servers.

@@ -1,13 +1,16 @@
 ---
 title: Move from MongoDB
-description: Copy your data over, run your application against the copy, compare, and go back if you need to.
+description: "Migrate from MongoDB to KalkiDB with mongodump and mongorestore: copy the data, compare both, test your application, and go back if needed."
+seo: "Migrate from MongoDB with mongodump | KalkiDB"
 group: Start here
 order: 5
 ---
 
-Try KalkiDB beside MongoDB first. Nothing here changes your MongoDB server.
+Try this MongoDB alternative beside MongoDB first. Nothing in steps 1 to 5 changes your MongoDB server. You need [KalkiDB](install.md), and `mongodump` and `mongorestore` from MongoDB's Database Tools.
 
 ## 1. Start KalkiDB on another port
+
+MongoDB keeps port 27017, so KalkiDB takes the next one:
 
 ```bash
 kalkidb --dbpath ./kalkidb-data --port 27018
@@ -15,27 +18,33 @@ kalkidb --dbpath ./kalkidb-data --port 27018
 
 If your application uses transactions or change streams, start it as a [replica set of one member](transactions.md#turn-them-on).
 
-## 2. Copy a database
+## 2. Copy a database with mongodump
+
+`shop` stands for your database. The first command reads it from MongoDB, and the second writes it into KalkiDB:
 
 ```bash
 mongodump --uri mongodb://localhost:27017 --db shop --archive |
   mongorestore --uri mongodb://localhost:27018 --archive
 ```
 
-Documents, indexes, collection options and views come along. Users don't: [make them anew](security.md#give-each-application-a-user).
+Documents, indexes, collection options and views come along. Leave out `--db shop` to copy all databases. If your MongoDB asks for a sign-in, put name and password into its address. Users don't come along: [make them anew](security.md#give-each-application-a-user).
 
-## 3. Compare
+## 3. Check that the data arrived
+
+List the collections with their numbers of documents, and look at the fields and indexes of one:
 
 ```bash
 kalkidb collections shop --port 27018
 kalkidb describe shop.orders --port 27018
 ```
 
-`dbHash` gives a checksum for each collection on both servers. Equal checksums mean equal documents:
+`dbHash` gives a checksum for each collection. Open a shell on each server, with `kalkidb shell shop --port 27018` and with `mongosh shop`, and run:
 
 ```js title="shell"
 db.runCommand({ dbHash: 1 }).collections
 ```
+
+Equal checksums mean equal documents.
 
 ## 4. Run your application's tests
 
@@ -44,7 +53,7 @@ Point the tests at `mongodb://localhost:27018`. Then look at two pages of the [d
 - **Overview** warns when a query needs an index.
 - **Slow queries** shows what took over 100 ms, and why.
 
-## 5. Read the list of differences
+## 5. Read how KalkiDB differs from MongoDB
 
 [Limits and differences](limits.md) is short. These come up most:
 
@@ -53,14 +62,14 @@ Point the tests at `mongodb://localhost:27018`. Then look at two pages of the [d
 - **A set or cluster can't mix** KalkiDB and MongoDB servers, so you can't move by adding a member.
 - **Queryable Encryption, FIPS mode and Atlas Search** aren't there. Client-side field level encryption works.
 
-## 6. Change over
+## 6. Switch your application over
 
 1. Stop writes to MongoDB.
 2. Copy the data once more, into an empty KalkiDB.
 3. Change the address in your application, and start it.
 4. Turn on [`--backupTo`](backups.md) from the first day.
 
-## Go back
+## Go back to MongoDB
 
 The same tools work the other way:
 
@@ -71,3 +80,5 @@ mongodump --uri mongodb://localhost:27018 --db shop --archive |
 
 > [!NOTE]
 > `mongodump` doesn't take the content of [files stored over S3's protocol](files.md). Copy those with `aws s3 sync`.
+
+Next: [make a backup of the new server](backups.md).

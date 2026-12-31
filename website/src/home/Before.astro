@@ -1,25 +1,67 @@
 ---
+// The honest part: each limit, what it means for you and what to do about it. From docs/limits.md and docs/files.md.
 import GuideLink from "./GuideLink.astro";
 ---
 
 <section class="wrap" aria-labelledby="before">
   <header>
     <h2 id="before">What to know before you rely on it</h2>
-    <p class="lead">A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use: nobody has run it in production. <GuideLink page="limits">All limits</GuideLink></p>
+    <p class="lead">KalkiDB is in beta. A single server passes all our tests that kill it, cut its power, fill its disk and attack it.</p>
   </header>
-  <dl>
-    <div><dt>Use data you have a copy of</dt><dd>Run it beside MongoDB first, and keep a backup. It can save every change to another place as it happens.</dd></div>
-    <div><dt>Indexes must fit in memory</dt><dd>Documents stay on disk, but memory grows with your indexes: a million documents with one extra index take 23 MB.</dd></div>
-    <div><dt>Sharding is the newest part</dt><dd>It passes our tests, but take a single server or a replica set where you can.</dd></div>
-    <div><dt>A power cut can lose the last 100 ms</dt><dd>That is so with MongoDB's defaults too. Write with <code>j: true</code> for what must not be lost.</dd></div>
-  </dl>
+
+  <div class="columns" aria-hidden="true"><span>The limit</span><span>What it means</span><span>What to do</span></div>
+  <ul>
+    <li>
+      <h3>Nobody has run it in production</h3>
+      <p>Tests are not a year of your application's traffic.</p>
+      <p><span>What to do: </span>Run it beside what you use now. <code>--backupTo</code> saves every change to another place.</p>
+    </li>
+    <li>
+      <h3>The S3 part is new and not complete</h3>
+      <p>From the end of December 2026. No object lock, access lists, policies beyond public reading, own encryption keys, replication to elsewhere or sharded clusters.</p>
+      <p><span>What to do: </span>Keep a copy of files you can't lose, and check that your program needs none of these. A request for one is refused.</p>
+    </li>
+    <li>
+      <h3>Files are on your own disks</h3>
+      <p>On one server or its replica set, not in several data centres.</p>
+      <p><span>What to do: </span>Back up with <code>--backupTo</code>, as <code>mongodump</code> leaves file content out. To survive the loss of a building, use Amazon S3.</p>
+    </li>
+    <li>
+      <h3>Indexes must fit in memory</h3>
+      <p>A million documents with one extra index take 23 MB.</p>
+      <p><span>What to do: </span>Give the server memory. When indexes fill it, new documents are refused (code 146).</p>
+    </li>
+    <li>
+      <h3>Sharding is new</h3>
+      <p>It passes tests that kill servers while data moves, but faults that lost writes were fixed only recently.</p>
+      <p><span>What to do: </span>Take a single server or a replica set where you can.</p>
+    </li>
+    <li>
+      <h3>A power cut can lose 100 ms</h3>
+      <p>As with MongoDB's defaults. A crash of the database alone loses no answered write.</p>
+      <p><span>What to do: </span>Write with <code>j: true</code> what must not be lost.</p>
+    </li>
+  </ul>
+  <p class="all"><GuideLink page="limits">All limits and differences from MongoDB</GuideLink></p>
 </section>
 
 <style>
-  section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); }
-  header { display: grid; gap: 1.25rem; align-content: start; }
-  dl > div { padding-block: 1.25rem; border-top: 1px solid var(--line); }
-  dt { font-size: var(--title-3); font-weight: 600; letter-spacing: -0.01em; }
-  dd { margin-top: 0.25rem; color: var(--muted); max-width: var(--measure); }
-  @media (max-width: 56rem) { section { grid-template-columns: minmax(0, 1fr); } }
+  header { display: grid; gap: 1.25rem; margin-bottom: 2rem; }
+  .columns, li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1.25fr); gap: 0.5rem 2.5rem; }
+  .columns { padding-bottom: 0.75rem; color: var(--muted); font-size: var(--text-small); }
+  ul { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
+  li { padding-block: 0.875rem; border-top: 1px solid var(--line); }
+  h3 { line-height: 1.35; }
+  li p { color: var(--muted); line-height: 1.5; font-size: 1rem; }
+  li p + p { color: var(--ink); }
+  li span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  li code { overflow-wrap: anywhere; }
+  .all { margin-top: 1.25rem; }
+  .all :global(a) { display: inline-block; padding-block: 0.5rem; }
+  @media (max-width: 56rem) {
+    .columns { display: none; }
+    li { grid-template-columns: minmax(0, 1fr); }
+    li p + p { margin-top: 0.25rem; }
+    li span { position: static; width: auto; height: auto; overflow: visible; clip-path: none; font-weight: 600; }
+  }
 </style>

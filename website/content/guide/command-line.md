@@ -1,11 +1,16 @@
 ---
 title: Command line
-description: Every operation as one command, with JSON in and JSON out, for scripts and coding agents.
+seo: "Database command line with JSON for scripts | KalkiDB"
+description: "Query and change your MongoDB-compatible database from the command line: one command each, JSON in and out, for scripts and AI agents."
 group: Tools
 order: 21
 ---
 
-Each operation is one command. It takes JSON and answers with one line of JSON, so scripts and AI agents such as Claude Code or Codex can use it without a driver.
+Each operation is one command. It takes JSON and answers with one line of JSON, so scripts and AI agents such as Claude Code or Codex can use it without a driver (the library your program would use to connect).
+
+## Run your first commands
+
+With a [server running](first-steps.md) on this machine:
 
 ```bash title="run"
 kalkidb insert shop.orders '[{"item": "tea", "total": 120}, {"item": "milk", "total": 30}]'
@@ -14,9 +19,13 @@ kalkidb find shop.orders '{"total": {"$gt": 100}}' --sort '{"_id": -1}' --limit 
 kalkidb update shop.orders '{"item": "tea"}' '{"$set": {"paid": true}}' --many
 ```
 
-A collection is written `<database>.<collection>`.
+A collection is written `<database>.<collection>`. Each command answers with a line of JSON, for example the update:
 
-## All operations
+```json
+{"ok":1,"matched":1,"modified":1}
+```
+
+## All commands
 
 | Operation | |
 | --- | --- |
@@ -53,7 +62,7 @@ kalkidb run shop '{"collMod": "orders", "validationLevel": "moderate"}'
 kalkidb run admin '{"currentOp": 1}'
 ```
 
-## Options
+## Sort, limit and other options
 
 | Option | |
 | --- | --- |
@@ -69,7 +78,7 @@ kalkidb run admin '{"currentOp": 1}'
 
 At most 100 documents are shown. `"more": true` says that there are others, and `--limit 0` shows all.
 
-## JSON
+## Send and read JSON
 
 It is MongoDB's extended JSON: `{"$oid": "..."}` for an id, `{"$date": "2026-12-29T10:00:00Z"}` for a date. Put the whole into single quotes. In place of any JSON, `-` reads it from the standard input and `@orders.json` from a file.
 
@@ -79,7 +88,7 @@ Copy a small collection to another server:
 kalkidb find shop.orders --limit 0 --maxBytes 0 --lines | kalkidb insert shop.orders - mongodb://other:27017
 ```
 
-## Let a coding agent in
+## Let a coding agent use the database
 
 1. Make a user with the rights that it needs, and no more:
 
@@ -104,7 +113,7 @@ kalkidb find shop.orders --limit 0 --maxBytes 0 --lines | kalkidb insert shop.or
 > [!NOTE]
 > `KALKIDB_READ_ONLY` and `--readOnly` keep a careless agent from a mistake, but an agent can take them away. The user's role is the lock. If you want to approve each change, use [MCP](ai-agents.md).
 
-## Errors
+## Errors and exit codes
 
 An error is one line of JSON on the standard error. The program ends with:
 
@@ -116,3 +125,5 @@ An error is one line of JSON on the standard error. The program ends with:
 | 3 | no connection. If it broke during a change, look whether that happened |
 | 4 | the sign-in failed |
 | 5 | it would change something, and `--readOnly` forbids that |
+
+**Next:** [the shell](shell.md) for typing by hand, or [AI agents over MCP](ai-agents.md) to hide data and approve changes.

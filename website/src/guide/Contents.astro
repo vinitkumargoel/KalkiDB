@@ -23,8 +23,9 @@ const groups = grouped(await allPages());
 
 <style>
   section + section { margin-top: 1.5rem; }
-  .group { margin-bottom: 0.25rem; font-size: 0.875rem; font-weight: 600; }
+  .group { position: sticky; top: 0; z-index: 1; margin: 0; padding-block: 0.25rem; background: var(--page); font-size: 0.875rem; font-weight: 600; }
   ul { margin: 0; padding: 0; list-style: none; }
+  :global(.menu) .group { position: static; background: none; }
   a { display: block; padding: 0.3rem 0.75rem; border-left: 2px solid var(--line); color: var(--muted); font-size: 0.9375rem; line-height: 1.4; text-decoration: none; }
   a:hover { color: var(--ink); border-color: var(--edge); }
   a[aria-current] { border-color: var(--accent); color: var(--ink); font-weight: 500; }

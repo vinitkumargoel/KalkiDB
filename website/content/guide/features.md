@@ -1,13 +1,14 @@
 ---
 title: Every feature
-description: All commands, stages, operators, index types and tools by name, and what KalkiDB has beside them.
+description: "Every command, operator, aggregation stage and index type of this MongoDB-compatible database, and its S3 file features."
+seo: "All commands, operators and S3 features | KalkiDB"
 group: Reference
 order: 51
 ---
 
-This lists what KalkiDB can do, by name. Features that MongoDB has work as its [documentation](https://www.mongodb.com/docs/manual/) says, apart from [a few differences](limits.md#small-differences).
+KalkiDB is one server, written in Rust, with a MongoDB-compatible database and S3-compatible file storage. This lists what it can do, by name. Features that MongoDB has work as its [documentation](https://www.mongodb.com/docs/manual/) says, apart from [a few differences](limits.md#small-differences).
 
-## What KalkiDB adds
+## What KalkiDB adds to MongoDB
 
 These have no counterpart in a MongoDB server.
 
@@ -33,13 +34,19 @@ These have no counterpart in a MongoDB server.
 
 Sharding works as in MongoDB, with shards, config servers, routers, zones and resharding. [Sharding](sharding.md)
 
-## Reading and writing
+## S3 file storage
+
+Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026. [Store files](files.md)
+
+Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Lifecycle rules · Tags · CORS · Public files · Static websites · Events to a web address · Bucket quotas · Access keys for each bucket
+
+## Reading and writing documents
 
 The commands behind every driver's methods. [Work with documents](documents.md)
 
 `find` `insert` `update` `delete` `findAndModify` `aggregate` `count` `distinct` `getMore` `killCursors` `bulkWrite` `mapReduce` `explain`
 
-## Other commands
+## Other database commands
 
 For collections, indexes, the server and replica sets. Run them with `db.runCommand({ … })`, `db.adminCommand({ … })` or `kalkidb run`.
 

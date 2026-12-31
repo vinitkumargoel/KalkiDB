@@ -1,13 +1,14 @@
 ---
 title: Work with documents
-description: Insert, find, update and delete, with every query and update operator.
+description: "Insert, find, update and delete documents with MongoDB's methods: examples in the shell, every query and update operator, and write concern."
+seo: "Insert, find, update and delete documents | KalkiDB"
 group: Work with data
 order: 10
 ---
 
-The examples are for the [shell](shell.md). Drivers have the same methods, sometimes with other capitals: `insert_one` in Python, `InsertOne` in Go.
+A document is one record, written like a JSON object, and documents live in collections. The examples are for the [shell](shell.md), where `db.books` is the collection `books`; it is made by the first insert. Run them from top to bottom, as each goes on with what the ones above have stored. Drivers have the same methods, sometimes with other capitals: `insert_one` in Python, `InsertOne` in Go.
 
-## Insert
+## Insert documents
 
 ```js title="shell"
 db.books.insertOne({ _id: 1, title: "Gitanjali", year: 1910, tags: ["poems"], stock: 3 })
@@ -22,7 +23,7 @@ db.books.insertMany([
 - `insertMany` stops at the first error. With `{ ordered: false }` it goes on with the rest.
 - A document holds up to 16 MB and 100 levels.
 
-## Find
+## Find documents
 
 ```js title="shell"
 db.books.find({ year: { $gte: 1930 } })
@@ -33,7 +34,16 @@ db.books.find({ $or: [{ stock: 0 }, { year: { $lt: 1920 } }] })
 db.books.find({ title: /^god/i })                      // a regular expression
 ```
 
-Shape the answer with a projection, `sort`, `skip` and `limit`:
+A filter is a document that says what to look for. `{ year: { $gte: 1930 } }` finds Godan and Malgudi Days:
+
+```text
+[
+  { _id: 2, title: 'Godan', year: 1936, tags: [ 'novel', 'hindi' ], stock: 0 },
+  { _id: 3, title: 'Malgudi Days', year: 1943, tags: [ 'stories' ], stock: 7, author: { name: 'R. K. Narayan' } }
+]
+```
+
+Shape the answer with a projection (the fields to show: `1` shows, `0` hides), `sort` (`-1` is largest first), `skip` and `limit`:
 
 ```js title="shell"
 db.books.find({}, { title: 1, year: 1, _id: 0 }).sort({ year: -1 }).skip(1).limit(10)
@@ -67,7 +77,7 @@ db.books.estimatedDocumentCount()                      // of the whole collectio
 db.books.distinct("tags")
 ```
 
-## Update
+## Update documents
 
 ```js title="shell"
 db.books.updateOne({ _id: 2 }, { $set: { stock: 5 }, $push: { tags: "classic" } })
@@ -76,7 +86,7 @@ db.books.updateOne({ _id: 9 }, { $set: { title: "New" }, $setOnInsert: { stock: 
 db.books.replaceOne({ _id: 9 }, { title: "Newer", year: 2026, stock: 1 })
 ```
 
-`upsert` adds a document when none fits.
+`updateOne` changes the first document that fits, and `updateMany` all of them. The answer tells how many fitted (`matchedCount`) and changed (`modifiedCount`). `upsert` adds a document when none fits.
 
 ### Update operators
 
@@ -107,7 +117,7 @@ db.books.findOneAndUpdate({ _id: 1, stock: { $gt: 0 } }, { $inc: { stock: -1 } }
 
 Nobody else can take the same item in between, which makes this right for counters, stocks and queues.
 
-## Delete
+## Delete documents
 
 ```js title="shell"
 db.books.deleteOne({ _id: 9 })
@@ -116,7 +126,7 @@ db.books.deleteMany({ stock: 0 })
 
 To let documents go by themselves after a time, use an [expiring index](indexes.md#expiring-documents). To undo a mistake, you need a [backup](backups.md#undo-a-mistake).
 
-## Many at once
+## Send many writes at once
 
 ```js title="shell"
 db.books.bulkWrite([
@@ -126,9 +136,11 @@ db.books.bulkWrite([
 ])
 ```
 
-This saves the way to the server and back for each. The command `bulkWrite` does it for several collections in one go.
+This saves a trip to the server and back for each write. The command `bulkWrite` does it for several collections in one go.
 
 ## How safe is a write?
+
+The write concern says when the server may answer that a write is done.
 
 | Write concern | Confirmed when |
 | --- | --- |
@@ -152,3 +164,5 @@ db.types.insertOne({
 ```
 
 Use `Decimal128` for money, and store images and other files as binary or in [file storage](files.md), not as base64 text.
+
+Next: [group and calculate with aggregation](aggregation.md), or [make your queries fast with indexes](indexes.md).

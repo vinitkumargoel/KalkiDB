@@ -68,9 +68,13 @@ function tabs(block, choose) {
 function counters(root) {
   root.querySelectorAll("[data-count]").forEach((el) => {
     if (still.matches) return;
-    const end = +el.dataset.count;
-    const show = (t) => (el.textContent = t === 1 ? fmt(end) : Math.round(end * ease(t)).toLocaleString("en-US"));
-    whenSeen(el, () => run(1400, show), 0.5);
+    const end = +el.dataset.count, places = (el.dataset.count.split(".")[1] ?? "").length;
+    const show = (t) => (el.textContent = t === 1 ? fmt(end) : (end * ease(t)).toLocaleString("en-US", { minimumFractionDigits: places, maximumFractionDigits: places }));
+    whenSeen(el, () => {
+      // The number keeps the room of its final figure, so that nothing beside it moves while it counts.
+      el.style.minWidth = `${el.getBoundingClientRect().width}px`;
+      run(1400, show, () => (el.style.minWidth = ""));
+    }, 0.5);
   });
 }
 
@@ -316,10 +320,33 @@ function scrollers(root) {
   root.querySelectorAll(".n-scroll").forEach((box) => watch.observe(box));
 }
 
+/** Marks in the list of groups the one that is being read. */
+function jumps(root) {
+  const nav = root.querySelector(".n-jump");
+  if (!nav) return;
+  const list = nav.querySelector("ul"), links = [...nav.querySelectorAll("a")];
+  const parts = links.map((a) => root.querySelector(a.hash));
+  let now, waiting = false;
+  const mark = () => {
+    waiting = false;
+    const line = nav.getBoundingClientRect().bottom + 48;
+    const next = links[parts.findLastIndex((p) => p.getBoundingClientRect().top <= line)];
+    if (next === now) return;
+    now?.removeAttribute("aria-current");
+    next?.setAttribute("aria-current", "true");
+    now = next;
+    if (next) list.scrollTo({ left: next.offsetLeft - (list.clientWidth - next.offsetWidth) / 2 });
+  };
+  addEventListener("scroll", () => { if (!waiting) { waiting = true; requestAnimationFrame(mark); } }, { passive: true });
+  mark();
+}
+
 for (const root of document.querySelectorAll(".numbers")) {
   root.dataset.live = "";
   counters(root);
   scrollers(root);
+  root.querySelectorAll(".n-pair").forEach((p) => { p.querySelectorAll(".n-fill").forEach((f, i) => f.style.setProperty("--i", i)); reveal(p, 0.6); });
+  jumps(root);
   const source = root.querySelector("[data-numbers]");
   if (!source) continue;
   const data = JSON.parse(source.textContent), redraw = [];

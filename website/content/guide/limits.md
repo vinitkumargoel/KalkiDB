@@ -1,13 +1,14 @@
 ---
 title: Limits and differences
-description: What differs from MongoDB, what is missing, and how large things may be.
+description: "What differs from MongoDB and from Amazon's S3, what is missing, and how large documents, files and data may be."
+seo: "Limits and differences from MongoDB | KalkiDB"
 group: Reference
 order: 52
 ---
 
 Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answer in every case and 23 differ in part. None is missing. In single cases that is 14,369 of 14,423 (26 December 2026).
 
-## Know this first
+## Know this before you rely on it
 
 - **It is in beta.** Nobody has run it in production yet.
 - **Indexes must fit in memory.** Past three quarters of it, new documents are refused.
@@ -15,7 +16,7 @@ Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answ
 - **After a crash, a start reads and checks all data.** That takes under a second for a gigabyte in the cache, and about 10 seconds for each on a hard disk. After a normal stop it takes milliseconds.
 - **Sets and clusters can't mix** KalkiDB with MongoDB servers.
 
-## Sizes
+## Size limits
 
 | | |
 | --- | --- |
@@ -24,17 +25,30 @@ Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answ
 | Commands that work for long at a time | 128, of which 32 in one collection |
 | A transaction | 60 seconds, unless `transactionLifetimeLimitSeconds` says otherwise |
 | A call of JavaScript | 60 seconds and 100 MB |
-| A stored file | 5 GB in one request, more in parts |
+| A stored file | 5 GB in one request, more in up to 10,000 parts of 5 MB to 5 GB |
+| Name of a file, of a bucket | 1,024 bytes; 3 to 63 small letters, digits, dots and dashes |
+| S3 requests at a time | 256. Past that the answer is 503, and programs try again |
 
 Free space on the disk: data files can be up to half as large again as the data, because the room of deleted documents is only taken back when it pays.
 
-## Not there
+## What is missing from the database
 
 - Queryable Encryption (`createEncryptedCollection`). Client-side field level encryption works.
 - Atlas Search and `$vectorSearch`. There are [text indexes and operators for vectors](search.md).
 - FIPS mode.
 - The parts of `serverStatus` about MongoDB's own storage engine.
 - `Proxy`, typed arrays and `with` in server-side JavaScript.
+
+## What is missing from the S3 file storage
+
+It speaks S3's protocol, but it is not all of Amazon's S3, and it is new (end of December 2026).
+
+- Object lock, access lists, and bucket policies beyond public reading.
+- Encryption with your own keys, and signatures of version 2.
+- Replication to elsewhere, and sharded clusters.
+- Files live on the disks of your server or replica set, not in several data centres. A [backup](backups.md) elsewhere is up to you.
+
+A request for something it can't do is refused with `NotImplemented` and changes nothing.
 
 ## Safer than MongoDB, on purpose
 
