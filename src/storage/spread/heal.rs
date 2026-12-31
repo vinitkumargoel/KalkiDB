@@ -102,7 +102,6 @@ impl Spread {
             let everything = 0..self.code.d + self.code.p;
             let Some((try_, shards)) = self.gather(&parts, &f, &everything)? else {
                 // (none of its shards is right any more: the volume says so from now on)
-                super::note(|| format!("heal {:x} finds dead {}", self.id, f.at));
                 self.change().dead.insert(f.at);
                 continue;
             };
@@ -177,7 +176,6 @@ impl Spread {
             }
             made += 1;
         }
-        super::note(|| format!("healed {vol:x} {:?}", new.iter().map(|n| n.part).collect::<Vec<_>>()));
         Ok(made)
     }
     /// Reads all shards of the frames between two places, also those that nobody reads while all is well.
@@ -201,7 +199,6 @@ impl Spread {
                 let b = r.get();
                 let right = b.as_ref().is_ok_and(|b| run.iter().zip(&mut tries).all(|(f, t)| self.intact(p, f, b, (f.phys as u64 - first) as usize).is_some_and(|(x, _)| *t.get_or_insert(x.try_) == x.try_)));
                 if !right {
-                    super::note(|| format!("check {:x} part {p} bad", self.id));
                     h.drive.misread(&b.err().unwrap_or_else(wrong));
                     self.lacks(p, &h.file);
                 }
@@ -222,7 +219,6 @@ impl Spread {
             });
             let r = right.get();
             if !matches!(r, Ok(true)) {
-                super::note(|| format!("check ends {:x} part {p} bad", self.id));
                 h.drive.misread(&r.err().unwrap_or_else(wrong));
                 self.lacks(p, &h.file);
             }

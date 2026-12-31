@@ -110,7 +110,6 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
             return Ok(());
         }
     }
-    crate::storage::spread::note(|| format!("take in {:x} len {len} list {} newest {newest}", v.id, list.is_some()));
     let upto = list.as_ref().map_or(len, |l| l.at);
     let (mut end, mut torn, mut holes, mut wrong, mut tail) = (HEADER, vec![], 0, 0, None);
     v.walk(HEADER, upto, newest, &mut |f| {
@@ -164,7 +163,6 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
             _ => holes += 1,
         }
     }
-    crate::storage::spread::note(|| format!("  took in {:x} upto {upto} end {end} torn {torn:?} holes {holes} wrong {wrong}", v.id));
     // (nor is that a piece that needs to stay)
     torn.retain(|&off| (off as u64) < end);
     if !torn.is_empty() || holes + wrong > 0 {

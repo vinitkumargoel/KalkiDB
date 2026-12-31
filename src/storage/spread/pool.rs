@@ -225,7 +225,6 @@ impl Drives {
         lock(&self.away).remove(&s.id);
     }
     pub(super) fn gone(&self, vol: u64) {
-        super::note(|| format!("gone {vol:x}"));
         lock(&self.gone).insert(vol);
         lock(&self.live).remove(&vol);
     }

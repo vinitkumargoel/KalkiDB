@@ -379,7 +379,7 @@ An address is the first 64 bits of one with IPv6, and the server's own machine i
 
 ## How files are kept
 
-The content lies beside the database's log, in `files/` of the data directory, in volumes of 256 MB. What is known of a file (name, size, type, headers) is a document in the database `kalkidb_files`. You can query it like any
+The content lies beside the database's log, in `files/` of the data directory, in volumes of 256 MB, or [spread over several drives](drives.md), of which some may fail. What is known of a file (name, size, type, headers) is a document in the database `kalkidb_files`. You can query it like any
 other, and only the server can change it:
 
 ```js

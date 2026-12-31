@@ -582,7 +582,6 @@ impl Spread {
                     Ok(b) => match self.intact(p, f, &b, 0) {
                         Some((head, s)) => met.entry(head.try_).or_default().push((p, s.to_vec())),
                         None if h.whole => {
-                            super::note(|| format!("read {:x} part {p} bad at {} n {n} got {}", self.id, f.phys, b.len()));
                             h.drive.misread(&io::Error::new(ErrorKind::InvalidData, "what it gives is not what was written"));
                             self.lacks(p, &h.file);
                         }

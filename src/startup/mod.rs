@@ -251,6 +251,10 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
         if s.share_a_disk() {
             say('W', "STORAGE", "some of the directories of --filesOn are on one disk. If that fails, all of them do");
         }
+        let used: Vec<_> = s.drives.iter().filter(|d| !d.leaves).filter_map(|d| crate::doors::files::lend::machine(&d.place)).collect();
+        if let Some(m) = used.iter().find(|m| used.iter().filter(|x| x == m).count() > s.spare) {
+            say('W', "STORAGE", &format!("{m} lends more of the drives than may fail. While it is away, files can't be read"));
+        }
     }
     if o.compress {
         srv.db.blobs.compress();

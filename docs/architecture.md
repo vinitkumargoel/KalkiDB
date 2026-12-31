@@ -10,7 +10,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | `regexes` | the engine for regular expressions: a pattern is read (`parse`), turned into instructions (`compile`) and run over a text (`run`); `scripts` says whether a text is of one script |
 | `scripts` | the engine for JavaScript: source is read (`parse`), turned into instructions (`compile`) and run (`run`); `vm` holds the values, `library` what scripts can use |
 | `language` | what MongoDB's language means for one document: expressions, filters, updates, projections, accumulators |
-| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, what is stored of users and roles, and the content of files (`blobs`) |
+| `storage` | the log, collections, indexes, [columns](columns.md), snapshots, transactions, what is stored of users and roles, and the content of files (`blobs`, and `spread` for those on [several drives](drives.md)) |
 | `engine` | plans, scans, cursors, joins |
 | `pipeline` | the stages of aggregation |
 | `commands` | which command does what and who may send it, sessions, administration |

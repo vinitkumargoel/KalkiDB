@@ -160,6 +160,7 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 | `tests/files/many.py`, `mix.py` | up to a million small files: memory, starts, lists; and how much uploads slow the database beside them |
 | `tests/files/space.py` | the space of deleted files comes back, and nothing else goes: at random with kills, on a full disk, and on members of a set |
 | `tests/files/powercut.py`, `failing.py` | power cuts, and system calls that fail one after another, under all kinds of changes: every confirmed file is whole afterwards |
+| `tests/files/drives.py` | files on [several drives](drives.md) with a real server: drives that go, come back, are emptied, damaged, replaced, added and taken away, kills in the middle of uploads, backups, and drives lent by other servers that are killed. With `KALKIDB_DRIVES=4` the other tests keep their files on four drives. `src/storage/spread/tests.rs` does it all by chance on drives that only exist in memory: `SPREAD_ROUNDS=2000 cargo test --features tiny-segments whatever_happens` |
 | `tests/files/network.py`, `slowdisk.py`, `clocks.py` | members that are cut off or have slow lines, a disk with slow flushes, a clock that jumps |
 | `tests/files/front.py`, `dump.py` | nginx and Apache as [files.md](files.md#behind-a-proxy-or-a-tunnel) sets them up, TLS, and `mongodump` beside files |
 | `tests/files/together.py` | versions, tags, rules, forms, public files, events and renames in one bucket |

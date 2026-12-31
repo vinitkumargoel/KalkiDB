@@ -119,7 +119,6 @@ impl Spread {
         if !Self::by_index(vol, &found, &mut inner) {
             Self::by_shards(vol, &code, &found, (all.incomplete(), all.quiet), &mut inner);
         }
-        super::note(|| format!("open {vol:x} parts {:?} whole {:?} frames {} dead {:?} len {} doubt {} sealed {}", found.iter().map(|f| f.0.front.part).collect::<Vec<_>>(), inner.parts.iter().map(|p| p.is_some()).collect::<Vec<_>>(), inner.frames.len(), inner.dead, inner.len, inner.doubt, inner.sealed.is_some()));
         for (f, _) in found {
             let whole = inner.parts[f.front.part].is_some();
             inner.parts[f.front.part] = Some(Held { whole, ..f.held });

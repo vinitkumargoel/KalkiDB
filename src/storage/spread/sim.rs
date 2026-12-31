@@ -96,10 +96,9 @@ impl Sim {
         if parts.is_empty() {
             return;
         }
-        let (which, f) = parts[below(parts.len() as u64) as usize];
+        let (_, f) = parts[below(parts.len() as u64) as usize];
         let mut f = lock(f);
         let at = below(f.now.len() as u64) as usize;
-        super::note(|| format!("rot {name} {which} at {at} of {} safe {} since {}", f.now.len(), f.safe.len(), f.since.len()));
         for i in at..(at + 1 + below(5000) as usize).min(f.now.len()) {
             f.now[i] ^= 0x5a;
             if let Some(b) = f.safe.get_mut(i) {

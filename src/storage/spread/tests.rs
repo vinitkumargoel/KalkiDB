@@ -72,7 +72,6 @@ impl World {
         }
         self.files.insert(id, (seed, n));
         self.then.insert(id, self.b().told());
-        note(|| format!("stored {id:x?}"));
         Ok(id)
     }
     fn read(&self, id: &Id) -> std::io::Result<Vec<u8>> {
@@ -88,7 +87,6 @@ impl World {
                 Ok(b) => assert!(b == content(*seed, *n), "{when}: a file of {n} bytes is not what was stored"),
                 Err(e) => {
                     let hex = format!("{id:x?}");
-                    NOTES.with(|n| _ = std::fs::write(format!("/tmp/notes-{}.txt", id[11]), n.borrow().join("\n")));
                     panic!("{hex} {} a file of {n} bytes can't be read: {e}. {when}\nNow: {}\nwhen it was stored: {}", id[11], self.b().told(), self.then[id])}
             }
         }
@@ -349,7 +347,6 @@ fn by_chance(rounds: usize) {
     let mut story: Vec<String> = vec![];
     for _ in 0..rounds {
         let mut say = |s: String| {
-            note(|| s.clone());
             story.insert(0, s);
             story.truncate(40);
             story.join("\n")

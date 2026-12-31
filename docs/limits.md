@@ -87,6 +87,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **A document holds 16 MB at most**, as in MongoDB, and every change to one writes all of it again. [Images and websites](images-and-websites.md) says
   what that means for large files.
 - **A text index lives in memory too**, and can take more than the text itself: 1.4 times as much in one test.
+- **Stored files on several drives** (`--filesOn`) are out of reach while the one server that uses the drives is away, also where the drives are in other machines: [drives.md](drives.md#drives-in-other-machines).
 - **Data files and stored files are compressed only with `--compress`**, apart from those of time series, and once they are full. [compression.md](compression.md) says how much it saves and what it costs.
 - At most 512 GB of data files. Where the system gives a program less address space, it is less, and the log says how much at the start: 256 GB with the kernel of
   64-bit Raspberry Pi OS on a Pi 3 or 4.
