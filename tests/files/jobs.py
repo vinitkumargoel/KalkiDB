@@ -215,21 +215,21 @@ def batch(s):
 
 def cut():
     """A job goes on after the server has died, and does each file."""
-    with Server(env={**HURRY, "KALKIDB_FILES_CUT": "150"}) as s:
+    with Server(env={**HURRY, "KALKIDB_FILES_CUT": "60"}) as s:
         del s.env["KALKIDB_FILES_CUT"]
         s.stop(kill=True)
         s.start()
         many(s, "source", 400)
         s.s3.create_bucket(Bucket="target")
         s.stop()
-        s.env["KALKIDB_FILES_CUT"] = "150"
+        s.env["KALKIDB_FILES_CUT"] = "60"
         s.start()
         try:
             job(s, kind="copy", bucket="source", toBucket="target", replace=True)
         except pymongo.errors.PyMongoError:
             pass
         died = 0
-        for _ in range(60):
+        for _ in range(150):
             if s.process.poll() is not None:
                 died += 1
                 s.start()

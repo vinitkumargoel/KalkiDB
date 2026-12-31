@@ -5,7 +5,7 @@
 //! one, and only then the blobs of the old one go. Whoever reads sees the old file or the new one, never a mixture, and what a crash
 //! leaves behind is a blob that no card names, which tend.rs finds. A bucket may keep the files that are replaced and deleted: versions.rs.
 mod card;
-mod copies;
+mod duplicate;
 mod describe;
 pub mod events;
 mod hurt;
@@ -29,7 +29,7 @@ mod versions;
 mod which;
 
 pub use card::{Card, Far, Piece};
-pub use copies::Copied;
+pub use duplicate::Copied;
 pub use describe::{HEADERS, WORDS};
 pub use list::{Listing, Wanted};
 pub use rename::Renamed;
