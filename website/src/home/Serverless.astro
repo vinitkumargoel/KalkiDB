@@ -1,0 +1,36 @@
+---
+// The HTTP API on the homepage, in short. /serverless says why and for whom, and the guide says how.
+import Head from "../ui/Head.astro";
+import PlatformTabs from "./PlatformTabs.astro";
+---
+
+<section class="wrap" aria-labelledby="serverless">
+  <Head
+    id="serverless"
+    shape="side"
+    title="Call it from Cloudflare Workers, Vercel and AWS Amplify"
+    lead="Serverless functions often can't keep a database connection open. The HTTP API for serverless is part of the database, so each query can be a web request."
+  />
+  <div class="body">
+    <PlatformTabs />
+    <div>
+      <dl>
+        <div><dt>MongoDB's methods</dt><dd>The package <code>@kalkidb/http</code> has those of MongoDB's driver. Any other language sends JSON.</dd></div>
+        <div><dt>A key for each program</dt><dd>It opens only the collections you choose, to read, write or manage.</dd></div>
+        <div><dt>No open port needed</dt><dd>A Cloudflare Tunnel can carry the requests to your server.</dd></div>
+      </dl>
+      <p class="note muted">Off until you start with <code>--auth --http 30017</code>. Not yet tried on Vercel or Amplify themselves, and the package isn't on npm yet.</p>
+      <a class="more-link" href="/serverless">How it works with serverless functions</a>
+    </div>
+  </div>
+</section>
+
+<style>
+  .body { display: grid; gap: 2rem clamp(2rem, 5vw, 4.5rem); align-items: center; }
+  dl > div + div { margin-top: 1.25rem; }
+  dt { font-weight: 600; }
+  dd { margin-top: 0.125rem; color: var(--muted); }
+  dd code, .note code { color: var(--ink); white-space: nowrap; }
+  .note { margin-block: 1.5rem 0.5rem; padding-top: 1.25rem; border-top: 1px solid var(--edge); font-size: var(--text-small); }
+  @media (min-width: 60rem) { .body { grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); } }
+</style>

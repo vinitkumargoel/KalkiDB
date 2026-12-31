@@ -1,0 +1,19 @@
+---
+// Whether something works, with a sign and a word, never by colour alone: <Mark is="yes" />, <Mark is="partly">In a replica set</Mark>
+interface Props {
+  is: "yes" | "partly" | "no";
+}
+const { is } = Astro.props;
+const words = { yes: "Works", partly: "Partly", no: "Not there" };
+const lines = { yes: "m3.5 8.5 3 3 6-7", partly: "M3.5 8h9", no: "m4.5 4.5 7 7m0-7-7 7" };
+---
+
+<span class:list={["mark", is]}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d={lines[is]} /></svg><slot>{words[is]}</slot></span>
+
+<style>
+  .mark { display: inline-flex; align-items: baseline; gap: 0.4rem; font-weight: 500; }
+  svg { flex: none; translate: 0 0.15rem; }
+  .yes svg { color: var(--ok); }
+  .partly svg { color: var(--warn); }
+  .no svg { color: var(--muted); }
+</style>

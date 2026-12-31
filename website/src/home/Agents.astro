@@ -1,0 +1,34 @@
+---
+// AI agents over MCP, in short. The page /ai-agents has the rest.
+import Exchange from "../agents/Exchange.astro";
+import Code from "../ui/Code.astro";
+
+const facts = [
+  { name: "Nothing else to install", text: "The database is the MCP server. It works with Claude Code, Codex, Gemini CLI and other agents that send a key." },
+  { name: "Reads only, at first", text: "You choose the collections, hide fields, and decide for each kind of change: no, after approval or yes." },
+  { name: "Every change is recorded", text: "Who asked, who approved, and each document before and after." },
+];
+---
+
+<section class="wrap agents" aria-labelledby="agents">
+  <div class="about">
+    <h2 id="agents">AI agents work with the database itself, and you stay in charge</h2>
+    <p class="lead">KalkiDB speaks MCP, the protocol that AI agents use for outside tools. Ask yours about your data, and approve what it wants to change.</p>
+    <dl>
+      {facts.map(({ name, text }) => <div><dt>{name}</dt><dd>{text}</dd></div>)}
+    </dl>
+    <Code label="Let agents in" code="kalkidb --auth --mcp 29017" />
+    <a class="more-link" href="/ai-agents">AI agents over MCP: what they can do</a>
+  </div>
+  <Exchange story="index" />
+</section>
+
+<style>
+  .agents { display: grid; gap: 2.5rem clamp(2rem, 5vw, 4.5rem); align-items: center; }
+  .about { display: grid; gap: 1.25rem; min-width: 0; }
+  dl { display: grid; gap: 1rem; margin-block: 0.5rem; }
+  dt { font-weight: 600; }
+  dd { color: var(--muted); max-width: var(--measure); }
+  .more-link { justify-self: start; }
+  @media (min-width: 60rem) { .agents { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); } }
+</style>

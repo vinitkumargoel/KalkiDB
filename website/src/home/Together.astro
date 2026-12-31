@@ -1,0 +1,144 @@
+---
+// Why the database and the files are in one server, shown by what two services can't do: go back to one moment of both.
+// All four moments were tried on a server: a set of one with --backupTo, and `kalkidb restore --before` for each. Every claim is
+// from docs/files.md, docs/backups.md and docs/docker.md: change them together. Works without JavaScript: the moments are radio buttons.
+import Head from "../ui/Head.astro";
+import GuideLink from "./GuideLink.astro";
+
+const moments = [
+  { id: "a", time: "10:15", what: "Before the new price", price: 24, etag: "first photo", size: "182 KB" },
+  { id: "b", time: "12:30", what: "New price, old photo", price: 29, etag: "first photo", size: "182 KB" },
+  { id: "c", time: "16:45", what: "New price, new photo", price: 29, etag: "second photo", size: "240 KB" },
+  { id: "d", time: "17:05", what: "After a script deleted both", gone: true },
+];
+const shared = ["One process", "One data directory", "One replica set", "Users and keys in one place", "One backup", "One dashboard"];
+---
+
+<section class="wrap" aria-labelledby="together">
+  <Head id="together" shape="side" title="Documents and files in one server, written in Rust" lead="A database and S3-compatible storage are usually two services, with two backups, each from a moment of its own. KalkiDB is one program, so both go back to the same moment." />
+
+  <fieldset class="demo">
+    <legend>Pick a moment to restore. The shop is made up.</legend>
+    <div class="moments">
+      {moments.map((m) => (
+        <label><input type="radio" name="moment" value={m.id} checked={m.id === "c"} /><span class="time">{m.time}</span><span class="what">{m.what}</span></label>
+      ))}
+    </div>
+
+    <div class="server">
+      <div class="half">
+        <p class="door"><strong>Document</strong> <code>mongodb://localhost:27017</code></p>
+        {moments.map((m) => m.gone
+          ? <p class={`at at-${m.id} none`}>No document</p>
+          : <pre class={`at at-${m.id}`}><code>{`{\n  _id: "teapot",\n  name: "Teapot",\n  price: `}<b>{m.price}</b>{`,\n  photo: "products/teapot.jpg"\n}`}</code></pre>)}
+      </div>
+      <div class="half">
+        <p class="door"><strong>File</strong> <code>http://localhost:31017</code></p>
+        {moments.map((m) => m.gone
+          ? <p class={`at at-${m.id} none`}>No file</p>
+          : (
+            <div class={`at at-${m.id} file`}>
+              <svg viewBox="0 0 120 90" class:list={{ second: m.etag === "second photo" }} aria-hidden="true">
+                <rect class="ground" width="120" height="90" rx="6" />
+                <path class="line" d="M37 44c-15-3-18 21 3 21" />
+                <path class="pot" d="M80 50c8 0 7-13 17-14-5 6-4 20-16 27zM36 42c0-7 48-7 48 0 4 20-3 30-10 30H46c-7 0-14-10-10-30zM43 35c2-9 32-9 34 0z" />
+                <circle class="pot" cx="60" cy="24.500" r="3.500" />
+              </svg>
+              <p><b>{m.etag === "first photo" ? "First photo" : "Second photo"}</b><span>teapot.jpg, {m.size}</span><span>in the bucket products</span></p>
+            </div>
+          ))}
+      </div>
+      <ul aria-label="What the two share">{shared.map((part) => <li>{part}</li>)}</ul>
+    </div>
+
+    {moments.map((m) => (
+      <pre class={`at at-${m.id} command`} tabindex="0" aria-label="Command that restores this moment"><code>{`kalkidb restore --from /mnt/backup/shop \\\n  --dbpath /data/restored --before 2026-12-30T`}<b>{m.time}</b>:00Z</code></pre>
+    ))}
+  </fieldset>
+  <p class="note">Start with <code>--replSet</code> and <code>--backupTo</code>: any moment of the last 7 days can be brought back, or of as many as you set. Up to about 10 seconds can be lost with the machine, and files still on their way then are named. <GuideLink page="backups">Set up backups</GuideLink></p>
+
+  <div class="why">
+    <div>
+      <h3>One replica set carries both</h3>
+      <p>An upload is confirmed when a majority of members has it on disk. Of three machines you can lose one and no confirmed file. Sharded clusters have no file storage.</p>
+    </div>
+    <div>
+      <h3>Files you can query</h3>
+      <p>Name, size, type and tags of every file are documents in <code>kalkidb_files</code>. Find them with any MongoDB driver.</p>
+    </div>
+    <div>
+      <h3>A key for each application</h3>
+      <p>It opens only the buckets you choose, to read, write or manage. It can end on a date, or work only from your addresses.</p>
+    </div>
+    <div>
+      <h3>Small enough for any server</h3>
+      <p>The Docker image is 14 MB to download, and an idle server takes about 3 MB of memory.</p>
+    </div>
+  </div>
+</section>
+
+<style>
+  .demo { min-width: 0; margin: 0; padding: 0; border: 0; }
+  legend { padding: 0; margin-bottom: 1.25rem; font-weight: 600; }
+
+  /* the day as a line, with a stop for each moment */
+  .moments { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 1.5rem; }
+  label { position: relative; display: grid; align-content: start; padding: 1.75rem 1rem 0.5rem 0; cursor: pointer; }
+  label::before { content: ""; position: absolute; top: 0.625rem; left: 0; right: 0; height: 2px; background: var(--edge); }
+  label:last-child::before { right: auto; width: 0; }
+  input { appearance: none; position: absolute; top: 0; left: 0; width: 1.375rem; height: 1.375rem; margin: 0; border: 2px solid var(--muted); border-radius: 50%; background: var(--page); cursor: pointer; }
+  input:checked { border-color: var(--ink); background: var(--ink); box-shadow: inset 0 0 0 4px var(--page); }
+  .time { font: 600 1.25rem/1.4 var(--sans); font-variant-numeric: tabular-nums; }
+  .what { color: var(--muted); font-size: var(--text-small); line-height: 1.4; }
+  label:has(:checked) .what { color: var(--ink); }
+
+  .server { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); background: var(--card); border: 1.5px solid light-dark(#14181d, #48515d); border-bottom: 0; border-radius: var(--round) var(--round) 0 0; overflow: hidden; }
+  .half { display: grid; grid-template-rows: auto minmax(11.5rem, auto); min-width: 0; padding: 1.25rem clamp(1rem, 3vw, 2rem); }
+  .half + .half { border-left: 1px solid var(--line); }
+  .door { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 0.75rem; }
+  .door code { color: var(--muted); font-size: 0.8125rem; }
+  .at { display: none; align-self: center; }
+  .demo:has([value="a"]:checked) .at-a, .demo:has([value="b"]:checked) .at-b, .demo:has([value="c"]:checked) .at-c, .demo:has([value="d"]:checked) .at-d { display: block; }
+  .server pre { font-size: 0.9375rem; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre code { font-size: inherit; }
+  .none { color: var(--muted); }
+  .demo:has([value="a"]:checked) .at-a.file, .demo:has([value="b"]:checked) .at-b.file, .demo:has([value="c"]:checked) .at-c.file { display: flex; align-items: center; flex-wrap: wrap; gap: 1rem 1.5rem; }
+  .file svg { flex: none; width: 10rem; }
+  .file p { display: grid; font-size: 0.9375rem; }
+  .file span { color: var(--muted); font-size: var(--text-small); }
+  .ground { fill: var(--panel); }
+  .pot { fill: var(--muted); }
+  .line { fill: none; stroke: var(--muted); stroke-width: 5; }
+  .second .ground { fill: color-mix(in srgb, var(--series-3) 22%, var(--card)); }
+  .second .pot { fill: var(--series-3); }
+  .second .line { stroke: var(--series-3); }
+  .server ul { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1.5rem; margin: 0; padding: 0.875rem clamp(1rem, 3vw, 2rem); list-style: none; background: #14181d; color: #f1f3f6; font-size: var(--text-small); font-weight: 500; }
+  .command { padding: 1rem clamp(1rem, 3vw, 2rem); border: 1.5px solid light-dark(#14181d, #48515d); border-top: 1px solid #2b323b; border-radius: 0 0 var(--round) var(--round); background: #14181d; color: #e6e9ee; font-size: 0.875rem; line-height: 1.7; overflow-x: auto; }
+  .note { max-width: 56rem; margin-top: 1rem; color: var(--muted); font-size: var(--text-small); }
+  .note code { color: var(--ink); white-space: nowrap; }
+  .note :global(a) { display: inline-block; color: var(--ink); }
+
+  .why { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2rem clamp(1.25rem, 2.5vw, 2.5rem); margin-top: clamp(2.5rem, 5vw, 3.5rem); }
+  .why h3 { font-size: 1.0625rem; }
+  .why p { margin-top: 0.5rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.55; }
+  .why code { color: var(--ink); }
+
+  @media (max-width: 66rem) { .why { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+  @media (max-width: 40rem) {
+    .why, .server { grid-template-columns: minmax(0, 1fr); }
+    .half { grid-template-rows: auto auto; gap: 0.75rem; }
+    .half + .half { border-left: 0; border-top: 1px solid var(--line); }
+    .half .at { min-height: 7.5rem; }
+    .server ul { display: grid; grid-template-columns: 1fr 1fr; }
+    .file svg { width: 8rem; }
+    /* the line of the day stands upright */
+    .moments { grid-template-columns: minmax(0, 1fr); }
+    label { grid-template-columns: 4rem minmax(0, 1fr); align-items: baseline; padding: 0.625rem 0 0.625rem 2.25rem; }
+    label::before { top: 1.5rem; bottom: -0.75rem; left: 0.625rem; right: auto; width: 2px; height: auto; }
+    label:last-child::before { content: none; }
+    input { top: 0.8125rem; }
+    .time { font-size: 1.0625rem; }
+    .command { font-size: 0.8125rem; }
+  }
+  @media (pointer: coarse) { .note :global(a) { padding-block: 0.625rem; } }
+</style>

@@ -1,23 +1,77 @@
 ---
-import { nav, published, repository } from "../site";
+import icon from "../../../docs/brand/icon.svg?url";
+import logoDark from "../../../docs/brand/logo-dark.svg?url";
+import { allPages, href } from "../guide/pages";
+import { nav, published, repository, summary } from "../site";
+
+// The most important pages of the guide. Their titles come from the guide itself, and a page that is gone stops the build.
+const map = [
+  { name: "Start here", ids: ["introduction", "install", "first-steps", "connect", "move-from-mongodb", "limits"] },
+  { name: "Use it", ids: ["ai-agents", "http-api", "documents", "files", "dashboard", "embedded"] },
+  { name: "Run it", ids: ["security", "backups", "replica-sets", "monitoring", "performance", "server-options"] },
+];
+const pages = new Map((await allPages()).map((page) => [page.id, page]));
+const columns: { name: string; links: { href: string; label: string }[] }[] = map.map(({ name, ids }) => ({
+  name,
+  links: ids.map((id) => {
+    const page = pages.get(id);
+    if (!page) throw new Error(`The footer links to the guide page "${id}", which does not exist`);
+    return { href: href(page), label: page.data.title };
+  }),
+}));
+columns.unshift({ name: "KalkiDB", links: nav.map(({ href, label }) => ({ href, label })) });
+if (published) columns[0].links.push({ href: repository, label: "GitHub" });
+
+// The logo has Kalki in it, and DESIGN.md keeps him off error pages: there the icon and the name stand in its place.
+const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
 ---
 
-<footer>
+<footer data-tone="steel">
   <div class="wrap">
-    <nav aria-label="Footer">
-      <a href="/">Home</a>
-      {nav.map((item) => <a href={item.href}>{item.label}</a>)}
-      {published && <a href={repository}>GitHub</a>}
+    <div class="about">
+      <a class="home" href="/">
+        {plain ? (
+          <span class="name"><img src={icon} alt="" width="32" height="32" />KalkiDB</span>
+        ) : (
+          <img class="logo" src={logoDark} alt="KalkiDB home" width="1192" height="512" loading="lazy" />
+        )}
+      </a>
+      <p>{summary}</p>
+    </div>
+
+    <nav aria-label="Site map">
+      {columns.map((column, i) => (
+        <div>
+          <h2 id={`map-${i}`}>{column.name}</h2>
+          <ul aria-labelledby={`map-${i}`}>
+            {column.links.map((link) => <li><a href={link.href}>{link.label}</a></li>)}
+          </ul>
+        </div>
+      ))}
     </nav>
-    <p>KalkiDB is under the Apache 2.0 license. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.</p>
+
+    <p class="legal">KalkiDB is under the Apache 2.0 licence. MongoDB is a trademark of MongoDB, Inc. Amazon S3 is a trademark of Amazon.com, Inc. or its affiliates. KalkiDB has no relation to either company.</p>
   </div>
 </footer>
 
 <style>
-  footer { border-top: 1px solid var(--line); padding-block: 2rem; color: var(--muted); font-size: var(--text-small); }
-  .wrap { display: flex; flex-wrap: wrap; gap: 0.75rem 3rem; justify-content: space-between; align-items: center; }
-  nav { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
-  nav a { display: flex; align-items: center; min-height: 2.75rem; text-decoration: none; }
-  nav a:hover { color: var(--ink); }
-  p { max-width: 38rem; }
+  footer { padding-block: clamp(3rem, 6vw, 4.5rem) 2rem; color: var(--muted); font-size: 0.9375rem; }
+  .wrap { display: grid; gap: 2.5rem clamp(2rem, 6vw, 6rem); }
+  .about { display: grid; align-content: start; gap: 1.25rem; }
+  .home { display: block; justify-self: start; border-radius: var(--round-small); text-decoration: none; }
+  /* the file has its own empty edge; the margin takes it back, so that the logo lines up with the text */
+  .logo { width: 15rem; height: auto; margin-left: -0.625rem; }
+  .name { display: flex; align-items: center; gap: 0.625rem; min-height: 2.75rem; color: var(--ink); font: 700 1.25rem var(--display); }
+  .about p { max-width: 30rem; line-height: 1.6; }
+
+  nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 2rem 1.5rem; }
+  h2 { margin-bottom: 0.5rem; color: var(--ink); font: 650 1rem var(--display); letter-spacing: -0.01em; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  nav a { display: flex; align-items: center; min-height: 2.125rem; line-height: 1.35; padding-block: 0.25rem; text-decoration: none; }
+  nav a:hover { color: var(--ink); text-decoration: underline; }
+  @media (pointer: coarse) { nav a { min-height: 2.75rem; } }
+
+  .legal { grid-column: 1 / -1; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: var(--text-small); line-height: 1.6; }
+  @media (min-width: 44rem) { nav { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (min-width: 72rem) { .wrap { grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr); } }
 </style>
