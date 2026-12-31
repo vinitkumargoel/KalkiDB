@@ -8,9 +8,10 @@
 //!
 //! Those that were ended early have to be written down, until they would have ended anyway. This is kept, with the secret for the tokens of
 //! users, as that of S3 keys is: with a user of its own, whom nobody can sign in as (storage/people.rs).
-use super::allow::{self, Policy};
+use super::allow::Rights;
 use super::keys::{KIND, S3Key, random};
 use super::no::{No, denied, no};
+use super::policy::Policy;
 use super::sign::mac;
 use crate::base::base64::{put_base64, read_base64};
 use crate::base::clock::now_ms;
@@ -28,7 +29,7 @@ use crate::types::bson::*;
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub(super) mod command;
 
@@ -55,8 +56,6 @@ pub struct Temp {
     pub parent: Parent,
     made: i64,
     pub ends: i64,
-    /// What of the parent's rights it has. None: all.
-    pub policy: Option<Policy>,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub enum Parent {
@@ -182,10 +181,10 @@ pub fn from_user(srv: &Server, u: &User, w: &Wish) -> Result<Made, No> {
 pub fn find(srv: &Server, id: &str, token: &str) -> Result<S3Key, No> {
     let (sign, said) = read(token).ok_or_else(wrong)?;
     let (text, time) = (|k| opt_str(&said, k), |k: &[u8]| get(&said, k).filter(|e| e.t == DATE).map(|e| e.millis()));
-    let (by, parent, mut key, places) = if let Some(k) = text("key") {
+    let (by, parent, mut key, mut rights) = if let Some(k) = text("key") {
         // (a temporary key is not kept, so this finds a lasting one)
         let k = S3Key::find(srv, k).ok_or_else(wrong)?;
-        (of_key(&k), Parent::Key(k.id.clone()), k.key, k.places)
+        (of_key(&k), Parent::Key(k.id.clone()), k.key, k.rights)
     } else {
         let (name, db) = (text("user").ok_or_else(wrong)?, text("db").unwrap_or(""));
         let cat = srv.db.catalog()?;
@@ -194,7 +193,7 @@ pub fn find(srv: &Server, id: &str, token: &str) -> Result<S3Key, No> {
         // (no id: there is no key that something could be written down for)
         let mut key = Key::with(&KIND, String::new(), name);
         key.user = u.id;
-        (of_user(secret, u), Parent::User(name.into(), db.into()), key, allow::of_user(&cat, u))
+        (of_user(secret, u), Parent::User(name.into(), db.into()), key, Rights::of_user(&cat, u))
     };
     // (from here on, what the token says is what this server has said)
     let user = get(&said, b"of").is_some_and(|b| b.t == BIN && b.v.ends_with(&key.user));
@@ -208,10 +207,13 @@ pub fn find(srv: &Server, id: &str, token: &str) -> Result<S3Key, No> {
     if is_ended(srv, id, &parent, made)? {
         return Err(no("400 Bad Request", "InvalidToken", "This temporary key was ended early. Get a new one, if you still may."));
     }
-    let policy = text("policy").map(Policy::read).transpose().map_err(|_| wrong())?;
+    // (all that its own policy does is to take away)
+    if let Some(p) = text("policy") {
+        rights.within.push(Arc::new(Policy::read(p).map_err(|_| wrong())?));
+    }
     let name = text("name").unwrap_or("").to_string();
     key.label = format!("{} / {name}", if key.label.is_empty() { &key.owner } else { &key.label });
-    Ok(S3Key { id: id.into(), secret: secret_of(&by, &said), key, places, temp: Some(Temp { token: token.into(), name, parent, made, ends, policy }) })
+    Ok(S3Key::temporary(id, secret_of(&by, &said), key, rights, Temp { token: token.into(), name, parent, made, ends }))
 }
 /// Whoever is behind a request: the same as when it was let in. `token`: what came as x-amz-security-token.
 pub fn any(srv: &Server, id: &str, token: Option<&str>) -> Result<S3Key, No> {

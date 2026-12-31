@@ -152,10 +152,11 @@ def temporary_of_sign_in(text, s):
 
 @check("js", 'temporaryS3Keys: "create"')
 def temporary_by_hand(text, s):
-    made = shell(text.split("\n")[0], s)
-    id = re.search(r"KALKT\w{15}", made).group()
-    out = shell("\n".join(text.split("\n")[1:]).replace("KALKT…", id), s)
-    assert id in out and id not in str(s.db.admin.command("temporaryS3Keys", "list")["keys"])
+    make, see, end = text.strip().split("\n")
+    id = re.search(r"KALKT\w{15}", shell(make, s)).group()
+    assert id in shell(see, s)
+    shell(end.replace("KALKT…", id), s)
+    assert id not in str(s.db.admin.command("temporaryS3Keys", "list")["keys"])
 
 
 @check("bash", "aws s3 sync ./pictures", "aws")

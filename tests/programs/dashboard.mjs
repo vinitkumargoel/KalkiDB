@@ -2692,7 +2692,7 @@ const tests = {
       same(await t.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       if (shots) await t.screenshot({ path: `${shots}/temporary-${name}.png`, fullPage: true });
       await t.click("[data-act=tempnew]");
-      if (shots) await t.screenshot({ path: `${shots}/temporary-${name}-new.png` });
+      if (shots) await t.waitForTimeout(400), await t.screenshot({ path: `${shots}/temporary-${name}-new.png` });
     }
   },
   async "it only asks while someone looks"() {

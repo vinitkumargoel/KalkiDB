@@ -16,7 +16,7 @@ const parent = k => k.key ? `${esc(plain(k.key))}<span class="help">Key</span>` 
 const rows = () => T.keys.map(k => `<tr><td class="bk-two"><b>${esc(plain(k.label))}</b><span class="mono help">${esc(k.id)}</span></td><td class="bk-two">${parent(k)}</td><td class="nowrap">${left(k)}</td><td class="n">${num(k.calls || 0)}</td><td class="bk-two">${k.last ? `${since(k.last)}<span class="help">from ${esc(k.from)}</span>` : '<span class="help">Not yet</span>'}</td><td class="n">${btn("tempend", "End", "small", k.id)}</td></tr>`);
 const list = () => T.wrong ? alert(T.wrong) : T.keys.length ? table(["Name", "Made for", "Time left", ">Requests", "Last used", ""], rows(), "", "bk-tall") : '<p class="help tk-none">None now. This list has those that this server made or was shown since it started.</p>';
 const part = () => !ME.auth || !T.keys && !T.wrong ? "" : card("Temporary keys", `<div id="tempkeys">${list()}</div>`, {
-  cls: "tk", help: "They end by themselves after minutes or hours, so a phone, a visitor or a build job never holds a lasting secret.",
+  cls: "tk", help: "They end by themselves, so a phone, a visitor or a build job never holds a lasting secret.",
   right: btn("temphow", "For programs") + btn("tempnew", "Create temporary key"),
 });
 
@@ -26,12 +26,14 @@ const LASTS = { 900: "15 minutes", 3600: "1 hour", 14400: "4 hours", 43200: "12 
 const MAY = {
   read: ["Read", "See the names of files, and get them.", ["GetObject"], true],
   get: ["Download only", "Get a file whose name is known. No lists.", ["GetObject"], false],
-  put: ["Upload only", "Store files. It can't read, list or delete any.", ["PutObject", "AbortMultipartUpload"], false],
-  all: ["Read and write", "Read, store, replace and delete files.", ["GetObject", "PutObject", "DeleteObject", "AbortMultipartUpload"], true],
+  put: ["Upload only", "Store files. It can't read, list or delete any.", ["PutObject", "AbortMultipartUpload", "ListMultipartUploadParts"], false],
+  all: ["Read and write", "Read, store, replace and delete files.", ["GetObject", "PutObject", "DeleteObject", "AbortMultipartUpload", "ListMultipartUploadParts"], true],
 };
 /** The policy, as S3 has them. The stars and question marks of a folder's name are only letters here. */
 function policyOf(may, bucket, folder) {
   const [, , acts, lists] = MAY[may], name = bucket || "*", under = folder.replace(/[*?$]/g, c => `\${${c}}`), all = [{ Effect: "Allow", Action: acts.map(a => "s3:" + a), Resource: `arn:aws:s3:::${name}/${under}*` }];
+  // (many programs ask first where the bucket is)
+  all.push({ Effect: "Allow", Action: ["s3:GetBucketLocation"], Resource: `arn:aws:s3:::${name}` });
   if (lists) all.push({ Effect: "Allow", Action: ["s3:ListBucket"], Resource: `arn:aws:s3:::${name}`, ...under && { Condition: { StringLike: { "s3:prefix": `${under}*` } } } });
   return JSON.stringify({ Version: "2012-10-17", Statement: all });
 }

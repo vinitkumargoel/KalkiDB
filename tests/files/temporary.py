@@ -86,7 +86,7 @@ def fails(f, code, *words):
     try:
         f()
     except (OperationFailure, NotPrimaryError) as e:
-        assert e.code == code and all(w in str(e) for w in words), e
+        assert e.details["code"] == code and all(w in str(e) for w in words), e
     else:
         raise AssertionError(f"went well, and should not: {code} {words}")
 
@@ -257,7 +257,7 @@ def with_command(s):
     k = next(k for k in run("ben", "list")["keys"] if k["id"] == a["id"])
     assert k["label"] == "phone" and k["of"] == "ben@admin" and k["calls"] == 3 and k["from"] == "127.0.0.1", k
     assert not {a["secret"], a["token"]} & set(map(str, k.values())) and len(run("ben", "list")["keys"]) == 2 and not run("eve", "list")["keys"]
-    assert len(s.db.admin.command("temporaryS3Keys", "list")["keys"]) > 2
+    assert {a["id"], b["id"]} <= {k["id"] for k in s.db.admin.command("temporaryS3Keys", "list")["keys"]}
     fails(lambda: run("eve", "end", id=a["id"]), 13)
     fails(lambda: run("eve", "end", of="ben@admin"), 13)
     fails(lambda: run("eve", "end", id="KALKTNONE"), 13)

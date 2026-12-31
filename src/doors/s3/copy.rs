@@ -1,6 +1,6 @@
 //! Copies: a new card and new blobs, made on the server.
 use super::conditions::{self, Conditions, Verdict};
-use super::keys::Level;
+use super::allow::{Act, Need, need};
 use super::no::{No, denied, invalid, no, no_bucket};
 use super::objects::{self, MOST};
 use super::sums::{Kind, Sums};
@@ -23,15 +23,18 @@ fn names(c: &Call) -> Result<(String, String, Option<String>), No> {
     let (bucket, key) = path.strip_prefix('/').unwrap_or(&path).split_once('/').ok_or_else(wrong)?;
     if bucket.is_empty() || key.is_empty() || path.contains('\0') { Err(wrong()) } else { Ok((bucket.into(), key.into(), version.filter(|v| !v.is_empty()))) }
 }
-/// The bucket that a copy comes from, if the request is one.
-pub fn from(c: &Call) -> Option<String> {
-    names(c).ok().map(|n| n.0)
+/// What a copy takes from elsewhere, if the request is one.
+pub fn from(c: &Call) -> Option<Need> {
+    names(c).ok().map(|(bucket, key, version)| need(reads(&version), &bucket, &key))
+}
+fn reads(version: &Option<String>) -> Act {
+    if version.is_some() { Act::GetObjectVersion } else { Act::GetObject }
 }
 /// The file that x-amz-copy-source names, if the key may read it and it is as the headers x-amz-copy-source-if-... want it.
 pub fn source(c: &mut Call) -> Result<Card, No> {
     let (bucket, key, version) = names(c)?;
-    if !c.signed.key.may(Some(&bucket), Level::Read) {
-        return Err(denied("This key may not read the bucket that the copy comes from."));
+    if !c.signed.key.rights.allows(reads(&version), &bucket, &key, &c.facts) {
+        return Err(denied("This key may not read what the copy comes from: the bucket, or this file in it."));
     }
     let card = versions::find(&mut c.files, &bucket, &key, version.as_deref()).map_err(|e| match e.code {
         "MethodNotAllowed" => no("400 Bad Request", "InvalidRequest", "The version to copy says that the file was deleted. It has no content."),
@@ -100,7 +103,11 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
         if !anew {
             (new.kind, new.headers, new.meta) = (old.kind.clone(), old.headers.clone(), old.meta.clone());
         }
-        if !tags_anew {
+        if !tags_anew && !old.tags.is_empty() {
+            // (S3 asks for both, too: else tags could be read, or given, by copying)
+            let version = names(c)?.2.is_some();
+            c.allow(if version { Act::GetObjectVersionTagging } else { Act::GetObjectTagging }, &old.bucket, &old.key)?;
+            c.allow(Act::PutObjectTagging, &new.bucket, &new.key)?;
             new.tags = old.tags.clone();
         }
         let done = if is_itself(c, &old, &new, anew || tags_anew)? { onto_itself(c, &old, &mut new, anew || tags_anew)? } else { with_content(c, &old, &mut new)? };
