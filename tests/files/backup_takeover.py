@@ -391,6 +391,38 @@ def over_a_slow_line(load):
     return len(named)
 
 
+def replaced_while_away():
+    """Files come and go while the member that saves is down: it still gets what they were, and every moment can be restored."""
+    with three():
+        load = Load()
+        for i in range(10):
+            load.step(i)
+        quiet()
+        w = find(saves)
+        if w is primary():
+            w.stop(kill=True)
+            find(lambda m: m is not w and saves(m))
+            w.start()
+            quiet()
+            w = find(saves)
+        w.stop(kill=True)
+        moments = []
+        for i in range(10, 16):
+            for n in range(3):
+                b = os.urandom(200_000)
+                load.change(lambda p: p.s3.put_object(Bucket="bucket", Key=f"r{n}", Body=b))
+                load.files[f"r{n}"] = hash(b)
+            load.step(i)
+            moments.append(load.moments[-1])
+        w.start()
+        until(lambda: w.tells(lambda: w.db.admin.command("replSetGetStatus")["myState"] in (1, 2)))
+        quiet()
+        checked()
+        for m in moments:
+            restored(*m)
+        return f"{len(moments)} moments of the time it was away"
+
+
 def old_ones_go():
     """Full backups one after the other, of which few are kept, by members that take over from each other: what a kept moment needs stays."""
     keep = 12
@@ -492,7 +524,7 @@ def after(load):
 with open(KEY, "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
     f.write("onlyForThisTest")
 members, place, ENV, all_said = [], None, {}, []
-for t in takeovers, old_ones_go, begun_by_an_older_version:
+for t in takeovers, old_ones_go, replaced_while_away, begun_by_an_older_version:
     if len(sys.argv) < 2 or sys.argv[1] in t.__name__:
         start = time.time()
         said = t()
