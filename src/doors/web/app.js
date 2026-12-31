@@ -637,7 +637,7 @@ const select = (db, coll) => {
   D.piped = D.stats = D.rows = null;
 };
 const ACT = {
-  ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
+  ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS, ...BUCKETS_ACTS,
   ...PAGE_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", $(".shell").classList.toggle("open")),
   signout: async () => { await api("signout"); const t = localStorage.getItem("theme"); localStorage.clear(); if (t) localStorage.setItem("theme", t); location.reload() },

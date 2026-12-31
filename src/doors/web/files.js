@@ -4,8 +4,9 @@
 
 /** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
  *  that are not; `find` what is looked for, null: the folder is shown as it is;
+ *  `stats`: what filesStatus says of each bucket;
  *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
-const F = { tab: "files", all: "buckets", buckets: null, bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
+const F = { tab: "files", all: "buckets", buckets: null, stats: new Map(), bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -13,9 +14,10 @@ const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
 const s3Url = () => urlOf(ME.s3At, ME.s3Port || ME.port + 4000, "");
 
+const loadStats = async () => F.stats = new Map((await look("admin", { filesStatus: 1 })).buckets.map(b => [b.name, b]));
 async function loadBuckets() {
-  const r = await askFiles("buckets");
-  F.buckets = r.buckets; F.writes = r.writes;
+  const [r] = await Promise.all([askFiles("buckets"), may(loadStats())]);
+  F.buckets = r.buckets; F.writes = r.writes; F.opens = r.opens;
   if (!F.buckets.some(b => b.name === F.bucket)) openBucket(F.buckets[0]?.name || "");
 }
 function openBucket(name) { F.bucket = name; openFolder("") }
@@ -56,13 +58,8 @@ const newFolder = () => load(true, loadFolder);
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
-const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Overview", keys: "Keys", use: "Connect" };
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
-function filesPage() {
-  if (!F.bucket) return head("Buckets", "Files, stored beside the database. Programs use them with S3's protocol.") + noBuckets();
-  return head(esc(F.bucket), "", F.tab === "files" && F.writes ? btn("upload", "Upload files", "main") : "") + tabsOf(FILE_TABS, F.tab) + { files: bucketPage, settings: bucketTab }[F.tab]();
-}
-const noBuckets = () => `<div class="empty">${sign("buckets")}<h2>There are no buckets yet</h2><p class="help">A bucket holds files, as a folder on a disk does. ${F.writes ? "Make the first one here, or let a program do it." : "Your user may not make one."}</p>${F.writes ? btn("newbucket", "New bucket", "main") : ""}</div>`;
 /** To one of the two pages, or drawn anew if it is the one that is there. */
 const turnTo = page => where() === page ? again() : void (location.hash = page);
 const toBucket = (tab = "files") => { F.tab = tab; return turnTo("files") }, toBuckets = tab => { F.all = tab; return turnTo("buckets") };
@@ -103,7 +100,9 @@ const s3NoAuth = () => alert("<b>This server doesn't ask for a sign-in,</b> so i
 function s3KeysPage() {
   if (!ME.auth) return s3NoAuth();
   if (!F.keys) return alert(F.noKeys);
-  return s3Off() + `<p class="help">A program signs its requests with a key. It may do only what you allow here.</p>` + table(["Key", "Id", "Permissions", "Buckets", ">Requests", "Last used", "Expires", "State"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}" tabindex="0"><td><b>${esc(plain(k.label || "Unnamed"))}</b></td><td class="mono">${esc(k.id)}</td><td>${[...new Set(k.access.map(a => S3_MAY[a.level]))].join("; ")}</td><td class="cut" title="${esc(k.access.map(s3Place).join("\n"))}">${esc(k.access.length > 2 ? many(k.access.length, "entry") : k.access.map(s3Place).join("; "))}</td><td class="n">${num(k.calls || 0)}</td><td>${k.last ? since(k.last) : "Not since the start"}</td><td>${k.expires ? day(k.expires) : "Never"}</td><td>${s3KeyState(k)}</td></tr>`), "There are no keys yet.");
+  if (!F.keys.length) return `${s3Off()}<div class="empty bk-empty"><span class="bk-tile">${sign("api-keys")}</span><h2>No program has a key yet</h2><p class="help">A program signs its requests with a key. You choose which buckets it may use, and whether it may change files.</p>${btn("news3key", "Create key", "main")}</div>`;
+  const places = k => `<ul class="bk-may">${k.access.slice(0, 3).map(a => `<li><span class="tag" title="${esc(s3Place(a))}">${esc(s3Place(a))}</span> <span class="help">${S3_MAY[a.level]}</span></li>`).join("")}${k.access.length > 3 ? `<li class="help">and ${num(k.access.length - 3)} more</li>` : ""}</ul>`;
+  return s3Off() + table(["Key", "May use", ">Requests", "Last used", "Expires", "State"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}" tabindex="0"><td class="bk-two"><b>${esc(plain(k.label || "Unnamed"))}</b><span class="mono help">${esc(k.id)}</span></td><td>${places(k)}</td><td class="n">${num(k.calls || 0)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since the start</span>'}</td><td class="nowrap">${k.expires ? day(k.expires) : '<span class="help">Never</span>'}</td><td>${s3KeyState(k)}</td></tr>`), "There are no keys yet.", "bk-tall") + '<p class="help">Each program signs its requests with its key. Requests are counted since the server started.</p>';
 }
 const s3Row = (a = {}) => {
   const now = "bucket" in a ? a.bucket ?? "*" : "", names = F.buckets.map(b => b.name), known = now && now !== "*" && !names.includes(now) ? [now, ...names] : names;
@@ -152,8 +151,6 @@ const FILE_ACTS = {
   sortfiles: by => { F.down = F.sort === by ? !F.down : by !== "name"; F.sort = by; F.from = []; F.picked.clear(); newFolder() },
   pickfile: (a, box) => { if (box.checked) F.picked.add(a); else F.picked.delete(a); put("picked", pickedBar()) },
   unpick: () => { F.picked.clear(); draw() },
-  newbucket: () => ask("New bucket", `<label>Name<input name="bucket" autocomplete="off" spellcheck="false" placeholder="photos" required></label><p class="help">3 to 63 small letters, digits, dots and dashes. It can't be renamed later.</p>`, "Create bucket", async f => { const bucket = f.get("bucket").trim(); await askFiles("make", { bucket }); openBucket(bucket); await toBucket(); say("Bucket created.") }),
-  dropbucket: () => sure(`Delete bucket ${esc(F.bucket)}?`, "Only an empty bucket can be deleted. Keys that name it stay as they are.", F.bucket, "Delete bucket", async () => { await askFiles("drop", { bucket: F.bucket }); await toBuckets("buckets"); say("Bucket deleted.") }),
   newfolder: () => ask("New folder", `<label>Name<input name="folder" autocomplete="off" required></label><p class="help">It opens empty. It stays once you have uploaded a file to it.</p>`, "Open folder", async f => {
     const name = f.get("folder").trim().replace(/^\/+|\/+$/g, "");
     if (!name) throw Error("Give the folder a name.");

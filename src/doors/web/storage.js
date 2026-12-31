@@ -1,5 +1,5 @@
 "use strict";
-// The tab "Overview" of the page "Buckets": how file storage is doing. The command filesStatus tells what this server has and does, and
+// The tab "Monitoring" of the page "Buckets": how file storage is doing. The command filesStatus tells what this server has and does, and
 // src/doors/dashboard/storage.rs what goes beyond it: the other members, the backup, and how much more the disk takes.
 
 /** `d`: what filesStatus says, `h`: how it is around that. `live` holds a point for each look; `bucket`, `key` and `bad` choose requests. */
@@ -25,7 +25,7 @@ const storageTick = n => O.wrong ? n % 5 ? [] : [loadStorage()] : [pollStored(),
 function storageShow() {
   if (!O.d) return;
   if (!$("#storetiles")) return draw(); // it had not been there before
-  put("storetiles", storeTiles()); put("storestate", storeState()); put("storehealth", storeHealth()); put("storebuckets", storeBuckets()); put("storetraffic", trafficLine());
+  put("storetiles", storeTiles()); put("storestate", storeState()); put("storehealth", storeHealth()); put("storetraffic", trafficLine());
   if (!$("#reqfilter")?.contains(document.activeElement)) put("reqfilter", requestFilter());
   putRequests();
   $$(".chart").forEach(chart);
@@ -36,7 +36,7 @@ const DAY = 86400000;
 /** How much more fits, as long as the server says so, and whether that is little. */
 const storeLeft = () => O.h?.left == null ? null : Number(O.h.left);
 const storeTight = () => storeLeft() < Math.min(Number(O.h.disk) / 20, 20e9);
-const storeLimit = b => { const m = b.most || {}, of = [m.bytes && storeSum(b, "bytes", "partBytes") / Number(m.bytes), m.files && Number(b.files) / Number(m.files)].filter(x => x); return of.length ? 100 * Math.max(...of) : null };
+const storeLimit = b => { const m = b.most || {}, of = [m.bytes && bkRoom(b) / Number(m.bytes), m.files && Number(b.files) / Number(m.files)].filter(x => x); return of.length ? 100 * Math.max(...of) : null };
 const storeFull = () => (O.d?.buckets || []).filter(b => b.files != null && storeLimit(b) >= 90);
 const hurtNames = () => { const all = O.d.hurt || []; return all.slice(0, 10).map((h, i) => btn("hurtfile", esc(plain(`${h.bucket}/${h.key}`)), "link", i)).join("<br>") + (all.length > 10 ? `<br>and ${num(all.length - 10)} more` : "") };
 const inSet = () => (O.h?.members || []).length > 1;
@@ -63,7 +63,8 @@ function storeChecks() {
 }
 const storeIlls = () => O.d ? storeChecks().filter(c => c[1] === "bad" || c[1] === "warn").sort((a, b) => (b[1] === "bad") - (a[1] === "bad")) : [];
 const storeState = () => { const n = storeIlls(); return n.length ? state(n[0][1], `${many(n.length, "thing")} to look at`) : state("ok", "All is well") };
-const storeHealth = () => facts(storeChecks().map(([name, kind, what, help]) => [name, `${state(kind, what)}${help ? `<br><span class="help">${help}</span>` : ""}`]));
+/** What needs someone comes first. */
+const storeHealth = () => { const by = ["bad", "warn", "info", "ok"]; return `<ul class="bk-health">${storeChecks().sort((a, b) => by.indexOf(a[1]) - by.indexOf(b[1])).map(([name, kind, what, help]) => `<li class="${kind === "bad" || kind === "warn" ? "ill" : ""}"><span class="help">${name}</span>${state(kind, what)}${help ? `<p class="help">${help}</p>` : ""}</li>`).join("")}</ul>` };
 
 // ---- what there is ----
 const storeTime = t => t.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -74,11 +75,6 @@ function storeTiles() {
   return [["Files", storeCounts() ? num(storedFiles()) : wait, `in ${many(d.buckets.length, "bucket")}`], ["Size", storeCounts() ? size(storedBytes()) : wait, old ? `and ${size(old)} of older versions` : `${size(d.volumeBytes || 0)} on the disk`],
     ["Room for files", left === null ? "–" : size(left), left === null ? "" : `on a disk of ${size(O.h.disk)}`], ["Held by deleted files", size(dead), dead ? "comes back by itself" : "nothing to free"]]
     .map(t => tile(...t)).join("");
-}
-function storeBuckets() {
-  const all = [...O.d.buckets].sort((a, b) => Number(b.bytes || 0) - Number(a.bytes || 0)), sum = storedBytes() || 1, old = all.some(b => Number(b.oldFiles)), limits = all.some(b => b.most?.bytes || b.most?.files);
-  const limit = b => { const m = b.most || {}, of = storeLimit(b), t = [m.bytes && size(m.bytes), m.files && many(m.files, "file")].filter(Boolean).join(", "); return !t ? '<span class="help">None</span>' : of >= 90 ? state(of >= 100 ? "bad" : "warn", t) : t };
-  return table(["Bucket", ">Files", ">Size", "Share", ...old ? [">Older versions"] : [], ...limits ? ["Limit"] : []], all.map(b => { const share = 100 * Number(b.bytes || 0) / sum; return `<tr data-act="storebucket" data-arg="${esc(b.name)}" tabindex="0"><td class="cut" title="${esc(b.name)}"><b>${esc(b.name)}</b></td><td class="n">${b.files == null ? "Counting" : num(b.files)}</td><td class="n">${b.bytes == null ? "" : size(b.bytes)}</td><td><div class="share"><span>${num(share, 1)}%</span><span>${share ? bar(share) : ""}</span></div></td>${old ? `<td class="n">${Number(b.oldFiles) ? size(b.oldBytes || 0) : ""}</td>` : ""}${limits ? `<td class="nowrap">${limit(b)}</td>` : ""}</tr>` }), "There are no buckets yet. The button New bucket makes one, and programs can too.");
 }
 
 // ---- requests ----
@@ -91,7 +87,7 @@ function requestFilter() {
   const seen = O.d.recent || [], buckets = [...new Set([...O.d.buckets.map(b => b.name), ...seen.map(r => r.bucket), O.bucket].filter(Boolean))].sort(), keys = new Map(seen.filter(r => r.id).map(r => [r.id, keyOf(r)]));
   if (O.key && !keys.has(O.key)) keys.set(O.key, O.key);
   const one = (v, t, now) => `<option value="${esc(v)}" ${v === now ? "selected" : ""}>${esc(plain(t))}</option>`;
-  return `<label>Bucket<select data-change="reqbucket">${one("", "All", O.bucket)}${buckets.map(b => one(b, b, O.bucket)).join("")}</select></label><label>Key<select data-change="reqkey">${one("", "All", O.key)}${[...keys].map(([id, t]) => one(id, t, O.key)).join("")}</select></label><label class="check"><input type="checkbox" data-act="reqbad" ${O.bad ? "checked" : ""}>Only what did not work</label>`;
+  return `<label>Bucket<select data-change="reqbucket">${one("", "All", O.bucket)}${buckets.map(b => one(b, b, O.bucket)).join("")}</select></label><label>Key<select data-change="reqkey">${one("", "All", O.key)}${[...keys].map(([id, t]) => one(id, t, O.key)).join("")}</select></label><label class="check"><input type="checkbox" role="switch" class="bk-switch" data-act="reqbad" ${O.bad ? "checked" : ""}>Only what did not work</label>`;
 }
 const requestTable = () => table(["When", "Key", "Address", "Request", "File", "Answer", ">Took", ">Bytes"], requests().map(r => { const at = plain([r.bucket, r.file].filter(Boolean).join("/")); return `<tr data-act="request" data-arg="${esc(requestId(r))}" tabindex="0"><td class="nowrap">${r.at.toLocaleTimeString("en-GB")}</td><td class="cut">${esc(plain(keyOf(r))) || '<span class="help">None</span>'}</td><td>${esc(r.from || "")}</td><td>${esc(r.what)}</td><td class="cut" title="${esc(at)}">${esc(at)}</td><td class="nowrap">${answerOf(r)}</td><td class="n">${num(r.millis)} ms</td><td class="n">${size(Number(r.bytesIn || 0) + Number(r.bytesOut || 0))}</td></tr>` }), O.bucket || O.key || O.bad ? "None of the last requests is like that." : "No program has asked for anything since the server started.");
 /** The table anew, at the place that was scrolled to and with the row that had the focus. */
@@ -139,9 +135,9 @@ function storagePage() {
   const { h } = O, door = !ME.auth ? s3NoAuth() : s3Off();
   return (h?.primary === false ? alert(`<b>This server is not the primary,</b> so it takes no uploads. All numbers here are its own.`, "info") : "")
     + `<div class="tiles" id="storetiles">${storeTiles()}</div>
-<div class="two"><section><div class="head"><h2>Health</h2><div id="storestate">${storeState()}</div></div><div id="storehealth">${storeHealth()}</div></section><section><h2>Buckets</h2><div id="storebuckets">${storeBuckets()}</div></section></div>`
+<section><div class="head"><h2>Health</h2><div id="storestate">${storeState()}</div></div><div id="storehealth">${storeHealth()}</div></section>`
     + (door ? `<section><h2>Requests of programs</h2>${door}</section>` : `<div class="two">${plot("requests")}${plot("bytes")}</div>
-<section><h2>Requests of programs</h2><p class="help" id="storetraffic">${trafficLine()}</p><div class="reqs" id="reqfilter">${requestFilter()}</div><div id="requests"><div class="log">${requestTable()}</div></div><p class="help">The last 200, newest first. Select one to see more, and why it did not work.</p></section>`);
+<section><div class="head"><div><h2>Requests of programs</h2><p>The last 200, newest first. Select one to see more, and why it did not work.</p></div><div class="reqs" id="reqfilter">${requestFilter()}</div></div><p class="help" id="storetraffic">${trafficLine()}</p><div id="requests"><div class="log">${requestTable()}</div></div></section>`);
 }
 /** A line about files for the pages Overview and Server, and a warning if something is wrong. Nothing, if there are none. */
 const storedLine = () => O.d?.buckets.length ? `${storeCounts() ? `${many(storedFiles(), "file")} in ${many(O.d.buckets.length, "bucket")}, ${size(storedBytes())}` : `${many(O.d.buckets.length, "bucket")}, still counting the files`}${storeLeft() === null ? "" : storeLeft() ? `. Room for ${size(storeLeft())} more` : ". No room for more"}` : "";
