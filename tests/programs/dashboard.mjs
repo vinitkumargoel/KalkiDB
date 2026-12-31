@@ -1337,7 +1337,7 @@ const tests = {
     await p.shot("files-link");
     const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
     same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
-    await p.click("dialog button:text('Close')");
+    await p.click("dialog [aria-label=Close]");
     await bucketsTab(p, "Keys");
     await p.click("tr[data-act=s3key]");
     await p.click("#side >> text=Stop");
@@ -1517,6 +1517,35 @@ const tests = {
     await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
     same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // one of the numbers on top is drawn large, a name in a legend shows its line alone, and a chart opens larger with all its values
+    await p.click("#v-net");
+    same(await p.locator(".stage h2").textContent(), "Network");
+    await p.click(".m-grid [data-act=solo][data-arg='kinds:1']");
+    await p.waitForFunction(() => document.querySelectorAll(".m-grid [data-chart=kinds] .draw path[stroke-linejoin]").length === 1);
+    await p.click("[data-act=grow][data-arg=ops]");
+    await p.click("dialog summary");
+    await p.waitForSelector("dialog td[data-name=Reads]");
+    await p.click("dialog [aria-label=Close]");
+    // a time that is dragged over a chart is shown in all of them, and the way back
+    const past = (n, step) => p.evaluate(([n, step]) => { const now = Date.now(); D.past.hour = D.past.hour15 = Array.from({ length: n }, (_, i) => ({ t: now - (n - 1 - i) * step, v: Array.from({ length: POINT }, (_, k) => 10 + k + i % 7) })); pollKept = async () => { }; pollPast = async () => { } }, [n, step]);
+    await past(720, 5000);
+    await p.click("[data-act=span][data-arg=hour15]");
+    await p.evaluate(() => scrollTo(0, 0));
+    const box = await p.locator(".stage .draw").boundingBox(), y = box.y + 100;
+    await p.mouse.move(box.x + 300, y); await p.mouse.down(); await p.mouse.move(box.x + 420, y, { steps: 3 }); await p.mouse.up();
+    await p.waitForSelector("#unzoom:visible");
+    same(await p.evaluate(() => [S.zoom[1] - S.zoom[0] < 300000, [...document.querySelectorAll(".chart")].every(b => b.plot.start === S.zoom[0])]), [true, true]);
+    await p.keyboard.press("Escape");
+    await p.waitForSelector("#unzoom", { state: "hidden" });
+    // the time before is there to compare with, the keyboard reads a chart out, and moves the time on the strip
+    await p.check("[data-change=compare]");
+    await p.waitForSelector(".stage .legend:has-text('The 15 minutes before')");
+    await p.focus(".stage .draw svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForFunction(() => /^\d\d:\d\d.*: Out .*, In /.test(document.querySelector(".told").textContent));
+    await p.focus("#strip svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("#unzoom:visible");
     // a database, and from it a collection with its fields
     await p.screen("databases");
     await p.click("tr[data-act=viewdb]:has-text('shop')");
@@ -1850,7 +1879,7 @@ const tests = {
     same(await p.evaluate(() => document.activeElement.dataset.arg), "<b>zoo.birds");
     await p.click("button:text('Pause')");
     await p.waitForSelector("#ovnote:has-text('Paused at')");
-    await p.click("button:text('24 hours')");
+    await p.click("button:has-text('24 hours')");
     await p.waitForSelector("#ovnote:has-text('Recording since')");
     // no number is cut off, however long it is
     for (const w of [1440, 1280, 1180, 1100, 768, 390]) {
@@ -1909,7 +1938,7 @@ const tests = {
     await ended(other);
     await p.screen("overview");
     await wait(5500);
-    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
   },
 
