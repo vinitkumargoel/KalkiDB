@@ -1,0 +1,11 @@
+---
+// The symbol of docs/brand, once for both themes: its two files differ in the two colours alone.
+import source from "../../../docs/brand/symbol-light.svg?raw";
+const symbol = source
+  .replaceAll("#16191d", "var(--mark)")
+  .replaceAll("#cf1f35", "var(--accent)")
+  .replace(/ role="img" aria-label="[^"]*"/, ' aria-hidden="true"')
+  .replace(/<title>.*?<\/title>/, "");
+---
+
+<Fragment set:html={symbol} />

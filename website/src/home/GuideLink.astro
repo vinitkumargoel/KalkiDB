@@ -1,0 +1,10 @@
+---
+// A link to a page of the guide. It leaves itself out while that page isn't written, so that the homepage never leads nowhere.
+import { getCollection } from "astro:content";
+interface Props {
+  page: string;
+}
+const there = (await getCollection("guide")).some((page) => page.id === Astro.props.page);
+---
+
+{there && <a href={`/guide/${Astro.props.page}`}><slot /></a>}

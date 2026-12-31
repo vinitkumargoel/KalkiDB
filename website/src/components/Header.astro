@@ -1,0 +1,54 @@
+---
+import icon from "../../../docs/brand/icon.svg?url";
+import { nav, published, repository } from "../site";
+const here = Astro.url.pathname;
+const current = (href: string) => (here === href || here.startsWith(href + "/") ? "page" : undefined);
+---
+
+<header>
+  <div class="wrap bar">
+    <a class="home" href="/"><img src={icon} alt="" width="32" height="32" />KalkiDB</a>
+    <nav aria-label="Main">
+      {nav.map((item) => <a href={item.href} aria-current={current(item.href)}>{item.label}</a>)}
+      {published && <a class="repository" href={repository}>GitHub</a>}
+    </nav>
+    <button id="theme" type="button" aria-label="Switch between light and dark">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" />
+        <g class="sun"><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" /></g>
+      </svg>
+    </button>
+  </div>
+</header>
+
+<script>
+  const root = document.documentElement;
+  document.getElementById("theme")!.addEventListener("click", () => {
+    const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    root.dataset.theme = dark ? "light" : "dark";
+    try {
+      localStorage.setItem("theme", root.dataset.theme);
+    } catch {}
+  });
+</script>
+
+<style>
+  header { position: sticky; top: 0; z-index: 10; background: var(--page); border-bottom: 1px solid var(--line); }
+  .bar { display: flex; align-items: center; gap: clamp(0.5rem, 2vw, 1.5rem); height: var(--header); }
+  .home { display: flex; align-items: center; gap: 0.625rem; margin-right: auto; min-height: 2.75rem; font-weight: 600; font-size: 1.125rem; letter-spacing: -0.015em; text-decoration: none; }
+  nav { display: flex; gap: clamp(0rem, 1vw, 0.5rem); }
+  nav a { display: flex; align-items: center; min-height: 2.75rem; padding: 0 0.625rem; color: var(--muted); font-size: 0.9375rem; font-weight: 500; text-decoration: none; }
+  nav a:hover, nav a[aria-current] { color: var(--ink); }
+  nav a[aria-current] { box-shadow: inset 0 -2px var(--accent); }
+  button { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border: 0; border-radius: var(--round-small); background: none; color: var(--muted); cursor: pointer; }
+  button:hover { background: var(--panel); color: var(--ink); }
+
+  .sun { display: none; }
+  @media (prefers-color-scheme: dark) {
+    :global(:root:not([data-theme="light"])) .sun { display: inline; }
+    :global(:root:not([data-theme="light"])) .moon { display: none; }
+  }
+  :global(:root[data-theme="dark"]) .sun { display: inline; }
+  :global(:root[data-theme="dark"]) .moon { display: none; }
+  @media (max-width: 26rem) { .repository { display: none; } }
+</style>
