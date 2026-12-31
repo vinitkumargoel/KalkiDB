@@ -15,7 +15,7 @@ main form.fbfind.fbfind{display:flex;flex-wrap:wrap;gap:8px;align-items:center;f
 .chip>summary>b{font-weight:500;border-left:1px solid var(--line);padding-left:8px;color:var(--info)}button.chip{background:none;box-shadow:none}button.chip.set{border-color:var(--ink)}
 .pop{position:absolute;z-index:5;top:calc(100% + 6px);left:0;width:max-content;min-width:200px;max-width:calc(100vw - 32px);display:grid;gap:12px;padding:12px;background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:var(--high)}
 .picks{display:grid;margin:-6px}.picks label{display:flex;gap:10px;align-items:center;height:34px;padding:0 8px;border-radius:6px;font-weight:400;cursor:pointer}.picks label:hover{background:var(--panel)}
-.quick{display:flex;gap:6px}.quick button{height:28px;font-size:13px;padding:0 10px;border-radius:6px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pair label>input{display:block;width:150px}
+.quick{display:flex;gap:6px}.quick button{height:28px;font-size:13px;padding:0 10px;border-radius:6px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px}.pair label>input{display:block;width:150px}@media(max-width:560px){.pair label>input{width:100%}}
 button.toggle[aria-pressed=true]{background:var(--ink);color:var(--page);border-color:var(--ink)}.toggle[aria-pressed=true] .s{color:inherit}.fbtools .seg button{display:grid;place-items:center;width:32px;padding:0}
 /* the card */
 main section.fbcard{position:relative;display:block;padding:0;overflow:visible}
@@ -36,7 +36,7 @@ main section.fbcard{position:relative;display:block;padding:0;overflow:visible}
 #dragnote{position:fixed;top:-100px;left:0;padding:8px 14px;border-radius:8px;background:var(--ink);color:var(--page);font-weight:500;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #fblist:not(:has(.fbfoot)) .fbtable tbody tr:last-child td{border-bottom:0}#fblist:not(:has(.fbfoot)) .fbtable tbody tr:last-child{border-radius:0 0 11px 11px}
 /* tiles */
-.fborder{display:flex;gap:16px;align-items:center;padding:12px 20px 0;font-size:13px}.fborder>*{flex:none}.fborder .pickbox{width:16px;padding:0;place-items:center start}.fborder button.link{font-weight:500;text-decoration:none;color:var(--muted)}.fborder button.link:hover{color:var(--ink)}
+.fborder{display:flex;gap:16px;align-items:center;padding:12px 20px 0;font-size:13px}.fborder>*{flex:none}.fborder .pickbox{width:16px;padding:0;place-items:center start}.fborder button.link{font-weight:500;text-decoration:none;color:var(--muted)}.fborder button.link:is(:hover,[aria-pressed=true]){color:var(--ink)}
 .tilesof{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px;padding:14px 20px}div[role=grid]+.fbfoot{border-top:1px solid var(--line)}.tilesof.folders{padding-bottom:0}.tilesof.folders:not(:has(+.tilesof)){padding-bottom:14px}
 .ftile{position:relative;border:1px solid var(--line);border-radius:10px;cursor:pointer;user-select:none;background:var(--card)}.ftile:hover{border-color:var(--edge)}.ftile.picked{border-color:var(--info)}.ftile.on{outline:2px solid var(--info);outline-offset:-1px}
 .ftile .name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}.ftile .under{padding:9px 38px 10px 12px;line-height:1.4}.ftile .under .help{font-size:13px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
