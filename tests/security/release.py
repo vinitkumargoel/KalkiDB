@@ -27,7 +27,7 @@ version = re.search(r'^version = "(.+)"', read("Cargo.toml"), re.M)[1]
 
 # the image that people are told to run is this version
 for p in files:
-    if p.startswith(("docker/", "docs/", "installer/", "README")) and p.endswith((".md", ".yaml", ".yml", ".sh")) and "/scenarios/" not in p:
+    if p.startswith(("docker/", "docs/", "installer/", "website/content/", "README")) and p.endswith((".md", ".yaml", ".yml", ".sh")) and "/scenarios/" not in p:
         for v in re.findall(r"vinitkumargoel/kalkidb:(\d[\w.]*)", read(p).split("## Make a new version")[0]):
             check(v == version, f"{p}: names the image {v}, and Cargo.toml has {version}")
 check(f"| `{version}` | this version" in read("docs/docker.md"), f"docs/docker.md: its table of tags does not have {version}")

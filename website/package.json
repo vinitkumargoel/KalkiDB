@@ -11,6 +11,7 @@
     "node": ">=22.23.4"
   },
   "dependencies": {
+    "@astrojs/markdown-satteri": "^0.5.1",
     "@fontsource-variable/inter": "^6.0.2",
     "astro": "^7.5.5"
   }

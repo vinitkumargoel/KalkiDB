@@ -18,7 +18,8 @@ npm run build      # writes dist/
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
 | `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
 | `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group` and `order` on top. It becomes `/guide/<slug>` |
-| `src/pages/guide/` | how the guide looks |
+| `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
+| `tools/check_guide.py` | runs the guide's examples for the shell on a server: `python3 website/tools/check_guide.py target/release/kalkidb` |
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
 - **Nothing loads from other sites:** fonts and scripts are part of the build.

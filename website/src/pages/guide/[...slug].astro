@@ -1,17 +1,134 @@
 ---
-import { getCollection, render } from "astro:content";
+import { render } from "astro:content";
 import Page from "../../layouts/Page.astro";
+import Contents from "../../guide/Contents.astro";
+import Search from "../../guide/Search.astro";
+import { allPages, href } from "../../guide/pages";
+import { published } from "../../site";
+import "../../guide/prose.css";
 
 export async function getStaticPaths() {
-  return (await getCollection("guide")).map((page) => ({ params: { slug: page.id }, props: { page } }));
+  const pages = await allPages();
+  return pages.map((page, i) => ({ params: { slug: page.id }, props: { page, before: pages[i - 1], after: pages[i + 1] } }));
 }
-const { page } = Astro.props;
-const { Content } = await render(page);
+const { page, before, after } = Astro.props;
+const { Content, headings } = await render(page);
+const parts = headings.filter((h) => h.depth === 2);
+// These pages tell how to get something out of the repository.
+const needsRepository = ["install", "embedded", "node-clients"].includes(page.id);
 ---
 
-<Page title={`${page.data.title}: KalkiDB`} description={page.data.description}>
-  <article class="wrap" style="padding-block: var(--section)">
-    <h1>{page.data.title}</h1>
-    <Content />
-  </article>
+<Page title={`${page.data.title}: KalkiDB guide`} description={page.data.description}>
+  <div class="wrap guide">
+    <div class="side">
+      <Search />
+      <nav class="contents" aria-label="Guide"><Contents here={page.id} /></nav>
+      <details class="menu">
+        <summary>All pages</summary>
+        <nav aria-label="Guide"><Contents here={page.id} /></nav>
+      </details>
+    </div>
+    <article>
+      <header>
+        <p class="group">{page.data.group}</p>
+        <h1>{page.data.title}</h1>
+        <p class="lead">{page.data.description}</p>
+      </header>
+      <div class="prose">
+        {!published && needsRepository && (
+          <aside class="callout">
+            <p class="kind">Not public yet</p>
+            <p>KalkiDB's source, downloads and Docker image can't be reached by everyone yet. This page describes how it works once they can.</p>
+          </aside>
+        )}
+        <Content />
+      </div>
+      <nav class="turn" aria-label="Next and previous page">
+        {before && <a href={href(before)} rel="prev"><span>Previous</span>{before.data.title}</a>}
+        {after && <a class="after" href={href(after)} rel="next"><span>Next</span>{after.data.title}</a>}
+      </nav>
+    </article>
+    {parts.length > 1 && (
+      <nav class="here" aria-label="On this page">
+        <p>On this page</p>
+        <ul>{parts.map((h) => <li><a href={`#${h.slug}`}>{h.text}</a></li>)}</ul>
+      </nav>
+    )}
+  </div>
 </Page>
+
+<script>
+  // the contents begin where this page stands in them
+  const contents = document.querySelector<HTMLElement>(".contents");
+  const current = contents?.querySelector<HTMLElement>("[aria-current]");
+  if (contents && current) contents.scrollTop = current.offsetTop - contents.offsetTop - contents.clientHeight / 3;
+
+  document.querySelectorAll<HTMLButtonElement>(".copy").forEach((button) =>
+    button.addEventListener("click", async () => {
+      const code = button.closest("figure")!.querySelector("pre")!;
+      try {
+        await navigator.clipboard.writeText(code.textContent!);
+        button.textContent = "Copied";
+      } catch {
+        // without the right to the clipboard, the text is at least selected
+        getSelection()?.selectAllChildren(code);
+        button.textContent = "Selected";
+      }
+      setTimeout(() => (button.textContent = "Copy"), 1600);
+    }),
+  );
+
+  // marks the part of the page that is being read
+  const links = [...document.querySelectorAll<HTMLAnchorElement>(".here a")];
+  const parts = links.map((a) => document.getElementById(decodeURIComponent(a.hash.slice(1)))!);
+  let asked = false;
+  function mark() {
+    asked = false;
+    const end = innerHeight + scrollY >= document.documentElement.scrollHeight - 2;
+    const at = end ? parts.length - 1 : parts.findLastIndex((p) => p.getBoundingClientRect().top < innerHeight / 4);
+    links.forEach((a, i) => a.toggleAttribute("data-on", i === at));
+  }
+  if (links.length) {
+    addEventListener("scroll", () => { if (!asked) asked = !!requestAnimationFrame(mark); }, { passive: true });
+    mark();
+  }
+</script>
+
+<style>
+  .guide { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0 clamp(2rem, 4vw, 4rem); align-items: start; }
+  .side { position: sticky; top: var(--header); display: flex; flex-direction: column; gap: 1.5rem; height: calc(100vh - var(--header)); padding-top: 2rem; }
+  .contents { flex: 1; overflow-y: auto; padding-bottom: 3rem; scrollbar-width: thin; }
+  .menu { display: none; }
+  article { min-width: 0; padding-block: 2.5rem 6rem; }
+  header { margin-bottom: 2.5rem; }
+  .group { margin-bottom: 0.5rem; color: var(--muted); font-size: 0.9375rem; }
+  h1 { font-size: clamp(2rem, 1.5rem + 2vw, 3rem); line-height: 1.08; }
+  .lead { margin-top: 1rem; }
+
+  .turn { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; max-width: 46rem; margin-top: 4.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+  .turn a { font-weight: 500; text-decoration: none; }
+  .turn a:hover { text-decoration: underline; text-decoration-color: var(--accent); }
+  .turn span { display: block; color: var(--muted); font-size: 0.875rem; font-weight: 400; }
+  .turn .after { grid-column: 2; text-align: right; }
+
+  .here { display: none; }
+  @media (min-width: 76rem) {
+    .guide { grid-template-columns: 15rem minmax(0, 1fr) 12rem; }
+    .here { display: block; position: sticky; top: var(--header); max-height: calc(100vh - var(--header)); padding-block: 2.75rem 2rem; overflow-y: auto; font-size: 0.875rem; line-height: 1.4; scrollbar-width: thin; }
+    .here p { margin-bottom: 0.5rem; font-weight: 600; }
+    .here ul { margin: 0; padding: 0; list-style: none; }
+    .here a { display: block; padding-block: 0.3rem; color: var(--muted); text-decoration: none; }
+    .here a:hover, .here a[data-on] { color: var(--ink); }
+    .here a[data-on] { font-weight: 500; }
+  }
+  @media (max-width: 58rem) {
+    .guide { display: block; }
+    .side { position: static; height: auto; gap: 0.75rem; padding-top: 1.25rem; }
+    .contents { display: none; }
+    .menu { display: block; border: 1px solid var(--edge); border-radius: var(--round-small); background: var(--card); }
+    .menu summary { padding: 0.625rem 0.75rem; font-size: 0.9375rem; font-weight: 500; cursor: pointer; }
+    .menu nav { padding: 0.75rem; border-top: 1px solid var(--line); }
+    .menu :global(a) { padding-block: 0.5rem; }
+    article { padding-block: 2rem 4rem; }
+  }
+</style>
