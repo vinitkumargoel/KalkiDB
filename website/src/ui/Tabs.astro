@@ -1,0 +1,77 @@
+---
+// A few views of one thing. Each view is a slot with the id of its tab:
+//   <Tabs label="Language" items={[{ id: "node", name: "Node.js" }, …]}>
+//     <Code slot="node" bare … />
+//   </Tabs>
+// All views lie in one place, so nothing below moves. Without JavaScript they stand below each other.
+interface Props {
+  label: string;
+  items: { id: string; name: string }[];
+  /** "code": one steel frame around the tabs and the views, for <Code bare>. "plain": no frame. */
+  frame?: "code" | "plain";
+}
+const { label, items, frame = "code" } = Astro.props;
+const views = await Promise.all(items.map(({ id }) => Astro.slots.render(id)));
+// the same id may be used by two sets of tabs on a page
+const key = label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+---
+
+<div class:list={["tabs", frame]} data-tabs>
+  <div class="row" role="tablist" aria-label={label}>
+    {items.map(({ id, name }, i) => (
+      <button type="button" role="tab" id={`${key}-tab-${id}`} aria-controls={`${key}-${id}`} aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1}>{name}</button>
+    ))}
+  </div>
+  <div class="views">
+    {items.map(({ id }, i) => (
+      <div class:list={["view", { off: i !== 0 }]} role="tabpanel" id={`${key}-${id}`} aria-labelledby={`${key}-tab-${id}`}><Fragment set:html={views[i]} /></div>
+    ))}
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-tabs]").forEach((box) => {
+    const tabs = [...box.querySelectorAll<HTMLButtonElement>(':scope > [role="tablist"] > [role="tab"]')];
+    const choose = (tab: HTMLButtonElement) => {
+      for (const other of tabs) {
+        const on = other === tab;
+        other.setAttribute("aria-selected", String(on));
+        other.tabIndex = on ? 0 : -1;
+        document.getElementById(other.getAttribute("aria-controls")!)!.classList.toggle("off", !on);
+      }
+      tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+      box.dispatchEvent(new CustomEvent("tab", { detail: tabs.indexOf(tab) }));
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => choose(tab));
+      tab.addEventListener("keydown", (event) => {
+        const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: -1 }[event.key];
+        if (to === undefined) return;
+        event.preventDefault();
+        const next = tabs.at(to % tabs.length)!;
+        choose(next);
+        next.focus();
+      });
+    });
+  });
+</script>
+
+<style>
+  .tabs { min-width: 0; }
+  .row { display: flex; gap: 0.125rem; overflow-x: auto; scrollbar-width: none; border-bottom: 1px solid var(--line); }
+  button { flex: none; min-height: 3rem; min-width: 2.75rem; padding: 0 1rem; border: 0; background: none; color: var(--muted); font: 500 0.9375rem var(--sans); cursor: pointer; white-space: nowrap; }
+  button:hover { color: var(--ink); }
+  button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); }
+  button:focus-visible { outline-offset: -3px; }
+  .views { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .view { grid-area: 1 / 1; min-width: 0; }
+  .view.off { visibility: hidden; }
+  .code { color-scheme: dark; --muted: #a7b0bd; --ink: #f1f3f6; --accent: #ff5166; border-radius: var(--round); background: #14181d; box-shadow: inset 0 0 0 1px #2b323b; overflow: hidden; }
+  .code .row { padding-inline: 0.125rem; border-color: #2b323b; }
+  .plain .views { padding-top: 1.5rem; }
+  @media (scripting: none) {
+    .row { display: none; }
+    .views { display: block; }
+    .view.off { visibility: visible; }
+  }
+</style>

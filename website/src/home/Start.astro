@@ -89,14 +89,6 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
       </div>
     </div>
 
-    <div class="end">
-      <h3>AI-first, <span>MongoDB-compatible,</span> <span>S3-compatible</span></h3>
-      <p>One server written in Rust, with MCP for AI agents and HTTP for serverless functions built in. It is in beta: try it beside what you use now.</p>
-      <p class="links">
-        <a class="button main" href="/guide">Read the guide</a>
-        <a href="/numbers">See the numbers</a>
-      </p>
-    </div>
   </div>
   <p class="spoken" role="status"></p>
 </section>
@@ -127,7 +119,6 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
 </script>
 
 <style>
-  section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
   .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
   header { display: grid; gap: 1.25rem; }
   dl { margin-top: 0.75rem; border-bottom: 1px solid var(--line); }
@@ -162,11 +153,6 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
   .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
   .next li :global(a) { display: block; padding-block: 0.75rem; border-top: 1px solid var(--line); font-weight: 500; }
 
-  .end { display: grid; justify-items: center; gap: 0.875rem; margin-top: var(--section); padding-top: var(--section); border-top: 1px solid var(--line); text-align: center; }
-  .end h3 { font-size: var(--title-2); line-height: 1.12; letter-spacing: -0.025em; max-width: 48rem; }
-  .end h3 span { white-space: nowrap; }
-  .end p { max-width: var(--measure); color: var(--muted); }
-  .end .links { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem 1.75rem; margin-top: 1.25rem; color: var(--ink); }
   .links :global(a:not(.button)) { display: inline-block; padding-block: 0.625rem; }
 
   .spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

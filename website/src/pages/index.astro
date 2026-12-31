@@ -6,18 +6,19 @@ import OneLine from "../home/OneLine.astro";
 import Agents from "../home/Agents.astro";
 import Serverless from "../home/Serverless.astro";
 import Together from "../home/Together.astro";
-import Doors from "../home/Doors.astro";
 import Dashboard from "../home/Dashboard.astro";
 import Compatibility from "../home/Compatibility.astro";
 import Before from "../home/Before.astro";
 import Questions from "../home/Questions.astro";
 import Start from "../home/Start.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
 import { questions } from "../home/questions";
 import { address } from "../seo";
 import { tagline } from "../site";
 
-const title = "KalkiDB: AI-first, MongoDB and S3 compatible database";
-const description = "AI-first, MongoDB-compatible and S3-compatible database: one server, written in Rust, with MCP for AI agents and HTTP for serverless built in.";
+const title = "KalkiDB: AI-first database, MongoDB and S3 compatible";
+const description = "KalkiDB is an AI-first database in one server written in Rust: MongoDB-compatible documents, S3-compatible files, MCP for AI agents, HTTP for serverless.";
 const home = Astro.site && address("/", Astro.site);
 // only what the page shows; no download address while there is nothing to download
 const data = [
@@ -42,26 +43,20 @@ const data = [
 ---
 
 <Page {title} {description} {data}>
-  <Hero />
-  <div class="sections first">
-    <Agents />
-    <OneLine />
-    <Together />
-    <Serverless />
-  </div>
-  <HomeNumbers />
-  <div class="sections">
-    <Doors />
-    <Dashboard />
-    <Compatibility />
-    <Before />
-    <Questions />
-  </div>
-  <Start />
+  <Band tone="steel" lid class="hero-band"><Hero /></Band>
+  <Band><Agents /></Band>
+  <Band tone="canvas"><Serverless /></Band>
+  <Band><OneLine /></Band>
+  <Band joined><Together /></Band>
+  <Band tone="steel"><HomeNumbers /></Band>
+  <Band><Dashboard /></Band>
+  <Band tone="canvas"><Compatibility /></Band>
+  <Band><Before /></Band>
+  <Band tone="canvas"><Start /></Band>
+  <Band><Questions /></Band>
+  <Closing />
 </Page>
 
 <style>
-  .sections { display: grid; gap: var(--section); padding-bottom: var(--section); } /* the numbers above bring their own space */
-  .first { padding-bottom: 0; }
-  .sections > :global(*) { min-width: 0; }
+  :global(.hero-band.band) { padding-block: 0; }
 </style>

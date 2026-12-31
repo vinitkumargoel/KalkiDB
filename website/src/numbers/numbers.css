@@ -189,7 +189,6 @@
 .n-notes h3 { margin-bottom: 0.4rem; }
 .n-notes p { color: var(--muted); }
 
-.n-home { padding-block: var(--section); }
 .n-home h2 { margin-bottom: 2rem; }
 .n-home .numbers { gap: 2.5rem; }
 .n-home .numbers > .n-strip-key { margin-bottom: -1.5rem; }

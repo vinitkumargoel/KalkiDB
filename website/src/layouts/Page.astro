@@ -3,10 +3,12 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "../styles/base.css";
 import geist from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
+import archivo from "../fonts/archivo.woff2?url";
 import icon from "../../../docs/brand/icon.svg?url";
 import icon32 from "../../../docs/brand/icon-32.png?url";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
+import { headline } from "../site";
 import { address, json, pagePath } from "../seo";
 
 interface Props {
@@ -24,7 +26,7 @@ const { title, description, type = "website", noindex = false, data = [], markdo
 const canonical = Astro.site && !noindex ? address(pagePath(Astro.url.pathname), Astro.site) : undefined;
 // an address of a picture has to be a full one, so there is none without SITE_URL
 const share = canonical && address("/share.png", Astro.site);
-const shareAlt = "KalkiDB: AI-first database, MongoDB-compatible and S3-compatible, in one server written in Rust.";
+const shareAlt = `KalkiDB. ${headline}`;
 ---
 
 <!doctype html>
@@ -51,12 +53,12 @@ const shareAlt = "KalkiDB: AI-first database, MongoDB-compatible and S3-compatib
     <meta name="twitter:description" content={description} />
     {share && <meta name="twitter:image" content={share} />}
     {share && <meta name="twitter:image:alt" content={shareAlt} />}
+    <link rel="preload" href={archivo} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={geist} as="font" type="font/woff2" crossorigin />
     <link rel="icon" href={icon32} type="image/png" sizes="32x32" />
     <link rel="icon" href={icon} type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfbfc" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0f12" />
+    <meta name="theme-color" content="#101317" />
     <script is:inline>
       // before the first paint, so that the page never shows in the other theme first
       try {

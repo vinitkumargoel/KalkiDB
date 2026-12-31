@@ -1,0 +1,22 @@
+---
+import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Opening from "../ui/Opening.astro";
+import Serverless from "../home/Serverless.astro";
+---
+
+<Page
+  title="HTTP database for Cloudflare Workers, Vercel and Amplify"
+  description="Query a MongoDB-compatible database over HTTP from Cloudflare Workers, Vercel and AWS Amplify: no connection to keep open, and a key per program."
+>
+  <Opening
+    title="A database your serverless functions can call"
+    lead="Functions on Cloudflare Workers, Vercel and AWS Amplify come and go too fast to keep a database connection open. KalkiDB answers over HTTP instead."
+  >
+    <a class="button main" href="/guide/http-api">Set up the HTTP API</a>
+    <a class="button" href="/guide">Read the guide</a>
+  </Opening>
+  <Band><Serverless /></Band>
+  <Closing main={{ href: "/guide/http-api", label: "Set up the HTTP API" }} />
+</Page>

@@ -2,35 +2,32 @@
 import icon from "../../../docs/brand/icon.svg?url";
 import { nav, published, repository, start } from "../site";
 const here = Astro.url.pathname.replace(/(.)\/$/, "$1");
-// Only the longest entry that the address lies under is marked, so that /guide/files does not mark "Guide" too.
-const best = nav
-  .map((item) => item.href)
-  .filter((href) => here === href || here.startsWith(href + "/"))
-  .sort((a, b) => b.length - a.length)[0];
-const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
+const current = (href: string) => (here === href || here.startsWith(href + "/") ? "page" : undefined);
 ---
 
-<header>
+<header data-tone="steel">
   <div class="wrap bar">
-    <a class="home" href="/"><img src={icon} alt="" width="32" height="32" />KalkiDB</a>
+    <a class="home" href="/"><img src={icon} alt="" width="34" height="34" />KalkiDB</a>
     <nav class="row" aria-label="Main">
-      {items.map((item) => <a href={item.href} aria-current={item.href === best ? "page" : undefined}>{item.label}</a>)}
+      {nav.map((item) => <a href={item.href} aria-current={current(item.href)}>{item.label}</a>)}
     </nav>
-    <a class="button start" href={start.href}>{start.label}</a>
+    <slot name="search" />
     <button id="theme" class="icon" type="button" aria-label="Switch between light and dark">
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path class="moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z" />
         <g class="sun"><circle cx="12" cy="12" r="4" /><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4" /></g>
       </svg>
     </button>
+    {published && <a class="icon github" href={repository} aria-label="KalkiDB on GitHub"><svg viewBox="0 0 16 16" width="19" height="19" fill="currentColor" aria-hidden="true"><path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.17-.89-1.17-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.71 1.22 1.87.87 2.33.66.07-.52.28-.87.5-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.01.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.03 2.2-.82 2.2-.82.44 1.11.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48v2.19c0 .21.15.46.55.38A8 8 0 0 0 8 0Z" /></svg></a>}
+    <a class="button main start" href={start.href}>{start.label}</a>
     <!-- a popover opens, and closes with Escape or a touch beside it, without any script -->
     <button class="icon toggle" type="button" popovertarget="menu" aria-label="Menu">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h16M4 16h16" /></svg>
     </button>
-    <nav id="menu" popover aria-label="Main">
+    <nav id="menu" popover aria-label="Main" data-tone="steel">
       <div class="wrap">
-        {items.map((item) => <a href={item.href} aria-current={item.href === best ? "page" : undefined}>{item.label}</a>)}
-        <a class="narrow" href={start.href}>{start.label}</a>
+        {nav.map((item) => <a href={item.href} aria-current={current(item.href)}><strong>{item.label}</strong><span>{item.about}</span></a>)}
+        <a class="button main narrow" href={start.href}>{start.label}</a>
       </div>
     </nav>
   </div>
@@ -48,32 +45,34 @@ const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
 
   // the menu has no place beside the row of links
   const menu = document.getElementById("menu")!;
-  matchMedia("(min-width: 56rem)").addEventListener("change", (wide) => {
+  matchMedia("(min-width: 60rem)").addEventListener("change", (wide) => {
     if (wide.matches && menu.matches(":popover-open")) menu.hidePopover();
   });
 </script>
 
 <style>
-  header { position: sticky; top: 0; z-index: 10; background: var(--page); border-bottom: 1px solid var(--line); }
-  .bar { display: flex; align-items: center; gap: clamp(0.25rem, 1.6vw, 1rem); height: var(--header); }
-  .home { display: flex; align-items: center; gap: 0.625rem; margin-right: auto; min-height: 2.75rem; font-weight: 600; font-size: 1.125rem; letter-spacing: -0.015em; text-decoration: none; }
-  .row { display: flex; gap: clamp(0rem, 0.5vw, 0.5rem); }
-  .row a { display: flex; align-items: center; min-height: 2.75rem; padding: 0 0.625rem; color: var(--muted); font-size: 0.9375rem; font-weight: 500; white-space: nowrap; text-decoration: none; }
+  header { position: sticky; top: 0; z-index: 10; }
+  .bar { display: flex; align-items: center; gap: 0.25rem; height: var(--header); }
+  .home { display: flex; align-items: center; gap: 0.625rem; margin-right: clamp(0.5rem, 2vw, 2rem); min-height: 2.75rem; font: 700 1.1875rem var(--display); letter-spacing: -0.02em; text-decoration: none; }
+  .home img { border-radius: 8px; box-shadow: 0 0 0 1px var(--edge); }
+  .row { display: flex; margin-right: auto; }
+  .row a { display: flex; align-items: center; height: var(--header); padding: 0 clamp(0.5rem, 0.95vw, 0.875rem); color: var(--muted); font-size: 0.9375rem; font-weight: 500; white-space: nowrap; text-decoration: none; }
   .row a:hover, .row a[aria-current] { color: var(--ink); }
-  .row a[aria-current] { box-shadow: inset 0 -2px var(--accent); }
-  .start { padding-inline: 0.875rem; font-size: 0.9375rem; white-space: nowrap; }
+  .row a[aria-current] { box-shadow: inset 0 -3px var(--accent); }
+  .row a:focus-visible { outline-offset: -3px; }
+  .start { min-height: 2.5rem; margin-left: 0.5rem; padding-inline: 1rem; font-size: 0.9375rem; white-space: nowrap; }
   .icon { display: grid; flex: none; place-items: center; width: 2.75rem; height: 2.75rem; padding: 0; border: 0; border-radius: var(--round-small); background: none; color: var(--muted); cursor: pointer; }
   .icon:hover { background: var(--panel); color: var(--ink); }
 
   .toggle { display: none; }
-  #menu { position: fixed; inset: calc(var(--header) + 1px) 0 auto; width: 100%; max-width: none; max-height: calc(100dvh - var(--header) - 1px); margin: 0; padding: 0; border: 0; border-bottom: 1px solid var(--edge); background: var(--page); color: var(--ink); overflow-y: auto; }
-  #menu::backdrop { background: rgb(0 0 0 / 0.35); top: calc(var(--header) + 1px); }
-  #menu .wrap { display: grid; padding-block: 0.5rem 0.75rem; }
-  #menu a { display: flex; align-items: center; min-height: 3rem; padding-inline: 0.75rem; font-weight: 500; text-decoration: none; }
-  #menu a + a { border-top: 1px solid var(--line); }
-  #menu a:hover { background: var(--panel); }
-  #menu a[aria-current] { box-shadow: inset 2px 0 var(--accent); }
-  #menu .narrow { display: none; }
+  #menu { position: fixed; inset: var(--header) 0 auto; width: 100%; max-width: none; max-height: calc(100dvh - var(--header)); margin: 0; padding: 0; border: 0; border-top: 1px solid var(--line); color: var(--ink); overflow-y: auto; }
+  #menu::backdrop { background: rgb(0 0 0 / 0.5); top: var(--header); }
+  #menu .wrap { display: grid; padding-block: 0.5rem 1.25rem; }
+  #menu a:not(.button) { display: grid; align-content: center; min-height: 4rem; padding-block: 0.625rem; border-bottom: 1px solid var(--line); text-decoration: none; }
+  #menu strong { font: 650 1.1875rem var(--display); letter-spacing: -0.015em; }
+  #menu span { color: var(--muted); font-size: 0.9375rem; line-height: 1.4; }
+  #menu a[aria-current] strong { text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
+  #menu .narrow { display: none; margin-top: 1.25rem; }
 
   .sun { display: none; }
   @media (prefers-color-scheme: dark) {
@@ -82,12 +81,14 @@ const items = published ? [...nav, { href: repository, label: "GitHub" }] : nav;
   }
   :global(:root[data-theme="dark"]) .sun { display: inline; }
   :global(:root[data-theme="dark"]) .moon { display: none; }
-  @media (max-width: 55.999rem) {
+  @media (max-width: 59.999rem) {
     .row { display: none; }
-    .toggle { display: grid; }
+    .home { margin-right: auto; }
+    .toggle { display: grid; margin-right: -0.625rem; }
   }
-  @media (min-width: 56rem) { #menu:popover-open { display: none; } }
-  @media (max-width: 22.25rem) {
+  @media (min-width: 60rem) { #menu:popover-open { display: none; } }
+  @media (pointer: coarse) { .start { min-height: 2.75rem; } }
+  @media (max-width: 26rem) {
     .start { display: none; }
     #menu .narrow { display: flex; }
   }

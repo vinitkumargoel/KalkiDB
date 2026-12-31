@@ -5,7 +5,7 @@ import { questions } from "../home/questions";
 import { allPages, grouped } from "../guide/pages";
 import { text } from "../guide/markdown-copy";
 import { address } from "../seo";
-import { published, repository, summary, tagline } from "../site";
+import { beta, published, repository, tagline } from "../site";
 
 const total = /^\| \**Total\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+) of ([\d,]+)\** \|$/m.exec(compatibility);
 if (!total) throw new Error("llms.txt: the total in docs/compatibility.md is not where it was");
@@ -20,7 +20,7 @@ export const GET: APIRoute = async ({ site }) => {
 
 > ${tagline}
 
-${summary}
+${beta}
 
 Exact facts:
 
@@ -36,6 +36,7 @@ What it isn't:
 
 - It is not MongoDB and not Amazon S3, and has no relation to either company.
 - It is in beta. Nobody has run it in production. The file storage is new, from the end of December 2026.
+- "AI-first" means that agents connect to the database itself over MCP. It is not a vector database: there is no vector index and no \`$vectorSearch\`.
 - No Atlas Search, Queryable Encryption or FIPS mode.
 - File storage has no object lock, access lists, bucket policies beyond public reading, own encryption keys or replication to elsewhere, and does not work in a sharded cluster.
 - Files are on the disk of the server or of its replica set, not in several data centres.
@@ -49,6 +50,10 @@ ${questions.map((q) => `### ${q.question}\n\n${q.answer}`).join("\n\n")}
 ## Pages
 
 ${link("Homepage", "/", "What KalkiDB is, with examples.")}
+${link("AI agents", "/ai-agents", "What an AI agent can do over MCP, and what it needs approval for.")}
+${link("MongoDB compatibility", "/mongodb-compatibility", "What works as in MongoDB, what differs and how to move.")}
+${link("S3-compatible storage", "/s3-compatible-storage", "File storage in the same server: what of S3 works and what doesn't.")}
+${link("Serverless", "/serverless", "The HTTP API from Cloudflare Workers, Vercel and AWS Amplify.")}
 ${link("Guide", "/guide", "All pages of the guide, with search.")}
 ${link("Benchmarks", "/numbers", "Speed, memory and disk beside MongoDB, DocumentDB and SQLite, and how they were measured. Some speeds are estimates.")}
 ${link("The whole guide as one text", "/llms-full.txt", "Every page of the guide in Markdown.")}

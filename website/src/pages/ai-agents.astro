@@ -1,0 +1,22 @@
+---
+import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Opening from "../ui/Opening.astro";
+import Agents from "../home/Agents.astro";
+---
+
+<Page
+  title="AI-first database with an MCP server built in: KalkiDB"
+  description="Connect Claude Code, Codex or Cursor to a MongoDB-compatible database over MCP. Agents read what you allow, and changes wait for your approval."
+>
+  <Opening
+    title="Your database, open to AI agents on your terms"
+    lead="KalkiDB serves MCP itself. Claude Code, Codex and Cursor connect to it directly, read only what you allow, and wait for your approval before they change anything."
+  >
+    <a class="button main" href="/guide/ai-agents">Connect an agent</a>
+    <a class="button" href="/guide">Read the guide</a>
+  </Opening>
+  <Band><Agents /></Band>
+  <Closing main={{ href: "/guide/ai-agents", label: "Connect an agent" }} />
+</Page>
