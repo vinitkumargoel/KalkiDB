@@ -612,9 +612,9 @@ ${f.mixed ? alert(`<b>This field has values of different types.</b> A filter for
 
 // ---- the tab Details ----
 function detailsTab(c) {
-  const o = D.info?.options || {}, view = kindOf() === "view", rules = o.validator && Object.keys(o.validator).length;
+  const o = D.info?.options || {}, view = kindOf() === "view";
   return `<div class="x-details"><section><h2>About</h2>${facts([["Name", `<span class="mono">${esc(ns())}</span>`], ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], c && ["Documents", num(c.count ?? 0)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`]])}</section>
-${view ? `<section><h2>Pipeline</h2><pre>${paint(show(o.pipeline, true))}</pre></section>` : `<section><h2>Rules for documents</h2>${rules ? `<pre>${paint(show(o.validator, true))}</pre>` : '<p class="help">None. Any document is accepted.</p>'}</section>`}
+${view ? `<section><h2>Pipeline</h2><pre>${paint(show(o.pipeline, true))}</pre></section>` : kindOf() === "timeseries" ? "" : vrSection(o)}
 <section class="x-danger"><div><h2>Delete this ${view ? "view" : "collection"}</h2><p class="help">${view ? "The documents that it shows stay where they are." : `Deletes ${c ? `all ${many(c.count ?? 0, "document")}` : "all documents"} and the indexes. This can't be undone.`}</p></div>${btn("dropcoll", view ? "Delete view" : "Delete collection", "danger")}</section></div>`;
 }
 
@@ -663,8 +663,8 @@ async function loadPage() {
 }
 const noteAddress = (add = false) => { if (X.missing && !S.coll) return void (X.address = location.hash); const to = S.coll ? hrefTo("collections", S.db, S.coll, ...S.tab === "documents" ? [] : [S.tab]) : "#collections"; if (where() === "collections" && location.hash !== to) history[add ? "pushState" : "replaceState"](null, "", to); X.address = location.hash };
 const turnTo = (db, coll) => { select(db, coll); settle() };
-/** The last three are for the tests, which ask them directly. */
-V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf };
+/** `conditions` and `filterOf` are for the tests, which ask them directly, `editor` is for validate.js. */
+V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf, editor };
 Object.assign(LOAD, { documents: loadDocuments, fields: loadFields, pipeline: async () => {}, details: async () => { D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0] } });
 Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), pipeline: () => pipelineTab(), details: c => detailsTab(c) });
 /** What a view looks at. */
@@ -818,7 +818,7 @@ document.addEventListener("keydown", e => {
   if (t.matches?.(".x-t td[data-c]")) return gridKey(e, t);
   if (t.matches?.(".x-code textarea")) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && t.id === "doc") { e.preventDefault(); return act("save") }
-    if (e.key === "Enter" && t.form && (e.ctrlKey || e.metaKey || !e.shiftKey && t.name !== "pipe")) { e.preventDefault(); return t.form.requestSubmit() }
+    if (e.key === "Enter" && t.form && (e.ctrlKey || e.metaKey || !e.shiftKey && !["pipe", "rules"].includes(t.name))) { e.preventDefault(); return t.form.requestSubmit() }
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); const lead = /[^\n]*$/.exec(t.value.slice(0, t.selectionStart))[0], deep = /^ */.exec(lead)[0] + (/[{[]\s*$/.test(lead) ? "  " : ""); t.setRangeText("\n" + deep, t.selectionStart, t.selectionEnd, "end"); t.dispatchEvent(new Event("input", { bubbles: true })) }
     return;
   }

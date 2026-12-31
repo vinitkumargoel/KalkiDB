@@ -2763,6 +2763,42 @@ const tests = {
     await p.shot("sharding");
     await ended(p);
   },
+
+  async "validation rules of a collection: add, check, save and remove"() {
+    const server = await serve(), p = await open(server);
+    await p.run(`{ insert: "people", documents: [{ _id: 1, name: "Ada", born: 1815.0 }, { _id: 2 }] }`, "shop");
+    const options = () => p.run(`{ listCollections: 1, filter: { name: "people" }, cursor: {} }`, "shop").then(r => r.replace(/\s+/g, " "));
+    await p.screen("collections/shop/people/details");
+    await p.click("[data-act=vredit]");
+    await p.click("dialog [data-act=vrschema]");
+    await p.click("dialog [data-act=vrcheck]");
+    await p.waitForSelector("#vr-found:has-text(\"1 document doesn't follow\")");
+    // Enter makes a new line, and doesn't save; a mistake is told, and nothing is saved
+    await p.fill("dialog [name=rules]", "{ born: ");
+    await p.press("dialog [name=rules]", "Enter");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('at character')");
+    same((await options()).includes("validator"), false);
+    await p.fill("dialog [name=rules]", "{ born: { $ne: 1.0 } }");
+    await p.selectOption("dialog [name=action]", "warn");
+    await p.press("dialog [name=rules]", "Control+Enter");
+    await p.toast("Rules saved.");
+    await p.waitForSelector("main section:has-text('accepted, and the log gets a warning') pre");
+    // what was not touched stays as it is, with its types
+    await p.click("[data-act=vredit]");
+    same(await p.inputValue("dialog [name=rules]"), await p.evaluate(() => show(parse("{ born: { $ne: 1.0 } }"), true)));
+    await p.selectOption("dialog [name=level]", "moderate");
+    await p.click("dialog button.main");
+    await p.waitForSelector("main section:has-text('followed the rules before')");
+    const kept = await options();
+    for (const part of ["$ne: 1.0", 'validationLevel: "moderate"', 'validationAction: "warn"']) same([part, kept.includes(part)], [part, true]);
+    await p.click("[data-act=vrremove]");
+    await p.click("dialog button.main");
+    await p.toast("Rules removed.");
+    await p.waitForSelector("main section:has-text('Any document is accepted.')");
+    same((await options()).includes("validator"), false);
+    await ended(p);
+  },
 };
 
 /** Texts whose contrast is under WCAG's 4.5 (3 if large). Runs in the page. */
