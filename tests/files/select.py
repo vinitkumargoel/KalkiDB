@@ -134,7 +134,7 @@ def rights(s):
     r = urllib3.PoolManager().request("POST", f"http://127.0.0.1:{s.s3_port}/box/people.csv?select&select-type=2", body=b"<SelectObjectContentRequest/>")
     assert r.status == 403, r.status
     # the right is that to read this very file
-    s.s3.put_object(Bucket="box", Key="in/a", Body=b"1\n2\n")
+    s.s3.put_object(Bucket="box", Key="in/a", Body=b"n\n1\n2\n")
     folder = s.client(*s.new_key([{"bucket": "box", "folder": "in/", "level": "read"}]))
     assert ask(folder, "in/a", "SELECT COUNT(*) FROM S3Object")[0] == "2\n"
     fails(lambda: ask(folder, "people.csv", "SELECT * FROM S3Object"), "AccessDenied", 403)

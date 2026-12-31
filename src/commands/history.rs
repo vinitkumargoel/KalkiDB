@@ -23,7 +23,7 @@ const ALWAYS: &[&str] = &[
     "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
     "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex", "collMod",
     "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
-    "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
+    "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "manageFileEvents", "manageFileTargets", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
     "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",
 ];
 /// What createIndexes says when it had nothing to do, as when a program that starts sends it again.
@@ -168,6 +168,8 @@ fn what(cx: &Cx) -> String {
         "updateSearchIndex" | "dropSearchIndex" => opt_str(cx.body, "name").unwrap_or("").into(),
         "dropIndexes" => get(cx.body, b"index").and_then(|e| e.as_str()).unwrap_or("").into(),
         "setParameter" | "setClusterParameter" => iter(cx.body).skip(1).filter(|e| !e.key.starts_with(b"$") && !matches!(e.key, b"lsid" | b"writeConcern" | b"comment")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect::<Vec<_>>().join(", "),
+        "manageFileEvents" => [arg, opt_str(cx.body, "bucket").unwrap_or("")].join(" "),
+        "manageFileTargets" => [arg, opt_str(cx.body, "name").or(opt_str(opt_doc(cx.body, "target"), "name")).unwrap_or("")].join(" "),
         "manageAlerts" | "addShard" | "removeShard" | "addShardToZone" | "removeShardFromZone" | "updateZoneKeyRange" | "shardCollection" | "reshardCollection" | "movePrimary" | "moveChunk" | "split"
         | "configureCollectionBalancing" => arg.into(),
         "restoreBackup" => {
@@ -190,7 +192,7 @@ pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
     }
     let always = ALWAYS.contains(&cx.name);
     // these only look, or send a message to try
-    if cx.name == "manageAlerts" && matches!(cx.arg.as_str(), Some("get" | "test")) {
+    if matches!(cx.name, "manageAlerts" | "manageFileEvents" | "manageFileTargets") && matches!(cx.arg.as_str(), Some("get" | "list" | "test")) {
         return;
     }
     if !(always || cx.sess.person && cx.writes()) {

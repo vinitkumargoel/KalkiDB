@@ -6,6 +6,7 @@ use super::NEWS;
 use super::keeper::{delete, find, goes_on, lane, too_old};
 use super::post::{self, Fate, Line, REFUSED};
 use super::settings::{self, Address};
+use super::targets::{self, Is, Link, Sent, Trouble};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::report::say;
@@ -38,7 +39,7 @@ pub(super) struct Lane {
     pub(super) due: Instant,
     /// How often it has failed in a row.
     tries: u32,
-    failing: Option<(i64, &'static str)>,
+    failing: Option<(i64, String)>,
     told: Option<i64>,
     seen: Instant,
     /// Its settings were changed while a sender was at work.
@@ -48,6 +49,8 @@ pub(super) struct Lane {
 #[derive(Default)]
 struct Sending {
     line: Option<Line>,
+    /// The same to a target.
+    link: Option<Link>,
     /// Files with a refused message: how often, and when it is tried again.
     hurt: HashMap<String, (u32, Instant)>,
     /// Up to this message each goes alone, as they were refused together.
@@ -58,7 +61,7 @@ struct Sending {
 pub(super) struct About {
     pub(super) waiting: i64,
     pub(super) told: Option<i64>,
-    pub(super) failing: Option<(i64, &'static str)>,
+    pub(super) failing: Option<(i64, String)>,
 }
 impl Default for Lane {
     fn default() -> Lane {
@@ -86,8 +89,12 @@ impl Lane {
     pub(super) fn is_over(&self) -> bool {
         self.waiting == 0 && !self.running && self.seen.elapsed() > Duration::from_secs(7 * 86_400)
     }
+    /// Nobody holds a place at a database for long that isn't used.
+    pub(super) fn rest(&mut self) {
+        self.sending.link.take_if(|l| l.is_idle());
+    }
     pub(super) fn about(&self) -> About {
-        About { waiting: self.waiting, told: self.told, failing: self.failing }
+        About { waiting: self.waiting, told: self.told, failing: self.failing.clone() }
     }
 }
 /// The pause after so many failures.
@@ -115,7 +122,7 @@ enum Next {
     /// It is no failure: it is switched off, say, or a file waits.
     Later(Duration),
     /// It has failed, for this reason and at this address.
-    Failed(&'static str, String),
+    Failed(String, String),
 }
 struct Left {
     to: String,
@@ -142,7 +149,7 @@ impl Drop for Left {
                     if l.tries == 1 && l.failing.is_none() {
                         news = Some(format!("{at} can't be told of files: {why} It is tried again for a day"));
                     }
-                    l.failing = Some((l.failing.map_or(now_ms(), |f| f.0), why));
+                    l.failing = Some((l.failing.as_ref().map_or(now_ms(), |f| f.0), why.clone()));
                 }
             }
         });
@@ -182,6 +189,10 @@ impl Sender {
             lane(&self.to, |l| l.fewer(before));
             return Ok(Some(Next::Now));
         };
+        if let Some(name) = targets::of_lane(&self.to) {
+            let name = name.to_string();
+            return self.step_target(s, &name, &first);
+        }
         let bucket = opt_str(&first, "b").unwrap_or("").to_string();
         let b = self.files.bucket(&bucket)?;
         let Some(a) = b.and_then(|b| settings::addresses(&b).into_iter().find(|a| a.id == self.to)) else {
@@ -191,58 +202,112 @@ impl Sender {
             return Ok(None);
         };
         if get(&first, b"at").is_some_and(|t| t.millis() < too_old()) {
-            self.drop_old(&a)?;
+            self.drop_old(&host(&a.url))?;
             return Ok(None);
         }
         if !a.on {
             return Ok(Some(Next::Later(Duration::from_secs(60))));
         }
-        let some = match self.pick(s)? {
+        let some = match self.pick(s, TOGETHER)? {
             Ok(some) => some,
             Err(due) => return Ok(Some(Next::Later(due.saturating_duration_since(Instant::now())))),
         };
-        let Some(secret) = a.secret(&self.srv) else { return Ok(Some(Next::Failed("What its messages are signed with is lost. Renew its secret.", host(&a.url)))) };
+        let Some(secret) = a.secret(&self.srv) else { return Ok(Some(Next::Failed("What its messages are signed with is lost. Renew its secret.".into(), host(&a.url)))) };
         let fate = post::post(&a.url, &secret, &id_of(&some[0]).to_string(), &body(&some), settings::allowed(), &mut s.line);
-        self.after(s, &a, &some, fate)
+        self.after(s, &host(&a.url), &some, Sent::of(fate, some.len()))
     }
-    fn after(&mut self, s: &mut Sending, a: &Address, some: &[Vec<u8>], fate: Fate) -> Res<Option<Next>> {
-        let key = opt_str(&some[0], "k").unwrap_or("");
-        match fate {
-            Fate::Taken => {
-                let ids = V::array(some.iter().map(|d| V::i64(id_of(d))));
-                let n = delete(&mut self.files, &doc(|o| o.doc("_id", &doc(|o| o.raw(ARRAY, b"$in", &ids.b)))))?;
-                s.hurt.remove(key);
-                let back = lane(&self.to, |l| {
-                    l.fewer(n);
-                    (l.tries, l.told) = (0, Some(now_ms()));
-                    s.hurt.is_empty() && l.failing.take().is_some()
-                });
-                if back {
-                    say('I', "STORAGE", &format!("{} can be told of files again", host(&a.url)));
-                }
-                Ok(None)
+    /// The same for a target.
+    fn step_target(&mut self, s: &mut Sending, name: &str, first: &[u8]) -> Res<Option<Next>> {
+        let Some(t) = targets::find(&self.srv, name)? else {
+            let n = delete(&mut self.files, &doc(|o| o.str("t", &self.to)))?;
+            lane(&self.to, |l| l.fewer(n));
+            say('W', "STORAGE", &format!("there is no target {name} any more, so {n} messages for it are dropped"));
+            return Ok(None);
+        };
+        if get(first, b"at").is_some_and(|t| t.millis() < too_old()) {
+            self.drop_old(&t.shown())?;
+            return Ok(None);
+        }
+        if !t.on {
+            return Ok(Some(Next::Later(Duration::from_secs(60))));
+        }
+        let some = match self.pick(s, if t.signs() { TOGETHER } else { PAGE })? {
+            Ok(some) => some,
+            Err(due) => return Ok(Some(Next::Later(due.saturating_duration_since(Instant::now())))),
+        };
+        let sent = if t.signs() {
+            Sent::of(post::post(t.get("url"), &t.secret, &id_of(&some[0]).to_string(), &body(&some), settings::allowed(), &mut s.line), some.len())
+        } else {
+            let mirrors = t.mirrors();
+            let notes = some.iter().map(|d| self.note(d, mirrors)).collect::<Res<Vec<_>>>()?;
+            targets::send(&t, &notes, settings::allowed(), &mut s.link)
+        };
+        self.after(s, &t.shown(), &some, sent)
+    }
+    /// `mirrors`: the target keeps what is there now.
+    fn note(&mut self, d: &[u8], mirrors: bool) -> Res<targets::Note> {
+        let text = |k| opt_str(d, k).unwrap_or("");
+        let is = if get(d, b"stored").is_some() {
+            Is::There
+        // (a version that is gone for good says nothing of the file itself)
+        } else if mirrors && opt_str(d, "v").is_some() && self.files.card(text("b"), text("k"))?.is_some() {
+            Is::Same
+        } else {
+            Is::Gone
+        };
+        let mut json = b"{\"EventName\":".to_vec();
+        quote(format!("s3:{}", text("what")).as_bytes(), &mut json);
+        json.extend_from_slice(b",\"Key\":");
+        let file = file_of(d);
+        quote(file.as_bytes(), &mut json);
+        json.push(b',');
+        json.extend_from_slice(&body(&[d.to_vec()])[1..]);
+        Ok(targets::Note { file, is, order: order(d), at: get(d, b"at").map_or(0, |t| t.millis()), json })
+    }
+    /// `who`: what the log calls the place.
+    fn after(&mut self, s: &mut Sending, who: &str, some: &[Vec<u8>], sent: Sent) -> Res<Option<Next>> {
+        let taken: Vec<_> = some.iter().zip(&sent.taken).filter(|t| *t.1).map(|t| t.0).collect();
+        if !taken.is_empty() {
+            let ids = V::array(taken.iter().map(|d| V::i64(id_of(d))));
+            let n = delete(&mut self.files, &doc(|o| o.doc("_id", &doc(|o| o.raw(ARRAY, b"$in", &ids.b)))))?;
+            taken.iter().for_each(|d| _ = s.hurt.remove(&file_of(d)));
+            let back = lane(&self.to, |l| {
+                l.fewer(n);
+                (l.tries, l.told) = (0, Some(now_ms()));
+                s.hurt.is_empty() && sent.trouble.is_none() && l.failing.take().is_some()
+            });
+            if back {
+                say('I', "STORAGE", &format!("{who} can be told of files again"));
             }
-            Fate::Refused if some.len() > 1 => {
+        }
+        match sent.trouble {
+            None => Ok(None),
+            Some(Trouble::Refused(_)) if some.len() > 1 => {
                 s.alone = id_of(&some[some.len() - 1]);
                 Ok(None)
             }
-            Fate::Refused => {
-                let tries = s.hurt.get(key).map_or(1, |h| h.0 + 1);
-                s.hurt.insert(key.into(), (tries, Instant::now() + pause(tries)));
+            Some(Trouble::Refused(why)) => {
+                let file = file_of(&some[0]);
+                let tries = s.hurt.get(&file).map_or(1, |h| h.0 + 1);
+                s.hurt.insert(file, (tries, Instant::now() + pause(tries)));
                 if s.hurt.len() >= REFUSALS {
-                    return Ok(Some(Next::Failed(REFUSED, host(&a.url))));
+                    return Ok(Some(Next::Failed(why, who.into())));
                 }
-                let first = lane(&self.to, |l| l.failing.replace(l.failing.unwrap_or((now_ms(), REFUSED))).is_none());
+                let first = lane(&self.to, |l| {
+                    let first = l.failing.is_none();
+                    l.failing.get_or_insert((now_ms(), why));
+                    first
+                });
                 if first {
-                    say('W', "STORAGE", &format!("{} refuses to be told of a file in the bucket {}. It is tried again for a day", host(&a.url), opt_str(&some[0], "b").unwrap_or("")));
+                    say('W', "STORAGE", &format!("{who} refuses to be told of a file in the bucket {}. It is tried again for a day", opt_str(&some[0], "b").unwrap_or("")));
                 }
                 Ok(None)
             }
-            Fate::Down(why) => Ok(Some(Next::Failed(why, host(&a.url)))),
+            Some(Trouble::Down(why)) => Ok(Some(Next::Failed(why, who.into()))),
         }
     }
     /// The next messages that may go, all of which fit into one request. Otherwise when the next one may.
-    fn pick(&mut self, s: &mut Sending) -> Res<Result<Vec<Vec<u8>>, Instant>> {
+    fn pick(&mut self, s: &mut Sending, most: usize) -> Res<Result<Vec<Vec<u8>>, Instant>> {
         let now = Instant::now();
         let (mut some, mut waits, mut after, mut next) = (vec![], HashSet::new(), i64::MIN, None::<Instant>);
         loop {
@@ -250,7 +315,7 @@ impl Sender {
             let Some(last) = page.last() else { break };
             after = id_of(last);
             for d in page {
-                let key = opt_str(&d, "k").unwrap_or("").to_string();
+                let key = file_of(&d);
                 if waits.contains(&key) {
                     continue;
                 }
@@ -267,7 +332,7 @@ impl Sender {
                     return Ok(Ok(some));
                 }
                 some.push(d);
-                if some.len() == TOGETHER {
+                if some.len() == most {
                     return Ok(Ok(some));
                 }
             }
@@ -279,7 +344,7 @@ impl Sender {
         s.hurt.retain(|k, _| waits.contains(k));
         Ok(if some.is_empty() { Err(next.unwrap_or(now)) } else { Ok(some) })
     }
-    fn drop_old(&mut self, a: &Address) -> Res<()> {
+    fn drop_old(&mut self, who: &str) -> Res<()> {
         let old = doc(|o| {
             o.str("t", &self.to);
             o.doc("at", &doc(|o| o.date("$lt", too_old())));
@@ -287,7 +352,7 @@ impl Sender {
         let n = delete(&mut self.files, &old)?;
         lane(&self.to, |l| l.fewer(n));
         if n > 0 {
-            say('W', "STORAGE", &format!("{} was not told of {n} changes of files: it could not be done for a day, and they are dropped", host(&a.url)));
+            say('W', "STORAGE", &format!("{who} was not told of {n} changes of files: it could not be done for a day, and they are dropped"));
         }
         Ok(())
     }
@@ -301,6 +366,10 @@ fn of(o: &mut Vec<u8>, to: &str, after: i64) {
 fn id_of(d: &[u8]) -> i64 {
     opt_int(d, "_id", 0)
 }
+/// The bucket and the key of its file.
+fn file_of(d: &[u8]) -> String {
+    format!("{}/{}", opt_str(d, "b").unwrap_or(""), opt_str(d, "k").unwrap_or(""))
+}
 /// What the log may have of an address: what follows the name can be a secret.
 fn host(url: &str) -> String {
     let end = url.find("://").map_or(0, |i| i + 3);
@@ -309,11 +378,7 @@ fn host(url: &str) -> String {
 /// Sends a message that tells of nothing, at once, and says whether it was taken.
 pub(super) fn test(srv: &Arc<Server>, bucket: &str, a: &Address, o: &mut Vec<u8>) -> Res<()> {
     let Some(secret) = a.secret(srv) else { return bad("What its messages are signed with is lost. Renew its secret.") };
-    let mut b = br#"{"Service":"Amazon S3","Event":"s3:TestEvent","Time":""#.to_vec();
-    b.extend_from_slice(iso(now_ms(), "Z").unwrap_or_default().as_bytes());
-    b.extend_from_slice(b"\",\"Bucket\":");
-    quote(bucket.as_bytes(), &mut b);
-    b.push(b'}');
+    let b = test_body(bucket);
     let why = match post::post(&a.url, &secret, "test", &b, settings::allowed(), &mut None) {
         Fate::Taken => None,
         Fate::Refused => Some(REFUSED),
@@ -324,6 +389,16 @@ pub(super) fn test(srv: &Arc<Server>, bucket: &str, a: &Address, o: &mut Vec<u8>
         o.str("why", w);
     }
     Ok(())
+}
+
+/// What such a message says.
+pub(super) fn test_body(bucket: &str) -> Vec<u8> {
+    let mut b = br#"{"Service":"Amazon S3","Event":"s3:TestEvent","Time":""#.to_vec();
+    b.extend_from_slice(iso(now_ms(), "Z").unwrap_or_default().as_bytes());
+    b.extend_from_slice(b"\",\"Bucket\":");
+    quote(bucket.as_bytes(), &mut b);
+    b.push(b'}');
+    b
 }
 
 // ---- what a message says ----
@@ -352,6 +427,10 @@ fn body(all: &[Vec<u8>]) -> Vec<u8> {
     o.extend_from_slice(b"]}");
     o
 }
+/// Of two messages of a file, the later one has the greater one as text.
+fn order(d: &[u8]) -> String {
+    format!("{:016X}", id_of(d))
+}
 fn record(d: &[u8], o: &mut Vec<u8>) {
     let text = |k| opt_str(d, k).unwrap_or("");
     let mut put = |before: &str, s: &str| {
@@ -360,7 +439,7 @@ fn record(d: &[u8], o: &mut Vec<u8>) {
     };
     put("{\"eventVersion\":\"2.1\",\"eventSource\":\"aws:s3\",\"awsRegion\":\"us-east-1\",\"eventTime\":", &iso(get(d, b"at").map_or(0, |t| t.millis()), "Z").unwrap_or_default());
     put(",\"eventName\":", text("what"));
-    put(",\"userIdentity\":{\"principalId\":\"kalkidb\"},\"requestParameters\":{},\"responseElements\":{},\"s3\":{\"s3SchemaVersion\":\"1.0\",\"configurationId\":", text("t"));
+    put(",\"userIdentity\":{\"principalId\":\"kalkidb\"},\"requestParameters\":{},\"responseElements\":{},\"s3\":{\"s3SchemaVersion\":\"1.0\",\"configurationId\":", opt_str(d, "r").unwrap_or(text("t")));
     put(",\"bucket\":{\"name\":", text("b"));
     put(",\"ownerIdentity\":{\"principalId\":\"kalkidb\"},\"arn\":", &format!("arn:aws:s3:::{}", text("b")));
     put("},\"object\":{\"key\":", &escaped(text("k")));
@@ -370,8 +449,7 @@ fn record(d: &[u8], o: &mut Vec<u8>) {
     if let Some(v) = opt_str(d, "v") {
         put(",\"versionId\":", v);
     }
-    // of two messages of a file, the later one has the greater one as text
-    put(",\"sequencer\":", &format!("{:016X}", id_of(d)));
+    put(",\"sequencer\":", &order(d));
     o.extend_from_slice(b"}}}");
 }
 

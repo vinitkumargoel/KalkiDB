@@ -40,7 +40,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketPolicy` `PutBucketPolicy` `DeleteBucketPolicy` `GetBucketPolicyStatus` | **Partly.** Set a bucket policy. A policy can let everyone read files (`s3:GetObject`) or list them (`s3:ListBucket`). `Deny`, conditions, named users and other actions are refused. |
 | `GetBucketWebsite` `PutBucketWebsite` `DeleteBucketWebsite` | **Partly.** Host a website. Index and error page. Redirects and routing rules are refused. |
 | `GetBucketAcl` `PutBucketAcl` `GetObjectAcl` `PutObjectAcl` | **Partly.** Set access lists (ACL). Only `private` and what means the same here. Use access keys, or a policy for public files. |
-| `GetBucketNotification` `PutBucketNotification` `GetBucketNotificationConfiguration` `PutBucketNotificationConfiguration` | **Partly.** Be told of new files. Amazon's queues, topics and functions are refused. [Events to a web address](file-buckets.md#tell-a-program-of-new-files) take their place, set with a command or in the dashboard. |
+| `GetBucketNotification` `PutBucketNotification` `GetBucketNotificationConfiguration` `PutBucketNotificationConfiguration` | **Partly.** Be told of new files, with [targets of the server](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq): Kafka, Redis, PostgreSQL, RabbitMQ and web addresses. Amazon's own queues, topics and functions are refused. |
 
 ## Signing, links and checksums
 

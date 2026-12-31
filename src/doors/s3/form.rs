@@ -12,6 +12,7 @@ use super::sign::{self, Payload, Signed, escape};
 use super::xml::{all, malformed, put as element, text};
 use super::{Call, Query, host, objects, plain};
 use crate::base::clock::now_ms;
+use crate::doors::files::events;
 use crate::doors::web_server::{Answer, Method, Request, Visit};
 use parts::{Parts, one_file};
 use policy::Fields;
@@ -139,7 +140,9 @@ fn tags(xml: &str) -> Result<String, No> {
 }
 /// Stores the file, and answers in the way that the form asks for.
 pub fn store(c: &mut Call) -> Result<Answer, No> {
+    let how = events::made_by(events::POST);
     let mut a = objects::put(c)?;
+    drop(how);
     let etag = a.more.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap_or("").to_string();
     let field = |name| c.r.header(name);
     if let Some(to) = field("success_action_redirect").or(field("redirect")).and_then(|u| forward(u, &c.bucket, &c.key, &etag)) {

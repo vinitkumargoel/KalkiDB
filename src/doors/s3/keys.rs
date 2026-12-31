@@ -53,8 +53,8 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(cat: &Catalog, u: &User) -> Option<S3Key> {
-        // (three of them are no keys: they keep what events are signed with, the settings of alerts, and policies and groups)
-        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, alerts::KEEPER, people::KEEPER].contains(&&u.name[..]))?;
+        // (some of them are no keys: they keep what events are signed with and where they go, the settings of alerts, and policies and groups)
+        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER].contains(&&u.name[..]))?;
         let key = Key::of(&KIND, u, d)?;
         let (places, policies, groups) = (places(d).unwrap_or_default(), people::words(d, "policies"), people::words(d, "groups"));
         let rights = people::rights(cat, &key.id, &places, &policies, &groups);
