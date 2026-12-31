@@ -154,7 +154,7 @@ fn until(xml: &str) -> Result<Option<(Mode, i64)>, No> {
     }
 }
 /// A time as programs write it: with Z at the end, or with how far their clock is from it, as boto3 and others do.
-fn time(t: &str) -> Option<i64> {
+pub fn time(t: &str) -> Option<i64> {
     if t.ends_with('Z') {
         return dates::from_iso(t);
     }

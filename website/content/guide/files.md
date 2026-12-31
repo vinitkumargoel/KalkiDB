@@ -141,6 +141,17 @@ rclone ls kalkidb:photos
 
 This also moves files from another S3: give rclone both, and `rclone sync old:photos kalkidb:photos`. `sync` deletes from the target what the source doesn't have.
 
+## Use SFTP, FileZilla and scp
+
+Start the server with `--sftp 33017` as well, and programs for SFTP reach the same buckets with the same keys. The id is the user name, and the secret the password:
+
+```bash
+sftp -P 33017 KEY_ID@localhost
+scp -P 33017 photo.jpg KEY_ID@localhost:/photos/
+```
+
+In FileZilla or WinSCP, choose the protocol SFTP and fill in the host, the port, the id and the secret. The folders on top are your buckets. A key can do no more here than over S3, and there is no shell. A file appears once it has arrived as a whole.
+
 ## Share a file with a presigned link
 
 A presigned link lets whoever has it get or store one file, without an access key, until it ends. Your server makes it, with the `s3` client from above:
@@ -219,7 +230,7 @@ db.adminCommand({ filesStatus: 1 })
 
 ## What works with S3's protocol, and what doesn't
 
-Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
+Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites, events and copies on other servers.
 
 **Not there:** access lists beyond `private`, replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 

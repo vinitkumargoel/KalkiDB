@@ -7,9 +7,15 @@ pub mod files;
 pub mod http;
 mod keys;
 mod limits;
+#[cfg(not(feature = "embed"))]
+pub mod metrics;
+#[cfg(not(feature = "embed"))]
+mod passwords;
 pub mod proxies;
 pub mod run;
 pub mod s3;
+#[cfg(not(feature = "embed"))]
+pub mod sftp;
 pub mod web_server;
 
 use crate::commands::table::{ADMIN, Command, Need, QUIET, SECRET, row};
@@ -29,6 +35,7 @@ pub const COMMANDS: &[Command] = &[
     row("temporaryS3Keys", s3::temporary, Need::Signed).pooled().with(ADMIN),
     row("manageS3Access", s3::access, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
+    row("manageBucketCopies", files::copies::command, Need::Signed).pooled().with(ADMIN | SECRET),
     row("manageFileFunctions", files::functions::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileTargets", files::events::targets::command, Need::Signed).pooled().with(ADMIN | SECRET),
     row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN | SECRET),

@@ -34,8 +34,14 @@ const NO_NAME: &str = "Its name can't be resolved.";
 pub(super) const AWAY: &str = "It can't be reached, or doesn't answer in time.";
 pub(super) const NO_TLS: &str = "No encrypted connection comes about: its certificate may not hold.";
 
+const OPTION: &str = "--fileEventsTo and the addresses that may be told";
+
 /// Checks an address that someone wants to have told. An error says what is wrong with it.
 pub(in crate::doors::files) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
+    check_for(url, allowed, OPTION)
+}
+/// The same for something else than messages. `option`: what allows other addresses.
+pub(in crate::doors::files) fn check_for(url: &str, allowed: &Proxies, option: &str) -> Result<(), String> {
     if url.len() > LONGEST || !url.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(format!("An address has at most {LONGEST} letters, digits and signs of ASCII. Others are written as %XX."));
     }
@@ -48,13 +54,16 @@ pub(in crate::doors::files) fn check(url: &str, allowed: &Proxies) -> Result<(),
     if !fits || host.port == 0 || path.contains('#') {
         return Err("An address looks like https://example.com/path. A name and a password have no place in it.".into());
     }
-    check_name(&host.name, allowed)
+    check_name_for(&host.name, allowed, option)
 }
 /// An error if this is the name of a machine that may not be told. (Names are looked at when they are used: what they lead to can change.)
 pub(super) fn check_name(name: &str, allowed: &Proxies) -> Result<(), String> {
+    check_name_for(name, allowed, OPTION)
+}
+fn check_name_for(name: &str, allowed: &Proxies, option: &str) -> Result<(), String> {
     let ip = name.trim_matches(['[', ']']).parse::<IpAddr>().ok().or_else(|| name.eq_ignore_ascii_case("localhost").then_some(Ipv4Addr::LOCALHOST.into()));
     if ip.is_some_and(|ip| !may(ip, allowed)) {
-        return Err("This address leads to the server's own machine or into a private network. To allow that, start the server with --fileEventsTo and the addresses that may be told.".into());
+        return Err(format!("This address leads to the server's own machine or into a private network. To allow that, start the server with {option}."));
     }
     Ok(())
 }
@@ -168,15 +177,19 @@ pub(in crate::doors::files) struct Line {
     /// Our end of it.
     here: Option<IpAddr>,
 }
+/// The addresses that a name leads to now and that may be used. None: it leads to none at all.
+pub(in crate::doors::files) fn resolve(name: &str, port: u16, allowed: &Proxies) -> Option<Vec<SocketAddr>> {
+    let all: Vec<SocketAddr> = (name.trim_matches(['[', ']']), port).to_socket_addrs().ok()?.collect();
+    (!all.is_empty()).then(|| all.into_iter().filter(|a| may(a.ip(), allowed)).collect())
+}
 /// Connects to the first address behind this name that may be told and answers.
 pub(super) fn open(name: &str, port: u16, allowed: &Proxies) -> Result<Timed, &'static str> {
-    let all: Vec<SocketAddr> = (name.trim_matches(['[', ']']), port).to_socket_addrs().map_err(|_| NO_NAME)?.collect();
-    let open: Vec<_> = all.iter().filter(|a| may(a.ip(), allowed)).collect();
+    let open = resolve(name, port, allowed).ok_or(NO_NAME)?;
     if open.is_empty() {
-        return Err(if all.is_empty() { NO_NAME } else { FORBIDDEN });
+        return Err(FORBIDDEN);
     }
     let from = Instant::now();
-    for a in open {
+    for a in &open {
         let left = PATIENCE.saturating_sub(from.elapsed()) / 2;
         if left.is_zero() {
             break;

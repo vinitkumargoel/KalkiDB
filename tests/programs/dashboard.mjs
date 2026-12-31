@@ -1254,11 +1254,21 @@ const tests = {
     await ended(p);
   },
   async "Connect has every way in, makes a key, and sees its first request"() {
-    const http = await freePort(), mcp = await freePort(), s3 = await freePort();
-    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`), p = await begin(server);
+    const http = await freePort(), mcp = await freePort(), s3 = await freePort(), sftp = await freePort(), numbers = await freePort();
+    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`, "--sftp", `127.0.0.1:${sftp}`, "--metrics", `127.0.0.1:${numbers}`), p = await begin(server);
     await p.run(`{ insert: "orders", documents: [{ _id: 1 }] }`, "shop");
     await p.click(".top [data-act=connect]");
-    for (const way of ["agents", "files", "shell", "db", "http"]) {
+    await p.click("dialog [data-act=connway][data-arg=metrics]");   // (nobody counts who reads the numbers, so nothing waits for it)
+    await p.waitForSelector(`dialog .connsteps:has-text('targets: ["localhost:${numbers}"]')`);
+    await p.click("dialog [data-act=connlang][data-arg=health]");
+    await p.waitForSelector(`dialog .connsteps:has-text('http://localhost:${numbers}/health/live')`);
+    same(await p.locator("dialog .connwatch").isVisible(), false);
+    await p.click("dialog [data-act=connway][data-arg=sftp]");
+    await p.waitForSelector(`dialog .connsteps:has-text('sftp -P ${sftp} KEY_ID@localhost')`);
+    await p.click("dialog [data-act=connlang][data-arg=apps]");
+    await p.waitForSelector("dialog .connsteps:has-text('FileZilla')");
+    await p.click("dialog [data-act=connlang][data-arg=rclone]");
+    for (const way of ["agents", "files", "sftp", "shell", "db", "http"]) {
       await p.click(`dialog [data-act=connway][data-arg=${way}]`);
       await p.waitForSelector(`dialog [data-arg=${way}][aria-current=true]`);
       await p.waitForSelector("dialog .connsteps .code");
@@ -3044,6 +3054,66 @@ const tests = {
     await ended(p);
   },
 
+  async "live copies of a bucket on another server"() {
+    const ports = [await freePort(), await freePort()], here = await serve("--auth", "--s3", `127.0.0.1:${ports[0]}`, "--bucketCopiesTo", "127.0.0.1"), there = await serve("--auth", "--s3", `127.0.0.1:${ports[1]}`);
+    const keyOf = async (p, access) => p.evaluate(async access => { const r = await askS3Keys("create", { label: "Copies", access }); return [r.id, r.secret] }, access);
+    const q = await begin(there, "overview");
+    await q.evaluate(() => askFiles("make", { bucket: "photos-copy" }));
+    const far = await keyOf(q, [{ bucket: "photos-copy", level: "write" }]), looks = await keyOf(q, [{ bucket: "photos-copy", level: "read" }]);
+    const p = await begin(here, "overview");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    const near = await keyOf(p, [{ bucket: null, level: "manage" }]);
+    const store = async (name, text = "x") => same((await s3(ports[0], near, "PUT", `/photos/${name}`, "", text)).status, 200);
+    const gets = async name => (await s3(ports[1], far, "GET", `/photos-copy/${name}`)).status;
+    const row = text => p.waitForSelector(`#bcrows .bs-rule:has-text("${text}")`), wrong = t => p.waitForSelector(`dialog .err:has-text(${JSON.stringify(t)})`), press = () => p.click("dialog .end button:last-child");
+    for (let i = 0; i < 12; i++) await store(`2026/${i}.jpg`);
+    await settingsTab(p);
+    await p.waitForSelector("text=No copies on other servers");
+    p.refused = true;
+    await p.click("[data-act=bcnew]");
+    await p.fill("dialog [name=url]", `http://127.0.0.1:${ports[1]}`); await p.fill("dialog [name=to]", "nowhere"); await p.fill("dialog [name=accessKey]", far[0]); await p.fill("dialog [name=secretKey]", far[1]);
+    await press(); await p.waitForSelector("dialog .err:not([hidden])");
+    await p.fill("dialog [name=to]", "photos-copy"); await p.fill("dialog [name=secretKey]", "wrong"); await press(); await wrong("secret");
+    await p.fill("dialog [name=url]", "http://10.1.2.3"); await press(); await wrong("--bucketCopiesTo");
+    await p.fill("dialog [name=url]", `http://127.0.0.1:${ports[1]}`); await p.fill("dialog [name=secretKey]", far[1]);
+    await p.shot("copies-new"); await press(); await p.toast("Copying has started");
+    await row("Up to date");
+    same([await gets("2026/3.jpg"), await gets("2026/11.jpg")], [200, 200]);
+    same((await p.content()).includes(far[1]), false);
+    // what is deleted stays there, unless that is wanted
+    await p.click("#bcrows [data-act=bccopy]"); await p.waitForSelector("#bcside [name=on]:checked");
+    same(await s3(ports[0], near, "DELETE", "/photos/2026/1.jpg").then(r => r.status), 204);
+    await p.click("#bcside [name=deletes]"); await p.toast("deleted there too");
+    same(await s3(ports[0], near, "DELETE", "/photos/2026/2.jpg").then(r => r.status), 204);
+    await until(p, () => BC.all[0].waiting == 0 && BC.all[0].deleted == 1);
+    same([await gets("2026/1.jpg"), await gets("2026/2.jpg")], [200, 404]);
+    await p.click("#side >> text=Test"); await p.toast("The other server is reached");
+    await p.click("#side >> text=Compare now"); await p.toast("Comparing all files");
+    // a pause, and all that came meanwhile
+    await p.click("#bcside [name=on]"); await p.toast("Copying is paused"); await row("Paused");
+    await store("late.jpg"); await row("1 file waiting"); same(await gets("late.jpg"), 404);
+    await p.click("#bcside [name=on]"); await p.toast("Copying goes on"); await row("Up to date"); same(await gets("late.jpg"), 200);
+    await p.shot("copies-side");
+    // a key that may only read: the file and the reason are named, and the page says so on top
+    await p.click("#side >> text=Change"); await p.fill("dialog [name=accessKey]", looks[0]); await press(); await wrong("needs its secret"); await p.fill("dialog [name=secretKey]", looks[1]); await press(); await p.toast("Saved");
+    await store("<img src=x>.jpg".replace(/[<> =]/g, c => encodeURIComponent(c))); await row("1 file refused");
+    await p.waitForSelector("#bcside .bc-files:has-text('AccessDenied')"); same(await p.locator("main img[src=x], #side img[src=x]").count(), 0);
+    await p.click("#side >> text=Change"); await p.fill("dialog [name=accessKey]", far[0]); await p.fill("dialog [name=secretKey]", far[1]); await press(); await p.toast("Saved"); await row("Up to date");
+    // the other side is gone
+    await new Promise(r => { there.process.once("exit", r); there.process.kill("SIGKILL") }); await store("while-away.jpg"); await row("Not reached"); await p.waitForSelector("#bcside .say:has-text('tried again by itself')");
+    await p.shot("copies-away");
+    await p.click("#side [data-act=close]"); await p.waitForSelector(".bs-nav [data-arg='Live copies'] .bad"); await p.evaluate(() => ACT.jump("Live copies")); await p.shot("copies-list");
+    await p.setViewportSize({ width: 390, height: 860 }); await p.emulateMedia({ colorScheme: "dark" }); await wait(200); await p.evaluate(() => ACT.jump("Live copies")); same(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); await p.shot("copies-phone");
+    await p.click("#bcrows [data-act=bccopy]"); await p.waitForSelector("#bcside"); await wait(300); await p.shot("copies-phone-side");
+    await p.setViewportSize({ width: 1360, height: 860 }); await p.emulateMedia({ colorScheme: "light" });
+    // rules that a program has set are shown, and not changed here
+    const xml = (id, n, prefix, more) => `<Rule><ID>${id}</ID><Priority>${n}</Priority><Status>Enabled</Status><Filter><Prefix>${prefix}</Prefix></Filter><DeleteMarkerReplication><Status>${more}</Status></DeleteMarkerReplication><Destination><Bucket>arn:aws:s3:::photos-copy</Bucket></Destination></Rule>`;
+    same((await s3(ports[0], near, "PUT", "/photos", "replication=", `<ReplicationConfiguration><Role>x</Role>${xml("one", 1, "a/", "Enabled")}${xml("two", 2, "b/", "Disabled")}</ReplicationConfiguration>`)).status, 200);
+    await row("By 2 rules"); await p.click("#bcrows [data-act=bccopy]"); await p.waitForSelector("#bcside tr:has-text('two'):has-text('Not copied')"); same(await p.locator("#bcside [name=deletes]").count(), 0);
+    await p.click("#side >> text=Delete"); await press(); await p.toast("The copy is deleted here"); await p.waitForSelector("text=No copies on other servers");
+    await p.screen("changes"); await p.waitForSelector("text=Changed the copies of a bucket");
+    q.wrong = []; await ended(q); await ended(p);
+  },
   async "temporary keys for files"() {
     const at = await freePort(), server = await serve("--auth", "--s3", String(at)), p = await begin(server, "buckets/keys");
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));

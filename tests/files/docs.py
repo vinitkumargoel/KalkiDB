@@ -451,6 +451,34 @@ def with_events(text, s):
     """See `events`."""
 
 
+@check("js", 'manageBucketCopies: "create"')
+def copies(text, s):
+    """All blocks about copies: to a second server here, in place of the one of the text."""
+    fresh(s, "x")
+    with Server() as far:
+        far.s3.create_bucket(Bucket="photos-copy")
+        for was, now in [("https://files.eu.example.com", f"http://127.0.0.1:{far.s3_port}"), ("KALKI…", far.key), ('"…"', f'"{far.secret}"')]:
+            assert was in text, was
+            text = text.replace(was, now)
+        id = re.search(r"\bid: '([^']+)'", shell(text, s))[1]
+        s.s3.put_object(Bucket="photos", Key="cat.jpg", Body=CAT)
+        until(lambda: s.s3.head_object(Bucket="photos", Key="cat.jpg")["ReplicationStatus"] == "COMPLETED", 20, "the copy")
+        assert far.s3.get_object(Bucket="photos-copy", Key="cat.jpg")["Body"].read() == CAT
+        s.s3.put_bucket_replication(Bucket="photos", ReplicationConfiguration={"Role": "", "Rules": [{"Status": "Enabled", "Prefix": "", "Destination": {"Bucket": "arn:aws:s3:::photos-copy"}}]})
+        lines = next(t for lang, t in BLOCKS if 'manageBucketCopies: "list"' in t).replace("4f0c…", id).splitlines()
+        for line, said in [(lines[0], "waiting: "), (lines[1], "reached: true")]:
+            out = shell(line, s)
+            assert said in out, out
+        for line in lines[2:]:
+            shell(line, s)
+        assert not s.db.admin.command("manageBucketCopies", "list", bucket="photos")["copies"]
+
+
+@check("js", 'manageBucketCopies: "list"')
+def with_copies(text, s):
+    """See `copies`."""
+
+
 @check("python", "client.kalkidb_files.objects.watch(")
 def watch(text, s):
     with Server("--replSet", "one", inside=True) as r:
@@ -518,7 +546,7 @@ def main():
     os.chdir(work)
     without = {None: False, "aws": not shutil.which("aws"), "npm": not kit()}
     seen = {}
-    with Server("--fileEventsTo", "127.0.0.1", "--backupTo", f"{work}/backup") as s:
+    with Server("--fileEventsTo", "127.0.0.1", "--bucketCopiesTo", "127.0.0.1", "--backupTo", f"{work}/backup") as s:
         for lang, text in BLOCKS:
             its = [c for c in CHECKS if c[0] == lang and c[1] in text]
             assert len(its) == 1, f"{len(its)} checks for this {lang} in docs/files.md:\n{text}"
@@ -534,7 +562,7 @@ def main():
             assert "undefined" not in out and "ok: 0" not in out, f"{text}: {out}"
             print("ok ", text, flush=True)
         known = subprocess.run([EXE, "--help"], capture_output=True, text=True).stdout
-        for option in sorted(set(re.findall(r"--(?:s3|file|backup|repair|comp|repl|key|tls)[A-Z]\w*", TEXT))):
+        for option in sorted(set(re.findall(r"--(?:s3|file|bucket|backup|repair|comp|repl|key|tls)[A-Z]\w*", TEXT))):
             assert re.search(rf"^ *{option}\b", known, re.M), f"{option} is not in --help"
     gone = [w for _, w, _, _ in CHECKS if w not in seen]
     assert not gone, f"no longer in docs/files.md: {gone}"

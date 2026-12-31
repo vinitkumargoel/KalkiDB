@@ -18,7 +18,8 @@ These have no counterpart in a MongoDB server.
 | AI agents, with approvals and hidden fields | `--mcp` | [AI agents](ai-agents.md) |
 | HTTP API with a key for each program | `--http` | [HTTP API](http-api.md) |
 | File storage with S3's protocol | `--s3` | [Files](files.md) |
-| Versions, rules, tags, websites and events for files | settings of a bucket | [Bucket settings](file-buckets.md) |
+| The same files over SFTP | `--sftp` | [SFTP](files.md#use-sftp-filezilla-and-scp) |
+| Versions, rules, tags, websites, events and live copies for files | settings of a bucket | [Bucket settings](file-buckets.md) |
 | Backup of every change, to a disk or to S3, encrypted | `--backupTo` | [Backups](backups.md) |
 | Going back to any moment | `kalkidb restore --before` | [Undo a mistake](backups.md#undo-a-mistake) |
 | Copy of the running database | `createBackup` | [A copy by hand](backups.md#a-copy-by-hand) |
@@ -40,7 +41,7 @@ Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026, a
 
 Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Tags · CORS · Public files · Bucket quotas · Access keys for each bucket · Access rights by folder, action and condition, for keys, users and groups
 
-There, but only in part of what Amazon's S3 does: lifecycle rules, bucket policies, static websites, access lists (only `private`) and notifications of events to a web address.
+There, but only in part of what Amazon's S3 does: lifecycle rules, bucket policies, static websites, access lists (only `private`), replication to other servers and notifications of events to a web address.
 
 ## AI agents over MCP
 
@@ -85,6 +86,7 @@ For collections, indexes, the server and replica sets. Run them with `db.runComm
 | `manageS3Keys` | keys for [file storage](files.md) |
 | `manageFileEvents` | [tell a program of new files](file-buckets.md#tell-a-program-of-new-files) |
 | `manageFileTargets` | [send events to Kafka, Redis, PostgreSQL or RabbitMQ](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq) |
+| `manageBucketCopies` | [keep a copy of a bucket on another server](file-buckets.md#keep-a-copy-on-another-server) |
 | `manageFileFunctions` | services that [change files as they are read](files.md) |
 | `filesStatus` | how [file storage](files.md) is doing |
 

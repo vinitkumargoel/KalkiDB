@@ -19,7 +19,7 @@ lowest first. **A module uses its own folder and those above it in this table, n
 | `replication` | [replica sets](replication.md) |
 | `backups` | [backup and restore](backups.md) |
 | `sharding` | router, shards and config servers ([sharded clusters](sharding.md)) |
-| `doors` | the [dashboard](dashboard.md), the [HTTP API](http.md), [agents](mcp.md), and files with S3's protocol (`files`, `s3`) |
+| `doors` | the [dashboard](dashboard.md), the [HTTP API](http.md), [agents](mcp.md), files with S3's protocol (`files`, `s3`) and [over SFTP](sftp.md) (`sftp`), and the numbers for [Prometheus](metrics.md) (`metrics`) |
 | `terminal` | the [shell](shell.md) and the [command line](cli.md), which the library leaves out |
 | `embedded` | the [library](embedded.md) and its interface for C, which the server leaves out |
 | `startup` | options, signals, and how a server starts and ends |

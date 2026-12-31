@@ -117,7 +117,7 @@ fn write(r: &Rule) -> String {
 /// An element has at most so many others in it.
 const MOST_INSIDE: usize = 20;
 
-/// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too.
+/// (Also for replication.rs, whose rules have the same form.) The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too.
 fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     let (mut all, mut left, mut others) = (vec![], xml.trim_start(), 0);
     while !left.is_empty() {
@@ -148,10 +148,10 @@ fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     Ok(all)
 }
 /// The text of an element, with the spaces around it: they can be a part of a prefix or a tag.
-fn text(s: &str) -> Result<String, No> {
+pub(super) fn text(s: &str) -> Result<String, No> {
     unescaped(s).ok_or_else(malformed)
 }
-fn number(name: &str, s: &str) -> Result<Option<i64>, No> {
+pub(super) fn number(name: &str, s: &str) -> Result<Option<i64>, No> {
     let n = text(s)?.trim().parse::<i64>().ok().filter(|n| *n >= 0);
     n.map(Some).ok_or_else(|| no("400 Bad Request", "InvalidArgument", format!("{name} has to be a whole number.")))
 }
@@ -161,7 +161,7 @@ fn once(all: &[(&str, &str)]) -> Result<(), No> {
     if twice { Err(malformed()) } else { Ok(()) }
 }
 /// The elements in this one, each once.
-fn parts(xml: &str) -> Result<Vec<(&str, &str)>, No> {
+pub(super) fn parts(xml: &str) -> Result<Vec<(&str, &str)>, No> {
     let all = inside(xml)?;
     once(&all)?;
     Ok(all)

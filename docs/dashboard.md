@@ -199,7 +199,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Query,** beside a CSV or JSON file, asks it with [SQL](files.md#ask-a-file-with-sql) and shows the first 200 rows. It ends after 20 seconds.
 - **The tab Functions** has the web services that [change files as they are read](files.md#change-a-file-as-it-is-read), for administrators. A link can go through one of them.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, its policy, which websites may use it, versions, rules that
-  delete old files, a limit, tags, webhooks, queues and databases that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
+  delete old files, a limit, tags, webhooks, queues and databases that are told of changes, copies on other servers with how far each is, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
   no rule says otherwise.

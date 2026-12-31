@@ -1,12 +1,13 @@
 """Who may do what, where the features meet: limited keys, temporary keys, locked files, questions to files (S3 Select), functions that change
-files as they are read, events. No feature may be a way around another one. And locks on three members whose primary dies again and again.
-Run: python3 tests/files/gates.py [alone] [members]"""
+files as they are read, events, live copies on another server, SFTP. No feature may be a way around another one. And locks on three members whose primary dies again and again.
+Run: python3 tests/files/gates.py [alone] [copied] [sftp] [members]
+The part sftp needs paramiko, and is left out without it."""
 import datetime, json, os, random, shutil, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 import pymongo, urllib3
 from botocore.exceptions import BotoCoreError, ClientError
 from pymongo.errors import PyMongoError
-PARTS = sys.argv[1:] or ["alone", "members"]
+PARTS = sys.argv[1:] or ["alone", "copied", "sftp", "members"]
 sys.argv = sys.argv[:1]
 from lab import code_of, refused, until
 from locks import FAR, bucket, hold, put, retain, there
@@ -176,6 +177,108 @@ def alone():
         for part in (locks_and_keys, lambda s: ways_to_read(s, f), lambda s: keys_that_end(s, f)):
             part(s)
     print("ok  one server")
+
+
+def copied():
+    """Only a key with that right says that a change is a copy itself, which is then not copied on. And a limited key reaches no settings."""
+    from copies import OPEN, copy_to, settled
+    from copies import there as reads
+    head = {"x-kalkidb-replica": "1"}
+
+    def says(c, *actions):
+        for a in actions:
+            c.meta.events.register(f"before-sign.s3.{a}", lambda request, **_: [request.headers.add_header(k, v) for k, v in head.items()])
+        return c
+    with Server(*OPEN) as a, Server() as b:
+        a.s3.create_bucket(Bucket="near")
+        b.s3.create_bucket(Bucket="far")
+        copy_to(a, b, "near", "far", deletes=True)
+        a.s3.put_object(Bucket="near", Key="in/a", Body=b"1")
+        limited = with_policies(a, some=[statement("s3:PutObject", "s3:DeleteObject", "s3:GetObject", on="near/*")])["some"]
+        acts = ("PutObject", "DeleteObject", "DeleteObjects", "CreateMultipartUpload")
+        for who in (limited, a.new_key([{"bucket": "near", "can": ["upload"]}])):
+            for c in (a.client(*who), client(a, assume(a, who))):
+                c.put_object(Bucket="near", Key="in/b", Body=b"2")
+                c = says(c, *acts)
+                refused(lambda: c.put_object(Bucket="near", Key="in/a", Body=b"9"), "AccessDenied")
+                refused(lambda: c.delete_object(Bucket="near", Key="in/a"), "AccessDenied")
+                refused(lambda: c.create_multipart_upload(Bucket="near", Key="in/a"), "AccessDenied")
+                assert code_of(lambda: c.delete_objects(Bucket="near", Delete={"Objects": [{"Key": "in/a"}]})) == "AccessDenied"
+                refused(lambda: c.get_bucket_replication(Bucket="near"), "AccessDenied")
+                refused(lambda: c.delete_bucket_replication(Bucket="near"), "AccessDenied")
+        # a link and a form are used by someone else, who can't say it either
+        link = a.s3.generate_presigned_url("put_object", Params={"Bucket": "near", "Key": "in/link"})
+        assert WEB.request("PUT", link, body=b"3", headers=head).status == 403
+        assert WEB.request("PUT", link, body=b"3").status == 200
+        form = a.s3.generate_presigned_post("near", "in/form")
+        assert WEB.request("POST", form["url"], fields={**form["fields"], "file": ("a", b"4")}, headers=head).status == 204
+        settled(a, "near")
+        assert [reads(b.s3, "far", f"in/{k}") for k in ("a", "b", "link", "form")] == [b"1", b"2", b"3", b"4"]
+        # the key that copies has it
+        c = says(a.client(*a.new_key([{"bucket": "near", "level": "write"}])), "PutObject")
+        c.put_object(Bucket="near", Key="in/replica", Body=b"5")
+        a.s3.put_object(Bucket="near", Key="in/last", Body=b"6")
+        settled(a, "near")
+        assert reads(b.s3, "far", "in/replica") is None and reads(b.s3, "far", "in/last") == b"6"
+    print("ok  copies on another server")
+
+
+def sftp():
+    """The same policies and locks hold there, what comes that way is copied and locked as over S3."""
+    try:
+        import paramiko  # noqa: F401
+    except ImportError:
+        return print("left out: sftp needs paramiko")
+    from copies import OPEN, copy_to, settled
+    from copies import there as reads
+    import sftp as door
+    no = door.refused
+    a = door.Lab(*OPEN)
+    try:
+        with Server() as b:
+            for s, n in ((a, "near"), (b, "far")):
+                s.s3.create_bucket(Bucket=n, ObjectLockEnabledForBucket=True)
+            copy_to(a, b, "near", "far")
+            full = a.sftp()
+            for k in ("in/a", "secret/a", "in/secret"):
+                door.put(full, f"/near/{k}", b"1")
+            put(a.s3, "near", "in/firm", "COMPLIANCE", body=b"firm")
+            r = with_policies(a, some=[statement("s3:*", on=["near", "near/in/*"]), statement("s3:GetObject", on="near/in/secret", effect="Deny")], far_away=[statement("s3:*", Condition={"IpAddress": {"aws:SourceIp": "10.9.8.7"}})],
+                              adds=[statement("s3:PutObject", on="near/in/*")])
+            some = a.sftp(*r["some"])
+            assert door.get(some, "/near/in/a") == b"1"
+            no(door.get, some, "/near/in/secret")
+            # (what one may not read may also look as if it were not there)
+            for f in (lambda: door.get(some, "/near/secret/a"), lambda: door.put(some, "/near/secret/b", b"2"), lambda: some.remove("/near/secret/a"), lambda: some.posix_rename("/near/secret/a", "/near/in/b"), lambda: some.posix_rename("/near/in/a", "/near/secret/b"),
+                      # (a copy or a new name would show it)
+                      lambda: some.posix_rename("/near/in/secret", "/near/in/b")):
+                try:
+                    f()
+                except (PermissionError, FileNotFoundError):
+                    continue
+                raise AssertionError("it was done")
+            assert [door.get(full, f"/near/{k}") for k in ("in/a", "secret/a", "in/secret")] == [b"1"] * 3
+            far = a.sftp(*r["far_away"])
+            no(door.get, far, "/near/in/a")
+            adds = a.sftp(*r["adds"])
+            door.put(adds, "/near/in/new", b"3")
+            no(door.get, adds, "/near/in/new")
+            no(adds.remove, "/near/in/new")
+            # a policy of the bucket holds for keys that may do everything
+            a.s3.put_bucket_policy(Bucket="near", Policy=json.dumps({"Version": "2012-10-17", "Statement": [{**statement("s3:GetObject", on="near/in/a", effect="Deny"), "Principal": "*"}]}))
+            no(door.get, full, "/near/in/a")
+            a.s3.delete_bucket_policy(Bucket="near")
+            assert door.get(full, "/near/in/a") == b"1"
+            # a locked file is hidden at most, here and at the other server
+            v = next(x["VersionId"] for x in a.s3.list_object_versions(Bucket="near", Prefix="in/firm")["Versions"])
+            door.put(full, "/near/in/firm", b"over")
+            full.remove("/near/in/firm")
+            there(a.s3, "near", "in/firm", v, b"firm")
+            settled(a, "near")
+            assert reads(b.s3, "far", "in/new") == b"3" and reads(b.s3, "far", "in/a") == b"1"
+    finally:
+        a.stop()
+    print("ok  SFTP")
 
 
 def members():

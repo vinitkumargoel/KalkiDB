@@ -13,7 +13,7 @@ use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
 use crate::commands::{cmd::Server, diary, kept, params, recent, state};
-use crate::doors::{self, agents, dashboard, files, http, s3, web_server};
+use crate::doors::{self, agents, dashboard, files, http, metrics, s3, sftp, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
 use crate::replication::{self, repl::Repl};
@@ -298,8 +298,17 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default(), o.s3_domains.take().unwrap_or_default()));
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
+    if let Some(at) = &o.sftp {
+        let first = listen(at).and_then(|l| sftp::open(srv, l));
+        others.sftp = Some(first.unwrap_or_else(|e| quit(format!("--sftp {at}: {e}"))));
+    }
+    if let Some(at) = &o.metrics {
+        let first = listen(at).and_then(|l| metrics::open(srv, l));
+        others.metrics = Some(first.unwrap_or_else(|e| quit(format!("--metrics {at}: {e}"))));
+    }
     files::tend(srv);
     files::events::start(srv, o.events_to.take().unwrap_or_default());
+    files::copies::start(srv, o.copies_to.take().unwrap_or_default());
     crate::doors::watch_alerts(srv);
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
