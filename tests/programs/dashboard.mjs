@@ -3100,7 +3100,7 @@ const tests = {
     await p.waitForSelector("#bcside .bc-files:has-text('AccessDenied')"); same(await p.locator("main img[src=x], #side img[src=x]").count(), 0);
     await p.click("#side >> text=Change"); await p.fill("dialog [name=accessKey]", far[0]); await p.fill("dialog [name=secretKey]", far[1]); await press(); await p.toast("Saved"); await row("Up to date");
     // the other side is gone
-    await new Promise(r => { there.process.once("exit", r); there.process.kill("SIGKILL") }); await store("while-away.jpg"); await row("Not reached"); await p.waitForSelector("#bcside .say:has-text('tried again by itself')");
+    await new Promise(r => { there.process.once("exit", r); there.process.kill("SIGKILL") }); servers.splice(servers.indexOf(there), 1); await store("while-away.jpg"); await row("Not reached"); await p.waitForSelector("#bcside .say:has-text('tried again by itself')");
     await p.shot("copies-away");
     await p.click("#side [data-act=close]"); await p.waitForSelector(".bs-nav [data-arg='Live copies'] .bad"); await p.evaluate(() => ACT.jump("Live copies")); await p.shot("copies-list");
     await p.setViewportSize({ width: 390, height: 860 }); await p.emulateMedia({ colorScheme: "dark" }); await wait(200); await p.evaluate(() => ACT.jump("Live copies")); same(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); await p.shot("copies-phone");
