@@ -102,7 +102,8 @@ impl Drive {
     }
     /// Something could not be written.
     pub(super) fn failed(&self, e: &io::Error) {
-        if sys::is_disk_full(e) || e.kind() == ErrorKind::WouldBlock {
+        // (a file that has to be opened anew says nothing of the drive)
+        if sys::is_disk_full(e) || matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::StaleNetworkFileHandle) {
             return;
         }
         let mut st = self.st();
@@ -115,7 +116,7 @@ impl Drive {
         }
         let now = Instant::now();
         (st.last, st.until, st.why) = (Some(now), now + st.rest, e.to_string());
-        st.how = if e.kind() == ErrorKind::NotFound { How::Gone } else { How::Faulty };
+        st.how = if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotConnected) { How::Gone } else { How::Faulty };
     }
     /// Something could not be read, or is not what was written.
     pub(super) fn misread(&self, e: &io::Error) {
@@ -125,7 +126,7 @@ impl Drive {
                 st.reads = (Instant::now(), 0);
             }
             // (one that gives what is wrong without an error can still be written to, and each part is made anew there)
-            st.reads.1 += (e.kind() != ErrorKind::InvalidData) as u32;
+            st.reads.1 += !matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::StaleNetworkFileHandle) as u32;
             st.reads.1 > READS
         };
         if many { self.failed(e) } else { self.st().errors += 1 }

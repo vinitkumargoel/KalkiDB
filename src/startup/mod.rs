@@ -87,6 +87,7 @@ fn serve() {
     }
     apply(&o);
     bring_commands();
+    crate::doors::files::lend::ready(&o.files_lent);
     if o.part == Part::Router {
         // a new one, or none: what is there already is somebody else's
         sys::new_private_dir(std::path::Path::new(&o.dir)).unwrap_or_else(|e| quit(format!("{}: {e}", o.dir)));

@@ -9,6 +9,7 @@ mod describe;
 pub mod drives;
 pub mod events;
 mod hurt;
+pub mod lend;
 mod list;
 mod numbers;
 pub mod public;

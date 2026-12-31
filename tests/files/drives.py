@@ -260,7 +260,75 @@ def backups():
     return "backups and repair with a drive missing"
 
 
-TESTS = [lost_drives, killed, damaged, come_and_go, backups]
+def machines():
+    """Drives that other servers lend: those are killed, start again, and stay away for good."""
+    key = os.path.join(top, "machines.key")
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+        f.write("onlyForThisTest" * 3)
+    own, lent = drives("own", 1), drives("lent", 4)
+    others = [Server("--keyFile", key, "--filesLend", d) for d in lent]
+    at = lambda i: f"localhost:{others[i].port}{lent[i]}"
+    with Server("--keyFile", key, "--filesOn", ",".join([own[0], at(0), at(1), at(2)])) as s:
+        f = Files(s)
+        f.some(50)
+        settle(s, "begun")
+        for turn in range(4):
+            stop = threading.Event()
+
+            def write():
+                r = random.Random(R.random())
+                while not stop.is_set():
+                    name, seed, n = f"m{r.randrange(1 << 50)}", r.randrange(1 << 40), size(r)
+                    s.s3.put_object(Bucket="bucket", Key=name, Body=body(n, seed))
+                    f.known[name] = (n, seed)
+            with concurrent.futures.ThreadPoolExecutor(4) as p:
+                all = [p.submit(write) for _ in range(4)]
+                time.sleep(0.5)
+                gone = R.sample(range(3), 1 + turn % 2)
+                [others[g].stop(kill=True) for g in gone]
+                time.sleep(1)
+                if turn > 1:   # back so soon that nobody may have noticed
+                    [others[g].start() for g in gone]
+                    time.sleep(1)
+                stop.set()
+                [x.result() for x in all]
+            f.check(f"{gone} are gone")
+            if turn == 1:
+                s.stop(kill=True)
+                s.start()
+                f.check(f"a start without {gone}")
+            if turn < 2:
+                [others[g].start() for g in gone]
+            settle(s, f"turn {turn}")
+            f.check("all are there")
+        # one goes for good, and its drive too: another machine takes its place
+        others[1].stop(kill=True)
+        shutil.rmtree(lent[1])
+        lost = next(x for x in of(s)["list"] if x["place"] == at(1))
+        s.db.admin.command("manageFileDrives", "replace", id=lost["id"], place=at(3))
+        settle(s, "replaced", lambda x: x["state"] == "ok" and not x["toRepair"] and len(x["list"]) == 4)
+        others[0].stop()
+        os.rename(own[0], own[0] + ".off")
+        f.check("on the new one and another")
+        # what is not lent is not to be had, nor without the key
+        for place in (f"localhost:{others[3].port}{top}", f"localhost:{others[3].port}{lent[3]}/.."):
+            try:
+                s.db.admin.command("manageFileDrives", "replace", id=lost["id"], place=place)
+                sys.exit("a directory was used that is not lent")
+            except pymongo.errors.OperationFailure:
+                pass
+        try:
+            others[2].db.admin.command("_fileDrive", "list", dir=lent[2])
+            sys.exit("a user could reach into a drive")
+        except pymongo.errors.OperationFailure as e:
+            assert e.code == 13, e
+    for i in (2, 3):
+        others[i].stop()
+    [shutil.rmtree(o.dir) for o in others]
+    return "drives on other machines"
+
+
+TESTS = [lost_drives, killed, damaged, come_and_go, backups, machines]
 if __name__ == "__main__":
     only = sys.argv[1:]
     with concurrent.futures.ThreadPoolExecutor(3) as p:

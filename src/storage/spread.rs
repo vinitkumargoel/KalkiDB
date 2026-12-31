@@ -32,7 +32,7 @@ mod sim;
 mod tests;
 
 pub use drive::How;
-pub use place::{Local, Place, Places};
+pub use place::{AFAR, Local, Place, Places, Room, Shard};
 pub use pool::{Drives, Shown, State};
 pub(in crate::storage) use body::Body;
 pub(in crate::storage) use part::Spread;

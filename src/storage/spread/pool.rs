@@ -27,6 +27,8 @@ struct Seen {
     why: String,
     /// It is new, and has its card now.
     begun: bool,
+    /// It was taken once more, so all that was open there has to be opened anew.
+    anew: bool,
 }
 pub struct Drives {
     /// The directory of the volumes in the data directory.
@@ -90,7 +92,7 @@ fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
     let (fresh, id, set, runs, how) = (one.fresh, one.id, conf.set, conf.runs.clone(), d.how());
     let run = conf.run();
     d.ask(move |p| {
-        let seen = |how, why: &str| Ok(Seen { how, why: why.into(), begun: false });
+        let seen = |how, why: &str| Ok(Seen { how, why: why.into(), begun: false, anew: false });
         let first = p.read(CARD)?;
         let card = match first.as_deref().and_then(Card::read) {
             Some(c) => Some(c),
@@ -109,7 +111,7 @@ fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
                 return seen(How::Other, "another server uses it");
             }
             put(&mine)?;
-            return Ok(Seen { how: How::Good, why: String::new(), begun: true });
+            return Ok(Seen { how: How::Good, why: String::new(), begun: true, anew: false });
         };
         if (card.set, card.id) != (set, id) {
             return seen(How::Other, "another drive is there");
@@ -121,13 +123,14 @@ fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
             return seen(How::Newer, "it was used since with another copy of the data directory");
         }
         // (whoever has it holds on to it. It is taken again when it is mounted anew)
-        if how != How::Good && !p.take()? {
+        let anew = how != How::Good || !p.mine()?;
+        if anew && !p.take()? {
             return seen(How::Other, "another server uses it");
         }
-        if how != How::Good || card.run != run || first.is_none() {
+        if anew || card.run != run || first.is_none() {
             put(&mine)?;
         }
-        Ok(Seen { how: How::Good, why: String::new(), begun: fresh })
+        Ok(Seen { how: How::Good, why: String::new(), begun: fresh, anew })
     })
 }
 impl Drives {
@@ -289,7 +292,7 @@ impl Drives {
         let seen = r.unwrap_or_else(|e| {
             // (what failed meanwhile knows better)
             let why = if e.kind() == io::ErrorKind::NotFound { "there is no such directory".into() } else { e.to_string() };
-            Seen { how: How::Gone, why, begun: false }
+            Seen { how: How::Gone, why, begun: false, anew: false }
         });
         if seen.begun {
             let mut c = lock(&self.conf);
@@ -307,6 +310,9 @@ impl Drives {
         }
         let same = st.how == seen.how && st.why == seen.why;
         drop(st);
+        if seen.anew {
+            self.look_again();
+        }
         if same {
             return;
         }

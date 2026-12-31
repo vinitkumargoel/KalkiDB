@@ -4,7 +4,7 @@ use crate::base::sys::{self, FileExt};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// How large the disk of a place is.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +18,10 @@ pub struct Room {
 pub trait Place: Send + Sync {
     /// Takes it for this server alone, for as long as this lives. False: another one has it.
     fn take(&self) -> io::Result<bool>;
+    /// Is it still taken? It may have been lost where the place is on another machine, and with it all that was open there.
+    fn mine(&self) -> io::Result<bool> {
+        Ok(true)
+    }
     /// A small file. None: there is none.
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Replaces a small file in one step, which is on disk then.
@@ -50,10 +54,16 @@ pub trait Shard: Send + Sync {
 pub trait Places: Send + Sync {
     fn at(&self, name: &str) -> Arc<dyn Place>;
 }
-/// Directories of this machine.
+/// Makes places of other machines, for names that begin with one. There is one for the process, as what reaches other machines lies above this and
+/// is there before any data directory is opened.
+pub static AFAR: OnceLock<fn(&str) -> Option<Arc<dyn Place>>> = OnceLock::new();
+/// Directories of this machine, and of others.
 pub struct Local;
 impl Places for Local {
     fn at(&self, name: &str) -> Arc<dyn Place> {
+        if let Some(p) = AFAR.get().and_then(|f| f(name)) {
+            return p;
+        }
         Arc::new(Dir { dir: name.into(), taken: Mutex::new(None) })
     }
 }

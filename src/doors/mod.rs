@@ -12,7 +12,7 @@ pub mod run;
 pub mod s3;
 pub mod web_server;
 
-use crate::commands::table::{ADMIN, Command, Need, row};
+use crate::commands::table::{ADMIN, Command, Need, QUIET, row};
 
 /// Starts the thread that looks for what to alert about.
 pub fn watch_alerts(srv: &std::sync::Arc<crate::commands::cmd::Server>) {
@@ -23,6 +23,7 @@ pub fn watch_alerts(srv: &std::sync::Arc<crate::commands::cmd::Server>) {
 pub const COMMANDS: &[Command] = &[
     row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN),
     row("filesStatus", files::status::command, Need::Signed).pooled().with(ADMIN),
+    row("_fileDrive", files::lend::serve, Need::Cluster("internal")).pooled().with(QUIET),
     row("manageFileDrives", files::drives::command, Need::Signed).pooled().with(ADMIN),
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),

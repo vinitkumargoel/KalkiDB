@@ -53,6 +53,8 @@ The server:
   --filesOn <directories>     spread stored files over these directories, each on a drive of its own, separated by commas: some of the drives may
                      fail, and no file is lost (docs/drives.md). off: back to --dbpath
   --filesSpare <n>            so many of them may fail (default: 1 of 2 or 3, 2 of 4 to 7, 3 of 8 to 11, 4 of 12 to 16)
+  --filesLend <directories>   lets other servers with the same --keyFile spread their files over these directories of this machine. There they are
+                     named <this host>:<port>/<directory>
   --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8;
                      without this only public ones may (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
@@ -166,6 +168,8 @@ pub struct Options {
     /// The drives that stored files are spread over, and how many may fail. None: as it was. An empty list: over none any more.
     pub files_on: Option<Vec<String>>,
     pub files_spare: Option<usize>,
+    /// Directories that other servers may use as drives.
+    pub files_lent: Vec<String>,
     /// The log gets a line for each request there.
     pub s3_log: bool,
     /// What --http lets in, and the web servers in front of it that are believed.
@@ -218,6 +222,7 @@ impl Options {
             events_to: None,
             files_on: None,
             files_spare: None,
+            files_lent: vec![],
             s3_log: false,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
@@ -325,8 +330,9 @@ impl Options {
             "--s3Log" => self.s3_log = true,
             "--filesOn" => {
                 let v = val();
-                self.files_on = Some(if v == "off" { vec![] } else { v.split(',').map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty()).collect() });
+                self.files_on = Some(if v == "off" { vec![] } else { directories(&v) });
             }
+            "--filesLend" => self.files_lent = directories(&val()),
             "--filesSpare" => self.files_spare = Some(number(&val(), |n| *n > 0, "--filesSpare needs a number from 1")),
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
@@ -409,6 +415,9 @@ impl Options {
         if self.files_spare.is_some() && self.files_on.as_ref().is_none_or(|d| d.is_empty()) {
             quit("--filesSpare goes with --filesOn");
         }
+        if !self.files_lent.is_empty() && !self.given.contains("--keyFile") {
+            quit("--filesLend needs --keyFile: only a server with the same one may use the drives");
+        }
         if self.compress && self.plain {
             quit("--compress and --no-compress cannot be given together");
         }
@@ -474,6 +483,10 @@ impl Options {
         o.end(all);
         o
     }
+}
+/// Several directories, separated by commas.
+fn directories(v: &str) -> Vec<String> {
+    v.split(',').map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty()).collect()
 }
 /// The value of an option that is a number for which `fits` holds. Otherwise the process ends with `wrong`.
 fn number<T: std::str::FromStr>(v: &str, fits: impl Fn(&T) -> bool, wrong: &str) -> T {

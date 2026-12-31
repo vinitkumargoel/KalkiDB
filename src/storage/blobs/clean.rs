@@ -42,7 +42,9 @@ pub(super) struct Needs {
     /// An upload waits for space.
     wanted: bool,
     /// Volumes with living pieces that can't be read. They stay, for whoever can still get something out of them.
-    stuck: HashSet<u64>,
+    pub(super) stuck: HashSet<u64>,
+    /// Since when there are some (drives.rs).
+    pub(super) stuck_at: Option<Instant>,
     /// Volumes that would hardly get smaller by compressing what is in them.
     pub(super) dense: HashSet<u64>,
     /// The volume at the end, and where it ended when that was looked at last.

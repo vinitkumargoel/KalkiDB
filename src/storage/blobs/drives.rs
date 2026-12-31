@@ -6,6 +6,7 @@ use crate::storage::spread::{Drives, Shown};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
 impl Blobs {
     pub(super) fn drives(&self) -> Option<Arc<Drives>> {
@@ -60,6 +61,8 @@ impl Blobs {
     pub fn tend_drives(&self) -> io::Result<bool> {
         let Some(d) = self.drives() else { return Ok(false) };
         self.welcome(d.tend()?)?;
+        // what could not be read a while ago may be there now
+        self.known(|k| k.try_again(if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(600) }));
         // a volume that has missed something ends, so that it can be healed, and the next one is on all drives. So does one from before there were drives
         let ends = |v: &Arc<Volume>| v.file.spread().map_or(d.is_on(), |s| s.wants_end());
         if self.known(|k| k.last().is_some_and(&ends)) {
@@ -93,6 +96,15 @@ fn none() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "stored files are not spread over drives here: start the server with --filesOn")
 }
 impl Known {
+    /// Volumes that could not be emptied so long ago are looked at once more.
+    fn try_again(&mut self, after: Duration) {
+        if self.needs.stuck.is_empty() {
+            self.needs.stuck_at = None;
+        } else if self.needs.stuck_at.get_or_insert_with(Instant::now).elapsed() >= after {
+            self.needs.stuck.clear();
+            self.needs.stuck_at = None;
+        }
+    }
     fn last(&self) -> Option<&Arc<Volume>> {
         self.volumes.get(&self.tail()?)
     }
