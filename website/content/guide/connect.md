@@ -1,13 +1,16 @@
 ---
 title: Connect your application
-description: The address, and working code for Node.js, Python, Go, Java, C# and more.
+description: "Connect Node.js, Python, Go, Java or C# to KalkiDB with MongoDB's official drivers: the connection string, working code and common errors."
+seo: "Connect with a MongoDB driver | KalkiDB"
 group: Start here
 order: 4
 ---
 
-KalkiDB has no driver of its own that you must use. Take MongoDB's driver for your language and give it KalkiDB's address.
+A driver is the library through which your code talks to the database. KalkiDB needs none of its own: take MongoDB's driver for your language and give it KalkiDB's address. The server has to be running, as in [first steps](first-steps.md).
 
-## The address
+## The connection string
+
+The address, also called a connection string or URI, has this form. On your own machine, start with `mongodb://localhost:27017`.
 
 ```text
 mongodb://<user>:<password>@<host>:<port>/<database>?authSource=admin
@@ -25,7 +28,9 @@ mongodb://<user>:<password>@<host>:<port>/<database>?authSource=admin
 
 The dashboard shows the address of your server, with examples, under **Connect**.
 
-## Node.js
+## Connect from Node.js
+
+In an empty folder:
 
 ```bash
 npm install mongodb
@@ -41,9 +46,15 @@ console.log(await orders.find({ item: "tea" }).toArray());
 await client.close();
 ```
 
+Save it as `app.mjs` and run `node app.mjs`. It prints the order it has stored:
+
+```text
+[ { _id: new ObjectId('…'), item: 'tea', amount: 2 } ]
+```
+
 One Node.js process is busy with MongoDB's driver long before the database is. For a busy server, look at [the faster clients](node-clients.md). Mongoose works too: only change the address in `mongoose.connect`.
 
-## Python
+## Connect from Python
 
 ```bash
 pip install pymongo
@@ -58,20 +69,49 @@ orders.insert_one({"item": "tea", "amount": 2})
 print(list(orders.find({"item": "tea"})))
 ```
 
-## Go
+Save it as `app.py` and run `python app.py`. It prints:
 
-```go
-client, err := mongo.Connect(options.Client().ApplyURI("mongodb://localhost:27017"))
-if err != nil {
-    log.Fatal(err)
-}
-orders := client.Database("shop").Collection("orders")
-_, err = orders.InsertOne(context.TODO(), bson.D{{"item", "tea"}, {"amount", 2}})
+```text
+[{'_id': ObjectId('…'), 'item': 'tea', 'amount': 2}]
 ```
 
-## Java
+## Connect from Go
+
+After `go mod init app`, get the driver with `go get go.mongodb.org/mongo-driver/v2/mongo`.
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+
+    "go.mongodb.org/mongo-driver/v2/bson"
+    "go.mongodb.org/mongo-driver/v2/mongo"
+    "go.mongodb.org/mongo-driver/v2/mongo/options"
+)
+
+func main() {
+    client, err := mongo.Connect(options.Client().ApplyURI("mongodb://localhost:27017"))
+    if err != nil {
+        log.Fatal(err)
+    }
+    orders := client.Database("shop").Collection("orders")
+    _, err = orders.InsertOne(context.TODO(), bson.D{{"item", "tea"}, {"amount", 2}})
+    if err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+## Connect from Java
+
+Add the dependency `org.mongodb:mongodb-driver-sync`. Inside a method:
 
 ```java
+// import com.mongodb.client.*;
+// import com.mongodb.client.model.Filters;
+// import org.bson.Document;
 try (MongoClient client = MongoClients.create("mongodb://localhost:27017")) {
     MongoCollection<Document> orders = client.getDatabase("shop").getCollection("orders");
     orders.insertOne(new Document("item", "tea").append("amount", 2));
@@ -79,9 +119,14 @@ try (MongoClient client = MongoClients.create("mongodb://localhost:27017")) {
 }
 ```
 
-## C#
+## Connect from C#
+
+Add the driver with `dotnet add package MongoDB.Driver`.
 
 ```csharp
+using MongoDB.Bson;
+using MongoDB.Driver;
+
 var client = new MongoClient("mongodb://localhost:27017");
 var orders = client.GetDatabase("shop").GetCollection<BsonDocument>("orders");
 await orders.InsertOneAsync(new BsonDocument { { "item", "tea" }, { "amount", 2 } });
@@ -89,7 +134,7 @@ await orders.InsertOneAsync(new BsonDocument { { "item", "tea" }, { "amount", 2 
 
 Drivers for Rust, PHP, Ruby, Kotlin, Scala, Swift and C connect in the same way.
 
-## Without a driver
+## Use KalkiDB without a driver
 
 | Your program | Use |
 | --- | --- |
@@ -97,8 +142,9 @@ Drivers for Rust, PHP, Ruby, Kotlin, Scala, Swift and C connect in the same way.
 | is a script or an AI agent with a terminal | the [command line](command-line.md) |
 | is an AI agent that should see only some of the data | [MCP](ai-agents.md) |
 | is the only one that uses the data | the [library](embedded.md), without a server |
+| stores files, such as images | an S3 library, after you [turn on file storage](files.md) |
 
-## If it doesn't connect
+## Fix connection errors
 
 | You see | It means |
 | --- | --- |
@@ -106,3 +152,5 @@ Drivers for Rust, PHP, Ruby, Kotlin, Scala, Swift and C connect in the same way.
 | authentication failed | wrong name, password or `authSource` |
 | the driver looks for a host you can't reach | the server is a replica set and names its members by names that your machine doesn't know. Add `directConnection=true`, or give the members names that all can reach |
 | `Transaction numbers are only allowed on a replica set member or mongos` | [transactions](transactions.md) need `--replSet` |
+
+Next: [insert, find and update documents](documents.md).

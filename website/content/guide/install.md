@@ -1,22 +1,23 @@
 ---
 title: Install
-description: Docker, a Linux service, a package or a build from source, and what to know on Windows and macOS.
+description: "Install KalkiDB with Docker, as a Linux package or service, or build it from source with Rust. Also how to run it on Windows and macOS."
+seo: "Install KalkiDB: Docker, Linux, source | KalkiDB"
 group: Start here
 order: 2
 ---
 
-KalkiDB is a single file with nothing to install beside it. Choose one way:
+KalkiDB is a single program, a server, with nothing to install beside it. Choose one way:
 
 | You have | Take |
 | --- | --- |
-| Docker | [the image](#docker) |
+| Docker | [the image](#run-it-with-docker) |
 | Debian, Ubuntu, Red Hat, Fedora, openSUSE | [the package](#linux-package) or [the installer](#linux-installer) |
 | Alpine | [the installer](#linux-installer), from the Alpine download |
-| Windows | Docker, or [Linux inside WSL 2](#windows) |
-| macOS | Docker, or [the experimental build](#macos) |
-| Rust, and a few minutes | [the source](#from-source) |
+| Windows | Docker, or [Linux inside WSL 2](#run-it-on-windows) |
+| macOS | Docker, or [the experimental build](#run-it-on-macos) |
+| Rust, and a few minutes | [the source](#build-from-source-with-rust) |
 
-## Docker
+## Run it with Docker
 
 To try it, reachable from this machine only:
 
@@ -26,7 +27,13 @@ docker run -d --name kalkidb -p 127.0.0.1:27017:27017 -v kalkidb-data:/data \
   ghcr.io/vinitkumargoel/kalkidb:latest
 ```
 
-The image always asks for a sign-in, so give it a first user as above. For a server you keep, use Compose and a password file.
+The image always asks for a sign-in, so the command makes a first user, `admin`. Open a shell in the container, and type the password at the prompt:
+
+```bash
+docker exec -it kalkidb kalkidb shell -u admin
+```
+
+For a server you keep, use Docker Compose and a password file instead. Remove the container above first, with `docker rm -f kalkidb`, since both want port 27017.
 
 1. Make the password file. The server runs as user 65532, who has to be able to read it:
 
@@ -67,6 +74,8 @@ The image always asks for a sign-in, so give it a first user as above. For a ser
    docker compose exec kalkidb kalkidb shell -u admin
    ```
 
+   It asks for the password, which `cat` can't read as your user any more: `sudo cat kalkidb-password` shows it.
+
 Options of the server go after the image's name, or into `command:`. The image itself sets `--dbpath /data`, `--bind_ip 0.0.0.0` and `--auth`, so leave those out: an option that comes twice is refused.
 
 > [!WARNING]
@@ -74,7 +83,7 @@ Options of the server go after the image's name, or into `command:`. The image i
 
 ## Linux installer
 
-Download the `linux-….tar.gz` for your processor, or the one for Alpine, with `SHA256SUMS` beside it.
+Download the `linux-….tar.gz` for your processor, or the one for Alpine, with `SHA256SUMS` beside it. In that folder:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS     # has to say OK
@@ -116,7 +125,7 @@ sudo systemctl enable --now kalkidb
 
 A package doesn't start the service by itself, because MongoDB may be using the port. The program is then `/usr/bin/kalkidb`; settings and data are where the installer puts them. Use the package or the installer, not both.
 
-## From source
+## Build from source with Rust
 
 You need Linux, [Rust](https://rustup.rs) and a C compiler.
 
@@ -127,9 +136,11 @@ cargo build --release
 ./target/release/kalkidb --dbpath ./data
 ```
 
+The last line starts the server. The program is `target/release/kalkidb`: copy it into a folder of your `PATH` to call it `kalkidb`, as the guide does.
+
 `tools/tuned.sh` makes the build that the downloads have, which writes about a tenth faster. It takes about three times as long.
 
-## Windows
+## Run it on Windows
 
 Use Docker, or the Linux download inside WSL 2:
 
@@ -140,7 +151,7 @@ Use Docker, or the Linux download inside WSL 2:
 > [!WARNING]
 > There is also a `kalkidb.exe`. It has only been tried under Wine, never on a real Windows. It has no `--compress`, and it doesn't run as a service.
 
-## macOS
+## Run it on macOS
 
 Use Docker, or the experimental build for macOS 14.4 or later. It has never run on a real Mac, and it isn't signed, so macOS has to be told once that you trust it:
 
@@ -149,12 +160,14 @@ xattr -d com.apple.quarantine kalkidb
 ./kalkidb --dbpath ~/kalkidb
 ```
 
-## Is it running?
+## Check that the server runs
+
+On a server that asks for no sign-in:
 
 ```bash
 kalkidb status
 ```
 
-This answers with one line of JSON that begins with `"ok":1`. If MongoDB has port 27017 already, start KalkiDB with `--port 27018`. The dashboard is then on 28018, always 1000 above.
+This answers with one line of JSON that begins with `{"ok":1`. With Docker, `docker ps` shows the container as `healthy`. If MongoDB has port 27017 already, start KalkiDB with `--port 27018`. The dashboard is then on 28018, always 1000 above.
 
-Next: [your first documents](first-steps.md).
+Next: [store and find your first documents](first-steps.md).
