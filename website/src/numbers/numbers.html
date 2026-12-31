@@ -1,13 +1,16 @@
 <!-- Made by build.mjs from docs/. Don't edit. -->
 <div class="numbers">
-<header class="n-title"><h1>The numbers</h1><p>How fast and how small KalkiDB is beside MongoDB, DocumentDB and SQLite, with the test behind each figure, and where the others are ahead.</p></header>
+<header class="n-title"><h1>KalkiDB benchmarks beside MongoDB</h1><p>Speed, memory and disk of a MongoDB-compatible database in Rust, also beside DocumentDB and SQLite, with the test behind each figure and where the others are ahead. And what its S3-compatible file storage costs.</p><p class="n-note"><b>Read this first.</b> Many of KalkiDB's speeds here are estimates: they were measured on a faster machine and converted to the one the others ran on. <a href="#method">How to read these figures</a></p></header>
+<p class="n-legend n-strip-key"><span><i class="n-key n-kalkidb"></i>KalkiDB</span><span><i class="n-key n-mongodb"></i>MongoDB</span></p>
 <ul class="n-strip">
-  <li class="n-tile"><span class="n-label">Reads by id</span><strong><span data-count="238700">238,700</span> <small>a second</small></strong><span class="n-against">MongoDB 37,000 <b>6.5x as many</b></span><span class="n-conditions">2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.</span></li>
-  <li class="n-tile"><span class="n-label">Inserts</span><strong><span data-count="202100">202,100</span> <small>a second</small></strong><span class="n-against">MongoDB 32,500 <b>6.2x as many</b></span><span class="n-conditions">2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.</span></li>
-  <li class="n-tile"><span class="n-label">Own memory</span><strong><span data-count="12">12</span> <small>MB</small></strong><span class="n-against">MongoDB 702 MB <b>1/59 of it</b></span><span class="n-conditions">1 million documents loaded. The system's file cache, which KalkiDB relies on, is not counted.</span></li>
-  <li class="n-tile"><span class="n-label">Same answer as MongoDB</span><strong><span data-count="14369">14,369</span> <small>of 14,423 cases</small></strong><span class="n-against">538 of 561 features in full</span><span class="n-conditions">Each case ran on both and the full answers were compared. MongoDB 9.0.9.</span></li>
+  <li class="n-tile"><span class="n-label">Reads by id</span><strong><span data-count="238700">238,700</span> <small>a second</small></strong><span class="n-pair"><span class="n-row"><span class="n-sr">KalkiDB</span><i class="n-fill n-kalkidb" style="--w:1.0000"></i><span>238,700</span></span><span class="n-row"><span class="n-sr">MongoDB</span><i class="n-fill n-mongodb" style="--w:0.1550"></i><span>37,000</span></span><span class="n-against"><b>6.5x as many</b> as MongoDB</span></span><span class="n-conditions">2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.</span></li>
+  <li class="n-tile"><span class="n-label">Inserts</span><strong><span data-count="202100">202,100</span> <small>a second</small></strong><span class="n-pair"><span class="n-row"><span class="n-sr">KalkiDB</span><i class="n-fill n-kalkidb" style="--w:1.0000"></i><span>202,100</span></span><span class="n-row"><span class="n-sr">MongoDB</span><i class="n-fill n-mongodb" style="--w:0.1608"></i><span>32,500</span></span><span class="n-against"><b>6.2x as many</b> as MongoDB</span></span><span class="n-conditions">2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.</span></li>
+  <li class="n-tile"><span class="n-label">Own memory</span><strong><span data-count="12">12</span> <small>MB</small></strong><span class="n-pair"><span class="n-row"><span class="n-sr">KalkiDB</span><i class="n-fill n-kalkidb" style="--w:0.0171"></i><span>12 MB</span></span><span class="n-row"><span class="n-sr">MongoDB</span><i class="n-fill n-mongodb" style="--w:1.0000"></i><span>702 MB</span></span><span class="n-against"><b>1/59</b> of MongoDB's memory, less is better</span></span><span class="n-conditions">1 million documents loaded. The system's file cache, which KalkiDB relies on, is not counted.</span></li>
+  <li class="n-tile"><span class="n-label">Same answer as MongoDB</span><strong><span data-count="14369">14,369</span> <small>of 14,423 cases</small></strong><span class="n-pair"><span class="n-row" aria-hidden="true"><i class="n-fill n-kalkidb" style="--w:0.9963"></i><span>99.6%</span></span><span class="n-against">538 of 561 features in full</span></span><span class="n-conditions">Each case ran on both and the full answers were compared. MongoDB 9.0.9.</span></li>
 </ul>
-<section class="n-block" aria-labelledby="n-race" data-race>
+<nav class="n-jump" aria-label="Groups of numbers"><ul><li><a href="#speed">Speed</a></li><li><a href="#queries">Queries</a></li><li><a href="#memory">Memory</a></li><li><a href="#load">Steady load</a></li><li><a href="#growth">As data grows</a></li><li><a href="#files">File storage</a></li><li><a href="#compatibility">Compatibility</a></li><li><a href="#behind">Where it is behind</a></li><li><a href="#all">Every number</a></li><li><a href="#method">How to read</a></li></ul></nav>
+<noscript><style>.numbers canvas, .numbers .n-chart, .numbers [data-growth] .n-card, .numbers .n-bar .n-tabs { display: none !important; }</style><p class="n-foot">The moving charts need JavaScript. Every figure is in the text and the tables of this page.</p></noscript>
+<section class="n-block" id="speed" aria-labelledby="n-race" data-race>
 <header class="n-head"><h2 id="n-race">At real speed</h2><p>Each dot is 1,000 operations answered. Nothing is slowed down or sped up.</p></header>
 <div class="n-bar"><div class="n-tabs" role="group" aria-label="Kind of work"><button type="button" data-tab="read-by-id-64-connections" aria-pressed="true">Reads</button><button type="button" data-tab="insert" aria-pressed="false">Inserts</button><button type="button" data-tab="update" aria-pressed="false">Updates</button><button type="button" data-tab="mixed-reads-and-writes" aria-pressed="false">Mixed</button><button type="button" data-tab="indexed-query" aria-pressed="false">Indexed queries</button></div><button type="button" class="n-button" data-pause hidden>Pause</button></div>
 <div class="n-card">
@@ -17,7 +20,7 @@
 </div>
 <p class="n-foot">2 cores, 1 million documents, 64 connections, MongoDB 9.0.9 and DocumentDB 1.3.0. KalkiDB's figures are estimates for the machine the others were measured on. <span class="n-source">Source: <code>docs/benchmarks.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-work" data-bars>
+<section class="n-block" id="work" aria-labelledby="n-work" data-bars>
 <header class="n-head"><h2 id="n-work">Every kind of work</h2><p>Longer is faster. Each group of bars has its own scale, so compare inside a group.</p></header>
 <p class="n-legend"><span><i class="n-key n-kalkidb"></i>KalkiDB</span><span><i class="n-key n-mongodb"></i>MongoDB</span><span><i class="n-key n-documentdb"></i>DocumentDB</span></p>
 <div class="n-card n-works">
@@ -37,7 +40,7 @@
 </div>
 <p class="n-foot">2 cores, 1 million documents, MongoDB 9.0.9 and DocumentDB 1.3.0. Full scans and groups are answered from columns kept in memory; the first query or two for a field still read the documents. KalkiDB's figures are estimates for the machine the others were measured on. <span class="n-source">Source: <code>docs/benchmarks.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-replay" data-replay>
+<section class="n-block" id="queries" aria-labelledby="n-replay" data-replay>
 <header class="n-head"><h2 id="n-replay">Fifteen questions about a million documents</h2><p>Counts, totals, groups and searches, one after the other. The clocks run as long as each database took.</p></header>
 <div class="n-bar"><div class="n-tabs" role="group" aria-label="Indexes"><button type="button" data-tab="plain" aria-pressed="true">No fitting index</button><button type="button" data-tab="indexed" aria-pressed="false">An index for each</button></div><button type="button" class="n-button n-main" data-play hidden>Play again</button></div>
 <div class="n-card">
@@ -65,7 +68,7 @@
 </div>
 <p class="n-foot">One connection, medians of three rounds. The clock adds up the time of each query. KalkiDB answers from columns: the first query or two for a field make them, which took 30 to 500 ms and is not in these times. KalkiDB's figures are estimates for the machine the others were measured on. <span class="n-source">Source: <code>docs/benchmarks.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-memory" data-memory>
+<section class="n-block" id="memory" aria-labelledby="n-memory" data-memory>
 <header class="n-head"><h2 id="n-memory">Memory for a million documents</h2><p>One square is one megabyte of the server's own memory.</p></header>
 <div class="n-card n-squares">
 <div class="n-square" data-who="kalkidb" data-mb="12"><span class="n-who"><i class="n-key n-kalkidb"></i>KalkiDB</span><strong><span data-count="12">12</span> <small>MB</small></strong><canvas aria-hidden="true"></canvas></div>
@@ -74,7 +77,7 @@
 </div>
 <p class="n-foot">Own memory leaves out the system's file cache, which KalkiDB relies on: reads are slower until that has filled. <span class="n-source">Source: <code>docs/benchmarks.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-steady" data-steady>
+<section class="n-block" id="load" aria-labelledby="n-steady" data-steady>
 <header class="n-head"><h2 id="n-steady">130 seconds of steady load</h2><p>10,000 mixed requests a second. The lines are the time within which 99% were answered, for each half second.</p></header>
 <div class="n-bar"><p class="n-legend"><span><i class="n-key n-kalkidb"></i>KalkiDB</span><span><i class="n-key n-mongodb"></i>MongoDB</span></p><button type="button" class="n-button" data-play hidden>Play again</button></div>
 <div class="n-card">
@@ -87,13 +90,47 @@
 </div>
 <p class="n-foot">2 cores, 1 million documents, both measured on 29 December 2026 on one machine, KalkiDB at 21a66c9. The figures are medians of three rounds; the lines are round 3. KalkiDB stalls too, for up to 33 ms in the worst round. <span class="n-source">Source: <code>docs/scenarios/latency.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-growth" data-growth>
+<section class="n-block" id="growth" aria-labelledby="n-growth" data-growth>
 <header class="n-head"><h2 id="n-growth">From 100,000 to 100 million documents</h2><p>2 cores and 4 GB. KalkiDB does more reads and updates at each size. As the data grows, MongoDB takes less disk and starts faster.</p></header>
 <div class="n-bar"><div class="n-tabs" role="group" aria-label="Measure"><button type="button" data-tab="read" aria-pressed="true">Reads</button><button type="button" data-tab="update" aria-pressed="false">Updates</button><button type="button" data-tab="memory" aria-pressed="false">Memory</button><button type="button" data-tab="disk" aria-pressed="false">Disk</button><button type="button" data-tab="start" aria-pressed="false">Start</button></div><p class="n-legend"><span><i class="n-key n-kalkidb"></i>KalkiDB</span><span><i class="n-key n-mongodb"></i>MongoDB</span></p></div>
+<noscript><div class="n-scroll"><table class="n-table"><caption class="n-sr">KalkiDB and MongoDB as the data grows</caption><thead><tr><th scope="col">Documents</th><th scope="col">100,000</th><th scope="col">1,000,000</th><th scope="col">10,000,000</th><th scope="col">30,000,000</th><th scope="col">100,000,000</th></tr></thead><tbody>
+<tr><th scope="row">Reads, KalkiDB</th><td>250,403/s</td><td>234,837/s</td><td>188,916/s</td><td>72,936/s</td><td>53,756/s</td></tr>
+<tr><th scope="row">Reads, MongoDB</th><td>44,637/s</td><td>45,851/s</td><td>22,059/s</td><td>13,574/s</td><td>11,426/s</td></tr>
+<tr><th scope="row">Updates, KalkiDB</th><td>152,721/s</td><td>128,729/s</td><td>106,680/s</td><td>44,263/s</td><td>31,970/s</td></tr>
+<tr><th scope="row">Updates, MongoDB</th><td>31,862/s</td><td>16,256/s</td><td>7,913/s</td><td>4,866/s</td><td>4,709/s</td></tr>
+<tr><th scope="row">Memory, KalkiDB</th><td>10 MB</td><td>28.6 MB</td><td>217.1 MB</td><td>642 MB</td><td>2,099 MB</td></tr>
+<tr><th scope="row">Memory, MongoDB</th><td>200.3 MB</td><td>584 MB</td><td>1,825.3 MB</td><td>1,892.8 MB</td><td>1,869 MB</td></tr>
+<tr><th scope="row">Disk, KalkiDB</th><td>34.5 MB</td><td>321.9 MB</td><td>3,123.7 MB</td><td>9,602.3 MB</td><td>32,566.7 MB</td></tr>
+<tr><th scope="row">Disk, MongoDB</th><td>226.7 MB</td><td>378 MB</td><td>1,898.1 MB</td><td>5,285.5 MB</td><td>17,231.9 MB</td></tr>
+<tr><th scope="row">Start, KalkiDB</th><td>0.79 s</td><td>0.77 s</td><td>3.54 s</td><td>8.43 s</td><td>33.08 s</td></tr>
+<tr><th scope="row">Start, MongoDB</th><td>0.79 s</td><td>0.77 s</td><td>0.8 s</td><td>0.83 s</td><td>0.79 s</td></tr>
+</tbody></table></div></noscript>
 <div class="n-card"><p class="n-what" data-what>Reads by id a second, 64 connections</p><div class="n-chart" data-chart></div></div>
 <p class="n-foot">Medians of three rounds on 29 December 2026, KalkiDB at 21a66c9. Its indexes must fit in memory. <span class="n-source">Source: <code>docs/scenarios/growth.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-compat" data-compat>
+<section class="n-block" id="files" aria-labelledby="n-files">
+<header class="n-head"><h2 id="n-files">File storage over S3's protocol</h2><p>The same server that runs the database also stores files for S3 clients. These are its own figures: no other product was measured, so nothing here is a comparison.</p></header>
+<ul class="n-ledger">
+<li><span class="n-label">Files stored</span><strong><span data-count="5900">5,900</span> <small>a second</small></strong><span class="n-test">A million files of 4 KB, 8 at a time.</span></li>
+<li><span class="n-label">To open one</span><strong><span data-count="0.3">0.3</span> <small>ms</small></strong><span class="n-test">Any one of the million files.</span></li>
+<li><span class="n-label">Own memory</span><strong><span data-count="141">141</span> <small>MB</small></strong><span class="n-test">The server with a million files, index included.</span></li>
+<li><span class="n-label">Upload</span><strong><span data-count="350">350</span> <small>MB/s</small></strong><span class="n-test">One file of 200 MB, one connection.</span></li>
+<li><span class="n-label">Download</span><strong><span data-count="1160">1,160</span> <small>MB/s</small></strong><span class="n-test">The same file, from the system's cache.</span></li>
+</ul>
+<div class="n-split">
+<div><h3>More of the same test</h3>
+<dl class="n-list"><div><dt>A file of 10 KB, one after the other, in and out</dt><dd>0.42 ms and 0.15 ms</dd></div><div><dt>A list of the 1,000 files of a folder</dt><dd>3 ms</dd></div><div><dt>A list of the 1,000 folders</dt><dd>23 ms</dd></div><div><dt>With a million files in one folder: a page of the list, wherever it is</dt><dd>3 ms</dd></div><div><dt>Start after a stop, and after a kill</dt><dd>0.16 s and 0.4 s</dd></div></dl></div>
+<div><h3>The database while files move</h3>
+<p class="n-what-small">One client that reads and updates single documents in turn. Time for the typical request and for the slowest 1%. It gets slower while files move.</p>
+<div class="n-scroll" data-name="The database while files move"><table class="n-table n-beside"><thead><tr><th scope="col">Beside</th><th scope="col">Read</th><th scope="col">Update</th></tr></thead><tbody>
+<tr><th scope="row">Alone</th><td>0.09 and 0.1 ms</td><td>0.08 and 0.1 ms</td></tr>
+<tr><th scope="row">Beside 4 programs that upload 750 MB a second</th><td>0.07 and 0.9 ms</td><td>0.06 and 0.9 ms</td></tr>
+<tr><th scope="row">Beside 4 that download 2,800 MB a second</th><td>0.12 and 1.3 ms</td><td>0.12 and 1.4 ms</td></tr>
+</tbody></table></div></div>
+</div>
+<p class="n-foot">Measured on 30 December 2026 with a release build, on a virtual machine with 4 cores of a Xeon and a disk that makes a write safe in 0.1 ms, without TLS. The clients ran on the same 4 cores, so a server of its own does more, and a network less. A disk that needs long to make a write safe, as hard disks and those in a network do, slows down small uploads, because each is answered only when it is on the disk. Those that come at once share the wait. With 8 ms for each time, about 60 files of 10 KB a second go in one after the other, 270 with 8 at a time, and 700 with 64. A file of 200 MB goes in at 260 MB/s. File storage is new, from the end of December 2026, and off until the server is started with <code>--auth --s3 31017</code>. <a href="/guide/files">How to set up S3-compatible file storage</a>. <span class="n-source">Source: <code>docs/files.md</code></span></p>
+</section>
+<section class="n-block" id="compatibility" aria-labelledby="n-compat" data-compat>
 <header class="n-head"><h2 id="n-compat">14,369 of 14,423 answers are MongoDB's</h2><p>One square is one feature. 538 give MongoDB's answer in every case, 23 differ in part, and none is missing.</p></header>
 <p class="n-legend"><span><i class="n-key n-kalkidb"></i>Same in every case</span><span><i class="n-key n-partly"></i>Differs in part</span></p>
 <div class="n-card n-areas">
@@ -115,7 +152,54 @@
 </div>
 <p class="n-foot">26 December 2026, commit d0a6768, against MongoDB 9.0.9. <span class="n-source">Source: <code>docs/compatibility.md</code></span></p>
 </section>
-<section class="n-block" aria-labelledby="n-every" data-every>
+<section class="n-block" id="behind" aria-labelledby="n-behind">
+<header class="n-head"><h2 id="n-behind">Where KalkiDB is behind</h2><p>In 37 of the 276 measurements the other one is ahead: MongoDB or SQLite is faster, smaller or quicker to start. The furthest behind come first.</p></header>
+<div class="n-card">
+<div class="n-scroll" data-name="The furthest behind"><table class="n-table n-slower"><thead><tr><th scope="col">Work, and the table it is from</th><th scope="col">KalkiDB</th><th scope="col">The other one</th><th scope="col">By how much</th></tr></thead><tbody>
+<tr><th scope="row">From opening to the first answer, 1M documents<small>Footprint of the library</small></th><td>211 ms</td><td>2 ms<small>SQLite</small></td><td>105x as long</td></tr>
+<tr><th scope="row">Start, 100 million<small>As the data grows</small></th><td>33.1 s</td><td>0.79 s<small>MongoDB</small></td><td>42x as long</td></tr>
+<tr><th scope="row">Open 16 million documents<small>Server hard disks (simulated)</small></th><td>29.1 s</td><td>1.94 s<small>MongoDB</small></td><td>15x as long</td></tr>
+<tr><th scope="row">Library<small>Footprint of the library</small></th><td>14 MB</td><td>1.1 MB<small>SQLite</small></td><td>13x as large</td></tr>
+<tr><th scope="row">First answer after a clean stop, 20 million documents<small>Restarts, crashes and backups</small></th><td>3.9 s</td><td>0.465 s<small>MongoDB</small></td><td>8.4x as long</td></tr>
+<tr><th scope="row">Most own memory in a round<small>Footprint of the library</small></th><td>40 MB</td><td>6.8 MB<small>SQLite</small></td><td>5.9x as large</td></tr>
+<tr><th scope="row">Own memory, 1M documents loaded<small>Footprint of the library</small></th><td>12 MB</td><td>2.5 MB<small>SQLite</small></td><td>4.8x as large</td></tr>
+<tr><th scope="row">Read by id<small>As a library, from Node.js</small></th><td>118,300/s</td><td>399,600/s<small>SQLite</small></td><td>3.4x as many</td></tr>
+</tbody></table></div>
+<details class="n-rest"><summary>Show the other 29</summary><div class="n-scroll" data-name="The others"><table class="n-table n-slower"><thead><tr><th scope="col">Work, and the table it is from</th><th scope="col">KalkiDB</th><th scope="col">The other one</th><th scope="col">By how much</th></tr></thead><tbody>
+<tr><th scope="row">First answer after a clean stop, 5 million documents<small>Restarts, crashes and backups</small></th><td>0.94 s</td><td>0.335 s<small>MongoDB</small></td><td>2.8x as long</td></tr>
+<tr><th scope="row">Indexed query, 20 results<small>As a library, from Node.js</small></th><td>17,700/s</td><td>43,000/s<small>SQLite</small></td><td>2.4x as many</td></tr>
+<tr><th scope="row">Read by id<small>As a library, from Rust</small></th><td>233,800/s</td><td>483,700/s<small>SQLite</small></td><td>2.1x as many</td></tr>
+<tr><th scope="row">Update one number in 1 MB<small>Small and large documents</small></th><td>795/s</td><td>1,531/s<small>MongoDB</small></td><td>1.9x as many</td></tr>
+<tr><th scope="row">Revenue by day, second run<small>Reports and dashboards</small></th><td>98.5 ms</td><td>51.9 ms<small>MongoDB</small></td><td>1.9x as long</td></tr>
+<tr><th scope="row">Disk, 1M documents loaded<small>Footprint of the library</small></th><td>312 MB</td><td>165 MB<small>SQLite</small></td><td>1.9x as large</td></tr>
+<tr><th scope="row">Disk, 100 million<small>As the data grows</small></th><td>32,567 MB</td><td>17,232 MB<small>MongoDB</small></td><td>1.9x as large</td></tr>
+<tr><th scope="row">Read by id<small>As a library, from Python</small></th><td>118,800/s</td><td>216,400/s<small>SQLite</small></td><td>1.8x as many</td></tr>
+<tr><th scope="row">Disk, 16 million documents<small>Server hard disks (simulated)</small></th><td>5,128 MB</td><td>2,937 MB<small>MongoDB</small></td><td>1.7x as large</td></tr>
+<tr><th scope="row">Build a unique index<small>Every kind of index</small></th><td>1.19 s</td><td>0.78 s<small>MongoDB</small></td><td>1.5x as long</td></tr>
+<tr><th scope="row">Data files for 255 MB of text in 10 KB documents<small>Small and large documents</small></th><td>260 MB</td><td>174 MB<small>MongoDB</small></td><td>1.5x as large</td></tr>
+<tr><th scope="row">First answer on restored files, 5 million documents<small>Restarts, crashes and backups</small></th><td>2.38 s</td><td>1.71 s<small>MongoDB</small></td><td>1.4x as long</td></tr>
+<tr><th scope="row">Second search, which makes the column<small>Server hard disks (simulated)</small></th><td>23.6 s</td><td>18.3 s<small>MongoDB</small></td><td>1.3x as long</td></tr>
+<tr><th scope="row">Insert confirmed on disk<small>As a library, one thread</small></th><td>10,100/s</td><td>12,900/s<small>SQLite</small></td><td>1.3x as many</td></tr>
+<tr><th scope="row">Build an index on one field<small>Every kind of index</small></th><td>1.17 s</td><td>0.92 s<small>MongoDB</small></td><td>1.3x as long</td></tr>
+<tr><th scope="row">Indexed query, 16 clients, 16 million<small>Server hard disks (simulated)</small></th><td>40.8/s</td><td>50.1/s<small>MongoDB</small></td><td>1.2x as many</td></tr>
+<tr><th scope="row">20,000 reads a second: slowest 1% take at least<small>Response times at a fixed rate</small></th><td>0.11 ms</td><td>0.09 ms<small>MongoDB</small></td><td>1.2x as long</td></tr>
+<tr><th scope="row">Indexed query, 20 results<small>As a library, from Rust</small></th><td>40,300/s</td><td>47,000/s<small>SQLite</small></td><td>1.2x as many</td></tr>
+<tr><th scope="row">Own memory, 100 million<small>As the data grows</small></th><td>2,099 MB</td><td>1,869 MB<small>MongoDB</small></td><td>1.1x as large</td></tr>
+<tr><th scope="row">create, three processes, one core for the server<small>From Node.js with stock Mongoose</small></th><td>28,200/s</td><td>31,100/s<small>MongoDB</small></td><td>1.1x as many</td></tr>
+<tr><th scope="row">Update one number in 100 KB<small>Small and large documents</small></th><td>8,658/s</td><td>9,530/s<small>MongoDB</small></td><td>1.1x as many</td></tr>
+<tr><th scope="row">Bulk load of 16 million documents<small>Server hard disks (simulated)</small></th><td>396,766/s</td><td>434,664/s<small>MongoDB</small></td><td>1.1x as many</td></tr>
+<tr><th scope="row">Read by id<small>As a library, one thread</small></th><td>379,000/s</td><td>412,500/s<small>SQLite</small></td><td>1.09x as many</td></tr>
+<tr><th scope="row">find with an index, 20 documents, with lean()<small>From Node.js with stock Mongoose</small></th><td>4,310/s</td><td>4,400/s<small>MongoDB</small></td><td>1.02x as many</td></tr>
+<tr><th scope="row">Totals over all accounts beside writers<small>Transactions</small></th><td>14.9/s</td><td>15.2/s<small>MongoDB</small></td><td>1.02x as many</td></tr>
+<tr><th scope="row">find with an index, 20 documents<small>From Node.js with stock Mongoose</small></th><td>2,280/s</td><td>2,320/s<small>MongoDB</small></td><td>1.02x as many</td></tr>
+<tr><th scope="row">Insert, two processes<small>From Node.js with MongoDB's driver, before and after KalkiDB's event loops learned to sleep less</small></th><td>55,500/s</td><td>56,300/s<small>MongoDB</small></td><td>1.01x as many</td></tr>
+<tr><th scope="row">70% findById, 15% updateOne, 15% create<small>From Node.js with Mongoose, plain and with KalkiDB's package for it</small></th><td>50,000/s</td><td>50,700/s<small>MongoDB</small></td><td>1.01x as many</td></tr>
+<tr><th scope="row">updateOne, two processes<small>From Node.js with stock Mongoose</small></th><td>52,000/s</td><td>52,600/s<small>MongoDB</small></td><td>1.01x as many</td></tr>
+</tbody></table></div></details>
+</div>
+<p class="n-foot">Test conditions and notes on estimates are with each table under <a href="#all">every number</a>.</p>
+</section>
+<section class="n-block" id="all" aria-labelledby="n-every" data-every>
 <header class="n-head"><h2 id="n-every">Every number</h2><p>276 measurements in 32 tables. A dot right of the line means that KalkiDB is ahead. In 37 it is not, and those are here too.</p></header>
 <div class="n-bar"><p class="n-legend"><span><i class="n-key n-dot n-kalkidb"></i>KalkiDB ahead or level</span><span><i class="n-key n-dot n-ring"></i>The other one ahead</span></p><label class="n-check" hidden><input type="checkbox" data-behind> Only where KalkiDB is behind</label></div>
 <div class="n-card n-every" style="--one:37.73%">
@@ -471,7 +555,7 @@
 </tbody></table></div><p><span class="n-source">Source: <code>docs/scenarios/growth.md</code></span></p></div></details>
 </div></div>
 </section>
-<section class="n-block" aria-labelledby="n-method">
+<section class="n-block" id="method" aria-labelledby="n-method">
 <header class="n-head"><h2 id="n-method">How to read these</h2><p>Benchmarks are easy to bend. This is what to know before you quote one.</p></header>
 <div class="n-notes">
 <div><h3>Some are estimates</h3><p>MongoDB, DocumentDB and SQLite were measured from 26 to 28 December 2026. KalkiDB's figures beside them were brought to that machine by calculation from the 29th. As a check, both also ran on one machine that day: the leads agree within a fifth, except for the full scan.</p></div>

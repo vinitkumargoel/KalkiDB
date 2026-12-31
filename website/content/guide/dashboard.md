@@ -1,13 +1,21 @@
 ---
 title: Dashboard
-description: Browse data, build indexes, find slow queries and manage users in a browser. It is part of the server.
+seo: "Web dashboard for your database and files | KalkiDB"
+description: "A web dashboard built into the server: browse MongoDB-compatible data and S3 files, build indexes, find slow queries, manage users."
 group: Tools
 order: 22
 ---
 
-Open <http://localhost:28017> on the machine that runs the server. The port is always 1000 above the database's. There is nothing to install, and the page loads nothing from the internet.
+The dashboard is a web page that the server serves itself, to look at your data and [stored files](files.md) in a browser.
 
-## The pages
+## Open the dashboard
+
+1. Start a server: `kalkidb --dbpath ./data`.
+2. Open <http://localhost:28017> in a browser on the same machine. The port is always 1000 above the database's.
+
+There is nothing to install, and the page loads nothing from the internet. To see something on it, [store a few documents](first-steps.md).
+
+## What you can do on each page
 
 | Page | What you can do there |
 | --- | --- |
@@ -17,6 +25,7 @@ Open <http://localhost:28017> on the machine that runs the server. The port is a
 | Collections | find, add, change and delete documents; run pipelines; see which fields there are; manage indexes |
 | Buckets | manage [stored files](files.md), the keys of programs, and the settings of each bucket |
 | Slow queries | see the last 200 that took over 100 ms, what they waited for, and how to make them faster |
+| Logs | read errors, slow queries and what the server said, and download a time frame |
 | Connections | see who is connected and what runs now, and stop it |
 | Users | manage users, roles and passwords |
 | Agents | let [AI agents](ai-agents.md) in, approve their changes, and see what they did |
@@ -26,7 +35,7 @@ Open <http://localhost:28017> on the machine that runs the server. The port is a
 
 `Ctrl K`, or `⌘ K` on a Mac, goes to any page, collection or bucket. **Connect** shows the address for programs, with examples. The button with the sun or moon changes between light and dark.
 
-## Sign in
+## Sign in and make the first user
 
 You sign in as a user of the database, and may do there what that user may do anywhere.
 
@@ -34,9 +43,9 @@ You sign in as a user of the database, and may do there what that user may do an
 - **With `--auth` and no users yet,** the page asks for the first one. Only a browser on the same machine may answer.
 - **In a container,** name the first user with [`KALKIDB_ROOT_USERNAME`](security.md#make-the-first-user).
 
-A sign-in lasts 12 hours. After five wrong passwords, that address waits a minute.
+A user is a name and a password with rights; `--auth` makes the server ask for one. A sign-in lasts 12 hours. After five wrong passwords, that address waits a minute.
 
-## From another machine
+## Open it from another machine
 
 The safest way is a tunnel, which needs no change on the server:
 
@@ -52,9 +61,11 @@ kalkidb --auth --dashboard 0.0.0.0:28017
 
 `--dashboard off` turns it off.
 
-## Good to know
+## What the dashboard does not do
 
 - It shows one server, not a whole cluster.
 - Its numbers and slow queries are in memory, so they begin anew when the server restarts.
 - It sends no alerts. Let your monitoring ask [`serverStatus`](monitoring.md).
-- It has been tested in Chromium, and needs a browser from 2024 or later.
+- It has been tested only in Chromium, and needs a browser from 2024 or later.
+
+**Next:** [monitor the server](monitoring.md), or [secure it](security.md).
