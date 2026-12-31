@@ -1,11 +1,9 @@
 //! Stages that tell about the server and its collections, $documents, and what is said about stages that are not for here.
 use crate::types::{bson::{*, key_str}, show};
 use crate::base::{cluster_part::{self, Part}, err::*, own::in_a_set, report, work::Mem};
-use crate::pipeline::{docs::docs, env::Env, parse::{At, NEEDS_ATLAS}, stage::{Need, Sink, Stage, Step}, stages::split::Split};
+use crate::pipeline::{docs::docs, env::Env, parse::At, stage::{Need, Sink, Stage, Step}, stages::split::Split};
 use crate::language::{args::{choice, fields, shown_field}, expr::Ex, rewrite::{made, shown}};
 
-const NOT_HERE: &str = "requires additional configuration. Please connect to Atlas or an AtlasCLI local deployment to enable.";
-const MORE: &str = "For more information on how to connect, see https://dochub.mongodb.org/core/atlas-cli-deploy-local-reqs.";
 
 pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     match name {
@@ -80,14 +78,9 @@ pub fn parse(name: &str, e: &El, at: &At) -> Res<Stage> {
     o.end(d);
     Ok(Stage::Source(name.into(), o))
 }
-pub fn no_search_indexes() -> String {
-    format!("Using Atlas Search Database Commands and the $listSearchIndexes aggregation stage {NOT_HERE} {MORE}")
-}
 /// What a server on its own says to stages it does not have.
 fn refused(name: &str, at: &At) -> Res<Stage> {
     match name {
-        "$search" | "$searchMeta" | "$searchBeta" | "$vectorSearch" => err(NEEDS_ATLAS, format!("Using $search and $vectorSearch aggregation stages {NOT_HERE}{MORE}")),
-        "$listSearchIndexes" => err(NEEDS_ATLAS, no_search_indexes()),
         "$listSampledQueries" | "$_analyzeShardKeyReadWriteDistribution" => err(ILLEGAL_OPERATION, format!("{name} is not supported on a standalone mongod")),
         "$listMqlEntities" => err(QUERY_FEATURE_NOT_ALLOWED, format!("{name} is not allowed with the current configuration. You may need to enable the corresponding feature flag")),
         "$listExtensions" => {

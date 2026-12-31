@@ -116,9 +116,9 @@ All of these work, except the ones listed above as partly there.
 </details>
 
 <details>
-<summary><b>Other commands</b> (78)</summary>
+<summary><b>Other commands</b> (82)</summary>
 
-`buildInfo`, `hello`, `isMaster`, `ping`, `whatsmyuri`, `connectionStatus`, `collMod`, `collStats`, `dbStats`, `dataSize`, `create`, `drop`, `dropDatabase`, `createIndexes`, `dropIndexes`, `listCollections`, `listIndexes`, `listDatabases`, `listCommands`, `renameCollection`, `validate`, `compact`, `reIndex`, `convertToCapped`, `cloneCollectionAsCapped`, `dbHash`, `currentOp`, `killOp`, `serverStatus`, `top`, `hostInfo`, `getLog`, `getCmdLineOpts`, `connPoolStats`, `dropConnections`, `features`, `lockInfo`, `filemd5`, `fsync`, `fsyncUnlock`, `profile`, `getParameter`, `setParameter`, `logRotate`, `setFeatureCompatibilityVersion`, `planCacheClear`, `planCacheSetFilter`, `planCacheListFilters`, `planCacheClearFilters`, `setQuerySettings`, `removeQuerySettings`, `getDefaultRWConcern`, `setDefaultRWConcern`, `getClusterParameter`, `setClusterParameter`, `setUserWriteBlockMode`, `autoCompact`, `validateDBMetadata`, `dbCheck`, `rotateCertificates`, `applyOps`, `startSession`, `endSessions`, `refreshSessions`, `killSessions`, `killAllSessions`, `killAllSessionsByPattern`, `replSetGetStatus`, `replSetGetConfig`, `replSetFreeze`, `replSetResizeOplog`, `replSetInitiate`, `replSetReconfig`, `replSetStepDown`, `replSetMaintenance`, `replSetSyncFrom`, `replSetAbortPrimaryCatchUp`, `shutdown`
+`buildInfo`, `hello`, `isMaster`, `ping`, `whatsmyuri`, `connectionStatus`, `collMod`, `collStats`, `dbStats`, `dataSize`, `create`, `drop`, `dropDatabase`, `createIndexes`, `dropIndexes`, `listCollections`, `listIndexes`, `listDatabases`, `listCommands`, `renameCollection`, `validate`, `compact`, `reIndex`, `convertToCapped`, `cloneCollectionAsCapped`, `dbHash`, `currentOp`, `killOp`, `serverStatus`, `top`, `hostInfo`, `getLog`, `getCmdLineOpts`, `connPoolStats`, `dropConnections`, `features`, `lockInfo`, `filemd5`, `fsync`, `fsyncUnlock`, `profile`, `getParameter`, `setParameter`, `logRotate`, `setFeatureCompatibilityVersion`, `planCacheClear`, `planCacheSetFilter`, `planCacheListFilters`, `planCacheClearFilters`, `setQuerySettings`, `removeQuerySettings`, `getDefaultRWConcern`, `setDefaultRWConcern`, `getClusterParameter`, `setClusterParameter`, `setUserWriteBlockMode`, `autoCompact`, `validateDBMetadata`, `dbCheck`, `rotateCertificates`, `applyOps`, `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex`, `listSearchIndexes`, `startSession`, `endSessions`, `refreshSessions`, `killSessions`, `killAllSessions`, `killAllSessionsByPattern`, `replSetGetStatus`, `replSetGetConfig`, `replSetFreeze`, `replSetResizeOplog`, `replSetInitiate`, `replSetReconfig`, `replSetStepDown`, `replSetMaintenance`, `replSetSyncFrom`, `replSetAbortPrimaryCatchUp`, `shutdown`
 
 </details>
 
@@ -137,9 +137,9 @@ All of these work, except the ones listed above as partly there.
 </details>
 
 <details>
-<summary><b>Aggregation stages</b> (43)</summary>
+<summary><b>Aggregation stages</b> (51)</summary>
 
-`$addFields`, `$set`, `$unset`, `$bucket`, `$bucketAuto`, `$count`, `$facet`, `$densify`, `$fill`, `$documents`, `$geoNear`, `$graphLookup`, `$group`, `$indexStats`, `$collStats`, `$planCacheStats`, `$limit`, `$skip`, `$match`, `$sort`, `$sortByCount`, `$lookup`, `$out`, `$merge`, `$project`, `$redact`, `$replaceRoot`, `$replaceWith`, `$sample`, `$setWindowFields`, `$unionWith`, `$unwind`, `$currentOp`, `$listLocalSessions`, `$listSessions`, `$listClusterCatalog`, `$querySettings`, `$queryStats`, `$changeStream`, `$changeStreamSplitLargeEvent`, `$rankFusion`, `$score`, `$scoreFusion`
+`$addFields`, `$set`, `$unset`, `$bucket`, `$bucketAuto`, `$count`, `$facet`, `$densify`, `$fill`, `$documents`, `$geoNear`, `$graphLookup`, `$group`, `$indexStats`, `$collStats`, `$planCacheStats`, `$limit`, `$skip`, `$match`, `$sort`, `$sortByCount`, `$lookup`, `$out`, `$merge`, `$project`, `$redact`, `$replaceRoot`, `$replaceWith`, `$sample`, `$setWindowFields`, `$unionWith`, `$unwind`, `$currentOp`, `$listLocalSessions`, `$listSessions`, `$listClusterCatalog`, `$querySettings`, `$queryStats`, `$changeStream`, `$changeStreamSplitLargeEvent`, `$rankFusion`, `$score`, `$scoreFusion`, `$search`, `$searchMeta`, `$vectorSearch` and `$listSearchIndexes` ([in part](search.md))
 
 </details>
 

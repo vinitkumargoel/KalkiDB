@@ -212,6 +212,17 @@ python3 tests/run.py --base origin/main    # also compares answers and speed wit
 | `harness`, `cases`, `speed` | only with `--base`: `tests/harness/run.py`, `tests/answers/run_cases.py` and `tests/harness/speed.py` with release builds of both versions |
 
 It needs cargo, `cc`, node, pymongo, boto3 and zstandard. What each check printed stays in `target/checks/logs`, and the files of one that failed in `target/checks/files`.
+
+`tests/run.py` leaves out three quick checks of security. Run them as well, `cargo audit` also now and then without a change, because new faults in crates become known at any time:
+
+```bash
+cargo install cargo-audit --locked --version 0.23.0   # once
+cargo audit                                           # no crate has a known fault
+python3 tests/security/release.py
+cargo build --profile quick --locked
+python3 tests/security/first_user.py --binary target/quick/kalkidb
+```
+
 Nobody tries the server on Windows here, but it has to compile. After a change in `src/base/sys` or in what only some systems have, check that, for example on Debian or Ubuntu:
 
 ```bash

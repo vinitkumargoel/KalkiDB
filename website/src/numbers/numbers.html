@@ -147,7 +147,7 @@
 <tr><th scope="row">Start, KalkiDB</th><td>0.79 s</td><td>0.77 s</td><td>3.54 s</td><td>8.43 s</td><td>33.08 s</td></tr>
 <tr><th scope="row">Start, MongoDB</th><td>0.79 s</td><td>0.77 s</td><td>0.8 s</td><td>0.83 s</td><td>0.79 s</td></tr>
 </tbody></table></div></details></div>
-<p class="n-foot">Medians of three rounds on 29 December 2026, KalkiDB at 21a66c9. Its indexes must fit in memory. <span class="n-source">Source: <code>docs/scenarios/growth.md</code></span></p>
+<p class="n-foot">Medians of three rounds on 29 December 2026, KalkiDB at 21a66c9. A later build, 9625c25, read faster in one quick round with 1 and 10 million documents; those figures are under <a href="#all">every number</a>. Its indexes must fit in memory. <span class="n-source">Source: <code>docs/scenarios/growth.md</code></span></p>
 </section>
 <!--band:canvas-->
 <section class="n-block" id="files" aria-labelledby="n-files">
@@ -197,7 +197,7 @@
 </section>
 <!--band:steel-->
 <section class="n-block" id="behind" aria-labelledby="n-behind">
-<header class="n-head"><h2 id="n-behind">Where KalkiDB is behind</h2><p>In 37 of the 276 measurements the other one is ahead: MongoDB or SQLite is faster, smaller or quicker to start. The furthest behind come first.</p></header>
+<header class="n-head"><h2 id="n-behind">Where KalkiDB is behind</h2><p>In 37 of 270 comparisons the other one is ahead: MongoDB or SQLite is faster, smaller or quicker to start. The furthest behind come first.</p></header>
 <div class="n-card">
 <div class="n-scroll" data-name="The furthest behind"><table class="n-table n-slower"><thead><tr><th scope="col">Work, and the table it is from</th><th scope="col">KalkiDB</th><th scope="col">The other one</th><th scope="col">By how much</th></tr></thead><tbody>
 <tr><th scope="row">From opening to the first answer, 1M documents<small>Footprint of the library</small></th><td>211 ms</td><td>2 ms<small>SQLite</small></td><td>105x as long</td></tr>
@@ -245,7 +245,7 @@
 </section>
 <!--band:page-->
 <section class="n-block" id="all" aria-labelledby="n-every" data-every>
-<header class="n-head"><h2 id="n-every">Every number</h2><p>276 measurements in 32 tables. A dot right of the line means that KalkiDB is ahead. In 37 it is not, and those are here too.</p></header>
+<header class="n-head"><h2 id="n-every">Every number</h2><p>276 measurements in 32 tables, 270 of them beside MongoDB or SQLite. A dot right of the line means that KalkiDB is ahead. In 37 it is not, and those are here too.</p></header>
 <div class="n-bar"><p class="n-legend"><span><i class="n-key n-dot n-kalkidb"></i>KalkiDB ahead or level</span><span><i class="n-key n-dot n-ring"></i>The other one ahead</span></p><label class="n-check" hidden><input type="checkbox" data-behind> Only where KalkiDB is behind</label></div>
 <div class="n-card n-every" style="--one:37.73%">
 <div class="n-scale" aria-hidden="true"><span></span><div><span style="left:0.00%">0.01x</span><span style="left:18.86%">0.1x</span><span style="left:37.73%">1x</span><span style="left:56.59%">10x</span><span style="left:75.46%">100x</span><span style="left:94.32%">1,000x</span></div></div>
@@ -608,7 +608,7 @@
 <div><h3>You see the gain under load</h3><p>With one connection, reads and inserts are about twice as fast, not six or seven times. Behind one Node.js process with MongoDB's driver the difference is small, because the driver is the limit.</p></div>
 <div><h3>Compare inside a table</h3><p>The tables come from different machines, settings and days. The same work has different speeds in each.</p></div>
 <div><h3>The settings</h3><p>In the main tests all servers confirm a write the same way. KalkiDB ran with <code>--threads 2</code>, one for each core of the server, where its default is at least 4. The clients had cores of their own on the same machine, so no network is in these times.</p></div>
-<div><h3>Rounds differ</h3><p>These are medians. KalkiDB's rounds differ by up to 26%, and by 44% for writes confirmed on disk. MongoDB's differ by up to a third, and by half for full scans.</p></div>
+<div><h3>Rounds differ</h3><p>Most figures are medians of several rounds. Under "Twelve more situations", the rows that were measured again after a fix come mostly from one quick round, for both databases. In the main tests KalkiDB's rounds differ by up to 26%, and by 44% for writes confirmed on disk. MongoDB's differ by up to a third, and by half for full scans.</p></div>
 <div><h3>It is a beta</h3><p>Nobody has run KalkiDB in production yet. Try it beside MongoDB, with data that you have a copy of.</p></div>
 </div>
 </section>
