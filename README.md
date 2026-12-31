@@ -71,7 +71,7 @@ Open <http://localhost:28017>, on the machine that runs the server. The port is 
 
 ![The dashboard's overview, with charts of operations and response times](docs/dashboard.png)
 
-Browse and edit collections, build indexes, try pipelines, see slow queries and who is connected, and manage users. It is part of the one program:
+Browse and edit collections, see which fields they have, build indexes, try pipelines, watch every number of the last day in charts, see slow queries and who is connected, and manage files, users and keys. It is part of the one program:
 nothing to install, and it loads nothing from the internet. [dashboard.md](docs/dashboard.md) says how to sign in, open it to other machines, or turn it off.
 
 ### Or without a server

@@ -1,4 +1,4 @@
-//! How file storage is doing, for the page "Files": what the command filesStatus doesn't say, since it is about this member alone.
+//! How file storage is doing, for the page "Buckets": what the command filesStatus doesn't say, since it is about this member alone.
 use super::stored::may_read;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};

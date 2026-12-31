@@ -5,16 +5,21 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
-| Overview | operations, response times, memory and connections, live or for the last hour or day; a warning when the backup falls behind |
-| Collections | documents to find, add, change and delete; pipelines; indexes; sizes. Deleting a collection needs its name typed |
-| Files | [stored files](files.md): buckets and folders; finding, moving, uploading and looking at files, their older versions, links for others; the settings of a bucket; how storage is doing, and what programs asked for; the keys of programs, and how they connect |
+| Overview | operations, response times, network, memory and connections, live or for up to a day; the busiest collections; a warning when a query needs an index or the backup falls behind |
+| Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
+| Databases | how large each database and collection is |
+| Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
+| Buckets | [stored files](files.md): all buckets; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
-| Connections | which programs are connected, and what runs now, with a way to stop it |
+| Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | users, roles and passwords, and who may see or change stored files |
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
 | Server | settings, disk, certificate, the log and [a file with that of a time frame](logs.md), whether [the backup](backups.md) gets everything, and the commands for one |
+
+**Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
+the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
 
 ## Signing in
 
@@ -48,9 +53,9 @@ their own. Without one, passwords cross the network readable, so rather keep it 
 `--dashboard off` turns it off. If the usual port is taken, the server starts without a dashboard and says so in its log; an address that you
 gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have no dashboard unless you give an address.
 
-## Files
+## Buckets and files
 
-The page works with or without `--s3`. Only links need that option, and programs do.
+The pages work with or without `--s3`. Only links need that option, and programs do.
 
 - **Who may do what.** The page Users gives a user the right to see files, or to change them too, with the button "Files". These are the roles
   `read` and `readWrite` on the database `kalkidb_files`, and hold for all buckets. Whoever may read or write every database, as `root`, needs
@@ -58,7 +63,7 @@ The page works with or without `--s3`. Only links need that option, and programs
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The tab Overview** shows how much there is in each bucket, how much more the disk takes before uploads are refused, and what deleted files still
-  hold. "Is all well?" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
+  hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
   that are nearly reached, each with what to do. The pages Overview and Server show the worst of it too.
 - **When a program can't upload,** look at "Requests of programs" there: the last 200 with key, address, file and answer. Choose "Only what did
   not work" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
@@ -80,10 +85,10 @@ The page works with or without `--s3`. Only links need that option, and programs
   PDFs open in a tab of their own. Of text, the first 256 KB are shown, as they are: web pages and SVG are only text here too.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
-- **Bucket settings** has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
-  delete old files, a limit, tags, and addresses that are told of changes. Making a bucket public asks for its name, and
+- **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
+  delete old files, a limit, tags, addresses that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
-- **Uploads that have not ended** are listed there with the key that began them, and can be given up. The server does that by itself after 7 days if
+- **Unfinished uploads** are listed there with the key that began them, and can be given up. The server does that by itself after 7 days if
   no rule says otherwise.
 
 ## What it costs

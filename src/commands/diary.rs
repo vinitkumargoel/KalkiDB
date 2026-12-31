@@ -772,9 +772,9 @@ pub fn tick(srv: &Server) {
         o.i64("bytesIn", did[11] as i64);
         o.i64("bytesOut", did[12] as i64);
         o.i64("processorPercent", (did[13] / secs / 10_000.0).round() as i64); // of one core
-        o.i64("connections", now[14] as i64);
+        o.i64("connections", now[recent::CONNECTIONS] as i64);
         o.i64("newConnections", made - was.made);
-        o.i64("memoryMB", now[15] as i64 >> 10);
+        o.i64("memoryMB", now[recent::MEMORY] as i64 >> 10);
         o.i64("indexMB", (work::indexed().0 >> 20) as i64);
         if let Some(d) = sys::disk(Path::new(&srv.db.dir)) {
             o.i64("diskFreeMB", (d.2 >> 20) as i64);

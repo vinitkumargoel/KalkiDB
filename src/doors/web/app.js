@@ -48,7 +48,7 @@ const explained = e => e.code === 13 ? "Your user may not see this. A user with 
 /** Who is signed in, and what the server says of itself. */
 let ME = {};
 /** What the screens show. `from` holds how many documents to skip for each page after the first, up to the one shown. */
-const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, trail: 100, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
+const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, shape: "table", trail: 100, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
 /** What came from the server. */
 const D = { dbs: [], colls: {}, open: new Set(), live: [], past: {}, ops: [], conns: [], hot: null, slow: [], building: new Set() };
 const ns = () => `${S.db}.${S.coll}`;
@@ -56,82 +56,34 @@ const refs = a => { const i = a.indexOf("."); return [a.slice(0, i), a.slice(i +
 
 // ---- pieces of a page ----
 const btn = (act, text, cls = "", arg = "") => `<button type="button" class="${cls}" data-act="${act}" data-arg="${esc(arg)}">${text}</button>`;
-const table = (heads, rows, empty = "Nothing here.") => `<div class="scroll" tabindex="0"><table><thead><tr>${heads.map(h => h[0] === ">" ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${heads.length}" class="help">${empty}</td></tr>`}</tbody></table></div>`;
+const table = (heads, rows, empty = "Nothing here.", cls = "") => `<div class="scroll ${cls}" tabindex="0"><table><thead><tr>${heads.map(h => h[0] === ">" ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${heads.length}" class="help">${empty}</td></tr>`}</tbody></table></div>`;
 const copy = t => `<div class="copy"><code>${esc(t)}</code>${btn("copy", "Copy", "small", t)}</div>`;
 const head = (t, sub, right = "") => `<div class="head"><div><h1>${t}</h1>${sub ? `<p>${sub}</p>` : ""}</div><div class="row">${right}</div></div>`;
 const facts = all => `<dl>${all.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
 /** A bar gets its width in finish(), because the server lets no style attributes through. */
 const bar = share => `<span class="bar" data-width="${Math.max(0, Math.min(100, share))}"></span>`;
-const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart) };
+const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart); $$(".scroll table", e).forEach(t => { const names = $$("th", t).map(h => h.textContent.trim()); $$("tbody tr", t).forEach(r => [...r.cells].forEach((c, i) => { if (c.colSpan === 1) c.dataset.name = names[i] })) }); $$(".tabs", e).forEach(t => { const on = $("[aria-selected=true]", t); if (on) t.scrollLeft = on.offsetLeft - t.offsetLeft - 40 }) };
 const put = (id, html) => { const e = $("#" + id); if (e && e.last !== html) { e.innerHTML = e.last = html; finish(e) } };
 
-// ---- charts ----
-// a point: insert, query, update, delete, getmore, command, aggregate; microseconds and number of reads, then of writes;
-// bytes in and out; processor time, all of these per second; connections; kilobytes of own memory
-const POINT = 16, SUMS = 14;
-const points = raw => { const v = new DataView(raw.bytes.buffer, 5), o = []; for (let i = 0; i + 4 * POINT < raw.bytes.length; i += 4 * POINT) o.push(Array.from({ length: POINT }, (_, k) => v.getFloat32(i + 4 * k, true))); return o };
-const reads = v => v[1] + v[4] + v[6], writes = v => v[0] + v[2] + v[3];
-const each = (time, n) => n > 0.01 ? time / n / 1000 : null;
-const CHARTS = {
-  ops: { lines: [reads, writes], fmt: v => per(v) + " per second", least: 3 },
-  time: { lines: [v => each(v[7], v[8]), v => each(v[9], v[10])], fmt: v => num(v, 2) + " ms", least: 0.03 },
-  ...CHARTS_OF_FILES,
-};
-const RANGES = { live: ["Live", 120, 1], hour: ["1 hour", 3600, 5], day: ["24 hours", 86400, 60] };
-const clock = (t, range) => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...range === "live" ? { second: "2-digit" } : {}, hour12: false });
-/** `data` of a chart: it has points of its own, only live ones. */
-function chart(box) {
-  const c = CHARTS[box.dataset.chart], range = c.data ? "live" : S.range, d = c.data ? c.data() : range === "live" ? D.live : D.past[range] || [], names = c.names || ["Reads", "Writes"], svg = $("svg", box), W = svg.clientWidth;
-  if (!W) return;
-  const H = 220, L = 44, R = W - 58, T = 10, B = H - 26, [, secs, step] = RANGES[range];
-  const end = d.at(-1)?.t || Date.now(), start = Math.max(end - secs * 1000, Math.min(d[0]?.t || 0, end - 30000 * Math.min(step, 10)));
-  const seen = d.filter(p => p.t >= start), bin = Math.max(1, Math.ceil(seen.length / 240)), mean = [];
-  for (let i = 0; i < seen.length; i += bin) {
-    const s = seen.slice(i, i + bin), of = f => { const v = s.map(p => f(p.v)).filter(x => x !== null); return v.length ? v.reduce((a, b) => a + b) / v.length : null };
-    mean.push({ t: s.at(-1).t, y: c.lines.map(of) });
-  }
-  const top = Math.max(c.least, ...mean.flatMap(p => p.y)), unit = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 3))).find(s => s * 3 >= top * 0.999), max = unit * 3;
-  const x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max, digits = (String(+unit.toFixed(4)).split(".")[1] || "").length;
-  let o = [0, 1, 2, 3].map(i => `<path d="M${L} ${y(unit * i)}H${R}" stroke="var(--line)"/><text x="${L - 8}" y="${y(unit * i) + 4}" text-anchor="end">${max >= 10000 ? short(unit * i) : num(unit * i, digits)}</text>`).join("");
-  [0, .5, 1].forEach((f, k) => o += `<text x="${L + (R - L) * f}" y="${H - 4}" text-anchor="${["start", "middle", "end"][k]}">${clock(start + (end - start) * f, range)}</text>`);
-  const last = mean.at(-1)?.y.map(v => y(v ?? 0)) || [B, B];
-  if (Math.abs(last[0] - last[1]) < 18) { const m = Math.min((last[0] + last[1]) / 2, B - 5), up = last[0] < last[1] ? -9 : 9; last[0] = m + up; last[1] = m - up }
-  names.forEach((name, n) => {
-    let path = "", before = null; // what is missing stays a gap
-    for (const p of mean) { if (p.y[n] === null) { before = null; continue } const at = `${x(p.t).toFixed(1)} ${y(p.y[n]).toFixed(1)}`; path += before && p.t - before < 4000 * step * bin ? `L${at}` : `M${at}L${at}`; before = p.t }
-    o += `<path d="${path}" fill="none" stroke="var(--${n ? "accent" : "ink"})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><text x="${R + 8}" y="${last[n] + 4}">${name}</text>`;
-  });
-  svg.innerHTML = o + '<path class="x" stroke="var(--muted)"/>';
-  box.plot = { mean, x, L, R, T, B, c, range, names };
-  if (box.over != null) hover(box, box.over);
-}
-function hover(box, px) {
-  const { mean, x, L, R, T, B, c, range, names } = box.plot, tip = $(".tip", box), off = px == null || !mean.length || px < L - 10 || px > R + 20;
-  box.over = off ? null : px; tip.hidden = off;
-  if (off) return $(".x", box)?.setAttribute("d", "");
-  const p = mean.reduce((a, b) => Math.abs(x(b.t) - px) < Math.abs(x(a.t) - px) ? b : a), at = x(p.t);
-  $(".x", box).setAttribute("d", `M${at} ${T}V${B}`);
-  tip.innerHTML = `<b>${clock(p.t, range)}</b>${names.map((n, i) => `<br><i class="c${i}"></i>${n} ${p.y[i] === null ? "none" : c.fmt(p.y[i])}`).join("")}`;
-  tip.style.left = Math.max(0, at + 12 + tip.offsetWidth > box.clientWidth ? at - 12 - tip.offsetWidth : at + 12) + "px";
-}
-const plot = (k, title, what = "reads and writes") => `<section><h2>${title}</h2><div class="chart" data-chart="${k}"><svg role="img" aria-label="${title}, ${what}"></svg><div class="tip" hidden></div></div></section>`;
-
 // ---- what changes while one looks ----
-/** `first` is what has to be applied before this: pollPast fills D.live only while it is empty. */
+/** `first` is what has to be applied before this: pollPast fills D.live when it is empty or old. */
 async function pollNow(first) {
   const r = await own("now"); await first;
-  const v = new DataView(r.v.bytes.buffer, 5), all = Array.from({ length: POINT }, (_, i) => v.getFloat64(8 * i, true)), before = D.now;
+  const v = new DataView(r.v.bytes.buffer, 5), all = Array.from({ length: POINT }, (_, i) => v.getFloat64(8 * i, true)), before = D.now, now = { up: Number(r.up), all }, gap = before ? now.up - Number(before.up) : 0;
   D.now = { ...r, all, at: performance.now() };
-  if (!before || r.up < before.up) return;
-  const secs = Number(r.up - before.up) / 1000;
-  if (secs > 0 && secs < 4) D.live.push({ t: Date.now(), v: all.map((x, i) => i < SUMS ? (x - before.all[i]) / secs : x) });
+  // each point is the mean of the 5 seconds before it, as those of the past are: until there are so many, the last one of the past helps out
+  if (!(gap > 0 && gap < 15000)) { D.counts = [now]; D.last = D.live.at(-1); return }
+  D.counts.push(now);
+  while (D.counts.length > 2 && now.up - D.counts[1].up >= 4900) D.counts.shift();
+  const from = D.counts[0], secs = (now.up - from.up) / 1000, share = D.last && Date.now() - D.last.t < 15000 ? Math.min(1, secs / 5) : 1;
+  D.live.push({ t: Date.now(), v: all.map((x, i) => i < SUMS ? (x - from.all[i]) / secs * share + (share < 1 ? D.last.v[i] * (1 - share) : 0) : x) });
   while (D.live.length > 150) D.live.shift();
 }
 async function pollPast() {
   const range = S.range; // the one asked for: another may be chosen while the answer is on its way
-  const r = await own("past", { day: range === "day" }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
+  const r = await own("past", { day: /^day/.test(range) }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
   if (range !== "live") D.past[range] = of;
-  else if (!D.live.length) D.live = of.slice(-24);
+  else if (!(now - D.live.at(-1)?.t < 4000)) D.live = of.slice(-24); // empty, or left alone while another page was open
 }
 const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, { $match: { active: true, microsecs_running: { $gte: 1000000 } } }, { $sort: { microsecs_running: -1 } }, { $limit: 50 }], cursor: {} };
 const pollOps = async () => D.ops = await list("admin", RUNNING);
@@ -142,12 +94,12 @@ async function pollTop() {
   if (!before) return;
   const secs = (now - before.now) / 1000, zero = { time: 0, count: 0 }, all = [];
   for (const [name, x] of Object.entries(t)) {
-    if (name === "note" || /^(local|config)\.|\.system\./.test(name)) continue;
+    if (name === "note" || /^(admin|config|local|kalkidb_files)\.|\.system\./.test(name)) continue; // the server's own: mostly this page asking
     const was = before.t[name] || {}, d = (k, f) => Math.max(0, Number(x[k][f]) - Number((was[k] || zero)[f]));
     if (d("total", "count")) all.push({ name, time: d("total", "time"), r: d("readLock", "count") / secs, w: d("writeLock", "count") / secs });
   }
   const sum = all.reduce((s, h) => s + h.time, 0) || 1;
-  D.hot = all.sort((a, b) => b.time - a.time).slice(0, 6).map(h => ({ ...h, share: 100 * h.time / sum }));
+  D.hot = all.sort((a, b) => b.time - a.time).slice(0, 8).map(h => ({ ...h, share: 100 * h.time / sum }));
 }
 async function pollConns() {
   D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
@@ -186,15 +138,16 @@ function indexFor(d) {
   // finding half of a collection is no faster through an index
   return !groups && !Object.keys(sort).length && back * 5 > d.docsExamined ? null : key;
 }
-const WAITS = { collectionLock: "Another change to the collection", catalogLock: "A change to the list of collections", transaction: "An open transaction", fsyncLock: "The lock of fsync", freeThread: "A free thread", chunkMigration: "Documents moving to another shard", diskFlush: "The disk", otherMembers: "Other members of the replica set" };
+const WAITS = { collectionLock: "Another change to the collection", catalogLock: "A change to the list of collections", transaction: "An open transaction", fsyncLock: "The lock of fsync", freeThread: "A free thread", chunkMigration: "Documents moving to another shard", diskFlush: "Writing to the disk", diskRead: "Reading from the disk", otherMembers: "Other members of the replica set" };
 const WORK = { cleaning: "Cleaning up data files", expiry: "Deleting expired documents", indexBuild: "Building an index", diskFlush: "Flushing to disk", catalogSave: "Saving the list of collections", memoryReturn: "Returning memory to the system", compression: "Compressing a data file" };
-const took = us => (us = Number(us), us < 1e6 ? `${num(us / 1000, us < 1e4 ? 2 : 0)} ms` : `${num(us / 1e6, 1)} s`);
+const took = us => (us = Number(us), us < 1e6 ? `${+(us / 1000).toFixed(us < 1e4 ? 2 : 0)} ms` : `${num(us / 1e6, 1)} s`);
 /** Who was in the way: a command, the server's own work, or reads. */
 const blamed = by => !by ? "" : by === "reads" ? ", behind reads" : `, held up by ${WORK[by] ? WORK[by][0].toLowerCase() + WORK[by].slice(1) : by}`;
 const waitTables = () => `<section><h2>What operations waited for</h2>${table(["Reason", ">Times", ">In all", ">Longest"], Object.entries(D.waits || {}).filter(([, w]) => Number(w.count)).map(([k, w]) => `<tr><td>${esc(WAITS[k] || k)}</td><td class="n">${num(w.count)}</td><td class="n">${took(w.totalMicros)}</td><td class="n">${took(w.longestMicros)}</td></tr>`), "Nothing has waited since the server started.")}</section>
 <section><h2>The server's own work</h2>${table(["Work", ">Times", ">In all", ">Longest", "When that was"], Object.entries(D.work || {}).filter(([, w]) => Number(w.runs)).map(([k, w]) => `<tr><td>${esc(WORK[k] || k)}</td><td class="n">${num(w.runs)}</td><td class="n">${took(w.totalMicros)}</td><td class="n">${took(w.longestMicros)}</td><td>${since(w.longestAt)}</td></tr>`), "None since the server started.")}</section>`;
 async function loadSlow() {
   const r = await own("slow"), all = new Map();
+  r.list = r.list.filter(d => !(d.appName === "KalkiDB dashboard" && (d.command?.filesStatus || d.command?.pipeline?.[0]?.$collStats || /^(admin|kalkidb_files)\./.test(d.ns)))); // the page's own questions
   D.limit = r.ms; D.waits = r.waits; D.work = r.work;
   for (const d of r.list) {
     const w = wants(d), text = w.stages.length ? `[${w.stages.map(s => s === "$match" ? `$match ${shapeText(w.filter)}` : s).join(", ")}]` : Object.keys(w.filter).length ? shapeText(w.filter) : "";
@@ -214,6 +167,7 @@ async function loadSlow() {
     }
   }));
   D.slow = groups;
+  D.each = r.list.map(d => ({ t: +d.ts, y: Number(d.millis), kind: /^(insert|update|remove)$/.test(d.op) || /^(insert|update|delete|findAndModify|bulkWrite)$/.test(Object.keys(d.command || {})[0]) ? 1 : 0, what: d.ns }));
 }
 const missing = () => D.slow.filter(s => s.key && !s.made);
 const building = (place, key) => D.building.has(`${place} ${nameOf(key)}`);
@@ -262,6 +216,7 @@ const LOAD = {
       D.plan = planOf(plan?.queryPlanner?.winningPlan);
     } catch (e) { if (e.code === "gone") throw e; if (mine !== asking) return; D.wrong = e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped. An index on the fields of the filter makes it faster.` : e.message }
   },
+  fields: loadFields,
   pipeline: async () => {},
   indexes: async () => {
     const [stats, all] = await Promise.all([may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } })), list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })]);
@@ -290,48 +245,53 @@ const tiles = () => {
   const p = D.live.at(-1)?.v, n = D.now;
   if (!n) return "";
   const each1 = (time, runs) => { const ms = p && each(time, runs); return ms ? `${num(ms, 2)} ms each` : "None right now" };
-  return [["Reads per second", p ? per(reads(p)) : "–", p ? each1(p[7], p[8]) : ""], ["Writes per second", p ? per(writes(p)) : "–", p ? each1(p[9], p[10]) : ""],
-    ["Memory", size(n.all[15] * 1024), `and ${size(Number(n.file) * 1024)} of file cache`], ["Connections", num(n.all[14]), `of ${num(n.most)} allowed`]]
-    .map(t => `<div class="tile"><span>${t[0]}</span><b>${t[1]}</b><span>${t[2]}</span></div>`).join("");
+  return tile("Reads per second", p ? per(reads(p)) : "–", p ? each1(p[7], p[8]) : "", spark(reads)) + tile("Writes per second", p ? per(writes(p)) : "–", p ? each1(p[9], p[10]) : "", spark(writes, 1))
+    + tile("Processor", p ? percent(processor(p)) : "–", `of ${many(n.cores, "core")}`, spark(processor, 2)) + tile("Memory", size(n.all[MEMORY] * 1024), `and ${size(Number(n.file) * 1024)} of file cache`, spark(v => v[MEMORY], 4))
+    + tile("Connections", num(n.all[CONNS]), `of ${num(n.most)} allowed`, spark(v => v[CONNS], 3));
 };
 const up = () => state("ok", `Running for ${span(Number(D.now.up) / 1000)}`);
 const hot = () => D.hot ? table(["Collection", "Share of time", ">Reads/s", ">Writes/s"], D.hot.map(h => `<tr><td>${btn("open", esc(h.name), "link", h.name)}</td><td><div class="share"><span>${num(h.share, 1)}%</span><span>${bar(h.share)}</span></div></td><td class="n">${per(h.r)}</td><td class="n">${per(h.w)}</td></tr>`), "Nothing was read or written in the last seconds.") : '<p class="help">Measuring for a few seconds.</p>';
-const charts = () => `<div class="two">${plot("ops", "Operations per second")}${plot("time", "Average response time, ms")}</div>`;
+const charts = () => `<div class="two">${plot("ops")}${plot("time")}${plot("net")}${plot("docs")}</div>`;
+/** What this server is and how it is set up, in short. */
+const deployed = () => facts([["Version", esc(ME.version)], ["Kind", ME.set ? `${D.hello?.isWritablePrimary ? "Primary" : "Member"} of ${esc(ME.set)}` : "Single server"], ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off")], ["Encryption", ME.tls ? state("ok", "On") : '<span class="help">Off</span>'],
+  D.maySave && ["Backup", !D.saved ? state("info", "Off") : late() || D.saved.state === "failing" ? state("bad", "Behind") : D.saved.state === "waiting" ? state("info", "Waiting") : state("ok", "Up to date")], D.disk && ["Free disk", `${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} of ${size(D.disk.fsTotalSize)}`], D.used != null && ["Data on the disk", size(D.used)]]);
 const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(ME.set)}` : ` · member of ${esc(ME.set)}` : "";
 const asksAlert = () => D.waits4me?.length ? alert(`<b>${D.waits4me.length === 1 ? "An agent waits" : `${num(D.waits4me.length)} changes wait`} for your approval.</b> Nothing happens until you decide. <a href="#agents">Review</a>`, "warn") : "";
 // what the server says of --backupTo
 const loadSaved = async () => { D.saved = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb?.backup };
 const late = () => D.saved && (D.saved.state === "failing" || D.saved.state === "ok" && !D.saved.message && Number(D.saved.secondsBehind) > 300);
 const savedAlert = () => late() ? alert(`<b>The backup doesn't get what is new.</b> ${esc(D.saved.message || "")} ${D.saved.savedUpTo ? `It holds everything up to ${since(D.saved.savedUpTo)}.` : "It holds nothing yet."}`) : "";
-const savedFact = () => { const b = D.saved; return !b ? state("warn", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
+const savedFact = () => { const b = D.saved; return !b ? state("info", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
 const V = {
   overview: {
-    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow()), may(loadSaved()), pollWaiting(), loadStoredLine()]) },
-    html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, `<div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([k, r]) => `<button type="button" data-act="range" data-arg="${k}" aria-pressed="${S.range === k}">${r[0]}</button>`).join("")}</div>${S.range === "live" ? btn("pause", S.paused ? "Resume" : "Pause") : ""}`)
+    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow()), may(loadSaved().then(() => true)).then(r => D.maySave = r), pollWaiting(), loadStoredLine(), loadSizes()]) },
+    html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ranges())
       + (missing().length ? alert(`<b>${many(missing().length, "slow query")} would be faster with an index.</b> The slowest took ${num(Math.max(...missing().map(s => s.max)))} ms. <a href="#slow-queries">Show slow queries</a>`, "warn") : "")
-      + `<div id="saved">${savedAlert()}</div><div id="storedalert">${storedAlert()}</div><div id="asks">${asksAlert()}</div><div class="tiles" id="tiles">${tiles()}</div><div id="stored">${storedShort()}</div>${charts()}<div class="two"><section><h2>Busiest collections</h2><div id="hot">${hot()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section></div>`,
-    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (n % 5 === 4 && ME.auth) p.push(pollWaiting()); if (n % 30 === 9) p.push(may(loadSaved()), loadStoredLine()); if (S.range !== "live" && n % (S.range === "hour" ? 5 : 60) === 0) p.push(pollPast()); return p },
-    show: () => { put("up", up()); put("saved", savedAlert()); put("storedalert", storedAlert()); put("stored", storedShort()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); if (!S.paused || S.range !== "live") $$(".chart").forEach(chart) },
+      + `<div id="saved">${savedAlert()}</div><div id="storedalert">${storedAlert()}</div><div id="asks">${asksAlert()}</div><div class="tiles five" id="tiles">${tiles()}</div>${charts()}<div class="most"><section><div class="head"><h2>Busiest collections</h2><a class="more" href="#databases">All databases</a></div><div id="hot">${hot()}</div></section><section><div class="head"><h2>This server</h2><a class="more" href="#server">Settings and log</a></div>${deployed()}<div id="stored">${storedShort()}</div></section></div><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section>`,
+    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (n % 5 === 4 && ME.auth) p.push(pollWaiting()); if (n % 30 === 9) p.push(may(loadSaved()), loadStoredLine()); return [...p, ...pastDue(n)] },
+    show: () => { put("up", up()); put("saved", savedAlert()); put("storedalert", storedAlert()); put("stored", storedShort()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); drawCharts() },
   },
+  metrics: METRICS_PAGE, databases: DATABASES_PAGE, buckets: BUCKETS_PAGE,
   collections: { load: async () => { await loadDbs(); await loadColl() }, html: collections },
-  files: { load: loadFiles, html: filesPage, get tick() { return F.tab === "overview" ? storageTick : undefined }, show: storageShow },
+  files: { load: loadFiles, html: filesPage },
   "slow-queries": {
     load: loadSlow,
     html: () => head("Slow queries", `Operations that took ${num(D.limit || 100)} ms or longer, alike ones together. The server keeps the last 200 in memory.`, btn("reload", "Refresh") + btn("threshold", "Change limit"))
+      + (D.slow.length ? `<div class="tiles">${tile("Kinds of slow queries", num(D.slow.length), `${many(D.each.length, "operation")} in all`)}${tile("Slowest", took(1000 * Math.max(...D.slow.map(s => s.max))), "of those kept")}${tile("Would be faster with an index", num(missing().length), missing().length ? "marked below" : "nothing to do")}${tile("Waited for others", took(D.slow.reduce((n, s) => n + s.wait, 0)), "in all")}</div>${plot("slow")}` : "")
       + table(["Query", "Collection", ">Runs", ">Average", ">Slowest", ">Waited", ">Read per result", "Suggestion"], D.slow.map((s, i) => `<tr data-act="slow" data-arg="${i}" tabindex="0"><td class="mono cut" title="${esc(s.what)} ${esc(s.text)}">${esc(s.what)} ${esc(s.text)}</td><td>${esc(s.ns)}</td><td class="n">${num(s.runs)}</td><td class="n">${num(s.sum / s.runs)} ms</td><td class="n">${num(s.max)} ms</td><td class="n">${s.wait >= 1000 ? `${num(s.wait / 1000 / s.runs)} ms` : ""}</td><td class="n">${s.read ? num(s.read / Math.max(1, s.back)) : ""}</td><td>${!s.key ? '<span class="help">None</span>' : s.made ? state("ok", "Index is there") : building(s.ns, s.key) ? state("info", "Index building") : state("warn", "Add an index")}</td></tr>`), `Nothing has taken ${num(D.limit || 100)} ms since the server started.`) + waitTables(),
   },
   connections: {
-    load: async () => { D.shy = null; try { await Promise.all([pollNow(), pollConns(), pollOps()]) } catch (e) { if (e.code !== 13) throw e; D.shy = e } },
-    html: () => head("Connections", D.now && !D.shy ? `${num(D.now.all[14])} open of ${num(D.now.most)} allowed. ${num(D.now.made)} since the server started, ${Number(D.now.refused) ? num(D.now.refused) : "none"} refused.` : "")
-      + (D.shy ? alert(explained(D.shy), "info") : `<section><h2>Programs</h2><div id="conns">${connTable()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable()}</div></section>`) + `<section><h2>Connect a program</h2>${copy(uri("<password>"))}${ME.auth ? '<p class="help">Put the password of the user in place of &lt;password&gt;.</p>' : ""}</section>`,
-    tick: n => D.shy ? [] : [...n % 2 ? [] : [pollOps()], ...n % 5 ? [] : [pollConns()]],
-    show: () => { put("conns", connTable()); put("ops", opsTable()) },
+    load: async () => { D.shy = null; try { const past = S.range === "live" ? pollPast() : null; await Promise.all([past, pollNow(past), pollConns(), pollOps()]) } catch (e) { if (e.code !== 13) throw e; D.shy = e } },
+    html: () => head("Connections", D.now && !D.shy ? `${num(D.now.all[CONNS])} open of ${num(D.now.most)} allowed. ${num(D.now.made)} since the server started, ${Number(D.now.refused) ? num(D.now.refused) : "none"} refused.` : "")
+      + (D.shy ? alert(explained(D.shy), "info") : `${plot("open")}<section><h2>Programs</h2><div id="conns">${connTable()}</div></section><section><h2>Running now</h2><div id="ops">${opsTable()}</div></section>`) + `<section><h2>Connect a program</h2>${copy(uri("<password>"))}${ME.auth ? '<p class="help">Put the password of the user in place of &lt;password&gt;.</p>' : ""}</section>`,
+    tick: n => D.shy ? [] : [pollNow(), ...n % 2 ? [] : [pollOps()], ...n % 5 ? [] : [pollConns()]],
+    show: () => { put("conns", connTable()); put("ops", opsTable()); $$(".chart").forEach(chart) },
   },
   users: {
-    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app)\./.test(u.user))) },
+    load: async () => { const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]); D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app|s3)\./.test(u.user))) },
     html: () => head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
       + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with --auth.", "warn"))
-      + table(["User", "Database", "May do", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><b>${esc(u.user)}</b>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : r.db === "kalkidb_files" && FILE_RIGHTS[r.role] || `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${u.roles.some(r => r.role === u.user) ? "" : btn("filesright", "Files", "small", i) /* (a key has its own rights) */} ${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
+      + table(["User", "Database", "Permissions", ""], (D.users || []).map((u, i) => { const me = u.user === ME.user && u.db === ME.db; return `<tr><td><span class="named"><i class="face" aria-hidden="true">${esc((u.user[0] || "?").toUpperCase())}</i><b>${esc(u.user)}</b></span>${me ? ' <span class="help">you</span>' : ""}</td><td>${esc(u.db)}</td><td>${u.roles.map(r => esc(r.role === "root" ? "Everything (root)" : r.db === "kalkidb_files" && FILE_RIGHTS[r.role] || `${r.role} on ${r.db}`)).join(", ") || '<span class="help">Nothing</span>'}</td><td class="n">${u.roles.some(r => r.role === u.user) ? "" : btn("filesright", "Files", "small", i) /* (a key has its own rights) */} ${btn("password", "Change password", "small", i)} ${me ? "" : btn("deluser", "Delete", "small danger", i)}</td></tr>` }), "There are no users yet."),
   },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentTable()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth ? [] : [loadKeys()], show: () => put("keys", keyTable()) },
@@ -352,7 +312,7 @@ ${D.log ? `<section><div class="head"><h2>Log</h2><div class="row"><label class=
 };
 const address = () => D.hello?.me || `${location.hostname}:${ME.port}`;
 const uri = password => { const more = [ME.auth && ME.db && `authSource=${encodeURIComponent(ME.db)}`, ME.set && `replicaSet=${encodeURIComponent(ME.set)}`, ME.tls && "tls=true"].filter(Boolean).join("&"); return `mongodb://${ME.auth ? encodeURIComponent(ME.user) + (password ? ":" + password : "") + "@" : ""}${location.hostname}:${ME.port}/${more ? "?" + more : ""}` };
-const connTable = () => { const most = Math.max(1, ...D.conns.map(c => c.n)); return table(["Program", "Driver", ...ME.auth ? ["User"] : [], "Address", ">Connections", ""], D.conns.map(({ _id: c, n }) => `<tr><td><b>${esc(c.app || "Unnamed")}</b></td><td>${esc([c.driver, c.version].map(s => String(s || "").replace(/\|+[^|]{0,1}$|\|$/, "").replaceAll("|", " ")).join(" ").trim())}</td>${ME.auth ? `<td>${esc(c.user || "")}</td>` : ""}<td>${esc(c.from || "")}</td><td class="n">${num(n)}</td><td class="wide">${bar(100 * n / most)}</td></tr>`), "No program is connected.") };
+const connTable = () => { const users = ME.auth && D.conns.some(c => c._id.user), most = Math.max(1, ...D.conns.map(c => c.n)); return table(["Program", "Driver", ...users ? ["User"] : [], "Address", ">Connections", ""], D.conns.map(({ _id: c, n }) => `<tr><td><b>${esc(c.app || "Unnamed")}</b></td><td>${esc([c.driver, c.version].map(s => String(s || "").replace(/\|+[^|]{0,1}$|\|$/, "").replaceAll("|", " ")).join(" ").trim())}</td>${users ? `<td>${esc(c.user || "")}</td>` : ""}<td>${esc(c.from || "")}</td><td class="n">${num(n)}</td><td class="wide">${bar(100 * n / most)}</td></tr>`), "No program is connected.") };
 const LEVELS = { I: '<span class="help">Info</span>', W: state("warn", "Warning"), E: state("bad", "Error") };
 const logRows = () => `<div class="log">${table(["When", "Level", "Message"], D.log.filter(l => l.msg.toLowerCase().includes(S.log.toLowerCase())).slice(0, 300).map(l => `<tr><td class="nowrap">${since(new Date(l.t.$date))}</td><td>${LEVELS[l.s] || esc(l.s)}</td><td>${esc(l.msg)}</td></tr>`), "No line has that text.")}</div>`;
 
@@ -379,15 +339,17 @@ function replication() {
 }
 
 // ---- the collections screen ----
+/** A field that leaves only the names with a text in them, above a list of many. */
+const sifter = () => `<label class="with">${sign("search")}<input id="treeq" placeholder="Find" aria-label="Part of a name" value="${esc(D.sift || "")}" autocomplete="off" spellcheck="false"></label>`;
+function sift(e) { D.sift = e.value; for (const b of $$(".tree > div > button")) b.hidden = !b.textContent.toLowerCase().includes(e.value.toLowerCase()) }
 function collections() {
-  const top = head("Collections", "", btn("newcoll", "New collection"));
+  const s = D.stats, top = S.coll ? head(`<span class="cut">${esc(ns())}</span>`, kindOf() === "view" ? "A view: a pipeline over another collection" : s ? `${many(s.count ?? 0, "document")} · ${size(s.size)} of data · ${size(s.totalIndexSize)} of indexes` : "", btn("newcoll", "New collection")) : head("Collections", "", btn("newcoll", "New collection"));
   if (!S.db) return top + `<p>There are no collections yet. Programs create them by adding documents, or add one here.</p>`;
   const pick = `<label class="pick">Collection<select data-pick>${D.dbs.map(d => `<optgroup label="${esc(d)}">${(D.colls[d] || []).map(c => `<option value="${esc(d + "." + c.name)}" ${d + "." + c.name === ns() ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
-  const tree = `<nav class="tree" aria-label="Collections">${D.dbs.map(d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(d)}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => `<button type="button" data-act="open" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(c.name)}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`).join("") : ""}</div>`).join("")}</nav>`;
+  const tree = `<nav class="tree" aria-label="Collections">${sifter()}${D.dbs.map(d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(d)}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => `<button type="button" data-act="open" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(c.name)}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`).join("") : ""}</div>`).join("")}</nav>`;
   if (!S.coll) return `${top}${pick}<div class="browse">${tree}<p class="help">${esc(S.db)} has no collection that your user may see.</p></div>`;
-  const c = D.stats, view = kindOf() === "view", tabs = { documents: "Documents", pipeline: "Pipeline", ...view ? {} : { indexes: c ? `Indexes (${c.nindexes})` : "Indexes" }, details: "Details" };
-  return `${top}${pick}<div class="browse">${tree}<div class="col"><div><h2>${esc(ns())}</h2><p class="help">${view ? "A view: a pipeline over another collection" : c ? `${many(c.count ?? 0, "document")} · ${size(c.size)} of data · ${size(c.totalIndexSize)} of indexes` : ""}</p></div>
-<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="tab" data-arg="${k}" aria-selected="${S.tab === k}">${t}</button>`).join("")}</div>${T[S.tab](c)}</div></div>`;
+  const c = D.stats, view = kindOf() === "view", tabs = { documents: "Documents", pipeline: "Pipeline", fields: "Fields", ...view ? {} : { indexes: c ? `Indexes (${c.nindexes})` : "Indexes" }, details: "Details" };
+  return `${top}${pick}<div class="browse">${tree}<div class="col"><div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="tab" data-arg="${k}" aria-selected="${S.tab === k}">${t}</button>`).join("")}</div>${T[S.tab](c)}</div></div>`;
 }
 const T = {
   documents: c => {
@@ -395,10 +357,11 @@ const T = {
     const plan = D.plan || [], ix = plan.filter(p => p.indexName), key = suggested();
     const how = !plan.length ? "" : ix.length ? state("ok", `Used index ${esc(ix[0].indexName)}`) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? state("ok", "Found by _id") : plan.some(p => p.stage === "COLLSCAN") ? `${state("warn", c ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection")} ${key ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
     return `<form class="find" data-form="find"><label>Filter<input class="mono" name="filter" spellcheck="false" autocomplete="off" placeholder='{ status: "paid", total: { $gt: 100 } }' value="${esc(S.filter)}"></label><label>Sort<input class="mono" name="sort" spellcheck="false" autocomplete="off" placeholder="{ at: -1 }" value="${esc(S.sort)}"></label><div class="row"><button class="main">Find</button>${S.filter || S.sort ? btn("clear", "Clear") : ""}</div></form>
-${D.wrong ? alert(esc(D.wrong)) : !D.rows ? '<p class="help">Loading.</p>' : `<div class="head"><div class="row">${how || '<span class="help">Select a row to see the whole document.</span>'}</div>${kindOf() === "view" ? "" : btn("insert", "Add document")}</div>
-${table(cols.length ? cols.map(k => (number(k) ? ">" : "") + esc(k)) : ["Documents"], rows.map((d, i) => `<tr data-act="doc" data-arg="${i}" tabindex="0">${cols.map(k => `<td class="cut ${number(k) ? "n" : ""}">${cell(d.get(k))}</td>`).join("")}</tr>`), S.from.length ? "There are no more documents." : S.filter ? "No document matches this filter." : "There are no documents yet.")}
+${D.wrong ? alert(esc(D.wrong)) : !D.rows ? '<p class="help">Loading.</p>' : `<div class="head"><div class="row">${how || `<span class="help">Select a ${S.shape === "json" ? "document to edit it" : "row to see the whole document"}.</span>`}</div><div class="row"><div class="seg" role="group" aria-label="Show documents as">${[["table", "Table"], ["json", "JSON"]].map(([k, t]) => `<button type="button" data-act="shape" data-arg="${k}" aria-pressed="${S.shape === k}">${t}</button>`).join("")}</div>${kindOf() === "view" ? "" : btn("insert", "Add document")}</div></div>
+${S.shape === "json" && rows.length ? `<div class="docs">${rows.map((d, i) => { const text = show(d, true), long = text.split("\n").length > 11; return `<div class="doc ${long ? "long" : ""}"><pre role="button" data-act="doc" data-arg="${i}" tabindex="0">${paint(text)}</pre>${long ? btn("whole", "Show all", "small") : ""}</div>` }).join("")}</div>` : table(cols.length ? cols.map(k => (number(k) ? ">" : "") + esc(k)) : ["Documents"], rows.map((d, i) => `<tr data-act="doc" data-arg="${i}" tabindex="0">${cols.map(k => `<td class="cut ${number(k) ? "n" : ""}">${cell(d.get(k))}</td>`).join("")}</tr>`), S.from.length ? "There are no more documents." : S.filter ? "No document matches this filter." : "There are no documents yet.", "wideonly")}
 <div class="head"><span class="help">${rows.length ? `Documents ${num((S.from.at(-1) || 0) + 1)} to ${num((S.from.at(-1) || 0) + rows.length)}` : ""}</span><div class="row"><button type="button" data-act="page" data-arg="-1" ${S.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="page" data-arg="1" ${D.next ? "" : "disabled"}>Next</button></div></div>`}`;
   },
+  fields: fieldsTab,
   pipeline: () => `<form class="fields" data-form="pipe"><label>Stages<textarea name="pipe" rows="7" spellcheck="false">${esc(S.pipe)}</textarea></label><div class="row"><button class="main">Run</button><span class="help">Stops after ${READ_TIME / 1000} seconds. Shows the first 20 results.</span></div></form><div id="piped">${piped()}</div>`,
   indexes: c => `<div class="head"><p class="help">Indexes are kept in memory${c ? `, ${size(c.totalIndexSize)} here` : ""}. One that is never used can go.</p>${btn("newindex", "New index")}</div>` + table(["Name", "Fields", "Options", ">Size", ">Times used", ""], (D.ix || []).map((i, n) => `<tr><td><b>${esc(i.name)}</b></td><td class="mono">${esc(show(i.key))}</td><td>${esc(options(i))}</td><td class="n">${i.size != null ? size(i.size) : ""}</td><td class="n">${i.uses == null ? "" : Number(i.uses) ? num(i.uses) : i.name === "_id_" ? "0" : state("warn", "Never")}</td><td class="n">${i.name === "_id_" ? "" : btn("dropindex", "Delete", "small danger", n)}</td></tr>`).concat([...D.building].filter(b => b.startsWith(ns() + " ")).map(b => `<tr><td><b>${esc(b.slice(ns().length + 1))}</b></td><td colspan="5">${state("info", "Building")}</td></tr>`))),
   details: c => {
@@ -506,7 +469,7 @@ const waitList = () => (D.waits4me || []).length ? `<section class="waits"><h2>W
 const writeTable = () => `${table(["When", "Agent", "What", "Collection", ">Documents", "Decided by", "State"], (D.writes || []).filter(w => w.state !== "waiting").map(w => `<tr data-act="write" data-arg="${esc(w._id)}" tabindex="0"><td class="nowrap">${since(w.at)}</td><td>${esc(plain(w.label))}</td><td>${WRITE[w.act] || esc(w.act)}</td><td class="cut" title="${esc(placeOf(w))}">${esc(plain(placeOf(w)))}</td><td class="n">${w.done == null || w.kind == null ? "" : num(w.done)}</td><td>${w.by ? esc(w.by) : w.approval === false ? '<span class="help">Allowed</span>' : ""}</td><td>${wstate(w)}</td></tr>`), "No agent has changed anything yet.")}${(D.writes || []).length >= S.trail && S.trail < 1000 ? `<div>${btn("oldwrites", "Show older")}</div>` : ""}`;
 /** The documents of a change, some at a time. */
 const changesOf = (id, r, from) => r.changes.map(change).join("") + (r.more ? `<div>${btn("morechanges", "Show more", "small", `${id} ${from + r.changes.length}`)}</div>` : "");
-const agentTable = () => table(["Agent", "May", "Collections", ">Calls", "Last call", "Key ends", "State"], (D.agents || []).map((a, i) => `<tr data-act="agent" data-arg="${i}" tabindex="0"><td><b>${esc(a.label)}</b></td><td>${powers(a)}</td><td class="cut" title="${esc(a.access.map(placeText).join("\n"))}">${a.access.length ? esc(a.access.length > 2 ? many(a.access.length, "entry") : a.access.map(placeText).join("; ")) : ""}</td><td class="n">${num(a.calls)}</td><td>${a.last ? since(a.last) : "Never"}</td><td>${a.expires ? day(a.expires) : "Never"}</td><td>${agentState(a)}</td></tr>`), "There are no agents yet.");
+const agentTable = () => table(["Agent", "Permissions", "Collections", ">Calls", "Last call", "Expires", "State"], (D.agents || []).map((a, i) => `<tr data-act="agent" data-arg="${i}" tabindex="0"><td><b>${esc(a.label)}</b></td><td>${powers(a)}</td><td class="cut" title="${esc(a.access.map(placeText).join("\n"))}">${a.access.length ? esc(a.access.length > 2 ? many(a.access.length, "entry") : a.access.map(placeText).join("; ")) : ""}</td><td class="n">${num(a.calls)}</td><td>${a.last ? since(a.last) : "Never"}</td><td>${a.expires ? day(a.expires) : "Never"}</td><td>${agentState(a)}</td></tr>`), "There are no agents yet.");
 function agents() {
   const top = "AI agents such as Claude Code, Codex and Cursor can use this database. Each has a key, and may do only what you allow here.";
   if (!ME.auth) return head("Agents", top) + alert("<b>This server doesn't ask for a sign-in,</b> so agents can't be told apart from anyone else. Start it with --auth, and with --mcp to let agents in.", "warn") + copy(`kalkidb --auth --mcp ${ME.port + 2000} …`);
@@ -529,9 +492,9 @@ const placeRow = (a = {}) => {
 const LIMITS = [["seconds", "Seconds for a call", 10], ["docs", "Documents in an answer", 100], ["kb", "Kilobytes in an answer", 256], ["minute", "Calls in a minute", 60], ["once", "Calls at a time", 2], ["writes", "Documents changed by a call", 100]];
 const tick = (name, on, text, help) => `<label class="check"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span>${text}<span class="help">${help}</span></span></label>`;
 const agentForm = a => `<label>Name<input name="label" value="${esc(a.label || "")}" maxlength="80" placeholder="Claude Code of the shop team" autocomplete="off" required></label>
-<div class="places"><h3>May use these collections</h3>${(a.access || [{}]).map(placeRow).join("")}<div>${btn("addplace", "Add another", "small")}</div></div>
+<div class="places"><h3>Permissions</h3>${(a.access || [{}]).map(placeRow).join("")}<div>${btn("addplace", "Add another", "small")}</div></div>
 <div class="places"><h3>May also see</h3>${tick("perf", a.perf, "How the server performs", "Slow queries, running operations, missing indexes, load. Names of all collections and fields can stand in them.")}${tick("values", a.values, "Values in slow queries", "Without this, an agent sees &lt;string&gt; in place of what people searched for. With it, also values of hidden fields.")}${tick("log", a.log, "The server's log", "Its lines can hold user names, addresses and parts of documents.")}</div>
-<label>Key ends on<input type="date" name="expires" value="${a.expires ? a.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never ends.</span></label>
+<label>Expires on<input type="date" name="expires" value="${a.expires ? a.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never expires.</span></label>
 <details><summary>Limits</summary><div class="fields">${LIMITS.map(([k, t, n]) => `<label>${t}<input name="${k}" inputmode="numeric" value="${a.limits ? num(a.limits[k]).replaceAll(",", "") : n}" autocomplete="off" required></label>`).join("")}${tick("scans", a.scans, "May read large collections from end to end", "Otherwise a search in more than 100,000 documents needs an index.")}<label>Only from these addresses<input name="from" value="${esc((a.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address.</span></label></div></details>`;
 const words = s => s.split(",").map(x => x.trim()).filter(Boolean);
 function agentFrom(f) {
@@ -563,7 +526,7 @@ const KEY_MAY = { read: "Read", write: "Read and write", manage: "Read, write, a
 const KEY_LIMITS = [["seconds", "Seconds for a command", 30], ["minute", "Commands in a minute", 6000], ["once", "Commands at a time", 32]];
 const keyPlace = a => a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`;
 const keyState = k => k.stopped ? state("warn", "Stopped") : k.expires && k.expires <= Date.now() ? state("warn", "Expired") : ME.httpPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
-const keyTable = () => table(["Key", "May", "Collections", ">Commands", "Last used", "Ends", "State"], (D.keys || []).map((k, i) => `<tr data-act="apikey" data-arg="${i}" tabindex="0"><td><b>${esc(k.label)}</b></td><td>${[...new Set(k.access.map(a => KEY_MAY[a.level]))].join("; ")}</td><td class="cut" title="${esc(k.access.map(keyPlace).join("\n"))}">${esc(k.access.length > 2 ? many(k.access.length, "entry") : k.access.map(keyPlace).join("; "))}</td><td class="n">${num(k.calls)}</td><td>${k.last ? since(k.last) : "Not since the start"}</td><td>${k.expires ? day(k.expires) : "Never"}</td><td>${keyState(k)}</td></tr>`), "There are no keys yet.");
+const keyTable = () => table(["Key", "Permissions", "Collections", ">Commands", "Last used", "Expires", "State"], (D.keys || []).map((k, i) => `<tr data-act="apikey" data-arg="${i}" tabindex="0"><td><b>${esc(k.label)}</b></td><td>${[...new Set(k.access.map(a => KEY_MAY[a.level]))].join("; ")}</td><td class="cut" title="${esc(k.access.map(keyPlace).join("\n"))}">${esc(k.access.length > 2 ? many(k.access.length, "entry") : k.access.map(keyPlace).join("; "))}</td><td class="n">${num(k.calls)}</td><td>${k.last ? since(k.last) : "Not since the start"}</td><td>${k.expires ? day(k.expires) : "Never"}</td><td>${keyState(k)}</td></tr>`), "There are no keys yet.");
 function apiKeys() {
   const top = "With a key, a program uses this database over HTTP, for example a Cloudflare Worker. It may do only what you allow here.";
   if (!ME.auth) return head("API keys", top) + alert("<b>This server doesn't ask for a sign-in,</b> so it can't take keys. Start it with --auth and --http.", "warn") + copy(`kalkidb --auth --http ${ME.port + 3000} …`);
@@ -573,12 +536,12 @@ function apiKeys() {
 }
 const keyRow = (a = {}) => {
   const now = a.db ? `${a.db}.${a.coll ?? ""}` : "", known = D.dbs.filter(d => !HIDDEN.has(d)).flatMap(d => [`${d}.`, ...(D.colls[d] || []).filter(c => !c.name.startsWith("system.")).map(c => `${d}.${c.name}`)]);
-  return `<div class="place keyplace"><label>Database or collection<select name="place"><option value="">Choose</option>${(now && !known.includes(now) ? [now, ...known] : known).map(p => `<option value="${esc(p)}" ${p === now ? "selected" : ""}>${p.endsWith(".") ? `All of ${esc(p.slice(0, -1))}` : esc(p)}</option>`).join("")}</select></label><label>May<select name="level">${Object.entries(KEY_MAY).map(([k, t]) => `<option value="${k}" ${a.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>${btn("dropplace", "Remove", "small")}</div>`;
+  return `<div class="place keyplace"><label>Database or collection<select name="place"><option value="">Choose</option>${(now && !known.includes(now) ? [now, ...known] : known).map(p => `<option value="${esc(p)}" ${p === now ? "selected" : ""}>${p.endsWith(".") ? `All of ${esc(p.slice(0, -1))}` : esc(p)}</option>`).join("")}</select></label><label>Access<select name="level">${Object.entries(KEY_MAY).map(([k, t]) => `<option value="${k}" ${a.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>${btn("dropplace", "Remove", "small")}</div>`;
 };
 const keyForm = k => `<label>Name<input name="label" value="${esc(k.label || "")}" maxlength="80" placeholder="Worker of the shop" autocomplete="off" required></label>
-<div class="places"><h3>May use</h3>${(k.access || [{}]).map(keyRow).join("")}<div>${btn("addkeyplace", "Add another", "small")}</div></div>
+<div class="places"><h3>Permissions</h3>${(k.access || [{}]).map(keyRow).join("")}<div>${btn("addkeyplace", "Add another", "small")}</div></div>
 <label>Or a database that isn't there yet<input name="newdb" autocomplete="off" spellcheck="false" placeholder="shop"><span class="help">The key may do in it what is chosen in the first line above.</span></label>
-<label>Key ends on<input type="date" name="expires" value="${k.expires ? k.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never ends.</span></label>
+<label>Expires on<input type="date" name="expires" value="${k.expires ? k.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never expires.</span></label>
 <details><summary>Limits</summary><div class="fields">${KEY_LIMITS.map(([n, t, d]) => `<label>${t}<input name="${n}" inputmode="numeric" value="${k.limits ? num(k.limits[n]).replaceAll(",", "") : d}" autocomplete="off" required></label>`).join("")}<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address. Behind a tunnel or another web server, this needs --httpProxy.</span></label></div></details>`;
 function keyFrom(f) {
   const levels = f.getAll("level"), access = f.getAll("place").map((p, i) => { const [db, coll] = refs(p); return { db, ...coll && { coll }, level: levels[i] } }).filter(a => a.db), limits = {};
@@ -600,12 +563,13 @@ function showApiKey(title, key, access) {
 
 // ---- the door ----
 const here = () => /^(localhost|127\..*|\[::1\])$/.test(location.hostname);
-const door = () => { const first = ME.first; return `<div class="door"><div class="brand"><img src="logo.svg" alt="KalkiDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
+const door = () => { const first = ME.first; return `<div class="door"><div class="logo"><img src="logo.svg" alt="KalkiDB"></div><div><form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : esc(location.host)}</p></div>
 ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't encrypted.</b> Others on the network could read your password. Start the server with --tlsMode, or come through an SSH tunnel.", "warn") : ""}
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
 // ---- drawing ----
-const NAV = { overview: "Overview", collections: "Collections", files: "Files", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
+const NAV = { overview: "Overview", metrics: "Metrics", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", buckets: "Buckets", files: "Files", users: "Users", "api-keys": "API keys", agents: "Agents", replication: "Replication", server: "Server" };
+const GROUPS = { Monitor: ["overview", "metrics"], Database: ["databases", "collections", "slow-queries", "connections"], Storage: ["buckets"], Access: ["users", "api-keys", "agents"], System: ["replication", "server"] };
 /** Roles on the database of the files, in words. */
 const FILE_RIGHTS = { read: "See stored files", readWrite: "See and change stored files" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
@@ -617,8 +581,11 @@ function draw(keep = true) {
   closeSide();
   if (!inside()) { document.title = "Sign in · KalkiDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
   document.title = `${NAV[w]} · KalkiDB`;
-  const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.");
-  app.innerHTML = `<div class="shell"><header class="nav"><div><img src="logo.svg" alt="KalkiDB"><button type="button" id="menu" data-act="menu" aria-expanded="false">Menu</button><nav class="links" aria-label="Main">${Object.entries(NAV).map(([k, t]) => `<a href="#${k}" ${k === w ? 'aria-current="page"' : ""}>${t}${k === "slow-queries" && missing().length ? `<span>${missing().length}</span>` : ""}${k === "agents" ? `<span id="nwaits">${waitCount()}</span>` : ""}</a>`).join("")}</nav><div class="who">${ME.auth ? `<span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header><main>${body}</main></div>`;
+  const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
+  const page = w === "files" ? "buckets" : w, link = k => `<a href="#${k}" ${k === page ? 'aria-current="page"' : ""}>${sign(k)}<span>${NAV[k]}</span>${k === "slow-queries" && missing().length ? `<b>${missing().length}</b>` : ""}${k === "agents" ? `<b id="nwaits">${waitCount()}</b>` : ""}</a>`;
+  const place = w === "collections" && S.coll && D.shown === w ? [S.db, S.coll] : w === "files" && F.bucket && D.shown === w ? [F.bucket] : [], crumbs = [Object.keys(GROUPS).find(g => GROUPS[g].includes(page)), w === page ? NAV[w] : `<a href="#${page}">${NAV[page]}</a>`, ...place.map(p => esc(plain(p)))];
+  app.innerHTML = `<div class="shell"><header class="nav" id="nav"><div><a class="brand" href="#overview"><img src="icon.svg" alt=""><span><b>KalkiDB</b><span>${esc(address())}</span></span></a><nav class="links" aria-label="Main">${Object.entries(GROUPS).map(([g, all]) => `<div><h2>${g}</h2>${all.map(link).join("")}</div>`).join("")}</nav><div class="who">${ME.auth ? `<i aria-hidden="true">${esc((ME.user[0] || "?").toUpperCase())}</i><span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header>
+<div class="page"><div class="top"><button type="button" id="menu" class="only" data-act="menu" aria-expanded="false" aria-controls="nav" aria-label="Menu">${sign("menu")}</button><div class="crumbs">${crumbs.map((c, i) => i === crumbs.length - 1 ? `<b>${c}</b>` : `<span>${c}</span>${sign("next")}`).join("")}</div><button type="button" class="seek" data-act="search" aria-label="Search">${sign("search")}<span>Search</span><kbd>${/Mac|iP/.test(navigator.platform) ? "Cmd" : "Ctrl"} K</kbd></button><button type="button" class="only" data-act="theme" aria-label="Change between light and dark">${sign(themeNow() === "dark" ? "sun" : "moon")}</button>${btn("connect", "Connect")}</div><main>${body}</main></div></div>`;
   finish(app);
   scrollTo(0, keep ? y : 0);
 }
@@ -636,15 +603,16 @@ const again = () => load(true, V[where()].load), part = () => load(true, loadCol
 // ---- dialogs, the side panel, messages ----
 const dlg = $("#dlg"), side = $("#side");
 let back = null, timer = 0;
-dlg.addEventListener("close", () => { if (!dlg.open) dlg.innerHTML = "" }); // it may hold a password
+dlg.addEventListener("close", () => { if (!dlg.open) { dlg.innerHTML = ""; dlg.className = "" } }); // it may hold a password
 const say = t => { const e = $("#toast"); e.textContent = t; e.classList.add("on"); clearTimeout(timer); timer = setTimeout(() => e.classList.remove("on"), 5000) };
 function ask(title, body, yes, done, cls = "main") {
+  dlg.className = "";
   dlg.innerHTML = `<form method="dialog"><h2>${title}</h2>${body}<p class="err" role="alert" hidden></p><div class="end">${btn("cancel", "Cancel")}<button class="${cls}">${yes}</button></div></form>`;
   dlg.done = done; dlg.showModal(); $("input,textarea,select", dlg)?.focus();
 }
 const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>Type <b>${esc(name)}</b> to confirm<input name="name" autocomplete="off"></label>`, yes, f => { if (f.get("name") !== name) throw Error(`That is not ${name}.`); return done() }, "danger");
-function openSide(title, body, from) { back = document.activeElement; $("tr.on")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2>${btn("close", "Close", "small")}</div>${body}`; side.hidden = false; side.scrollTop = 0; $("button", side).focus() }
-function closeSide() { if (!side.hidden) { side.hidden = true; $("tr.on")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+function openSide(title, body, from) { back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2>${btn("close", "Close", "small")}</div>${body}`; side.hidden = false; side.scrollTop = 0; $("button", side).focus() }
+function closeSide() { if (!side.hidden) { side.hidden = true; $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
 /** Waits for something a form started, and says below its fields what went wrong. */
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
@@ -670,13 +638,14 @@ const select = (db, coll) => {
 };
 const ACT = {
   ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
-  menu: (_, b) => b.setAttribute("aria-expanded", b.parentNode.classList.toggle("open")),
-  signout: async () => { await api("signout"); localStorage.clear(); location.reload() },
+  ...PAGE_ACTS,
+  menu: (_, b) => b.setAttribute("aria-expanded", $(".shell").classList.toggle("open")),
+  signout: async () => { await api("signout"); const t = localStorage.getItem("theme"); localStorage.clear(); if (t) localStorage.setItem("theme", t); location.reload() },
   reload: () => again(),
   range: a => { S.range = a; S.paused = false; draw(); if (a !== "live") load(true, pollPast) },
   pause: () => { S.paused = !S.paused; draw() },
   db: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } draw() },
-  open: a => { select(...refs(a)); D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
+  open: a => { dlg.close(); select(...refs(a)); D.open.add(S.db); if (where() === "collections") part(); else location.hash = "collections" },
   tab: async a => { S.tab = a; await part(); $("[role=tab][aria-selected=true]")?.focus() },
   page: a => { if (+a < 0) S.from.pop(); else if (D.next) S.from.push(D.next); else return; D.next = 0; part() }, // a second click before the answer does nothing
   clear: () => { S.filter = S.sort = ""; S.from = []; part() },
@@ -744,7 +713,7 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
   },
   threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
 
-  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>May do<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="files read">See stored files</option><option value="files readWrite">See and change stored files</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
+  adduser: () => ask("Add user", `<label>Username<input name="user" autocomplete="off" required></label><label>Password<input name="pwd" type="password" autocomplete="new-password" minlength="12" required><span class="help">At least 12 characters.</span></label><label>Permissions<select name="role"><option value="read">Read</option><option value="readWrite" selected>Read and write</option><option value="dbOwner">Read, write, and manage collections and users</option><option value="clusterMonitor">See what the server does</option><option value="files read">See stored files</option><option value="files readWrite">See and change stored files</option><option value="root">Everything, in every database</option></select></label><label>In database<input name="db" list="dbs" value="${esc(D.dbs.find(d => !HIDDEN.has(d)) || "")}" autocomplete="off"><datalist id="dbs">${D.dbs.map(d => `<option>${esc(d)}</option>`).join("")}</datalist></label>`, "Add user", async f => {
     const user = f.get("user").trim(), [role, files] = f.get("role").split(" ").reverse(), whole = role === "root" || role === "clusterMonitor", db = files ? "kalkidb_files" : f.get("db").trim();
     if (!whole && !db) throw Error("Name the database.");
     await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles: [{ role, db: whole ? "admin" : db }] }); await again(); say(`User ${user} added.`);
@@ -774,7 +743,7 @@ ${!s.key ? /^COLLSCAN/.test(plan) ? '<p class="help">There is no index that woul
   apikey: (i, tr) => {
     const k = D.keys[i];
     openSide(esc(k.label), `<div class="row">${btn("editkey", "Change", "main", i)}${btn("stopkey", k.stopped ? "Start again" : "Stop", "", i)}${btn("renewkey", "New key", "", i)}${btn("delkey", "Delete", "danger", i)}</div>
-${facts([["State", keyState(k)], ...k.access.map((a, n) => [n ? "" : "May use", `${esc(keyPlace(a))}<br><span class="help">${KEY_MAY[a.level]}</span>`]), ["Limits", `${many(k.limits.seconds, "second")} for a command; ${many(k.limits.minute, "command")} a minute, ${num(k.limits.once)} at a time`], k.from.length && ["Addresses", esc(k.from.join(", "))], ["Commands", `${num(k.calls)} since the server started`], ["Ends", k.expires ? day(k.expires) : "Never"], ["Made", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
+${facts([["State", keyState(k)], ...k.access.map((a, n) => [n ? "" : "Permissions", `${esc(keyPlace(a))}<br><span class="help">${KEY_MAY[a.level]}</span>`]), ["Limits", `${many(k.limits.seconds, "second")} for a command; ${many(k.limits.minute, "command")} a minute, ${num(k.limits.once)} at a time`], k.from.length && ["Addresses", esc(k.from.join(", "))], ["Commands", `${num(k.calls)} since the server started`], ["Expires", k.expires ? day(k.expires) : "Never"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
   },
   editkey: async i => { const k = D.keys[i]; await formNames(); ask(`Change ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
   stopkey: async i => { const k = D.keys[i]; await askKeys("stop", { id: k.id, stopped: !k.stopped }); await again(); say(k.stopped ? "The key works again." : "Stopped. The next command is refused.") },
@@ -784,7 +753,7 @@ ${facts([["State", keyState(k)], ...k.access.map((a, n) => [n ? "" : "May use", 
   agent: async (i, tr) => {
     const a = D.agents[i], [{ log }, { writes }] = await Promise.all([askAgents("log", { id: a.id, recent: true }), askAgents("writes", { agent: a.id, most: 50 })]);
     openSide(esc(a.label), `<div class="row">${btn("editagent", "Change", "main", i)}${btn("stopagent", a.stopped ? "Start again" : "Stop", "", i)}${btn("rekey", "New key", "", i)}${btn("delagent", "Delete", "danger", i)}</div>
-${facts([["State", agentState(a)], ["May", powers(a)], ...a.access.map((x, i) => [i ? "" : "Collections", `${esc(placeText(x))}<br><span class="help">${mayText(x)}</span>`]), ["Limits", `${many(a.limits.seconds, "second")}, ${many(a.limits.docs, "document")} and ${num(a.limits.kb)} KB for a call; ${many(a.limits.minute, "call")} a minute, ${num(a.limits.once)} at a time${writesOf(a).some(m => m !== "off") ? `; can change ${many(a.limits.writes, "document")} at once` : ""}`], a.scans && ["Large collections", "May be read from end to end"], a.from.length && ["Addresses", esc(a.from.join(", "))], ["Key ends", a.expires ? day(a.expires) : "Never"], ["Made", `${day(a.created)} by ${esc(a.owner)}`]])}
+${facts([["State", agentState(a)], ["Permissions", powers(a)], ...a.access.map((x, i) => [i ? "" : "Collections", `${esc(placeText(x))}<br><span class="help">${mayText(x)}</span>`]), ["Limits", `${many(a.limits.seconds, "second")}, ${many(a.limits.docs, "document")} and ${num(a.limits.kb)} KB for a call; ${many(a.limits.minute, "call")} a minute, ${num(a.limits.once)} at a time${writesOf(a).some(m => m !== "off") ? `; can change ${many(a.limits.writes, "document")} at once` : ""}`], a.scans && ["Large collections", "May be read from end to end"], a.from.length && ["Addresses", esc(a.from.join(", "))], ["Expires", a.expires ? day(a.expires) : "Never"], ["Created", `${day(a.created)} by ${esc(a.owner)}`]])}
 <section><h3>What it changed</h3>${writes.filter(w => w.kind != null).map(w => `<div class="did"><div class="row">${btn("write", WRITE[w.act] || esc(w.act), "link", w._id)}<span>${esc(plain(placeOf(w)))}</span>${wstate(w)}</div><p class="help">${since(w.at)}${w.done == null ? "" : ` · ${many(w.done, "document")}`}</p></div>`).join("") || '<p class="help">Nothing yet.</p>'}</section>
 <section><h3>Calls</h3>${doneList(log)}</section>`, tr);
   },
@@ -847,7 +816,7 @@ async function enter(path, f) { await api(path, { user: f.get("user"), pwd: f.ge
 const act = async (name, arg, b) => { try { await ACT[name](arg, b) } catch (e) { say(e.message); if (!(e instanceof Refused)) console.error(e) } };
 
 document.addEventListener("click", e => { const b = e.target.closest("[data-act]"); if (b && !b.disabled) act(b.dataset.act, b.dataset.arg, b) });
-document.addEventListener("keydown", e => { if (e.key === "Escape" && !dlg.open) closeSide(); if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-act]")) { e.preventDefault(); e.target.click() } });
+document.addEventListener("keydown", e => { if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); openSearch(); return } if (e.target.id === "q") return searchKey(e); if (e.key === "Escape" && !dlg.open) closeSide(); if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-act],pre[data-act]")) { e.preventDefault(); e.target.click() } });
 document.addEventListener("submit", async e => {
   e.preventDefault();
   const form = e.target, f = new FormData(form);
@@ -856,8 +825,9 @@ document.addEventListener("submit", async e => {
   else FORMS[form.dataset.form](f);
 });
 document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
-document.addEventListener("input", e => { if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
-for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => { const b = e.target.closest?.(".chart"); $$(".chart").forEach(c => c.plot && hover(c, c === b ? e.clientX - c.getBoundingClientRect().left : null)) });
+document.addEventListener("input", e => { if (e.target.id === "q") $("#hits").innerHTML = found(e.target.value); if (e.target.id === "treeq") sift(e.target); if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
+for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
+document.addEventListener("click", e => { if (e.target.matches(".shell.open")) ACT.menu(0, $("#menu")); if (e.target === dlg && dlg.className) dlg.close() });
 addEventListener("hashchange", go);
 let wide = innerWidth;
 addEventListener("resize", () => { if (wide !== innerWidth) { wide = innerWidth; $$(".chart").forEach(chart) } });
