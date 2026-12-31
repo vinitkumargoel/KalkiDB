@@ -7,8 +7,8 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | --- | --- |
 | Overview | operations, response times, network, memory and connections, live or for up to a day; the busiest collections; a warning when a query needs an index or the backup falls behind |
 | Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
-| Databases | how large each database and collection is |
-| Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
+| Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, and whole databases deleted. The forms show the same as a command for the shell |
+| Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection or a database needs its name typed |
 | Buckets | [stored files](files.md): all buckets; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |

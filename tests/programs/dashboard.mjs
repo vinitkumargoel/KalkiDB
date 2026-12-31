@@ -214,6 +214,95 @@ const tests = {
     same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
     await ended(p);
   },
+  async "databases, and the collections and indexes in them"() {
+    const server = await serve(), p = await open(server), row = t => p.locator(`main tbody tr:has-text("${t}")`);
+    const pick = async (t, what) => { await row(t).locator("[data-menu]").click(); await p.click(`#pop [role=menuitem]:has-text("${what}")`) };
+    const make = async (kind, name, fill) => { await p.click("main .head [data-act=newcoll]"); await p.fill("dialog [name=coll]", name); await p.check(`dialog [value=${kind}]`, { force: true }); await fill?.(); await p.click("dialog button.main"); await p.toast(`${name} created`); await row(name).waitFor() };
+    // the first database, with a wrong name before the right one
+    await p.screen("databases");
+    await p.click("main [data-act=newdb]");
+    await p.fill("dialog [name=db]", "my shop");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector("label:has([name=db]) .db-wrong:has-text('spaces')");
+    await p.fill("dialog [name=db]", "shop");
+    await p.click("dialog button.main");
+    await p.toast("shop created");
+    await p.waitForSelector("h1:has-text('shop')");
+    // each kind of collection
+    await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
+    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await make("capped", "last", () => p.fill("[name=max]", "10"));
+    await make("clustered", "ordered");
+    await make("view", "seen", () => p.fill("[name=on]", "first"));
+    same(await p.evaluate(async () => (await list("shop", { listCollections: 1, cursor: {} })).filter(c => !c.name.startsWith("system.")).map(c => [c.name, c.type, !!c.options.capped, !!c.options.clusteredIndex]).sort()), [["first", "collection", false, false], ["heat", "timeseries", false, false], ["last", "collection", true, false], ["ordered", "collection", false, true], ["seen", "view", false, false]]);
+    await p.shot("database");
+    // a name that is taken
+    await p.click("main .head [data-act=newcoll]");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector(".db-wrong:has-text('already a collection named first')");
+    await p.keyboard.press("Escape");
+    await pick("first", "Rename");
+    await p.fill("dialog [name=to]", "birds");
+    await p.click("dialog button.main");
+    await p.toast("Renamed to birds");
+    // an index of two fields, in the order they are put in, and one that lets documents expire
+    await p.run(`{ insert: "birds", documents: [{ _id: 1, a: { b: 1 }, c: new Date(0) }] }`.replace("new Date(0)", 'ISODate("2090-01-01T00:00:00Z")'), "shop");
+    await pick("birds", "New index");
+    await p.fill("dialog [name=field]", "a.b");
+    await p.click("[data-act=fieldadd]");
+    await p.locator("dialog [name=field]").nth(1).fill("c");
+    await p.locator("[data-act=fieldup]").nth(1).click();
+    await p.check("dialog [name=unique]");
+    await p.waitForSelector(`#db-shell:has-text('createIndex({ c: 1, "a.b": 1 }, { unique: true })')`);
+    await p.click("dialog button.main");
+    await p.toast("is ready");
+    await p.waitForSelector("tr:has-text('c_1_a.b_1'):has-text('Unique')");
+    same(await p.evaluate(() => location.hash), "#databases/shop/indexes");
+    await p.click("main [data-act=newindex]");
+    await p.selectOption("dialog [name=at]", "shop.birds");
+    await p.fill("dialog [name=field]", "c");
+    await p.click("dialog summary");
+    await p.fill("dialog [name=ttl]", "2");
+    await p.click("dialog button.main");
+    await p.toast("c_1 is ready");
+    await p.waitForSelector("tr:has-text('Expires after 2 days')");
+    await pick("Expires after", "Hide from queries");
+    await p.waitForSelector("tr:has-text('Expires after 2 days'):has-text('Hidden')");
+    await pick("Expires after", "Delete index");
+    await p.click("dialog button.danger");
+    await p.toast("Index deleted");
+    await p.shot("database-indexes");
+    // the menu by keyboard, and back to its button
+    await row("c_1_a.b_1").locator("[data-menu]").focus();
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("ArrowDown");
+    same(await p.evaluate(() => document.activeElement.textContent), "Copy name");
+    await p.keyboard.press("Escape");
+    same(await p.evaluate(() => document.activeElement.matches("[data-menu]")), true);
+    // sorting, finding, and the tab in the address
+    await p.click("[data-act=dbtab][data-arg=collections]");
+    await p.click("[data-act=dbsort][data-arg='colls name']");
+    same(await p.locator("main tbody tr .db-name button").allTextContents(), ["birds", "heat", "last", "ordered", "seen"]);
+    await p.fill("#db-find-colls", "zzz");
+    await p.waitForSelector("text=No collection matches");
+    await p.click("[data-act=dbclear]");
+    same(await row("").count(), 5);
+    // nothing goes without its name
+    await pick("last", "Delete collection");
+    same(await p.isDisabled("dialog button.danger"), true);
+    await p.fill("dialog [name=name]", "last");
+    await p.click("dialog button.danger");
+    await p.toast("last deleted");
+    await p.click("main .head [data-menu]");
+    await p.click("#pop [role=menuitem]:has-text('Delete database')");
+    await p.fill("dialog [name=name]", "shop");
+    await p.click("dialog button.danger");
+    await p.toast("Database shop deleted");
+    same(await p.evaluate(async () => (await look("admin", { listDatabases: 1 })).databases.some(d => d.name === "shop")), false);
+    await ended(p);
+  },
   async "the whole way on a server with users"() {
     const server = await serve("--auth"), p = await open(server), say = "a long password";
     const text = s => p.textContent(s), click = s => p.click(s);
@@ -256,24 +345,24 @@ const tests = {
     // indexes
     await click("[role=tab]:text('Indexes')");
     await click("text=New index");
-    await p.fill("dialog [name=key]", "{ legs: 1 }");
+    await p.fill("dialog [name=field]", "legs");
     await p.check("dialog [name=unique]");
     await click("dialog button.main");
     await p.toast("is ready");
     await p.waitForSelector("text=legs_1");
     await p.shot("indexes");
-    await click("text=Delete >> nth=0");
+    await click("tr:has-text('legs_1') [data-menu]");
+    await click("#pop [role=menuitem]:has-text('Delete index')");
     await click("dialog button.danger");
     await p.toast("Index deleted");
     // nothing goes without its name
     await click("[role=tab]:text('Details')");
     await click("text=Delete collection");
     await p.fill("dialog input", "nope");
-    await click("dialog button.danger");
-    await p.waitForSelector("dialog .err:not([hidden])");
+    same(await p.isDisabled("dialog button.danger"), true);
     await p.fill("dialog input", "birds");
     await click("dialog button.danger");
-    await p.toast("Deleted");
+    await p.toast("birds deleted");
     // users
     await p.screen("users");
     await click("text=Add user");
@@ -1436,7 +1525,8 @@ const tests = {
     same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
     // a database, and from it a collection with its fields
     await p.screen("databases");
-    await p.click("tr[data-act=viewdb]:has-text('shop')");
+    await p.click("tr:has-text('shop')");
+    await p.waitForSelector("h1:has-text('shop')");
     await p.click("tr:has-text('orders')");
     await p.waitForSelector("h1:has-text('shop.orders')");
     await p.waitForSelector("text=Select a row to see the whole document.");
