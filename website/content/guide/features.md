@@ -38,7 +38,7 @@ Sharding works as in MongoDB, with shards, config servers, routers, zones and re
 
 ## S3 file storage
 
-Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026, and not available in a sharded cluster. [Store files](files.md)
+Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026, and not available in a sharded cluster. [Store files](files.md) · [What of S3 works](s3-compatibility.md)
 
 Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Tags · CORS · Public files · Bucket quotas · Access keys for each bucket
 
