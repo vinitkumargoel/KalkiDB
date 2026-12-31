@@ -8,6 +8,7 @@ use super::{Call, dates, lifecycle, tags, unescape, versions, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::room::What;
+use crate::doors::files::tiers::STANDARD;
 use crate::doors::files::{Card, Keep, events};
 use crate::doors::web_server::Answer;
 use std::io::Read;
@@ -53,6 +54,10 @@ pub fn copied(c: &Call, old: &Card) -> String {
 /// stays as an old version: then the new one needs a content of its own. Nor if it is an old version that is copied.
 fn is_itself(c: &mut Call, old: &Card, new: &Card, anew: bool) -> Result<bool, No> {
     if (&old.bucket, &old.key) != (&new.bucket, &new.key) {
+        return Ok(false);
+    }
+    // (one that was moved to cheaper storage comes back if the copy is to be in the usual one)
+    if old.far.is_some() && c.r.header("x-amz-storage-class").is_some_and(|s| s.eq_ignore_ascii_case(STANDARD)) {
         return Ok(false);
     }
     let keep = c.files.keeps(&new.bucket)?;
@@ -165,10 +170,10 @@ fn onto_itself(c: &mut Call, old: &Card, new: &mut Card, anew: bool) -> Result<b
         conditions::Before::One(_) if Conditions::of(c.r, "if-").look(old) == Verdict::Other => return Err(conditions::other()),
         _ => {}
     }
-    (new.pieces, new.size, new.etag, new.sums, new.part_sums) = (old.pieces.clone(), old.size, old.etag.clone(), old.sums.clone(), old.part_sums.clone());
+    (new.pieces, new.far, new.size, new.etag, new.sums, new.part_sums) = (old.pieces.clone(), old.far.clone(), old.size, old.etag.clone(), old.sums.clone(), old.part_sums.clone());
     if let Some(kind) = sum {
         let mut sum = Sums::of_own(kind);
-        let Some(mut content) = c.files.read(old, 0, old.size) else { return Ok(false) };
+        let Some(mut content) = c.files.open(old, 0, old.size)? else { return Ok(false) };
         let mut b = vec![0; (old.size as usize).clamp(1, 1 << 20)];
         loop {
             match content.read(&mut b)? {

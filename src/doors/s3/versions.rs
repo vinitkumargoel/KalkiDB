@@ -170,7 +170,7 @@ fn list(c: &mut Call) -> Result<Answer, No> {
         if !c.gone {
             put(&mut o, "ETag", &format!("\"{}\"", c.etag));
             put(&mut o, "Size", &c.size.to_string());
-            put(&mut o, "StorageClass", "STANDARD");
+            put(&mut o, "StorageClass", c.class());
         }
         o.push_str(buckets::OWNER);
         o.push_str(&format!("</{of}>"));

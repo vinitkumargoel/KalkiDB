@@ -58,11 +58,12 @@ fn cuts(c: &Card) -> Option<Vec<u64>> {
         Some(*at)
     };
     if let Some(n) = c.etag.split_once('-').and_then(|(_, n)| n.parse::<usize>().ok())
-        && n == c.pieces.len()
+        && let lens = c.lens()
+        && n == lens.len()
         && n > 0
-        && c.pieces.iter().all(|p| p.len <= MOST_IN_ONE)
+        && lens.iter().all(|n| *n <= MOST_IN_ONE)
     {
-        return Some(c.pieces.iter().map(|p| p.len).scan(0, sum).collect());
+        return Some(lens.into_iter().scan(0, sum).collect());
     }
     (c.size > MOST_IN_ONE).then(|| {
         let part = PART.max(c.size.div_ceil(MOST_PARTS));

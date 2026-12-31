@@ -273,7 +273,7 @@ fn copy(files: &mut Files, old: &Card, (bucket, key): At, over: bool) -> Did<boo
     drop(room);
     // (the checksum of an upload in parts is one of those parts)
     let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-    let new = Card { bucket: bucket.into(), key: key.into(), pieces, etag: hex(&md5), sums, part_sums: vec![], version: String::new(), order: 0, at: now_ms(), ..old.clone() };
+    let new = Card { bucket: bucket.into(), key: key.into(), pieces, etag: hex(&md5), sums, part_sums: vec![], version: String::new(), order: 0, at: now_ms(), far: None, ..old.clone() };
     let done = if over { files.put(&new).map(|()| true) } else { files.put_new(&new) };
     if !matches!(done, Ok(true)) {
         files.let_go_unless_unclear(&new);

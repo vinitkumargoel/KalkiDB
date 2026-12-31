@@ -15,9 +15,9 @@
 //!
 //! The double of a version that has become the current file again stays: tend.rs needs it.
 use super::describe::changed;
-use super::locks::Lock;
 use super::list::{FEW, MANY, Start, card as light, gate, range};
-use super::{BUCKETS, Card, DB, Files, OBJECTS, Piece, VERSIONS, Wanted, copies, events, locks, place_if, removed};
+use super::locks::Lock;
+use super::{BUCKETS, Card, DB, Far, Files, OBJECTS, Piece, VERSIONS, Wanted, copies, events, locks, place_if, removed, uploads};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -122,10 +122,7 @@ fn same(card: &Card) -> Vec<u8> {
     doc(|o| {
         o.str("e", &card.etag);
         o.date("at", card.at);
-        match card.pieces.first() {
-            Some(p) => o.raw(OID, b"c.0.i", &p.id),
-            None => o.i64("n", card.size as i64),
-        }
+        card.put_content(o);
         if card.order != 0 {
             o.i64("o", card.order);
         }
@@ -149,7 +146,7 @@ fn ends(d: &[u8]) -> bool {
     opt_int(d, "x", 0) == ENDING as i64
 }
 fn share(a: &Card, b: &Card) -> bool {
-    a.pieces.iter().any(|p| b.pieces.iter().any(|q| q.id == p.id))
+    a.pieces.iter().any(|p| b.pieces.iter().any(|q| q.id == p.id)) || a.far.as_ref().is_some_and(|f| b.far.as_ref().is_some_and(|g| g.name == f.name))
 }
 /// Does this version count beside the card that its key has in OBJECTS?
 fn counts(v: &Card, now: Option<&Card>) -> bool {
@@ -396,9 +393,8 @@ impl Files {
             if let Some(n) = null {
                 _ = self.discard(&n, Some(&new)); // (or `heal` does)
             }
-            if let Some(mut was) = now.filter(|n| new.version.is_empty() && n.version.is_empty()) {
-                was.pieces.retain(|p| !new.pieces.contains(p));
-                self.let_go(Some(&was));
+            if let Some(was) = now.filter(|n| new.version.is_empty() && n.version.is_empty()) {
+                self.let_go(Some(&was.without(&new)));
             }
             return Ok(true);
         }
@@ -646,6 +642,39 @@ impl Files {
         }
         err(WRITE_CONFLICT, "The file was changed again and again meanwhile. Try again")
     }
+    /// Says that the content of this file, or of this version of it, is in cheaper storage from now on (tiers/mover.rs), and changes nothing
+    /// else. False: the file is gone or has other content now, and nothing was done. The old content stays, for the caller to let go. After
+    /// an error it has to stay, too: something may still name it.
+    pub(super) fn swap_content(&mut self, old: &Card, far: Far) -> Res<bool> {
+        let (bucket, key) = (&old.bucket[..], &old.key[..]);
+        // (whoever has read its card to delete it, or to give it another name, does that first)
+        let _place = uploads::hold_place(bucket, key, true);
+        let (_bucket, keep) = self.enter_bucket(bucket)?;
+        let _key = hold_keys(bucket, &[key]);
+        let is_it = |c: &Card| (&c.pieces, &c.far) == (&old.pieces, &old.far);
+        let moved = |c: &Card| Card { pieces: vec![], far: Some(far.clone()), ..c.clone() };
+        let now = self.card(bucket, key)?;
+        if keep != Keep::Never {
+            self.settle(bucket, key, now.as_ref())?;
+        }
+        if let Some(n) = now.filter(is_it) {
+            let new = moved(&n);
+            if !self.write_difference(&n, &new)? {
+                return Ok(false);
+            }
+            if keep != Keep::Never && self.kept(bucket, key, &with_order(&n), 1)?.pop().is_some() {
+                self.put_kept(std::slice::from_ref(&new), true)?;
+                self.is_double(&new);
+            }
+            return Ok(true);
+        }
+        if keep == Keep::Never {
+            return Ok(false);
+        }
+        let Some(v) = self.kept(bucket, key, &with_id(&old.version), 1)?.pop().map(|d| read(&d)).transpose()?.filter(|v| !v.gone && is_it(v)) else { return Ok(false) };
+        self.put_kept(&[moved(&v)], true)?;
+        Ok(true)
+    }
     /// Makes an old version the newest one: a copy of it, as it stays where it is. None: there is no such file.
     pub fn bring_back(&mut self, bucket: &str, key: &str, v: &str) -> Res<Option<Card>> {
         for _ in 0..5 {
@@ -656,7 +685,7 @@ impl Files {
             };
             // (one of the parts' checksums says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, lock: Lock::default(), ..old };
+            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, far: None, lock: Lock::default(), ..old };
             return match self.put(&new) {
                 Ok(()) => Ok(Some(Card { version: self.made.clone().map_or(String::new(), |v| own(&v).into()), ..new })),
                 Err(e) => {

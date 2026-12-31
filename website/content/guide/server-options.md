@@ -49,7 +49,7 @@ These are the options of the server itself. Options go behind the program's name
 | `--filesLend <folders>` | lets other servers with the same `--keyFile` use these folders as drives |
 | `--sftp <address:port>` | the same files [over SFTP](files.md#use-sftp-filezilla-and-scp), by convention on port 33017 |
 | `--metrics <address:port>` | numbers for [Prometheus](monitoring.md#prometheus-and-health-checks) and a health check, by convention on port 32017 |
-| `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files), as webhooks, queues or databases |
+| `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files), as webhooks, queues or databases, or take old ones as [cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) |
 | `--bucketCopiesTo <addresses>` | private addresses that may get [copies of buckets](file-buckets.md#keep-a-copy-on-another-server) |
 
 A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http`, `--s3` and `--sftp` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).

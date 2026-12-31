@@ -21,6 +21,45 @@ const DAY: i64 = 86_400_000;
 /// 2020-01-01. No file is older than this, so one that seems to be was stored while the clock was wrong, and its age is not known.
 const BEGINNING: i64 = 1_577_836_800_000;
 
+/// Files up to this size stay where they are, unless the rule says something of sizes: each costs a request there, and programs that ask for
+/// S3's rules expect it.
+const SMALL: i64 = 128 << 10;
+
+/// Files go to cheaper storage.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Move {
+    /// So many days after the file was stored, or for an old version after a newer one came. Or on this day.
+    pub days: Option<i64>,
+    pub date: Option<i64>,
+    /// So many of the newest old versions stay where they are.
+    pub kept: Option<i64>,
+    /// The name of the tier (tiers.rs).
+    pub to: String,
+}
+impl Move {
+    fn write(&self) -> Vec<u8> {
+        doc(|o| {
+            self.days.iter().for_each(|d| o.i64("days", *d));
+            self.date.iter().for_each(|d| o.date("date", *d));
+            self.kept.iter().for_each(|d| o.i64("kept", *d));
+            o.str("to", &self.to);
+        })
+    }
+    /// None: something of it is not understood.
+    fn read(d: &[u8]) -> Option<Move> {
+        let mut m = Move::default();
+        for e in iter(d) {
+            match e.key {
+                b"days" if e.is_num() => m.days = Some(e.as_i64()?),
+                b"kept" if e.is_num() => m.kept = Some(e.as_i64()?),
+                b"date" if e.t == DATE => m.date = Some(e.millis()),
+                b"to" => m.to = e.as_str()?.into(),
+                _ => return None,
+            }
+        }
+        Some(m)
+    }
+}
 /// One rule: which files it is for, and what goes when.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rule {
@@ -44,14 +83,17 @@ pub struct Rule {
     pub parts_days: Option<i64>,
     /// The mark of a deleted file goes when no older version is left.
     pub markers: bool,
+    /// The file goes to cheaper storage, and so do versions of it that are old.
+    pub moves: Vec<Move>,
+    pub old_moves: Vec<Move>,
 }
 /// The whole number of days after a time, counted as S3 does: to the midnight (UTC) that follows.
-fn after(at: i64, days: i64) -> Option<i64> {
+pub(super) fn after(at: i64, days: i64) -> Option<i64> {
     let day = day();
     (at >= BEGINNING).then(|| at.saturating_add(days.saturating_mul(day)).div_euclid(day).saturating_add(1).saturating_mul(day))
 }
 /// How long a day is: for tests, two seconds.
-fn day() -> i64 {
+pub(super) fn day() -> i64 {
     if super::tend::hurries() { 2000 } else { DAY }
 }
 impl Rule {
@@ -90,6 +132,11 @@ impl Rule {
             if self.markers {
                 o.bool("markers", true);
             }
+            for (name, all) in [("moves", &self.moves), ("oldMoves", &self.old_moves)] {
+                if !all.is_empty() {
+                    o.raw(ARRAY, name.as_bytes(), &V::array(all.iter().map(|m| V::own(DOC, m.write()))).b);
+                }
+            }
         })
     }
     /// Reads them. An error says which one is not understood.
@@ -115,6 +162,8 @@ impl Rule {
                 b"oldKept" => r.old_kept = Some(number()?),
                 b"partsDays" => r.parts_days = Some(number()?),
                 b"markers" => r.markers = yes()?,
+                b"moves" => r.moves = moves_of(&e).ok_or_else(wrong)?,
+                b"oldMoves" => r.old_moves = moves_of(&e).ok_or_else(wrong)?,
                 _ => return Err(wrong()),
             }
         }
@@ -154,11 +203,70 @@ impl Rule {
         if !self.for_all() && (self.markers || self.parts_days.is_some()) {
             return no("Marks of deleted files and unfinished uploads have no tags and no size, so a rule for them can't ask for these.");
         }
-        if self.date.is_none() && days.iter().all(Option::is_none) && !self.markers {
+        if self.date.is_none() && days.iter().all(Option::is_none) && !self.markers && self.moves.is_empty() && self.old_moves.is_empty() {
             return no("The rule doesn't say what should go.");
+        }
+        self.check_moves()
+    }
+    fn check_moves(&self) -> Result<(), String> {
+        let no = |why: &str| Err(why.to_string());
+        for all in [&self.moves, &self.old_moves] {
+            let to: HashSet<_> = all.iter().map(|m| &m.to).collect();
+            if to.len() < all.len() || to.contains(&String::new()) {
+                return no("A rule moves files to a tier that it names, and to each only once.");
+            }
+        }
+        for m in &self.moves {
+            if m.days.is_some() == m.date.is_some() || m.kept.is_some() || m.days.is_some_and(|d| !(0..=i32::MAX as i64).contains(&d)) || m.date.is_some_and(|d| d % DAY != 0) {
+                return no("Files move after a number of days, 0 or more, or on a date, which is midnight in UTC.");
+            }
+        }
+        if self.old_moves.iter().any(|m| m.date.is_some() || m.days.is_none_or(|d| !(1..=i32::MAX as i64).contains(&d)) || m.kept.is_some_and(|n| !(1..=MOST_KEPT).contains(&n))) {
+            return no("Old versions move after a number of days, 1 or more, and 1 to 100 of them can stay.");
+        }
+        let (days, dates) = (self.moves.iter().filter_map(|m| m.days).max(), self.moves.iter().filter_map(|m| m.date).max());
+        if (days.is_some() || self.days.is_some()) && (dates.is_some() || self.date.is_some()) && !self.moves.is_empty() {
+            return no("A rule has numbers of days or dates, and not both.");
+        }
+        let late = |go: Option<i64>, moved: Option<i64>| go.zip(moved).is_some_and(|(g, m)| g <= m);
+        if late(self.days, days) || late(self.date, dates) || late(self.old_days, self.old_moves.iter().filter_map(|m| m.days).max()) {
+            return no("Files have to be deleted later than they are moved.");
         }
         Ok(())
     }
+    /// Does it move files of this size?
+    fn moves_size(&self, size: i64) -> bool {
+        size > 0 && (size >= SMALL || self.over.is_some() || self.under.is_some())
+    }
+}
+fn moves_of(e: &El) -> Option<Vec<Move>> {
+    if e.t == ARRAY { e.items().map(|m| if m.t == DOC { Move::read(m.v) } else { None }).collect() } else { None }
+}
+/// Where a file should be by now, if a rule moves it: of the moves that are due the last one.
+pub(super) fn place_of<'r>(rules: &'r [Rule], card: &Card, now: i64) -> Option<&'r str> {
+    let size = card.size as i64;
+    let mine = rules.iter().filter(|r| r.on && r.moves_size(size) && r.fits(&card.key, size, &card.tags));
+    let due = mine.flat_map(|r| &r.moves).filter_map(|m| Some((m.date.or_else(|| after(card.at, m.days?))?, &m.to[..])));
+    due.filter(|d| d.0 <= now).max_by_key(|d| d.0).map(|d| d.1)
+}
+/// The same for the versions of one key, by their places in the list: all of them, the newest first, as in run.rs.
+pub(super) fn places_of_old<'r>(rules: &'r [Rule], all: &[Card], now: i64) -> Vec<(usize, &'r str)> {
+    let (mut o, mut newer) = (vec![], 0);
+    for (i, pair) in all.windows(2).enumerate() {
+        let (v, since, size) = (&pair[1], pair[0].at.max(pair[1].at), pair[1].size as i64);
+        if v.gone {
+            continue;
+        }
+        let mine = rules.iter().filter(|r| r.on && r.moves_size(size) && r.fits(&v.key, size, &v.tags));
+        let due = mine.flat_map(|r| &r.old_moves).filter(|m| newer >= m.kept.unwrap_or(0)).filter_map(|m| Some((after(since, m.days?)?, &m.to[..])));
+        o.extend(due.filter(|d| d.0 <= now).max_by_key(|d| d.0).map(|d| (i + 1, d.1)));
+        newer += 1;
+    }
+    o
+}
+/// The tiers that these rules move files to.
+pub fn tiers_of(rules: &[Rule]) -> impl Iterator<Item = &str> {
+    rules.iter().flat_map(|r| r.moves.iter().chain(&r.old_moves)).map(|m| &m.to[..])
 }
 /// Pairs of names and values. None: it is something else.
 fn tags_of(e: &El) -> Option<Vec<(String, String)>> {
@@ -199,6 +307,10 @@ pub fn set(files: &mut Files, bucket: &str, to: Option<Vec<Rule>>) -> Res<bool> 
     let new = match to {
         Some(mut all) => {
             check(&all).map_err(|why| fault(BAD_VALUE, why))?;
+            let there = super::tiers::all(&files.srv)?;
+            if let Some(t) = tiers_of(&all).find(|t| there.iter().all(|x| x.name != *t)) {
+                return bad(format!("There is no cheaper storage {t}. An administrator has to add it first."));
+            }
             all.iter_mut().filter(|r| r.id.is_empty()).for_each(|r| r.id = hex(&new_oid()));
             Some(V::array(all.iter().map(|r| V::own(DOC, r.write()))))
         }
@@ -226,6 +338,37 @@ mod tests {
     fn card(at: i64) -> Card {
         Card { key: "logs/a".into(), size: 10, tags: vec![("a".into(), "1".into()), ("b".into(), "2".into())], at, ..Card::default() }
     }
+    fn to(days: Option<i64>, date: Option<i64>, to: &str) -> Move {
+        Move { days, date, kept: None, to: to.into() }
+    }
+    #[test]
+    fn where_files_belong() {
+        let big = |at| Card { size: 1 << 20, ..card(at) };
+        let r = Rule { days: None, moves: vec![to(Some(5), None, "B"), to(Some(1), None, "A")], old_moves: vec![Move { kept: Some(1), ..to(Some(1), None, "A") }], ..rule() };
+        let all = [r.clone()];
+        let at = |days: i64| place_of(&all, &big(NOON), 20_000 * DAY + days * DAY);
+        assert_eq!((at(1), at(2), at(5), at(6), at(60)), (None, Some("A"), Some("A"), Some("B"), Some("B")));
+        assert_eq!(place_of(&all, &card(NOON), i64::MAX), None); // too small
+        assert_eq!(place_of(&[Rule { over: Some(0), ..r.clone() }], &card(NOON), i64::MAX), Some("B"));
+        assert_eq!(place_of(&[Rule { on: false, ..r.clone() }], &big(NOON), i64::MAX), None);
+        let versions = [big(NOON + 3), Card { gone: true, size: 0, ..card(NOON + 2) }, big(NOON + 1), big(NOON)];
+        assert_eq!(places_of_old(&all, &versions, i64::MAX), [(3, "A")]);
+        assert!(places_of_old(&all, &versions, NOON).is_empty());
+        let no = |f: &dyn Fn(&mut Rule)| {
+            let mut r = r.clone();
+            f(&mut r);
+            assert!(r.check().is_err(), "{r:?}");
+        };
+        no(&|r| r.days = Some(5));
+        no(&|r| r.date = Some(DAY));
+        no(&|r| r.old_days = Some(1));
+        no(&|r| r.moves[0].to = "A".into());
+        no(&|r| r.moves[0].to = String::new());
+        no(&|r| r.moves[0].days = None);
+        no(&|r| r.moves[0].kept = Some(1));
+        no(&|r| r.old_moves[0].days = Some(0));
+        assert!(Move::read(&doc(|o| o.str("tier", "A"))).is_none());
+    }
     const NOON: i64 = 20_000 * DAY + DAY / 2;
     #[test]
     fn a_rule_comes_back() {
@@ -234,6 +377,8 @@ mod tests {
             Rule { prefix: "é/".into(), tags: vec![("k".into(), "".into())], over: Some(1), under: Some(1 << 40), old_days: Some(3), old_kept: Some(2), ..rule() },
             Rule { days: None, date: Some(DAY), parts_days: Some(7), on: false, ..rule() },
             Rule { days: None, markers: true, ..rule() },
+            Rule { days: Some(9), moves: vec![to(Some(0), None, "A"), to(Some(8), None, "B")], old_moves: vec![Move { kept: Some(2), ..to(Some(1), None, "A") }], ..rule() },
+            Rule { days: None, moves: vec![to(None, Some(DAY), "A")], ..rule() },
         ];
         for r in all {
             assert_eq!(Rule::read(&r.write()).unwrap(), r);

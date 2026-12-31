@@ -235,8 +235,8 @@ fn answer_to(mut conn: Conn, method: &str) -> io::Result<Answer> {
 
 #[derive(Clone)]
 pub(crate) struct Keys {
-    id: String,
-    secret: String,
+    pub(crate) id: String,
+    pub(crate) secret: String,
     token: String,
     /// When they are to be asked for again. None: they were given.
     until: Option<Instant>,
@@ -308,7 +308,7 @@ pub struct Bucket {
     /// What all names begin with. Empty, or it ends with a slash.
     prefix: String,
 }
-fn sha(b: &[u8]) -> [u8; 32] {
+pub(crate) fn sha(b: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, b).as_ref().try_into().unwrap()
 }
 fn sign(key: &[u8], b: &str) -> hmac::Tag {

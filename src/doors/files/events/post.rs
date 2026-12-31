@@ -37,7 +37,7 @@ pub(super) const NO_TLS: &str = "No encrypted connection comes about: its certif
 const OPTION: &str = "--fileEventsTo and the addresses that may be told";
 
 /// Checks an address that someone wants to have told. An error says what is wrong with it.
-pub(in crate::doors::files) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
+pub fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
     check_for(url, allowed, OPTION)
 }
 /// The same for something else than messages. `option`: what allows other addresses.
@@ -67,7 +67,7 @@ fn check_name_for(name: &str, allowed: &Proxies, option: &str) -> Result<(), Str
     }
     Ok(())
 }
-fn may(ip: IpAddr, allowed: &Proxies) -> bool {
+pub fn may(ip: IpAddr, allowed: &Proxies) -> bool {
     let ip = ip.to_canonical();
     allowed.has(ip) || is_public(ip) && !is_own(ip)
 }

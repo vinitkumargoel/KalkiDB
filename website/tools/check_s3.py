@@ -103,7 +103,9 @@ with Server("--bucketCopiesTo", "127.0.0.1") as s:
         does(put, **B, **{word: rules})
         does(get, **B)
         does("DeleteBucketLifecycle", **B)
-    refuses("PutBucketLifecycleConfiguration", **B, LifecycleConfiguration=rule(Transitions=[{"Days": 30, "StorageClass": "GLACIER"}]))
+    # (a rule moves files only to cheaper storage that somebody has named here)
+    got = code_of(lambda: s3.put_bucket_lifecycle_configuration(**B, LifecycleConfiguration=rule(Transitions=[{"Days": 30, "StorageClass": "GLACIER"}])))
+    expect(got == "InvalidStorageClass", "a rule that moves files to nowhere should be refused", got)
 
     does("PutBucketPolicy", **B, Policy=policy())
     does("GetBucketPolicy", **B)

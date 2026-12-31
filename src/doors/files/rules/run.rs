@@ -330,8 +330,8 @@ fn same(c: &Card) -> Vec<u8> {
     doc(|o| {
         iter(&card).filter(|e| matches!(e.key, b"n" | b"e" | b"at")).for_each(|e| o.el(&e));
         tags(o, &c.tags, true);
-        if let Some(p) = c.pieces.first() {
-            o.raw(OID, b"c.0.i", &p.id);
+        if c.size > 0 {
+            c.put_content(o);
         }
     })
 }

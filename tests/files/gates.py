@@ -1,13 +1,13 @@
 """Who may do what, where the features meet: limited keys, temporary keys, locked files, questions to files (S3 Select), functions that change
-files as they are read, events, live copies on another server, SFTP. No feature may be a way around another one. And locks on three members whose primary dies again and again.
-Run: python3 tests/files/gates.py [alone] [copied] [sftp] [members]
+files as they are read, events, live copies on another server, SFTP, files moved to cheaper storage, jobs. No feature may be a way around another one. And locks on three members whose primary dies again and again.
+Run: python3 tests/files/gates.py [alone] [copied] [sftp] [moved] [members]
 The part sftp needs paramiko, and is left out without it."""
 import datetime, json, os, random, shutil, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 import pymongo, urllib3
 from botocore.exceptions import BotoCoreError, ClientError
 from pymongo.errors import PyMongoError
-PARTS = sys.argv[1:] or ["alone", "copied", "sftp", "members"]
+PARTS = sys.argv[1:] or ["alone", "copied", "sftp", "moved", "members"]
 sys.argv = sys.argv[:1]
 from lab import code_of, refused, until
 from locks import FAR, bucket, hold, put, retain, there
@@ -281,6 +281,71 @@ def sftp():
     print("ok  SFTP")
 
 
+def moved():
+    """A file that was moved to cheaper storage is had in all ways by who may have it, and by nobody else. Jobs do no more than who made them."""
+    from clouds import LOCAL, Kalki
+    from functions import Program
+    f, cloud = Program(), Kalki()
+    try:
+        with Server(*LOCAL, env={"KALKIDB_FILES_HURRY": "1"}) as s:
+            admin = s.db.admin
+            f.secret = admin.command("manageFileFunctions", "create", name="up", url=f.url)["secret"]
+            admin.command("manageFileTiers", "create", name="COLD", **cloud.tier)
+            s.s3.create_bucket(Bucket="cold", ObjectLockEnabledForBucket=True)
+            body = b"abc,1\n" * 60_000
+            firm, held = put(s.s3, "cold", "in/firm", "COMPLIANCE", body=body), put(s.s3, "cold", "in/held", held=True, body=body)
+            s.s3.put_object(Bucket="cold", Key="in/free", Body=body)
+            days = {"Rules": [{"ID": "r", "Filter": {"Prefix": ""}, "Status": "Enabled", "Transitions": [{"Days": 1, "StorageClass": "COLD"}]}]}
+            full = s.new_key([{"bucket": "cold", "level": "manage"}])
+            writes, out = s.new_key([{"bucket": "cold", "level": "write"}]), s.new_key([{"bucket": "cold", "folder": "out/", "level": "write"}])
+            short = client(s, assume(s, full, Policy=policy("s3:GetObject", "s3:PutObject", on="cold/*")))
+            for c in (s.client(*writes), short):
+                refused(lambda: c.put_bucket_lifecycle_configuration(Bucket="cold", LifecycleConfiguration=days), "AccessDenied")
+            s.s3.put_bucket_lifecycle_configuration(Bucket="cold", LifecycleConfiguration=days)
+            until(lambda: all(o["StorageClass"] == "COLD" for o in s.s3.list_objects_v2(Bucket="cold")["Contents"]), 40, "all are moved")
+            s.s3.delete_bucket_lifecycle(Bucket="cold")
+            for c in (short, s.client(*full)):
+                assert c.get_object(Bucket="cold", Key="in/free")["Body"].read() == body == asks(c, "cold", "in/free")
+                assert changed(c, "cold", "in/free") == (200, body.upper())
+            for c in (s.client(*out), client(s, assume(s, out))):
+                refused(lambda: c.get_object(Bucket="cold", Key="in/free"), "AccessDenied")
+                refused(lambda: asks(c, "cold", "in/free"), "AccessDenied")
+                refused(lambda: c.copy_object(Bucket="cold", Key="out/a", CopySource="cold/in/free"), "AccessDenied")
+                assert changed(c, "cold", "in/free")[0] == 403
+
+            # jobs of a user who may only write: what is locked is hidden or gets a newer version, and stays
+            admin.command("createUser", "u", pwd="u", roles=[])
+            u = pymongo.MongoClient("127.0.0.1", s.port, username="u", password="u", directConnection=True).admin
+
+            def job(**more):
+                id = u.command("manageFileJobs", "create", bucket="cold", **more)["id"]
+                look = lambda: admin.command("manageFileJobs", "get", id=id)
+                until(lambda: look()["job"]["state"] in ("done", "failed"), 30, "the job ends")
+                return look()
+            for access in ([{"bucket": "cold", "folder": "out/", "level": "write"}], [{"bucket": "cold", "level": "read"}]):
+                admin.command("manageS3Access", "setUser", user="u", access=access)
+                for more in ({"kind": "expire", "prefix": "in/"}, {"kind": "copy", "prefix": "in/", "toPrefix": "out/"}):
+                    try:
+                        r = job(**more)
+                    except PyMongoError as e:
+                        assert e.code == 13, e
+                        continue
+                    assert r["job"]["done"] == 0, r
+            assert [o["Key"] for o in s.s3.list_objects_v2(Bucket="cold")["Contents"]] == ["in/firm", "in/free", "in/held"]
+            for name in ("manageFileTiers", "manageFileFunctions", "manageBucketCopies"):
+                assert denied(lambda: u.command(name, "list")), name
+            admin.command("manageS3Access", "setUser", user="u", access=[{"bucket": "cold", "level": "write"}])
+            assert job(kind="copy", prefix="in/", toPrefix="out/")["job"]["done"] == 3
+            assert job(kind="copy", prefix="out/", toPrefix="in/", replace=True)["job"]["done"] == 3
+            assert job(kind="expire", prefix="")["job"]["done"] == 6 and "Contents" not in s.s3.list_objects_v2(Bucket="cold")
+            for k, v in (("in/firm", firm), ("in/held", held)):
+                refused(lambda: s.s3.delete_object(Bucket="cold", Key=k, VersionId=v, **BYPASS), "AccessDenied")
+                there(s.s3, "cold", k, v, body)
+    finally:
+        cloud.end()
+    print("ok  cheaper storage and jobs")
+
+
 def members():
     """A lock that was confirmed holds on each member, whoever is primary, and a key without the right never ends one."""
     home = tempfile.mkdtemp(prefix="kalkidb-gates-")
@@ -393,6 +458,14 @@ def members():
         for s in all:
             s.stop(kill=True)
         shutil.rmtree(home, ignore_errors=True)
+
+
+def denied(f):
+    try:
+        f()
+    except PyMongoError as e:
+        return e.code == 13
+    return False
 
 
 def code_of_command(s, name):

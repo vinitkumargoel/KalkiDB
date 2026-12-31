@@ -2684,6 +2684,102 @@ const tests = {
     }
     same(may, { looks: ["yes", "yes", "no", "no", "no", "no"], other: ["no", "no", "no", "no", "no", "no"] });
   },
+  async "cheaper storage and jobs: added, tried, used by a rule, and files copied and deleted at once"() {
+    process.env.KALKIDB_FILES_HURRY = "1"; // (a debug build then has short days)
+    const far = await freePort(), near = await freePort(), [there, server] = await Promise.all([serve("--auth", "--s3", `127.0.0.1:${far}`), serve("--auth", "--s3", `127.0.0.1:${near}`, "--fileEventsTo", "127.0.0.1")]);
+    delete process.env.KALKIDB_FILES_HURRY;
+    const keyOf = p => p.evaluate(async () => { const r = await askS3Keys("create", { label: "all", access: [{ bucket: null, level: "manage" }] }); return [r.id, r.secret] });
+    const q = await begin(there), farKey = await keyOf(q);
+    await q.evaluate(() => askFiles("make", { bucket: "cold-box" }));
+    await q.context().close();
+    const p = await begin(server), key = await keyOf(p), put = (path, body) => s3(near, key, "PUT", path, "", body);
+    await p.evaluate(async () => { for (const bucket of ["photos", "archive"]) await askFiles("make", { bucket }) });
+    for (let i = 0; i < 12; i++) same((await put(`/photos/2025/${i}.txt`, "x".repeat(i * 100))).status, 200);
+    same((await put("/photos/large.bin", Buffer.alloc(300_000, "kalki"))).status, 200);
+    const wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) }, go = () => p.click("dialog form .end button:last-child");
+    // a tier is tried before it is kept, and its secret never comes back
+    await bucketsTab(p, "Cheaper storage");
+    await p.waitForSelector("text=No cheaper storage yet");
+    await p.click("main [data-act=btnew]");
+    await p.fill("dialog [name=name]", "COLD");
+    await p.check("dialog [name=kind][value=azure]");
+    await p.waitForSelector("dialog label:has-text('Storage account')");
+    await p.check("dialog [name=kind][value=s3]");
+    await p.fill("dialog [name=endpoint]", `http://127.0.0.1:${far}`);
+    await p.fill("dialog [name=bucket]", "cold-box");
+    await p.fill("dialog [name=id]", farKey[0]);
+    await p.fill("dialog [name=secret]", "wrong");
+    await p.shot("tiers-new");
+    await wrong("can't be used");
+    await p.fill("dialog [name=secret]", farKey[1]);
+    await go(); await p.toast("Added.");
+    await p.click("tr[data-act=bttier]");
+    await p.waitForSelector("#side:has-text('Not used yet')");
+    same((await p.content()).includes(farKey[1]), false);
+    await p.click("#side [data-act=bttest]"); await p.toast("COLD works");
+    await p.click("#side [data-act=btedit]"); same(await p.inputValue("dialog [name=secret]"), ""); await p.fill("dialog [name=keepDays]", "7"); await go(); await p.toast("Saved.");
+    // a rule that moves files says so
+    await p.screen("buckets/photos/settings"); await p.waitForSelector(".bs-page");
+    await p.click("[data-act=bsrule][data-arg='']");
+    await p.fill("dialog [name=id]", "Old files");
+    await p.fill("dialog [name=movesDays]", "1");
+    await p.waitForFunction(() => document.querySelector("#bssays").textContent === "Moves all files in this bucket to COLD, each 1 day after it was stored. Files smaller than 128 KB stay here, because moving them saves nothing.");
+    await wait(250); await p.shot("tiers-rule");
+    await go(); await p.toast("Rule saved.");
+    same(await setting(p, "rules"), [{ id: "Old files", moves: [{ days: 1, to: "COLD" }], on: true }]);
+    if (binary.includes("debug")) {
+      await until(p, async () => Number((await askTiers("list")).tiers[0].files) === 1, 40000);
+      await p.screen("files/photos/");
+      await p.waitForSelector("tr[data-key='large.bin'] .bt-tag:has-text('COLD')");
+      await p.click("tr[data-key='large.bin'] .entry");
+      await p.waitForSelector("#side:has-text('Kept in')");
+      await wait(250); await p.shot("tiers-file");
+      same((await s3(near, key, "GET", "/photos/large.bin")).text.length, 300_000);
+      await p.screen("buckets"); await bucketsTab(p, "Cheaper storage");
+      await p.waitForSelector("tr[data-act=bttier]:has-text('In use')");
+      await p.shot("tiers");
+      await p.click("tr[data-act=bttier]"); await p.click("#side [data-act=btdrop]"); await wrong("There are files in the tier COLD"); await p.click("dialog >> text=Cancel");
+    }
+    // a job says how many files it is for before it begins
+    await p.screen("buckets"); await bucketsTab(p, "Jobs");
+    await p.waitForSelector("text=No jobs yet");
+    await p.click("main [data-act=bjnew]");
+    await p.selectOption("dialog [name=bucket]", "photos");
+    await p.fill("dialog [name=prefix]", "none/");
+    await p.selectOption("dialog [name=toBucket]", "archive");
+    await wrong("No file fits this");
+    await p.fill("dialog [name=prefix]", "2025/");
+    await p.fill("dialog [name=toPrefix]", "old/");
+    await p.shot("jobs-new");
+    await go();
+    await p.waitForSelector("dialog h2:text('Copy 12 files?')");
+    await go(); await p.toast("The job has started");
+    await p.waitForSelector("#bjlist tr:has-text('Done'):has-text('12 of 12 files')");
+    same(await p.evaluate(async () => (await askFiles("list", { bucket: "archive", prefix: "old/" })).files.length), 12);
+    await p.click("tr[data-act=bjjob]"); await p.waitForSelector("#side:has-text('Files that are there')"); await wait(250); await p.shot("jobs");
+    await p.click("#side [data-act=close]");
+    await p.click("main [data-act=bjnew]");
+    await p.check("dialog [name=kind][value=expire]");
+    same(await p.isVisible("dialog [name=toBucket]"), false);
+    await p.selectOption("dialog [name=bucket]", "photos");
+    await p.fill("dialog [name=prefix]", "2025/1");
+    await go();
+    await p.waitForSelector("dialog h2:text('Delete 3 files?')");
+    await wrong("That is not photos");
+    await p.fill("dialog [name=name]", "photos");
+    await go(); await p.toast("The job has started");
+    await p.waitForSelector("#bjlist tr:has-text('Delete files'):has-text('3 of 3 files')");
+    same(await p.evaluate(async () => (await askFiles("list", { bucket: "photos", prefix: "2025/" })).files.length), 9);
+    // both fit on a phone, in both themes
+    await p.setViewportSize({ width: 360, height: 780 });
+    for (const [t, name] of [["Jobs", "jobs"], ["Cheaper storage", "tiers"]]) for (const theme of ["light", "dark"]) {
+      await p.emulateMedia({ colorScheme: theme });
+      await bucketsTab(p, t); await wait(250);
+      await p.shot(`${name}-phone-${theme}`);
+      same([name, theme, await p.evaluate(() => document.documentElement.scrollWidth), await p.evaluate(contrast)], [name, theme, 360, []]);
+    }
+    await ended(p);
+  },
   async "settings of a bucket: versions, rules, public reading, limit, tags and told addresses"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server);
     await p.context().addInitScript(standIn);
@@ -2697,7 +2793,7 @@ const tests = {
     // a rule says what it will do while it is written
     await p.click("[data-act=bsrule]");
     await p.fill("dialog [name=id]", "Old <b>logs</b>");
-    await wrong("Say what the rule deletes");
+    await wrong("Say what the rule does");
     await p.fill("dialog [name=prefix]", "logs/<img src=x>");
     await p.fill("dialog [name=days]", "30");
     await p.fill("dialog [name=oldDays]", "7");

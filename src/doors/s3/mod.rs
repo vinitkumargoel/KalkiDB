@@ -2,12 +2,13 @@
 //! it. The files themselves are doors/files.
 pub mod allow;
 mod asked;
+mod batch;
 mod buckets;
 mod chunked;
 mod conditions;
 mod copy;
 mod cors;
-mod dates;
+pub(in crate::doors) mod dates;
 mod events;
 mod form;
 mod host;
@@ -321,6 +322,9 @@ impl Door {
         // (a form is sent by someone without a key, whose headers nobody has signed)
         c.files.replica = r.header(REPLICA).is_some() && r.header("authorization").is_some();
         c.facts = Facts::of(&c, proxied);
+        if batch::is_one(&c) {
+            return batch::answer(&mut c);
+        }
         let (work, act, asks) = work(&c)?;
         let mut needs = needs(&c, act);
         if !needs.iter().all(|n| c.signed.key.rights.has(n, &c.facts)) {

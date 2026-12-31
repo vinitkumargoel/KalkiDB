@@ -5,7 +5,7 @@ can't run here. Its last line says what it found. Exit 0 only when every test is
 import argparse, concurrent.futures, os, shutil, signal, subprocess, sys, tempfile, time
 
 FOLDER = os.path.dirname(os.path.abspath(__file__))
-HELP = {"run", "server", "lab"}      # not tests
+HELP = {"run", "server", "lab", "clouds"}      # not tests
 ALONE = ["many", "mix", "slowdisk"]              # they measure, so nothing else runs beside them
 RESULTS = {0: "ok", 3: "skipped"}
 RUNNING = set()

@@ -36,20 +36,20 @@ const bkTiles = all => `<div class="tiles strip bk-tiles">${all.filter(Boolean).
 
 // ---- all buckets ----
 /** What follows #buckets in the address, for each tab. The settings of a bucket are at #buckets/its-name/settings, its files at #files/its-name/. */
-const BUCKETS_AT = { buckets: "", overview: "monitoring", keys: "keys", access: "access", functions: "functions", use: "connect" };
+const BUCKETS_AT = { buckets: "", overview: "monitoring", jobs: "jobs", tiers: "cheaper-storage", keys: "keys", access: "access", functions: "functions", use: "connect" };
 const atSettings = () => rest()[1] === "settings";
 V.buckets = {
   load: async () => {
     const [name] = rest();
     if (atSettings()) { F.tab = "settings"; await loadBuckets(); openNamed(name); return loadBucketTab() }
     F.all = Object.keys(BUCKETS_AT).find(k => name && BUCKETS_AT[k] === name) || "buckets";
-    await Promise.all([loadBuckets(), F.all === "keys" ? Promise.all([loadS3Keys(), tempKeys.load()]) : F.all === "access" ? loadS3Keys().then(() => grLoad(true)) : F.all === "functions" ? fnLoad() : F.all === "use" ? null : loadStorage()]);
+    await Promise.all([loadBuckets(), ({ keys: () => Promise.all([loadS3Keys(), tempKeys.load()]), access: () => loadS3Keys().then(() => grLoad(true)), functions: fnLoad, use: () => null, jobs: loadJobs, tiers: loadTiers }[F.all] || loadStorage)()]);
   },
-  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.all === "access" ? grTop() : F.all === "functions" ? fnRight() : F.makes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
-    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: () => s3KeysPage() + tempKeys.part(), access: grPage, functions: fnPage, use: usePage }[F.all](),
+  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.all === "tiers" ? BT.all?.length ? btn("btnew", "Add storage", "main") : "" : F.all === "jobs" ? BJ.all?.length && bjMay() ? btn("bjnew", "New job", "main") : "" : F.all === "access" ? grTop() : F.all === "functions" ? fnRight() : F.makes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
+    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, jobs: jobsPage, tiers: tiersPage, keys: () => s3KeysPage() + tempKeys.part(), access: grPage, functions: fnPage, use: usePage }[F.all](),
   crumbs: () => atSettings() ? F.bucket ? [[F.bucket, placeUrl(F.bucket, F.folder)], "Settings"] : [F.lost] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
-  get tick() { return F.all === "overview" && !atSettings() ? storageTick : F.all === "keys" && !atSettings() ? tempKeys.tick : undefined },
-  show: () => F.all === "keys" ? tempKeys.show() : storageShow(),
+  get tick() { return atSettings() ? undefined : { overview: storageTick, jobs: jobsTick, keys: tempKeys.tick }[F.all] },
+  show: () => F.all === "jobs" ? jobsShow() : F.all === "keys" ? tempKeys.show() : storageShow(),
 };
 const noBuckets = () => empty("buckets", "There are no buckets yet", `A bucket holds files such as images, backups and exports. ${F.makes ? "Create one here, or let a program do it over S3." : "Your user may not make one."}`, F.makes ? btn("newbucket", "Create bucket", "main") : "");
 

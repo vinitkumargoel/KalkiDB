@@ -165,6 +165,7 @@ The door for [S3's protocol](files.md) and the store behind it. `python3 tests/f
 | `tests/files/network.py`, `slowdisk.py`, `clocks.py` | members that are cut off or have slow lines, a disk with slow flushes, a clock that jumps |
 | `tests/files/front.py`, `dump.py` | nginx and Apache as [files.md](files.md#behind-a-proxy-or-a-tunnel) sets them up, TLS, and `mongodump` beside files |
 | `tests/files/together.py` | versions, tags, rules, forms, public files, events and renames in one bucket |
+| `tests/files/tiers.py`, `jobs.py` | old files go to cheaper storage and are read from there, with kills between all steps, and jobs copy and delete many files. Google's service is a stand-in |
 | `tests/files/copies.py` | live copies on another server: one that is away, kills on both sides, large files that break off, two that copy to each other, another primary, MinIO |
 | `tests/files/docs.py` | every command and piece of code in [files.md](files.md), run as it stands there |
 | `tests/files/odd.py` | 600 clients at once, 10,000 buckets, a million files in one folder, the longest names |

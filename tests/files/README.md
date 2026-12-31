@@ -32,7 +32,7 @@ KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # t
 | `targets.py` | the same events sent to Kafka, Redis, PostgreSQL, RabbitMQ and a web address by S3's own setting: real servers of the test's own, with passwords, TLS, stops and kills. Needs those that it shall test, and `KAFKA` with the folder of one |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `temporary.py` | keys that end by themselves, from lasting keys, from the tokens of a provider that the test plays, and by hand: never more than the parent, ended with it, on three members, with Amazon's and MinIO's programs |
-| `gates.py` | limited keys, temporary keys, locked files, S3 Select, functions, live copies and SFTP together: none of them is a way around another. And locks on three members whose primary dies or changes while keys try to delete what is locked |
+| `gates.py` | limited keys, temporary keys, locked files, S3 Select, functions, live copies, SFTP, cheaper storage and jobs together: none of them is a way around another. And locks on three members whose primary dies or changes while keys try to delete what is locked |
 | `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
 | `access.py` | rights finer than a level: folders, single actions, policies with conditions, groups, a bucket's own policy, the same for people on the dashboard, for locks, SQL, forms and temporary keys, and keys that an older program made (`OLD=<program>`) |
 | `sftp.py` | the door for SFTP: that it refuses what S3 refuses, how files are written, sessions that end, broken messages, crowds, and sftp, scp, psftp, lftp, rclone and sshfs. Needs paramiko; programs that are not there are left out |
@@ -62,6 +62,8 @@ KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # t
 | `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
 | `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
 | `together.py` | versions, tags, rules, forms, public files, websites, events, renames and domains in one bucket: the seams between them |
+| `tiers.py` | old files move to cheaper storage and are read from there: to another KalkiDB, MinIO, Azurite and a stand-in for Google (`clouds.py`), with versions, a service that is away, kills between any two writes, backups and three members. Needs a debug build. `MINIO` and `AZURITE` name those programs |
+| `jobs.py` | jobs that copy and delete many files: filters, rights that go meanwhile, folders, stops, kills, and as boto3 asks for them in S3 Batch Operations. Needs a debug build |
 | `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
 | `large.py` | 5 GB in one request and 6 GB in parts with `--long`: read from any place, copied, whole after a kill |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |

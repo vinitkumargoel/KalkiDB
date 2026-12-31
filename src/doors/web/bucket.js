@@ -5,7 +5,7 @@
 
 /** What the tab shows. `from` holds after which upload each page begins; `now` is the server's time when it looked for uploads; `to`: the
  * part to go to once it is drawn. */
-const BS = { bucket: "", settings: {}, writes: false, opens: false, tells: null, goals: [], has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0, to: "", at: "" };
+const BS = { bucket: "", settings: {}, writes: false, opens: false, tells: null, goals: [], tiers: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0, to: "", at: "" };
 const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. " + WHO_GIVES, 0) : e });
 const askTells = (what, more = {}) => cmd("admin", { manageFileEvents: what, bucket: F.bucket, ...more });
 const bsKnows = k => k in BS.settings, bsIs = k => BS.settings[k]?.is;
@@ -19,8 +19,8 @@ async function loadBucketTab() {
   if (!bucket) return;
   const copies = loadCopies(bucket);
   try {
-    const [r, u, all, t, , g] = await Promise.all([askBucket("settings"), may(askBucket("uploads", BS.from.at(-1))), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys(), ME.auth ? may(look("admin", { manageFileTargets: "list" })) : null, grPolicy.load(bucket)]);
-    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), goals: g?.targets || [], tells: t?.addresses.map(a => a.target ? { ...a, goal: g?.targets.find(x => x.name === a.target) } : a), ups: u?.uploads || [], more: u?.more, now: u?.now, wrong: "" });
+    const [r, u, all, t, , g, , tiers] = await Promise.all([askBucket("settings"), may(askBucket("uploads", BS.from.at(-1))), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys(), ME.auth ? may(look("admin", { manageFileTargets: "list" })) : null, grPolicy.load(bucket), ME.auth ? may(askTiers("list")) : null]);
+    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), goals: g?.targets || [], tiers: tiers?.tiers, tells: t?.addresses.map(a => a.target ? { ...a, goal: g?.targets.find(x => x.name === a.target) } : a), ups: u?.uploads || [], more: u?.more, now: u?.now, wrong: "" });
     await copies;
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === BS.turn) BS.wrong = e.message }
   if (BS.to) setTimeout(() => { $(`[data-group="${BS.to}"]`)?.scrollIntoView({ block: "start" }); BS.to = "" }, 50); // (once it is drawn)
@@ -113,7 +113,7 @@ function bsVersions() {
   return bsPart("Versioning", help, `<span class="bs-is">${on ? "On" : v ? "Suspended" : "Off"}</span>${BS.writes && !lkHas() ? bkSwitch("bsversions", on ? "paused" : "on", on, "Versioning") : ""}`, "");
 }
 
-const BS_RULE = ["id", "on", "prefix", "tags", "over", "under", "days", "date", "oldDays", "oldKept", "partsDays", "markers"];
+const BS_RULE = ["id", "on", "prefix", "tags", "over", "under", "days", "date", "oldDays", "oldKept", "partsDays", "markers", "moves", "oldMoves"];
 const bsSized = r => [r.over != null && `larger than ${size(r.over)}`, r.under != null && `smaller than ${size(r.under)}`].filter(Boolean).join(" and ");
 /** What a rule will do, in words. */
 function bsSays(r) {
@@ -121,6 +121,7 @@ function bsSays(r) {
   const some = r.prefix || r.tags?.length || bsSized(r);
   const all = some ? which : `all ${which}`, days = n => many(Number(n), "day"), kept = Number(r.oldKept || 0), more = Object.keys(r).filter(k => !BS_RULE.includes(k));
   const does = [
+    ...btSays(r, all, some),
     r.days != null && `Deletes ${all}, each ${days(r.days)} after it was stored.`,
     r.date && `Deletes ${all} from ${day(r.date)} on, also those that are stored later.`,
     (r.days != null || r.date) && bsIs("versions") === "on" && "Each stays as an older version.",
@@ -135,7 +136,7 @@ function bsRules() {
   if (!bsKnows("rules")) return "";
   const all = (bsIs("rules") || []).map((r, i) => `<div class="bs-rule ${r.on ? "" : "off"}">${BS.writes ? bkSwitch("bsruleon", i, r.on, `Rule ${r.id || "without a name"}`) : ""}<div><b>${bsText(r.id || "Unnamed")}</b>${r.on ? "" : ' <span class="help">Off</span>'}<p class="help">${bsSays(r)}</p></div><div class="row">${bsBtn("bsrule", "Change", "small", i)}${bsBtn("bsnorule", "Delete", "small danger", i)}</div></div>`).join("");
   const ready = Object.entries(BS_READY).filter(([k]) => k !== "old" || bsIs("versions")).map(([k, r]) => bsBtn("bsrule", r.text, "small", k)).join("");
-  return bsPart("Lifecycle rules", "Delete files by age, name, size or tag. Rules run about once an hour, and days count from midnight UTC.", bsBtn("bsrule", "Add rule"), all ? `<div class="bs-rules">${all}</div>` : bsNone("trash", "No lifecycle rules. Files stay until someone deletes them.", ready));
+  return bsPart("Lifecycle rules", "Delete files, or move them to cheaper storage, by age, name, size or tag. Rules run about once an hour, and days count from midnight UTC.", bsBtn("bsrule", "Add rule"), all ? `<div class="bs-rules">${all}</div>` : bsNone("trash", "No lifecycle rules. Files stay until someone deletes them.", ready));
 }
 /** Rules that many buckets have, to begin with. */
 const BS_READY = { days: { text: "Delete files after 30 days", id: "Delete old files", days: 30 }, old: { text: "Delete older versions after 30 days", id: "Delete older versions", oldDays: 30 }, parts: { text: "Abort incomplete uploads after 2 days", id: "Abort incomplete uploads", partsDays: 2 } };
@@ -242,6 +243,7 @@ function bsRuleForm(r) {
 <label>Only files whose names begin with<input name="prefix" value="${esc(r.prefix || "")}" placeholder="logs/" autocomplete="off" spellcheck="false"><span class="help">Leave it empty for all files.</span></label>
 <div class="place"><label>Only files larger than, in MB<input name="over" inputmode="decimal" value="${r.over == null ? "" : Number(r.over) / 1e6}" placeholder="Any size" autocomplete="off"></label><label>And smaller than, in MB<input name="under" inputmode="decimal" value="${r.under == null ? "" : Number(r.under) / 1e6}" placeholder="Any size" autocomplete="off"></label></div>
 ${bsKnows("tags") ? bsTagRows(r.tags || [], "Only files that have these tags") : ""}
+${btRuleFields(r)}
 ${n("days", "Delete files after, in days")}
 <label>Or delete them all on a day<input type="date" name="date" value="${r.date ? r.date.toISOString().slice(0, 10) : ""}"></label>
 ${bsKnows("versions") ? n("oldDays", "Delete older versions after, in days") + `<label>But keep so many of them for each file<input name="oldKept" inputmode="numeric" value="${r.oldKept ?? ""}" placeholder="None" autocomplete="off"></label>` + bsTick("markers", r.markers, "Forget deleted files that have no version left") : ""}
@@ -253,13 +255,13 @@ function bsRuleFrom(f, old) {
   const date = f.get("date"), tags = bsKnows("tags") ? bsTagsFrom(f) : old.tags || [], versions = bsKnows("versions");
   return bsWith(old, {
     id: f.get("id").trim(), on: !!f.get("on"), prefix: f.get("prefix") || undefined, tags: tags.length ? tags : undefined, over: bsMega(f, "over"), under: bsMega(f, "under"), days: bsCount(f, "days", "The days"), date: date ? new Date(date + "T00:00:00Z") : undefined, partsDays: bsCount(f, "partsDays", "The days for uploads"),
-    ...versions ? { oldDays: bsCount(f, "oldDays", "The days for older versions"), oldKept: bsCount(f, "oldKept", "How many are kept"), markers: f.get("markers") ? true : undefined } : {},
+    ...btRuleFrom(f), ...versions ? { oldDays: bsCount(f, "oldDays", "The days for older versions"), oldKept: bsCount(f, "oldKept", "How many are kept"), markers: f.get("markers") ? true : undefined } : {},
   });
 }
 const bsRuleRight = r => {
   if (r.days != null && r.date) throw Error("Give either a number of days or a day, not both.");
   if (r.oldKept != null && r.oldDays == null) throw Error("Say after how many days the other older versions are deleted.");
-  if (r.days == null && !r.date && r.oldDays == null && r.partsDays == null && !r.markers) throw Error("Say what the rule deletes, and when.");
+  if (r.days == null && !r.date && r.oldDays == null && r.partsDays == null && !r.markers && !r.moves && !r.oldMoves) throw Error("Say what the rule does, and when.");
   return r;
 };
 // what the rule will do is said again after each key
@@ -334,7 +336,7 @@ const BUCKET_ACTS = {
     const r = bsIs("rules")[i], go = () => bsSet("rules", bsPut("rules", i, { ...r, on: !r.on }), r.on ? "The rule is off." : "The rule is on.");
     if (r.on) await go(); else ask("Switch this rule on?", `<p>${bsSays(r)}</p>`, "Switch on", async () => { await go() });
   },
-  bsnorule: i => ask("Delete this rule?", `<pre>${bsText(bsIs("rules")[i].id)}</pre><p>Files that it would have deleted stay.</p>`, "Delete rule", async () => { const all = bsPut("rules", i); await bsSet("rules", all.length ? all : null, "Rule deleted.") }, "danger"),
+  bsnorule: i => ask("Delete this rule?", `<pre>${bsText(bsIs("rules")[i].id)}</pre><p>Files that it would have deleted or moved stay.</p>`, "Delete rule", async () => { const all = bsPut("rules", i); await bsSet("rules", all.length ? all : null, "Rule deleted.") }, "danger"),
 
   bspublic: () => { const old = bsIs("public"); ask(old ? "Change what is public" : "Make this bucket public?", bsPublicForm(old), old ? "Save" : "Make public", async f => {
     if (f.get("sure") !== F.bucket) throw Error(`That is not ${F.bucket}.`);

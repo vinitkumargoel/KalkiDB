@@ -14,13 +14,13 @@ use crate::base::report;
 use crate::base::threads::STACK;
 use crate::commands::auth;
 use crate::commands::cmd::{Cx, Server, Session};
-use crate::doors::{alerts, files};
 use crate::doors::keys::{Barred, Changing, Key, Kind, put_sources, sources};
 use crate::doors::limits::{Meter, Unknown};
 use crate::doors::run;
 use crate::doors::web_server::{Peer, lock};
-use crate::storage::people::{KEEPS, User};
+use crate::doors::{alerts, files};
 use crate::replication::files::elsewhere;
+use crate::storage::people::{KEEPS, User};
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use std::collections::HashMap;
@@ -55,11 +55,15 @@ impl S3Key {
         let u = KIND.user(&cat, id).ok()?;
         S3Key::of(&cat, u).filter(|k| !k.secret.is_empty() && u.roles.iter().any(|r| *r.0 == u.name && r.1 == "admin"))
     }
+    /// The same, also for a temporary one that has not ended, with its token.
+    pub fn any(srv: &Server, id: &str, token: Option<&str>) -> Option<S3Key> {
+        temp::any(srv, id, token).ok()
+    }
     /// None: an ordinary user.
     fn of(cat: &Catalog, u: &User) -> Option<S3Key> {
         // (some of them are no keys: they keep what events are signed with and where they go, the settings of alerts,
-        // policies and groups, the secret of temporary keys, and the keys of other servers that get copies)
-        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER, temp::KEEPER].contains(&&u.name[..]) && !files::copies::is_keeper(&u.name))?;
+        // policies and groups, the secret of temporary keys, those of cheaper storage, and the keys of other servers that get copies)
+        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER, temp::KEEPER, files::tiers::KEEPER].contains(&&u.name[..]) && !files::copies::is_keeper(&u.name))?;
         let key = Key::of(&KIND, u, d)?;
         let (places, policies, groups) = (places(d).unwrap_or_default(), people::words(d, "policies"), people::words(d, "groups"));
         let rights = people::rights(cat, &key.id, &places, &policies, &groups);

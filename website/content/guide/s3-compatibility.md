@@ -36,7 +36,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketCors` `PutBucketCors` `DeleteBucketCors` | **Works.** Let web pages in (CORS). |
 | `GetBucketTagging` `PutBucketTagging` `DeleteBucketTagging` | **Works.** Tag buckets. Up to 50 for a bucket. |
 | `GetPublicAccessBlock` `PutPublicAccessBlock` `DeletePublicAccessBlock` | **Works.** Keep a bucket from being opened. |
-| `GetBucketLifecycleConfiguration` `PutBucketLifecycleConfiguration` `DeleteBucketLifecycle` `GetBucketLifecycle` `PutBucketLifecycle` | **Partly.** Delete old files by rules. Rules delete files, old versions and unfinished uploads. Rules that move files to another storage class are refused. |
+| `GetBucketLifecycleConfiguration` `PutBucketLifecycleConfiguration` `DeleteBucketLifecycle` `GetBucketLifecycle` `PutBucketLifecycle` | **Partly.** Delete old files by rules. Rules delete files, old versions and unfinished uploads. Rules can also [move files to cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) that you have named. |
 | `GetBucketPolicy` `PutBucketPolicy` `DeleteBucketPolicy` `GetBucketPolicyStatus` | **Partly.** Set a bucket policy. `Allow` and `Deny` for named keys and users, single actions, folders and conditions. For everyone, a policy can allow reading (`s3:GetObject`) and listing (`s3:ListBucket`), and refuse anything. `NotPrincipal`, groups and conditions on tags are refused. |
 | `GetBucketWebsite` `PutBucketWebsite` `DeleteBucketWebsite` | **Partly.** Host a website. Index and error page. Redirects and routing rules are refused. |
 | `GetBucketAcl` `PutBucketAcl` `GetObjectAcl` `PutObjectAcl` | **Partly.** Set access lists (ACL). Only `private` and what means the same here. Use access keys, or a policy for public files. |
@@ -54,7 +54,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | Path style | **Works.** Address a bucket by path. `http://host:31017/photos/cat.jpg`. |
 | Virtual-hosted style | **Works.** Address a bucket by host name. After `--s3Domain files.example.com`. |
 | SSE-S3, SSE-KMS, SSE-C | **Partly.** Ask for encryption by the server. `AES256` is accepted, but files are **not** encrypted, and the answer doesn't say that they are. `aws:kms` and keys of your own are refused. |
-| Storage class | **Partly.** Choose a storage class. Any name is accepted. There is only one kind of storage. |
+| Storage class | **Partly.** Choose a storage class. Any name is accepted, but a new file always begins on your disk. Rules [move it to cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage). |
 | Signature Version 2 | **Not there.** Sign the old way. Set `signature_version = s3v4` where a program still uses it. |
 
 ## What is not there
@@ -65,7 +65,8 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketEncryption` `PutBucketEncryption` `DeleteBucketEncryption` `UpdateObjectEncryption` | **Not there.** Encrypt a bucket. Encrypt the disk. |
 | `GetBucketOwnershipControls` `PutBucketOwnershipControls` `DeleteBucketOwnershipControls` | **Not there.** Let other accounts own files. Everything belongs to the server. |
 | `GetBucketLogging` `PutBucketLogging` | **Not there.** Write access logs to a bucket. `--s3Log` writes each request to the [log](monitoring.md). |
-| `RestoreObject` `GetBucketDefaultStorageClass` `PutBucketDefaultStorageClass` `GetBucketIntelligentTieringConfiguration` `PutBucketIntelligentTieringConfiguration` `DeleteBucketIntelligentTieringConfiguration` `ListBucketIntelligentTieringConfigurations` | **Not there.** Change storage classes, archive and restore. There is one kind of storage, on your disk. |
+| `RestoreObject` `GetBucketDefaultStorageClass` `PutBucketDefaultStorageClass` `GetBucketIntelligentTieringConfiguration` `PutBucketIntelligentTieringConfiguration` `DeleteBucketIntelligentTieringConfiguration` `ListBucketIntelligentTieringConfigurations` | **Not there.** Default classes, tiers that move files by how often they are read, archive and restore. Files in cheaper storage can be read at once, without a restore. |
+| S3 Batch Operations | **Partly.** `CreateJob`, `DescribeJob`, `ListJobs`, `UpdateJobPriority` and `UpdateJobStatus` of S3 Control, for `S3PutObjectCopy`. Reports as files and other operations are refused. |
 | `GetBucketAccelerateConfiguration` `PutBucketAccelerateConfiguration` `GetBucketRequestPayment` `PutBucketRequestPayment` | **Not there.** Speed up transfers, or let the reader pay. |
 | `GetBucketAnalyticsConfiguration` `PutBucketAnalyticsConfiguration` `DeleteBucketAnalyticsConfiguration` `ListBucketAnalyticsConfigurations` `GetBucketInventoryConfiguration` `PutBucketInventoryConfiguration` `DeleteBucketInventoryConfiguration` `ListBucketInventoryConfigurations` `GetBucketMetricsConfiguration` `PutBucketMetricsConfiguration` `DeleteBucketMetricsConfiguration` `ListBucketMetricsConfigurations` | **Not there.** Reports: analytics, inventory, metrics. Use `filesStatus`, or a [query on the files](files.md#mongodb-and-s3-in-one-server-link-a-file-to-a-document). |
 | `CreateBucketMetadataConfiguration` `GetBucketMetadataConfiguration` `DeleteBucketMetadataConfiguration` `CreateBucketMetadataTableConfiguration` `GetBucketMetadataTableConfiguration` `DeleteBucketMetadataTableConfiguration` `UpdateBucketMetadataAnnotationTableConfiguration` `UpdateBucketMetadataInventoryTableConfiguration` `UpdateBucketMetadataJournalTableConfiguration` `GetObjectAnnotation` `PutObjectAnnotation` `DeleteObjectAnnotation` `ListObjectAnnotations` | **Not there.** Metadata tables and annotations. Use tags, or a document of your own. |
@@ -84,7 +85,7 @@ Nor can it add to the end of a file that is there (`WriteOffsetBytes`), or send 
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Requests at a time | 256. Past that the answer is 503, and programs try again |
 | Slowest line | 4 KB a second on average. A line that is silent for a minute ends |
-| Everything together | what the disk holds |
+| Everything together | what the disk holds, and what has moved to cheaper storage |
 
 ## Programs we test
 

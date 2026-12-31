@@ -60,7 +60,8 @@ The server:
   --filesLend <directories>   lets other servers with the same --keyFile spread their files over these directories of this machine. There they are
                      named <this host>:<port>/<directory>
   --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, by web or as
-                     Kafka, Redis, PostgreSQL and RabbitMQ, or change files as they are read, as 127.0.0.1,10.0.0.0/8;
+                     Kafka, Redis, PostgreSQL and RabbitMQ, or change files as they are read,
+                     or take old ones as cheaper storage, as 127.0.0.1,10.0.0.0/8;
                      without this only public ones may (docs/files.md, docs/event-targets.md)
   --bucketCopiesTo <addresses>  the same for servers that get a live copy of a bucket (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)

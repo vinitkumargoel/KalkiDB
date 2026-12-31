@@ -76,7 +76,7 @@ const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.los
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
-const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", access: "Access", functions: "Functions", use: "Connect" };
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", jobs: "Jobs", tiers: "Cheaper storage", keys: "Keys", access: "Access", functions: "Functions", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
 /** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
 const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };

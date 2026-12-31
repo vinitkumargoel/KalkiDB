@@ -251,6 +251,7 @@ fn shown(c: &Card, all: bool) -> Vec<u8> {
         o.str("type", &c.kind);
         o.date("at", c.at);
         o.str("view", View::of(c).map_or("", View::name));
+        c.far.iter().for_each(|f| o.str("tier", &f.tier));
         if !c.lock.is_none() {
             o.doc("lock", &doc(|o| {
                 if let Some((mode, until)) = c.lock.until {

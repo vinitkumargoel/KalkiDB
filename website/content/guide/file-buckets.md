@@ -37,6 +37,42 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 
 The first rule deletes files under `logs/` after 30 days. The second deletes old versions after 90 days, and uploads that were never finished after 2. Rules can choose files by the beginning of the name, tags and size. The server looks once an hour, so a file goes up to an hour after its time.
 
+## Move old files to cheaper storage
+
+Old files can leave your disk for Amazon S3 or a service like it, Google Cloud Storage or Azure Blob Storage. Programs read them from KalkiDB as before. Say where they go on the dashboard's page **Buckets**, tab **Cheaper storage**, or with a command:
+
+```js
+db.adminCommand({ manageFileTiers: "create", name: "COLD", kind: "s3", endpoint: "https://s3.eu-central-1.example.com", region: "eu-central-1", bucket: "old-files", id: "AKIA…", secret: "…" })
+```
+
+Then name it in a rule as the storage class:
+
+```python
+s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"Rules": [
+    {"ID": "old", "Status": "Enabled", "Filter": {"Prefix": "2024/"}, "Transitions": [{"Days": 90, "StorageClass": "COLD"}]}]})
+```
+
+- The copy on your disk goes only when the moved one has been checked.
+- While the other service is away, reading a moved file is refused with 503. Everything else goes on.
+- Files under 128 KB stay on your disk, unless the rule has a size of its own.
+- To bring a file back, copy it onto itself with `--storage-class STANDARD`.
+- **A backup doesn't hold the content of moved files.** Set `keepDays` to at least as long as you keep backups.
+- There is no way back to an older KalkiDB once files have moved.
+
+Google and Azure need [other fields](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/files.md#moving-old-files-to-cheaper-storage).
+
+## Copy or delete many files at once
+
+A job runs on the server, and goes on when your program ends or the server restarts. Make one on the dashboard's page **Buckets**, tab **Jobs**, or with a command:
+
+```js
+db.adminCommand({ manageFileJobs: "create", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive" })
+db.adminCommand({ manageFileJobs: "create", kind: "expire", bucket: "photos", prefix: "tmp/", days: 30 })
+db.adminCommand({ manageFileJobs: "list" })
+```
+
+`expire` deletes files, as a program would: a bucket that keeps versions keeps them as old ones. A copy leaves files that are there already, unless you say `replace: true`. `manageFileJobs: "get"` with the `id` names each file that failed, and why.
+
 ## Tag files and find them
 
 A tag is a name with a value that you give a file, such as `project=zoo`.

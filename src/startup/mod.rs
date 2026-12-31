@@ -307,6 +307,8 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         others.metrics = Some(first.unwrap_or_else(|e| quit(format!("--metrics {at}: {e}"))));
     }
     files::tend(srv);
+    files::tiers::start(srv);
+    files::jobs::start(srv);
     files::events::start(srv, o.events_to.take().unwrap_or_default());
     files::copies::start(srv, o.copies_to.take().unwrap_or_default());
     crate::doors::watch_alerts(srv);

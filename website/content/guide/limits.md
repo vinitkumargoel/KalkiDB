@@ -43,7 +43,7 @@ Free space on the disk: data files can be up to half as large again as the data,
 It speaks S3's protocol, but it is not all of Amazon's S3, and it is new (end of December 2026).
 
 - Access lists beyond `private`, and [bucket policies](file-buckets.md#make-a-folder-public-with-a-bucket-policy) beyond public reading.
-- Other storage classes, and rules that move files to one.
+- Storage classes of Amazon by name. Old files can [move to cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) that you name yourself.
 - Encryption with your own keys, and signatures of version 2.
 - Replication to elsewhere, and sharded clusters.
 - Files live on the disks of your server or replica set, not in several data centres. A [backup](backups.md) elsewhere is up to you.
