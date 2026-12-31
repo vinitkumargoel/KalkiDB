@@ -8,34 +8,97 @@ const VIEWS = {
   film: (f, url, name) => `<video class="preview" src="${url}" controls preload="metadata" aria-label="${name}"></video>`,
   sound: (f, url, name) => `<audio class="preview" src="${url}" controls preload="metadata" aria-label="${name}"></audio>`,
 };
-const pairList = all => all.map(([k, v]) => `${esc(plain(k))}: ${esc(plain(v))}`).join("<br>");
 const viewUrl = (key, version, how) => fileUrl(key, (version ? `&version=${encodeURIComponent(version)}` : "") + (how ? `&view=${how}` : ""));
-/** What can be seen of a file here. Texts are asked for apart, and put in as text and nothing else. */
-const preview = (f, version = "") => `<div id="look">${f.view === "text" ? '<p class="help">Loading.</p>' : VIEWS[f.view]?.(f, esc(viewUrl(f.key, version, 1)), esc(plain(fileName(f.key)))) || (f.view !== "pdf" && Number(f.size) ? btn("astext", "Show as text", "", JSON.stringify([f.key, version, Number(f.size)])) : "")}</div>`;
-async function loadText(key, version, bytes) {
-  const mine = $("#look");
+/** What can be seen of a file here, for the place `id`. Texts are asked for apart, and put in as text and nothing else. */
+function preview(f, version = "", id = "look") {
+  const seen = VIEWS[f.view]?.(f, esc(viewUrl(f.key, version, 1)), esc(plain(fileName(f.key)))), none = (t, more = "") => `<div class="unseen">${fileSign({ ...f, view: "" })}<p class="help">${t}</p>${more}</div>`;
+  return `<div id="${id}" class="look ${seen ? f.view : ""}">${f.view === "text" ? '<p class="help">Loading.</p>' : seen || (f.view === "pdf" ? none("PDFs open in a tab of their own.", `<a class="btn small" href="${esc(viewUrl(f.key, version, 1))}" target="_blank" rel="noopener">Open</a>`) : !Number(f.size) ? none("This file is empty.") : none(f.view === "image" ? "This picture is too large to be shown here." : "There is no preview for this kind of file.", btn("astext", "Show as text", "small", JSON.stringify([f.key, version, Number(f.size), id]))))}</div>`;
+}
+/** Rows of a table in a text with commas, tabs or semicolons between the values. */
+function csvRows(text, most) {
+  const first = text.split("\n", 1)[0], by = ["\t", ";", ","].reduce((a, b) => first.split(b).length > first.split(a).length ? b : a, ","), rows = [];
+  let row = [], cell = "", inside = false;
+  for (let i = 0; i < text.length && rows.length < most; i++) {
+    const c = text[i];
+    if (inside) { if (c !== '"') cell += c; else if (text[i + 1] === '"') { cell += c; i++ } else inside = false }
+    else if (c === '"' && !cell) inside = true;
+    else if (c === by) { row.push(cell); cell = "" }
+    else if (c === "\n") { row.push(cell.replace(/\r$/, "")); rows.push(row); row = []; cell = "" }
+    else cell += c;
+  }
+  if (rows.length < most && (cell || row.length)) rows.push([...row, cell]);
+  return rows;
+}
+const isNumber = t => /^\s*[-+]?[\d.,]*\d%?\s*$/.test(t);
+/** So much of a text gets colours, and so many rows of a table are shown. */
+const PAINTED = 65536, CSV_ROWS = 200;
+function textHtml(key, text, cut) {
+  const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0), code = (t, n) => `<div class="code"><div class="nums" aria-hidden="true">${Array.from({ length: Math.max(1, n) }, (_, i) => i + 1).join("\n")}</div><pre class="text" tabindex="0">${t}</pre></div>`;
+  if (/\.(csv|tsv)$/i.test(key) && text.trim()) {
+    const [heads, ...all] = csvRows(text, Infinity), rows = all.slice(0, CSV_ROWS), right = heads.map((_, i) => rows.some(r => r[i]) && rows.every(r => !r[i] || isNumber(r[i])));
+    return `<div class="seg two-ways" role="group" aria-label="Show as"><button type="button" data-act="lookas" data-arg="csv" aria-pressed="true">Table</button><button type="button" data-act="lookas" data-arg="code" aria-pressed="false">Text</button></div><div class="csv" tabindex="0"><table><thead><tr>${heads.map((h, i) => `<th class="${right[i] ? "n" : ""}">${esc(plain(h))}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${heads.map((_, i) => `<td class="${right[i] ? "n" : ""}">${esc(plain(r[i] ?? ""))}</td>`).join("")}</tr>`).join("")}</tbody></table>${all.length > CSV_ROWS ? `<p class="help">The first ${CSV_ROWS}${cut ? "" : ` of ${num(all.length)}`} rows.</p>` : ""}</div><div hidden>${code(esc(plain(text)), lines)}</div>`;
+  }
+  if (/\.(json|jsonl|ndjson|geojson)$/i.test(key) && text.length <= PAINTED) {
+    let one = false;
+    try { JSON.parse(text); one = lines < 3 } catch { /* it is shown as it is */ }
+    const t = one ? pretty(text) : plain(text);
+    return code(paint(t), t.split("\n").length - (t.endsWith("\n") ? 1 : 0));
+  }
+  return code(esc(plain(text)), lines);
+}
+async function loadText(key, version, bytes, id = "look") {
+  const mine = $("#" + id);
   let html;
   try {
     const r = await fetch(viewUrl(key, version, "text")), text = await r.text();
-    html = r.ok ? `<pre class="text" tabindex="0">${esc(plain(text))}</pre>${bytes > 262144 ? `<p class="help">The first 256 KB of ${size(bytes)}.</p>` : ""}` : `<p class="help">${esc(text)}</p>`;
+    html = r.ok ? `${textHtml(key, text, bytes > 262144)}${bytes > 262144 ? `<p class="help">The first 256 KB of ${size(bytes)}.</p>` : ""}` : `<p class="help">${esc(text)}</p>`;
   } catch { html = `<p class="help">Can't reach the server.</p>` }
   if (mine?.isConnected) mine.innerHTML = html;
 }
 const publicUrl = key => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIComponent).join("/")}`;
+const s3Uri = key => `s3://${F.bucket}/${key}`;
+const exactly = d => d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+/** One line that can be copied. */
+const line = (t, name) => `<div class="line"><code title="${esc(t)}">${esc(plain(t))}</code>${signBtn("copy", "copy", `Copy ${name}`, t, "ghost")}</div>`;
+const pairTable = all => `<table class="pairs"><tbody>${all.map(([k, v]) => `<tr><th scope="row">${esc(plain(k))}</th><td>${esc(plain(v))}</td></tr>`).join("")}</tbody></table>`;
+/** The files of the list before and after this one, for the arrows of the large view. */
+const besides = key => { const all = listed().map(f => f.key), i = all.indexOf(key); return [i, all.length, all[i - 1], all[i + 1]] };
 /** Opens the panel of a file, or of an older version of it. */
 async function openFile(key, tr, version = "") {
-  const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key)));
+  const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key))), id = JSON.stringify([key, version]), dir = key.slice(0, key.lastIndexOf("/") + 1), [, , before, after] = besides(key), at = document.activeElement, inList = at?.closest?.("#fblist"), step = side.contains(at) && at.dataset.act === "file" && at.getAttribute("aria-label");
   F.file = f;
-  const change = !F.writes ? "" : version ? btn("bringback", "Bring back", "", JSON.stringify([key, version])) + btn("endversion", "Delete this version", "danger", JSON.stringify([key, version])) : `</div><div class="row lesser">${btn("movefile", "Move or rename", "small", key)}${btn("copyfile", "Copy", "small", key)}${btn("editfile", "Change details", "small")}${btn("delfile", "Delete", "small danger", key)}`;
-  openSide(name, `${version ? `<p class="help">An older version, stored ${f.at.toLocaleString("en-GB")}.</p>` : ""}<div class="row"><a class="btn main" href="${esc(viewUrl(key, version))}" download>Download</a>${f.view === "pdf" ? `<a class="btn" href="${esc(viewUrl(key, version, 1))}" target="_blank" rel="noopener">Open</a>` : ""}${ME.s3Port && !version ? btn("filelink", "Copy link", "", key) : ""}${change}</div>
-${preview(f, version)}
-${facts([["Place", esc(plain(`${F.bucket}/${key}`))], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` (${num(f.size)} bytes)`}`], ["Type", esc(f.type)], ["Stored", f.at.toLocaleString("en-GB")], ["ETag", `<code>${esc(f.etag)}</code>`], f.headers.length && ["Headers", pairList(f.headers)], f.meta.length && ["Own words", pairList(f.meta)], f.tags.length && ["Tags", pairList(f.tags)]])}
-${open ? `<section><h3>Public address</h3>${ME.s3Port ? `<p class="help">Anyone can read this file here, without a key or a link:</p>${copy(publicUrl(key))}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>'}</section>` : ""}
-<div id="olds"></div>
-${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Connect" on the page Buckets says how.</p>'}`, tr);
+  const more = !F.writes ? "" : version ? btn("bringback", `${sign("restore")}Bring back`, "signed", id) + btn("endversion", `${sign("trash")}Delete this version`, "danger signed", id) : `<button type="button" class="signed" data-act="sidemenu" data-arg="${esc(key)}" aria-haspopup="menu">More${sign("down")}</button>`;
+  openSide(name, `<div class="pane">
+${version ? alert(`<b>An older version,</b> stored ${exactly(f.at)}.`, "info") : ""}${preview(f, version)}
+<div class="row doing"><a class="btn main signed" href="${esc(viewUrl(key, version))}" download>${sign("download")}Download</a>${ME.s3Port && !version ? btn("filelink", `${sign("link")}Share`, "signed", key) : ""}${more}</div>
+<section><h3>Details</h3>${facts([["Type", `${esc(plain(kindOfFile(f)[1]))}<br><span class="help">${esc(f.type)}</span>`], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` <span class="help">${num(f.size)} bytes</span>`}`], ["Stored", exactly(f.at)], ["Folder", `<a class="btn-link" data-act="folder" data-arg="${esc(dir)}" href="${esc(placeUrl(F.bucket, dir))}">${esc(plain(`${F.bucket}/${dir}`))}</a>`]])}<div class="tagline"><span class="help">ETag</span>${line(f.etag, "ETag")}</div></section>
+<section><h3>Address</h3>${line(s3Uri(key), "S3 address")}${open ? ME.s3Port ? `<div>${state("warn", "Public")}</div><p class="help">Anyone can read this file here, without a key or a link:</p>${line(publicUrl(key), "public address")}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>' : `<p class="help">Private: only keys${ME.s3Port ? " and links that you share" : ""} can read it.</p>`}${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Connect" on the page Buckets says how.</p>'}</section>
+${[["Tags", f.tags], ["Own words", f.meta], ["Headers", f.headers]].map(([t, all]) => all.length ? `<section><h3>${t}</h3>${pairTable(all)}</section>` : "").join("")}
+<div id="olds"></div></div>`, tr || rowOf(key), { right: (version ? "" : signBtnWith(before ? "" : "disabled", "file", "back", "The file before", before || "", "ghost") + signBtnWith(after ? "" : "disabled", "file", "next", "The next file", after || "", "ghost")) + signBtnWith(version ? "hidden" : "", "bigfile", "expand", "Large view", key, "ghost") });
+  side.key = key; markOpen(key);
+  // the keyboard stays where it was: in the list, or on the arrow that led here. Closing leads to the row of this file
+  const row = rowOf(key), arrows = $$(".head [data-act=file]", side).filter(b => !b.disabled);
+  back = row || back;
+  (inList ? at.isConnected ? at : row : step && (arrows.find(b => b.getAttribute("aria-label") === step) || arrows[0]) || $(".head [data-act=close]", side))?.focus({ preventScroll: true });
   if (f.view === "text") loadText(key, version, Number(f.size));
   if (versions) await loadOlds(key, version || "now");
 }
+/** A file as large as the window allows, with the arrow keys leading to the next. */
+async function openLarge(key) {
+  const { file: f } = await askFiles("card", { bucket: F.bucket, key }), [i, n, before, after] = besides(key), was = dlg.open && dlg.className === "large";
+  if (dlg.open && !was) return;
+  const arrow = (to, k, t) => to ? signBtn("bigfile", k, t, to, `go ${k}`) : "";
+  dlg.className = "large";
+  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("info")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
+  if (!was) dlg.showModal();
+  dlg.focus();
+  if (f.view === "text") loadText(key, "", Number(f.size), "biglook");
+}
+document.addEventListener("keydown", e => {
+  if (!dlg.open || dlg.className !== "large") return;
+  if (e.key === " " && !e.target.matches("button,a,video,audio")) { e.preventDefault(); return dlg.close() }
+  if (/^Arrow(Left|Right)$/.test(e.key) && !e.target.matches("video,audio,.text,.csv")) { e.preventDefault(); $(`.go.${e.key === "ArrowLeft" ? "back" : "next"}`, dlg)?.click() }
+});
 
 // ---- older versions and deleted files ----
 /** The versions of a file in its panel, the newest first. `now`: the one that is open. */
@@ -44,7 +107,7 @@ async function loadOlds(key, now, after) {
   if (!box?.isConnected) return;
   const row = v => {
     const here = now === "now" ? v.latest && !v.gone : v.version === now, id = JSON.stringify([key, v.version]);
-    return `<div class="did"><div class="row"><b>${v.at.toLocaleString("en-GB")}</b><span>${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
+    return `<div class="did ${here ? "here" : ""}"><div class="row"><b>${exactly(v.at)}</b><span class="help">${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
   };
   $(".more", box)?.remove();
   if (!after) box.innerHTML = "<section><h3>Versions</h3></section>";
@@ -52,7 +115,8 @@ async function loadOlds(key, now, after) {
 }
 /** The panel of a file that was deleted. */
 async function openGone(key, tr) {
-  openSide(esc(plain(fileName(key))), `${alert("<b>This file was deleted.</b> Its versions are kept.", "info")}<div class="row">${F.writes ? btn("undelete", "Bring back", "main", key) : ""}</div>${facts([["Place", esc(plain(`${F.bucket}/${key}`))]])}<div id="olds"></div>`, tr);
+  openSide(esc(plain(fileName(key))), `<div class="pane">${alert("<b>This file was deleted.</b> Its versions are kept.", "info")}<div class="row doing">${F.writes ? btn("undelete", `${sign("restore")}Bring back`, "main signed", key) : ""}</div><section><h3>Address</h3>${line(s3Uri(key), "S3 address")}</section><div id="olds"></div></div>`, tr || rowOf(key));
+  side.key = key; markOpen(key);
   await loadOlds(key, "gone");
 }
 
@@ -79,8 +143,10 @@ const samples10 = all => `<pre>${esc(all.slice(0, 10).map(plain).join("\n"))}${a
 function workBar() {
   const w = F.work;
   if (!w) return "";
-  return `<section class="ups"><div class="head"><div class="how">${w.over ? state(w.wrong ? "bad" : "ok", esc(w.text())) : `<span>${esc(w.text())}</span>`}</div>${w.over ? btn("clearwork", "Close", "small") : btn("stopwork", "Stop", "small")}</div>${w.wrong ? `<p>${esc(plain(w.wrong))}</p>` : ""}${w.stayed?.length ? `<p>${w.stayed.length === 1 ? "This one stayed, as there is a file of its name" : `${num(w.stayed.length)} stayed, as there are files of their names`} already:</p>${samples10(w.stayed)}` : ""}</section>`;
+  return `<section class="ups work"><div class="head"><div class="how">${w.over ? state(w.wrong ? "bad" : "ok", esc(w.text())) : `<span>${esc(w.text())}</span>`}</div>${w.over ? btn("clearwork", "Close", "small") : btn("stopwork", "Stop", "small")}</div>${w.wrong ? `<p>${esc(plain(w.wrong))}</p>` : ""}${w.stayed?.length ? `<p>${w.stayed.length === 1 ? "This one stayed, as there is a file of its name" : `${num(w.stayed.length)} stayed, as there are files of their names`} already:</p>${samples10(w.stayed)}` : ""}</section>`;
 }
+/** The head of the page has numbers of the bucket, and they are others now. */
+const bucketChanged = () => { if (typeof bucketAgain === "function" && where() === "files") bucketAgain().catch(() => {}) };
 /** Goes on with something in steps, each of which the server ends within some seconds. `step` gives false when nothing is left. */
 async function workOn(w, step) {
   if (F.work && !F.work.over) throw Error("Something else is still going on. Wait until it has ended, or stop it.");
@@ -88,8 +154,8 @@ async function workOn(w, step) {
   try { while (!w.stop && await step()) put("work", workBar()) } catch (e) { w.wrong = e.message }
   w.over = true;
   F.picked.clear();
-  if (where() === "files" && F.tab === "files" && !dlg.open && side.hidden) await newFolder();
-  put("work", workBar());
+  if (where() === "files" && F.tab === "files" && !dlg.open) await newFolder();
+  put("work", workBar()); bucketChanged();
 }
 /** Takes files and folders to another place. `all`: [{ keys or prefix, base, to }]. */
 function carry(bucket, toBucket, all, moves, over) {
@@ -102,19 +168,52 @@ function carry(bucket, toBucket, all, moves, over) {
     return todo.length;
   });
 }
+/** A new name in the same folder. */
+function askRename(key) {
+  const bucket = F.bucket, folder = key.endsWith("/") && !fileOf(key), name = fileName(key), base = key.slice(0, key.replace(/\/$/, "").length - name.length), stem = folder || name.lastIndexOf(".") < 1 ? name.length : name.lastIndexOf(".");
+  ask(`Rename ${esc(plain(name))}`, `<label>New name<input name="name" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label><p class="help">Links to the old name stop working, and programs have to ask for the new one.</p>`, "Rename", async f => {
+    const to = f.get("name").trim();
+    if (!to || /^\/|\/$/.test(to)) throw Error("Give it a name.");
+    if (to === name) throw Error("This is its name already. Choose another.");
+    const there = folder ? await askFiles("list", { bucket, prefix: `${base}${to}/` }).then(r => r.files.length + r.folders.length) : (await askFiles("there", { bucket, keys: [base + to] })).keys.length;
+    if (there) throw Error(`There is ${folder ? "a folder" : "a file"} with this name already. Choose another.`);
+    closeSide();
+    carry(bucket, bucket, [folder ? { prefix: key, base: key, to: `${base}${to}/` } : { keys: [key], base: key, to: base + to }], true, false).catch(e => say(e.message));
+  });
+  $("[name=name]", dlg).setSelectionRange(0, stem);
+}
+/** Moves or copies to another folder or bucket. One that is copied can have another name there. */
 function askPlace(keys, folders, moves) {
-  const bucket = F.bucket, base = listBase(), one = keys.length + folders.length === 1, name = keys[0] || folders[0], n = keys.length + folders.length;
-  const buckets = `<label>Bucket<select name="to">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
-  const what = one ? esc(plain(fileName(name))) : folders.length ? `${num(n)} entries` : many(n, "file");
-  ask(`${moves ? "Move" : "Copy"} ${what}`, `${one ? "" : samples10([...folders, ...keys])}${buckets}<label>${one ? folders.length ? "New name, with the folders before it" : "New name, with its folder" : "Folder"}<input name="name" value="${esc(one ? name.replace(/\/$/, "") : base.replace(/\/$/, ""))}" autocomplete="off" spellcheck="false" ${one ? "required" : ""}>${one ? "" : '<span class="help">Leave it empty for no folder.</span>'}</label>
-<label class="check"><input type="checkbox" name="over"><span>Replace files that are there already<span class="help">Without this they stay, and so do the files that would take their place.</span></span></label>${moves ? '<p class="help">Links to the old name end, and programs have to ask for the new one.</p>' : ""}`, moves ? "Move" : "Copy", async f => {
-    const to = f.get("name").trim().replace(/^\/+/, ""), toBucket = f.get("to"), over = !!f.get("over"), dir = to.replace(/\/+$/, "") && to.replace(/\/+$/, "") + "/";
-    if (one && !dir) throw Error("Give it a name.");
-    if (toBucket === bucket && (one ? to.replace(/\/+$/, "") === name.replace(/\/$/, "") : dir === base)) throw Error("This is where it is already. Choose another name, folder or bucket.");
-    const all = !one ? [{ keys, base, to: dir }, ...folders.map(prefix => ({ prefix, base, to: dir }))] : folders.length ? [{ prefix: name, base: name, to: dir }] : [{ keys, base: name, to }];
+  const bucket = F.bucket, n = keys.length + folders.length, one = n === 1, key = keys[0] || folders[0], name = one ? fileName(key) : "", base = one ? key : listBase(), from = one ? key.slice(0, key.replace(/\/$/, "").length - name.length) : base;
+  const what = one ? esc(plain(name)) : folders.length ? `${num(n)} entries` : many(n, "file");
+  ask(`${moves ? "Move" : "Copy"} ${what}`, `${one ? "" : samples10([...folders, ...keys])}<div class="fields"><label>To folder<input name="name" value="${esc(from)}" placeholder="No folder" autocomplete="off" spellcheck="false"></label><div id="places" class="placed"></div></div>
+<label>In bucket<select name="to" data-change="placebucket">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>${one && !moves ? `<label>Name of the copy<input name="called" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label>` : ""}
+<p class="help" id="becomes" data-name="${esc(name)}" role="status"></p>
+<label class="check"><input type="checkbox" name="over"><span>Replace files with the same name<span class="help">If this is off, those files are skipped.</span></span></label>${moves ? `<p class="help">Links to the old ${one ? "name" : "names"} stop working.</p>` : ""}`, moves ? "Move" : "Copy", async f => {
+    const dir = asFolder(f.get("name")), toBucket = f.get("to"), over = !!f.get("over"), called = (f.get("called") ?? name).trim().replace(/^\/+|\/+$/g, "");
+    if (one && !called) throw Error("Give it a name.");
+    if (toBucket === bucket && (one ? dir + called === key.replace(/\/$/, "") : dir === base)) throw Error("This is where it is already. Choose another folder or bucket.");
+    const all = !one ? [{ keys, base, to: dir }, ...folders.map(prefix => ({ prefix, base, to: dir }))] : folders.length ? [{ prefix: key, base: key, to: `${dir}${called}/` }] : [{ keys, base: key, to: dir + called }];
     closeSide();
     carry(bucket, toBucket, all, moves, over).catch(e => say(e.message));
   });
+  showPlaces(bucket, from).catch(() => {}); showBecomes();
+}
+const asFolder = t => { const p = t.trim().replace(/^\/+|\/+$/g, ""); return p && p + "/" };
+/** Says where it will be. */
+function showBecomes() {
+  const e = $("#becomes", dlg), f = e && $("form", dlg).elements;
+  if (e) e.innerHTML = `Will be in <code>${esc(plain(`s3://${f.to.value}/${asFolder(f.name.value)}${f.called ? f.called.value : e.dataset.name}`))}</code>`;
+}
+document.addEventListener("input", e => { if (e.target.closest?.("dialog form")) showBecomes() });
+/** The folders to choose from, below the field: `at` is the one whose folders are shown. */
+async function showPlaces(bucket, at) {
+  const box = $("#places", dlg);
+  if (!box) return;
+  const turn = box.turn = {}, r = await askFiles("list", { bucket, prefix: at });
+  if (box.turn !== turn || !box.isConnected) return;
+  const up = at.split("/").slice(0, -2).map(p => p + "/").join(""), to = (k, t, p) => btn("placein", `${sign(k)}<span class="cut">${t}</span>`, "", JSON.stringify([bucket, p]));
+  box.innerHTML = `<div class="now">${sign("files")}<span class="cut">${esc(plain(`${bucket}/${at}`))}</span></div>${at ? to("back", "Up", up) : ""}${r.folders.map(f => to("files", esc(plain(f.slice(at.length))), f)).join("") || (at ? "" : '<p class="help">There are no folders. A new name with a slash makes one.</p>')}`;
 }
 function askDelete(keys, folders) {
   const bucket = F.bucket, all = [...folders, ...keys], text = samples10(all), kept = F.keeps === "on";
@@ -133,6 +232,10 @@ function askDelete(keys, folders) {
   else ask(`Delete ${many(keys.length, "file")}?`, `${text}<p>${end}</p>`, "Delete", go, "danger");
 }
 const pickedFolders = () => [...F.picked].filter(k => F.list.folders.includes(k)), pickedKeys = () => [...F.picked].filter(k => !F.list.folders.includes(k));
+async function fetchZip(keys, folders) {
+  const r = await askFiles("zip", { bucket: F.bucket, base: listBase(), keys, folders });
+  fetchFrom(`/file?zip=${r.id}`); say(`A zip with ${many(r.n, "file")}, ${size(r.size)}.`);
+}
 const fetchFrom = url => { const a = document.createElement("a"); a.href = url; a.download = ""; a.click() };
 
 // ---- links ----
@@ -152,30 +255,39 @@ async function askLink(key, stores) {
 }
 
 const ONE_FILE_ACTS = {
-  file: (key, tr) => openFile(key, tr),
-  gonefile: (key, tr) => openGone(key, tr),
+  file: (key, tr) => openFile(key, tr?.dataset.key ? tr : null),
+  bigfile: key => openLarge(key),
+  largeinfo: key => { dlg.close(); return openFile(key) },
+  getfile: key => fetchFrom(fileUrl(key)),
+  describe: async key => { F.file = (await askFiles("card", { bucket: F.bucket, key })).file; editFile() },
+  sidemenu: (key, b) => fileMenu([["edit", "Rename", "renameone", key], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editfile"], null, ["trash", "Delete", "delfile", key, { danger: true }]], b),
+  lookas: (a, b) => { const box = b.closest(".look"); $$("[data-act=lookas]", box).forEach(x => x.setAttribute("aria-pressed", x === b)); $(".csv", box).hidden = a !== "csv"; $(".code", box).parentNode.hidden = a === "csv" },
+  placebucket: bucket => { $("[name=name]", dlg).value = ""; showBecomes(); return showPlaces(bucket, "") },
+  placein: a => { const [bucket, at] = JSON.parse(a); $("[name=name]", dlg).value = at; showBecomes(); return showPlaces(bucket, at) },
+  gonefile: (key, tr) => openGone(key, tr?.dataset.key ? tr : null),
   oldfile: a => { const [key, version] = JSON.parse(a); return openFile(key, null, version) },
   moreolds: a => loadOlds(...JSON.parse(a)),
-  goners: () => { const gone = !F.gone; openFolder(F.folder); F.gone = gone; return newFolder() },
+  goners: () => { closeSide(); const gone = !F.gone; openFolder(F.folder); F.gone = gone; return newFolder() },
   bringback: async a => { const [key, version] = JSON.parse(a); await askFiles("bringBack", { bucket: F.bucket, key, version }); await newFolder(); say("It is the file now. What was there before is an older version."); await openFile(key) },
   endversion: a => { const [key, version] = JSON.parse(a); ask("Delete this version?", `<pre>${esc(plain(key))}</pre><p>This version can't be brought back then. The others stay.</p>`, "Delete version", async () => { await askFiles("endVersion", { bucket: F.bucket, key, version }); await newFolder(); say("Version deleted.") }, "danger") },
-  undelete: async key => { const r = await askFiles("undelete", { bucket: F.bucket, keys: [key] }); await newFolder(); say(r.n ? "The file is there again." : "There is nothing to bring back: it is there already, or no version of it is left.") },
+  undelete: async key => { const r = await askFiles("undelete", { bucket: F.bucket, keys: [key] }); closeSide(); await newFolder(); say(r.n ? "The file is there again." : "There is nothing to bring back: it is there already, or no version of it is left.") },
   undeletes: () => {
     const bucket = F.bucket, keys = [...F.picked], w = { n: 0, text: () => `${many(w.n, "file")} brought back${w.over ? w.stop ? ". Stopped" : "" : " so far"}.` };
     return workOn(w, async () => { w.n += (await askFiles("undelete", { bucket, keys: keys.splice(0, 50) })).n; return keys.length });
   },
-  astext: a => { const [key, version, bytes] = JSON.parse(a); return loadText(key, version, bytes) },
+  astext: a => { const [key, version, bytes, id] = JSON.parse(a); return loadText(key, version, bytes, id) },
   editfile: editFile,
   addpair: (kind, b) => b.parentNode.insertAdjacentHTML("beforebegin", pairRow(kind)),
   movefile: key => askPlace([key], [], true), copyfile: key => askPlace([key], [], false),
   movefiles: () => askPlace(pickedKeys(), pickedFolders(), true), copyfiles: () => askPlace(pickedKeys(), pickedFolders(), false),
-  delfile: key => { const kept = F.keeps === "on"; ask("Delete this file?", `<pre>${esc(plain(key))}</pre><p>${kept ? "Its versions stay, and it can be brought back." : "This can't be undone."}</p>`, "Delete file", async () => { const r = await askFiles("remove", { bucket: F.bucket, keys: [key] }); F.picked.delete(key); await newFolder(); say(r.n ? "File deleted." : "It had been deleted already.") }, "danger") },
+  delfile: key => { const kept = F.keeps === "on"; ask("Delete this file?", `<pre>${esc(plain(key))}</pre><p>${kept ? "Its versions stay, and it can be brought back." : "This can't be undone."}</p>`, "Delete file", async () => { const r = await askFiles("remove", { bucket: F.bucket, keys: [key] }); F.picked.delete(key); closeSide(); await newFolder(); bucketChanged(); say(r.n ? "File deleted." : "It had been deleted already.") }, "danger") },
+  movefolder: key => askPlace([], [key], true), copyfolder: key => askPlace([], [key], false), delfolder: key => askDelete([], [key]),
+  zipfolder: key => fetchZip([], [key]),
   delfiles: () => askDelete(pickedKeys(), pickedFolders()),
   zipfiles: async () => {
     const keys = pickedKeys(), folders = pickedFolders();
     if (keys.length === 1 && !folders.length) return fetchFrom(fileUrl(keys[0]));
-    const r = await askFiles("zip", { bucket: F.bucket, base: listBase(), keys, folders });
-    fetchFrom(`/file?zip=${r.id}`); say(`A zip with ${many(r.n, "file")}, ${size(r.size)}.`);
+    return fetchZip(keys, folders);
   },
   stopwork: () => { F.work.stop = true }, clearwork: () => { F.work = null; put("work", "") },
   filelink: key => askLink(key, false), uplink: () => askLink("", true),

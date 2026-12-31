@@ -16,7 +16,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -86,7 +86,13 @@ async function samples() {
 /** Chooses files for the button "Upload files". */
 async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
-const names = p => p.locator("main .col tbody tr td.cut:nth-child(2)").allTextContents();
+const names = p => p.locator("#fblist tbody td.cut").allTextContents();
+/** Something in the menu of the panel of a file. */
+const more = async (p, t) => {
+  // (a menu closes when what is behind it scrolls, as it does when the button had to be brought into view first)
+  for (let i = 0; i < 3 && !await p.locator("#pop.menu").isVisible(); i++) { await p.click("#side [data-act=sidemenu]"); await p.waitForTimeout(100) }
+  await p.click(`#pop button:has-text('${t}')`);
+};
 /** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
  *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
 const pretend = (p, change) => p.evaluate(change => {
@@ -205,13 +211,38 @@ const tests = {
     same(q.wrong, []);
   },
   async "the log of a time frame"() {
-    const server = await serve(), p = await open(server, { hash: "#server" });
+    const server = await serve(), p = await open(server, { hash: "#logs" });
     await p.click("[data-act=logs]");
     await p.waitForSelector("dialog [name=from]");
     await p.shot("logs");
     const [file] = await Promise.all([p.waitForEvent("download"), p.click("dialog button:has-text('Download')")]);
     const lines = readFileSync(await file.path(), "utf8").trim().split("\n").map(JSON.parse);
     same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
+    await ended(p);
+  },
+  async "the page of the log"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    const twice = () => p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await twice(); await twice();
+    await p.screen("logs");
+    await p.click("[data-act=lkind]:has-text('Errors')");
+    // alike ones are one line, until somebody wants each
+    const line = "[data-act=lopen]:has-text('E11000')";
+    await p.waitForSelector(`${line}:has-text('× 2')`);
+    await p.click(line);
+    await p.waitForSelector(".log-more:has-text('DuplicateKey')");
+    await p.shot("log-line");
+    // what comes in while a line is being read waits for a button, and a click still opens the line that it is on
+    await twice();
+    await p.click("[data-act=lnew]");
+    await p.waitForSelector(`${line}:has-text('× 3')`);
+    await p.click(line);
+    await p.click("[data-act=lsame]");
+    same(await p.locator(line).count(), 3);
+    await p.fill("#ltext", "no such words");
+    await p.waitForSelector("text=No line fits this.");
     await ended(p);
   },
   async "the whole way on a server with users"() {
@@ -762,11 +793,10 @@ const tests = {
     await stored(p, 2);
     await p.waitForSelector("tr:has-text('two.txt')");
     same([await names(p), await p.locator("main.drop").count()], [["one.txt", "two.txt"], 0]);
-    await p.click(".path button:text('photos')");
+    await p.click(".path a:text('photos')");
     await p.waitForSelector("tr[data-act=folder]:has-text('2026/')");
-    await p.fill("[name=text]", "HERO");
-    await p.click("form button:text('Find')");
-    await p.waitForFunction(() => document.querySelectorAll("main .col tbody tr").length === 1);
+    await p.fill("[name=text]", "HERO"); // (it looks by itself, a moment after the last letter)
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody tr").length === 1);
     same(await names(p), ["heron.png"]);
     await p.click("[data-act=allfiles]");
     // nothing is replaced without a question
@@ -779,7 +809,7 @@ const tests = {
     await stored(p, 1);
     // deleting: one, some with a folder, and the bucket only when it is empty
     await p.click("tr[data-act=file]:has-text('page.html')");
-    await p.click("#side >> text=Delete");
+    await more(p, "Delete");
     await p.click("dialog button.danger");
     await p.toast("File deleted");
     await p.click("[role=tab]:text('Settings')");
@@ -791,12 +821,12 @@ const tests = {
     await p.click("[role=tab]:text('Files')");
     await p.waitForSelector("[data-act=pickfile]");
     for (const b of await p.locator("[data-act=pickfile]").all()) await b.check();
-    await p.waitForSelector("text=6 selected");
+    await p.waitForSelector("text=6 selected"); // (the folder that was made has a file for itself, which only the server counts)
     await p.shot("files-selected");
     await p.click("[data-act=delfiles]");
     await p.fill("dialog input", "photos");
     await p.click("dialog button.danger");
-    await p.waitForSelector("#work >> text=7 files deleted");
+    await p.waitForSelector("#work >> text=8 files deleted");
     await p.click("[role=tab]:text('Settings')");
     await p.click("[data-act=dropbucket]");
     await p.fill("dialog input", "photos");
@@ -847,7 +877,7 @@ const tests = {
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
     same([readFileSync(await d.path(), "utf8"), await p.locator("main img[src=x], #side img[src=x]").count()], [`${evil}/${evil}`, 0]);
     await p.click("[data-act=close]");
-    await p.click(".path button");
+    await p.click(".path a");
     await p.click("tr[data-act=folder]:has-text('n/')");
     const seen = [], page = n => p.waitForSelector(`text=on page ${n}`);
     for (const n of [1, 2, 3]) { await page(n); seen.push(...await names(p)); if (n < 3) await p.dblclick("button:text('Next')") }
@@ -866,10 +896,10 @@ const tests = {
     });
     await p.screen("files");
     const find = async (fields, want) => {
-      for (const [k, v] of Object.entries({ text: "", kind: "", least: "", most: "", since: "", until: "", ...fields })) { const e = p.locator(`.find [name=${k}]`); if (["least", "since"].includes(k) && !await e.isVisible()) await p.click("summary"); k === "kind" ? await e.selectOption(v) : await e.fill(v) }
-      await p.click("form button:text-is('Find')");
+      for (const [k, v] of Object.entries({ text: "", kind: "", least: "", most: "", since: "", until: "", ...fields })) await p.evaluate(([k, v]) => { if (k === "kind") $(`.fbfind [name=kind][value="${v}"]`).checked = true; else $(".fbfind").elements[k].value = v }, [k, v]);
+      await p.press(".fbfind [name=text]", "Enter");
       const is = JSON.stringify(want);
-      await p.waitForFunction(is => JSON.stringify([...document.querySelectorAll("main .col tbody tr td.cut:nth-child(2)")].map(e => e.textContent)) === is, is).catch(async () => same(await names(p), want));
+      await p.waitForFunction(is => JSON.stringify([...document.querySelectorAll("#fblist tbody td.cut")].map(e => e.textContent)) === is, is).catch(async () => same(await names(p), want));
     };
     await find({ text: "INVOICE" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
     await find({ text: "(1)" }, ["a/Invoice (1).pdf"]);
@@ -883,11 +913,45 @@ const tests = {
     const day = n => { const d = new Date(Date.now() + n * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` };
     await find({ kind: "pdf", since: day(-1), until: day(0) }, ["a/Invoice (1).pdf"]);
     await find({ kind: "pdf", since: day(1) }, []);
+    await p.click("summary:has-text('Size')");
     await p.fill(".find [name=least]", "many");
-    await p.click("form button:text-is('Find')");
+    await p.click(".chip[open] button:text-is('Apply')");
     await p.waitForSelector(".find .err:text('A size is a number')");
     await p.click("[data-act=allfiles]");
     // all of the bucket by size, over two pages, each file once: many have the same size
+    // a folder keeps its folders in any order, and the address says which one it is
+    await p.click("th button:text('Size')");
+    await p.waitForFunction(() => document.querySelector("#fblist [data-act=file] td.cut")?.textContent === "film.webm");
+    same(await names(p), ["a/", "c/", "n/", "film.webm", "odd.jpg", "zz\\.*"]);
+    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
+    await p.waitForSelector("tr:has-text('invoice.txt')");
+    same(await p.locator(".path b").textContent(), "b");
+    await p.goBack();
+    await p.waitForSelector("tr:has-text('film.webm')");
+    // a bucket that is not there: no other one is opened in its place
+    await p.goto(server.base + "/#files/gone/a/"); await p.reload();
+    await p.waitForSelector("text=There is no such bucket");
+    same([new URL(p.url()).hash, await p.locator("[data-act=upload]").count()], ["#files/gone/a/", 0]);
+    await p.goto(server.base + "/#files/box/n/");
+    await p.waitForSelector("tr:has-text('000.dat')");
+    // the keyboard stays in the list while a file is open, or on the arrow that leads to the next, and comes back to its row
+    const held = () => p.evaluate(() => document.activeElement.dataset.key || document.activeElement.getAttribute("aria-label"));
+    await p.focus("tr[data-key='n/000.dat']"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#side h2:text('000.dat')");
+    same(await held(), "n/000.dat");
+    await p.click("#side [aria-label='The next file']");
+    await p.waitForSelector("#side h2:text('001.dat')");
+    await p.waitForFunction(() => document.activeElement.getAttribute("aria-label") === "The next file");
+    await p.keyboard.press("Escape");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    // so it does after a menu whose dialog is cancelled
+    await p.click("tr[data-key='n/001.dat'] [data-act=filemenu]");
+    await p.click("#pop button:has-text('Rename')");
+    await p.click("dialog .end [data-act=cancel]");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    await p.goto(server.base + "/#files/box/");
+    await p.waitForSelector("tr:has-text('film.webm')");
+    await p.click("[data-act=deep]");
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=on page 1");
     const first = await names(p);
@@ -897,17 +961,18 @@ const tests = {
     const all = [...first, ...await names(p)];
     same([all.length, new Set(all).size, all.at(-1)], [236, 236, "zz\\.*"]);
     await p.click("th button:text('Size')");
-    await p.waitForFunction(() => document.querySelector("main .col tbody td.cut")?.textContent === "zz\\.*");
+    await p.waitForFunction(() => document.querySelector("#fblist tbody td.cut")?.textContent === "zz\\.*");
     await p.click("th button:text('Stored')");
     await p.waitForSelector("th button:text('Stored ↓')");
     await p.click("th button:text('Name')");
     await p.waitForSelector("th button:text('Name ↑')");
     await p.click("th button:text('Name')");
-    await p.waitForFunction(() => document.querySelector("main .col tbody td.cut")?.textContent === "zz\\.*");
+    await p.waitForFunction(() => document.querySelector("#fblist tbody td.cut")?.textContent === "zz\\.*");
     // in a folder: from there on down
-    await p.click("[data-act=allfiles]");
+    await p.click("[data-act=deep]");
     await p.click("tr[data-act=folder]:has-text('a/')");
     await p.waitForSelector(".path b:text('a')");
+    await p.click("[data-act=deep]");
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=All files in this folder and those in it, in this order");
     same(await names(p), ["b/invoice.txt", "Invoice (1).pdf"]);
@@ -927,24 +992,40 @@ const tests = {
     await p.screen("files");
     // one file: a new name, which is not taken from another file without a question
     await p.click("tr[data-act=file]:has-text('a.txt')");
-    await p.click("#side >> text=Move or rename");
+    await more(p, "Rename");
     await go({ name: "b.txt" });
+    await p.waitForSelector("dialog .err:text('There is a file with this name already')");
+    await p.click("dialog [data-act=cancel]");
+    await more(p, "Copy");
+    await go({ called: "b.txt" });
     await work("This one stayed");
+    same((await all(await p.evaluate(() => F.bucket)))["b.txt"], "in b.txt");
     await p.click("tr[data-act=file]:has-text('a.txt')");
-    await p.click("#side >> text=Move or rename");
+    await more(p, "Rename");
     await go({ name: "a.txt" });
-    await p.waitForSelector("dialog .err:text('where it is already')");
-    await p.fill("dialog [name=name]", "/new/c.txt");
+    await p.waitForSelector("dialog .err:text('its name already')");
+    await go({ name: "c.txt" });
+    await work("1 file moved");
+    await p.click("tr[data-act=file]:has-text('c.txt')");
+    await more(p, "Move");
     await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('where it is already')");
+    await p.fill("dialog [name=name]", "/new");
+    await p.waitForSelector("#becomes:has-text('s3://one/new/c.txt')");
+    await p.click("dialog button.main");
+    await p.waitForSelector("tr:has-text('new/')");
     await work("1 file moved");
     // a folder: into itself it can't go
     await p.check("tr:has-text('d/') input");
     await p.click("[data-act=movefiles]");
-    await go({ name: "d/inside" });
+    await go({ name: "d" });
     await work("can't go into itself");
     await p.check("tr:has-text('d/') input");
     await p.click("[data-act=movefiles]");
+    await p.waitForSelector("#places button:has-text('new/')");
     await p.shot("files-move");
+    await p.click("dialog [data-act=cancel]");
+    await p.click("[data-act=renamepick]");
     await go({ name: "moved" });
     await work("3 files moved");
     same(await all("one"), { "b.txt": "in b.txt", [`moved/${evil}`]: `in d/${evil}`, "moved/e/y.txt": "in d/e/y.txt", "moved/x.txt": "in d/x.txt", "new/c.txt": "in a.txt" });
@@ -960,7 +1041,7 @@ const tests = {
     same(Object.keys(await all("one")).length, 5);
     // what is said of a file
     await p.click("tr[data-act=file]:has-text('b.txt')");
-    await p.click("#side >> text=Change details");
+    await more(p, "Change details");
     await p.fill("dialog [name=type]", "text/csv");
     await p.click("dialog [data-act=addpair][data-arg=tag]");
     await p.fill("dialog [name=tag-name]", "for: whom");
@@ -976,11 +1057,11 @@ const tests = {
     await p.shot("files-details");
     await p.click("dialog button.main");
     await p.toast("Saved");
-    await p.waitForSelector("#side dl:has-text('for: whom: a=b')");
-    const said = await p.innerText("#side dl");
+    await p.waitForSelector("#side .pairs tr:has-text('for: whom'):has-text('a=b')");
+    const said = (await p.innerText("#side .pane")).replaceAll("\t", ": ");
     same([said.includes("text/csv"), said.includes("cache-control: no-store"), said.includes(`by: ${evil}`), await p.locator("main img, #side img").count(), (await all("one"))["b.txt"]], [true, true, true, 0, "in b.txt"]);
     // one that was replaced meanwhile isn't changed
-    await p.click("#side >> text=Change details");
+    await more(p, "Change details");
     await p.fill("dialog [name=type]", "text/html");
     await p.evaluate(() => fetch(fileUrl("b.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "newer" }));
     await p.click("dialog button.main");
@@ -1159,7 +1240,7 @@ const tests = {
     await open();
     same([await rows(), await now("a/note.txt")], [3, "the first"]);
     // deleted: gone from the list, there among the deleted, and back with one press
-    await p.click("#side >> [data-act=delfile]");
+    await more(p, "Delete");
     await p.waitForSelector("dialog:has-text('it can be brought back')");
     await p.click("dialog button.danger");
     await p.waitForFunction(() => document.querySelectorAll("tr[data-act=file]").length === 1);
@@ -1225,11 +1306,13 @@ const tests = {
     // a link that takes a file, for whoever has it: this name and no other
     await boss.screen("files");
     await boss.run('{ manageS3Keys: "create", label: "reads", access: [{ bucket: "box", level: "read" }] }');
-    await boss.click("[data-act=uplink]");
+    await boss.click("[data-act=upmenu]");
+    await boss.click("#pop button:has-text('Link for uploading')");
     await boss.waitForSelector("dialog:has-text('A link needs a key')");
     await boss.click("dialog button:text('Cancel')");
     await boss.run('{ manageS3Keys: "create", label: "writes", access: [{ bucket: "box", level: "write" }] }');
-    await boss.click("[data-act=uplink]");
+    await boss.click("[data-act=upmenu]");
+    await boss.click("#pop button:has-text('Link for uploading')");
     await boss.fill("dialog [name=key]", "in/ü 1.txt");
     await boss.click("dialog button.main");
     await boss.waitForSelector("dialog h2:text('The link')");
@@ -1293,14 +1376,14 @@ const tests = {
     await p.screen("files");
     await p.click("tr[data-act=folder]");
     await p.click("tr[data-act=file]");
-    await p.click("#side >> text=Copy link");
+    await p.click("#side >> text=Share");
     await p.selectOption("dialog [name=seconds]", "900");
     await p.click("dialog button.main");
     await p.waitForSelector("dialog h2:text('The link')");
     await p.shot("files-link");
     const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
     same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
-    await p.click("dialog button:text('Close')");
+    await p.click("dialog [aria-label=Close]");
     await bucketsTab(p, "Keys");
     await p.click("tr[data-act=s3key]");
     await p.click("#side >> text=Stop");
@@ -1480,6 +1563,35 @@ const tests = {
     await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
     same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // one of the numbers on top is drawn large, a name in a legend shows its line alone, and a chart opens larger with all its values
+    await p.click("#v-net");
+    same(await p.locator(".stage h2").textContent(), "Network");
+    await p.click(".m-grid [data-act=solo][data-arg='kinds:1']");
+    await p.waitForFunction(() => document.querySelectorAll(".m-grid [data-chart=kinds] .draw path[stroke-linejoin]").length === 1);
+    await p.click("[data-act=grow][data-arg=ops]");
+    await p.click("dialog summary");
+    await p.waitForSelector("dialog td[data-name=Reads]");
+    await p.click("dialog [aria-label=Close]");
+    // a time that is dragged over a chart is shown in all of them, and the way back
+    const past = (n, step) => p.evaluate(([n, step]) => { const now = Date.now(); D.past.hour = D.past.hour15 = Array.from({ length: n }, (_, i) => ({ t: now - (n - 1 - i) * step, v: Array.from({ length: POINT }, (_, k) => 10 + k + i % 7) })); pollKept = async () => { }; pollPast = async () => { } }, [n, step]);
+    await past(720, 5000);
+    await p.click("[data-act=span][data-arg=hour15]");
+    await p.evaluate(() => scrollTo(0, 0));
+    const box = await p.locator(".stage .draw").boundingBox(), y = box.y + 100;
+    await p.mouse.move(box.x + 300, y); await p.mouse.down(); await p.mouse.move(box.x + 420, y, { steps: 3 }); await p.mouse.up();
+    await p.waitForSelector("#unzoom:visible");
+    same(await p.evaluate(() => [S.zoom[1] - S.zoom[0] < 300000, [...document.querySelectorAll(".chart")].every(b => b.plot.start === S.zoom[0])]), [true, true]);
+    await p.keyboard.press("Escape");
+    await p.waitForSelector("#unzoom", { state: "hidden" });
+    // the time before is there to compare with, the keyboard reads a chart out, and moves the time on the strip
+    await p.check("[data-change=compare]");
+    await p.waitForSelector(".stage .legend:has-text('The 15 minutes before')");
+    await p.focus(".stage .draw svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForFunction(() => /^\d\d:\d\d.*: Out .*, In /.test(document.querySelector(".told").textContent));
+    await p.focus("#strip svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("#unzoom:visible");
     // a database, and from it a collection with its fields
     await p.screen("databases");
     await p.click("tr[data-act=viewdb]:has-text('shop')");
@@ -1813,7 +1925,7 @@ const tests = {
     same(await p.evaluate(() => document.activeElement.dataset.arg), "<b>zoo.birds");
     await p.click("button:text('Pause')");
     await p.waitForSelector("#ovnote:has-text('Paused at')");
-    await p.click("button:text('24 hours')");
+    await p.click("button:has-text('24 hours')");
     await p.waitForSelector("#ovnote:has-text('Recording since')");
     // no number is cut off, however long it is
     for (const w of [1440, 1280, 1180, 1100, 768, 390]) {
@@ -1838,12 +1950,28 @@ const tests = {
     await p.evaluate(() => own("limit", { ms: 1 }));
     for (let i = 0; i < 3; i++) await p.run(`{ find: "orders", filter: { city: "c${i}" } }`, "shop");
     await p.screen("slow-queries");
-    await p.click("tr[data-act=slow]:has-text('Add an index')");
+    // which part of them is shown stands in the address, and is there again after going back
+    await p.click("[data-act=qkind]:text('Reads')");
+    await p.waitForFunction(() => location.hash === "#slow-queries/?kind=reads");
+    await p.click("tr[data-act=slow]:has-text('Full scan')");
     await p.waitForSelector("text=This index would help");
+    await p.waitForSelector(".q-step:has-text('COLLSCAN')");
+    await p.click("[data-act=qmeasure]");
+    await p.waitForSelector("text=/Measured now: .* 160,000 documents read, [0-9]+ found/");
     await p.shot("slow-query");
+    await p.goBack();
+    await p.waitForSelector("[data-act=qkind][aria-pressed=true]:text('Reads')");
+    // an operation of the chart, by keyboard
+    await p.focus("[data-dots] svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("[data-dots] .tip:has-text('shop.orders')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h2:has-text('The run at')");
+    await p.screen("slow-queries");
     // why something took long: it had to wait for a transaction, a lock or the disk
+    await p.click("[data-act=qtab][data-arg=waits]");
     same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
-    await p.click("button:text('Create')");
+    await p.click("button:text('Create index')");
     await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
@@ -1856,7 +1984,7 @@ const tests = {
     await ended(other);
     await p.screen("overview");
     await wait(5500);
-    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
   },
 
@@ -1870,8 +1998,10 @@ const tests = {
     await p.run(`{ fsyncUnlock: 1 }`);
     await late;
     await p.screen("slow-queries");
+    await p.click("[data-act=qtab][data-arg=waits]");
     await p.waitForSelector("td:has-text('The lock of fsync')");
     await p.shot("waits");
+    await p.click("[data-act=qtab][data-arg=queries]");
     await p.click("tr[data-act=slow]:has-text('insert')");
     await p.waitForSelector("text=/The lock of fsync: [0-9]+ ms on average/");
     await p.shot("waits-one");

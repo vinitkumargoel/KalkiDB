@@ -33,7 +33,7 @@ const explained = e => e.code === 13 ? "Your user may not see this. A user with 
 /** Who is signed in, and what the server says of itself. */
 let ME = {};
 /** What the screens show. `from` holds how many documents to skip for each page after the first, up to the one shown. */
-const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, shape: "table", trail: 100, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]', log: "" };
+const S = { db: "", coll: "", tab: "documents", filter: "", sort: "", from: [], range: "live", paused: false, shape: "table", trail: 100, pipe: '[\n  { $match: {  } },\n  { $limit: 20 }\n]' };
 /** What came from the server. */
 const D = { dbs: [], colls: {}, open: new Set(), live: [], past: {}, ops: [], conns: [], hot: null, slow: [], building: new Set() };
 const ns = () => `${S.db}.${S.coll}`;
@@ -139,7 +139,7 @@ document.addEventListener("submit", async e => {
   else FORMS[form.dataset.form](f);
 });
 document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
-document.addEventListener("input", e => { if (e.target.id === "q") $("#hits").innerHTML = found(e.target.value); if (e.target.id === "treeq") sift(e.target); if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
+document.addEventListener("input", e => { if (e.target.id === "q") $("#hits").innerHTML = found(e.target.value); if (e.target.id === "treeq") sift(e.target); });
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
 document.addEventListener("click", e => { if (e.target.matches(".shell.open")) closeNav(); if (e.target === dlg && dlg.className) dlg.close() });
 addEventListener("hashchange", go);
