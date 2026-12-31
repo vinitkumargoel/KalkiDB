@@ -7,6 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttp } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -2144,6 +2145,124 @@ const tests = {
     await p.waitForSelector("text=Changed access to files");
     await ended(p);
   },
+
+  async "questions in SQL about a file"() {
+    const server = await serve("--auth"), p = await begin(server, "files");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "data" }); F.bucket = "data";
+      const put = (k, body) => fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body });
+      const pack = t => new Response(new Blob([t]).stream().pipeThrough(new CompressionStream("gzip"))).blob();
+      await put("people.csv", "name;age;note\nAnn;31;<img src=x>\nBob;9;\"two\nlines\"\nCem;45;12345678901234567890\n");
+      await put("list.json", '[{"id":12345678901234567890,"who":{"n":"a"}},{"id":2,"who":null}]');
+      await put("log.jsonl.gz", await pack(Array.from({ length: 5000 }, (_, i) => `{"i":${i},"even":${i % 2 === 0}}\n`).join("")));
+      await put("cat.png", "no picture");
+    });
+    await p.reload(); await p.screen("files/data");
+    const cells = () => p.evaluate(() => [...document.querySelectorAll("#fq-got tr")].map(r => [...r.children].map(c => c.textContent)));
+    const run = async sql => { await p.fill("#fq-sql", sql); await p.press("#fq-sql", "Control+Enter"); await wait(400); return cells() };
+    const ask = async name => { await p.click(`tr[data-act=file]:has-text('${name}')`); await p.waitForSelector(`#side h2:text('${name}')`); if (!name.endsWith("gz")) await p.waitForSelector("#look pre", { state: "attached" }); await p.click("#side [data-act=fqopen]"); await p.waitForSelector("#fq-got .csv") };
+    await ask("people.csv");
+    same([await p.inputValue("#fq-by"), await cells()], [";", [["name", "age", "note"], ["Ann", "31", "<img src=x>"], ["Bob", "9", "two\nlines"], ["Cem", "45", "12345678901234567890"]]]);
+    same(await run("SELECT s.name FROM S3Object s WHERE s.age > 10"), [["name"], ["Ann"], ["Cem"]]);
+    same(await run("SELECT COUNT(*) AS n, SUM(CAST(s.age AS INT)) AS years FROM S3Object s"), [["n", "years"], ["3", "85"]]);
+    await run("SELECT nonsense");
+    await p.waitForSelector("#fq-got .say.bad");
+    await run("SELECT * FROM S3Object s");
+    await p.shot("files-query");
+    await p.uncheck("#fq-head"); await p.click("[data-act=fqrun]"); await wait(400);
+    same((await cells())[1], ["name", "age", "note"]);
+    await p.click(".fq-dlg [data-act=cancel]");
+    await ask("list.json");
+    same(await cells(), [["id", "who"], ["12345678901234567890", '{"n":"a"}'], ["2", "null"]]);
+    await p.click(".fq-dlg [data-act=cancel]");
+    await ask("log.jsonl.gz");
+    same((await run("SELECT s.i FROM S3Object s WHERE s.even = true")).length, 201);
+    await p.waitForSelector("#fq-got >> text=The first 200 rows");
+    await p.click(".fq-dlg [data-act=cancel]");
+    await p.click("tr[data-act=file]:has-text('cat.png')");
+    await p.waitForSelector("#side h2:text('cat.png')");
+    same(await p.locator("#side [data-act=fqopen]").count(), 0);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+      await p.setViewportSize({ width, height: 800 }); await p.emulateMedia({ colorScheme: theme }); await wait(350);
+      await p.evaluate(() => { closeSide(); return fqOpen("people.csv", "") });
+      const e = await p.evaluate(() => { const d = document.querySelector("dialog"); return Math.max(0, d.scrollWidth - d.clientWidth) });
+      same([theme, width, e, await p.evaluate(contrast)], [theme, width, 0, []]);
+      await p.shot(`files-query-${theme}-${width}`);
+      await p.click(".fq-dlg [data-act=cancel]");
+    }
+    // whoever may not see files may not ask about them
+    await p.run('{ createUser: "guest", pwd: "a long password", roles: ["read"] }', "admin");
+    const guest = await openAs(server, "guest", "a long password");
+    same(await guest.evaluate(() => askFiles("query", { bucket: "data", key: "people.csv", sql: "SELECT * FROM S3Object", format: "csv" }).then(() => "answered", e => e.message.slice(0, 27))), "Your user may not see files");
+    guest.wrong = [];
+    await ended(guest); await ended(p);
+  },
+  async "functions that change files as they are read"() {
+    const asked = [], web = createHttp((q, a) => { let b = ""; q.on("data", d => b += d); q.on("end", async () => { const c = JSON.parse(b).getObjectContext; asked.push(b); const t = await (await fetch(c.inputS3Url)).text(); a.writeHead(200, { "x-amz-request-route": c.outputRoute, "x-amz-request-token": c.outputToken }); a.end(t.toUpperCase()) }) });
+    await new Promise(r => web.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${web.address().port}/upper`, free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`, "--fileEventsTo", "127.0.0.1"), p = await begin(server, "files");
+    try {
+      await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }); await askS3Keys("create", { label: "Shop", access: [{ bucket: null, level: "read" }] }) });
+      await bucketsTab(p, "Functions");
+      await p.waitForSelector("text=No functions yet");
+      await p.shot("functions-none");
+      await p.click("main [data-act=fnnew]");
+      await p.fill("dialog [name=name]", "upper");
+      await p.fill("dialog [name=url]", "http://10.0.0.1/");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog .err:text('--fileEventsTo')");
+      await p.fill("dialog [name=url]", url);
+      await p.shot("functions-new");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog:has-text('Copy the secret now')");
+      const secret = (await p.textContent("dialog .copy code")).trim();
+      await p.click("text=I have the secret");
+      await p.waitForSelector("tr[data-act=fnshow]:has-text('upper')");
+      await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+      await p.click("tr[data-act=fnshow]");
+      await p.waitForSelector("#side >> text=arn:minio:s3-object-lambda::upper:webhook");
+      await p.shot("functions");
+      await p.click("#side [data-act=fntest]");
+      await p.toast("It can be reached");
+      // a link through it
+      await p.screen("files");
+      await p.click("tr[data-act=file]");
+      await p.click("#side >> text=Share");
+      await p.selectOption("dialog [name=function]", "upper");
+      await p.shot("functions-link");
+      await p.click("dialog button.main");
+      await p.waitForSelector("dialog h2:text('The link')");
+      const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
+      same([await get(link), (await get(link.replace("lambdaArn", "x")))[0], asked.length], [[200, "HELLO"], 403, 1]);
+      await p.click("dialog [aria-label=Close]");
+      await bucketsTab(p, "Functions");
+      for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+        await p.setViewportSize({ width, height: 800 }); await p.emulateMedia({ colorScheme: theme }); await wait(350);
+        await p.evaluate(() => fnShow(FN.all[0]));
+        same([theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [theme, width, 0, []]);
+        await p.shot(`functions-${theme}-${width}`);
+        await p.evaluate(() => closeSide());
+        await p.shot(`functions-list-${theme}-${width}`);
+      }
+      await p.setViewportSize({ width: 1360, height: 860 });
+      await p.click("tr[data-act=fnshow]");
+      await p.click("#side >> text=Switch off");
+      await p.toast("Off");
+      same((await get(link))[0], 404);
+      await p.click("tr[data-act=fnshow]");
+      await p.click("#side >> text=Delete");
+      await p.click("dialog button.danger");
+      await p.toast("Function deleted");
+      await p.waitForSelector("text=No functions yet");
+      // who may do all with files, but does not run the server, sees none
+      await p.run('{ createUser: "clerk", pwd: "a long password", roles: ["readWriteAnyDatabase"] }', "admin");
+      const clerk = await openAs(server, "clerk", "a long password");
+      await bucketsTab(clerk, "Functions");
+      await clerk.waitForSelector("text=Your user may not see functions");
+      clerk.wrong = [];
+      await ended(clerk); await ended(p);
+    } finally { web.close() }
+  },
   async "how file storage is doing, and why a request was refused"() {
     const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
     const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
@@ -2679,6 +2798,60 @@ const tests = {
     redis.close();
   },
 
+  async "locked files: a bucket that locks, dates, holds, and versions that can't be deleted"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
+    const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) }, off = () => p.click("dialog >> text=Cancel");
+    const date = days => p.evaluate(days => lkDay(new Date(Date.now() + days * DAY)), days), lockOf = version => p.evaluate(version => askFiles("card", { bucket: F.bucket, key: "a.txt", ...version && { version } }).then(r => { const l = r.file.lock; return l ? [l.mode || "", l.until ? lkDay(l.until) : "", l.held] : null }), version);
+    const put = () => p.evaluate(async () => { const r = await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }); if (!r.ok) throw Error(await r.text()); await newFolder() });
+    // one that is made with it, and one that gets it later, with versioning
+    await p.click("[data-act=newbucket]"); await p.fill("dialog [name=bucket]", "records"); await p.check("dialog [name=locks]"); await p.shot("locks-new-bucket"); await yes("Bucket created");
+    await p.click("[role=tab]:text('Settings')"); await p.waitForSelector(".bs-page");
+    same([await setting(p, "versions"), await setting(p, "locks"), await p.locator("[data-act=bsversions]").count()], ["on", {}, 0]);
+    await p.evaluate(() => askFiles("make", { bucket: "later" }));
+    await settingsTab(p); await p.evaluate(async () => { await loadBuckets(); openBucket("later"); return toBucket("settings") });
+    await p.waitForSelector("text=Files in this bucket can't be locked"); await p.click("[data-act=lkon]");
+    await p.fill("dialog [name=span]", "0"); await wrong("whole number"); await p.fill("dialog [name=span]", "101"); await p.selectOption("dialog [name=unit]", "years"); await wrong("too long");
+    await p.fill("dialog [name=span]", "7"); await p.check("dialog [value=compliance]", { force: true }); await p.shot("locks-turn-on"); await yes("Object lock is on");
+    same([await setting(p, "versions"), await setting(p, "locks"), await p.locator("[data-act=bsversions]").count()], ["on", { mode: "compliance", years: 7 }, 0]);
+    await p.waitForSelector("text=Locked for 7 years, compliance mode"); await p.shot("locks-settings");
+    await p.click("[data-act=lkusual]"); same([await p.inputValue("dialog [name=span]"), await p.inputValue("dialog [name=unit]"), await p.isChecked("dialog [value=compliance]")], ["7", "years", true]);
+    await p.selectOption("dialog [name=unit]", "days"); await p.check("dialog [value=governance]", { force: true }); await yes("Saved");
+    same(await setting(p, "locks"), { days: 7, mode: "governance" });
+    // a version that its bucket has locked: shorter and longer, and held
+    await p.evaluate(() => toBucket("files")); await put();
+    await p.click("#fblist tr:has-text('a.txt')"); await p.waitForSelector("#side:has-text('Governance')");
+    same(await lockOf(), ["governance", await date(7), false]);
+    await p.waitForSelector("#olds:has-text('Locked until')"); await p.shot("locks-panel");
+    await p.click("#side [data-act=lkuntil]"); await p.fill("dialog [name=until]", await date(3)); await yes("Locked until"); same(await lockOf(), ["governance", await date(3), false]);
+    await p.click("#side [data-act=lkhold]"); await yes("on legal hold"); same(await lockOf(), ["governance", await date(3), true]);
+    await put(); await p.evaluate(() => openFile("a.txt"));
+    const old = await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => r.files[1].version)), oldRow = "#olds .f-did:not(.here)";
+    await p.click(`${oldRow} [data-act=endversion]`); await p.waitForSelector("dialog:has-text('On legal hold')"); await p.click("dialog button.main");
+    await p.click(`${oldRow} [data-act=oldfile]`); await p.waitForSelector("#side:has-text('An older version')");
+    await p.click("#side [data-act=lkhold]"); await yes("The hold is taken off"); same(await lockOf(old), ["governance", await date(3), false]);
+    await p.waitForSelector("#side:has-text('An older version')");
+    // the soft lock can be passed by, but only by saying so
+    await p.click("#side .doing [data-act=endversion]"); await wrong("This version is locked"); await p.shot("locks-delete"); await p.check("dialog [name=past]"); await yes("Version deleted", true);
+    // the firm one only grows
+    await p.evaluate(() => openFile("a.txt")); await p.click("#side [data-act=lkuntil]"); await p.fill("dialog [name=until]", await date(20)); await p.check("dialog [value=compliance]", { force: true }); await yes("Locked until");
+    await p.click("#side [data-act=lkuntil]"); same(await p.locator("dialog [name=mode]:visible").count(), 0); await p.shot("locks-firm"); await p.fill("dialog [name=until]", await date(5)); await wrong("Nobody can end that before"); await off();
+    same([await lockOf(), await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => askFiles("endVersion", { bucket: F.bucket, key: "a.txt", version: r.files[0].version, past: true })).then(() => "gone", e => /nobody can end that/.test(e.message)))], [["compliance", await date(20), false], true]);
+    // deleting the file only hides it, and so its version is still there
+    await p.evaluate(() => askFiles("remove", { bucket: F.bucket, keys: ["a.txt"] })); same(await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => r.files.map(v => v.gone))), [true, false]);
+    // whoever may only change files locks them, and ends no lock
+    await p.evaluate(() => fetch(fileUrl("b.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }).then(r => r.text()));
+    await p.run('{ createRole: "files", privileges: [{ resource: { db: "kalkidb_files", collection: "" }, actions: ["find", "insert", "update", "remove"] }], roles: [] }');
+    await p.run('{ createUser: "writes", pwd: "a long password", roles: ["files"] }');
+    const q = await openAs(server, "writes", "a long password"); q.refused = true;
+    same(await q.evaluate(async () => {
+      const bucket = "later", key = "b.txt", o = [], v = (await askFiles("versions", { bucket, key })).files[0].version, at = d => new Date(Date.now() + d * DAY), all = { bucket, key, version: v };
+      for (const [what, m] of [["lock", { until: at(30), mode: "governance" }], ["lock", { until: at(2), mode: "governance" }], ["lock", { until: at(2), mode: "governance", past: true }], ["hold", { held: true }], ["hold", { held: false }], ["endVersion", {}], ["endVersion", { past: true }], ["make", { bucket: "mine", locks: true }]]) o.push(await askFiles(what, { ...all, ...m }).then(() => "yes", () => "no"));
+      F.bucket = bucket; o.push(await askBucket("set", { setting: "locks", to: {}, stamp: (await askBucket("settings")).settings.locks.stamp }).then(() => "yes", () => "no")); return o;
+    }), ["yes", "no", "no", "no", "no", "no", "no", "no", "no"]);
+    // and on a phone
+    await p.setViewportSize({ width: 390, height: 860 }); await p.evaluate(() => toBucket("settings")); await p.waitForSelector("[data-act=lkusual]"); await p.locator("[data-act=lkusual]").scrollIntoViewIfNeeded(); await p.shot("locks-phone");
+    await ended(p);
+  },
   async "a bucket is made with its settings, found, and deleted"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
     await p.click("[data-act=newbucket]");
@@ -2822,6 +2995,80 @@ const tests = {
     await ended(p);
   },
 
+  async "temporary keys for files"() {
+    const at = await freePort(), server = await serve("--auth", "--s3", String(at)), p = await begin(server, "buckets/keys");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.run('{ createUser: "looks", pwd: "looks", roles: [{ role: "read", db: "kalkidb_files" }] }');
+    await p.evaluate(() => again());
+    same(await p.textContent(".tk-none"), "None now. This list has those that this server made or was shown since it started.");
+    // one is made, and its three parts are shown once
+    await p.click("[data-act=tempnew]");
+    await p.fill("#dlg [name=label]", "Phone <7>");
+    await p.fill("#dlg [name=folder]", "/uploads/");
+    await p.click("#dlg .end button.main");
+    await p.waitForSelector("#dlg .err:has-text('Choose the bucket')");
+    await p.selectOption("#dlg [name=bucket]", "photos");
+    await p.check("#dlg [name=may][value=put]");
+    await p.selectOption("#dlg [name=seconds]", "900");
+    await p.shot("temporary-new");
+    await p.click("#dlg .end button.main");
+    await p.waitForSelector("#dlg:has-text('Session token')");
+    await p.shot("temporary-made");
+    const [id, secret, token] = await p.$$eval("#dlg .copy code", all => all.map(e => e.textContent));
+    same([/^KALKT\w{15}$/.test(id), secret.length, token.length > 200], [true, 40, true]);
+    await p.click("#dlg .end button.main");
+    const row = `#tempkeys tr:has-text("${id}")`;
+    same((await p.$$eval(`${row} td`, all => all.map(e => e.textContent))).slice(0, 4), [`Phone <7>${id}`, "adminUser", "14 minutes", "0"]);
+    same(await p.evaluate(async s => { await again(); return document.body.innerHTML.includes(s) }, secret), false);
+    // a request signed with it, as a program would: it stores in its folder and nowhere else
+    const send = async (key, method = "PUT") => {
+      const sha = x => createHash("sha256").update(x).digest("hex"), mac = (k, x) => createHmac("sha256", k).update(x).digest(), body = method === "PUT" ? "x" : "", time = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), scope = `${time.slice(0, 8)}/us-east-1/s3/aws4_request`;
+      const h = { host: `127.0.0.1:${at}`, "x-amz-content-sha256": sha(body), "x-amz-date": time, "x-amz-security-token": token }, names = Object.keys(h).join(";");
+      const text = `AWS4-HMAC-SHA256\n${time}\n${scope}\n${sha(`${method}\n/photos/${key}\n\n${Object.entries(h).map(([k, v]) => `${k}:${v}\n`).join("")}\n${names}\n${sha(body)}`)}`;
+      const signature = mac(scope.split("/").reduce(mac, "AWS4" + secret), text).toString("hex");
+      return (await fetch(`http://127.0.0.1:${at}/photos/${key}`, { method, headers: { ...h, authorization: `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=${names}, Signature=${signature}` }, ...body && { body } })).status;
+    };
+    same([await send("uploads/a"), await send("uploads/a", "GET"), await send("b")], [200, 403, 403]);
+    await until(p, `$('#tempkeys tr td.n')?.textContent === "3"`);
+    await p.shot("temporary-list");
+    await p.click("[data-act=temphow]");
+    await p.waitForSelector("#dlg:has-text('assume-role-with-web-identity')");
+    await p.shot("temporary-programs");
+    await p.click("#dlg .end button.main");
+    // ended early
+    await p.click(`${row} [data-act=tempend]`);
+    await p.click("#dlg .end button.danger");
+    await p.toast("Ended.");
+    await p.waitForSelector(".tk-none");
+    same(await send("uploads/a"), 400);
+    // a lasting key ends all that came from it
+    await p.run('{ manageS3Keys: "create", label: "shop", access: [{ bucket: "photos", level: "read" }] }');
+    await p.evaluate(() => again());
+    await p.click("[data-act=s3key]");
+    await p.click("[data-act=tempendall]");
+    await p.click("#dlg .end button.danger");
+    await p.toast("Ended.");
+    same(p.wrong, []);
+    // who may see no keys makes some for themselves, and none that writes
+    const q = await openAs(server, "looks", "looks");
+    await q.screen("buckets/keys");
+    await q.click("[data-act=tempnew]");
+    same(await q.$$eval("#dlg [name=may]", all => all.map(e => e.value)), ["read", "get"]);
+    await q.fill("#dlg [name=label]", "mine");
+    await q.click("#dlg .end button.main");
+    await q.click("#dlg:has-text('Session token') .end button.main");
+    await q.waitForSelector("#tempkeys tr:has-text('mine')");
+    same(q.wrong, []);
+    for (const [name, width, theme] of [["phone", 360, "light"], ["dark", 1360, "dark"]]) {
+      const r = await p.context().browser().newContext({ viewport: { width, height: 860 }, colorScheme: theme, storageState: await p.context().storageState() }), t = await r.newPage();
+      await t.goto(server.base + "/#buckets/keys");
+      await t.waitForSelector("#tempkeys tr:has-text('mine')");
+      same(await t.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (shots) await t.screenshot({ path: `${shots}/temporary-${name}.png`, fullPage: true });
+      await t.click("[data-act=tempnew]");
+      if (shots) await t.waitForTimeout(400), await t.screenshot({ path: `${shots}/temporary-${name}-new.png` });
+    }
+  },
   async "it only asks while someone looks"() {
     const server = await serve(), p = await open(server), asked = [];
     await p.waitForSelector(".tiles");

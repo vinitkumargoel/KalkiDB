@@ -68,8 +68,10 @@ pub struct Visit {
     bare: bool,
     /// What the service keeps until the answer is sent.
     held: Option<Box<dyn Send>>,
-    /// The body of the next answer, in place of the one it has, and its length.
-    source: Option<(u64, Box<dyn Read + Send>)>,
+    /// The body of the next answer, in place of the one it has, and its length, if that is known.
+    source: Option<(Option<u64>, Box<dyn Read + Send>)>,
+    /// The request is of HTTP/1.0, which knows no answers in pieces.
+    old: bool,
     /// Hears how much of the next answer's body has gone, once it has ended.
     hears: Option<Hears>,
     went: u64,
@@ -104,7 +106,7 @@ pub(super) fn meet(site: &Arc<Site>, sock: TcpStream, from: SocketAddr) {
         return;
     };
     let peer = Peer { addr: from.to_string(), client, server: Ipv4Addr::UNSPECIFIED.into() };
-    let v = Visit { site: site.clone(), sock, peer, place, flow: Arc::new(Flow::new()), line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, hears: None, went: 0, broken: false, last: true, begun: false, unread: false };
+    let v = Visit { site: site.clone(), sock, peer, place, flow: Arc::new(Flow::new()), line: Line::Plain, input: Input::default(), came: 0, new: true, bare: false, held: None, source: None, old: false, hears: None, went: 0, broken: false, last: true, begun: false, unread: false };
     // when there is no thread to be had, the visit is dropped and the browser tries again
     // (the log shows this name, for all services)
     let _ = std::thread::Builder::new().name("dashboard".into()).stack_size(STACK).spawn(move || {
@@ -191,7 +193,11 @@ impl Visit {
     /// Sends so many bytes from here as the body of the next answer. An error there ends the connection, so that nobody takes a part for
     /// the whole. The kind goes into the answer's own headers if `Answer::kind` is empty.
     pub fn stream(&mut self, len: u64, from: Box<dyn Read + Send>) {
-        self.source = Some((len, from));
+        self.source = Some((Some(len), from));
+    }
+    /// The same if nobody knows how much it will be. What `from` gives with one read goes out at once.
+    pub fn stream_open(&mut self, from: Box<dyn Read + Send>) {
+        self.source = Some((None, from));
     }
     /// Tells how the body of the next answer went, when that has ended: how many bytes of it have been sent, and whether that was all.
     pub fn when_sent(&mut self, f: impl FnOnce(u64, Sent) + Send + 'static) {
@@ -312,18 +318,28 @@ impl Visit {
     fn send_all(&mut self, a: Answer) -> io::Result<()> {
         let files = self.site.service.takes_files();
         let source = self.source.take();
-        let len = source.as_ref().map_or(a.body.len() as u64, |s| s.0);
+        let len = source.as_ref().map_or(Some(a.body.len() as u64), |s| s.0);
+        // (there the end of the connection is the end of the answer)
+        self.last |= len.is_none() && self.old;
         let idle = self.idle_place(a.code, a.body.len() > LARGE || source.is_some());
         let stays = if idle.is_some() { format!("keep-alive\r\nKeep-Alive: timeout={}", self.site.service.rules().idle_time.as_secs() - 1) } else { "close".into() };
         let kind = if a.kind.is_empty() { String::new() } else { format!("Content-Type: {}\r\n", a.kind) };
         // (answers of these kinds have no body, and say so by their code alone)
         let empty = a.code.starts_with("204") || files && a.code.starts_with("304");
-        let length = if empty { String::new() } else { format!("Content-Length: {len}\r\n") };
+        let length = match len {
+            _ if empty => String::new(),
+            Some(len) => format!("Content-Length: {len}\r\n"),
+            None if self.old => String::new(),
+            None => "Transfer-Encoding: chunked\r\n".into(),
+        };
         let mut o = format!("HTTP/1.1 {}\r\nConnection: {stays}\r\n{}{kind}{length}{}\r\n", a.code, self.site.service.headers(), a.more).into_bytes();
         let bare = std::mem::take(&mut self.bare) || empty;
         if let Some((len, from)) = source.filter(|_| !bare) {
             // (it keeps the place of a request as long as that takes)
-            let sent = self.pour(o, len, from);
+            let sent = match len {
+                Some(len) => self.pour(o, len, from),
+                None => self.pour_open(o, from),
+            };
             self.held = None;
             match idle {
                 Some(p) if sent.is_ok() => _ = self.move_to(p),
@@ -368,6 +384,44 @@ impl Visit {
             at = 0;
         }
         if at > 0 { self.put(&b) } else { Ok(()) } // (nothing has followed the head)
+    }
+    /// The same until `from` ends. Each piece has its length before it, so that whoever reads knows whether it was cut off.
+    fn pour_open(&mut self, head: Vec<u8>, mut from: Box<dyn Read + Send>) -> io::Result<()> {
+        let (mut o, mut pace) = (head, Pace::new(BODY_TIME, TAKE_TIME));
+        loop {
+            let at = o.len();
+            // (room for the length, which is known afterwards)
+            o.resize(at + 8 + PART, 0);
+            let n = match from.read(&mut o[at + 8..]) {
+                Err(e) if e.kind() == ErrorKind::Interrupted => 0,
+                Err(e) => {
+                    self.broken = true;
+                    return Err(e);
+                }
+                Ok(0) => {
+                    o.truncate(at);
+                    if !self.old {
+                        o.extend(b"0\r\n\r\n");
+                    }
+                    return if o.is_empty() { Ok(()) } else { self.put(&o) };
+                }
+                Ok(n) => n,
+            };
+            o.truncate(at + 8 + n);
+            if n == 0 {
+                o.truncate(at);
+                continue;
+            }
+            if self.old {
+                o.drain(at..at + 8);
+            } else {
+                o[at..at + 8].copy_from_slice(format!("{n:06x}\r\n").as_bytes());
+                o.extend(b"\r\n");
+            }
+            self.put_at_pace(&o, &mut pace)?;
+            self.went += n as u64;
+            o.clear();
+        }
     }
     /// Sends all of it, but not for ever to one who reads a little now and then.
     pub(super) fn put(&mut self, o: &[u8]) -> io::Result<()> {
@@ -446,6 +500,7 @@ impl Visit {
             return Ok(not_understood());
         }
         self.bare = bare;
+        self.old = r.old;
         self.last = r.closes || !self.site.service.takes_files();
         let site = self.site.clone();
         site.service.answer(self, &r)

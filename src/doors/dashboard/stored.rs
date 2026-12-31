@@ -9,6 +9,7 @@ mod find;
 mod parts;
 mod past;
 pub(super) mod who;
+mod query;
 mod zip;
 
 pub(super) use content::{send, take};
@@ -20,7 +21,7 @@ use crate::base::report;
 use crate::commands::cmd::{Server, Session};
 use crate::commands::rights::On;
 use crate::doors::files::public::Public;
-use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted};
+use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted, locks};
 use crate::doors::run;
 use crate::doors::s3;
 use crate::doors::s3::allow::Act;
@@ -74,7 +75,22 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.doc("file", &shown(&c, true));
             o.bool("public", version.is_empty() && Public::of(&b).shows(&c.key));
             put_keep(o, &b);
+            o.bool("locks", locks::has(&b));
+            if locks::has(&b) {
+                // what may be done with the lock: to set one, to end one that isn't firm, and to hold a version
+                let one = [("locks", may.does(Act::PutObjectRetention, bucket, text("key"))), ("ends", may.beyond(Act::BypassGovernanceRetention, bucket, text("key"))), ("holds", may.beyond(Act::PutObjectLegalHold, bucket, text("key")))];
+                o.raw(ARRAY, b"may", &V::array(one.iter().filter(|x| x.1).map(|x| V::str(x.0))).b);
+            }
             Ok(())
+        }
+        "query" => {
+            let version = text("version");
+            may.need(if version.is_empty() { Act::GetObject } else { Act::GetObjectVersion }, bucket, text("key"))?;
+            let c = if version.is_empty() { files.card(bucket, text("key"))? } else { files.version(bucket, text("key"), version)?.filter(|c| !c.gone) };
+            match c {
+                Some(c) => query::query(&mut files, &c, body, o),
+                None => bad("This file is not there any more."),
+            }
         }
         "there" => {
             let mut there = vec![];
@@ -101,7 +117,11 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             if !s3::is_name(bucket) {
                 return bad("A bucket's name has 3 to 63 small letters, digits, dots and dashes, and begins with a letter or a digit.");
             }
-            if !files.make_bucket(bucket)? {
+            let locks = opt_bool(body, "locks", false);
+            if locks && !(may.beyond(Act::PutBucketObjectLockConfiguration, bucket, "") && may.does(Act::PutBucketVersioning, bucket, "")) {
+                return err(UNAUTHORIZED, "Your user may not make a bucket that locks files.");
+            }
+            if !files.make_bucket_with(bucket, locks)? {
                 return bad(format!("There is a bucket {bucket} already."));
             }
             tell(bucket, "made", by);
@@ -126,7 +146,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.i32("n", n);
             Ok(())
         }
-        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" => past::manage(&mut files, may, what, &keys(body, "keys")?, body, o),
+        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" | "lock" | "hold" => past::manage(&mut files, may, what, &keys(body, "keys")?, body, o),
         "describe" => change::describe(&mut files, may, body),
         "carry" => change::carry(&mut files, may, &keys(body, "keys")?, body, o),
         "zip" => {
@@ -231,6 +251,16 @@ fn shown(c: &Card, all: bool) -> Vec<u8> {
         o.str("type", &c.kind);
         o.date("at", c.at);
         o.str("view", View::of(c).map_or("", View::name));
+        if !c.lock.is_none() {
+            o.doc("lock", &doc(|o| {
+                if let Some((mode, until)) = c.lock.until {
+                    o.str("mode", mode.name());
+                    o.date("until", until);
+                }
+                o.bool("held", c.lock.held);
+                o.bool("on", c.lock.is_on());
+            }));
+        }
         if all {
             o.str("etag", &c.etag);
             pairs(o, "headers", &c.headers);
@@ -251,7 +281,11 @@ fn link(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     if !content::is_key(text("key")) {
         return bad("A file's name is UTF-8, with at most 1024 bytes and no NUL.");
     }
-    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores) {
+    let changed = opt_str(body, "function").filter(|f| !f.is_empty());
+    if stores && changed.is_some() {
+        return bad("A function changes files that are read, not those that are stored.");
+    }
+    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores, changed) {
         Some(l) => o.str("link", &l),
         None => return bad(format!("This key may not {} this bucket.", if stores { "store files in" } else { "read" })),
     }

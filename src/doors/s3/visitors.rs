@@ -11,7 +11,7 @@ use super::no::{No, busy, denied};
 use super::sign::Signed;
 use super::allow::{Act, Facts, Rights};
 use super::asked::WORDS;
-use super::{Call, Query, buckets, list, objects, people, plain};
+use super::{Call, Query, buckets, lambda, list, objects, people, plain};
 use crate::doors::files::Files;
 use crate::doors::files::public::Public;
 use crate::doors::web_server::{Answer, Method, Peer, Request, Visit, Who};
@@ -35,6 +35,9 @@ fn begins(word: &str, with: &str) -> bool {
 /// their files.
 fn is_closed(word: &str) -> bool {
     // (a link could make a page of an image with these)
+    if lambda::is_word(word) {
+        return true;
+    }
     let changes = begins(word, "response-") || begins(word, "x-amz-");
     changes || WORDS.contains(&word) || matches!(word, "versionId" | "uploads" | "uploadId" | "delete")
 }
@@ -143,7 +146,7 @@ mod tests {
     use super::*;
     #[test]
     fn words() {
-        assert!(["acl", "versions", "versionId", "uploads", "policy", "response-content-type", "Response-Expires", "x-amz-anything", "X-Amz-Date"].iter().all(|w| is_closed(w)));
+        assert!(["acl", "versions", "versionId", "uploads", "policy", "response-content-type", "Response-Expires", "x-amz-anything", "X-Amz-Date", "lambdaArn", "lambdaarn"].iter().all(|w| is_closed(w)));
         assert!(!["v", "", "utm_source", "prefix", "partNumber", "ü-amz"].iter().any(|w| is_closed(w)));
     }
     #[test]

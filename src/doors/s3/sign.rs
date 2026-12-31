@@ -4,6 +4,7 @@ use super::dates::{from_http, from_signature};
 use super::form::Rest;
 use super::keys::S3Key;
 use super::no::{No, denied, invalid, no};
+use super::temp;
 use super::visitors::unsigned;
 use crate::base::clock::{civil, now_ms};
 use crate::base::hash::hex;
@@ -12,6 +13,8 @@ use crate::doors::web_server::{Method, Request};
 use crate::types::date::DAY;
 use aws_lc_rs::{constant_time, digest, hmac};
 
+/// Where the token of a temporary key is, in the head or in a form.
+const TOKEN: &str = "x-amz-security-token";
 /// How far the clocks may be apart.
 const APART: i64 = 15 * 60_000;
 /// So many headers can be signed.
@@ -90,14 +93,14 @@ fn claim(r: &Request, q: &Query) -> Result<Claim, No> {
         None if q.has("AWSAccessKeyId") && q.has("Signature") => return Err(old()),
         None => return Err(unsigned()),
     };
-    in_scope(c)
+    in_scope(c, "s3")
 }
-/// Is the scope of the signature that of a request to S3?
-fn in_scope(c: Claim) -> Result<Claim, No> {
+/// Is the scope of the signature that of a request to this service?
+fn in_scope(c: Claim, service: &str) -> Result<Claim, No> {
     // the day, the region, the service and a fixed word
     let s: Vec<&str> = c.scope.split('/').collect();
-    if s.len() != 4 || s[0].len() != 8 || !c.time.starts_with(s[0]) || s[2] != "s3" || s[3] != "aws4_request" {
-        return Err(no("400 Bad Request", malformed(c.holds.is_some()), "The credential of the signature has to be <key>/<day>/<region>/s3/aws4_request, with the day of the request."));
+    if s.len() != 4 || s[0].len() != 8 || !c.time.starts_with(s[0]) || s[2] != service || s[3] != "aws4_request" {
+        return Err(no("400 Bad Request", malformed(c.holds.is_some()), format!("The credential of the signature has to be <key>/<day>/<region>/{service}/aws4_request, with the day of the request.")));
     }
     // (all programs for S3 send them so)
     if c.headers.len() > MOST_SIGNED || c.headers.windows(2).any(|w| w[0] >= w[1]) || !c.headers.iter().all(|h| is_name(h)) {
@@ -142,8 +145,22 @@ fn in_link(q: &Query) -> Result<Claim, No> {
 pub fn check(srv: &Server, r: &Request, q: &Query) -> Result<Signed, No> {
     let c = claim(r, q)?;
     in_time(&c, now_ms())?;
-    let key = S3Key::find(srv, &c.id).ok_or_else(no_such_key)?;
+    let token = if c.holds.is_some() { q.get("X-Amz-Security-Token").or(r.header(TOKEN)) } else { r.header(TOKEN) };
+    let key = temp::any(srv, &c.id, token)?;
     let (made, payload) = proven(&c, &key.secret, r, q)?;
+    Ok(Signed { key, payload, made, time: c.time, scope: c.scope, first: c.signature })
+}
+/// The same for the form with which a program asks for a temporary key: it is signed for another service, and its body may be known from
+/// that alone.
+pub fn check_form(srv: &Server, r: &Request, q: &Query, body: &[u8]) -> Result<Signed, No> {
+    let c = in_scope(in_header(r, r.header("authorization").ok_or_else(|| denied("Sign this request with a key."))?)?, "sts")?;
+    in_time(&c, now_ms())?;
+    let key = temp::any(srv, &c.id, r.header(TOKEN))?;
+    let sum = sha(body);
+    if r.header("x-amz-content-sha256").is_some_and(|s| !s.eq_ignore_ascii_case(&sum)) {
+        return Err(no("400 Bad Request", "XAmzContentSHA256Mismatch", "The body is not the one that was signed."));
+    }
+    let (made, payload) = signed_as(&c, &key.secret, r, q, r.header("x-amz-content-sha256").unwrap_or(&sum))?;
     Ok(Signed { key, payload, made, time: c.time, scope: c.scope, first: c.signature })
 }
 /// The same for a form, which has the signature in its fields. It covers the policy alone, as it stands there, so all else is for the
@@ -156,17 +173,14 @@ pub fn of_form<'a>(srv: &Server, field: &dyn Fn(&str) -> Option<&'a str>) -> Res
     let part = |name: &str| field(name).ok_or_else(|| invalid(format!("A form with a policy has to have the field {name}.")));
     let (id, scope) = part("x-amz-credential")?.split_once('/').ok_or_else(|| invalid("The field x-amz-credential has no slash."))?;
     // (a key for one day holds for a week, whatever the policy says)
-    let c = in_scope(Claim { id: id.into(), scope: scope.into(), headers: vec![], time: part("x-amz-date")?.into(), signature: part("x-amz-signature")?.into(), holds: Some(604_800) })?;
+    let c = in_scope(Claim { id: id.into(), scope: scope.into(), headers: vec![], time: part("x-amz-date")?.into(), signature: part("x-amz-signature")?.into(), holds: Some(604_800) }, "s3")?;
     in_time(&c, now_ms())?;
-    let key = S3Key::find(srv, &c.id).ok_or_else(no_such_key)?;
+    let key = temp::any(srv, &c.id, field(TOKEN))?;
     let made = made(&key.secret, &c.scope);
     if constant_time::verify_slices_are_equal(hex(&mac(&made, policy.as_bytes())).as_bytes(), c.signature.as_bytes()).is_err() {
         return Err(no("403 Forbidden", "SignatureDoesNotMatch", "The signature is not that of the form's policy. Look at the secret, and whether the page sends the policy as it was made."));
     }
     Ok(Signed { key, payload: Payload::Unsigned, made, time: c.time, scope: c.scope, first: c.signature })
-}
-fn no_such_key() -> No {
-    no("403 Forbidden", "InvalidAccessKeyId", "There is no key with this id.")
 }
 fn in_time(c: &Claim, now: i64) -> Result<(), No> {
     let at = from_signature(&c.time).ok_or_else(|| denied("The time of the signature can't be read."))?;
@@ -179,12 +193,16 @@ fn in_time(c: &Claim, now: i64) -> Result<(), No> {
 }
 /// Is the signature made with this secret, and for this request? Gives the key of the day, and what is known of the body.
 fn proven(c: &Claim, secret: &str, r: &Request, q: &Query) -> Result<([u8; 32], Payload), No> {
-    let has = |h: &str| c.headers.iter().any(|x| x == h);
     let said = match r.header("x-amz-content-sha256") {
         Some(s) => s,
         None if c.holds.is_some() => q.get("X-Amz-Content-Sha256").unwrap_or("UNSIGNED-PAYLOAD"),
         None => return Err(no("400 Bad Request", "InvalidRequest", "The header x-amz-content-sha256 is missing.")),
     };
+    signed_as(c, secret, r, q, said)
+}
+/// The same, where it is known what the signature says of the body.
+fn signed_as(c: &Claim, secret: &str, r: &Request, q: &Query, said: &str) -> Result<([u8; 32], Payload), No> {
+    let has = |h: &str| c.headers.iter().any(|x| x == h);
     if !has("host") {
         return Err(denied("The signature has to cover the header Host."));
     }

@@ -29,7 +29,7 @@ ${published ? `- Source code: ${repository}` : "- The repository, downloads, Doc
 - It is in beta. Nobody has run it in production. The file storage is new, from the end of December 2026.
 - "AI-first" means that agents connect to the database itself over MCP. It is not a vector database: it compares vectors document by document, and there is no vector index and no \`$vectorSearch\`.
 - No Atlas Search, Queryable Encryption or FIPS mode.
-- File storage has no object lock, access lists beyond \`private\`, bucket policies beyond public reading, own encryption keys or replication to elsewhere, and does not work in a sharded cluster.
+- File storage has no access lists beyond \`private\`, own encryption keys or replication to elsewhere, and does not work in a sharded cluster.
 - Files are on the disk of the server or of its replica set, not in several data centres.
 - Grok Build (formerly Cursor) has not been tried with it, though its documentation has the setting that is needed.
 - ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.

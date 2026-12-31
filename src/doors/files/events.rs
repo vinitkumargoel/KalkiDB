@@ -19,10 +19,10 @@
 //! Besides its own addresses, a bucket can have rules (rules.rs, S3's own setting) that name targets of the server: a queue or a database,
 //! say (targets). Their messages take the same way, in one lane for each target.
 mod keeper;
-mod post;
+pub(super) mod post;
 pub mod rules;
 mod sender;
-mod settings;
+pub(super) mod settings;
 pub mod targets;
 
 pub use settings::{KEEPER, command};

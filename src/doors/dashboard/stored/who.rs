@@ -80,7 +80,11 @@ impl May {
     /// Whoever works with the data can store and delete files, but what strangers may see is for those who manage the database, and for
     /// those whom it was given for this bucket.
     pub fn opens(&self, bucket: &str) -> bool {
-        self.does(Act::PutBucketPolicy, bucket, "") && (self.manages || self.given.iter().any(|r| r.allows(Act::PutBucketPolicy, bucket, "", &self.facts)))
+        self.beyond(Act::PutBucketPolicy, bucket, "")
+    }
+    /// The same for all that takes more than the right to change files, as to pass by a lock.
+    pub fn beyond(&self, act: Act, bucket: &str, key: &str) -> bool {
+        self.does(act, bucket, key) && (self.manages || self.given.iter().any(|r| r.allows(act, bucket, key, &self.facts)))
     }
 }
 fn no<T>(what: &str, act: Act) -> Res<T> {

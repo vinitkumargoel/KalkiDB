@@ -30,7 +30,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Can KalkiDB take the place of MinIO or Amazon S3 in a self-hosted application?",
-    answer: "It can, if your files fit on the disk of your server and you need no object lock, access lists or encryption with your own keys. It can't if files must outlive a data centre or need more disks than one machine holds. The S3-compatible storage is new, from the end of December 2026, so keep a copy of what you can't lose.",
+    answer: "It can, if your files fit on the disk of your server and you need no access lists or encryption with your own keys. It can't if files must outlive a data centre or need more disks than one machine holds. The S3-compatible storage is new, from the end of December 2026, so keep a copy of what you can't lose.",
     page: "files",
     link: "Self-hosted S3 storage: what works",
   },

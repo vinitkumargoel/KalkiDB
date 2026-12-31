@@ -110,6 +110,7 @@ are set in the server's environment, and needs `--auth`:
 | `KALKIDB_SSO_CLIENT_SECRET`, or `…_FILE` | its secret, or a file that holds it |
 | `KALKIDB_SSO_NAME` | what the button says after "Sign in with". Default: single sign-on |
 | `KALKIDB_SSO_CLAIM` | which part of the provider's answer is the user's name. Default: `email`, which the provider has to say it has checked |
+| `KALKIDB_SSO_AUDIENCE` | ids of other applications at the provider, with commas between them, whose tokens also give [a temporary key for files](files.md#temporary-keys) |
 | `KALKIDB_SSO_REDIRECT` | the address to come back to, if it is not the one in the browser, as behind a proxy |
 
 Register `https://<the dashboard>/sso/callback` with the provider as the redirect address. Signing in makes no users: create one first,
@@ -127,7 +128,7 @@ has its own.
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
-  roles, collections, indexes, settings, alerts, shards and the replica set, and that restore a backup.
+  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, and that restore a backup.
 - **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
   which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
 - Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.
@@ -161,7 +162,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
-  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning and a limit at once.
+  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning, object lock and a limit at once.
   The settings of a bucket have an address too, as `#buckets/photos/settings`, and so has each tab.
 - **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
@@ -187,11 +188,16 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
 - **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
   deleted. "Deleted files" shows what was deleted and brings it back.
+- **[Locked files](files.md#locked-files).** In a bucket with object lock, the panel of a file and of each older version says until when it is locked and has
+  the buttons to lock it, change the date and place a legal hold. To end a governance lock early, to change a hold and to set up a bucket's
+  object lock takes a user who may manage `kalkidb_files`. Nobody can end a compliance lock early.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
   PDFs open in a tab of their own. Of text, the first 256 KB are shown: JSON in
   colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
+- **Query,** beside a CSV or JSON file, asks it with [SQL](files.md#ask-a-file-with-sql) and shows the first 200 rows. It ends after 20 seconds.
+- **The tab Functions** has the web services that [change files as they are read](files.md#change-a-file-as-it-is-read), for administrators. A link can go through one of them.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, its policy, which websites may use it, versions, rules that
   delete old files, a limit, tags, webhooks, queues and databases that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.

@@ -1,7 +1,7 @@
 """Rights finer than a level: folders, single actions, policies with conditions, groups, and the policy of a bucket, for keys and for people on
 the dashboard. OLD=<program>: keys that this older one has made keep what they may do. Run: python3 tests/files/access.py"""
-import http.client, json, os, threading, time
-import pymongo
+import datetime, http.client, json, os, threading, time, urllib.error, urllib.request
+import boto3, pymongo
 import server
 from botocore.exceptions import ClientError
 from lab import Line, code_of, keys_of, refused, until
@@ -313,7 +313,7 @@ def people(s, port):
 
     # roles are as they were: whoever reads sees all of the settings, whoever writes changes all but for whom it is open
     seen = ask("reader", "settings", "/api/bucket", bucket="desk")
-    assert set(seen["settings"]) == {"cors", "versions", "rules", "tags", "public", "most"} and not seen["writes"] and not seen["opens"], seen
+    assert set(seen["settings"]) == {"cors", "versions", "rules", "tags", "public", "most", "locks"} and not seen["writes"] and not seen["opens"], seen
     assert ask("writer", "settings", "/api/bucket", bucket="desk")["writes"]
     ask("writer", "remove", bucket="desk", keys=["x"])["n"]
     no(ask("reader", "remove", bucket="desk", keys=["top"]))
@@ -375,12 +375,82 @@ def older(old):
         s.__exit__()
 
 
+def together(s, port):
+    """What came beside this asks the same check: locks, questions in SQL, temporary keys and forms."""
+    from rights import Page
+    s3, b = s.s3, {"Bucket": "vault"}
+    s3.create_bucket(**b, ObjectLockEnabledForBucket=True)
+    for k in "in/a.csv", "out/a.csv":
+        s3.put_object(**b, Key=k, Body=b"n\n1\n")
+    version = lambda k: s3.list_object_versions(**b, Prefix=k)["Versions"][0]["VersionId"]
+    v, w = version("in/a.csv"), version("out/a.csv")
+    soon = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=2)
+    until_then = {"Mode": "GOVERNANCE", "RetainUntilDate": soon}
+    sql = dict(ExpressionType="SQL", Expression="SELECT * FROM S3Object", InputSerialization={"CSV": {}}, OutputSerialization={"CSV": {}})
+    c, _, _ = key(s, access=[{"bucket": "vault", "folder": "in/", "level": "write"}])
+    c.select_object_content(**b, Key="in/a.csv", **sql)
+    c.put_object_retention(**b, Key="in/a.csv", Retention=until_then)
+    for f in (lambda: c.select_object_content(**b, Key="out/a.csv", **sql), lambda: c.put_object_retention(**b, Key="out/a.csv", Retention=until_then),
+              lambda: c.put_object_legal_hold(**b, Key="in/a.csv", LegalHold={"Status": "ON"}), lambda: c.put_object(**b, Key="in/b", Body=b"", ObjectLockLegalHoldStatus="ON"),
+              lambda: c.delete_object(**b, Key="in/a.csv", VersionId=v, BypassGovernanceRetention=True),
+              lambda: c.put_object_lock_configuration(**b, ObjectLockConfiguration={"ObjectLockEnabled": "Enabled"})):
+        refused(f, NO)
+    # a policy that refuses it is above what the key was given, and a form is a request as any other
+    access(s, "setPolicy", name="no-locks", policy=doc(say("Deny", ["s3:PutObjectRetention", "s3:BypassGovernanceRetention"], f"{ARN}vault/*")))
+    m, _, _ = key(s, access=[{"bucket": "vault", "level": "manage"}], policies=["no-locks"])
+    refused(lambda: m.put_object(**b, Key="in/c", Body=b"", ObjectLockMode="GOVERNANCE", ObjectLockRetainUntilDate=soon), NO)
+    refused(lambda: m.delete_object(**b, Key="in/a.csv", VersionId=v, BypassGovernanceRetention=True), NO)
+
+    def form(who, fields):
+        f = who.generate_presigned_post("vault", "in/form", Fields=dict(fields), Conditions=[{k: x} for k, x in fields.items()])
+        part = lambda name, x: f'--e\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{x}\r\n'
+        body = "".join(part(k, x) for k, x in f["fields"].items()) + '--e\r\nContent-Disposition: form-data; name="file"; filename="a"\r\n\r\nx\r\n--e--\r\n'
+        try:
+            return urllib.request.urlopen(urllib.request.Request(f["url"], body.encode(), {"Content-Type": "multipart/form-data; boundary=e"}), timeout=20).status
+        except urllib.error.HTTPError as e:
+            return e.code
+    locked = {"x-amz-object-lock-mode": "GOVERNANCE", "x-amz-object-lock-retain-until-date": soon.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    assert (form(m, {}), form(m, locked), form(c, locked)) == (204, 403, 204)
+    # a temporary key has what the policies and the bucket leave to the one that it comes from
+    access(s, "setPolicy", name="only-in", policy=doc(say("Allow", "s3:*", [f"{ARN}vault", f"{ARN}vault/in/*"])))
+    _, id, secret = key(s, policies=["only-in"])
+    sts = boto3.client("sts", endpoint_url=s.s3.meta.endpoint_url, aws_access_key_id=id, aws_secret_access_key=secret, region_name="us-east-1")
+    t = sts.assume_role(RoleArn="arn:aws:iam::123456789012:role/any", RoleSessionName="phone")["Credentials"]
+    t = boto3.client("s3", endpoint_url=s.s3.meta.endpoint_url, aws_access_key_id=t["AccessKeyId"], aws_secret_access_key=t["SecretAccessKey"], aws_session_token=t["SessionToken"], region_name="us-east-1", config=s.s3.meta.config)
+    t.get_object(**b, Key="in/a.csv")
+    refused(lambda: t.get_object(**b, Key="out/a.csv"), NO)
+    s3.put_bucket_policy(**b, Policy=doc(say("Deny", "s3:GetObject", f"{ARN}vault/in/*", Principal={"AWS": f"arn:aws:iam:::user/{id}"})))
+    refused(lambda: t.get_object(**b, Key="in/a.csv"), NO)
+    s3.delete_bucket_policy(**b)
+    # on the dashboard
+    s.db.admin.command("createUser", "keeper", pwd="pw", roles=[])
+    s.db.admin.command("createUser", "scribe", pwd="pw", roles=[{"role": "readWrite", "db": "kalkidb_files"}])
+    access(s, "setUser", user="keeper", policies=["only-in"])
+    page = {u: Page(port).enter(u) for u in ("keeper", "scribe")}
+
+    def asks(who, do, k, **more):
+        said = page[who].ask("/api/files", do=do, **{"bucket": "vault", "key": k, **more})[1]
+        assert isinstance(said, dict) and said.get("ok") or "may not" in str(said), said
+        return isinstance(said, dict) and said.get("ok") == 1
+    q = {"format": "csv", "sql": "SELECT * FROM S3Object"}
+    assert asks("keeper", "query", "in/a.csv", **q) and asks("keeper", "query", "in/a.csv", version=v, **q)
+    assert not asks("keeper", "query", "out/a.csv", **q) and not asks("keeper", "query", "out/a.csv", version=w, **q)
+    assert not asks("keeper", "hold", "out/a.csv", version=w, held=True) and not asks("keeper", "lock", "out/a.csv", version=w)
+    # whoever only works with the data can lock a file, but neither hold it nor pass by a lock. Whoever was given all of the folder can
+    may = lambda who: page[who].ask("/api/files", do="card", bucket="vault", key="in/a.csv")[1]["may"]
+    assert may("scribe") == ["locks"] and may("keeper") == ["locks", "ends", "holds"], (may("scribe"), may("keeper"))
+    assert not asks("scribe", "hold", "in/a.csv", version=v, held=True) and not asks("scribe", "endVersion", "in/a.csv", version=v, past=True)
+    assert asks("keeper", "hold", "in/a.csv", version=v, held=True) and asks("keeper", "hold", "in/a.csv", version=v, held=False)
+    assert not asks("scribe", "make", "", bucket="locked", locks=True)
+    assert asks("keeper", "endVersion", "in/a.csv", version=v, past=True)
+
+
 if __name__ == "__main__":
     if os.environ.get("OLD"):
         older(os.environ["OLD"])
     port = free_port()
     with Server("--dashboard", port) as s:
-        folders(s), parts(s), policies(s), groups(s), of_buckets(s), meanwhile(s), people(s, port)
+        folders(s), parts(s), policies(s), groups(s), of_buckets(s), meanwhile(s), people(s, port), together(s, port)
         # all of it is there after a restart
         kept = access(s, "list")
         s.stop()

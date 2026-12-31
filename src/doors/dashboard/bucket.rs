@@ -5,7 +5,7 @@ use super::stored::who::May;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
-use crate::doors::files::{Files, public, room, rules, tags};
+use crate::doors::files::{Files, locks, public, room, rules, tags};
 use crate::doors::files::uploads::{From, Upload};
 use crate::doors::s3;
 use crate::doors::s3::allow::Act;
@@ -18,11 +18,13 @@ struct By<'a> {
     name: &'a str,
     /// May he open a bucket for everyone?
     opens: bool,
+    /// And say how it locks files?
+    locks: bool,
 }
 /// Checks a setting and stores it, in the form that it is kept in. None takes it away. False: there is no such bucket.
 type Set = fn(&mut Files, &str, Option<El>, &By) -> Res<bool>;
 /// The settings that this server knows, by their fields in the document of a bucket, and what looking and changing takes. The page has a part for each of cors, versions, rules,
-/// tags, public and most, and shows those that are here. (Addresses that are told of changes have a command of their own.)
+/// tags, public, most and locks, and shows those that are here. (Addresses that are told of changes have a command of their own.)
 const SETTINGS: &[(&str, Act, Act, Set)] = &[
     ("cors", Act::GetBucketCORS, Act::PutBucketCORS, |files, bucket, to, _| s3::set_cors(files, bucket, to)),
     ("versions", Act::GetBucketVersioning, Act::PutBucketVersioning, |files, bucket, to, _| set_versions(files, bucket, to)),
@@ -30,6 +32,7 @@ const SETTINGS: &[(&str, Act, Act, Set)] = &[
     ("tags", Act::GetBucketTagging, Act::PutBucketTagging, |files, bucket, to, _| set_tags(files, bucket, to)),
     ("public", Act::GetBucketPolicy, Act::PutBucketPolicy, set_public),
     ("most", Act::OtherOfBucket, Act::OtherToBucket, |files, bucket, to, _| set_most(files, bucket, to)),
+    ("locks", Act::GetBucketObjectLockConfiguration, Act::PutBucketObjectLockConfiguration, set_locks),
 ];
 
 /// Uploads on a page.
@@ -49,7 +52,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             settings(files, may, bucket, o)
         }
         "set" => {
-            set(files, may, bucket, body, &By { name: by, opens: may.opens(bucket) })?;
+            set(files, may, bucket, body, &By { name: by, opens: may.opens(bucket), locks: may.beyond(Act::PutBucketObjectLockConfiguration, bucket, "") })?;
             let gone = get(body, b"to").is_none_or(|e| e.is_nullish());
             tell(bucket, &format!("{} {}", if gone { "lost the setting" } else { "got another setting for" }, text("setting")), by);
             Ok(())
@@ -169,6 +172,14 @@ fn set_most(files: &mut Files, bucket: &str, to: Option<El>) -> Res<bool> {
         return bad("A limit is a number of bytes or of files.");
     }
     room::set(files, bucket, new.flatten())
+}
+/// How new files are locked. Nobody can take this away again, so it is for those who may open a bucket too.
+fn set_locks(files: &mut Files, bucket: &str, to: Option<El>, by: &By) -> Res<bool> {
+    if !by.locks {
+        return err(UNAUTHORIZED, "Your user may not change how files are locked.");
+    }
+    let Some(to) = to else { return bad("A bucket that can lock files can't lose that again.") };
+    files.set_locks(bucket, &locks::Locks::read(&to)?)
 }
 
 // ---- uploads that have not ended ----
