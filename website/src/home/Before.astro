@@ -6,44 +6,39 @@ import GuideLink from "./GuideLink.astro";
 <section class="wrap" aria-labelledby="before">
   <header>
     <h2 id="before">What to know before you rely on it</h2>
-    <p class="lead">KalkiDB is in beta. A single server passes all our tests that kill it, cut its power, fill its disk and attack it, but nobody has run it in production.</p>
+    <p class="lead">KalkiDB is in beta. A single server passes all our tests that kill it, cut its power, fill its disk and attack it.</p>
   </header>
 
   <div class="columns" aria-hidden="true"><span>The limit</span><span>What it means</span><span>What to do</span></div>
   <ul>
     <li>
-      <h3>No months of real use yet</h3>
-      <p>Tests are not the same as your application running for a year.</p>
-      <p><span>What to do: </span>Run it beside what you use now, on data you have a copy of. <code>--backupTo</code> saves every change to another place as it happens.</p>
+      <h3>Nobody has run it in production</h3>
+      <p>Tests are not a year of your application's traffic.</p>
+      <p><span>What to do: </span>Run it beside what you use now. <code>--backupTo</code> saves every change to another place.</p>
     </li>
     <li>
-      <h3>The S3 part is new</h3>
-      <p>File storage came at the end of December 2026. It passes its tests, but nobody has used it for real.</p>
-      <p><span>What to do: </span>Keep a copy of the files you can't lose. <code>aws s3 sync</code> takes them out again.</p>
+      <h3>The S3 part is new and not complete</h3>
+      <p>From the end of December 2026. No object lock, access lists, policies beyond public reading, own encryption keys, replication to elsewhere or sharded clusters.</p>
+      <p><span>What to do: </span>Keep a copy of files you can't lose, and check that your program needs none of these. A request for one is refused.</p>
     </li>
     <li>
       <h3>Files are on your own disks</h3>
-      <p>They lie on the server's disk, or on those of its replica set. They are not spread over several data centres or machines.</p>
-      <p><span>What to do: </span>Back up to another machine with <code>--backupTo</code>: <code>mongodump</code> leaves file content out. If files must survive the loss of a building, use Amazon S3.</p>
-    </li>
-    <li>
-      <h3>Parts of S3 are missing</h3>
-      <p>No object lock, access lists, bucket policies beyond public reading, encryption with your own keys, replication to elsewhere or sharded clusters.</p>
-      <p><span>What to do: </span>Check that your program needs none of these. A request for one is refused, not silently ignored. Encrypt the disk if files must be encrypted.</p>
+      <p>On one server or its replica set, not in several data centres.</p>
+      <p><span>What to do: </span>Back up with <code>--backupTo</code>, as <code>mongodump</code> leaves file content out. To survive the loss of a building, use Amazon S3.</p>
     </li>
     <li>
       <h3>Indexes must fit in memory</h3>
-      <p>Documents stay on disk, but memory grows with your indexes: a million documents with one extra index take 23 MB.</p>
-      <p><span>What to do: </span>Give the server memory for them. When indexes fill it, new documents are refused with code 146.</p>
+      <p>A million documents with one extra index take 23 MB.</p>
+      <p><span>What to do: </span>Give the server memory. When indexes fill it, new documents are refused (code 146).</p>
     </li>
     <li>
-      <h3>Sharding is the newest part of the database</h3>
-      <p>It passes tests that kill servers while data moves, but had faults that lost writes until shortly before.</p>
+      <h3>Sharding is new</h3>
+      <p>It passes tests, but had faults that lost writes until shortly before.</p>
       <p><span>What to do: </span>Take a single server or a replica set where you can.</p>
     </li>
     <li>
-      <h3>A power cut can lose the last 100 ms</h3>
-      <p>That is so with MongoDB's defaults too. A crash of the database alone loses no write that was answered.</p>
+      <h3>A power cut can lose 100 ms</h3>
+      <p>As with MongoDB's defaults. A crash of the database alone loses no answered write.</p>
       <p><span>What to do: </span>Write with <code>j: true</code> what must not be lost.</p>
     </li>
   </ul>
@@ -51,13 +46,13 @@ import GuideLink from "./GuideLink.astro";
 </section>
 
 <style>
-  header { display: grid; gap: 1.25rem; margin-bottom: clamp(2rem, 4vw, 3rem); }
+  header { display: grid; gap: 1.25rem; margin-bottom: 2rem; }
   .columns, li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1.25fr); gap: 0.5rem 2.5rem; }
   .columns { padding-bottom: 0.75rem; color: var(--muted); font-size: var(--text-small); }
   ul { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
-  li { padding-block: 1.25rem; border-top: 1px solid var(--line); }
+  li { padding-block: 0.875rem; border-top: 1px solid var(--line); }
   h3 { line-height: 1.35; }
-  li p { color: var(--muted); }
+  li p { color: var(--muted); line-height: 1.5; font-size: 1rem; }
   li p + p { color: var(--ink); }
   li span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   li code { overflow-wrap: anywhere; }
