@@ -73,7 +73,7 @@ const troubleList = all => all.map(t => alert(t[2], "warn")).join("");
 function vital(k, ills) {
   const { f } = VITALS[k], c = CHARTS[k], { seen, live, start, end } = frameOf(CHARTS.ops), s = sumUp(f, seen), v = live ? s.now : s.mean, old = meanOf(f, beforeOf(start, end)), up = old > 0 && s.mean !== null ? 100 * (s.mean / old - 1) : null, bad = ills.find(t => t[0] === k);
   // more failures and longer waits are bad news; more of the rest is only more
-  const worse = (k === "failed" && s.mean > .05 || k === "time") && up > 50, words = up === null ? "" : Math.abs(up) < 1 ? "Steady" : `${up > 999 ? "10×+" : num(Math.abs(up)) + "%"}<span class="hidden"> ${up > 0 ? "more" : "less"} than ${beforeName()}</span>`;
+  const worse = (k === "failed" && s.mean > .5 || k === "time") && up > 50, words = up === null ? "" : Math.abs(up) < 1 ? "Steady" : `${up > 999 ? "10×+" : num(Math.abs(up)) + "%"}<span class="hidden"> ${up > 0 ? "more" : "less"} than ${beforeName()}</span>`;
   const arrow = !words || Math.abs(up) < 1 ? "" : `<svg class="i arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="${up > 0 ? "M4.5 11.5l7-7M6 4.5h5.5V10" : "M4.5 4.5l7 7M11.5 6v5.5H6"}"/></svg>`;
   const change = !words ? "" : worse && !bad ? state("warn", arrow + words) : `<span class="change">${arrow}${words}</span>`;
   return `<span class="name">${VITALS[k].name}${bad ? state("warn", bad[1]) : ""}</span><b>${v === null ? "–" : c.fmt(v)}${k === "conns" && D.now ? ` <small>of ${num(D.now.most)}</small>` : ""}</b><span class="about"><span>${s.high ? `Peak ${c.fmt(s.high.y)}` : "None in this time"}</span>${change}</span>${trend(f, seen)}`;
