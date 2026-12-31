@@ -44,7 +44,21 @@ export AWS_REGION=eu-central-1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
 kalkidb --dbpath /data --replSet rs0 --backupTo s3://my-bucket/shop --backupKey /etc/kalkidb/backup.key
 ```
 
-On EC2, ECS and EKS the role of the machine is used when there are no keys. For another service that speaks S3, set `AWS_ENDPOINT_URL_S3`. Turn on versioning in the bucket, so that nobody who gets into the server can wipe out the backup.
+The bucket must exist. On EC2, ECS and EKS (with Pod Identity) the role of the machine is used when there are no keys, so there is no secret to lose. `AWS_SESSION_TOKEN` works for temporary keys. For another service that speaks S3, set `AWS_ENDPOINT_URL_S3`. The server doesn't read `~/.aws`, EKS service account tokens (IRSA) or proxy settings.
+
+| The bucket needs | |
+| --- | --- |
+| Rights | `s3:ListBucket` on the bucket; `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on what is under your prefix |
+| Versioning | turn it on and give the server no right to `s3:DeleteObjectVersion`, so that nobody who gets into the server can wipe out the backup |
+| Lifecycle rules | never delete current objects. Removing old versions after some days, and unfinished uploads, is fine |
+
+Google Cloud Storage and Azure have no support of their own: mount them, or copy the directory there.
+
+### What the backup does on its own
+
+- **All members of a replica set** can have the same `--backupTo`. One of them saves, and when it is lost, another goes on after a minute and a half. Only what a majority has is saved.
+- **When the place can't be reached,** the database goes on and catches up later. The log of changes holds the last `--oplogSize` megabytes (990). If more is written meanwhile, a new full backup is made, and the moments before it are missing.
+- **Restored data never spoils the old backup.** A server started on it with the same `--backupTo` begins a new line beside the old one.
 
 ### Is it working?
 
@@ -65,7 +79,7 @@ kalkidb backup list --from /mnt/backup/shop --backupKey /etc/kalkidb/backup.key
 kalkidb backup verify --from /mnt/backup/shop --backupKey /etc/kalkidb/backup.key
 ```
 
-`list` shows which moments can be brought back. `verify` reads everything, stored files too, and ends with 0 only if all is well (`echo $?` shows it).
+`list` shows which moments can be brought back. `verify` reads everything, stored files too, and ends with 0 if all is well and with 2 if not (`echo $?` shows it). The dashboard shows the backup on its page **Server**, and the log warns with the word `BACKUP`.
 
 ## Stored files (S3) in backups
 
@@ -98,7 +112,7 @@ kalkidb --dbpath /data/new --replSet rs0 --backupTo /mnt/backup/shop --backupKey
 
 Start the set anew with `rs.initiate`, as `restore` tells you, check your data, and add the other members, empty, with `rs.add()`.
 
-If `restore` stops and names files whose content is missing, `--evenDamaged` restores all the rest. If files were still on their way when the server was lost, it restores the newest data, names them and ends with status 3. [Rules that delete old files](file-buckets.md) start again a minute after the server does: remove them at once if you need files that are overdue.
+If the newest full backup is damaged, an older one is used with more changes on top, and `restore` says so. If the place holds several histories, `--line <name>` picks one; `backup list` shows them. If `restore` stops and names files whose content is missing, `--evenDamaged` restores all the rest. If files were still on their way when the server was lost, it restores the newest data, names them and ends with status 3. [Rules that delete old files](file-buckets.md) start again a minute after the server does: remove them at once if you need files that are overdue.
 
 ## Undo a mistake
 
@@ -130,6 +144,19 @@ mongodump --port 27117 --db shop --collection orders --archive | mongorestore --
 
 With sign-in on, give both tools `-u`, `--passwordFile` and `--authenticationDatabase admin`. For a deleted stored file, start the second server with `--auth --s3 31117` as well, and copy it over with `aws s3 cp`.
 
+### Without `--backupTo`
+
+Two copies made with `createBackup` can do the same, if the server ran with `--replSet`: one from before the mistake, and one made now, which holds the log of what happened since.
+
+```bash
+kalkidb restore --backup /data/backup-monday --changes /data/backup-now \
+  --before 1798293900:3 --dbpath /data/restored
+```
+
+Neither copy is changed. If the log doesn't reach back to the older one, the command says so.
+
+Before you use restored data: changes to users and roles don't show in `local.oplog.rs`, so name their moment by its time. Expired documents are deleted again soon after a start, unless you give `--setParameter ttlMonitorEnabled=false`. Don't add a restored server to the old set, or it copies the mistake back.
+
 ## A copy by hand
 
 ```js title="shell backupdir"
@@ -145,7 +172,17 @@ With `--backupTo`, `db.adminCommand({ createBackup: 1 })` makes a full backup th
 
 ## A cluster
 
-Give the config servers and each shard a `--backupTo` of their own. `kalkidb backup common --from … --from …` finds the newest moment that all have, and prints the commands to restore it.
+Give the config servers and each shard a `--backupTo` of their own, with a folder for each. `backup common` finds the newest moment that all of them have, and prints the commands to restore it:
+
+```bash
+kalkidb backup common --from s3://my-bucket/config \
+  --from s3://my-bucket/a --from s3://my-bucket/b
+```
+
+- It is one moment for the whole cluster, and a transaction over several shards is there as a whole or not at all.
+- If servers move, add the same `--hosts <set>/<host:port>` for every set to every `restore`.
+- Name moments for a cluster by `ts`, not by time. `backup common --before <time>` turns a time into one.
+- You lose up to about 25 seconds.
 
 ## Test a restore before you need it
 

@@ -1,22 +1,244 @@
 ---
+// Why and for whom the HTTP API is. The guide says how. Sources: docs/http.md, packages/http/README.md and src/doors/http/.
 import Page from "../layouts/Page.astro";
 import Band from "../ui/Band.astro";
 import Closing from "../ui/Closing.astro";
+import Code from "../ui/Code.astro";
+import Head from "../ui/Head.astro";
+import Mark from "../ui/Mark.astro";
 import Opening from "../ui/Opening.astro";
-import Serverless from "../home/Serverless.astro";
+import PlatformTabs from "../home/PlatformTabs.astro";
+
+const platforms = [
+  { name: "Cloudflare Workers", guide: "/guide/cloudflare-workers", is: "yes", tried: "Tested in Cloudflare's runtime", more: "The guide's Worker ran in workerd on our machine. Not yet through a real tunnel." },
+  { name: "Vercel and Next.js", guide: "/guide/vercel", is: "partly", tried: "Tested in Next.js, not on Vercel", more: "The guide's route handler and page ran in Next.js 16 on our machine." },
+  { name: "AWS Amplify and Lambda", guide: "/guide/aws-amplify", is: "partly", tried: "Tested in Node.js, not on AWS", more: "For the new AWS Amplify, for Gen 2 functions and for plain Lambda functions." },
+  { name: "Node.js, Deno and Bun", guide: "/guide/http-api#install-the-javascript-package", is: "yes", tried: "Tested in all three", more: "The same package. Its only needs are fetch and MongoDB's bson package." },
+  { name: "Python, Go, PHP and others", guide: "/guide/http-api#call-it-from-any-language", is: "yes", tried: "A web request with JSON", more: "No package needed. The guide has a function to copy for each of the three." },
+] as const;
+
+const levels = ["Read", "Write", "Manage"];
+const rights: [string, boolean[]][] = [
+  ["Find, count and aggregate", [true, true, true]],
+  ["Insert, change and delete documents", [false, true, true]],
+  ["Transactions, on a replica set", [false, true, true]],
+  ["Create and drop indexes, drop collections", [false, false, true]],
+  ["Delete a database, manage users or settings", [false, false, false]],
+];
+
+const limits = [
+  ["Time for a command", "30 seconds", "Up to 120 for a key that says so."],
+  ["Commands of a key", "6,000 a minute", "And 32 at a time. You can change both for each key."],
+  ["Size of a request", "24 MB", "With up to 100 commands in it."],
+  ["Requests from browsers", "Refused", "Everyone who sees the page could read the key."],
+  ["Change streams", "Not there yet", "They need a driver, which keeps its connection."],
+  ["Sharded clusters", "Not there yet", "It works on a single server and on a replica set."],
+];
 ---
 
 <Page
   title="HTTP database for Cloudflare Workers, Vercel and Amplify"
-  description="Query a MongoDB-compatible database over HTTP from Cloudflare Workers, Vercel and AWS Amplify: no connection to keep open, and a key per program."
+  description="An HTTP API for serverless, built into a MongoDB-compatible database: query it from Cloudflare Workers, Vercel and AWS Amplify, with a key per program."
 >
   <Opening
     title="A database your serverless functions can call"
-    lead="Functions on Cloudflare Workers, Vercel and AWS Amplify come and go too fast to keep a database connection open. KalkiDB answers over HTTP instead."
+    lead="KalkiDB has an HTTP API for serverless built in. Cloudflare Workers, Vercel and AWS Amplify send it MongoDB's queries as web requests, with no connection to keep open."
   >
     <a class="button main" href="/guide/http-api">Set up the HTTP API</a>
-    <a class="button" href="/guide">Read the guide</a>
+    <a class="button" href="#platforms">Choose your platform</a>
+    <PlatformTabs slot="picture" />
   </Opening>
-  <Band><Serverless /></Band>
-  <Closing main={{ href: "/guide/http-api", label: "Set up the HTTP API" }} />
+
+  <Band>
+    <section class="wrap" aria-labelledby="way">
+      <Head
+        id="way"
+        shape="side"
+        title="From a function to your data, in one request"
+        lead="Functions start in many copies and stop at any time, which leaves a database with connections that nobody uses. Here a query is a request like any other, and nothing stays open for it."
+      />
+      <ol class="way">
+        <li>
+          <h3>Your function</h3>
+          <p>Calls <code>find()</code> or any other method. The key is one of its secrets.</p>
+        </li>
+        <li>
+          <h3>Your own address</h3>
+          <p>A Cloudflare Tunnel, with no open port on your server, or a web server with a certificate.</p>
+        </li>
+        <li>
+          <h3>KalkiDB, port 30017</h3>
+          <p>Checks the key, runs the command and answers. The API is part of the server, so nothing else has to run.</p>
+        </li>
+      </ol>
+      <div class="pair">
+        <Code label="What is sent" lang="bash" wrap code={`curl https://db.example.com/v1/command \\
+  -H "Authorization: Bearer $KALKIDB_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"find": "orders", "filter": {"item": "tea"}, "$db": "shop"}'`} />
+        <Code label="What comes back" lang="json" wrap copy={false} code={`{
+  "cursor": {
+    "firstBatch": [
+      { "_id": { "$oid": "6b364060a7bb7036da000002" },
+        "item": "tea", "amount": 2 }
+    ],
+    "id": 0, "ns": "shop.orders"
+  },
+  "ok": 1
+}`} />
+      </div>
+      <p class="after muted">It is off until you start the server with <code>--auth --http 30017</code>.</p>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap" aria-labelledby="platforms">
+      <Head id="platforms" title="Where your code can run" lead="The guide has steps for each, from the key to the first query. Here is what we have tried, and where." />
+      <ul class="platforms">
+        {platforms.map((p) => (
+          <li>
+            <h3><a href={p.guide}>{p.name}</a></h3>
+            <p class="tried"><Mark is={p.is}>{p.tried}</Mark></p>
+            <p class="muted">{p.more}</p>
+          </li>
+        ))}
+      </ul>
+      <p class="after muted">The JavaScript package isn't on npm yet: the guide shows how to add it to your project from a file. A program that runs near the server and can reach its database port is better off with <a href="/guide/connect">a MongoDB driver</a>.</p>
+    </section>
+  </Band>
+
+  <Band>
+    <section class="wrap keys" aria-labelledby="keys">
+      <div>
+        <Head
+          id="keys"
+          title="A key that opens only what a function needs"
+          lead="Choose its collections, and for each whether it may read, write or manage. The database checks that itself, so a leaked key can't do more."
+          link={{ href: "/guide/http-api#make-a-key", label: "Make a key" }}
+        />
+        <p class="muted">Keys can end on a day, be stopped at once, and work only from addresses that you name. The server stores a fingerprint of each key, never the key.</p>
+      </div>
+      <div class="table" tabindex="0" role="region" aria-label="What a key may do">
+        <table>
+          <thead><tr><td></td>{levels.map((level) => <th scope="col">{level}</th>)}</tr></thead>
+          <tbody>
+            {rights.map(([what, may]) => (
+              <tr><th scope="row">{what}</th>{may.map((yes) => <td><Mark is={yes ? "yes" : "no"}><span class="sr">{yes ? "Allowed" : "Refused"}</span></Mark></td>)}</tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap" aria-labelledby="batch">
+      <Head
+        id="batch"
+        shape="side"
+        title="Several operations, one trip"
+        lead="The way to the database and back takes most of the time. A batch carries up to 100 commands in one request, also as one transaction."
+        link={{ href: "/guide/http-api#do-many-operations-in-one-request", label: "Send a batch" }}
+      />
+      <div class="trips">
+        <figure>
+          <div class="lanes" aria-hidden="true">
+            <p>Function</p><p>Database</p>
+            <div class="lane many">{Array.from({ length: 5 }, () => <i></i>)}</div>
+            <div class="lane once"><i></i></div>
+          </div>
+          <figcaption>
+            <span><b>Five requests, one after another:</b> five trips there and back.</span>
+            <span><b>One batch with five commands:</b> one trip.</span>
+          </figcaption>
+        </figure>
+        <Code label="orders.js" lang="js" mark={[1, 5]} code={`const [order] = await client.batch((c) => [
+  c.db("shop").collection("orders").insertOne({ item: "tea" }),
+  c.db("shop").collection("stock")
+    .updateOne({ item: "tea" }, { $inc: { left: -1 } }),
+], { transaction: true });`} />
+      </div>
+      <div class="lost">
+        <h3>When the answer gets lost on the way</h3>
+        <p>On a replica set, one member is enough, the package sends a write to one document again and the server does it once. Where it can't know, the error says so with <code>uncertain: true</code>, instead of leaving you to guess. Transactions need a replica set too.</p>
+      </div>
+    </section>
+  </Band>
+
+  <Band>
+    <section class="wrap" aria-labelledby="limits">
+      <Head id="limits" title="Limits to know first" link={{ href: "/guide/http-api#limits", label: "All rules and status codes" }} />
+      <dl class="limits">
+        {limits.map(([name, value, about]) => <div><dt>{name}</dt><dd><strong>{value}</strong><span class="muted">{about}</span></dd></div>)}
+      </dl>
+      <div class="atlas">
+        <h3>Coming from the Atlas Data API?</h3>
+        <p>MongoDB ended it on 30 September 2025. Its nine actions work here: change the address and the key in your program. <a href="/guide/http-api#move-from-the-atlas-data-api">Move from the Atlas Data API</a></p>
+      </div>
+    </section>
+  </Band>
+  <Closing title="Give your functions a database to call" text="One option turns the HTTP API on, and one key lets a function in." main={{ href: "/guide/http-api", label: "Set up the HTTP API" }} />
 </Page>
+
+<style>
+  .after { max-width: 46rem; margin-top: 1.75rem; }
+  .after code, .lost code, .way code { color: var(--ink); white-space: nowrap; }
+
+  /* three stops on one line */
+  .way { position: relative; display: grid; gap: 1.5rem; margin: 0; padding: 0; list-style: none; }
+  .way li { position: relative; padding-left: 2.25rem; }
+  .way li::before { content: ""; position: absolute; left: 0; top: 0.3rem; width: 1rem; height: 1rem; border: 3px solid var(--ink); border-radius: 50%; background: var(--page); z-index: 1; }
+  .way li:last-child::before { background: var(--accent); border-color: var(--accent); }
+  .way li:not(:last-child)::after { content: ""; position: absolute; left: calc(0.5rem - 1px); top: 0.75rem; bottom: -2.25rem; border-left: 2px solid var(--edge); }
+  .way p { margin-top: 0.25rem; max-width: 22rem; color: var(--muted); }
+  .pair { display: grid; gap: 1.25rem; margin-top: clamp(2rem, 4vw, 3rem); }
+
+  .platforms { display: grid; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--edge); }
+  .platforms li { position: relative; display: grid; gap: 0.25rem 2rem; padding-block: 1.125rem; border-bottom: 1px solid var(--edge); }
+  .platforms h3 a::after { content: ""; position: absolute; inset: 0; } /* the whole row leads there */
+  .platforms li:hover h3 a { text-decoration-color: currentColor; }
+
+  .keys { display: grid; gap: 2rem clamp(2rem, 5vw, 4.5rem); align-items: center; }
+  .keys :global(.head) { margin-bottom: 1rem; }
+  .table { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  thead th { padding: 0 0.25rem 0.75rem; font-size: 0.9375rem; font-weight: 600; text-align: center; }
+  tbody th { padding: 0.875rem 1rem 0.875rem 0; font-weight: 400; line-height: 1.35; text-align: left; }
+  tbody td { width: clamp(3.75rem, 14vw, 5.5rem); padding: 0.5rem; text-align: center; }
+  tbody tr { border-top: 1px solid var(--line); }
+
+  .trips { display: grid; gap: 2rem clamp(2rem, 5vw, 4rem); align-items: center; }
+  .lanes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem 0; font-size: var(--text-small); font-weight: 600; }
+  .lanes p:nth-child(2) { text-align: right; }
+  .lane { grid-column: 1 / -1; display: grid; gap: 0.5rem; padding: 0.875rem 1rem; border-inline: 3px solid var(--ink); }
+  .lane i { height: 0.75rem; border: 2px solid var(--muted); border-left: 0; border-radius: 0 0.5rem 0.5rem 0; }
+  .lane.once { margin-top: 0.5rem; }
+  .lane.once i { border-color: var(--accent); }
+  figcaption { display: grid; gap: 0.25rem; margin-top: 1.25rem; color: var(--muted); font-size: 0.9375rem; }
+  figcaption b { color: var(--ink); font-weight: 600; }
+  .lost, .atlas { display: grid; gap: 0.5rem clamp(2rem, 5vw, 5rem); margin-top: clamp(2rem, 4vw, 3rem); padding-top: 1.75rem; border-top: 1px solid var(--edge); }
+  .lost p, .atlas p { color: var(--muted); max-width: 44rem; }
+  .atlas a { color: var(--ink); }
+
+  .limits { display: grid; gap: 1.75rem 2.5rem; }
+  .limits dt { color: var(--muted); font-size: 0.9375rem; }
+  .limits dd { display: grid; gap: 0.25rem; }
+  .limits strong { font: 700 1.5rem/1.25 var(--display); letter-spacing: -0.02em; }
+  .limits span { font-size: 0.9375rem; }
+
+  @media (min-width: 40rem) { .limits { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (min-width: 52rem) {
+    .way { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+    .way li { padding: 2rem 2rem 0 0; }
+    .way li::before { top: 0; }
+    .way li:not(:last-child)::after { left: 1rem; right: 0; top: calc(0.5rem - 1px); bottom: auto; border-left: 0; border-top: 2px solid var(--edge); }
+    .platforms li { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1.5fr); align-items: baseline; }
+    .limits { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+  @media (min-width: 60rem) {
+    .pair { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); }
+    .keys { grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
+    .trips { grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); }
+    .lost, .atlas { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); }
+  }
+</style>

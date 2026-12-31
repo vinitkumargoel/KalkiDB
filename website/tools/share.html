@@ -1,21 +1,25 @@
 <!doctype html>
-<!-- The picture that is shown when a link is shared (public/share.png, 1200x630). Remake: NODE_PATH=$(npm root -g) node tools/make_images.cjs -->
+<!-- The picture that is shown when a link is shared (public/share.png, 1200x630). Its words are the headline of src/site.ts. Remake: NODE_PATH=$(npm root -g) node tools/make_images.cjs -->
 <html lang="en" data-theme="light">
 <meta charset="utf-8">
 <link rel="stylesheet" href="../node_modules/@fontsource-variable/geist/index.css">
-<link rel="stylesheet" href="../node_modules/@fontsource-variable/geist-mono/index.css">
 <link rel="stylesheet" href="../src/styles/tokens.css">
 <style>
-  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: var(--page); color: var(--ink); font-family: "Geist Variable", sans-serif; }
-  body { display: grid; align-content: space-between; box-sizing: border-box; padding: 64px 72px; }
-  img { display: block; width: 440px; height: auto; margin-left: -12px; }
-  h1 { margin: 0; font-size: 62px; line-height: 1.12; letter-spacing: -0.03em; font-weight: 650; }
+  @font-face { font-family: "Archivo KalkiDB"; src: url("../src/fonts/archivo.woff2") format("woff2"); font-weight: 500 800; }
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; }
+  body { display: grid; grid-template-columns: minmax(0, 1fr) 340px; align-items: center; gap: 28px; box-sizing: border-box; padding: 56px 64px; font-family: "Geist Variable", sans-serif; }
+  .symbol { display: block; width: 100%; height: auto; }
+  .name { margin: 0 0 28px; font-family: var(--display); font-size: 40px; font-weight: 750; letter-spacing: -0.02em; color: var(--ink); }
+  h1 { margin: 0; font-family: var(--display); font-size: 61px; line-height: 1.04; letter-spacing: -0.035em; font-weight: 750; }
   h1 span { display: block; white-space: nowrap; }
-  p { margin: 18px 0 0; font-size: 30px; color: var(--muted); }
+  .about { margin: 30px 0 0; font-size: 28px; line-height: 1.4; color: var(--muted); }
 </style>
-<img src="../../docs/brand/logo-light.svg" alt="">
+<body data-tone="steel">
 <div>
-  <h1><span>AI-first database.</span><span>MongoDB-compatible. S3-compatible.</span></h1>
-  <p>One server, written in Rust, with MCP and HTTP built in.</p>
+  <p class="name">KalkiDB</p>
+  <h1><span>The AI-first</span><span>database that speaks</span><span>MongoDB and S3.</span></h1>
+  <p class="about">One server written in Rust, with MCP for AI agents and HTTP for serverless.</p>
 </div>
+<img class="symbol" src="../../docs/brand/symbol-dark.svg" alt="">
+</body>
 </html>
