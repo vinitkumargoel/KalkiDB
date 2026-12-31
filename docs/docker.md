@@ -8,6 +8,9 @@ The image is `ghcr.io/vinitkumargoel/kalkidb`, for Linux on x86-64. It is 14 MB 
 | `0.1` | the newest `0.1.x` |
 | `latest` | the newest version |
 
+Without the registry: each [release](https://github.com/vinitkumargoel/kalkidb/releases) has the image as a file, `kalkidb-<version>-docker-x86_64.tar.gz`. After `docker load -i <file>` its name is
+`kalkidb:<version>`.
+
 ## Sign in to pull it
 
 The image is private, as the repository is. On each machine that pulls it, once:

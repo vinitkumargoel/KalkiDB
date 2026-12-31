@@ -30,7 +30,7 @@ Mongoose brings its own driver and doesn't use this package. [What it gets from 
 
 [How this was measured, and why the last three gain less](../../docs/benchmarks.md#with-mongodbs-driver-and-with-our-client)
 
-It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-client-0.1.0.tgz`, which `npm install <path>` puts into any project.
+It isn't on npm yet: `npm install && npm pack` in this directory makes `kalkidb-client-0.1.71.tgz`, which `npm install <path>` puts into any project.
 
 ## Why it is faster
 

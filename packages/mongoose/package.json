@@ -1,6 +1,6 @@
 {
   "name": "@kalkidb/mongoose",
-  "version": "0.1.0",
+  "version": "0.1.71",
   "description": "Mongoose, several times faster: the app and its models stay as they are",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/mongoose" },

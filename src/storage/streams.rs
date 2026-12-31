@@ -1,4 +1,4 @@
-//! The values of a field next to each other, and how shred.rs writes them down since version 0.1.72. A block has some dozens of such streams, most of
+//! The values of a field next to each other, and how shred.rs writes them down since version 0.1.71. A block has some dozens of such streams, most of
 //! them short, so zstd by itself learns little about any of them. What they have in common is taken out first:
 //!
 //! - Numbers are kept as how far they are from the least of them, or as the steps between them, with as many bits as the largest needs. Where
