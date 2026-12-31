@@ -506,7 +506,12 @@ mod tests {
         let f = |p: &str| Facts::default().list(p);
         assert!(r.allows(Act::GetObject, "a", "in/x", &f("")) && r.allows(Act::PutObject, "a", "in/x", &f("")) && !r.allows(Act::DeleteObject, "a", "in/x", &f("")));
         assert!(!r.allows(Act::GetObject, "a", "inn", &f("")) && !r.allows(Act::GetObject, "a", "x", &f("in/")));
-        assert!(r.allows(Act::ListBucket, "a", "", &f("in/")) && r.allows(Act::ListBucketVersions, "a", "", &f("in/b")) && !r.allows(Act::ListBucket, "a", "", &f("")) && !r.allows(Act::ListBucket, "a", "", &Facts::default()));
+        assert!(
+            r.allows(Act::ListBucket, "a", "", &f("in/"))
+                && r.allows(Act::ListBucketVersions, "a", "", &f("in/b"))
+                && !r.allows(Act::ListBucket, "a", "", &f(""))
+                && !r.allows(Act::ListBucket, "a", "", &Facts::default())
+        );
         assert!(r.allows(Act::HeadBucket, "a", "", &f("")) && !r.allows(Act::GetBucketAcl, "a", "", &f("")) && !r.allows(Act::GetBucketPolicy, "a", "", &f("in/")));
         assert!(r.reaches("a", "", &f("")) && r.reaches("a", "in/", &f("")) && r.reaches("a", "in/deep/", &f("")) && !r.reaches("a", "out/", &f("")) && !r.reaches("b", "", &f("")));
         assert!(r.might(Act::PutObject, "a", "") && !r.might(Act::DeleteObject, "a", ""));
@@ -529,7 +534,8 @@ mod tests {
     #[test]
     fn the_policy_of_a_bucket() {
         let f = Facts::default().list("");
-        let p = |effect: &str, act: &str| Arc::new(Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"{effect}","Principal":"*","Action":"{act}","Resource":["arn:aws:s3:::a","arn:aws:s3:::a/*"]}}}}"#), "a").unwrap());
+        let p =
+            |effect: &str, act: &str| Arc::new(Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"{effect}","Principal":"*","Action":"{act}","Resource":["arn:aws:s3:::a","arn:aws:s3:::a/*"]}}}}"#), "a").unwrap());
         let given = Rights { buckets: vec![("a".into(), p("Allow", "s3:GetObject"))], ..Rights::default() };
         assert!(given.allows(Act::GetObject, "a", "x", &f) && !given.allows(Act::GetObject, "b", "x", &f) && !given.allows(Act::PutObject, "a", "x", &f) && given.reaches("a", "", &f) && !given.reaches("b", "", &f));
         let taken = Rights { buckets: vec![("a".into(), p("Deny", "s3:*"))], ..of(vec![place(None, "", EVERYTHING)], &[]) };

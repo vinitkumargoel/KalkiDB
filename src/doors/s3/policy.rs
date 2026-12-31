@@ -163,7 +163,10 @@ struct Test {
 }
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum How {
-    Text { wild: bool, small: bool },
+    Text {
+        wild: bool,
+        small: bool,
+    },
     Number(Compared),
     Time(Compared),
     Truth,
@@ -566,7 +569,10 @@ mod tests {
         .unwrap();
         let f = Facts::default();
         let of = |a, key| p.verdict(a, "box", key, "k", &f);
-        assert_eq!([of(Act::GetObject, "in/a"), of(Act::GetObject, "out/a"), of(Act::GetObject, "in/secret.txt"), of(Act::PutObject, "in/secret.txt"), of(Act::DeleteObject, "in/a")], [Allowed, Nothing, Denied, Allowed, Nothing]);
+        assert_eq!(
+            [of(Act::GetObject, "in/a"), of(Act::GetObject, "out/a"), of(Act::GetObject, "in/secret.txt"), of(Act::PutObject, "in/secret.txt"), of(Act::DeleteObject, "in/a")],
+            [Allowed, Nothing, Denied, Allowed, Nothing]
+        );
         let list = |prefix: &str| p.verdict(Act::ListBucket, "box", "", "k", &Facts::default().with("s3:prefix", prefix));
         assert_eq!([list("in/"), list("in/a"), list(""), list("inn")], [Allowed, Allowed, Nothing, Nothing]);
         assert_eq!(p.verdict(Act::GetObject, "boxes", "in/a", "k", &f), Nothing);
@@ -649,11 +655,22 @@ mod tests {
     }
     #[test]
     fn of_a_bucket() {
-        let read = |who: &str, on: &str| Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"Deny","Principal":{who},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{on}"}}}}"#), "box").map(|p| p.rules[0].who.clone());
+        let read =
+            |who: &str, on: &str| Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"Deny","Principal":{who},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{on}"}}}}"#), "box").map(|p| p.rules[0].who.clone());
         let these = |all: &[&str]| Ok(Whom::These(all.iter().map(|s| s.to_string()).collect()));
         assert_eq!((read(r#""*""#, "box/*"), read(r#"{"AWS":"*"}"#, "box/*")), (Ok(Whom::Everyone), Ok(Whom::Everyone)));
         assert_eq!(read(r#"{"AWS":["arn:aws:iam:::user/K1","arn:aws:iam::123456789012:user/shop/ann"]}"#, "box/a*"), these(&["K1", "shop/ann"]));
-        for who in [r#""K1""#, r#"{"AWS":"K1"}"#, r#"{"AWS":["*","arn:aws:iam:::user/a"]}"#, r#"{"AWS":"arn:aws:iam::1:user/a"}"#, r#"{"AWS":"arn:aws:iam:::root"}"#, r#"{"AWS":"arn:aws:iam:::user/*"}"#, r#"{"AWS":"*","Service":"a"}"#, "{}", "[]"] {
+        for who in [
+            r#""K1""#,
+            r#"{"AWS":"K1"}"#,
+            r#"{"AWS":["*","arn:aws:iam:::user/a"]}"#,
+            r#"{"AWS":"arn:aws:iam::1:user/a"}"#,
+            r#"{"AWS":"arn:aws:iam:::root"}"#,
+            r#"{"AWS":"arn:aws:iam:::user/*"}"#,
+            r#"{"AWS":"*","Service":"a"}"#,
+            "{}",
+            "[]",
+        ] {
             assert!(read(who, "box/*").is_err(), "{who}");
         }
         assert!(read(r#""*""#, "boxes/*").is_err() && read(r#""*""#, "*").is_err() && one(r#"{"Effect":"Deny","Action":"*","Resource":"*"}"#).is_ok());
