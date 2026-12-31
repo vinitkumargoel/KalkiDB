@@ -11,7 +11,7 @@ use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
-use crate::commands::{params, recent, status};
+use crate::commands::{kept, params, recent, status};
 use crate::doors::http::apps;
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
@@ -139,7 +139,9 @@ impl Ask<'_> {
             "/api/past" => self.own("serverStatus", recent::past),
             // what others ran shows the values they looked for, as the list of running operations does
             "/api/slow" => self.own("inprog", recent::slow),
-            "/api/limit" => self.own("setParameter", recent::set_limit),
+            "/api/limit" => self.own("setParameter", kept::set_slow),
+            "/api/settings" => self.own("getParameter", kept::list),
+            "/api/setting" => self.own("setParameter", kept::change),
             "/api/agents" => self.manage(|sess, by, o| agents::manage(self.srv, sess, by, self.body, o)),
             "/api/keys" => {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);

@@ -428,7 +428,7 @@ V["slow-queries"] = {
 Object.assign(ACT, {
   slow: a => { left = { hash: location.hash, y: scrollY }; location.hash = `slow-queries/${a}` },
   suggest: id => { const g = D.slow.find(g => g.id === id); if (!g) return; const i = advice().find(i => i.for.includes(g)); addIndex(g.ns, openNow() ? g.key : i?.key || g.key); draw() },
-  threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Holds until the server restarts. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
+  threshold: () => ask("Which operations are slow?", `<label>Slower than, in ms<input name="ms" inputmode="numeric" value="${D.limit}" autocomplete="off"></label><p class="help">Kept through restarts, unless the server is started with <code>--slowms</code>. A lower limit fills the list faster.</p>`, "Save", async f => { if (!/^\d{1,7}$/.test(f.get("ms"))) throw Error("Give a whole number of milliseconds."); await own("limit", { ms: +f.get("ms") }); await again(); say("Limit saved.") }),
   qtab: a => { Q.tab = a; writeAddress(); draw(); $("#qtabs [aria-selected=true]")?.focus({ preventScroll: true }) },
   qkind: a => { Q.kind = a; $$("[data-act=qkind]").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === a)); refresh() },
   qplace: a => { Q.place = a; refresh() },

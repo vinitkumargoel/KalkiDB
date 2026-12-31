@@ -25,23 +25,25 @@ const METRICS = { Operations: ["ops", "kinds", "docs", "failed"], Speed: ["time"
 const MINUTE = 60000;
 
 // ---- the past, and the part of it that is shown ----
-/** Both that the server keeps: an hour in short steps, and a day in long ones. */
-async function pollKept(which = ["hour", "day"]) {
+/** All that the server keeps: an hour in short steps, a day in longer ones, and a month in quarters of an hour. */
+async function pollKept(which = ["hour", "day", "month"]) {
   await Promise.all(which.map(async k => {
-    const r = await own("past", { day: k === "day" }), all = points(r.v), now = Date.now(), of = all.map((v, i) => ({ t: now - (all.length - 1 - i) * r.step * 1000, v }));
-    if (k === "day") D.past.day = D.past.day6 = of; else D.past.hour = D.past.hour15 = of;
+    const of = pastOf(await own("past", tierOf(k)));
+    if (k === "month") D.past.month = D.past.week = of; else if (k === "day") D.past.day = D.past.day6 = of; else D.past.hour = D.past.hour15 = of;
   }));
 }
 /** The points of the same length of time before this one, or none if the server did not keep all of it. */
 function beforeOf(start, end) {
-  const from = 2 * start - end, all = [D.past.hour, D.past.day].find(a => a?.[0]?.t <= from + 5000);
+  const from = 2 * start - end, all = [D.past.hour, D.past.day, D.past.month].find(a => a?.[0]?.t <= from + 5000);
   return all ? all.filter(p => p.t >= from && p.t < start) : [];
 }
-/** All that is kept, for the strip with the day. */
-const keptOf = () => { const day = D.past.day || [], hour = D.past.hour || []; return day.length > 60 ? [...day, ...hour.filter(p => p.t > day.at(-1).t)] : hour };
+/** A long time, with what came after it in shorter steps. */
+const joinTimes = (long, short) => long.length && !(long[0].t > short[0]?.t - 60000) ? [...long, ...short.filter(p => p.t > long.at(-1).t)] : short;
+/** All that the strip shows: the last day, or the month when a week or more was chosen. */
+const keptOf = () => { const day = joinTimes(D.past.day || [], D.past.hour || []); return FAR.test(S.range) ? joinTimes(D.past.month || [], day) : day };
 const windowText = () => {
   const { start, end, step } = frameOf(CHARTS.ops), days = new Date(start).toDateString() !== new Date(end).toDateString(), exact = end - start < 10 * MINUTE, at = t => `${days ? new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) + ", " : ""}${clock(t, exact ? "live" : "")}`;
-  return `<b>${at(start)} – ${at(end)}</b> <span>${step === 1 ? "5-second averages, updated every second" : step === 5 ? "every 5 s" : "every minute"}</span>`;
+  return `<b>${at(start)} – ${at(end)}</b> <span>${step === 1 ? "5-second averages, updated every second" : step === 5 ? "every 5 s" : step === 60 ? "every minute" : "every 15 minutes"}</span>`;
 };
 function zoomTo(from, to, final = true) {
   const all = keptOf(), first = all[0]?.t, last = all.at(-1)?.t;
@@ -67,7 +69,7 @@ function troubles() {
   const all = [...some].filter(([, s]) => s.length > 2).map(([k, s]) => { const m = f => meanOf(f, s), n = m(v => reads(v) + writes(v) + v[5]), failed = m(v => v[17]), docs = m(v => v[14]), looked = m(v => v[15]); return { t: k * long, cpu: m(processor), failed: failed > .2 && n ? 100 * failed / n : 0, seen: looked > 1000 ? looked / Math.max(docs, 1) : 0, conns: m(v => v[CONNS]) } });
   /** The worst of these minutes, if it was over a limit. */
   const worst = (what, limit) => { const w = all.reduce((a, b) => !a || b[what] > a[what] ? b : a, null); return w && w[what] > limit ? w : null };
-  const add = (k, w, name, text) => o.push([k, name, `${text} ${!S.zoom && end - start > 8 * long ? btn("showtime", "Show this time", "link", `${w.t - 3 * long}:${w.t + 4 * long}`) : ""}`]), at = w => `around ${clock(w.t, "")}`;
+  const add = (k, w, name, text) => o.push([k, name, `${text} ${!S.zoom && end - start > 8 * long ? btn("showtime", "Show this time", "link", `${w.t - 3 * long}:${w.t + 4 * long}`) : ""}`]), at = w => `around ${chartTime(w.t, "")}`;
   let w;
   if (w = worst("failed", 5)) add("failed", w, "Many", `<b>${num(w.failed)}% of commands failed ${at(w)}.</b> The log on the page <a href="#server">Server</a> may say why.`);
   if (w = worst("cpu", 85)) add("cpu", w, "High", `<b>The processor was ${num(w.cpu)}% busy ${at(w)}.</b> The page <a href="#slow-queries">Slow queries</a> shows what takes long.`);
@@ -103,11 +105,13 @@ function strip(svg) {
   const W = svg.clientWidth, H = svg.clientHeight, B = H - 20;
   if (!W) return;
   const first = all[0].t, last = all.at(-1).t, { f } = VITALS[S.vital], { all: some } = thin([f], all, W / 3), most = Math.max(...some.map(p => p.y[0] ?? 0), 1e-9), x = t => W * (t - first) / (last - first), { start, end } = frameOf(CHARTS.ops), a = Math.max(0, x(start)), b = Math.max(a + 3, Math.min(W, x(end)));
-  const area = pieces(some.map(p => p.y[0]), (v, i) => `${x(some[i].t).toFixed(1)} ${(B - (B - 6) * v / most).toFixed(1)}`).map(p => areaOf(p, B)).join(""), times = moments(first, last, W / 90), out = b - a < 28 ? 5 : 0; // the handles of a short time are beside it, so that it can be moved
+  // where the server did not run for a while, the line has a gap
+  const apart = some.map((p, i) => p.t - (some[i - 1]?.t ?? p.t)), usual = [...apart].sort((a, b) => a - b)[apart.length >> 1];
+  const area = pieces(some.map((p, i) => apart[i] > 6 * usual ? null : p.y[0]), (v, i) => `${x(some[i].t).toFixed(1)} ${(B - (B - 6) * v / most).toFixed(1)}`).map(p => areaOf(p, B)).join(""), times = moments(first, last, W / 90), out = b - a < 28 ? 5 : 0; // the handles of a short time are beside it, so that it can be moved
   svg.innerHTML = `<clipPath id="chosen"><rect x="${a}" width="${b - a}" height="${B}"/></clipPath><path d="${area}" fill="var(--muted)" fill-opacity=".22"/><path d="${area}" fill="var(--c0)" fill-opacity=".45" clip-path="url(#chosen)"/><path d="M0 ${B + .5}H${W}" stroke="var(--edge)"/>`
-    + times.all.map(t => { const px = x(t); return px < 20 || px > W - 20 ? "" : `<text x="${px.toFixed(1)}" y="${H - 3}" text-anchor="middle">${clock(t, times.fine ? "live" : "")}</text>` }).join("")
+    + times.all.map(t => { const px = x(t); return px < 20 || px > W - 20 ? "" : `<text x="${px.toFixed(1)}" y="${H - 3}" text-anchor="middle">${axisTime(t, times)}</text>` }).join("")
     + `<rect class="chosen" x="${a}" y=".5" width="${b - a}" height="${B}" rx="3" fill="var(--c0)" fill-opacity=".08" stroke="var(--c0)"/>` + [a - out, b + out].map(p => `<rect class="grip" x="${Math.max(0, Math.min(W - 7, p - 3.5))}" y="${B / 2 - 9}" width="7" height="18" rx="3.5" fill="var(--card)" stroke="var(--c0)"/>`).join("");
-  put("kept", last - first > 23.5 * 36e5 ? "Last 24 hours" : `Since ${clock(first, "")}`);
+  put("kept", last - first > 25 * 36e5 ? `Last ${num(Math.ceil((last - first) / 864e5))} days` : last - first > 23.5 * 36e5 ? "Last 24 hours" : `Since ${chartTime(first, "")}`);
   svg.plot = { first, last, x, a, b, out, W, start, end, time: px => first + (last - first) * px / W };
 }
 /** Moves and changes the chosen time with the keyboard. */
@@ -195,12 +199,12 @@ const grow = k => signBtn("grow", "enlarge", "Enlarge", k, "ghost small");
 const chartCard = k => `<section class="plot"><div class="m-over"><h3>${CHARTS[k].title}${S.vital === k ? ' <span class="tag">Shown above</span>' : ""}</h3>${grow(k)}</div>${drawing(k, undefined, true)}</section>`;
 const STRIP = '<div class="m-day"><div class="m-over"><span id="kept"></span><span class="m-mouse">Drag here or on a chart to choose a time</span><span class="m-touch">Drag here to choose a time</span></div><div id="strip"><svg role="application" tabindex="0" aria-label="The time that is shown. The arrow keys left and right move it, up and down change its length."></svg></div></div>';
 /** What the time that is shown can be compared to, in words. */
-const beforeName = () => S.zoom ? "the time before" : { live: "the 2 minutes before", hour15: "the 15 minutes before", hour: "the hour before", day6: "the 6 hours before", day: "the day before" }[S.range];
+const beforeName = () => S.zoom ? "the time before" : { live: "the 2 minutes before", hour15: "the 15 minutes before", hour: "the hour before", day6: "the 6 hours before", day: "the day before", week: "the week before", month: "the 30 days before" }[S.range];
 const against = () => comparable() ? `Arrows above: change from ${beforeName()}` : "";
 const comparable = () => { const { start, end } = frameOf(CHARTS.ops); return beforeOf(start, end).length > 2 };
 function metricsPage() {
   const k = S.vital, live = S.range === "live" && !S.zoom, c = CHARTS[k], ills = troubles();
-  return `<div class="metrics">${TOLD}${head("Metrics", "Activity and use of resources. The history goes back 24 hours and is lost on a restart.", btn("savemetrics", sign("download") + "Download CSV"))}
+  return `<div class="metrics">${TOLD}${head("Metrics", "Activity and use of resources. The history goes back 30 days, and is kept through restarts.", btn("savemetrics", sign("download") + "Download CSV"))}
 <div class="controls"><div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([r, all]) => `<button type="button" aria-label="${all[0]}" data-act="span" data-arg="${r}" aria-pressed="${!S.zoom && S.range === r}">${r === "live" ? '<i class="dot"></i>' : ""}${rangeName(all)}</button>`).join("")}</div>
 <button type="button" data-act="hold" ${live ? "" : "hidden"}>${S.paused ? "Resume" : "Pause"}</button><button type="button" id="unzoom" data-act="unzoom" ${S.zoom ? "" : "hidden"}>${sign("close")}Back to ${RANGES[S.range][0].toLowerCase()}</button>
 <span id="window" class="m-window">${windowText()}</span><label class="switch compare" ${comparable() ? "" : 'title="The server has not kept what was before this"'}><span>Compare<span> with ${beforeName()}</span></span><input type="checkbox" role="switch" data-change="compare" ${S.compare ? "checked" : ""} ${comparable() ? "" : "disabled"}></label></div>
@@ -236,7 +240,7 @@ const saveAs = (blob, name) => { const a = document.createElement("a"); a.href =
 function growChart(k) {
   const c = CHARTS[k], { all } = thin(c.lines, frameOf(c).seen, 120), exact = frameOf(c).seconds;
   dlg.className = "large";
-  dlg.innerHTML = `${TOLD}<div class="m-over"><div><h2>${c.title}</h2><p class="help">${helpOf(c)} <span class="m-window">${windowText()}</span></p></div>${signBtn("cancel", "close", "Close", "", "ghost")}</div>${drawing(k, undefined, true, '<div class="stats"></div>')}<details><summary>All values</summary>${table(["Time", ...c.names.map(n => ">" + n)], [...all].reverse().map(p => `<tr><td>${clock(p.t, exact ? "live" : "")}</td>${p.y.map(y => `<td class="n">${y === null ? "–" : c.fmt(y)}</td>`).join("")}</tr>`))}</details>`;
+  dlg.innerHTML = `${TOLD}<div class="m-over"><div><h2>${c.title}</h2><p class="help">${helpOf(c)} <span class="m-window">${windowText()}</span></p></div>${signBtn("cancel", "close", "Close", "", "ghost")}</div>${drawing(k, undefined, true, '<div class="stats"></div>')}<details><summary>All values</summary>${table(["Time", ...c.names.map(n => ">" + n)], [...all].reverse().map(p => `<tr><td>${chartTime(p.t, exact ? "live" : "")}</td>${p.y.map(y => `<td class="n">${y === null ? "–" : c.fmt(y)}</td>`).join("")}</tr>`))}</details>`;
   dlg.showModal(); finish(dlg);
 }
 V.metrics = METRICS_PAGE;

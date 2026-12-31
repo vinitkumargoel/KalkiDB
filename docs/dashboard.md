@@ -17,7 +17,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
 | Replication | the members of a replica set, how far behind they are, and how many may fail |
-| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), and the commands for one |
+| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the backup](backups.md), and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
@@ -30,7 +30,7 @@ the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the m
 
 ## Metrics
 
-- **Choose a time:** live, the last 15 minutes, hour, 6 hours or day. Or drag over any chart, or on the strip with the last day: all charts then show that
+- **Choose a time:** live, the last 15 minutes, hour, 6 hours, day, 7 days or 30 days. Or drag over any chart, or on the strip with the last day (the last month, when a week or more is chosen): all charts then show that
   time. `Esc` or a double click goes back. On the strip, the arrow keys move the time and change its length.
 - **Compare** draws the same length of time before as a dotted line. The arrows in the numbers on top compare the averages of the two.
 - **Point at a chart** to read it, and the same moment in all others. With the keyboard, the arrow keys do that. A name in a legend shows its line alone,
@@ -38,8 +38,18 @@ the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the m
 - **Short spikes stay visible.** In a long time each point is the mean of several, and a pale band goes from the lowest to the highest of them.
 - **A warning** appears when, in the worst minutes of the time that is shown, over 5% of the commands failed, the processor was over 85% busy, queries looked at over
   100 documents for each result, or over 80% of the connections were taken; and when the disk is over 90% full.
-- The last hour is kept in steps of 5 seconds, and the day in steps of a minute, in memory only: a restart begins anew. "Download CSV" gives the numbers of the
+- The last hour is kept in steps of 5 seconds, the day in steps of a minute and 30 days in steps of 15 minutes. They are kept through restarts, in the
+  file `dashboard-metrics` in the data folder (under 1 MB), and a time in which the server did not run stays a gap. "Download CSV" gives the numbers of the
   time that is shown.
+
+## What is kept through a restart
+
+What you change on the tab Settings of the page Server, and the limit of the page Slow queries, is saved in the file `dashboard-settings.bson` in the data
+folder, and set again when the server starts. "Reset" beside a setting forgets it and brings back what the server started with.
+
+- **The command line wins.** `--setParameter` and `--slowms` hold over what the dashboard saved; the tab says so beside the setting.
+- **Only the dashboard's changes are saved.** `setParameter` from a program lasts until a restart, as with MongoDB.
+- **Each server has its own.** In a replica set the members don't share them, and a [backup](backups.md) doesn't hold them or the metrics.
 
 ## Signing in
 
