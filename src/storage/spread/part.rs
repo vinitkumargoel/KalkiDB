@@ -32,7 +32,7 @@ const MARK: u32 = 0x4452_4853;
 /// Bytes of each part that are read in one go, if so much is wanted.
 const RUN: u64 = 256 << 10;
 /// Whoever reads waits so long for a drive before it asks the others.
-const SOON: Duration = Duration::from_secs(2);
+const SOON: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2000 });
 
 pub(super) fn name(vol: u64, part: usize) -> String {
     format!("{vol:016x}-{part:02}.part")
@@ -129,6 +129,8 @@ pub(super) struct Inner {
     pub(super) sealed: Option<u64>,
     /// A drive that is away may have what is not known here.
     pub(super) doubt: bool,
+    /// Of a volume that was not ended, what its opening has found: how many parts there are, and the frames that fewer of them have, by where they begin.
+    pub(super) had: Option<(usize, BTreeMap<u32, usize>)>,
 }
 impl Inner {
     /// The place of a frame, and how long it is.
@@ -238,6 +240,16 @@ impl Spread {
     pub(in crate::storage) fn is_in_place(&self) -> bool {
         let i = self.see();
         self.all.fits(i.parts.len(), self.code.p) && !i.parts.iter().flatten().any(|h| self.all.leaves(h.drive.id))
+    }
+    /// How many drives could fail and the frame with this place could still be read, as it was found when this was opened. A copy that was being written when the server
+    /// stopped may have less of that than what it was made from. And how much there is of it at best.
+    pub(in crate::storage) fn margin(&self, off: u32) -> (usize, usize) {
+        let i = self.see();
+        let count = match &i.had {
+            Some((all, fewer)) => i.frames.partition_point(|f| f.at <= off).checked_sub(1).and_then(|n| fewer.get(&i.frames[n].at)).copied().unwrap_or(*all),
+            None => i.whole(),
+        };
+        (count.saturating_sub(self.code.d), self.code.p)
     }
     pub(in crate::storage) fn doom(&self) {
         self.doomed.store(true, Release);
@@ -544,6 +556,7 @@ impl Spread {
                     Ok(b) => match self.intact(p, f, &b, 0) {
                         Some((head, s)) => met.entry(head.try_).or_default().push((p, s.to_vec())),
                         None if h.whole => {
+                            super::note(|| format!("read {:x} part {p} bad at {} n {n} got {}", self.id, f.phys, b.len()));
                             h.drive.misread(&io::Error::new(ErrorKind::InvalidData, "what it gives is not what was written"));
                             self.lacks(p, &h.file);
                         }

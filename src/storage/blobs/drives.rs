@@ -2,7 +2,7 @@
 use super::volume::Volume;
 use super::{Blobs, Known};
 use crate::base::sys;
-use crate::storage::spread::{Drives, Local, Shown};
+use crate::storage::spread::{Drives, Shown};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -21,13 +21,22 @@ impl Blobs {
     /// Spreads files over these drives from now on, of which `spare` may fail (None: as many as usual), and brings those there that are
     /// elsewhere. No drives: the other way round.
     pub fn spread_over(&self, places: &[String], spare: Option<usize>) -> io::Result<()> {
-        let now = Drives::arrange(self.drives(), &self.dir, Arc::new(Local), places, spare)?;
+        let now = Drives::arrange(self.drives(), &self.dir, self.places.clone(), places, spare)?;
         *self.drives.write().unwrap_or_else(|e| e.into_inner()) = now;
         self.tend_drives().map(|_| ())
     }
+    #[cfg(test)]
+    pub(in crate::storage) fn told(&self) -> String {
+        let mine: Vec<String> = self.known(|k| k.volumes.values().map(|v| format!("{:x}{}{}", v.id, if v.unsure.load(Acquire) { " unsure" } else { "" }, if v.doubt { " doubt" } else { "" })).collect());
+        format!("{}\nvolumes {}", self.drives().map_or(String::new(), |d| d.told()), mine.join(", "))
+    }
     /// None: files are not spread.
     pub fn shown_drives(&self) -> Option<Shown> {
-        self.drives().map(|d| d.shown())
+        let mut s = self.drives()?.shown();
+        if s.on {
+            s.moving += self.known(|k| k.volumes.values().filter(|v| v.file.spread().is_none()).count()) as u64;
+        }
+        Some(s)
     }
     /// Puts an empty place where this drive was, and makes there what it had.
     pub fn replace_drive(&self, id: u64, place: &str) -> io::Result<()> {
@@ -51,8 +60,8 @@ impl Blobs {
     pub fn tend_drives(&self) -> io::Result<bool> {
         let Some(d) = self.drives() else { return Ok(false) };
         self.welcome(d.tend()?)?;
-        // a volume that has missed something ends, so that it can be healed, and the next one is on all drives
-        let ends = |v: &Arc<Volume>| v.file.spread().is_some_and(|s| s.wants_end());
+        // a volume that has missed something ends, so that it can be healed, and the next one is on all drives. So does one from before there were drives
+        let ends = |v: &Arc<Volume>| v.file.spread().map_or(d.is_on(), |s| s.wants_end());
         if self.known(|k| k.last().is_some_and(&ends)) {
             let mut t = self.tail.lock().unwrap();
             self.look(&mut t)?;

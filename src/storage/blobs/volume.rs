@@ -163,7 +163,8 @@ impl Volume {
     /// say that all is well.
     pub(super) fn sync(&self) -> io::Result<()> {
         let mut failed = self.failed.lock().unwrap();
-        if *failed {
+        // (one on several drives knows itself which of them could not do it, and never asks those again)
+        if *failed && self.file.spread().is_none() {
             return Err(super::clean::unsafe_volume());
         }
         let r = self.file.sync_data();

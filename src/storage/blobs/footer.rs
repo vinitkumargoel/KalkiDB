@@ -192,6 +192,9 @@ impl Blobs {
     }
     /// The same for one volume, if it is not the newest: that one may still be added to.
     pub(super) fn write_list_of(&self, v: &Volume) -> io::Result<()> {
+        if v.file.spread().is_some() && !v.full() && v.synced() < v.end() && v.file.may_end()? && v.file.sync_all().is_ok() {
+            v.synced.store(v.end(), Release);
+        }
         // a backup in this file system has the same file under a second name, and must stay as it is
         // (and one that could not be flushed to its end can't be trusted to be on disk)
         if v.full() || v.unsure.load(Acquire) || v.synced() < v.end() || !v.file.may_end()? {

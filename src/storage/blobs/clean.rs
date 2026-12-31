@@ -242,12 +242,14 @@ impl Blobs {
             (k.blobs.keys().copied().collect::<Vec<Id>>(), late)
         });
         let old: Vec<Id> = all.into_iter().filter(|id| second_of(id) < second && !late.contains(id) && !needed(id)).collect();
+        crate::storage::spread::note(|| format!("keep drops {old:x?}"));
         Kept { dropped: self.forget(&old, |k, id| !k.open.contains(id)) }
     }
     /// Deletes the files of volumes that have been taken out. One that can't be deleted now comes back as a dead one.
     pub(super) fn delete(&self, dead: Vec<Arc<Volume>>) -> io::Result<()> {
         let mut r = Ok(());
         for v in dead {
+            crate::storage::spread::note(|| format!("delete {:x}", v.id));
             // (while somebody copies the data directory, nothing in it goes)
             let gone = if gate::shut() { Err(None) } else { v.file.remove(&v.path).map_err(Some) };
             match gone {
@@ -474,6 +476,7 @@ impl Blobs {
                     b.spots = spots.into();
                 }
             }
+            crate::storage::spread::note(|| format!("moved safe {safe} {:x?}", moved.iter().map(|m| (m.id, m.from, m.to)).collect::<Vec<_>>()));
             (k.take_dead(volumes_of(&moved.iter().flat_map(|m| [m.from, m.to]).collect::<Vec<_>>())), safe)
         });
         self.delete(dead)?;

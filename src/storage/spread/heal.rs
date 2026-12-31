@@ -102,6 +102,7 @@ impl Spread {
             let everything = 0..self.code.d + self.code.p;
             let Some((try_, shards)) = self.gather(&parts, &f, &everything)? else {
                 // (none of its shards is right any more: the volume says so from now on)
+                super::note(|| format!("heal {:x} finds dead {}", self.id, f.at));
                 self.change().dead.insert(f.at);
                 continue;
             };
@@ -176,6 +177,7 @@ impl Spread {
             }
             made += 1;
         }
+        super::note(|| format!("healed {vol:x} {:?}", new.iter().map(|n| n.part).collect::<Vec<_>>()));
         Ok(made)
     }
     /// Reads all shards of the frames between two places, also those that nobody reads while all is well.
@@ -186,6 +188,9 @@ impl Spread {
             let last = i.frames.partition_point(|f| (f.at as u64) < to);
             ((first..last).map(|k| i.frame(k)).filter(|f| !f.dead).collect::<Vec<_>>(), i.parts.clone())
         };
+        if from == 0 {
+            self.check_ends(&parts);
+        }
         // in runs, as many small ones lie beside each other
         for run in frames.chunk_by(|a, b| b.phys / RUN_OF == a.phys / RUN_OF) {
             let (first, last) = (run[0].phys as u64, run[run.len() - 1]);
@@ -196,12 +201,36 @@ impl Spread {
                 let b = r.get();
                 let right = b.as_ref().is_ok_and(|b| run.iter().zip(&mut tries).all(|(f, t)| self.intact(p, f, b, (f.phys as u64 - first) as usize).is_some_and(|(x, _)| *t.get_or_insert(x.try_) == x.try_)));
                 if !right {
-                    h.drive.misread(&b.err().unwrap_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "what it gives is not what was written")));
+                    super::note(|| format!("check {:x} part {p} bad", self.id));
+                    h.drive.misread(&b.err().unwrap_or_else(wrong));
                     self.lacks(p, &h.file);
                 }
             }
         }
     }
+}
+impl Spread {
+    /// The first bytes of each part and its index, which only a start reads otherwise.
+    fn check_ends(&self, parts: &[Option<Held>]) {
+        let Some(sum) = self.see().sealed else { return };
+        for (p, h) in parts.iter().enumerate().filter_map(|(p, h)| Some((p, h.as_ref().filter(|h| h.whole && h.drive.reads())?))) {
+            let (f, vol) = (h.file.clone(), self.id);
+            let right = h.drive.ask(move |_| {
+                let Some(x) = super::open::tail(&*f, vol)?.0.filter(|x| x.sum == sum) else { return Ok(false) };
+                let front = Front::read(&f.read(0, FRONT)?).is_some_and(|x| x.vol == vol && x.part == p);
+                Ok(front && x.frames(vol, &f.read(x.at, x.size())?).is_some())
+            });
+            let r = right.get();
+            if !matches!(r, Ok(true)) {
+                super::note(|| format!("check ends {:x} part {p} bad", self.id));
+                h.drive.misread(&r.err().unwrap_or_else(wrong));
+                self.lacks(p, &h.file);
+            }
+        }
+    }
+}
+fn wrong() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "what it gives is not what was written")
 }
 /// Shards whose places are within one of these are read together.
 const RUN_OF: u32 = 1 << 20;

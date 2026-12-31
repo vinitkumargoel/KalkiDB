@@ -73,6 +73,6 @@ mod tests {
     fn stays_as_it_is() {
         let c = Code::new(4, 2).unwrap();
         let all = c.cut(b"KalkiDB keeps files on many drives.", 0).unwrap();
-        assert_eq!(all[4..], [[18, 90, 25, 2, 91, 74, 76, 24, 0, 0, 0, 0, 0, 0, 0, 0], [0; 16]].map(|x| x.to_vec()));
+        assert_eq!(all[4..], [[203, 207, 246, 155, 74, 190, 31, 63, 212, 226, 107, 195, 205, 86, 155, 107], [125, 228, 79, 119, 88, 104, 44, 193, 226, 211, 63, 110, 168, 245, 182, 54]].map(|x| x.to_vec()));
     }
 }

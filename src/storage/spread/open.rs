@@ -117,8 +117,9 @@ impl Spread {
         let code = Code::new(d, p)?;
         let mut inner = Inner { parts: vec![None; d + p], ..Inner::default() };
         if !Self::by_index(vol, &found, &mut inner) {
-            Self::by_shards(vol, &code, &found, all.incomplete(), &mut inner);
+            Self::by_shards(vol, &code, &found, (all.incomplete(), all.quiet), &mut inner);
         }
+        super::note(|| format!("open {vol:x} parts {:?} whole {:?} frames {} dead {:?} len {} doubt {} sealed {}", found.iter().map(|f| f.0.front.part).collect::<Vec<_>>(), inner.parts.iter().map(|p| p.is_some()).collect::<Vec<_>>(), inner.frames.len(), inner.dead, inner.len, inner.doubt, inner.sealed.is_some()));
         for (f, _) in found {
             let whole = inner.parts[f.front.part].is_some();
             inner.parts[f.front.part] = Some(Held { whole, ..f.held });
@@ -140,12 +141,18 @@ impl Spread {
         false
     }
     /// The same by going through all parts at once.
-    fn by_shards(vol: u64, code: &Code, found: &[(Found, u64)], incomplete: bool, inner: &mut Inner) {
+    fn by_shards(vol: u64, code: &Code, found: &[(Found, u64)], (incomplete, quiet): (bool, bool), inner: &mut Inner) {
         let asked: Vec<_> = found
             .iter()
             .map(|(f, len)| {
                 let (file, part, len) = (f.held.file.clone(), f.front.part, *len);
-                f.held.drive.ask(move |_| Ok(walk(&*file, vol, part, len)))
+                f.held.drive.ask(move |_| {
+                    // (the server may have ended before it was on disk, and what is seen here counts from now on)
+                    if !quiet {
+                        file.sync()?;
+                    }
+                    Ok(walk(&*file, vol, part, len))
+                })
             })
             .collect();
         let walked: Vec<(usize, Walked)> = asked.into_iter().zip(found).filter_map(|(r, (f, _))| Some((f.front.part, r.get().ok()?))).collect();
@@ -163,6 +170,7 @@ impl Spread {
         }
         let mut have: BTreeSet<usize> = walked.iter().filter(|w| w.1.1).map(|w| w.0).collect();
         inner.phys = FRONT as u64;
+        let mut fewer = BTreeMap::new();
         for (phys, tries) in all {
             let (head, parts) = tries.into_values().max_by_key(|t| t.1.len()).unwrap();
             if head.n as usize != code.shard(head.len as usize) {
@@ -188,10 +196,14 @@ impl Spread {
             } else {
                 inner.dead.insert(head.at);
             }
+            if parts.len() < walked.len() {
+                fewer.insert(head.at, parts.len());
+            }
             inner.frames.push(Frame { at: head.at, phys });
             (inner.len, inner.phys) = (head.at as u64 + head.len as u64, phys as u64 + HEAD as u64 + head.n as u64);
         }
         inner.doubt |= unseen >= code.d;
+        inner.had = Some((walked.len(), fewer));
         for (f, _) in found.iter().filter(|f| have.contains(&f.0.front.part)) {
             inner.parts[f.front.part] = Some(f.held.clone());
         }

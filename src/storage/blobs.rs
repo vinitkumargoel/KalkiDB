@@ -38,7 +38,7 @@ pub use sound::{FRONT, renamed, sound};
 pub use write::Writer;
 
 use crate::base::lock::Mutex;
-use crate::storage::spread::{Body, Drives};
+use crate::storage::spread::{Body, Drives, Places};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io;
@@ -173,6 +173,8 @@ pub struct Blobs {
     checks: check::Checks,
     /// New volumes go to these drives, if there are some.
     drives: RwLock<Option<Arc<Drives>>>,
+    /// What makes a drive of its name.
+    places: Arc<dyn Places>,
 }
 /// The file of a volume in a data directory.
 pub fn volume_file(data: &Path, id: u64) -> PathBuf {

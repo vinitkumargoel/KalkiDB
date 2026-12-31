@@ -32,12 +32,20 @@ mod sim;
 mod tests;
 
 pub use drive::How;
-pub use place::{Local, Place};
+pub use place::{Local, Place, Places};
 pub use pool::{Drives, Shown, State};
 pub(in crate::storage) use body::Body;
 pub(in crate::storage) use part::Spread;
 
 mod body;
+
+#[cfg(test)]
+thread_local!(pub(in crate::storage) static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) });
+/// TRACE
+pub(in crate::storage) fn note(_s: impl FnOnce() -> String) {
+    #[cfg(test)]
+    NOTES.with(|n| n.borrow_mut().push(_s()));
+}
 
 /// Does this directory of volumes name drives?
 #[cfg(feature = "embed")]

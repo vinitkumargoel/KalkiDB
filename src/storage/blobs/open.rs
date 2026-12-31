@@ -10,7 +10,7 @@ use super::volume::{HEADER, Head, Volume, id_of, name};
 use super::walk::Found;
 use super::{Blob, Blobs, DIR, Id, Known, Spot, shared};
 use crate::base::lock::Mutex;
-use crate::storage::spread::{Body, Drives, Local, Spread};
+use crate::storage::spread::{Body, Drives, Local, Places, Spread};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -35,19 +35,38 @@ struct Gather {
     blobs: HashMap<Id, Blob>,
     /// Blobs of more than one piece, which may be in several volumes.
     parts: HashMap<Id, Parts>,
+    /// The volumes on several drives.
+    spread: HashMap<u64, Arc<Spread>>,
 }
 impl Gather {
+    /// Of a piece that is there twice the later one counts: it was written when the volume of the first was cleaned. But if the server was stopped in the middle of that, it may be
+    /// on fewer drives than the first, which is still what it was.
+    fn is_better(&self, new: &Spot, old: &Spot) -> bool {
+        let margin = |s: &Spot| self.spread.get(&{ s.vol }).map(|v| v.margin(s.off));
+        match (margin(new), margin(old)) {
+            (Some(n), Some(o)) => n.0 >= o.0,
+            (Some((n, most)), None) => n == most,
+            _ => true,
+        }
+    }
     /// Has a piece with this number been met already?
     fn has(&self, h: &Head) -> bool {
         if h.n == 0 && h.last { self.blobs.contains_key(&h.id) } else { self.parts.get(&h.id).is_some_and(|p| p.met.contains_key(&h.n)) }
     }
     fn add(&mut self, e: Entry) {
         if e.n == 0 && e.last {
+            if self.blobs.get(&e.id).is_some_and(|b| b.spots.first().is_some_and(|s| !self.is_better(&e.spot, s))) {
+                return;
+            }
             self.blobs.insert(e.id, Blob { len: e.spot.len as u64, spots: vec![e.spot].into() });
             return;
         }
+        let old = self.parts.get(&e.id).and_then(|p| p.met.get(&e.n));
+        let better = old.is_none_or(|s| self.is_better(&e.spot, s));
         let b = self.parts.entry(e.id).or_default();
-        b.met.insert(e.n, e.spot);
+        if better {
+            b.met.insert(e.n, e.spot);
+        }
         if e.last {
             b.count = Some(e.n + 1);
         }
@@ -91,6 +110,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
             return Ok(());
         }
     }
+    crate::storage::spread::note(|| format!("take in {:x} len {len} list {} newest {newest}", v.id, list.is_some()));
     let upto = list.as_ref().map_or(len, |l| l.at);
     let (mut end, mut torn, mut holes, mut wrong, mut tail) = (HEADER, vec![], 0, 0, None);
     v.walk(HEADER, upto, newest, &mut |f| {
@@ -144,6 +164,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
             _ => holes += 1,
         }
     }
+    crate::storage::spread::note(|| format!("  took in {:x} upto {upto} end {end} torn {torn:?} holes {holes} wrong {wrong}", v.id));
     // (nor is that a piece that needs to stay)
     torn.retain(|&off| (off as u64) < end);
     if !torn.is_empty() || holes + wrong > 0 {
@@ -157,9 +178,13 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     }
     if list.is_none() {
         // The server may have ended before it had put everything on disk, but the system still had it. From here on it counts as stored.
-        v.file.sync_all()?;
+        // (Where too few drives have all of it, that comes once it is healed: write_list_of.)
         v.end.store(end, Release);
-        v.synced.store(end, Release);
+        match v.file.sync_all() {
+            Ok(()) => v.synced.store(end, Release),
+            Err(_) if v.file.spread().is_some() => {}
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
 }
@@ -173,12 +198,16 @@ impl Known {
 impl Blobs {
     /// Looks at the volumes in a data directory. Changes nothing, but that the newest one may get zeros at its end. There need not be any.
     pub fn open(data: &Path) -> io::Result<Arc<Blobs>> {
+        Blobs::open_on(data, Arc::new(Local))
+    }
+    /// The same with drives of another kind.
+    pub fn open_on(data: &Path, places: Arc<dyn Places>) -> io::Result<Arc<Blobs>> {
         let dir = data.join(DIR);
         let mut found = vec![];
         for p in paths(&dir)? {
             found.extend(Volume::open(&p)?);
         }
-        let drives = Drives::load(&dir, Arc::new(Local), false)?;
+        let drives = Drives::load(&dir, places.clone(), false)?;
         for s in drives.iter().map(|d| d.open_all()).collect::<io::Result<Vec<_>>>()?.into_iter().flatten() {
             found.extend(Volume::open_file(&dir.join(name(s.id())), Body::Many(s))?);
         }
@@ -192,7 +221,8 @@ impl Blobs {
         let found = all;
         // room for all at once: a table that grows is copied each time, and may end up with twice the room it needs
         let count = found.iter().filter_map(|f| f.2.as_ref()).map(|l| l.blobs as usize).sum();
-        let mut all = Gather { blobs: HashMap::with_capacity(count), parts: HashMap::new() };
+        let mut all = Gather { blobs: HashMap::with_capacity(count), parts: HashMap::new(), spread: HashMap::new() };
+        all.spread = found.iter().filter_map(|f| Some((f.0.id, f.0.file.spread()?.clone()))).collect();
         let (mut known, mut hurt) = (Known::default(), vec![]);
         // in the order in which they were written: where a piece is there twice, the newer place counts
         let newest = found.len().saturating_sub(1);
@@ -205,7 +235,7 @@ impl Blobs {
         known.needs.highest = drives.as_ref().map_or(0, |d| d.highest());
         known.bytes = known.blobs.values().map(|b| b.len).sum();
         let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&{ spot.vol })?.path.display().to_string()))));
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks, drives: RwLock::new(drives) }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks, drives: RwLock::new(drives), places }))
     }
     /// Takes in volumes that could not be read before, or not all of them: a drive has come back.
     pub(super) fn welcome(&self, new: Vec<Arc<Spread>>) -> io::Result<()> {
@@ -213,7 +243,7 @@ impl Blobs {
             let Some(mut v) = Volume::open_file(&self.dir.join(name(s.id())), Body::Many(s))? else { continue };
             let len = v.file.len()?;
             let list = v.find_list(len);
-            let (mut met, mut hurt) = (Gather { blobs: HashMap::new(), parts: HashMap::new() }, vec![]);
+            let (mut met, mut hurt) = (Gather { blobs: HashMap::new(), parts: HashMap::new(), spread: HashMap::new() }, vec![]);
             take_in(&mut v, len, list, false, &mut met, &mut hurt)?;
             let v = Arc::new(v);
             let there: Vec<Id> = self.known(|k| {

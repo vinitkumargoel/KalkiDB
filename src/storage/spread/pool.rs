@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 /// A second copy of a drive's card.
 const CARD2: &str = "kalkidb.drive.copy";
 /// So often each drive is asked whether it is still there.
-const PROBE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 5 });
+const PROBE: Duration = Duration::from_millis(if cfg!(test) { 2 } else if cfg!(debug_assertions) { 1000 } else { 5000 });
 /// How long a volume waits that could not be healed.
-const AGAIN: Duration = Duration::from_secs(if cfg!(debug_assertions) { 2 } else { 60 });
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 5 } else if cfg!(debug_assertions) { 2000 } else { 60_000 });
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -47,7 +47,7 @@ pub struct Drives {
     healed: AtomicU64,
     stops: AtomicBool,
     /// It was only opened to be read: nothing on the drives changes.
-    quiet: bool,
+    pub(super) quiet: bool,
 }
 /// A drive, for whoever asks how things are.
 #[derive(Clone, Debug)]
@@ -87,7 +87,8 @@ impl Shown {
     }
 }
 fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
-    let (fresh, id, set, starts, how) = (one.fresh, one.id, conf.set, conf.starts, d.how());
+    let (fresh, id, set, runs, how) = (one.fresh, one.id, conf.set, conf.runs.clone(), d.how());
+    let run = conf.run();
     d.ask(move |p| {
         let seen = |how, why: &str| Ok(Seen { how, why: why.into(), begun: false });
         let first = p.read(CARD)?;
@@ -96,7 +97,7 @@ fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
             None => p.read(CARD2)?.as_deref().and_then(Card::read),
         };
         let put = |c: &Card| [CARD, CARD2].iter().try_for_each(|n| p.write(n, &c.write()));
-        let mine = Card { set, id, starts };
+        let mine = Card { set, id, run };
         let Some(card) = card else {
             if !fresh || quiet {
                 return seen(How::Empty, "nothing there says that it is this drive. Most likely it is not mounted");
@@ -116,14 +117,14 @@ fn probe(d: &Arc<Drive>, one: &One, conf: &Conf, quiet: bool) -> Wait<Seen> {
         if quiet {
             return seen(How::Good, "");
         }
-        if card.starts > starts {
+        if !runs.contains(&card.run) && !fresh {
             return seen(How::Newer, "it was used since with another copy of the data directory");
         }
         // (whoever has it holds on to it. It is taken again when it is mounted anew)
         if how != How::Good && !p.take()? {
             return seen(How::Other, "another server uses it");
         }
-        if how != How::Good || card.starts != starts || first.is_none() {
+        if how != How::Good || card.run != run || first.is_none() {
             put(&mine)?;
         }
         Ok(Seen { how: How::Good, why: String::new(), begun: fresh })
@@ -152,11 +153,16 @@ impl Drives {
     pub(in crate::storage) fn load(dir: &Path, places: Arc<dyn Places>, quiet: bool) -> io::Result<Option<Arc<Drives>>> {
         let Some(mut conf) = Conf::load(dir)? else { return Ok(None) };
         if !quiet {
-            conf.starts += 1;
+            conf.new_run();
             conf.store(dir)?;
         }
         let all = Drives::new(dir, places, conf, quiet);
         all.look_at_all();
+        if !quiet && all.list().iter().all(|d| d.writes()) {
+            let mut c = lock(&all.conf);
+            c.runs = vec![c.run()];
+            c.store(dir)?;
+        }
         Ok(Some(all))
     }
     fn list(&self) -> Vec<Arc<Drive>> {
@@ -216,6 +222,7 @@ impl Drives {
         lock(&self.away).remove(&s.id);
     }
     pub(super) fn gone(&self, vol: u64) {
+        super::note(|| format!("gone {vol:x}"));
         lock(&self.gone).insert(vol);
         lock(&self.live).remove(&vol);
     }
@@ -304,7 +311,8 @@ impl Drives {
             return;
         }
         if seen.how == How::Good { d.is_good() } else { d.is(seen.how, seen.why.clone()) }
-        if self.quiet {
+        // (where a drive was replaced, the old one is not told of any more)
+        if self.quiet || seen.how == How::Other && self.leaves(d.id) {
             return;
         }
         if seen.how == How::Good {
@@ -395,7 +403,9 @@ impl Drives {
     /// The same while the server runs, after a drive has come back: takes in what is there now.
     fn go_through(self: &Arc<Self>) -> io::Result<Vec<Arc<Spread>>> {
         let mut new = vec![];
-        for (vol, parts) in self.parts() {
+        let parts = self.parts();
+        let all: HashSet<u64> = parts.keys().copied().collect();
+        for (vol, parts) in parts {
             if lock(&self.gone).contains(&vol) {
                 for (n, d) in parts {
                     drop(d.ask_if(d.writes(), move |p| p.remove(&name(vol, n))));
@@ -410,7 +420,10 @@ impl Drives {
                 Some(s) => parts.into_iter().for_each(|(n, d)| s.meet(n, &d)),
             }
         }
-        // (the parts of volumes that have gone altogether are not there any more)
+        if !self.incomplete() {
+            // (of volumes that are on none of the drives nothing will come back)
+            lock(&self.away).retain(|v, _| all.contains(v));
+        }
         Ok(new)
     }
     /// Every file is there. So volumes of which too few parts are left, though all drives are here, are nobody's: they were deleted while a drive was away.
@@ -445,8 +458,16 @@ impl Drives {
         c.store(&self.dir)?;
         for d in self.list().iter().filter(|d| go.contains(&d.id)) {
             say('I', "STORAGE", &format!("the drive {} is not needed for stored files any more", d.name));
-            // (so that it can be used as a new one)
-            drop(d.ask_if(d.writes(), |p| [CARD2, CARD].iter().try_for_each(|n| p.remove(n))));
+            // (so that it can be used as a new one, also elsewhere. Its card goes last: as long as it is there, it is known whose the rest is)
+            let all = d.ask_if(d.writes(), |p| {
+                for n in p.list()?.iter().filter(|n| part_of(n.strip_suffix(".new").unwrap_or(n)).is_some()) {
+                    p.remove(n)?;
+                }
+                p.sync()?;
+                [CARD2, CARD].iter().try_for_each(|n| p.remove(n))?;
+                p.sync()
+            });
+            _ = all.get();
         }
         self.all.write().unwrap_or_else(|e| e.into_inner()).retain(|d| !go.contains(&d.id));
         *lock(&self.conf) = c;
@@ -467,7 +488,7 @@ impl Drives {
     /// many may fail. An error says what is wrong with that; then nothing has changed.
     pub(in crate::storage) fn arrange(old: Option<Arc<Drives>>, dir: &Path, places: Arc<dyn Places>, names: &[String], spare: Option<usize>) -> io::Result<Option<Arc<Drives>>> {
         let bad = |m: String| Err(io::Error::new(io::ErrorKind::InvalidInput, m));
-        let Some(have) = old.as_ref().map(|o| lock(&o.conf).clone()).or_else(|| (!names.is_empty()).then(|| Conf { set: random(), starts: 1, ..Conf::default() })) else { return Ok(None) };
+        let Some(have) = old.as_ref().map(|o| lock(&o.conf).clone()).or_else(|| (!names.is_empty()).then(|| Conf { set: random(), runs: vec![random()], ..Conf::default() })) else { return Ok(None) };
         let mut c = have.clone();
         (c.on, c.spare) = (!names.is_empty(), if names.is_empty() { c.spare } else { spare.unwrap_or(usual_spare(names.len())) });
         if c.on && (names.len() < 2 || names.len() > MOST) {
@@ -498,7 +519,8 @@ impl Drives {
             let one = match (r.get(), at) {
                 (Ok((Some(card), _)), _) if card.set == have.set => match known(&|d| d.id == card.id) {
                     Some(d) => One { place: n.clone(), leaves: false, ..d },
-                    None => return bad(format!("{n} is a drive that has left. To use it as a new one, empty it first")),
+                    // (one that has left comes back. What may still be on it is looked at like what a crash has left)
+                    None => One { id: card.id, place: n.clone(), fresh: true, leaves: false },
                 },
                 (Ok((Some(_), _)), None) | (Ok((None, true)), None) => return bad(format!("{n} has stored files of another data directory. Nothing was changed there")),
                 // (what was at this place is away, or something else is there now: the drive says so)
@@ -570,14 +592,29 @@ impl Drives {
     pub(in crate::storage) fn trust(&self) -> io::Result<()> {
         let mut c = lock(&self.conf).clone();
         let asked: Vec<_> = self.list().into_iter().map(|d| d.ask(|p| Ok(p.read(CARD)?.as_deref().and_then(Card::read)))).collect();
-        let most = asked.into_iter().filter_map(|r| r.get().ok()?).filter(|x| x.set == c.set).map(|x| x.starts).max().unwrap_or(0);
-        c.starts = c.starts.max(most) + 1;
+        c.runs.extend(asked.into_iter().filter_map(|r| r.get().ok()?).filter(|x| x.set == c.set).map(|x| x.run));
+        c.new_run();
         c.store(&self.dir)?;
         self.renew(c);
         Ok(())
     }
 
     // ---- how it all is ----
+
+    /// All that is known, in a few lines.
+    #[cfg(test)]
+    pub(in crate::storage) fn told(&self) -> String {
+        let place = |id| self.list().iter().find(|d| d.id == id).map_or("?".into(), |d| d.name.clone());
+        let drives: Vec<String> = self.list().iter().map(|d| format!("{} {:?} {}{}", d.name, d.how(), d.st().why, if self.leaves(d.id) { " leaves" } else { "" })).collect();
+        let mut vols = self.volumes();
+        vols.sort_by_key(|v| v.id);
+        let one = |v: &Arc<Spread>| {
+            let i = v.see();
+            let parts: Vec<String> = i.parts.iter().map(|h| h.as_ref().map_or("-".into(), |h| format!("{}{}", place(h.drive.id), if h.whole { "" } else { "!" }))).collect();
+            format!("{:x} {}+{} on {} frames {} dead {} {}{}", v.id, v.code.d, v.code.p, parts.join(" "), i.frames.len(), i.dead.len(), if i.sealed.is_some() { "sealed" } else { "" }, if i.doubt { " doubt" } else { "" })
+        };
+        format!("{}\n{}\naway {:x?}", drives.join(", "), vols.iter().map(one).collect::<Vec<_>>().join("\n"), lock(&self.away))
+    }
 
     pub fn shown(&self) -> Shown {
         let (conf, vols) = (lock(&self.conf).clone(), self.volumes());

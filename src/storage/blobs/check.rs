@@ -91,7 +91,7 @@ impl Blobs {
             });
             // the system need not keep what nobody asked for
             // (its spare pieces too, if it has some, which nobody else reads while all is well)
-            v.file.spread().iter().for_each(|s| s.check(from, to));
+            v.file.spread().iter().for_each(|s| s.check(if from == HEADER { 0 } else { from }, if to < upto { to } else { u64::MAX }));
             v.file.drop_cache(from, to.saturating_sub(from));
             self.found_bad(&v, &bad);
             *at = if to < upto { (v.id, to) } else { (v.id + 1, HEADER) };
