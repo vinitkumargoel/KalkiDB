@@ -20,6 +20,7 @@ node tools/check_search.mjs   # after a build: exits with 1 if the guide's searc
 | `src/site.ts` | the headline, the one sentence that says what KalkiDB is, the links in the header, and whether the repository and the downloads are public |
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
 | `src/pages/ai-agents.astro`, `mongodb-compatibility.astro`, `s3-compatible-storage.astro`, `serverless.astro` | one page for each reason to choose KalkiDB. They say why, and the guide says how |
+| `src/agents/` | the parts of `/ai-agents`: the example exchange, the permissions one can try, and which programs connect. The list of tools is read from the server's source, and the build stops if `mcp-tools.md` misses one |
 | `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
 | `content/guide/<slug>.md` | a page of the guide, with `title`, `description` and `seo` (its `<title>`, at most 60 characters) on top. It becomes `/guide/<slug>`. Its group and place are in `src/guide/pages.ts`, and a page that is not in that list stops the build. See [Write for the guide](#write-for-the-guide) |
 | `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
