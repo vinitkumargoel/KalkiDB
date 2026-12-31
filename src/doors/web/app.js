@@ -61,20 +61,6 @@ async function pollPast() {
 }
 const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, { $match: { active: true, microsecs_running: { $gte: 1000000 } } }, { $sort: { microsecs_running: -1 } }, { $limit: 50 }], cursor: {} };
 const pollOps = async () => D.ops = await list("admin", RUNNING);
-/** Which collections took the most time since the last look. */
-async function pollTop() {
-  const t = (await look("admin", { top: 1 })).totals, now = performance.now(), before = D.top;
-  D.top = { t, now };
-  if (!before) return;
-  const secs = (now - before.now) / 1000, zero = { time: 0, count: 0 }, all = [];
-  for (const [name, x] of Object.entries(t)) {
-    if (name === "note" || /^(admin|config|local|kalkidb_files)\.|\.system\./.test(name)) continue; // the server's own: mostly this page asking
-    const was = before.t[name] || {}, d = (k, f) => Math.max(0, Number(x[k][f]) - Number((was[k] || zero)[f]));
-    if (d("total", "count")) all.push({ name, time: d("total", "time"), r: d("readLock", "count") / secs, w: d("writeLock", "count") / secs });
-  }
-  const sum = all.reduce((s, h) => s + h.time, 0) || 1;
-  D.hot = all.sort((a, b) => b.time - a.time).slice(0, 8).map(h => ({ ...h, share: 100 * h.time / sum }));
-}
 async function pollConns() {
   D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
     { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
