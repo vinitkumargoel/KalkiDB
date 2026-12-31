@@ -15,9 +15,9 @@ macro_rules! eprintln {
 mod base;
 mod types;
 mod regexes;
-mod search;
 mod scripts;
 mod language;
+mod search;
 mod storage;
 mod engine;
 mod pipeline;

@@ -1,23 +1,17 @@
 //! createSearchIndexes, updateSearchIndex, dropSearchIndex and listSearchIndexes.
 use crate::base::chance::random_u64;
-use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::base::lock::Mutex;
 use crate::commands::cmd::Cx;
-use crate::search::def::{self, Info, SearchDef, VectorDef};
+use crate::pipeline::stages::search::{elsewhere, here};
+use crate::search::def::{SearchDef, VectorDef};
+use crate::storage::search_defs::{self as def, Info};
 use crate::types::bson::*;
 
 /// Held while the definitions of a collection are read and written again.
 static CHANGE: Mutex<()> = Mutex::new(());
 const MOST: usize = 64;
 
-/// A router has no collections, and a shard has only a part of one, so neither could rank the results of a whole.
-pub fn here() -> bool {
-    cluster_part::part() == Part::None
-}
-pub fn elsewhere<T>() -> Res<T> {
-    err(crate::pipeline::parse::NEEDS_ATLAS, "Search indexes, $search and $vectorSearch are not supported in a sharded cluster")
-}
 fn check(vector: bool, definition: &[u8]) -> Res<()> {
     if definition.len() > 1 << 16 {
         return bad("A search index definition may be at most 64 KiB");
