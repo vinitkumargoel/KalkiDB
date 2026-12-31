@@ -8,6 +8,7 @@ type File = (&'static str, &'static str, &'static [u8]);
 const FILES: &[File] = &[
     ("/", "text/html; charset=utf-8", include_bytes!("../web/packed/index.html.z")),
     ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/packed/app.css.z")),
+    ("/metrics.css", "text/css; charset=utf-8", include_bytes!("../web/packed/metrics.css.z")),
     ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bson.js.z")),
     ("/upload.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/upload.js.z")),
     ("/file.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/file.js.z")),
@@ -15,6 +16,7 @@ const FILES: &[File] = &[
     ("/storage.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/storage.js.z")),
     ("/bucket.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bucket.js.z")),
     ("/charts.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/charts.js.z")),
+    ("/metrics.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/metrics.js.z")),
     ("/pages.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/pages.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),

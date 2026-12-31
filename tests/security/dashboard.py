@@ -30,7 +30,7 @@ from common.wire import Wire
 
 PW = "correct horse battery"
 ROOT = {"createUser": "boss", "pwd": PW, "roles": ["root"], "$db": "admin"}
-FILES = ["/", "/app.css", "/bson.js", "/charts.js", "/pages.js", "/app.js", "/logo.svg", "/icon.svg", "/inter.woff2"]
+FILES = ["/", "/app.css", "/bson.js", "/charts.js", "/metrics.js", "/metrics.css", "/pages.js", "/app.js", "/logo.svg", "/icon.svg", "/inter.woff2"]
 TESTS = []
 
 
