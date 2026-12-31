@@ -1,4 +1,4 @@
-//! A member whose disk hangs or whose files are damaged: it hands over, gets its data anew, or ends.
+//! A member whose disk hangs or is full, or whose files are damaged: it hands over, gets its data anew, or ends.
 use crate::commands::cmd::Server;
 use crate::network::peer::Peer;
 use crate::replication::again::{again, make_way, start_over};
@@ -34,6 +34,17 @@ impl Repl {
     /// Notes whether the disk answers. A member whose disk does not is no good for reads or as primary, though it still talks to others.
     pub(super) fn see_disk(&self, srv: &Server, st: &mut State, limit: Duration) {
         let (now, slow) = (Instant::now(), srv.db.log.stuck());
+        match (st.health.full, srv.db.log.tight()) {
+            (None, true) => {
+                st.health.full = Some(now);
+                self.beat_now(st);
+            }
+            (Some(_), false) => {
+                st.health.full = None;
+                self.beat_now(st);
+            }
+            _ => {}
+        }
         match st.health.stuck {
             None if slow >= limit => {
                 st.health.stuck = Some(now);
@@ -58,6 +69,11 @@ impl Repl {
         if st.health.stuck.is_some() {
             return if reigns { self.hand_over_stuck(srv, st) } else { Ok(st) };
         }
+        // (a moment without room may pass by itself: the cleaner wins space back)
+        let st = match st.health.full {
+            Some(t) if reigns && t.elapsed() >= st.timeout() => self.hand_over_full(srv, st)?,
+            _ => st,
+        };
         if !crate::commands::params::on("resyncAutomatically") {
             return Ok(st);
         }
@@ -82,6 +98,22 @@ impl Repl {
         say(format!("handing over to {}, as this server's disk does not answer", st.others[next].host));
         self.step_down(srv, &mut st);
         crate::base::sys::cut_all(false); // before the request to the next one, which would be cut too
+        hand_over(st, Some(next));
+        Err(Duration::ZERO)
+    }
+    /// The disk of this primary has no room for new writes. Another member takes over, if one has room.
+    fn hand_over_full<'a>(&'a self, srv: &Server, st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
+        if !st.heirs().any(|(.., x)| !x.full) {
+            return Ok(st);
+        }
+        let (mut st, next) = self.level(srv, st);
+        let Some(next) = next else { return Ok(st) };
+        if st.others[next].full {
+            srv.db.log.allow(Some(st.kept.term as u32));
+            return Ok(st);
+        }
+        say(format!("handing over to {}, as this server's disk is full", st.others[next].host));
+        self.step_down(srv, &mut st);
         hand_over(st, Some(next));
         Err(Duration::ZERO)
     }

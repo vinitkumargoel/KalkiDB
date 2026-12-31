@@ -54,6 +54,9 @@ impl Repl {
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
+        if st.health.full.is_some() {
+            o.bool("full", true);
+        }
         if srv.db.window.used() {
             o.bool("snapshots", true);
         }
@@ -104,6 +107,7 @@ impl Repl {
         }
         x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64)));
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
+        x.full = opt_bool(d, "full", false);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
