@@ -9,7 +9,7 @@ import icon32 from "../../../docs/brand/icon-32.png?url";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
 import SearchDialog from "../guide/SearchDialog.astro";
-import { headline } from "../site";
+import { headline, trailcam } from "../site";
 import { address, json, pagePath } from "../seo";
 
 interface Props {
@@ -68,11 +68,14 @@ const shareAlt = `KalkiDB. ${headline}`;
       } catch {}
     </script>
     {data.map((item) => <script is:inline type="application/ld+json" set:html={json({ "@context": "https://schema.org", ...item })} />)}
+    {/* only in a build for the public address: Trailcam refuses visits from any other */}
+    {Astro.site && <script is:inline defer src={trailcam} />}
   </head>
   <body>
     <a class="skip" href="#main">Skip to the content</a>
     <Header />
-    <main id="main" tabindex="-1"><slot /></main>
+    {/* data-trail-draw: replays show the drawings of the page too, such as those of the numbers */}
+    <main id="main" tabindex="-1" data-trail-draw><slot /></main>
     <Footer />
     <SearchDialog />
   </body>
