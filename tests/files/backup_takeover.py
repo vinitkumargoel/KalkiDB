@@ -248,8 +248,13 @@ def restored(before, i, files, late=False, exe=EXE):
         if exe != EXE and "a record from another member is older than what is here" in said:
             OLD_FAULT.append(before)
             return set()
-        assert code == 0, said
+        assert code == 0 or late and code == 3, said
         named = set(re.findall(r"^  bucket/(\S+)$", said, re.M))
+        if code == 3:
+            # the moment that it names has data and files both
+            moment = re.search(r"With --before (\S+) and another", said)[1]
+            code, whole = tool("restore", "--from", PLACE, "--dbpath", f"{dir}/whole", "--before", moment, exe=exe)
+            assert code == 0 and "bucket/" not in whole, whole
         assert late or not named, said
         s = Server(dir=f"{dir}/d")
         try:
