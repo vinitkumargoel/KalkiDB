@@ -9,7 +9,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
 | Databases | how large each database and collection is |
 | Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
-| Buckets | [stored files](files.md): all buckets; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
+| Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | users, roles and passwords, and who may see or change stored files |
@@ -62,11 +62,13 @@ The pages work with or without `--s3`. Only links need that option, and programs
   neither. Opening a bucket for everyone, or more of it, takes the right to manage that database, as `dbAdmin` on `kalkidb_files` or `root` has it.
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
-- **The tab Overview** shows how much there is in each bucket, how much more the disk takes before uploads are refused, and what deleted files still
+- **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
+  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning and a limit at once.
+- **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
   that are nearly reached, each with what to do. The pages Overview and Server show the worst of it too.
-- **When a program can't upload,** look at "Requests of programs" there: the last 200 with key, address, file and answer. Choose "Only what did
-  not work" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
+- **When a program can't upload,** look at "Recent requests" there: the last 200 with key, address, file and answer. Choose "Errors
+  only" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
 - **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. In the order of
@@ -86,9 +88,9 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
-  delete old files, a limit, tags, addresses that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
+  delete old files, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
-- **Unfinished uploads** are listed there with the key that began them, and can be given up. The server does that by itself after 7 days if
+- **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
   no rule says otherwise.
 
 ## What it costs
