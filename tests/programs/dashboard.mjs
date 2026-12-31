@@ -17,13 +17,13 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "sharding", "server"];
 
 const servers = [];
 async function serve(...options) {
   const free = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
   const home = mkdtempSync(tmpdir() + "/dashboard-"), port = await free(), at = await free();
-  const process = spawn(binary, ["--dbpath", home, "--port", port, "--dashboard", `127.0.0.1:${at}`, ...options], { stdio: ["ignore", "ignore", "pipe"] });
+  const process = spawn(binary, [...options.includes("--configdb") ? [] : ["--dbpath", home], "--port", port, "--dashboard", `127.0.0.1:${at}`, ...options], { stdio: ["ignore", "ignore", "pipe"] });
   const server = { home, port, process, base: `http://localhost:${at}`, log: "" };
   servers.push(server);
   process.stderr.on("data", d => server.log += d);
@@ -2643,6 +2643,63 @@ const tests = {
     await p.waitForSelector(`text=127.0.0.1:${server.port}`);
     await p.waitForSelector("text=/primary/i");
     await p.shot("replica-set");
+    await ended(p);
+  },
+  async "replica set members from the page"() {
+    const first = await serve("--replSet", "r"), second = await serve("--replSet", "r"), p = await open(first), at = s => `127.0.0.1:${s.port}`;
+    await p.waitForSelector("main .head h1");
+    p.refused = true;   // the set has no members yet
+    await p.screen("replication");
+    await p.click("[data-act=rsbegin]");
+    await p.fill("dialog [name=host]", at(first));
+    await p.click("dialog button.main");
+    await p.click("[data-act=rsadd]", { timeout: 20000 });
+    await p.fill("dialog [name=host]", at(second));
+    await p.click("dialog button.main");
+    await p.waitForSelector(`.a-member:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
+    await p.shot("replica-set-two");
+    await p.click(`[aria-label="Actions for ${at(second)}"]`);
+    await p.click("#pop >> text=Remove from set");
+    await p.fill("dialog [name=name]", at(second));
+    await p.click("dialog button.danger");
+    await p.toast("removed");
+    same(await p.locator(".a-member").count(), 1);
+    await ended(p);
+  },
+
+  async "a sharded cluster from its router"() {
+    const config = await serve("--configsvr", "--replSet", "config"), shard = await serve("--shardsvr", "--replSet", "a");
+    const router = await serve("--configdb", `config/127.0.0.1:${config.port}`);
+    for (const [server, set, more] of [[config, "config", "configsvr: true, "], [shard, "a", ""]]) {
+      const p = await open(server);
+      await p.waitForSelector("main .head h1");
+      await p.run(`{ replSetInitiate: { _id: "${set}", ${more}members: [{ _id: 0, host: "127.0.0.1:${server.port}" }] } }`);
+      await p.context().close();
+    }
+    await wait(3000);
+    const p = await open(router);
+    await p.waitForSelector("main .head h1");
+    await p.screen("sharding");
+    await p.click("[data-act=shadd]");
+    await p.fill("dialog [name=at]", `a/127.0.0.1:${shard.port}`);
+    await p.click("dialog button.main");
+    await p.toast("Shard a added");
+    await p.click("[data-act=shshard]");
+    await p.fill("dialog [name=ns]", "shop.orders");
+    await p.fill("dialog [name=key]", "{ customer: 1 }");
+    await p.click("dialog button.main");
+    await p.toast("shop.orders is sharded");
+    await p.click("tr[data-act=shcoll]");
+    await p.click("#side [aria-label='Actions for this chunk']");
+    await p.click("#pop >> text=Split");
+    await p.fill("dialog [name=at]", "{ customer: 10 }");
+    await p.click("dialog button.main");
+    await p.waitForSelector("#side h3:text('2 chunks')");
+    await p.shot("sharding-chunks");
+    await p.click("#side [aria-label=Close]");
+    await p.click("[role=switch][name=balancer]");
+    await p.toast("Balancer off");
+    await p.shot("sharding");
     await ended(p);
   },
 };

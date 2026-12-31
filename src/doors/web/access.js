@@ -380,11 +380,12 @@ const CONNECTIONS_PAGE = {
 
 // ---- replication ----
 async function loadReplication() {
-  D.set = null; D.oplog = null;
-  if (!ME.set) return;
+  D.set = null; D.oplog = null; D.conf = null; D.router = false;
+  if (!ME.set) { D.router = (await may(look("admin", { hello: 1 })))?.msg === "isdbgrid"; return }
   D.fresh = false;
   D.set = await look("admin", { replSetGetStatus: 1 }).catch(e => { if (!(D.fresh = e.code === 94)) throw e; return null });
   if (D.fresh) return;
+  D.conf = (await may(look("admin", { replSetGetConfig: 1 })))?.config;
   const end = d => may(list("local", { find: "oplog.rs", sort: { $natural: d }, limit: 1, projection: { ts: 1 }, singleBatch: true }));
   const [first, last, stats] = await Promise.all([end(1), end(-1), may(look("local", { collStats: "oplog.rs" }))]), secs = x => new DataView(x[0].ts.bytes.buffer).getUint32(4, true);
   if (first?.length && last?.length) D.oplog = { secs: secs(last) - secs(first), stats };
@@ -393,18 +394,19 @@ const reached = m => m.health === 1 || m.self, stateName = s => s === "PRIMARY" 
 const behind = (m, first) => m === first || !first || !m.optimeDate || !reached(m) ? null : Math.max(0, (first.optimeDate - m.optimeDate) / 1000);
 function memberCard(m, first) {
   const late = behind(m, first);
-  return `<article class="a-member ${m === first ? "first" : ""} ${reached(m) ? "" : "ill"}"><div class="head"><span class="a-role">${reached(m) ? esc(stateName(m.stateStr)) : "Away"}</span>${reached(m) ? state("ok", "Healthy") : state("bad", "Can't be reached")}</div><div class="row"><b class="cut" title="${esc(m.name)}">${esc(m.name)}</b>${m.self ? '<span class="tag">You are here</span>' : ""}</div>
+  return `<article class="a-member ${m === first ? "first" : ""} ${reached(m) ? "" : "ill"}"><div class="head"><span class="a-role">${reached(m) ? esc(stateName(m.stateStr)) : "Away"}</span>${reached(m) ? state("ok", "Healthy") : state("bad", "Can't be reached")}${REPL.menu(m)}</div><div class="row"><b class="cut" title="${esc(m.name)}">${esc(m.name)}</b>${m.self ? '<span class="tag">You are here</span>' : ""}</div>
 ${facts([late != null && ["Lag", late > 10 ? state("warn", span(late)) : `${num(late)} s`], !m.self && ["Last heard", m.lastHeartbeatRecv > 0 ? since(m.lastHeartbeatRecv) : "Never"], m.uptime && reached(m) && ["Running for", span(Number(m.uptime))]])}</article>`;
 }
 function replication() {
+  if (!ME.set && D.router) return head("Replication", "The same data on several servers, so that one can fail.") + empty("replication", "This server is a router", 'It keeps no data. Each shard is a replica set of its own, managed in its own dashboard. The shards are on the page <a href="#sharding">Sharding</a>.');
   if (!ME.set) return head("Replication", "The same data on several servers, so that one can fail.") + blank("replication", "This server stands alone", "In a replica set, another member takes over when one fails. Transactions and change streams need a set too, if only of one member.", "", [["Start the server with a name for the set", "Add this to the options that it is started with now.", "--replSet rs0"], ["Begin the set", "Run this once in mongosh. The data stays.", "rs.initiate()"], ["Add the others", "Each is started with the same name, and gets the data from this one.", 'rs.add("other-machine:27017")']]);
   const r = D.set;
-  if (!r) return head("Replication", `Replica set ${esc(ME.set)}`, btn("reload", "Refresh")) + (D.fresh ? blank("replication", "The set has not begun", `This server knows the name ${esc(ME.set)}, but not yet its members.`, "", [["Begin the set", "Run this once in mongosh, on one member.", "rs.initiate()"]]) : "");
+  if (!r) return head("Replication", `Replica set ${esc(ME.set)}`, btn("reload", "Refresh")) + (D.fresh ? blank("replication", "The set has not begun", `This server knows the name ${esc(ME.set)}, but not yet its members.`, REPL.begin(), [["Begin the set", "Run this once in mongosh, on one member.", "rs.initiate()"]]) : "");
   const first = r.members.find(m => m.stateStr === "PRIMARY"), rest = r.members.filter(m => m !== first), ill = r.members.filter(m => !reached(m)).length, votes = r.members.length, spare = first ? Math.max(0, Math.ceil(votes / 2) - 1 - ill) : 0, lags = rest.map(m => behind(m, first)).filter(x => x != null);
-  return head("Replication", `Replica set ${esc(r.set)}`, btn("reload", "Refresh"))
+  return head("Replication", `Replica set ${esc(r.set)}`, btn("reload", "Refresh") + REPL.tools())
     + (!first ? alert("<b>There is no primary, so nothing can be written.</b> More than half of the members have to reach each other to choose one.") : ill ? alert(`<b>${ill} of ${votes} members can't be reached.</b> The others go on without ${ill === 1 ? "it" : "them"}.`, "warn") : "")
     + numberRow([["Members", num(votes), ill ? `${num(ill)} away` : votes === 1 ? "healthy" : "all healthy"], ["Can lose", many(spare, "member"), spare ? "and still accept writes" : !first ? "writes are stopped now" : votes < 3 ? "it takes three to survive one" : "losing one more stops writes"], rest.length && ["Highest lag", lags.length ? `${num(Math.max(...lags))} s` : "–", "of the members that answer"], D.oplog && ["Oplog window", D.oplog.secs < 60 ? "Just begun" : span(D.oplog.secs), D.oplog.secs < 60 ? "grows as changes come in" : "how long a member can be away"]])
-    + `<div class="a-members"><h2>Members</h2><div class="a-tree">${first ? memberCard(first, first) : ""}${rest.length ? `<div class="a-rest ${first ? "" : "loose"}">${rest.map(m => memberCard(m, first)).join("")}</div>` : ""}</div>${votes === 1 ? `<p class="help">Add another with <code>rs.add("other-machine:27017")</code> in mongosh.</p>` : ""}</div>`
+    + `<div class="a-members"><h2>Members</h2>${REPL.note()}<div class="a-tree">${first ? memberCard(first, first) : ""}${rest.length ? `<div class="a-rest ${first ? "" : "loose"}">${rest.map(m => memberCard(m, first)).join("")}</div>` : ""}</div>${votes === 1 ? `<p class="help">With one member, nothing takes over when it fails. Add two more.</p>` : ""}</div>`
     + (D.oplog || first?.electionDate ? `<section><h2>Oplog and elections</h2><p class="help">The other members copy changes from the oplog. One that is away for longer than its window has to copy everything again.</p>${facts([D.oplog?.stats && ["Oplog size", `${size(D.oplog.stats.size)}${D.oplog.stats.maxSize ? ` of ${size(D.oplog.stats.maxSize)}` : ""}`], first?.electionDate && ["Last election", `${since(first.electionDate)}, won by ${esc(first.name)}`]])}</section>` : "");
 }
 
