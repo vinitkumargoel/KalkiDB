@@ -84,6 +84,7 @@ For collections, indexes, the server and replica sets. Run them with `db.runComm
 | `manageApiKeys` | keys for the [HTTP API](http-api.md) |
 | `manageS3Keys` | keys for [file storage](files.md) |
 | `manageFileEvents` | [tell a program of new files](file-buckets.md#tell-a-program-of-new-files) |
+| `manageFileTargets` | [send events to Kafka, Redis, PostgreSQL or RabbitMQ](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq) |
 | `filesStatus` | how [file storage](files.md) is doing |
 
 ## Transactions and sign-in commands

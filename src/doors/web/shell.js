@@ -3,8 +3,8 @@
 
 // ---- the pages ----
 /** Name of each page. One is in the sidebar once V has it. */
-const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", users: "Users", "api-keys": "API keys", agents: "Agents", changes: "Change log", replication: "Replication", sharding: "Sharding", server: "Server" };
-const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets"], Access: ["users", "api-keys", "agents", "changes"], System: ["replication", "sharding", "server"] };
+const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", targets: "Event targets", users: "Users", "api-keys": "API keys", agents: "Agents", changes: "Change log", replication: "Replication", sharding: "Sharding", server: "Server" };
+const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets", "targets"], Access: ["users", "api-keys", "agents", "changes"], System: ["replication", "sharding", "server"] };
 /** The pages that a phone has at the bottom, with names that fit there. */
 const THUMB = { overview: "Overview", collections: "Data", buckets: "Buckets", metrics: "Metrics" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";

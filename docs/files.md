@@ -260,7 +260,8 @@ db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" }) 
 db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 ```
 
-S3's own setting (`put-bucket-notification-configuration`) names queues and functions of Amazon, which the server can't reach. It is refused.
+**To Kafka, Redis, PostgreSQL or RabbitMQ,** or to one web address for many buckets: make an [event target](event-targets.md), and name it in S3's own setting (`put-bucket-notification-configuration`).
+Amazon's queues, topics and functions are refused there, as the server can't reach them.
 
 **From a program that is connected to the database**, a change stream on the files does the same without a web address. It needs a replica set, which can have a single member (`--replSet`, with a `--keyFile`), and a user who may read `kalkidb_files`:
 
@@ -342,7 +343,7 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
-| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
+| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files). With `put-bucket-notification-configuration` also [Kafka, Redis, PostgreSQL and RabbitMQ](event-targets.md) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
 **Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
@@ -363,6 +364,7 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
+| [Event targets](event-targets.md) of a server, and rules of a bucket that name them | 50, and 100 |
 | Everything together | what the disk holds |
 
 ### Who gets a connection

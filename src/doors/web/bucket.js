@@ -5,7 +5,7 @@
 
 /** What the tab shows. `from` holds after which upload each page begins; `now` is the server's time when it looked for uploads; `to`: the
  * part to go to once it is drawn. */
-const BS = { bucket: "", settings: {}, writes: false, opens: false, tells: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0, to: "", at: "" };
+const BS = { bucket: "", settings: {}, writes: false, opens: false, tells: null, goals: [], has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0, to: "", at: "" };
 const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. " + WHO_GIVES, 0) : e });
 const askTells = (what, more = {}) => cmd("admin", { manageFileEvents: what, bucket: F.bucket, ...more });
 const bsKnows = k => k in BS.settings, bsIs = k => BS.settings[k]?.is;
@@ -15,11 +15,11 @@ const bsLines = s => s.split(/\r?\n/).filter(Boolean);
 
 async function loadBucketTab() {
   const mine = ++BS.turn, bucket = F.bucket;
-  if (BS.bucket !== bucket) Object.assign(BS, { bucket, from: [], settings: {}, tells: null, ups: [] });
+  if (BS.bucket !== bucket) Object.assign(BS, { bucket, from: [], settings: {}, tells: null, goals: [], ups: [] });
   if (!bucket) return;
   try {
-    const [r, u, all, t] = await Promise.all([askBucket("settings"), askBucket("uploads", BS.from.at(-1)), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys()]);
-    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), tells: t?.addresses, ups: u.uploads, more: u.more, now: u.now, wrong: "" });
+    const [r, u, all, t, , g] = await Promise.all([askBucket("settings"), askBucket("uploads", BS.from.at(-1)), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys(), ME.auth ? may(look("admin", { manageFileTargets: "list" })) : null]);
+    if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), goals: g?.targets || [], tells: t?.addresses.map(a => a.target ? { ...a, goal: g?.targets.find(x => x.name === a.target) } : a), ups: u.uploads, more: u.more, now: u.now, wrong: "" });
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === BS.turn) BS.wrong = e.message }
   if (BS.to) setTimeout(() => { $(`[data-group="${BS.to}"]`)?.scrollIntoView({ block: "start" }); BS.to = "" }, 50); // (once it is drawn)
 }
@@ -41,7 +41,7 @@ const bsOpenBtn = (...a) => BS.opens ? btn(...a) : "";
 const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
 function bucketTab() {
   if (BS.wrong) return `<div class="settings">${alert(esc(BS.wrong))}</div>`;
-  const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) && ["bad", "A webhook is failing"] };
+  const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) ? ["bad", "A webhook is failing"] : BS.tells?.some(t => t.goal?.on && t.goal.failing) && ["bad", "An event target is failing"] };
   const groups = Object.entries(BS_GROUPS).map(([t, [icon, all]]) => [t, icon, all.map(f => f()).join("")]).filter(g => g[2]);
   return `<div class="with-toc bs-page"><nav class="toc bs-nav" aria-label="Parts of this page">${groups.map(([t, look], i) => `<button type="button" data-act="jump" data-arg="${t}" ${i ? "" : 'aria-current="true"'}>${sign(look)}<span>${t}</span>${ills[t] ? `<span class="${ills[t][0]}">${icon(ills[t][0])}<span class="hidden">${ills[t][1]}</span></span>` : ""}</button>`).join("")}</nav><div class="col settings">${BS.writes ? "" : alert("Your user may see these settings, but not change them.", "info")}${Object.entries(ills).filter(([, x]) => x).map(([t, [k, text]]) => `<div class="bs-ill">${alert(`${text}. ${btn("jump", "Show", "link", t)}`, k)}</div>`).join("")}${groups.map(([t, , html]) => `<div class="bs-group" data-group="${t}" role="group" aria-label="${t}">${html}</div>`).join("")}</div></div>`;
 }
@@ -166,11 +166,20 @@ const bsTagsFrom = f => {
 const BS_EVENTS = { stored: "stored", deleted: "deleted" };
 const bsTellState = t => !t.on ? state("warn", "Off") : t.failing ? state("bad", "Failing") : state("ok", "On");
 const bsTellNames = t => bsText([t.prefix && `${t.prefix}…`, t.suffix && `…${t.suffix}`].filter(Boolean).join(" and ")) || "All";
-const bsTellWhen = t => bsText(t.events.map(e => BS_EVENTS[e] || e).join(" or "));
+const bsTellWhen = t => bsText(t.target ? bsWays(t.events) : t.events.map(e => BS_EVENTS[e] || e).join(" or "));
+/** The events of a rule that names a target, as S3 calls them, and what they are in words. */
+const BS_WAYS = { ObjectCreated: ["stored", { Put: "uploaded", Post: "sent with a form", Copy: "copied", CompleteMultipartUpload: "uploaded in parts" }], ObjectRemoved: ["deleted", { Delete: "deleted for good", DeleteMarkerCreated: "deleted, with older versions kept" }] };
+const bsHasWay = (events, group, way) => events.includes(`s3:${group}:*`) || events.includes(`s3:${group}:${way}`);
+const bsWays = events => Object.entries(BS_WAYS).flatMap(([g, [all, ways]]) => { const on = Object.keys(ways).filter(w => bsHasWay(events, g, w)); return on.length === Object.keys(ways).length ? [all] : on.map(w => ways[w]) }).join(" or ");
+/** A row of a rule that names a target. How it does is the target's. */
+function bsGoalRow(t, i) {
+  const g = t.goal, st = !g ? state("warn", "Not known") : !g.on ? state("warn", "Paused") : g.failing ? state("bad", "Failing") : state("ok", "On");
+  return `<div class="bs-rule bs-tell" data-act="bsgoal" data-arg="${i}"><div>${bkOpener(bsText(t.target))} <span class="help">Event target</span><p class="help">${bsTellWhen(t)[0].toUpperCase()}${bsTellWhen(t).slice(1)}${t.prefix || t.suffix ? ` · ${bsTellNames(t)}` : " · all files"}${Number(g?.waiting) ? ` · ${num(g.waiting)} waiting` : ""}</p>${g?.on && g.failing ? `<p class="err">${bsText(g.failing.why)}</p>` : ""}</div><div class="did">${st}</div></div>`;
+}
 function bsTells() {
   if (!BS.tells) return "";
-  const rows = BS.tells.map((t, i) => `<div class="bs-rule bs-tell" data-act="bstell" data-arg="${i}"><div>${bkOpener(bsText(t.url))}<p class="help">${bsTellWhen(t)[0].toUpperCase()}${bsTellWhen(t).slice(1)}${t.prefix || t.suffix ? ` · ${bsTellNames(t)}` : " · all files"} · ${t.told ? `last delivered ${since(t.told)}` : "nothing delivered since server start"}${Number(t.waiting) ? ` · ${num(t.waiting)} waiting` : ""}</p>${t.on && t.failing ? `<p class="err">${t.failing.since ? `Failing since ${storeTime(t.failing.since)}: ` : ""}${bsText(t.failing.why)}</p>` : ""}</div><div class="did">${bsTellState(t)}</div></div>`);
-  return bsPart("Event notifications", "Webhooks that get a signed message when a file is stored or deleted.", bsBtn("bsnewtell", "Add webhook"), rows.length ? `<div class="bs-rules">${rows.join("")}</div>` : bsNone("bell", "No event notifications."));
+  const rows = BS.tells.map((t, i) => t.target ? bsGoalRow(t, i) : `<div class="bs-rule bs-tell" data-act="bstell" data-arg="${i}"><div>${bkOpener(bsText(t.url))}<p class="help">${bsTellWhen(t)[0].toUpperCase()}${bsTellWhen(t).slice(1)}${t.prefix || t.suffix ? ` · ${bsTellNames(t)}` : " · all files"} · ${t.told ? `last delivered ${since(t.told)}` : "nothing delivered since server start"}${Number(t.waiting) ? ` · ${num(t.waiting)} waiting` : ""}</p>${t.on && t.failing ? `<p class="err">${t.failing.since ? `Failing since ${storeTime(t.failing.since)}: ` : ""}${bsText(t.failing.why)}</p>` : ""}</div><div class="did">${bsTellState(t)}</div></div>`);
+  return bsPart("Event notifications", `Webhooks, queues and databases that are told when a file is stored or deleted. <a href="#targets">Event targets</a>`, bsBtn("bsnewtell", "Add webhook") + bsBtn("bsnewgoal", "Send to a target"), rows.length ? `<div class="bs-rules">${rows.join("")}</div>` : bsNone("bell", "No event notifications."));
 }
 /** The only time that the secret of an address can be seen. */
 function bsSecret(secret) {
@@ -272,6 +281,17 @@ const bsTellForm = t => `<label>Address<input name="url" type="url" value="${esc
 <div class="places"><h3>Tell it when a file was</h3>${Object.entries(BS_EVENTS).map(([k, v]) => bsTick("events", t.events.includes(k), v[0].toUpperCase() + v.slice(1), "", k)).join("")}</div>
 <label>Only names that begin with<input name="prefix" value="${esc(t.prefix || "")}" placeholder="images/" autocomplete="off" spellcheck="false"></label>
 <label>Only names that end with<input name="suffix" value="${esc(t.suffix || "")}" placeholder=".jpg" autocomplete="off" spellcheck="false"></label>`;
+/** The same for a rule: `t` has what is there. A new one says which target, too. */
+const bsGoalForm = t => `${t.id ? "" : `<label>Target<select name="target">${BS.goals.map(g => `<option value="${esc(g.name)}">${bsText(g.name)}</option>`).join("")}</select></label>`}
+<div class="places"><h3>Tell it when a file was</h3>${Object.entries(BS_WAYS).flatMap(([g, [, ways]]) => Object.entries(ways).map(([w, text]) => bsTick("events", bsHasWay(t.events, g, w), text[0].toUpperCase() + text.slice(1), "", `s3:${g}:${w}`))).join("")}</div>
+<label>Only names that begin with<input name="prefix" value="${esc(t.prefix || "")}" placeholder="images/" autocomplete="off" spellcheck="false"></label>
+<label>Only names that end with<input name="suffix" value="${esc(t.suffix || "")}" placeholder=".jpg" autocomplete="off" spellcheck="false"></label>`;
+function bsGoalFrom(f) {
+  let events = f.getAll("events");
+  if (!events.length) throw Error("Choose what it is told of.");
+  for (const [g, [, ways]] of Object.entries(BS_WAYS)) { const mine = events.filter(e => e.startsWith(`s3:${g}:`)); if (mine.length === Object.keys(ways).length) events = [...events.filter(e => !mine.includes(e)), `s3:${g}:*`] }
+  return { events, prefix: f.get("prefix"), suffix: f.get("suffix") };
+}
 function bsTellFrom(f) {
   const events = f.getAll("events"), url = f.get("url").trim();
   if (!/^https?:\/\//i.test(url)) throw Error("The address has to begin with http:// or https://.");
@@ -339,6 +359,15 @@ const BUCKET_ACTS = {
   bstagrow: (_, b) => { b.parentNode.insertAdjacentHTML("beforebegin", bsTagRow()); $("input", b.parentNode.previousElementSibling).focus() },
 
   bsnewtell: () => ask("Add a webhook", bsTellForm({ events: ["stored", "deleted"] }), "Save", async f => { const r = await askTells("create", bsTellFrom(f)); await again(); bsSecret(r.secret) }),
+  bsnewgoal: () => BS.goals.length ? ask("Send to a target", bsGoalForm({ events: ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"] }), "Save", async f => { await askTells("create", { target: f.get("target"), ...bsGoalFrom(f) }); await again(); say("Rule saved.") })
+    : ask("There is no target yet", "<p>A target is a queue, a database or a web address that several buckets can use. Add one first, on the page Event targets.</p>", "Go to Event targets", () => { location.hash = "targets" }),
+  bsgoal: (i, tr) => {
+    const t = BS.tells[i], g = t.goal;
+    openSide(bsText(t.target), `${BS.writes ? `<div class="row">${btn("bseditgoal", "Change", "main", i)}${btn("bsnogoal", "Delete", "danger", i)}</div>` : ""}${g?.failing ? alert(`<b>Failing since ${g.failing.since ? g.failing.since.toLocaleString("en-GB") : "a while"}.</b> ${bsText(g.failing.why)}`) : ""}
+${facts([["Events", bsTellWhen(t)], ["Prefix or suffix", bsTellNames(t)], ["Name for S3", `<code>${bsText(t.arn)}</code>`], g && ["Waiting", many(g.waiting || 0, "message")], g && ["Last delivered", g.told ? since(g.told) : "Not since server start"]])}<p class="help">Its address, password and a test are under <a href="#targets">Event targets</a>.</p>`, tr);
+  },
+  bseditgoal: i => { const t = BS.tells[i]; ask("Change this rule", bsGoalForm(t), "Save", async f => { await askTells("update", { id: t.id, ...bsGoalFrom(f) }); await again(); say("Rule saved.") }) },
+  bsnogoal: i => { const t = BS.tells[i]; ask("Delete this rule?", `<p>${bsText(t.target)} is no longer told of files in ${esc(F.bucket)}. The target itself stays.</p>`, "Delete rule", async () => { await askTells("delete", { id: t.id }); await again(); say("Rule deleted.") }, "danger") },
   bstell: (i, tr) => {
     const t = BS.tells[i];
     openSide("Webhook", `${BS.writes ? `<div class="row">${btn("bsedittell", "Change", "main", i)}${btn("bstesttell", "Send a test", "", i)}${btn("bsstoptell", t.on ? "Switch off" : "Switch on", "", i)}${btn("bsrenewtell", "New secret", "", i)}${btn("bsnotell", "Delete", "danger", i)}</div>` : ""}${t.failing ? alert(`<b>Failing since ${t.failing.since ? t.failing.since.toLocaleString("en-GB") : "a while"}.</b> ${bsText(t.failing.why)}`) : ""}
