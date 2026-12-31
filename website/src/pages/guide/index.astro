@@ -1,0 +1,13 @@
+---
+import { getCollection } from "astro:content";
+import Page from "../../layouts/Page.astro";
+// The guide replaces this list and [...slug].astro with a layout of its own.
+const pages = (await getCollection("guide")).sort((a, b) => a.data.order - b.data.order);
+---
+
+<Page title="Guide: KalkiDB" description="How to run and use KalkiDB, feature by feature.">
+  <div class="wrap" style="padding-block: var(--section)">
+    <h1>Guide</h1>
+    <ul>{pages.map((page) => <li><a href={`/guide/${page.id}`}>{page.data.title}</a></li>)}</ul>
+  </div>
+</Page>

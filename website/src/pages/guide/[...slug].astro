@@ -1,0 +1,17 @@
+---
+import { getCollection, render } from "astro:content";
+import Page from "../../layouts/Page.astro";
+
+export async function getStaticPaths() {
+  return (await getCollection("guide")).map((page) => ({ params: { slug: page.id }, props: { page } }));
+}
+const { page } = Astro.props;
+const { Content } = await render(page);
+---
+
+<Page title={`${page.data.title}: KalkiDB`} description={page.data.description}>
+  <article class="wrap" style="padding-block: var(--section)">
+    <h1>{page.data.title}</h1>
+    <Content />
+  </article>
+</Page>
