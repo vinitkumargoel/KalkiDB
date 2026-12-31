@@ -160,12 +160,13 @@ pub fn part(r: &Request, number: Option<&str>, card: &Card) -> Result<Part, No> 
         return Err(no("400 Bad Request", "InvalidRequest", "Ask for a range or for a part, not for both."));
     }
     let n = n.parse::<usize>().ok().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| invalid("A part has a number from 1 to 10000."))?;
-    if n == 1 && card.pieces.len() < 2 {
+    let lens = card.lens();
+    if n == 1 && lens.len() < 2 {
         return Ok(if card.size == 0 { Part::All } else { Part::Some(0, card.size) });
     }
-    let of = card.parts().and_then(|_| card.pieces.get(n - 1)).ok_or_else(|| no("416 Range Not Satisfiable", "InvalidPartNumber", "The file was not uploaded in so many parts."))?;
-    let from = card.pieces[..n - 1].iter().map(|p| p.len).sum();
-    Ok(Part::Some(from, from + of.len))
+    let of = card.parts().and_then(|_| lens.get(n - 1)).ok_or_else(|| no("416 Range Not Satisfiable", "InvalidPartNumber", "The file was not uploaded in so many parts."))?;
+    let from = lens[..n - 1].iter().sum();
+    Ok(Part::Some(from, from + of))
 }
 
 #[cfg(test)]

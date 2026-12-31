@@ -57,7 +57,7 @@ impl From<Err> for No {
             room::FULL => no("403 Forbidden", "QuotaExceeded", e.msg),
             NS_NOT_FOUND => no_bucket(),
             WRITE_CONFLICT => no("409 Conflict", "OperationAborted", e.msg),
-            NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
+            NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN | HOST_UNREACHABLE => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
             // (who began this has lost his right to it meanwhile: files/which.rs)
             UNAUTHORIZED => denied(e.msg),
             _ => broken(&e.msg),

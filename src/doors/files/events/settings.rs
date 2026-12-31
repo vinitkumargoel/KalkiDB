@@ -24,7 +24,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The user that keeps the key. S3 keys have names with this beginning too.
 pub const KEEPER: &str = "s3.events";
 /// The server, for the command, which has only a reference to it. Static, as a command has no other way to the doors.
-pub(super) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
+pub(in crate::doors::files) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
 /// Addresses that are not public and may be told all the same.
 pub(super) static ALLOWED: OnceLock<Proxies> = OnceLock::new();
 /// The field in the document of a bucket.
@@ -33,7 +33,7 @@ const FIELD: &str = "tells";
 const MOST: usize = 10;
 const KINDS: [&str; 2] = ["stored", "deleted"];
 
-pub(super) fn allowed() -> &'static Proxies {
+pub(in crate::doors::files) fn allowed() -> &'static Proxies {
     ALLOWED.get_or_init(Proxies::default)
 }
 /// A place that is told.

@@ -1,0 +1,280 @@
+"""Whether old files go to cheaper storage by the rules of their buckets, can be had from there as before, and are never lost on the way.
+Run: python3 tests/files/tiers.py [name of a cloud or a test ...]. Needs a debug build: a day of a rule lasts two seconds then.
+clouds.py says where the files go. MINIO and AZURITE name those programs, if they are not in the PATH."""
+import concurrent.futures, hashlib, os, sys, time
+import pymongo
+from clouds import HERE, LOCAL, Google, Kalki
+from lab import code_of, refused, until
+from server import Server
+
+HURRY = {"KALKIDB_FILES_HURRY": "1"}
+KB, MB = 1 << 10, 1 << 20
+
+
+def rule(id="r", prefix="", days=1, to="COLD", **more):
+    return {"ID": id, "Filter": {"Prefix": prefix}, "Status": "Enabled", **({"Transitions": [{"Days": days, "StorageClass": to}]} if to else {}), **more}
+
+
+def give(s, bucket, *rules):
+    s.s3.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={"Rules": list(rules)})
+
+
+def tier(s, cloud, what="create", name="COLD", **more):
+    return s.db.admin.command("manageFileTiers", what, name=name, **{**(cloud.tier if cloud else {}), **more})
+
+
+def classes(s, bucket):
+    return {o["Key"]: o["StorageClass"] for o in s.s3.list_objects_v2(Bucket=bucket).get("Contents", [])}
+
+
+def content(s, bucket, key, **more):
+    r = s.s3.get_object(Bucket=bucket, Key=key, **more)
+    return r["Body"].read()
+
+
+def tiers(s):
+    r = s.db.admin.command("manageFileTiers", "list")
+    return {t["name"]: t for t in r["tiers"]}
+
+
+def moved(s, bucket, *keys, to="COLD"):
+    until(lambda: all(classes(s, bucket).get(k) == to for k in keys), 40, f"{keys} are in {to}")
+
+
+def goes_and_comes(s, cloud):
+    """The whole way of a file, at each kind of cloud."""
+    s3, b = s.s3, "way-" + type(cloud).__name__.lower()
+    s3.create_bucket(Bucket=b)
+    all = {"one": os.urandom(300 * KB), "large": os.urandom(35 * MB + 7), "ü/ &+%.bin": os.urandom(200 * KB), "small": b"x" * 1000, "empty": b""}
+    for k, v in all.items():
+        s3.put_object(Bucket=b, Key=k, Body=v, Metadata={"a": "1"}, ContentType="image/x", ChecksumAlgorithm="SHA256")
+    up = s3.create_multipart_upload(Bucket=b, Key="parts", ChecksumAlgorithm="CRC32")["UploadId"]
+    parts = [os.urandom(5 * MB), os.urandom(6 * MB), os.urandom(9)]
+    done = [{"PartNumber": n, **{k: v for k, v in s3.upload_part(Bucket=b, Key="parts", UploadId=up, PartNumber=n, Body=p, ChecksumAlgorithm="CRC32").items() if k in ("ETag", "ChecksumCRC32")}} for n, p in enumerate(parts, 1)]
+    s3.complete_multipart_upload(Bucket=b, Key="parts", UploadId=up, MultipartUpload={"Parts": done})
+    all["parts"] = b"".join(parts)
+    before = {k: s3.head_object(Bucket=b, Key=k, ChecksumMode="ENABLED") for k in all}
+    give(s, b, rule())
+    big = ["one", "large", "ü/ &+%.bin", "parts"]
+    moved(s, b, *big)
+    assert classes(s, b) == {**{k: "COLD" for k in big}, "small": "STANDARD", "empty": "STANDARD"}
+    inside = s.db.kalkidb_files
+    assert all_far(inside, b, big), "the content is still here"
+    names = {f["far"]["o"]: f["n"] for f in inside.objects.find({"b": b, "far": {"$exists": True}})}
+    p = cloud.tier.get("prefix", "").strip("/")
+    assert {(p + "/" if p else "") + n: size for n, size in names.items()} == {n: size for n, size in cloud.names().items() if f"{b}/" in n}
+    for k, v in all.items():
+        r = s3.get_object(Bucket=b, Key=k, ChecksumMode="ENABLED")   # (boto compares the checksum)
+        assert r["Body"].read() == v, k
+        h = s3.head_object(Bucket=b, Key=k, ChecksumMode="ENABLED")
+        assert h.get("StorageClass", "STANDARD") == classes(s, b)[k]
+        for f in ["ETag", "LastModified", "Metadata", "ContentType", "ContentLength", "ChecksumSHA256", "ChecksumCRC32"]:
+            assert h.get(f) == before[k].get(f), (k, f)
+    assert content(s, b, "large", Range="bytes=16777210-16777230") == all["large"][16777210:16777231]
+    assert content(s, b, "large", Range="bytes=-5") == all["large"][-5:]
+    assert content(s, b, "parts", PartNumber=2) == parts[1]
+    a = s3.get_object_attributes(Bucket=b, Key="parts", ObjectAttributes=["ObjectParts", "StorageClass"])
+    assert a["StorageClass"] == "COLD" and [p["Size"] for p in a["ObjectParts"]["Parts"]] == [len(p) for p in parts]
+    # what is known of a file changes without its content, which stays where it is
+    s3.put_object_tagging(Bucket=b, Key="one", Tagging={"TagSet": [{"Key": "a", "Value": "b"}]})
+    s3.copy_object(Bucket=b, Key="one", CopySource={"Bucket": b, "Key": "one"}, MetadataDirective="REPLACE", Metadata={"b": "2"})
+    h = s3.head_object(Bucket=b, Key="one")
+    assert h["StorageClass"] == "COLD" and h["Metadata"] == {"b": "2"} and content(s, b, "one") == all["one"]
+    # a copy is here, and so is what is copied back
+    s3.copy_object(Bucket=b, Key="copy", CopySource={"Bucket": b, "Key": "parts"})
+    s3.copy_object(Bucket=b, Key="one", CopySource={"Bucket": b, "Key": "one"}, StorageClass="STANDARD")
+    assert content(s, b, "one") == all["one"] and content(s, b, "copy") == all["parts"]
+    t = tiers(s)["COLD"]
+    assert t["files"] >= 3 and "secret" not in t and "failing" not in t, t
+    # what no file needs goes there, too
+    give(s, b, {"ID": "none", "Filter": {"Prefix": "nothing"}, "Status": "Enabled", "Expiration": {"Days": 1}})
+    s3.put_object(Bucket=b, Key="ü/ &+%.bin", Body=b"new")
+    s3.delete_objects(Bucket=b, Delete={"Objects": [{"Key": "large"}, {"Key": "parts"}, {"Key": "one"}, {"Key": "copy"}]})
+    until(lambda: not [n for n in cloud.names() if f"{b}/" in n], 60, "what no file needs is gone there")
+    assert content(s, b, "ü/ &+%.bin") == b"new"
+    return f"{type(cloud).__name__} takes files and gives them back"
+
+
+def all_far(inside, bucket, keys):
+    return all(d["c"] == [] and d["far"]["t"] == "COLD" for k in keys for d in [inside.objects.find_one({"b": bucket, "k": k})])
+
+
+def with_cloud(kind):
+    cloud = kind()
+    try:
+        with Server(*LOCAL, env=HURRY) as s:
+            tier(s, cloud)
+            return goes_and_comes(s, cloud)
+    finally:
+        cloud.end()
+
+
+def settings():
+    """What can be set, by whom, and who sees it."""
+    cloud = Kalki()
+    with Server(env=HURRY) as s:
+        assert "--fileEventsTo" in str(refused_command(lambda: tier(s, cloud)))   # this machine is not to be reached
+    with Server(*LOCAL, "--dashboard", "off", env=HURRY) as s:
+        bad = lambda **more: refused_command(lambda: tier(s, cloud, **more))
+        assert "SignatureDoesNotMatch" in str(bad(secret="wrong")) and "NoSuchBucket" in str(bad(bucket="nobody"))
+        for more in [dict(name="cold"), dict(name="GLACIER"), dict(kind="tape"), dict(**{"class": "DEEP_ARCHIVE"}), dict(other=1), dict(keepDays=-1), dict(kind="google", secret="{}")]:
+            bad(**more)
+        s.s3.create_bucket(Bucket="b-1")
+        assert code_of(lambda: give(s, "b-1", rule())) == "InvalidStorageClass"
+        tier(s, cloud)
+        bad()   # there is one
+        give(s, "b-1", rule(), rule("old", "x", to=None, NoncurrentVersionTransitions=[{"NoncurrentDays": 3, "NewerNoncurrentVersions": 2, "StorageClass": "COLD"}]))
+        got = s.s3.get_bucket_lifecycle_configuration(Bucket="b-1")["Rules"]
+        assert got[0]["Transitions"] == [{"Days": 1, "StorageClass": "COLD"}] and got[1]["NoncurrentVersionTransitions"][0]["NewerNoncurrentVersions"] == 2
+        assert "b-1" in str(refused_command(lambda: tier(s, None, "delete")))   # a rule needs it
+        assert s.db.admin.command("manageFileTiers", "test", name="COLD")["works"]
+        # nobody is shown the secret, and only administrators change it
+        users = str(s.db.admin.command("usersInfo", {"forAllDBs": True}, showCustomData=True)) + str(list(s.db.admin.system.users.find()))
+        secret = cloud.tier["secret"]
+        assert secret not in users and secret.encode().hex() not in users and secret not in str(tiers(s))
+        assert len(s.db.admin.command("manageS3Keys", "list")["keys"]) == 1, "the keeper of tiers looks like a key"
+        s.db.admin.command("createUser", "w", pwd="w", roles=["readWriteAnyDatabase"])
+        w = pymongo.MongoClient("127.0.0.1", s.port, username="w", password="w", directConnection=True)
+        for what in ["list", "delete", "test", "takeOver"]:
+            assert refused_command(lambda: w.admin.command("manageFileTiers", what, **({"name": "COLD"} if what in ("delete", "test") else {}))).code == 13
+        s.s3.delete_bucket_lifecycle(Bucket="b-1")
+        s.stop()
+        s.start()
+        assert tiers(s)["COLD"]["bucket"] == "far"
+        tier(s, None, "delete")
+        assert not tiers(s)
+    cloud.end()
+    return "settings are checked, and kept to themselves"
+
+
+def refused_command(f):
+    try:
+        f()
+    except pymongo.errors.OperationFailure as e:
+        return e
+    raise AssertionError("it was not refused")
+
+
+def versions():
+    """Old versions move, too, and come back when the newest one is deleted."""
+    cloud = Kalki()
+    with Server(*LOCAL, env=HURRY) as s:
+        s3, b = s.s3, "kept"
+        tier(s, cloud)
+        s3.create_bucket(Bucket=b)
+        s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
+        all = [os.urandom(200 * KB + n) for n in range(4)]
+        ids = [s3.put_object(Bucket=b, Key="k", Body=x)["VersionId"] for x in all]
+        give(s, b, rule("old", to=None, NoncurrentVersionTransitions=[{"NoncurrentDays": 1, "NewerNoncurrentVersions": 1, "StorageClass": "COLD"}]))
+        where = lambda: [v["StorageClass"] for v in s3.list_object_versions(Bucket=b)["Versions"]]
+        until(lambda: where() == ["STANDARD", "STANDARD", "COLD", "COLD"], 40, "the old ones have moved")
+        for i, x in zip(ids, all):
+            assert content(s, b, "k", VersionId=i) == x
+        # the one that is there moves, becomes old, and comes back
+        give(s, b, rule())
+        moved(s, b, "k")
+        mark = s3.delete_object(Bucket=b, Key="k")["VersionId"]
+        assert content(s, b, "k", VersionId=ids[3]) == all[3]
+        s3.delete_object(Bucket=b, Key="k", VersionId=mark)
+        assert content(s, b, "k") == all[3]
+        s3.delete_object(Bucket=b, Key="k", VersionId=ids[3])
+        assert content(s, b, "k") == all[2]
+        moved(s, b, "k")
+        s3.delete_object(Bucket=b, Key="k", VersionId=ids[2])
+        assert content(s, b, "k") == all[1]
+        moved(s, b, "k")
+        # its double among the versions says so as well, or the content would go with the sweep
+        s3.put_object(Bucket=b, Key="k", Body=b"newer")
+        time.sleep(16)
+        assert content(s, b, "k", VersionId=ids[1]) == all[1] and content(s, b, "k", VersionId=ids[0]) == all[0]
+        assert len([n for n in cloud.names() if "kept/" in n]) == 2, cloud.names()
+        for v in s3.list_object_versions(Bucket=b)["Versions"]:
+            s3.delete_object(Bucket=b, Key="k", VersionId=v["VersionId"])
+        until(lambda: not cloud.names(), 60, "all are gone there")
+    cloud.end()
+    return "versions move and come back"
+
+
+def away():
+    """A cloud that is not there: files stay, and those that are there already are missed, but not lost."""
+    cloud = Kalki()
+    with Server(*LOCAL, env=HURRY) as s:
+        s3, b = s.s3, "away"
+        tier(s, cloud)
+        s3.create_bucket(Bucket=b)
+        a, z = os.urandom(300 * KB), os.urandom(300 * KB)
+        s3.put_object(Bucket=b, Key="a", Body=a)
+        give(s, b, rule())
+        moved(s, b, "a")
+        cloud.off()
+        s3.put_object(Bucket=b, Key="z", Body=z)
+        assert code_of(lambda: content(s, b, "a")) == "ServiceUnavailable"
+        assert code_of(lambda: s3.copy_object(Bucket=b, Key="c", CopySource=f"{b}/a")) == "ServiceUnavailable"
+        assert s3.head_object(Bucket=b, Key="a")["ContentLength"] == len(a)
+        until(lambda: "failing" in tiers(s)["COLD"], 40, "it is said that it fails")
+        assert content(s, b, "z") == z and classes(s, b)["z"] == "STANDARD"
+        s3.delete_object(Bucket=b, Key="a")
+        assert "files" in str(refused_command(lambda: tier(s, None, "delete")))   # one is still to be deleted there
+        cloud.on()
+        moved(s, b, "z")
+        until(lambda: len(cloud.names()) == 1 and "failing" not in tiers(s)["COLD"], 60, "all is well again")
+        # the object goes behind our back: the file is told to be missing, and is no empty one
+        cloud.s.s3.delete_object(Bucket="far", Key=next(iter(cloud.names())))
+        assert code_of(lambda: content(s, b, "z")) == "InternalError"
+    cloud.end()
+    return "a cloud that is away costs nothing"
+
+
+def cut():
+    """A server that dies between any two writes loses no file, and leaves nothing behind there."""
+    cloud = Kalki()
+    s = Server(*LOCAL, env=HURRY)
+    try:
+        tier(s, cloud)
+        all = {f"k{n:02}": os.urandom(130 * KB + n) for n in range(40)}
+        for b, on in [("plain", False), ("kept", True)]:
+            s.s3.create_bucket(Bucket=b)
+            if on:
+                s.s3.put_bucket_versioning(Bucket=b, VersioningConfiguration={"Status": "Enabled"})
+            for k, v in all.items():
+                s.s3.put_object(Bucket=b, Key=k, Body=v)
+            give(s, b, rule())
+        s.stop()
+        s.env["KALKIDB_FILES_CUT"] = "12"
+        died = 0
+        for _ in range(14):
+            s.start()
+            for _ in range(40):
+                if s.process.poll() is not None:
+                    died += 1
+                    break
+                time.sleep(0.1)
+            else:
+                s.stop(kill=True)
+        del s.env["KALKIDB_FILES_CUT"]
+        s.start()
+        for b in ["plain", "kept"]:
+            moved(s, b, *all)
+            for k, v in all.items():
+                assert content(s, b, k) == v, (b, k)
+        until(lambda: len(cloud.names()) == 80, 60, "nothing is left over there")
+        time.sleep(4)
+        assert len(cloud.names()) == 80 and s.db.kalkidb_files.moved.count_documents({"there": True}) == 80
+        assert died > 3, died
+        return f"a server that died {died} times while it moved files lost none"
+    finally:
+        s.stop()
+        cloud.end()
+
+
+def main():
+    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut]}
+    chosen = sys.argv[1:] or list(tests)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        all = {n: pool.submit(tests[n]) for n in chosen}
+        for n, f in all.items():
+            print(f"{n}: {f.result()}", flush=True)
+    print(f"cheaper storage: {len(all)} tests are ok, with {', '.join(k.__name__ for k in HERE)}")
+
+
+main()

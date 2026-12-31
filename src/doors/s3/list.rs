@@ -105,7 +105,7 @@ fn entries(o: &mut String, l: &Listing, owner: bool, name: impl Fn(&str) -> Stri
         put(o, "LastModified", &iso(f.at));
         put(o, "ETag", &format!("\"{}\"", f.etag));
         put(o, "Size", &f.size.to_string());
-        o.push_str("<StorageClass>STANDARD</StorageClass>");
+        put(o, "StorageClass", f.class());
         if owner {
             o.push_str(buckets::OWNER);
         }

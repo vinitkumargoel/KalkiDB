@@ -20,6 +20,8 @@ mod post;
 mod sender;
 mod settings;
 
+pub(super) use post::{check as check_address, may as may_reach};
+pub(super) use settings::{SERVER, allowed};
 pub use settings::{KEEPER, command};
 
 use super::{Card, Files, TELLS};
@@ -169,8 +171,8 @@ fn message(id: i64, to: &Address, bucket: &str, key: &str, what: &str, now: Opti
             }
             // (by these the keeper knows the card again)
             o.date("stored", c.at);
-            if let Some(p) = c.pieces.first() {
-                o.raw(OID, b"blob", &p.id);
+            if let Some(id) = c.first() {
+                o.raw(OID, b"blob", &id);
             }
         }
     })
@@ -268,7 +270,7 @@ fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], gone
 pub(super) fn changed(files: &mut Files, was: Option<&Card>, now: Option<&Card>) {
     let Some(c) = now.or(was) else { return };
     // new tags on the same file are no new file
-    let same = was.zip(now).is_some_and(|(a, b)| (a.at, &a.pieces, &a.etag) == (b.at, &b.pieces, &b.etag));
+    let same = was.zip(now).is_some_and(|(a, b)| (a.at, a.first(), &a.etag) == (b.at, b.first(), &b.etag));
     if LOOKED.get() {
         let mut s = lock(&STATE);
         // (most buckets tell nobody)

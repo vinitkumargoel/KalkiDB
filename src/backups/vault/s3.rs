@@ -102,7 +102,7 @@ enum Left {
     End,
 }
 impl Answer {
-    fn header(&self, name: &str) -> Option<&str> {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|h| h.0 == name).map(|h| &h.1[..])
     }
     /// The connection, if it can be used again: the answer has been read to its end.
@@ -196,9 +196,9 @@ pub(crate) fn ask(mut conn: Conn, method: &str, target: &str, headers: &[(String
 }
 
 #[derive(Clone)]
-struct Keys {
-    id: String,
-    secret: String,
+pub(crate) struct Keys {
+    pub(crate) id: String,
+    pub(crate) secret: String,
     token: String,
     /// When they are to be asked for again. None: they were given.
     until: Option<Instant>,
@@ -217,6 +217,10 @@ fn plain(method: &str, url: &str, headers: &[(&str, String)]) -> io::Result<Vec<
     if a.code == 200 { Ok(b) } else { Err(io::Error::other(format!("{url} answers {}", a.code))) }
 }
 impl Keys {
+    /// Keys that somebody has given.
+    pub(crate) fn given(id: &str, secret: &str) -> Keys {
+        Keys { id: id.into(), secret: secret.into(), token: String::new(), until: None }
+    }
     fn find() -> io::Result<Keys> {
         if let (Some(id), Some(secret)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
             return Ok(Keys { id, secret, token: env("AWS_SESSION_TOKEN").unwrap_or_default(), until: None });
@@ -273,7 +277,7 @@ fn sign(key: &[u8], b: &str) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), b.as_bytes())
 }
 /// As signatures want it.
-fn escape(s: &str, slash: bool) -> String {
+pub(crate) fn escape(s: &str, slash: bool) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
@@ -286,7 +290,7 @@ fn escape(s: &str, slash: bool) -> String {
 }
 /// The headers that prove who asks: Signature Version 4. `query` is in order and escaped.
 #[allow(clippy::too_many_arguments)]
-fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &str, body: &[u8], more: &[(&str, String)], ms: i64) -> Vec<(String, String)> {
+pub(crate) fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &str, body: &[u8], more: &[(&str, String)], ms: i64) -> Vec<(String, String)> {
     let at = crate::types::date_format::iso(ms, "").unwrap_or_default(); // 2026-12-29T15:36:50.123
     let day = at[..10].replace('-', "");
     let time = format!("{day}T{}Z", at[11..19].replace(':', ""));
@@ -308,15 +312,15 @@ fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &
     h
 }
 /// What stands between two tags, the first time.
-fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let rest = xml.split_once(&format!("<{name}>"))?.1;
     Some(rest.split_once(&format!("</{name}>"))?.0)
 }
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
 }
 /// Is it worth another try?
-fn passing(code: u16) -> bool {
+pub(crate) fn passing(code: u16) -> bool {
     matches!(code, 408 | 429 | 500..=599)
 }
 impl Inner {

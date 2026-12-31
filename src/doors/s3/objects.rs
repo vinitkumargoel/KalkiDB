@@ -10,6 +10,7 @@ use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
 use crate::doors::files::public::Public;
 use crate::doors::files::room::What;
+use crate::doors::files::tiers::AWAY;
 use crate::doors::files::{Card, Piece};
 use crate::doors::web_server::{Answer, Method, MAX_WASTE};
 use crate::storage::blobs::Id;
@@ -191,6 +192,10 @@ pub fn about(card: &Card) -> String {
     if !card.tags.is_empty() {
         line(&mut o, "x-amz-tagging-count", &card.tags.len().to_string());
     }
+    // (S3 leaves it out for the usual one, too)
+    if card.far.is_some() {
+        line(&mut o, "x-amz-storage-class", card.class());
+    }
     o
 }
 /// Those of them that go with the word that nothing has changed, too.
@@ -265,6 +270,10 @@ impl Read for Begun {
 fn hurt() -> No {
     no("500 Internal Server Error", "InternalError", "The content of this file is damaged on the server's disk.")
 }
+/// The storage that it was moved to has begun to answer, and then stopped.
+fn away() -> No {
+    no("503 Service Unavailable", "ServiceUnavailable", AWAY)
+}
 /// GET and HEAD /bucket/key
 pub fn get(c: &mut Call) -> Result<Answer, No> {
     let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
@@ -319,11 +328,11 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
                 _ => {}
             }
         }
-        let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.read(&card, from, to) };
+        let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.open(&card, from, to)? };
         // (without its content if it has been replaced meanwhile: then there is a new card)
         let Some(content) = content else { continue };
         // (so that damage right at the beginning still gets an answer that says so)
-        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|_| hurt())?) };
+        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|_| if card.far.is_some() { away() } else { hurt() })?) };
         c.v.stream(to - from, content);
         c.v.stay(!c.r.closes);
         return Ok(plain(code, more));

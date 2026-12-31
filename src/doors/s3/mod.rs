@@ -6,7 +6,7 @@ mod chunked;
 mod conditions;
 mod copy;
 mod cors;
-mod dates;
+pub(in crate::doors) mod dates;
 mod events;
 mod form;
 mod host;

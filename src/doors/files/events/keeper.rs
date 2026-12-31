@@ -293,7 +293,7 @@ fn is_so(d: &[u8], card: Option<&Card>) -> bool {
         (None, None) => true,
         (Some(at), Some(c)) => {
             let first: Option<Id> = get(d, b"blob").and_then(|i| i.v.try_into().ok());
-            c.at == at && Some(&c.etag[..]) == opt_str(d, "e") && c.pieces.first().map(|p| p.id) == first
+            c.at == at && Some(&c.etag[..]) == opt_str(d, "e") && c.first() == first
         }
         _ => false,
     }

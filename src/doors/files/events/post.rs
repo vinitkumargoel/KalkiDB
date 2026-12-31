@@ -35,7 +35,7 @@ const AWAY: &str = "It can't be reached, or doesn't answer in time.";
 const NO_TLS: &str = "No encrypted connection comes about: its certificate may not hold.";
 
 /// Checks an address that someone wants to have told. An error says what is wrong with it.
-pub(super) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
+pub fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
     if url.len() > LONGEST || !url.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(format!("An address has at most {LONGEST} letters, digits and signs of ASCII. Others are written as %XX."));
     }
@@ -51,11 +51,11 @@ pub(super) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
     // (names are looked at when they are used: what they lead to can change)
     let ip = name.unwrap_or(&host.name).parse::<IpAddr>().ok().or_else(|| host.name.eq_ignore_ascii_case("localhost").then_some(Ipv4Addr::LOCALHOST.into()));
     if ip.is_some_and(|ip| !may(ip, allowed)) {
-        return Err("This address leads to the server's own machine or into a private network. To allow that, start the server with --fileEventsTo and the addresses that may be told.".into());
+        return Err("This address leads to the server's own machine or into a private network. To allow that, start the server with --fileEventsTo and the addresses that it may reach.".into());
     }
     Ok(())
 }
-fn may(ip: IpAddr, allowed: &Proxies) -> bool {
+pub fn may(ip: IpAddr, allowed: &Proxies) -> bool {
     let ip = ip.to_canonical();
     allowed.has(ip) || is_public(ip) && !is_own(ip)
 }

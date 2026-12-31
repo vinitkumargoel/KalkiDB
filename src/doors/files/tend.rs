@@ -54,7 +54,7 @@ pub(super) fn hurries() -> bool {
     cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
 }
 impl Times {
-    fn new() -> Times {
+    pub(super) fn new() -> Times {
         let s = Duration::from_secs;
         if hurries() {
             return Times { first: s(1), every: s(2), margin: s(12), look: s(1) };

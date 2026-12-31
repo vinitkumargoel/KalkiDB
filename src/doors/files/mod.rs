@@ -17,12 +17,13 @@ pub mod rules;
 pub mod status;
 pub mod tags;
 mod tend;
+pub mod tiers;
 pub mod uploads;
 mod used;
 mod versions;
 mod which;
 
-pub use card::{Card, Piece};
+pub use card::{Card, Far, Piece};
 pub use describe::{HEADERS, WORDS};
 pub use list::{Listing, Wanted};
 pub use rename::Renamed;
@@ -222,14 +223,13 @@ impl Files {
                 Err(e) if e.code == DUP && again => continue,
                 Err(e) => return Err(e),
                 Ok(r) => {
-                    let mut was = removed(&r);
+                    let was = removed(&r);
                     if was.is_none() && !is_empty(old) {
                         return Ok(false);
                     }
                     self.changed(was.as_ref(), Some(card));
                     // (a file that only got new headers has kept its content)
-                    was.iter_mut().for_each(|w| w.pieces.retain(|p| !card.pieces.contains(p)));
-                    self.let_go(was.as_ref());
+                    self.let_go(was.map(|w| w.without(card)).as_ref());
                     return Ok(true);
                 }
             }
@@ -345,11 +345,7 @@ impl Files {
         // (they are all of one bucket)
         let _told = events::before(self, &some[0].1.bucket, &some.iter().map(|(_, c)| (&c.key[..], None)).collect::<Vec<_>>());
         let one = |c: &Card| {
-            let same = doc(|o| match c.pieces.first() {
-                // (a blob belongs to one file, so the first one tells)
-                Some(p) => o.raw(OID, b"c.0.i", &p.id),
-                None => o.i64("n", 0),
-            });
+            let same = doc(|o| c.put_content(o));
             doc(|o| {
                 o.doc("q", &place_if(&c.bucket, &c.key, &same));
                 o.i32("limit", 1);
@@ -373,12 +369,15 @@ impl Files {
         some.iter().filter(|(i, _)| all[*i].is_none()).for_each(|(_, c)| self.changed(Some(c), None));
         let gone: Vec<Id> = some.iter().filter(|(i, c)| all[*i].is_none() && self.end_with(c)).flat_map(|(_, c)| c.ids()).collect();
         self.drop_blobs(&gone);
+        let far: Vec<&str> = some.iter().filter(|(i, _)| all[*i].is_none()).filter_map(|(_, c)| c.far.as_ref()).map(|f| &f.name[..]).collect();
+        self.not_needed(&far);
     }
     fn let_go(&mut self, card: Option<&Card>) {
         // (what goes here may be an old version, which `changed` isn't told of)
         card.iter().for_each(|c| room::freed(&self.srv, &c.bucket));
         if let Some(c) = card.filter(|c| self.end_with(c)) {
             self.drop_blobs(&c.ids());
+            self.not_needed(&c.far.iter().map(|f| &f.name[..]).collect::<Vec<_>>());
         }
     }
     /// Lets blobs go that no card names any more, here and on the other members.
@@ -394,8 +393,20 @@ impl Files {
         others::dropped(&self.srv, ids);
     }
     /// The bytes from..to of a file. None: a part of it is not here. That happens when the file was replaced or deleted after its card
-    /// was read, so whoever gets None reads the card once more.
+    /// was read, so whoever gets None reads the card once more. If it was moved, and the storage that it is in doesn't give it, the first
+    /// read says so.
     pub fn read(&self, card: &Card, from: u64, to: u64) -> Option<Box<dyn Read + Send>> {
+        self.open(card, from, to).unwrap_or_else(|e| Some(Box::new(Fails(e.msg.to_string()))))
+    }
+    /// The same, but an error says at once that the storage which the file was moved to doesn't give it.
+    pub fn open(&self, card: &Card, from: u64, to: u64) -> Res<Option<Box<dyn Read + Send>>> {
+        match &card.far {
+            Some(_) if from >= to => Ok(Some(Box::new(io::empty()))),
+            Some(f) => tiers::read(&self.srv, f, from, to),
+            None => Ok(self.read_here(card, from, to)),
+        }
+    }
+    fn read_here(&self, card: &Card, from: u64, to: u64) -> Option<Box<dyn Read + Send>> {
         let (mut at, mut all) = (0, Vec::with_capacity(1));
         for p in &card.pieces {
             let end = at + p.len;
@@ -411,7 +422,7 @@ impl Files {
     /// blob. An error with the code NO_MATCHING_DOCUMENT: the file was replaced or deleted meanwhile, so read its card once more.
     /// `sees` gets all bytes on their way, for a checksum.
     pub fn copy_content(&self, card: &Card, from: u64, to: u64, mut sees: impl FnMut(&[u8])) -> Res<(Vec<Piece>, [u8; 16])> {
-        let mut source = self.read(card, from, to).ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
+        let mut source = self.open(card, from, to)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
         let (mut blob, mut md5, mut b) = (self.blobs().begin(), Md5::new(), vec![0; COPIED.min((to - from) as usize)]);
         let mut left = to - from;
         while left > 0 {
@@ -483,6 +494,13 @@ pub fn place(bucket: &str, key: &str) -> Vec<u8> {
         o.str("b", bucket);
         o.str("k", key);
     })
+}
+/// Content that can't be had, for this reason.
+struct Fails(String);
+impl Read for Fails {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other(self.0.clone()))
+    }
 }
 /// Reads one after the other.
 struct InTurn(std::collections::VecDeque<Box<dyn Read + Send>>);

@@ -191,7 +191,7 @@ fn attributes(c: &Call, card: &Card) -> Result<Answer, No> {
     for w in wanted {
         match w {
             "ETag" => put(&mut o, "ETag", &card.etag),
-            "StorageClass" => put(&mut o, "StorageClass", "STANDARD"),
+            "StorageClass" => put(&mut o, "StorageClass", card.class()),
             "ObjectSize" => put(&mut o, "ObjectSize", &card.size.to_string()),
             // (what is not known is left out, as S3 does)
             "Checksum" if card.sums.is_empty() => {}
@@ -217,7 +217,7 @@ fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     let Some(all) = card.parts() else { return Ok(()) };
     let number = |h: &str, usual: usize| c.r.header(h).filter(|n| !n.is_empty()).map_or(Ok(usual), |n| n.parse::<u32>().map(|n| n as usize).map_err(|_| invalid(format!("{h} has to be a number."))));
     let (most, after) = (number("x-amz-max-parts", 1000)?.min(1000), number("x-amz-part-number-marker", 0)?);
-    let some: Vec<_> = card.pieces.iter().enumerate().skip(after).take(most).collect();
+    let some: Vec<_> = card.lens().into_iter().enumerate().skip(after).take(most).collect();
     let last = some.last().map_or(after, |p| p.0 + 1);
     o.push_str("<ObjectParts>");
     for (name, n) in [("PartsCount", all), ("PartNumberMarker", after), ("NextPartNumberMarker", last), ("MaxParts", most)] {
@@ -225,7 +225,7 @@ fn parts(c: &Call, card: &Card, o: &mut String) -> Result<(), No> {
     }
     put(o, "IsTruncated", if last < all { "true" } else { "false" });
     for (i, p) in some {
-        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size>", i + 1, p.len));
+        o.push_str(&format!("<Part><PartNumber>{}</PartNumber><Size>{}</Size>", i + 1, p));
         if let Some((name, sum)) = card.part_sum(i) {
             put(o, &format!("Checksum{}", name.to_ascii_uppercase()), &base64(sum));
         }

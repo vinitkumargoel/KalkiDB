@@ -21,10 +21,7 @@ fn same(c: &Card) -> Vec<u8> {
     doc(|o| {
         o.str("e", &c.etag);
         o.date("at", c.at);
-        match c.pieces.first() {
-            Some(p) => o.raw(OID, b"c.0.i", &p.id),
-            None => o.i64("n", 0),
-        }
+        c.put_content(o);
     })
 }
 
@@ -85,7 +82,7 @@ pub(super) fn describe(files: &mut Files, body: &[u8]) -> Res<()> {
     let done = Cell::new(false);
     files.describe(&old.bucket, &old.key, |c| {
         // (the same content, or it is another file by now)
-        done.set((&c.etag, c.at, &c.pieces) == (&old.etag, old.at, &old.pieces));
+        done.set((&c.etag, c.at, c.first()) == (&old.etag, old.at, old.first()));
         if done.get() {
             kind.iter().for_each(|k| c.kind = k.to_string());
             headers.iter().for_each(|h| c.headers.clone_from(h));
@@ -153,7 +150,7 @@ impl Way<'_> {
             };
             // (a checksum of the parts says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, ..old.clone() };
+            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, far: None, ..old.clone() };
             let put = if self.over { files.put(&new).map(|_| true) } else { files.put_new(&new) };
             if !matches!(put, Ok(true)) {
                 files.let_go_unless_unclear(&new);
