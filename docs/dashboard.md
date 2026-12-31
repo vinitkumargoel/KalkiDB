@@ -10,13 +10,14 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Databases | how large each database and collection is |
 | Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
 | Buckets | [stored files](files.md): all buckets; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
-| Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
+| Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
+| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | users, roles and passwords, and who may see or change stored files |
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
-| Server | settings, disk, certificate, the log and [a file with that of a time frame](logs.md), whether [the backup](backups.md) gets everything, and the commands for one |
+| Server | settings, disk, certificate, whether [the backup](backups.md) gets everything, and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
 the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
