@@ -1,0 +1,103 @@
+---
+// The same few lines in the languages people come from. Only the address differs between the two databases.
+const before = "mongodb://mongo:27017";
+const after = "mongodb://kalkidb:27017";
+const examples = [
+  {
+    id: "node", name: "Node.js",
+    top: `import { MongoClient } from "mongodb";\n`,
+    line: (address: string) => [`const client = new MongoClient("`, address, `");`],
+    end: `const orders = client.db("shop").collection("orders");\n\nawait orders.insertOne({ item: "tea", amount: 2 });\nconst newest = await orders.find().sort({ _id: -1 }).limit(20).toArray();`,
+  },
+  {
+    id: "python", name: "Python",
+    top: `from pymongo import MongoClient\n`,
+    line: (address: string) => [`client = MongoClient("`, address, `")`],
+    end: `orders = client.shop.orders\n\norders.insert_one({"item": "tea", "amount": 2})\nnewest = list(orders.find().sort("_id", -1).limit(20))`,
+  },
+  {
+    id: "go", name: "Go",
+    top: `// go.mongodb.org/mongo-driver/v2\n`,
+    line: (address: string) => [`client, err := mongo.Connect(options.Client().ApplyURI("`, address, `"))`],
+    end: `orders := client.Database("shop").Collection("orders")\n\n_, err = orders.InsertOne(ctx, bson.M{"item": "tea", "amount": 2})\nnewest, err := orders.Find(ctx, bson.M{}, options.Find().SetLimit(20))`,
+  },
+  {
+    id: "mongosh", name: "mongosh",
+    top: `# in a terminal\n`,
+    line: (address: string) => [`mongosh "`, address, `/shop"`],
+    end: `shop> db.orders.insertOne({ item: "tea", amount: 2 })\nshop> db.orders.find().sort({ _id: -1 }).limit(20)`,
+  },
+];
+---
+
+<section class="wrap" aria-label="The one line that changes">
+  <div class="card play" id="one-line">
+    <div class="tabs" role="tablist" aria-label="Language">
+      {examples.map((example, i) => (
+        <button type="button" role="tab" id={`tab-${example.id}`} aria-controls={`code-${example.id}`} aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1}>{example.name}</button>
+      ))}
+    </div>
+    {examples.map((example, i) => {
+      const [a, old, c] = example.line(before);
+      const [, fresh] = example.line(after);
+      return (
+        <div class="code" role="tabpanel" id={`code-${example.id}`} aria-labelledby={`tab-${example.id}`} tabindex="0" hidden={i !== 0}>
+          <pre><code><span class="rest">{example.top}</span>{"\n"}<del><span class="sign">- </span>{a}<b>{old}</b>{c}</del><ins><span class="sign">+ </span>{a}<b>{fresh}</b>{c}</ins><span class="rest">{example.end}</span></code></pre>
+        </div>
+      );
+    })}
+  </div>
+</section>
+
+<script>
+  const card = document.getElementById("one-line")!;
+  const tabs = [...card.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const choose = (tab: HTMLButtonElement) => {
+    card.classList.remove("play"); // the line changes before one's eyes once, not at every language
+    for (const other of tabs) {
+      const on = other === tab;
+      other.setAttribute("aria-selected", String(on));
+      other.tabIndex = on ? 0 : -1;
+      document.getElementById(other.getAttribute("aria-controls")!)!.hidden = !on;
+    }
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => choose(tab));
+    tab.addEventListener("keydown", (event) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: -1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      const next = tabs.at(to % tabs.length)!;
+      choose(next);
+      next.focus();
+    });
+  });
+</script>
+
+<style>
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--round); overflow: hidden; }
+  .tabs { display: flex; padding-inline: 0.75rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .tabs button { min-height: 2.875rem; padding: 0 0.875rem; border: 0; background: none; color: var(--muted); font: 500 0.9375rem var(--sans); cursor: pointer; white-space: nowrap; }
+  .tabs button:hover { color: var(--ink); }
+  .tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); }
+  .tabs button:focus-visible, .code:focus-visible { outline-offset: -3px; }
+  .code { overflow-x: auto; }
+  pre { width: max-content; min-width: 100%; padding: 1.5rem 0; font-size: clamp(0.8125rem, 0.7rem + 0.4vw, 1rem); line-height: 1.75; }
+  code { font-size: inherit; }
+  .rest { display: block; padding-inline: 1.5rem; padding-left: calc(1.5rem + 2ch); color: var(--muted); min-height: 1lh; }
+  del, ins { display: block; padding-inline: 1.5rem; text-decoration: none; }
+  del { color: var(--muted); }
+  del b { font-weight: 400; background: linear-gradient(currentColor, currentColor) 0 55% / 100% 1px no-repeat; }
+  ins { background: var(--panel); color: var(--ink); }
+  ins b { font-weight: 600; }
+  @media (max-width: 40rem) {
+    /* the address is what matters, so it goes on in the next line instead of out of sight */
+    pre { width: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .rest, del, ins { padding-inline: calc(0.875rem + 2ch) 0.875rem; }
+    del, ins { text-indent: -2ch; }
+  }
+  .play del b { animation: strike 0.35s 0.7s ease-out backwards; }
+  .play ins { animation: arrive 0.45s 1.05s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; }
+  @keyframes strike { from { background-size: 0 1px; } }
+  @keyframes arrive { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+</style>

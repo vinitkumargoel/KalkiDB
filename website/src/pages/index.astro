@@ -1,9 +1,29 @@
 ---
 import Page from "../layouts/Page.astro";
 import HomeNumbers from "../components/HomeNumbers.astro";
+import Hero from "../home/Hero.astro";
+import OneLine from "../home/OneLine.astro";
+import Doors from "../home/Doors.astro";
+import Dashboard from "../home/Dashboard.astro";
+import Compatibility from "../home/Compatibility.astro";
+import Before from "../home/Before.astro";
+import Start from "../home/Start.astro";
 ---
 
-<Page title="KalkiDB" description="A small, fast database that your MongoDB drivers already know how to talk to.">
-  <div class="wrap" style="padding-block: var(--section)"><h1>KalkiDB</h1></div>
+<Page title="KalkiDB: a small, fast database for your MongoDB code" description="KalkiDB speaks MongoDB's protocol, so your drivers, queries and tools work as they are. One small program, written in Rust.">
+  <Hero />
+  <OneLine />
   <HomeNumbers />
+  <div class="sections">
+    <Doors />
+    <Dashboard />
+    <Compatibility />
+    <Before />
+  </div>
+  <Start />
 </Page>
+
+<style>
+  .sections { display: grid; gap: var(--section); padding-block: var(--section); }
+  .sections > :global(*) { min-width: 0; }
+</style>

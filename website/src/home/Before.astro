@@ -1,0 +1,25 @@
+---
+import GuideLink from "./GuideLink.astro";
+---
+
+<section class="wrap" aria-labelledby="before">
+  <header>
+    <h2 id="before">What to know before you rely on it</h2>
+    <p class="lead">A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use: nobody has run it in production. <GuideLink page="limits">All limits</GuideLink></p>
+  </header>
+  <dl>
+    <div><dt>Use data you have a copy of</dt><dd>Run it beside MongoDB first, and keep a backup. It can save every change to another place as it happens.</dd></div>
+    <div><dt>Indexes must fit in memory</dt><dd>Documents stay on disk, but memory grows with your indexes: a million documents with one extra index take 23 MB.</dd></div>
+    <div><dt>Sharding is the newest part</dt><dd>It passes our tests, but take a single server or a replica set where you can.</dd></div>
+    <div><dt>A power cut can lose the last 100 ms</dt><dd>That is so with MongoDB's defaults too. Write with <code>j: true</code> for what must not be lost.</dd></div>
+  </dl>
+</section>
+
+<style>
+  section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); }
+  header { display: grid; gap: 1.25rem; align-content: start; }
+  dl > div { padding-block: 1.25rem; border-top: 1px solid var(--line); }
+  dt { font-size: var(--title-3); font-weight: 600; letter-spacing: -0.01em; }
+  dd { margin-top: 0.25rem; color: var(--muted); max-width: var(--measure); }
+  @media (max-width: 56rem) { section { grid-template-columns: minmax(0, 1fr); } }
+</style>

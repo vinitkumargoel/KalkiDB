@@ -1,0 +1,31 @@
+---
+import { published, repository } from "../site";
+const steps = [
+  ...(published ? [{ text: "Build it. This takes a few minutes, and needs Linux, Rust and a C compiler.", code: `git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release` }] : []),
+  { text: "Start it. The data goes into that directory.", code: `${published ? "./" : ""}kalkidb --dbpath ./data` },
+  { text: "Look around, in the shell or in the dashboard at localhost:28017.", code: `${published ? "./" : ""}kalkidb shell` },
+  { text: "Copy a database over from MongoDB, here with KalkiDB on port 27018, and run your tests against it.", code: "mongodump --uri mongodb://localhost:27017 --db shop --archive |\n  mongorestore --uri mongodb://localhost:27018 --archive" },
+];
+---
+
+<section aria-labelledby="start">
+  <div class="wrap">
+    <header>
+      <h2 id="start">Try it with your own data</h2>
+      {!published && <p class="lead">The downloads aren't public yet. This is all it takes once you have the program.</p>}
+      <a class="button main" href="/guide">Read the guide</a>
+    </header>
+    <ol>
+      {steps.map((step) => <li><p>{step.text}</p><pre tabindex="0"><code>{step.code}</code></pre></li>)}
+    </ol>
+  </div>
+</section>
+
+<style>
+  section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
+  .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); }
+  header { display: grid; gap: 1.25rem; align-content: start; justify-items: start; }
+  ol { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
+  pre { margin-top: 0.625rem; padding: 0.875rem 1.125rem; border-radius: var(--round-small); background: var(--panel); overflow-x: auto; font-size: 0.9375rem; line-height: 1.65; }
+  @media (max-width: 56rem) { .wrap { grid-template-columns: minmax(0, 1fr); } }
+</style>
