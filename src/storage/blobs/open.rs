@@ -207,7 +207,12 @@ impl Blobs {
         }
         let drives = Drives::load(&dir, places.clone(), false)?;
         for s in drives.iter().map(|d| d.open_all()).collect::<io::Result<Vec<_>>>()?.into_iter().flatten() {
-            found.extend(Volume::open_file(&dir.join(name(s.id())), Body::Many(s))?);
+            let v = Volume::open_file(&dir.join(name(s.id())), Body::Many(s.clone()))?;
+            // (it was just begun when the server ended, and all drives say that nothing was ever in it)
+            if v.is_none() && !s.doubt() && drives.as_ref().is_some_and(|d| d.all_good()) {
+                s.doom();
+            }
+            found.extend(v);
         }
         found.sort_by_key(|v| v.id);
         let mut all = vec![];

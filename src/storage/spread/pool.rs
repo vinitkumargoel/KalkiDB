@@ -52,6 +52,8 @@ pub struct Drives {
     live: Mutex<HashMap<u64, Weak<Spread>>>,
     /// Volumes that were deleted since the start. What is still found of them goes.
     gone: Mutex<HashSet<u64>>,
+    /// Those that are being begun, some of whose parts may be there already.
+    begun: Mutex<HashSet<u64>>,
     /// Volumes of which too few parts are there, and how many were found. `true`: all drives were there then.
     away: Mutex<BTreeMap<u64, (usize, bool)>>,
     /// The drives are to be gone through again.
@@ -155,6 +157,7 @@ impl Drives {
             all: RwLock::new(all),
             live: Default::default(),
             gone: Default::default(),
+            begun: Default::default(),
             away: Default::default(),
             look: Default::default(),
             probes: Default::default(),
@@ -246,14 +249,17 @@ impl Drives {
     pub(super) fn volumes(&self) -> Vec<Arc<Spread>> {
         lock(&self.live).values().filter_map(|w| w.upgrade()).collect()
     }
-    /// The highest id of a volume that can't be read now.
+    /// The highest id of a volume that can't be read now, or that was begun and never used.
     pub(in crate::storage) fn highest(&self) -> u64 {
-        lock(&self.away).keys().max().copied().unwrap_or(0)
+        lock(&self.away).keys().max().copied().max(lock(&self.gone).iter().max().copied()).unwrap_or(0)
     }
     /// A new volume for files.
     pub(in crate::storage) fn begin(self: &Arc<Self>, vol: u64) -> io::Result<Arc<Spread>> {
         let (used, spare) = (self.used(), lock(&self.conf).spare);
-        Spread::create(self, vol, &used, spare)
+        lock(&self.begun).insert(vol);
+        let s = Spread::create(self, vol, &used, spare);
+        lock(&self.begun).remove(&vol);
+        s
     }
     /// How much content fits on the drives in all, and how much more. None: too few of them can be used.
     pub(in crate::storage) fn room(&self) -> Option<(u64, u64)> {
@@ -399,6 +405,12 @@ impl Drives {
         self.look.store(false, Release);
         let mut all = vec![];
         for (vol, parts) in self.parts() {
+            // (only now can nobody be about to write to it)
+            if !self.quiet && !self.incomplete() && super::open::only_begun(vol, &parts) {
+                self.gone(vol);
+                self.look_again();
+                continue;
+            }
             all.extend(self.open_one(vol, &parts)?);
         }
         let n = lock(&self.away).len();
@@ -409,7 +421,7 @@ impl Drives {
     }
     fn open_one(self: &Arc<Self>, vol: u64, parts: &[(usize, Arc<Drive>)]) -> io::Result<Option<Arc<Spread>>> {
         let s = Spread::open(self, vol, parts)?;
-        if s.is_none() {
+        if s.is_none() && !lock(&self.gone).contains(&vol) {
             lock(&self.away).insert(vol, (parts.len(), !self.incomplete()));
         }
         Ok(s)
@@ -437,6 +449,9 @@ impl Drives {
                 for (n, d) in parts {
                     drop(d.ask_if(d.writes(), move |p| p.remove(&name(vol, n))));
                 }
+                continue;
+            }
+            if lock(&self.begun).contains(&vol) {
                 continue;
             }
             let live = lock(&self.live).get(&vol).and_then(|w| w.upgrade());

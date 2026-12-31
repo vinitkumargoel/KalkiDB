@@ -282,6 +282,29 @@ fn a_drive_that_hangs_holds_up_nobody_for_long() {
     w.sim.slow("d0", false);
     w.settle("it answers again");
 }
+/// The server ends, or the power goes, when it has just begun a volume.
+#[test]
+fn what_was_only_begun_goes() {
+    for fuse in 1..60 {
+        let mut w = World::on(4, 2);
+        w.sim.fuse.store(fuse, Release);
+        _ = w.put(1000);
+        w.blobs = None;
+        w.sim.crash();
+        w.start().unwrap();
+        let since = Instant::now();
+        let left = |w: &World| (0..4).flat_map(|i| w.sim.files(&format!("d{i}"))).filter(|f| f.0.contains(".part")).collect::<Vec<_>>();
+        // (one that has its first bytes takes the next file)
+        w.files.clear();
+        let id = w.put(1000).unwrap();
+        w.check("another one after it");
+        w.files.clear();
+        w.b().remove(&[id]);
+        while w.tend() || !left(&w).is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(10), "after {fuse}: {:?}\n{}", left(&w), w.b().told());
+        }
+    }
+}
 /// An old copy of the data directory knows less than the drives have, and must not delete that.
 #[test]
 fn an_old_copy_deletes_nothing() {

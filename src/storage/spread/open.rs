@@ -91,6 +91,13 @@ fn walk(f: &dyn Shard, vol: u64, part: usize, len: u64) -> Walked {
     }
     (met, w.read)
 }
+/// Was a volume with these parts only begun, and nothing was ever in it? The server ended in that moment then.
+pub(super) fn only_begun(vol: u64, parts: &[(usize, Arc<Drive>)]) -> bool {
+    parts.iter().all(|(n, d)| {
+        let n = *n;
+        d.ask_if(d.reads(), move |p| p.open(&name(vol, n))?.map_or(Ok(0), |f| f.len())).get().is_ok_and(|len| len <= FRONT as u64)
+    })
+}
 impl Spread {
     /// Opens a volume of which these parts were found. None: there are too few of them.
     pub(super) fn open(all: &Arc<Drives>, vol: u64, parts: &[(usize, Arc<Drive>)]) -> io::Result<Option<Arc<Spread>>> {
