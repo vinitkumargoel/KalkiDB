@@ -1,7 +1,48 @@
 ---
-// The questions people ask before they try it.
+// The questions people ask before they try it. All of it is open on the page, so that find-in-page reaches every answer.
+import GuideLink from "./GuideLink.astro";
+import { questions } from "./questions";
+
+// The first sentence is the answer and is set in ink; what follows explains it.
+const parts = (answer: string) => answer.match(/^(.*?\.)(\s.*)?$/s)!;
+// An option of the server, as --s3 31017, is not broken over two lines.
+const pieces = (text = "") => text.split(/(--\w+(?: \d+)?)/);
+const whole = (piece: string) => (piece.startsWith("--") ? "option" : undefined);
 ---
 
 <section class="wrap" aria-labelledby="questions">
-  <h2 id="questions">Questions</h2>
+  <header>
+    <h2 id="questions">MongoDB and S3 in one server: what people ask</h2>
+  </header>
+  <div class="list">
+    {questions.map(({ question, answer, page, link }) => {
+      const [, first, rest] = parts(answer);
+      return (
+        <div class="one">
+          <h3>{question}</h3>
+          <div class="answer">
+            <p><span class="first">{first}</span>{pieces(rest).map((piece) => <span class={whole(piece)}>{piece}</span>)}</p>
+            {page && <p class="more"><GuideLink page={page}>{link}</GuideLink></p>}
+          </div>
+        </div>
+      );
+    })}
+  </div>
 </section>
+
+<style>
+  h2 { max-width: 40rem; }
+  .list { margin-top: clamp(2rem, 5vw, 3.5rem); }
+  .one { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 0.625rem clamp(2rem, 6vw, 6rem); padding-block: 1.75rem; border-top: 1px solid var(--line); }
+  .one:last-child { padding-bottom: 0; }
+  h3 { line-height: 1.35; max-width: 24rem; }
+  .answer { max-width: var(--measure); color: var(--muted); }
+  h3, .answer > p:first-child { margin-top: 0; }
+  .first { color: var(--ink); }
+  .option { white-space: nowrap; }
+  .more { margin-top: 0.5rem; font-size: 1rem; color: var(--ink); }
+  .more:empty { display: none; }
+  .more :global(a) { display: inline-block; padding-block: 0.125rem; }
+  @media (pointer: coarse) { .more :global(a) { padding-block: 0.625rem; } }
+  @media (max-width: 56rem) { .one { grid-template-columns: minmax(0, 1fr); } }
+</style>
