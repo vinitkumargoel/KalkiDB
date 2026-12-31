@@ -211,7 +211,7 @@ impl Given {
             }
             let key = key.map(|k| Key::read(&k)).transpose()?;
             let before = before.map(|b| Before::parse(&b)).transpose()?;
-            return Ok(Ask { from: From::Archive(from_archive::Wanted { at, line, key, before, even }), hosts, to });
+            return Ok(Ask { from: From::Archive(from_archive::Wanted { at, line, key, before, even, data_only: false }), hosts, to });
         }
         let (backup, changes) = (need(backup, "--backup")?.into(), need(changes, "--changes")?.into());
         let (before, to) = (need(before, "--before")?, need(dbpath, "--dbpath")?.into());

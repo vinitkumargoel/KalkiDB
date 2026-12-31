@@ -417,7 +417,7 @@ const TUNE = [
 async function loadServer() {
   // dbStats tells of the disk, and needs the name of a database that this user may read
   const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
-  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past]);
+  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, loadRestore()]);
   Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
 }
 const memoryOf = () => Number(D.now.all[MEMORY]) * 1024;
@@ -457,6 +457,7 @@ function settingsTab() {
 function backupTab() {
   const b = D.saved;
   return (D.maySave ? `<section><div class="head"><h2>Continuous backup</h2>${b ? late() || b.state === "failing" ? state("bad", "Behind") : b.state === "waiting" ? state("info", "Waiting") : state("ok", "Up to date") : ""}</div>${b ? facts([["State", savedFact()], b.savedUpTo && ["Holds all up to", moment(b.savedUpTo)], ["Full backup", b.fullBackupSince ? "Is being made" : b.lastFullBackup ? since(b.lastFullBackup) : "None yet"], ["Encryption", b.encrypted ? state("ok", "On") : "Off. The option <code>--backupKey</code> turns it on"]]) : `<p class="help">The server sends every change to another disk, and can restore any moment of the last days. Add these options; it needs a replica set, if only of one member.</p>${copy("--replSet rs0 --backupTo /mnt/other-disk")}`}</section>` : "")
+    + restoreSection()
     + `<section><h2>Manual backup</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p><div class="a-two"><div><h3>Back up</h3>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">Documents that are there already stay as they are. To replace whole collections instead, add <code>--drop</code>.</p>${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</div></div></section>`;
 }
 const SERVER_PAGE = {

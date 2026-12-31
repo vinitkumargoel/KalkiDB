@@ -35,6 +35,11 @@ pub fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("restore") => restore::command(args),
+        // (what restoreBackup starts, to read a backup in a process of its own)
+        Some("restore-stream") => {
+            bring_commands();
+            backups::online::stream()
+        }
         Some("backup") => tool::command(args),
         Some("logs") => diary::export::command(args),
         Some("shell") => shell::command(args),
@@ -80,7 +85,7 @@ fn serve() {
         repair(&o.dir, to)
     }
     apply(&o);
-    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
+    bring_commands();
     if o.part == Part::Router {
         // a new one, or none: what is there already is somebody else's
         sys::new_private_dir(std::path::Path::new(&o.dir)).unwrap_or_else(|e| quit(format!("{}: {e}", o.dir)));
@@ -148,6 +153,9 @@ fn serve() {
         quit(format!("{}:{}: {e}", o.bind, o.port));
     }
     say('I', "CONTROL", "stopped cleanly");
+}
+fn bring_commands() {
+    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
 }
 /// Something is wrong with the data directory.
 fn bad(o: &Options, e: impl std::fmt::Display) -> ! {
