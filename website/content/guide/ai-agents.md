@@ -6,7 +6,7 @@ group: Tools
 order: 25
 ---
 
-MCP (Model Context Protocol) is the way AI agents such as Claude Code, Codex and Cursor use outside tools, and KalkiDB, a MongoDB-compatible database, is itself an MCP server: there is nothing else to install. At first an agent only reads what you choose. It changes something only with your permission.
+KalkiDB is a database for AI agents: a MongoDB-compatible database that is itself an MCP server, so there is nothing else to install. MCP (Model Context Protocol) is the way agents such as Claude Code, Codex and Cursor use outside tools. At first an agent only reads what you choose. It changes something only with your permission.
 
 ## Start the MCP server
 

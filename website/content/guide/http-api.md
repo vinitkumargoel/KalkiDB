@@ -6,7 +6,7 @@ group: Tools
 order: 26
 ---
 
-KalkiDB has an HTTP API built in: send MongoDB's commands as web requests with JSON. It is for serverless functions, which can't keep a connection to a database open: Cloudflare Workers, Vercel Functions, AWS Amplify, and anything else that sends web requests. Each program has a key, and each key opens only the collections that you choose. A program that can reach the database's port is better off with [a driver](connect.md).
+KalkiDB, a MongoDB-compatible database, has an HTTP API built in, so Cloudflare Workers, Vercel Functions and AWS Amplify can send it MongoDB's queries as web requests with JSON. It is for serverless functions that can't keep a connection to a database open, and for anything else that sends web requests. Each program has a key, and each key opens only the collections that you choose. A program that can reach the database's port is better off with [a driver](connect.md).
 
 The package `@kalkidb/http` is tested in Node.js, Deno, Bun and Cloudflare's runtime. It has not been tried on Vercel or AWS Amplify themselves: there your code runs on Node.js, and the package needs only `fetch`.
 

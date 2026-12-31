@@ -12,9 +12,36 @@ import Compatibility from "../home/Compatibility.astro";
 import Before from "../home/Before.astro";
 import Questions from "../home/Questions.astro";
 import Start from "../home/Start.astro";
+import { questions } from "../home/questions";
+import { address } from "../seo";
+import { tagline } from "../site";
+
+const title = "KalkiDB: AI-first, MongoDB and S3 compatible database";
+const description = "AI-first, MongoDB-compatible and S3-compatible database: one server, written in Rust, with MCP for AI agents and HTTP for serverless built in.";
+const home = Astro.site && address("/", Astro.site);
+// only what the page shows; no download address while there is nothing to download
+const data = [
+  { "@type": "WebSite", name: "KalkiDB", url: home, description: tagline },
+  {
+    "@type": "SoftwareApplication",
+    name: "KalkiDB",
+    url: home,
+    image: Astro.site && address("/share.png", Astro.site),
+    description: tagline,
+    applicationCategory: "DeveloperApplication",
+    applicationSubCategory: "Database",
+    operatingSystem: "Linux",
+    license: "https://www.apache.org/licenses/LICENSE-2.0",
+    offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+  },
+  {
+    "@type": "FAQPage",
+    mainEntity: questions.map(({ question, answer }) => ({ "@type": "Question", name: question, acceptedAnswer: { "@type": "Answer", text: answer } })),
+  },
+];
 ---
 
-<Page title="KalkiDB: MongoDB-compatible database and S3 storage in one server" description="One server, written in Rust, for your documents and your files. It speaks MongoDB's protocol and S3's, so the drivers and libraries you have work as they are.">
+<Page {title} {description} {data}>
   <Hero />
   <div class="sections">
     <Agents />

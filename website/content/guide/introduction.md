@@ -46,7 +46,7 @@ The answer to the second line is the document, with an `_id` that the database g
 [ { _id: ObjectId('…'), name: 'heron', legs: 2 } ]
 ```
 
-Of 561 tested features, 538 give MongoDB's answer in every case: 14,369 of 14,423 cases. An application usually only needs another address. [What differs from MongoDB](limits.md)
+As a MongoDB alternative written in Rust, it is tested against the real one: of 561 tested features, 538 give MongoDB's answer in every case: 14,369 of 14,423 cases. An application usually only needs another address. [What differs from MongoDB](limits.md)
 
 ## What else it does
 

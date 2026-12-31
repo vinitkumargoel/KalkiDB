@@ -5,6 +5,8 @@ import Contents from "../../guide/Contents.astro";
 import Search from "../../guide/Search.astro";
 import { allPages, groupId, href } from "../../guide/pages";
 import { published } from "../../site";
+import { needsRepository, notPublic } from "../../guide/markdown-copy";
+import { address } from "../../seo";
 import "../../guide/prose.css";
 
 export async function getStaticPaths() {
@@ -14,11 +16,25 @@ export async function getStaticPaths() {
 const { page, before, after } = Astro.props;
 const { Content, headings } = await render(page);
 const parts = headings.filter((h) => h.depth === 2);
-// These pages tell how to get something out of the repository.
-const needsRepository = ["install", "embedded", "node-clients"].includes(page.id);
+const at = (path: string) => address(path, Astro.site);
+const group = `/guide#${groupId(page.data.group)}`;
+const data = [
+  {
+    "@type": "TechArticle",
+    headline: page.data.title,
+    description: page.data.description,
+    url: at(href(page)),
+    inLanguage: "en",
+    isPartOf: { "@type": "WebSite", name: "KalkiDB", url: Astro.site && at("/") },
+  },
+  {
+    "@type": "BreadcrumbList",
+    itemListElement: [["Guide", "/guide"], [page.data.group, group], [page.data.title, href(page)]].map(([name, path], i) => ({ "@type": "ListItem", position: i + 1, name, item: at(path) })),
+  },
+];
 ---
 
-<Page title={`${page.data.title}: KalkiDB guide`} description={page.data.description}>
+<Page title={page.data.seo} description={page.data.description} type="article" markdown={`${href(page)}.md`} {data}>
   <div class="wrap guide">
     <div class="side">
       <Search />
@@ -33,7 +49,7 @@ const needsRepository = ["install", "embedded", "node-clients"].includes(page.id
         <nav class="crumbs" aria-label="Breadcrumb">
           <ol>
             <li><a href="/guide">Guide</a></li>
-            <li><a href={`/guide#${groupId(page.data.group)}`}>{page.data.group}</a></li>
+            <li><a href={group}>{page.data.group}</a></li>
             <li aria-current="page">{page.data.title}</li>
           </ol>
         </nav>
@@ -49,10 +65,10 @@ const needsRepository = ["install", "embedded", "node-clients"].includes(page.id
         </details>
       )}
       <div class="prose">
-        {!published && needsRepository && (
+        {!published && needsRepository.includes(page.id) && (
           <aside class="callout">
             <p class="kind">Not public yet</p>
-            <p>KalkiDB's source, downloads and Docker image can't be reached by everyone yet. This page describes how it works once they can.</p>
+            <p>{notPublic}</p>
           </aside>
         )}
         <Content />

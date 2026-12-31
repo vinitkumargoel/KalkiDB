@@ -1,6 +1,6 @@
 ---
 title: The shell
-seo: "KalkiDB shell: a built-in mongosh alternative | KalkiDB"
+seo: "Built-in alternative to mongosh: the shell | KalkiDB"
 description: "kalkidb shell is a built-in alternative to mongosh: a JavaScript prompt for your MongoDB-compatible server, and one-off scripts."
 group: Tools
 order: 20

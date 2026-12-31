@@ -1,7 +1,7 @@
 ---
 title: Install
 description: "Install KalkiDB with Docker, as a Linux package or service, or build it from source with Rust. Also how to run it on Windows and macOS."
-seo: "Install KalkiDB: Docker, Linux, source | KalkiDB"
+seo: "Install with Docker, Linux or from source | KalkiDB"
 group: Start here
 order: 2
 ---
