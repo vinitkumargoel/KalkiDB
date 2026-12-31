@@ -122,7 +122,7 @@ impl Dashboard {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
         let mut sess = run::session(&srv, NAME, v.peer(), user.as_ref());
-        sess.person = true;
+        (sess.person, sess.safe) = (true, v.encrypted());
         if !comes {
             return Ok(stored::send(v, r, &mut sess));
         }
@@ -196,7 +196,7 @@ impl Ask<'_> {
                 self.noted("API key", &["list"], |sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
             "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
-            "/api/bucket" => self.noted("bucket", &["settings", "uploads"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
+            "/api/bucket" => self.noted("bucket", &["settings", "uploads", "policy"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
             "/api/storage" => self.noted("storage", &["health", "usage", "requests"], |sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
             "/api/console" => self.console(),
@@ -212,7 +212,7 @@ impl Ask<'_> {
     }
     fn session(&self) -> Session {
         let mut s = run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref());
-        s.person = true;
+        (s.person, s.safe) = (true, self.visit.encrypted());
         s
     }
     /// Changes a setting of the server's, and notes that in the change log.

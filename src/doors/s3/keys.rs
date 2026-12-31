@@ -60,6 +60,10 @@ impl S3Key {
         let rights = people::rights(cat, &key.id, &places, &policies, &groups);
         Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, rights, places, policies, groups })
     }
+    /// Is there a key with this id, whether or not it may come in?
+    pub fn is_there(cat: &Catalog, id: &str) -> bool {
+        KIND.user(cat, id).is_ok_and(|u| S3Key::of(cat, u).is_some())
+    }
     fn new(by: &str) -> S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
         S3Key { secret: secret(), ..S3Key::empty(id, by) }

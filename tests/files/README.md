@@ -27,6 +27,7 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
+| `access.py` | rights finer than a level: folders, single actions, policies with conditions, groups, a bucket's own policy, the same for people on the dashboard, and keys that an older program made (`OLD=<program>`) |
 | `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |

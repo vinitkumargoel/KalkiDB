@@ -37,7 +37,7 @@ use crate::base::err::*;
 use crate::base::hash::Md5;
 use crate::commands::auth;
 use crate::commands::cmd::{Server, Session};
-use crate::doors::run;
+use crate::doors::{run, s3};
 use crate::replication::files as others;
 use crate::storage::blobs::{Blobs, Id};
 use crate::types::bson::*;
@@ -172,6 +172,8 @@ impl Files {
         if self.bucket(name)?.is_some() {
             return Ok(false);
         }
+        // (one that was deleted in another way than here has left it)
+        s3::forget_policy(&self.srv, name)?;
         let new = doc(|o| {
             o.str("_id", name);
             o.raw(OID, b"id", &new_oid());

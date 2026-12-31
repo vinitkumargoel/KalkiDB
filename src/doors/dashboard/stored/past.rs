@@ -1,7 +1,9 @@
 //! Files as they were: older versions, and files that were deleted, in buckets that keep them (doors/files/versions.rs).
+use super::who::May;
 use super::{PAGE, shown};
 use crate::base::err::*;
 use crate::doors::files::{Files, Version};
+use crate::doors::s3::allow::Act;
 use crate::types::bson::*;
 use std::time::{Duration, Instant};
 
@@ -38,12 +40,13 @@ fn put_all(o: &mut Vec<u8>, all: &[Version]) {
     };
     o.raw(ARRAY, b"files", &V::array(all.iter().map(|v| V::own(DOC, one(v)))).b);
 }
-pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+pub(super) fn manage(files: &mut Files, may: &May, what: &str, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (bucket, key, version) = (text("bucket"), text("key"), text("version"));
     match what {
         // of one file, the newest first
         "versions" => {
+            may.need_list(Act::ListBucketVersions, bucket, key)?;
             let l = files.versions(bucket, key, after(body), PAGE)?;
             let (all, others): (Vec<_>, Vec<_>) = l.all.into_iter().partition(|v| v.card.key == key);
             put_all(o, &all);
@@ -52,8 +55,13 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], 
             }
             Ok(())
         }
-        "deleted" => deleted(files, bucket, text("prefix"), after(body), o),
+        "deleted" => {
+            may.need_list(Act::ListBucketVersions, bucket, text("prefix"))?;
+            deleted(files, bucket, text("prefix"), after(body), o)
+        }
         "undelete" => {
+            // (it takes away what says that the file is deleted, which is a version too)
+            keys.iter().try_for_each(|k| may.need(Act::DeleteObjectVersion, bucket, k))?;
             let mut n = 0;
             for k in keys {
                 n += undelete(files, bucket, k)? as i32;
@@ -61,8 +69,15 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], 
             o.i32("n", n);
             Ok(())
         }
-        "bringBack" => files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(())),
-        _ => files.remove_version(bucket, key, version, &|_| true)?.map_or_else(gone, |_| Ok(())),
+        "bringBack" => {
+            may.need(Act::GetObjectVersion, bucket, key)?;
+            may.need(Act::PutObject, bucket, key)?;
+            files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(()))
+        }
+        _ => {
+            may.need(Act::DeleteObjectVersion, bucket, key)?;
+            files.remove_version(bucket, key, version, &|_| true)?.map_or_else(gone, |_| Ok(()))
+        }
     }
 }
 /// Files whose newest version says that they were deleted.

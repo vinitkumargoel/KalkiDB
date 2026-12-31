@@ -9,13 +9,12 @@
 use super::host::Place;
 use super::no::{No, busy, denied};
 use super::sign::Signed;
-use super::allow::Facts;
+use super::allow::{Act, Facts, Rights};
 use super::asked::WORDS;
-use super::{Call, Query, buckets, list, objects, plain};
+use super::{Call, Query, buckets, list, objects, people, plain};
 use crate::doors::files::Files;
 use crate::doors::files::public::Public;
-use crate::doors::web_server::{Answer, Method, Request, Visit, Who};
-use std::net::IpAddr;
+use crate::doors::web_server::{Answer, Method, Peer, Request, Visit, Who};
 
 /// What a list may be asked for. (Whose files they are is not for strangers.)
 const LISTS: [&str; 8] = ["list-type", "prefix", "delimiter", "marker", "start-after", "continuation-token", "max-keys", "encoding-type"];
@@ -40,27 +39,29 @@ fn is_closed(word: &str) -> bool {
     changes || WORDS.contains(&word) || matches!(word, "versionId" | "uploads" | "uploadId" | "delete")
 }
 /// Answers a request that nobody has signed. That a file was deleted, and which versions there were, is not for strangers.
-pub fn visit(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, place: Place) -> Result<Answer, No> {
-    look(v, r, q, from, place).map_err(|no| if no.status.starts_with("404") { No { more: String::new(), ..no } } else { no })
+pub fn visit(v: &mut Visit, r: &Request, q: &Query, peer: Peer, proxied: bool, place: Place) -> Result<Answer, No> {
+    look(v, r, q, peer, proxied, place).map_err(|no| if no.status.starts_with("404") { No { more: String::new(), ..no } } else { no })
 }
-/// `from`: who sends it.
-fn look(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
+/// `peer`: who sends it. `proxied`: through a web server whose word is believed.
+fn look(v: &mut Visit, r: &Request, q: &Query, peer: Peer, proxied: bool, Place { bucket, key, hosted }: Place) -> Result<Answer, No> {
     let reads = matches!(r.method, Method::Get | Method::Head) && r.len == 0 && !r.chunked;
     if !reads || !buckets::is_name(&bucket) || q.all().any(|(k, _)| is_closed(k)) {
         return Err(unsigned());
     }
     let mut files = Files::new(v.server());
     let open = files.bucket(&bucket)?.map(|b| Public::of(&b)).filter(Public::is_open).ok_or_else(unsigned)?;
-    if !v.known_as(Who::Guest(from))? {
+    if !v.known_as(Who::Guest(peer.client))? {
         return Err(busy());
     }
     let lists = LISTS.iter().any(|w| q.has(w));
     let known = if key.is_empty() { &LISTS[..] } else { &FILES };
     let q = Query(q.all().filter(|(k, _)| known.contains(&&k[..])).cloned().collect());
-    let peer = v.peer().clone();
+    let refused = people::named(&*v.server().db.catalog()?, "", String::new());
     let mut c = Call { files, signed: Signed::nobody(), v, peer, facts: Facts::default(), r, q, bucket, key, hosted, about: "" };
-    match &open.index {
-        _ if c.key.is_empty() && (lists || open.index.is_none()) => match (open.lists(), r.method) {
+    c.facts = Facts::of(&c, proxied);
+    let open = Open { all: open, refused };
+    match &open.all.index {
+        _ if c.key.is_empty() && (lists || open.all.index.is_none()) => match (open.lists(&c), r.method) {
             (false, _) => Err(unsigned()),
             (_, Method::Head) => buckets::head(&mut c),
             _ => list::files(&mut c),
@@ -69,14 +70,27 @@ fn look(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key
         None => file(&mut c, &open),
     }
 }
-fn file(c: &mut Call, open: &Public) -> Result<Answer, No> {
-    if open.shows(&c.key) { objects::get(c) } else { Err(unsigned()) }
+/// What the bucket is opened for, and what its policy refuses to everyone all the same.
+struct Open {
+    all: Public,
+    refused: Rights,
+}
+impl Open {
+    fn lists(&self, c: &Call) -> bool {
+        self.all.lists() && !self.refused.is_refused(Act::ListBucket, &c.bucket, "", &c.facts)
+    }
+    fn shows(&self, c: &Call, key: &str) -> bool {
+        self.all.shows(key) && !self.refused.is_refused(Act::GetObject, &c.bucket, key, &c.facts)
+    }
+}
+fn file(c: &mut Call, open: &Open) -> Result<Answer, No> {
+    if open.shows(c, &c.key) { objects::get(c) } else { Err(unsigned()) }
 }
 
 // ---- websites ----
 
 /// A page of a website. A folder shows its index page, and what is not there the error page.
-fn site(c: &mut Call, open: &Public, index: &str) -> Result<Answer, No> {
+fn site(c: &mut Call, open: &Open, index: &str) -> Result<Answer, No> {
     // (without the slash, the links of the page would lead elsewhere)
     if c.key.is_empty() && !c.r.path.ends_with('/') {
         return Ok(to_folder(c.r));
@@ -91,11 +105,11 @@ fn site(c: &mut Call, open: &Public, index: &str) -> Result<Answer, No> {
     };
     if !folder {
         let page = format!("{}/{index}", c.key);
-        if open.shows(&page) && c.files.card(&c.bucket, &page)?.is_some() {
+        if open.shows(c, &page) && c.files.card(&c.bucket, &page)?.is_some() {
             return Ok(to_folder(c.r));
         }
     }
-    match open.error.as_ref().filter(|e| open.shows(e)) {
+    match open.all.error.as_ref().filter(|e| open.shows(c, e)) {
         Some(e) => error_page(c, e, no),
         None => Err(no),
     }

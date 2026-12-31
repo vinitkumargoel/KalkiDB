@@ -22,8 +22,10 @@ pub struct Policy {
     rules: Vec<Rule>,
 }
 /// A Statement.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 struct Rule {
+    /// The Principal of a bucket's own policy.
+    who: Whom,
     allows: bool,
     /// A bit for each action.
     acts: u128,
@@ -31,6 +33,15 @@ struct Rule {
     /// It is NotResource: everything but these.
     others: bool,
     when: Vec<Test>,
+}
+/// For whom a Statement counts.
+#[derive(Debug, PartialEq, Clone)]
+enum Whom {
+    /// For whoever has the policy.
+    Holder,
+    Everyone,
+    /// For the ids of keys and the names of users, as `Rights::principal` has them.
+    These(Vec<String>),
 }
 /// What a policy says to a question. A refusal wins over all else.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -139,7 +150,7 @@ fn may_fit(p: &[Tok], name: &str, begin: &str) -> bool {
 
 // ---- conditions ----
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 struct Test {
     how: How,
     /// It holds if none of the values is right.
@@ -179,7 +190,7 @@ impl Compared {
         })
     }
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 enum Value {
     Text(Pattern),
     Number(f64),
@@ -355,6 +366,22 @@ impl Test {
 impl Policy {
     /// Reads one. An error says what is wrong with it, for whoever has written it.
     pub fn read(text: &str) -> Result<Policy, String> {
+        Policy::read_with(text, &|s| Rule::read(s))
+    }
+    /// The policy of a bucket, which says for whom it counts and is about this bucket alone.
+    pub fn of_bucket(text: &str, bucket: &str) -> Result<Policy, String> {
+        Policy::read_with(text, &|s| {
+            let (who, rest) = (principal(s)?, doc(|o| iter(s).filter(|e| e.key != b"Principal").for_each(|e| o.el(&e))));
+            let itself = format!("{ARN}{bucket}");
+            for r in ["Resource", "NotResource"].iter().filter_map(|n| get(s, n.as_bytes())).filter_map(|e| texts(&e)).flatten() {
+                if r.strip_prefix(&itself).is_none_or(|r| !r.is_empty() && !r.starts_with('/')) {
+                    return Err(format!("The resource {r} is not in this bucket: it has to begin with {itself}."));
+                }
+            }
+            Ok(Rule { who, ..Rule::read(&rest)? })
+        })
+    }
+    fn read_with(text: &str, rule: &dyn Fn(&[u8]) -> Result<Rule, String>) -> Result<Policy, String> {
         if text.len() > LONGEST {
             return Err(format!("A policy can have {} KB.", LONGEST >> 10));
         }
@@ -368,10 +395,10 @@ impl Policy {
             match (e.key, e.as_str()) {
                 (b"Version", Some("2012-10-17")) | (b"Id", Some(_)) => {}
                 (b"Version", _) => return Err("The Version of a policy has to be \"2012-10-17\".".into()),
-                (b"Statement", _) if e.t == DOC => rules.push(Rule::read(e.v)?),
+                (b"Statement", _) if e.t == DOC => rules.push(rule(e.v)?),
                 (b"Statement", _) if e.t == ARRAY && e.items().all(|s| s.t == DOC) => {
                     for s in e.items() {
-                        rules.push(Rule::read(s.v)?);
+                        rules.push(rule(s.v)?);
                     }
                 }
                 (k, _) => return Err(format!("The policy has a {} that means nothing.", String::from_utf8_lossy(k))),
@@ -381,6 +408,23 @@ impl Policy {
             return Err(format!("A policy has from 1 to {MOST_PARTS} Statements."));
         }
         Ok(Policy { rules })
+    }
+    /// Refuses everything. It takes the place of one that can't be read, which may have refused something.
+    pub fn shut() -> Policy {
+        Policy { rules: vec![Rule { who: Whom::Everyone, allows: false, acts: u128::MAX, on: vec![], others: true, when: vec![] }] }
+    }
+    /// All whom a bucket's policy names.
+    pub fn named(&self) -> impl Iterator<Item = &String> {
+        self.rules.iter().flat_map(|r| if let Whom::These(all) = &r.who { &all[..] } else { &[] })
+    }
+    /// What counts for this one of a bucket's policy. `principal`: empty for someone without a key. None: nothing.
+    pub fn for_one(&self, principal: &str) -> Option<Policy> {
+        let is = |r: &&Rule| match &r.who {
+            Whom::These(all) => all.iter().any(|p| p == principal),
+            _ => true,
+        };
+        let rules: Vec<Rule> = self.rules.iter().filter(is).cloned().collect();
+        (!rules.is_empty()).then_some(Policy { rules })
     }
     /// What it says to this, asked by whoever has this name.
     pub fn verdict(&self, act: Act, bucket: &str, key: &str, name: &str, facts: &Facts) -> Verdict {
@@ -444,8 +488,27 @@ impl Rule {
         let all = named.iter().fold(0, |a, b| a | b);
         let acts = if not { !all } else { all };
         let when = get(s, b"Condition").map_or(Ok(vec![]), |c| conditions(&c, acts))?;
-        Ok(Rule { allows, acts, on, others, when })
+        Ok(Rule { who: Whom::Holder, allows, acts, on, others, when })
     }
+}
+/// Whom a Statement of a bucket's policy names. A key is a user with its id for a name; a user of another database than admin has that before
+/// the name, as a path: arn:aws:iam:::user/shop/ann. The account, twelve digits with AWS, says nothing here.
+fn principal(s: &[u8]) -> Result<Whom, String> {
+    const HOW: &str = "The Principal has to be \"*\", or {\"AWS\": \"arn:aws:iam:::user/<name>\"} with the id of a key or the name of a user, or a list of these.";
+    let who = get(s, b"Principal").ok_or("A Statement in the policy of a bucket needs a Principal, which says for whom it counts.")?;
+    let all = match who.t {
+        DOC if iter(who.v).count() == 1 => get(who.v, b"AWS").and_then(|a| texts(&a)).ok_or(HOW)?,
+        _ => return if who.as_str() == Some("*") { Ok(Whom::Everyone) } else { Err(HOW.into()) },
+    };
+    if all == ["*"] {
+        return Ok(Whom::Everyone);
+    }
+    let one = |a: &String| {
+        let (account, name) = a.strip_prefix("arn:aws:iam::")?.split_once(":user/")?;
+        let fits = (account.is_empty() || account.len() == 12 && account.bytes().all(|c| c.is_ascii_digit())) && !name.is_empty() && !name.contains(['*', '?']);
+        fits.then(|| name.to_string())
+    };
+    all.iter().map(one).collect::<Option<Vec<_>>>().map(Whom::These).ok_or_else(|| HOW.into())
 }
 /// The actions that a text names, as "s3:GetObject" or "s3:Get*".
 fn actions(a: &str) -> Result<u128, String> {
@@ -583,6 +646,19 @@ mod tests {
             assert!(bad != GOOD && one(&bad).is_err(), "{bad}");
         }
         assert!(Policy::read("").is_err() && Policy::read("{}").is_err() && Policy::read(r#"{"Version":"2008-10-17","Statement":[]}"#).is_err());
+    }
+    #[test]
+    fn of_a_bucket() {
+        let read = |who: &str, on: &str| Policy::of_bucket(&format!(r#"{{"Statement":{{"Effect":"Deny","Principal":{who},"Action":"s3:GetObject","Resource":"arn:aws:s3:::{on}"}}}}"#), "box").map(|p| p.rules[0].who.clone());
+        let these = |all: &[&str]| Ok(Whom::These(all.iter().map(|s| s.to_string()).collect()));
+        assert_eq!((read(r#""*""#, "box/*"), read(r#"{"AWS":"*"}"#, "box/*")), (Ok(Whom::Everyone), Ok(Whom::Everyone)));
+        assert_eq!(read(r#"{"AWS":["arn:aws:iam:::user/K1","arn:aws:iam::123456789012:user/shop/ann"]}"#, "box/a*"), these(&["K1", "shop/ann"]));
+        for who in [r#""K1""#, r#"{"AWS":"K1"}"#, r#"{"AWS":["*","arn:aws:iam:::user/a"]}"#, r#"{"AWS":"arn:aws:iam::1:user/a"}"#, r#"{"AWS":"arn:aws:iam:::root"}"#, r#"{"AWS":"arn:aws:iam:::user/*"}"#, r#"{"AWS":"*","Service":"a"}"#, "{}", "[]"] {
+            assert!(read(who, "box/*").is_err(), "{who}");
+        }
+        assert!(read(r#""*""#, "boxes/*").is_err() && read(r#""*""#, "*").is_err() && one(r#"{"Effect":"Deny","Action":"*","Resource":"*"}"#).is_ok());
+        let p = Policy::of_bucket(r#"{"Statement":{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam:::user/K1"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::box/*"}}"#, "box").unwrap();
+        assert!(p.for_one("K1").is_some() && p.for_one("K2").is_none() && p.for_one("").is_none() && p.named().eq(["K1"]));
     }
     #[test]
     fn what_changes() {

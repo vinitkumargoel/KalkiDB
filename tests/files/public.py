@@ -126,7 +126,7 @@ def settings(s):
     assert s3.get_bucket_policy(**b)["Policy"] == text and s3.get_bucket_policy_status(**b)["PolicyStatus"]["IsPublic"] is True
     # what we can't do is refused as a whole, and what was there stays
     p = json.loads(text)
-    for change, code in [({"Effect": "Deny"}, "NotImplemented"), ({"Condition": {"Bool": {"aws:SecureTransport": "true"}}}, "NotImplemented"), ({"Principal": {"AWS": "arn:aws:iam::1:root"}}, "NotImplemented"), ({"Action": "s3:*"}, "NotImplemented"),
+    for change, code in [({"Condition": {"Bool": {"aws:SecureTransport": "true"}}}, "NotImplemented"), ({"Principal": {"AWS": "arn:aws:iam::1:root"}}, "MalformedPolicy"), ({"Action": "s3:*"}, "NotImplemented"),
                          ({"Action": ["s3:GetObject", "s3:PutObject"]}, "NotImplemented"), ({"Resource": "arn:aws:s3:::other/*"}, "MalformedPolicy"), ({"Resource": "arn:aws:s3:::box/x"}, "NotImplemented")]:
         refused(lambda: s3.put_bucket_policy(**b, Policy=json.dumps({**p, "Statement": [p["Statement"][1], {**p["Statement"][0], **change}]})), code)
     refused(lambda: s3.put_bucket_policy(**b, Policy="hello"), "MalformedPolicy")

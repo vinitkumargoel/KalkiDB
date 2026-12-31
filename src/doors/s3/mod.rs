@@ -53,7 +53,8 @@ use crate::replication::files;
 use crate::types::bson::random_bytes;
 use host::Place;
 pub use keys::command;
-pub use people::command as access;
+pub use people::{command as access, of_name as rights_of};
+pub use public::{forget_policy, policy_of, set_policy};
 use no::{No, busy, invalid, no, not_here};
 use sign::{Payload, Signed};
 use std::io;
@@ -277,7 +278,7 @@ impl Door {
             (&of_form, Query::default(), f.key, f.signed)
         } else {
             if !visitors::is_signed(r, &q) {
-                return visitors::visit(v, r, &q, peer.client, Place { bucket, key, hosted });
+                return visitors::visit(v, r, &q, peer, proxied, Place { bucket, key, hosted });
             }
             let signed = sign::check(&srv, r, &q).map_err(|no| keys::refused(no, &peer))?;
             (r, q, key, signed)
