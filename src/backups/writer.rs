@@ -16,6 +16,11 @@ const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
 const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
 /// Whoever takes over sees after this time whether another one has done so too. The last one has it.
 const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
+/// What this member calls itself in the archive: its address in the set, which no other member has. (Several machines may well have the
+/// same host name, as copies of one have.)
+pub(super) fn own_name(srv: &Server) -> String {
+    srv.repl.as_ref().and_then(|r| r.own_address()).unwrap_or_else(|| srv.host())
+}
 /// Which of several members writes. All can be started with the same option.
 #[derive(Default)]
 pub(super) struct Writer {
@@ -41,7 +46,7 @@ impl Writer {
             r => r?,
         };
         let host = opt_str(&d, "host").unwrap_or("");
-        if host == srv.host() {
+        if host == own_name(srv) {
             self.me = true;
             return Ok(true);
         }
@@ -59,7 +64,7 @@ impl Writer {
             std::thread::sleep(SURE);
             let d = at.archive.vault.get_doc(&writer_of(&at.line))?;
             let host = opt_str(&d, "host").unwrap_or("");
-            if host != srv.host() {
+            if host != own_name(srv) {
                 (self.host, self.seen, self.since, self.me) = (host.into(), d, Some(Instant::now()), false);
                 return Ok(false);
             }
@@ -82,7 +87,7 @@ impl Writer {
     pub(super) fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
         let upto = if upto == 0 { at.archive.told(&at.line) } else { upto };
         let d = doc(|o| {
-            o.str("host", &srv.host());
+            o.str("host", &own_name(srv));
             o.date("upto", upto);
             put_stamp(o, "end", &at.done);
             if let Some(w) = &at.whole {

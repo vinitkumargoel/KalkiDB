@@ -418,7 +418,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 ## Backups
 
 - **`--backupTo` saves files too**, within seconds and each byte once: 100 GB of images take about 100 GB there, however many full backups are kept. Deleted ones go when `--backupKeep` is over. [How to set it up](backups.md)
-- **`kalkidb restore`** brings them back with the documents, to the same moment: files deleted later are there again. If the content of some is damaged or lost in the backup, it stops and names them. `--evenDamaged` restores the rest.
+- **`kalkidb restore`** brings them back with the documents, to the same moment: files deleted later are there again. If the content of some is damaged or lost in the backup, it stops and names them. `--evenDamaged` restores the rest. (Files that were still on their way when the server was lost don't stop it: [backups](backups.md).)
 - **In a replica set** another member that takes over the saving sends only what the backup lacks.
 - **While many files are on their way**, as the first time, the database's changes are saved all the same. `db.serverStatus().kalkidb.backup` has `fileBytesToSend` then, and `savedUpTo` says up to when everything is there
   with its files. A restore to a later moment names the files that had not come yet.

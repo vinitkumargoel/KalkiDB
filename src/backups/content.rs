@@ -79,11 +79,12 @@ impl<'a> Fetcher<'a> {
         Ok(Fetcher { archive, stage, listed, there, bad: vec![] })
     }
     /// Fetches what the cards of the data need. `until`: the moment it is of, in milliseconds. `late`: content of the newest files may not
-    /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it.
-    pub(super) fn run(mut self, db: &Db, until: i64, even: bool, late: bool) -> Res<Vec<String>> {
+    /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it, and whether files were
+    /// restored without content for that reason.
+    pub(super) fn run(mut self, db: &Db, until: i64, even: bool, late: bool) -> Res<(Vec<String>, bool)> {
         let mut needed = needed(db)?;
         if needed.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
         let newest = self.listed.keys().max().copied().unwrap_or(0);
         for id in self.listed.keys().filter(|id| !self.there.contains_key(id)) {
@@ -112,7 +113,7 @@ impl<'a> Fetcher<'a> {
         if hurt.is_empty() && !self.bad.is_empty() {
             notes.push(format!("WARNING: the backup is damaged, but no file that was restored needs what is lost: {}", self.bad.join("; ")));
         }
-        Ok(notes)
+        Ok((notes, late && !hurt.is_empty()))
     }
     /// Fetches these volumes. False: there is no room for them, which is only an error if they `must` be had.
     fn fetch(&mut self, ids: Vec<u64>, must: bool) -> Res<bool> {
