@@ -63,7 +63,7 @@ const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, {
 const pollOps = async () => D.ops = await list("admin", RUNNING);
 async function pollConns() {
   D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
-    { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", user: { $first: "$effectiveUsers.user" }, from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
+    { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
     { $sort: { n: -1 } }, { $limit: 100 }], cursor: { batchSize: 100 } });
 }
 
@@ -147,7 +147,7 @@ document.addEventListener("submit", async e => {
   else FORMS[form.dataset.form](f);
 });
 document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
-document.addEventListener("input", e => { if (e.target.id === "q") $("#hits").innerHTML = found(e.target.value); if (e.target.id === "treeq") sift(e.target); });
+document.addEventListener("input", e => { if (e.target.id === "treeq") sift(e.target) });
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
 document.addEventListener("click", e => { if (e.target.matches(".shell.open")) closeNav(true); if (e.target.id === "shade") leaveSide(); if (e.target === dlg && dlg.className) dlg.close() });
 addEventListener("hashchange", e => {

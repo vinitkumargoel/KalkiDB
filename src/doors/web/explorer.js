@@ -711,8 +711,13 @@ Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), p
 const loadView = async () => { if (kindOf() === "view" && D.info?.name !== S.coll) D.info = (await may(list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} })))?.[0] };
 Object.assign(ACT, {
   db: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } draw() },
-  open: a => { dlg.close(); if (where() !== "collections") { turnTo(...refs(a)); X.going = true; location.hash = hrefTo("collections", S.db, S.coll); return } return ACT.xopen(a) },
-  xopen: a => leave(() => { turnTo(...refs(a)); D.open.add(S.db); noteAddress(true); return part() }),
+  // who calls this may set S.tab or S.filter right after it
+  open: async a => {
+    dlg.close(); turnTo(...refs(a)); D.open.add(S.db);
+    if (where() !== "collections") { X.going = true; location.hash = hrefTo("collections", S.db, S.coll); return }
+    await null; noteAddress(true); return part();
+  },
+  xopen: a => leave(() => { X.doc = null; return ACT.open(a) }),
   xtab: a => leave(async () => { X.doc = null; S.tab = a; noteAddress(true); await part(); $("[role=tab][aria-selected=true]")?.focus() }),
   tab: a => ACT.xtab(a),
   xpane: () => { X.pane = !X.pane; try { localStorage.setItem("explorer.pane", X.pane ? "open" : "closed") } catch { } $(".x").classList.toggle("closed", !X.pane); hideTip(); $(X.pane ? ".tree [data-act=xpane]" : ".x-side").focus() },
@@ -812,6 +817,7 @@ Object.assign(FORMS, {
 });
 
 // ---- what the pointer and the keys do here ----
+addEventListener("beforeunload", e => { if (!cleanDoc() || Object.keys(X.drafts).length) e.preventDefault() });
 document.addEventListener("click", e => {
   const hint = e.target.closest("[data-hint]"), often = e.target.closest("[data-often]"), td = e.target.closest(".x-t td[data-c]");
   if (hint) return takeHint($("textarea", hint.closest(".x-code")), hint.dataset.hint);
