@@ -18,7 +18,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Can AI agents such as Claude Code and Codex use it?",
-    answer: "Yes, Claude Code, Codex, Grok Build (formerly Cursor) and other agents work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.",
+    answer: "Yes, Claude Code, Codex, Grok Build (formerly Cursor), Gemini CLI and other agents that can send a key work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.",
     page: "ai-agents",
     link: "AI agents over MCP",
   },
