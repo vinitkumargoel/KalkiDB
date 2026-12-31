@@ -9,6 +9,7 @@
 use super::host::Place;
 use super::no::{No, busy, denied};
 use super::sign::Signed;
+use super::allow::Facts;
 use super::asked::WORDS;
 use super::{Call, Query, buckets, lambda, list, objects, plain};
 use crate::doors::files::Files;
@@ -59,7 +60,8 @@ fn look(v: &mut Visit, r: &Request, q: &Query, from: IpAddr, Place { bucket, key
     let lists = LISTS.iter().any(|w| q.has(w));
     let known = if key.is_empty() { &LISTS[..] } else { &FILES };
     let q = Query(q.all().filter(|(k, _)| known.contains(&&k[..])).cloned().collect());
-    let mut c = Call { files, signed: Signed::nobody(), v, r, q, bucket, key, hosted, about: "" };
+    let peer = v.peer().clone();
+    let mut c = Call { files, signed: Signed::nobody(), v, peer, facts: Facts::default(), r, q, bucket, key, hosted, about: "" };
     match &open.index {
         _ if c.key.is_empty() && (lists || open.index.is_none()) => match (open.lists(), r.method) {
             (false, _) => Err(unsigned()),

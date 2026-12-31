@@ -172,6 +172,8 @@ with Server("--fileEventsTo", "127.0.0.1") as s:
     assert web.request("GET", at).status == 200 and web.request("GET", f"{at}?lambdaArn={arn()}").status == 403 and web.request("GET", f"{at}?lambdaarn").status == 403
     s.s3.create_bucket(Bucket="other")
     assert small(get(s3=s.client(*s.new_key([{"bucket": "other", "level": "manage"}]))))
+    for access in [{"bucket": "box", "folder": "strange/", "level": "read"}, {"bucket": "box", "can": ["upload"]}]:
+        assert get(s3=s.client(*s.new_key([access]))).status == 403
     assert len(p.asked) == n, "the program was asked although nobody may"
     reader = s.client(*s.new_key([{"bucket": "box", "level": "read"}]))
     assert get(s3=reader).data == TEXT.upper()

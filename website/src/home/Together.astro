@@ -52,7 +52,7 @@ const shared = ["One process", "One data directory", "One replica set", "Users a
     </div>
 
     {moments.map((m) => (
-      <pre class={`at at-${m.id} command`} tabindex="0" aria-label="Command that restores this moment"><code>{`kalkidb restore --from /mnt/backup/shop \\\n  --dbpath /data/restored --before 2026-12-30T`}<b>{m.time}</b>:00Z</code></pre>
+      <pre class={`at at-${m.id} command`} tabindex="0" role="region" aria-label="Command that restores this moment"><code>{`kalkidb restore --from /mnt/backup/shop \\\n  --dbpath /data/restored --before 2026-12-30T`}<b>{m.time}</b>:00Z</code></pre>
     ))}
   </fieldset>
   <p class="note">Start with <code>--replSet</code> and <code>--backupTo</code>: any moment of the last 7 days can be brought back, or of as many as you set. Up to about 10 seconds can be lost with the machine, and files still on their way then are named. <GuideLink page="backups">Set up backups</GuideLink></p>

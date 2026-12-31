@@ -17,6 +17,7 @@ mod types;
 mod regexes;
 mod scripts;
 mod language;
+mod search;
 mod storage;
 mod engine;
 mod pipeline;

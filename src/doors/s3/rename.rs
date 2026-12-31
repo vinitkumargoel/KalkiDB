@@ -1,4 +1,5 @@
 //! RenameObject: PUT /bucket/new?renameObject, with the old name in x-amz-rename-source.
+use super::allow::{Act, need};
 use super::conditions::{self, Conditions, Verdict};
 use super::no::{invalid, no, no_bucket, no_key, not_here, No};
 use super::{dates, plain, unescape, xml, Call};
@@ -85,6 +86,10 @@ pub fn rename(c: &mut Call) -> Result<Answer, No> {
             break;
         }
     }
+    // (the file goes from its old place, and what it is can be read in the new one)
+    c.allow(Act::GetObject, &c.bucket, &from)?;
+    c.allow(Act::DeleteObject, &c.bucket, &from)?;
+    c.only_while(vec![need(Act::PutObject, &c.bucket, &c.key), need(Act::GetObject, &c.bucket, &from), need(Act::DeleteObject, &c.bucket, &from)]);
     if from == c.key {
         return Err(invalid("The file has this name already."));
     }

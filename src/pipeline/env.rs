@@ -24,7 +24,7 @@ impl<'a> Env<'a> {
     pub fn new(host: &'a dyn Host, db: &'a Arc<Db>, elsewhere: Option<&'a Arc<dyn Elsewhere>>, run: &'a mut Run, dbname: &'a str) -> Env<'a> {
         Env { host, db, run, dbname, elsewhere, join: None }
     }
-    pub(super) fn again(&mut self) -> Env<'_> {
+    pub(crate) fn again(&mut self) -> Env<'_> {
         Env { host: self.host, db: self.db, run: self.run, dbname: self.dbname, elsewhere: self.elsewhere, join: None }
     }
     /// Who reads the collections, if this server doesn't do that itself.

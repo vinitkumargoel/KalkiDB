@@ -3,7 +3,9 @@
 //!
 //! A signature can only be checked by someone who has the secret itself, so a fingerprint is not enough: it is kept as it is, with the user
 //! of the key. storage/people.rs sees to it that nobody is shown it. Whoever can read the server's files or its backups can read it there.
+use super::allow::{Facts, Need, Place, Rights, places, put_places};
 use super::no::{No, busy, denied};
+use super::people;
 use crate::base::clock::now_ms;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
@@ -24,69 +26,66 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 static KIND: Kind = Kind { user: KEEPS.user, key: "KALKI", field: KEEPS.field, gone: "There is no such key any more." };
-const MOST_PLACES: usize = 200;
+pub const MOST_PLACES: usize = 200;
 /// The id and the secret are as long as those of AWS, since some programs count.
 const ID_LEN: usize = 20;
 const SECRET_LEN: usize = 40;
-
-/// What a key may do in a bucket. Each may do what those before it may.
-#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
-pub enum Level {
-    /// Get files and list them.
-    Read,
-    /// Store and delete them.
-    Write,
-    /// Make and delete the bucket itself, and change its settings.
-    Manage,
-}
-const LEVELS: [(&str, Level); 3] = [("read", Level::Read), ("write", Level::Write), ("manage", Level::Manage)];
-/// A bucket, and how much is allowed there. None: all buckets, also later ones.
-type Place = (Option<String>, Level);
 
 /// A key with its secret, for checking a signature. Whether it may come in now is asked after that, with `barred`.
 pub struct S3Key {
     pub id: String,
     pub secret: String,
     key: Key,
+    /// What it may do: what is said below, and what its groups may.
+    pub rights: Rights,
+    /// What it was given itself.
     places: Vec<Place>,
+    /// The names of its policies and groups.
+    policies: Vec<String>,
+    groups: Vec<String>,
 }
 impl S3Key {
     /// The one with this id. None: there is none, or it has lost its secret, as one that comes from a dump has.
     pub fn find(srv: &Server, id: &str) -> Option<S3Key> {
         let cat = srv.db.catalog().ok()?;
         let u = KIND.user(&cat, id).ok()?;
-        S3Key::of(u).filter(|k| !k.secret.is_empty() && u.roles.iter().any(|r| *r.0 == u.name && r.1 == "admin"))
+        S3Key::of(&cat, u).filter(|k| !k.secret.is_empty() && u.roles.iter().any(|r| *r.0 == u.name && r.1 == "admin"))
     }
     /// None: an ordinary user.
-    fn of(u: &User) -> Option<S3Key> {
-        // (two of them are no keys: they keep what events are signed with, and the settings of alerts)
-        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER && u.name != alerts::KEEPER)?;
+    fn of(cat: &Catalog, u: &User) -> Option<S3Key> {
+        // (three of them are no keys: they keep what events are signed with, the settings of alerts, and policies and groups)
+        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, alerts::KEEPER, people::KEEPER].contains(&&u.name[..]))?;
         let key = Key::of(&KIND, u, d)?;
-        Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, places: places(d).unwrap_or_default() })
+        let (places, policies, groups) = (places(d).unwrap_or_default(), people::words(d, "policies"), people::words(d, "groups"));
+        let rights = people::rights(cat, &key.id, &places, &policies, &groups);
+        Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, rights, places, policies, groups })
     }
     fn new(by: &str) -> S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
-        S3Key { id: id.clone(), secret: secret(), key: Key::with(&KIND, id, by), places: vec![] }
+        S3Key { secret: secret(), ..S3Key::empty(id, by) }
     }
     /// One that isn't kept anywhere, has no id and may do nothing.
     pub fn nobody() -> S3Key {
-        S3Key { id: String::new(), secret: String::new(), key: Key::with(&KIND, String::new(), ""), places: vec![] }
+        S3Key::empty(String::new(), "")
+    }
+    /// The label of each key, and all that is kept of it.
+    pub fn settings(cat: &Catalog) -> impl Iterator<Item = (&str, &[u8])> {
+        cat.users.iter().filter(|u| u.name != people::KEEPER).filter_map(|u| KIND.settings(u)).filter_map(|d| Some((opt_str(d, "label")?, d)))
+    }
+    fn empty(id: String, by: &str) -> S3Key {
+        S3Key { id: id.clone(), secret: String::new(), key: Key::with(&KIND, id, by), rights: Rights::default(), places: vec![], policies: vec![], groups: vec![] }
     }
     pub fn label(&self) -> &str {
         &self.key.label
     }
-    /// May it do this there? `bucket`: None asks whether it may in all buckets.
-    pub fn may(&self, bucket: Option<&str>, level: Level) -> bool {
-        self.places.iter().any(|(b, l)| *l >= level && (b.is_none() || b.as_deref() == bucket))
-    }
-    /// Says later whether this key may still do these things in these buckets: whether it is there, with the same secret, and not stopped. A
-    /// request that takes long asks each time before it changes something (files/which.rs).
-    pub fn still(&self, srv: &Arc<Server>, from: &Peer, needs: Vec<(String, Level)>) -> files::Still {
+    /// Says later whether this key may still do these things: whether it is there, with the same secret, not stopped, and with the rights that
+    /// it takes. A request that takes long asks each time before it changes something (files/which.rs).
+    pub fn still(&self, srv: &Arc<Server>, from: &Peer, needs: Vec<Need>, facts: Facts) -> files::Still {
         let (srv, id, secret, user, client, server) = (srv.clone(), self.id.clone(), self.secret.clone(), self.key.user, from.client, from.server);
         Arc::new(move || {
             let cat = srv.db.catalog()?;
             let now = S3Key::find(&srv, &id).filter(|k| k.key.user == user && k.secret == secret && k.key.barred(&cat, client, server).is_none());
-            if now.is_some_and(|k| needs.iter().all(|(b, l)| k.may(Some(b), *l))) { Ok(()) } else { err(UNAUTHORIZED, "This key may not do that any more.") }
+            if now.is_some_and(|k| needs.iter().all(|n| k.rights.has(n, &facts))) { Ok(()) } else { err(UNAUTHORIZED, "This key may not do that any more.") }
         })
     }
     /// Lets it in, or says why it can't come in now. Its signature is right.
@@ -145,25 +144,16 @@ impl S3Key {
     }
     /// What the list shows as well.
     fn put_settings(&self, o: &mut Vec<u8>) {
-        let one = |(bucket, level): &Place| {
-            V::own(
-                DOC,
-                doc(|o| {
-                    match bucket {
-                        Some(b) => o.str("bucket", b),
-                        None => o.raw(NULL, b"bucket", &[]),
-                    }
-                    o.str("level", LEVELS.iter().find(|l| l.1 == *level).map_or("", |l| l.0));
-                }),
-            )
-        };
-        o.raw(ARRAY, b"access", &V::array(self.places.iter().map(one)).b);
+        put_places(o, &self.places);
+        people::put_words(o, "policies", &self.policies);
+        people::put_words(o, "groups", &self.groups);
         o.bool("stopped", self.key.stopped);
     }
     /// The privileges of its role. The door runs no command as this user, so they let nobody in; but whoever makes a key has to have the
     /// right to give them away.
     fn privileges(&self) -> Vec<u8> {
-        let writes = self.places.iter().any(|p| p.1 >= Level::Write);
+        // (what a policy or a group gives can change later, and for that one needs the right to give all)
+        let writes = !self.policies.is_empty() || !self.groups.is_empty() || Rights { places: self.places.clone(), ..Rights::default() }.changes();
         let can = if writes { &["find", "insert", "update", "remove"][..] } else { &["find"] };
         let one = doc(|o| {
             o.doc(
@@ -184,25 +174,12 @@ impl S3Key {
     fn set(&mut self, d: &[u8]) -> Res<()> {
         self.key.set(d)?;
         self.places = places(d)?;
-        if self.places.is_empty() || self.places.len() > MOST_PLACES {
-            return bad(format!("A key needs from 1 to {MOST_PLACES} buckets that it may use, or {{bucket: null}} for all."));
+        (self.policies, self.groups) = (people::words(d, "policies"), people::words(d, "groups"));
+        if self.places.is_empty() && self.policies.is_empty() && self.groups.is_empty() || self.places.len() > MOST_PLACES {
+            return bad(format!("A key needs from 1 to {MOST_PLACES} buckets that it may use, or {{bucket: null}} for all. Without them it needs a policy or a group."));
         }
         Ok(())
     }
-}
-fn places(d: &[u8]) -> Res<Vec<Place>> {
-    let one = |e: El| {
-        // whoever leaves out or mistypes "bucket" would open all of them
-        let fits = iter(e.v).all(|x| matches!((x.key, x.t), (b"bucket", STR | NULL) | (b"level", STR)));
-        let Some(b) = get(e.v, b"bucket").filter(|_| fits) else { return bad("\"access\" has a list of {bucket, level}. The bucket is a name, or null for all buckets.") };
-        if let Some(b) = b.as_str().filter(|b| b.is_empty() || b.len() > 63 || !b.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'-'))) {
-            return bad(format!("\"{b}\" is no name of a bucket."));
-        }
-        let word = opt_str(e.v, "level").unwrap_or("");
-        let Some(level) = LEVELS.iter().find(|l| l.0 == word) else { return bad(format!("\"{word}\" is nothing that a key may do: it is read, write or manage.")) };
-        Ok((b.as_str().map(str::to_string), level.1))
-    };
-    get(d, b"access").filter(|a| a.t == ARRAY).iter().flat_map(|a| a.items()).map(one).collect()
 }
 /// Letters that nobody can guess. A byte that would favour some of them is passed over.
 fn random(n: usize, letters: &[u8]) -> String {
@@ -247,7 +224,7 @@ pub fn refused(no: No, from: &Peer) -> No {
 
 // ---- the command ----
 
-const FIELDS: [&str; 5] = ["label", "access", "expires", "from", "stopped"];
+const FIELDS: [&str; 7] = ["label", "access", "policies", "groups", "expires", "from", "stopped"];
 
 /// The command manageS3Keys: "list", "create", "update", "renew" and "delete". Only "create" and "renew" tell a secret, and only the new
 /// one. Nothing that it doesn't understand passes silently, as a key could then do more than was meant.
@@ -286,14 +263,14 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
             b"label" => made && e.t == STR,
             b"access" => made && e.t == ARRAY && iter(e.v).all(|x| x.t == DOC),
             b"expires" => made && (e.t == DATE && e.millis() > now_ms() || e.t == NULL),
-            b"from" => made && e.t == ARRAY && iter(e.v).all(|x| x.t == STR),
+            b"from" | b"policies" | b"groups" => made && e.t == ARRAY && iter(e.v).all(|x| x.t == STR),
             b"stopped" => what == "update" && e.t == BOOL,
             b"lsid" | b"txnNumber" | b"writeConcern" | b"readConcern" | b"comment" | b"maxTimeMS" | b"apiVersion" | b"apiStrict" | b"apiDeprecationErrors" => true,
             k => matches!(k, b"$db" | b"$clusterTime" | b"$readPreference" | b"$client"),
         };
         if !fits {
             return bad(format!(
-                "\"{}\" has no place in \"{what}\", or is wrong. A key takes label, access: [{{bucket, level}}], expires (a date to come) and from (a list of addresses), and \"update\" stopped as well; all but \"create\" and \"list\" take its id.",
+                "\"{}\" has no place in \"{what}\", or is wrong. A key takes label, access: [{{bucket, folder, level}}], policies and groups (lists of names), expires (a date to come) and from (a list of addresses), and \"update\" stopped as well; all but \"create\" and \"list\" take its id.",
                 String::from_utf8_lossy(e.key)
             ));
         }
@@ -307,7 +284,7 @@ fn tell(k: &S3Key, what: &str, by: &str) {
 fn list(srv: &Server, before: &HashMap<String, i64>, o: &mut Vec<u8>) -> Res<()> {
     let cat = srv.db.catalog()?;
     let uses = lock(&USES);
-    let all = cat.users.iter().filter_map(|u| Some((S3Key::of(u)?, u))).map(|(k, u)| {
+    let all = cat.users.iter().filter_map(|u| Some((S3Key::of(&cat, u)?, u))).map(|(k, u)| {
         let d = doc(|o| {
             k.key.show(o);
             k.put_settings(o);
@@ -330,6 +307,9 @@ fn list(srv: &Server, before: &HashMap<String, i64>, o: &mut Vec<u8>) -> Res<()>
 fn create(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let mut k = S3Key::new(by);
     k.set(body)?;
+    // (nobody may delete what it is about to get)
+    let _alone = Changing::begin(people::KEEPER)?;
+    people::there(&*srv.db.catalog()?, &k.policies, &k.groups)?;
     k.save(srv, sess, true, Some(&sources(body)))?;
     tell(&k, "made", by);
     o.str("id", &k.id);
@@ -348,16 +328,18 @@ fn completed(k: &S3Key, cat: &Catalog, body: &[u8]) -> Vec<u8> {
 fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let id = opt_str(body, "id").unwrap_or("");
     let _alone = Changing::begin(id)?;
+    let _kept = (what == "update").then(|| Changing::begin(people::KEEPER)).transpose()?;
     // (the commands that change it need the catalog)
     let (mut k, all) = {
         let cat = srv.db.catalog()?;
-        let Some(k) = S3Key::of(KIND.user(&cat, id)?) else { return err(USER_NOT_FOUND, KIND.gone) };
+        let Some(k) = S3Key::of(&cat, KIND.user(&cat, id)?) else { return err(USER_NOT_FOUND, KIND.gone) };
         let all = completed(&k, &cat, body);
         (k, all)
     };
     let done = match what {
         "update" => {
             k.set(&all)?;
+            people::there(&*srv.db.catalog()?, &k.policies, &k.groups)?;
             k.key.stopped = opt_bool(&all, "stopped", true);
             k.save(srv, sess, false, Some(&sources(&all)))?;
             match get(body, b"stopped") {
@@ -388,40 +370,23 @@ fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8], o
 mod tests {
     use super::*;
     use crate::doors::keys::tests::{some, user_of};
-    fn key(places: Vec<Place>) -> S3Key {
-        S3Key { id: "a".into(), secret: "hush".into(), key: some(&KIND), places }
-    }
-    #[test]
-    fn what_a_key_may() {
-        let k = key(vec![(Some("a".into()), Level::Read), (Some("b".into()), Level::Write)]);
-        assert!(k.may(Some("a"), Level::Read) && !k.may(Some("a"), Level::Write) && k.may(Some("b"), Level::Read) && k.may(Some("b"), Level::Write));
-        assert!(!k.may(Some("b"), Level::Manage) && !k.may(Some("c"), Level::Read) && !k.may(None, Level::Read));
-        let all = key(vec![(None, Level::Write)]);
-        assert!(all.may(None, Level::Write) && all.may(Some("x"), Level::Write) && !all.may(Some("x"), Level::Manage));
-        assert!(!key(vec![]).may(Some("a"), Level::Read));
+    use crate::types::json_text;
+    fn key(access: &str) -> S3Key {
+        let d = json_text::read(format!("{{\"access\":{access}}}").as_bytes(), DOC).unwrap();
+        S3Key { secret: "hush".into(), key: some(&KIND), places: places(&d.b).unwrap(), policies: vec!["p".into()], ..S3Key::empty("a".into(), "") }
     }
     #[test]
     fn settings_come_back() {
-        let k = key(vec![(Some("a".into()), Level::Read), (None, Level::Manage)]);
+        let (cat, k) = (Catalog::default(), key(r#"[{"bucket":"a","folder":"in/","can":["upload"]},{"bucket":null,"level":"manage"}]"#));
         let u = user_of(&k.key, &k.to_doc());
-        let b = S3Key::of(&u).unwrap();
-        assert!(b.to_doc() == k.to_doc() && b.places == k.places && b.secret == "hush");
+        let b = S3Key::of(&cat, &u).unwrap();
+        assert!(b.to_doc() == k.to_doc() && b.places == k.places && b.policies == ["p"] && b.secret == "hush");
+        // (there is no such policy: it may be one that denies something)
+        assert!(b.rights.broken);
         // whatever is missing is not allowed
-        let none = S3Key::of(&user_of(&k.key, EMPTY)).unwrap();
+        let none = S3Key::of(&cat, &user_of(&k.key, EMPTY)).unwrap();
         assert!(none.key.stopped && none.places.is_empty() && none.secret.is_empty());
-        assert!(S3Key::of(&User { db: "admin".into(), ..u }).is_none());
-    }
-    #[test]
-    fn mistakes_open_nothing() {
-        let read = |bucket: V, name: &str, level: &str| {
-            let one = doc(|o| {
-                o.raw(bucket.t, name.as_bytes(), &bucket.b);
-                o.str("level", level);
-            });
-            places(&doc(|o| o.raw(ARRAY, b"access", &V::array([V::own(DOC, one)]).b)))
-        };
-        assert!(read(V::str("a"), "Bucket", "read").is_err() && read(V::str(""), "bucket", "read").is_err() && read(V::str("a"), "bucket", "all").is_err());
-        assert!(read(V::null(), "bucket", "read").is_ok_and(|p| p == [(None, Level::Read)]) && read(V::str("a"), "bucket", "write").is_ok_and(|p| p == [(Some("a".into()), Level::Write)]));
+        assert!(S3Key::of(&cat, &User { db: "admin".into(), ..u }).is_none());
     }
     #[test]
     fn secrets_look_like_those_of_aws() {

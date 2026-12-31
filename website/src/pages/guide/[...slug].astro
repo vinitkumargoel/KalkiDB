@@ -103,7 +103,7 @@ const data = [
     <nav aria-label="Guide"><Contents here={page.id} /></nav>
   </dialog>
 </Page>
-<noscript><style is:inline>.tabs .names { display: none !important; } .tabs .code-frame { display: block !important; } .tabs figcaption .kind { display: block !important; }</style></noscript>
+<noscript><style is:inline>.prose .tabs { display: block !important; } .bar .pages, .take { display: none !important; } .tabs .names { display: none !important; } .tabs .code-frame { display: block !important; } .tabs figcaption .kind { display: block !important; }</style></noscript>
 
 <script>
   import "../../ui/copy";
@@ -330,5 +330,9 @@ const data = [
     article { padding-block: 1.75rem 4rem; }
     .turn { gap: 0.625rem; }
     .turn .of { display: none; }
+  }
+  @media print {
+    .guide { display: block; }
+    .side, .bar, .here, .turn, .about, .said { display: none; }
   }
 </style>

@@ -1,6 +1,7 @@
 //! Links that let whoever has them get one file for a while, or store it, without a key of their own: the signature is in the link. The
 //! dashboard makes them.
-use super::keys::{Level, S3Key};
+use super::allow::{Act, Facts};
+use super::keys::S3Key;
 use super::lambda;
 use super::sign::{escape, mac, sha};
 use crate::base::clock::civil;
@@ -12,11 +13,11 @@ pub const LONGEST: i64 = 7 * 86_400;
 
 /// The path and the query of a link to a file, for the door at `host` (with its port, as the browser will name it). It holds so many
 /// seconds from `now`, and not longer than the key does that signs it. `stores`: it is for sending the file with PUT. None: this key may not
-/// do that in the bucket. `function`: the file comes as this one makes it (lambda.rs).
+/// do that with this file. `function`: the file comes as this one makes it (lambda.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn link(key: &S3Key, host: &str, bucket: &str, file: &str, now: i64, seconds: i64, stores: bool, function: Option<&str>) -> Option<String> {
-    let (method, level) = if stores { ("PUT", Level::Write) } else { ("GET", Level::Read) };
-    key.may(Some(bucket), level).then(|| signed(key, host, method, bucket, file, now, seconds, function.map(|f| ("lambdaArn", lambda::arn(f)))))
+    let (method, act) = if stores { ("PUT", Act::PutObject) } else { ("GET", Act::GetObject) };
+    key.rights.allows(act, bucket, file, &Facts::unknown()).then(|| signed(key, host, method, bucket, file, now, seconds, function.map(|f| ("lambdaArn", lambda::arn(f)))))
 }
 /// The same for any method, and with one more word in the query, whose name comes after "X-Amz-". Whether the key may do that is for whoever calls.
 #[allow(clippy::too_many_arguments)]

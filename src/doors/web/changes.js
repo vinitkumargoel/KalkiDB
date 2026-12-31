@@ -12,7 +12,7 @@ async function load(skip = 0) {
 }
 /** A command in words. What has none keeps its name. */
 const WORDS = { insert: "Added documents", update: "Changed documents", delete: "Deleted documents", findAndModify: "Changed a document", create: "Created a collection", drop: "Deleted a collection", dropDatabase: "Deleted a database",
-  renameCollection: "Renamed a collection", createIndexes: "Created an index", dropIndexes: "Deleted an index", collMod: "Changed a collection", createUser: "Added a user", updateUser: "Changed a user", dropUser: "Deleted a user",
+  renameCollection: "Renamed a collection", createIndexes: "Created an index", dropIndexes: "Deleted an index", createSearchIndexes: "Created a search index", updateSearchIndex: "Changed a search index", dropSearchIndex: "Deleted a search index", collMod: "Changed a collection", createUser: "Added a user", updateUser: "Changed a user", dropUser: "Deleted a user",
   grantRolesToUser: "Gave roles to a user", revokeRolesFromUser: "Took roles from a user", createRole: "Added a role", updateRole: "Changed a role", dropRole: "Deleted a role", twoStep: "Two-step sign-in", setParameter: "Changed a setting",
   setClusterParameter: "Changed a setting", replSetReconfig: "Changed the replica set", replSetStepDown: "Stepped down the primary", killOp: "Stopped an operation",
   restoreBackup: "Restored a backup", manageAlerts: "Changed the alerts", manageFileFunctions: "Changed the functions for files", addShard: "Added a shard", removeShard: "Removed a shard", shardCollection: "Sharded a collection", reshardCollection: "Changed a shard key", movePrimary: "Moved a database",
