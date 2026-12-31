@@ -382,7 +382,7 @@ Amazon's queues, topics and functions are refused there, as the server can't rea
 ### Keep a copy on another server
 
 A bucket can have live copies on up to ten other servers: KalkiDB, MinIO, Amazon S3 or any other that speaks S3. A replica set keeps all data on several machines that belong together. This is for one bucket, and for a server that has
-nothing else to do with this one. Make the bucket and a key for it there, then name both here, or in the bucket's settings on the dashboard:
+nothing else to do with this one. Make the bucket and a key for it there with the level `write` (in a policy, its actions and `s3:ReplicateObject`), then name both here, or in the bucket's settings on the dashboard:
 
 ```js
 db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://files.eu.example.com", to: "photos-copy", accessKey: "KALKI…", secretKey: "…" })

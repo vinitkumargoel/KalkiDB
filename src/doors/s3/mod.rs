@@ -207,9 +207,13 @@ fn work(c: &Call) -> Result<(Work, Act, Option<Asks>), No> {
 /// take, and a list of files to delete which ones.)
 fn needs(c: &Call, act: Act) -> Vec<Need> {
     if act.kind() == allow::Kind::File && c.key.is_empty() {
-        return vec![Need { act, bucket: c.bucket.clone(), key: None }];
+        let all = [act, Act::ReplicateObject];
+        return all[..1 + usize::from(c.files.replica)].iter().map(|&act| Need { act, bucket: c.bucket.clone(), key: None }).collect();
     }
     let mut all = vec![need(act, &c.bucket, &c.key)];
+    if c.files.replica && act.kind() == allow::Kind::File {
+        all.push(need(Act::ReplicateObject, &c.bucket, &c.key));
+    }
     if act == Act::PutObject && c.r.header("x-amz-tagging").is_some_and(|t| !t.is_empty()) {
         all.push(need(Act::PutObjectTagging, &c.bucket, &c.key));
     }
@@ -314,7 +318,8 @@ impl Door {
         let own = asked::unfolded(r, &q)?;
         let r = own.as_ref().unwrap_or(r);
         let mut c = Call { files: Files::new(&srv), signed, v, peer, facts: Facts::default(), r, q, bucket, key, hosted, about };
-        c.files.replica = r.header(REPLICA).is_some();
+        // (a form is sent by someone without a key, whose headers nobody has signed)
+        c.files.replica = r.header(REPLICA).is_some() && r.header("authorization").is_some();
         c.facts = Facts::of(&c, proxied);
         let (work, act, asks) = work(&c)?;
         let mut needs = needs(&c, act);

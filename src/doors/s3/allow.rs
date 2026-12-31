@@ -79,6 +79,8 @@ acts! {
     PutObjectRetention "s3:PutObjectRetention" File UPLOAD,
     AbortMultipartUpload "s3:AbortMultipartUpload" File UPLOAD,
     DeleteObject "s3:DeleteObject" File DELETE,
+    // (whoever says that a change is itself a copy: it is not copied on)
+    ReplicateObject "s3:ReplicateObject" File DELETE,
     // (what these take away is gone for good, so whoever only stores files can't do that)
     DeleteObjectVersion "s3:DeleteObjectVersion" File MANAGE,
     PutObjectLegalHold "s3:PutObjectLegalHold" File MANAGE,

@@ -87,6 +87,8 @@ command: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/se
 
 Add `--s3 0.0.0.0:31017` to `command:` and `127.0.0.1:31017:31017` to the ports, then [make a key](files.md#start-it). The files lie in the same volume, `/data`, so give it the room.
 
+For SFTP, add `--sftp 0.0.0.0:33017` and `127.0.0.1:33017:33017` in the same way. [More](sftp.md)
+
 ### Transactions and change streams
 
 They need a replica set, if only of one member. Start the server once as above, so that it has its first user. Then make a key file:

@@ -14,9 +14,10 @@ Run one with `python3 tests/security/<name>.py --show`; add `--binary <program>`
 | `agents.py` | The door for AI agents (`--mcp`): keys, other collections, hidden fields, limits, the log of what they did, the protocol, a replica set | 15 s |
 | `agent_writes.py` | What agents may change: switches, approvals, two at the same moment, a crash in the middle, a replica set, and a trail that nobody can change | 20 s |
 | `http_api.py` | The door for programs (`--http`): keys, rights, batches, the Atlas Data API, commands that have no business there, limits, web pages, proxies, broken requests, a replica set | 25 s |
+| `metrics.py` | The door for Prometheus (`--metrics`): who may read the numbers, guessing, web pages, that they are right and name nothing of the data, `/health`. With `promtool`, that checks the page too | 15 s |
 
 `attack.py`, `audit.py`, `limits.py`, `overload.py`, `fuzz.py` and `encryption.py` only need a server program and no MongoDB; the first lines of each say how to run it.
 
-The programs of the table print one JSON object per check, for `tests/harness/run.py --include`. `tls.py`, `dashboard.py`, `agents.py`, `agent_writes.py` and `http_api.py` need the Python package `cryptography`.
+The programs of the table print one JSON object per check, for `tests/harness/run.py --include`. `tls.py`, `dashboard.py`, `agents.py`, `agent_writes.py`, `http_api.py` and `metrics.py` need the Python package `cryptography`.
 
-To check the tests themselves, except `dashboard.py`, `agents.py`, `agent_writes.py` and `http_api.py`, give a real `mongod` as `--binary`: everything must pass.
+To check the tests themselves, except `dashboard.py`, `agents.py`, `agent_writes.py`, `http_api.py` and `metrics.py`, give a real `mongod` as `--binary`: everything must pass.

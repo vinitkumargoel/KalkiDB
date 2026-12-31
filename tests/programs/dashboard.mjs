@@ -1205,11 +1205,21 @@ const tests = {
     await ended(p);
   },
   async "Connect has every way in, makes a key, and sees its first request"() {
-    const http = await freePort(), mcp = await freePort(), s3 = await freePort();
-    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`), p = await begin(server);
+    const http = await freePort(), mcp = await freePort(), s3 = await freePort(), sftp = await freePort(), numbers = await freePort();
+    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`, "--sftp", `127.0.0.1:${sftp}`, "--metrics", `127.0.0.1:${numbers}`), p = await begin(server);
     await p.run(`{ insert: "orders", documents: [{ _id: 1 }] }`, "shop");
     await p.click(".top [data-act=connect]");
-    for (const way of ["agents", "files", "shell", "db", "http"]) {
+    await p.click("dialog [data-act=connway][data-arg=metrics]");   // (nobody counts who reads the numbers, so nothing waits for it)
+    await p.waitForSelector(`dialog .connsteps:has-text('targets: ["localhost:${numbers}"]')`);
+    await p.click("dialog [data-act=connlang][data-arg=health]");
+    await p.waitForSelector(`dialog .connsteps:has-text('http://localhost:${numbers}/health/live')`);
+    same(await p.locator("dialog .connwatch").isVisible(), false);
+    await p.click("dialog [data-act=connway][data-arg=sftp]");
+    await p.waitForSelector(`dialog .connsteps:has-text('sftp -P ${sftp} KEY_ID@localhost')`);
+    await p.click("dialog [data-act=connlang][data-arg=apps]");
+    await p.waitForSelector("dialog .connsteps:has-text('FileZilla')");
+    await p.click("dialog [data-act=connlang][data-arg=rclone]");
+    for (const way of ["agents", "files", "sftp", "shell", "db", "http"]) {
       await p.click(`dialog [data-act=connway][data-arg=${way}]`);
       await p.waitForSelector(`dialog [data-arg=${way}][aria-current=true]`);
       await p.waitForSelector("dialog .connsteps .code");

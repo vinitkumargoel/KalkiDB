@@ -7,9 +7,15 @@ pub mod files;
 pub mod http;
 mod keys;
 mod limits;
+#[cfg(not(feature = "embed"))]
+pub mod metrics;
+#[cfg(not(feature = "embed"))]
+mod passwords;
 pub mod proxies;
 pub mod run;
 pub mod s3;
+#[cfg(not(feature = "embed"))]
+pub mod sftp;
 pub mod web_server;
 
 use crate::commands::table::{ADMIN, Command, Need, SECRET, row};
