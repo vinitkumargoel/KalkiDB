@@ -5,28 +5,30 @@
       "id": "reads",
       "title": "Reads by id",
       "pair": [
-        238700,
-        37000
+        330600,
+        49400
       ],
-      "value": 238700,
+      "value": 330600,
       "unit": "a second",
-      "line": "MongoDB 37,000",
-      "lead": "6.5x as many",
-      "conditions": "2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.",
+      "line": "MongoDB 49,400",
+      "lead": "6.7x as many",
+      "measured": true,
+      "conditions": "Both on one machine on 29 December 2026: 2 cores for the server, 1 million documents, 64 connections, medians. MongoDB 9.0.9, KalkiDB 9625c25 with --threads 2.",
       "source": "docs/benchmarks.md"
     },
     {
       "id": "inserts",
       "title": "Inserts",
       "pair": [
-        202100,
-        32500
+        279700,
+        37700
       ],
-      "value": 202100,
+      "value": 279700,
       "unit": "a second",
-      "line": "MongoDB 32,500",
-      "lead": "6.2x as many",
-      "conditions": "2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.",
+      "line": "MongoDB 37,700",
+      "lead": "7.4x as many",
+      "measured": true,
+      "conditions": "Both on one machine on 29 December 2026: 2 cores for the server, 1 million documents, 64 connections, medians. MongoDB 9.0.9, KalkiDB 9625c25 with --threads 2.",
       "source": "docs/benchmarks.md"
     },
     {
@@ -34,14 +36,30 @@
       "title": "Own memory",
       "pair": [
         12,
-        702
+        598
       ],
       "value": 12,
       "unit": "MB",
-      "line": "MongoDB 702 MB",
-      "lead": "1/59 of it",
-      "conditions": "1 million documents loaded. The system's file cache, which KalkiDB relies on, is not counted.",
+      "line": "MongoDB 598 MB",
+      "lead": "1/50 of it",
+      "measured": true,
+      "conditions": "Both on one machine on 29 December 2026, 1 million documents loaded. The system's file cache, which KalkiDB relies on, is not counted.",
       "source": "docs/benchmarks.md"
+    },
+    {
+      "id": "tail",
+      "title": "99% of answers within",
+      "pair": [
+        0.2,
+        3.5
+      ],
+      "value": 0.2,
+      "unit": "ms",
+      "line": "MongoDB 3.5 ms",
+      "lead": "",
+      "measured": true,
+      "conditions": "10,000 mixed requests a second for 130 seconds, both on one machine on 29 December 2026, medians of three rounds. KalkiDB at 21a66c9.",
+      "source": "docs/scenarios/latency.md"
     },
     {
       "id": "answers",
@@ -50,7 +68,8 @@
       "unit": "of 14,423 cases",
       "line": "538 of 561 features in full",
       "lead": "",
-      "conditions": "Each case ran on both and the full answers were compared. MongoDB 9.0.9.",
+      "measured": true,
+      "conditions": "Each case ran on both on 26 December 2026 and the full answers were compared. MongoDB 9.0.9, KalkiDB d0a6768.",
       "source": "docs/compatibility.md"
     }
   ],

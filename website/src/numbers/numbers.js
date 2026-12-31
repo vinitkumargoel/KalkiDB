@@ -32,26 +32,35 @@ function whenSeen(element, action, threshold = 0.2) {
 function reveal(element, threshold) {
   if (still.matches || element.getBoundingClientRect().top < innerHeight) return;
   element.dataset.wait = "";
-  whenSeen(element, () => { element.dataset.seen = ""; void element.offsetWidth; delete element.dataset.wait; }, threshold);
+  whenSeen(element, () => play(element), threshold);
 }
 
-function canvasOf(canvas, height) {
-  const box = canvas.getBoundingClientRect();
-  const scale = Math.min(2, devicePixelRatio || 1);
-  if (height) canvas.style.height = `${height}px`;
-  const h = height ?? box.height;
-  canvas.width = Math.round(box.width * scale);
+/** Lets the marks of an element take their places, from the start. */
+function play(element) {
+  if (still.matches) return;
+  delete element.dataset.seen;
+  element.dataset.wait = "";
+  void element.offsetWidth;
+  element.dataset.seen = "";
+  void element.offsetWidth;
+  delete element.dataset.wait;
+}
+
+function canvasOf(canvas) {
+  const { width: w, height: h } = canvas.getBoundingClientRect();
+  const scale = Math.min(3, devicePixelRatio || 1);
+  canvas.width = Math.round(w * scale);
   canvas.height = Math.round(h * scale);
   const ctx = canvas.getContext("2d");
   ctx.scale(scale, scale);
-  return { ctx, w: box.width, h };
+  return { ctx, w, h };
 }
 
-/** The colour that a class of numbers.css stands for, in the theme that shows now. */
-function colour(root, who) {
+/** The colour that a class of numbers.css stands for, on the ground and in the theme where the element stands. */
+function colour(inside, who) {
   const probe = document.createElement("i");
   probe.className = `n-key n-${who}`;
-  root.append(probe);
+  inside.append(probe);
   const c = getComputedStyle(probe).backgroundColor;
   probe.remove();
   return c;
@@ -78,111 +87,117 @@ function counters(root) {
   });
 }
 
-// ---- One second at real speed: a dot is 1,000 operations, and as many start each second as the server answered.
+// ---- Amounts as marks that can be counted. A dot is 1,000 answers and a square a megabyte.
+// In "One second" the marks appear as fast as the server answered: all of them in exactly one second.
 
-function race(block, root, data, redraw) {
-  const CROSS = 2.4; // seconds from edge to edge
-  const pause = block.querySelector("[data-pause]");
-  let values = data.lanes[0].values, visible = false, paused = still.matches, id, last;
-  const lanes = [...block.querySelectorAll("[data-who]")].map((el) => ({ el, who: el.dataset.who, canvas: el.querySelector("canvas"), rate: el.querySelector("[data-rate]"), dots: [], due: 0 }));
-  const measure = () => lanes.forEach((l) => { Object.assign(l, canvasOf(l.canvas)); l.colour = colour(root, l.who); });
-  // Every start is spread evenly over the height, so that a crowd stays countable.
-  const add = (l, age) => { l.n = (l.n ?? 0) + 1; l.dots.push({ age, y: (l.n * 0.618034) % 1 }); };
-  const fill = () => lanes.forEach((l) => {
-    l.dots = []; l.due = 0;
-    const perSecond = values[l.who] / 1000;
-    for (let age = CROSS; age > 0; age -= 1 / perSecond) add(l, age);
+function units(block, redraw) {
+  const per = +block.dataset.per, ms = +block.dataset.ms, move = "move" in block.dataset, round = per > 1;
+  const again = block.querySelector("[data-again]"), verdict = block.querySelector("[data-times]"), choices = [...block.querySelectorAll("[data-tab]")];
+  const lanes = [...block.querySelectorAll("[data-who]")].map((el) => {
+    const rate = el.querySelector("[data-rate]");
+    return { el, who: el.dataset.who, canvas: el.querySelector("canvas"), rate, value: +rate.textContent.replaceAll(",", ""), from: 0 };
   });
-  const draw = () => lanes.forEach(({ ctx, w, h, dots, colour: c }) => {
+  let stop = () => {}, shown = 1;
+  const measure = () => lanes.forEach((l) => {
+    Object.assign(l, canvasOf(l.canvas));
+    const style = getComputedStyle(l.canvas);
+    l.rows = +style.getPropertyValue("--rows"); l.across = +style.getPropertyValue("--across");
+    l.colour = colour(l.el, l.who); l.empty = style.getPropertyValue("--empty") && colour(l.el, "empty");
+  });
+  const draw = () => lanes.forEach(({ ctx, w, h, rows, across, colour: on, empty, from, value }) => {
+    const step = w / across, size = step * (round ? 0.68 : step > 6 ? 0.8 : 0.74), marks = (from + (value - from) * shown) / per;
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = c;
-    for (const d of dots) { ctx.beginPath(); ctx.arc((d.age / CROSS) * (w + 8) - 4, 7 + d.y * (h - 14), w < 500 ? 1.7 : 2.6, 0, 7); ctx.fill(); }
-  });
-  const frame = (now) => {
-    const dt = Math.min(0.05, (now - (last ?? now)) / 1000);
-    last = now;
-    for (const l of lanes) {
-      for (const d of l.dots) d.age += dt;
-      l.dots = l.dots.filter((d) => d.age <= CROSS);
-      l.due += (dt * values[l.who]) / 1000;
-      for (; l.due >= 1; l.due--) add(l, (l.due - 1) / (values[l.who] / 1000));
+    for (const [colour, first, last] of [[on, 0, Math.round(marks)], [empty, Math.round(marks), rows * across]]) {
+      if (!colour) continue;
+      ctx.fillStyle = colour;
+      ctx.beginPath();
+      for (let i = first; i < last; i++) {
+        const x = Math.floor(i / rows) * step, y = (i % rows) * step;
+        if (round) { ctx.moveTo(x + size, y + size / 2); ctx.arc(x + size / 2, y + size / 2, size / 2, 0, 7); }
+        else ctx.rect(x, y, size, size);
+      }
+      ctx.fill();
     }
-    draw();
-    id = requestAnimationFrame(frame);
+  });
+  const text = (l, t) => (l.rate.textContent = t === 1 ? fmt(l.value) : fmt(Math.round(l.from + (l.value - l.from) * t)));
+  const step = (t) => { shown = t; draw(); lanes.forEach((l) => text(l, t)); };
+  const start = () => {
+    stop();
+    stop = run(ms, (t) => step(move ? ease(t) : t), () => { if (again) again.disabled = false; });
+    if (again && !still.matches) again.disabled = true;
   };
-  const go = () => { cancelAnimationFrame(id); last = undefined; if (visible && !paused) id = requestAnimationFrame(frame); pause.textContent = paused ? "Play" : "Pause"; };
-  pause.hidden = false;
-  pause.addEventListener("click", () => { paused = !paused; go(); });
-  tabs(block, (i) => { values = data.lanes[i].values; lanes.forEach((l) => (l.rate.textContent = fmt(values[l.who]))); fill(); draw(); });
-  new IntersectionObserver(([e]) => { visible = e.isIntersecting; go(); }).observe(block);
-  measure(); fill(); draw(); go();
+  tabs(block, (i) => {
+    const values = JSON.parse(choices[i].dataset.values);
+    lanes.forEach((l) => { l.from = move ? l.from + (l.value - l.from) * shown : 0; l.value = values[l.who]; });
+    if (verdict) verdict.textContent = choices[i].dataset.lead;
+    shown = 0;
+    start();
+  });
+  if (again) { again.hidden = still.matches; again.addEventListener("click", start); }
+  measure(); draw();
+  if (!still.matches) {
+    // The final amounts stand there until the block comes into view, then they are counted once.
+    whenSeen(block.querySelector(".n-lane"), start, 0.6);
+  }
   redraw.push(() => { measure(); draw(); });
+}
+
+/** Two tables of the same work: the tabs choose one. */
+function work(block) {
+  const views = [...block.querySelectorAll("[data-view]")];
+  tabs(block, (_, id) => views.forEach((v) => {
+    v.toggleAttribute("data-off", v.dataset.view !== id);
+    if (v.dataset.view === id) play(v.querySelector("table"));
+  }));
 }
 
 // ---- Fifteen questions, for as long as each of them took.
 
 function replay(block, data) {
-  const play = block.querySelector("[data-play]");
-  const rows = [...block.querySelectorAll("tbody tr")].map((tr) => ["k", "m", "x"].map((c) => tr.querySelector(`[data-${c}]`)));
-  const clocks = [...block.querySelectorAll("[data-who]")].map((el) => ({ clock: el.querySelector("[data-clock]"), fill: el.querySelector("[data-fill]") }));
+  const button = block.querySelector("[data-play]");
+  const rows = [...block.querySelectorAll("[data-queries] tbody tr")].map((tr) => ["k", "m", "x"].map((c) => tr.querySelector(`[data-${c}]`)));
+  const asked = [...block.querySelectorAll("[data-queries] tbody th")].map((th) => th.textContent);
+  const clocks = [...block.querySelectorAll("[data-who]")].map((el) => ({ clock: el.querySelector("[data-clock]"), now: el.querySelector("[data-now]"), parts: [...el.querySelectorAll(".n-track i")] }));
   const speed = (x) => `${x >= 10 ? Math.round(x) : (Math.round(x * 10 + 1e-9) / 10).toFixed(1)}x`;
   let which = "plain", stop = () => {};
   const totals = () => [0, 1].map((s) => data.whole.reduce((t, q) => t + q[which][s], 0));
   const show = (ms) => {
     const all = totals();
     clocks.forEach((c, s) => {
-      const t = Math.min(ms, all[s]);
-      c.clock.textContent = fmt(Math.round(t));
-      c.fill.style.transform = `scaleX(${t / Math.max(...all)})`;
-      let end = 0;
-      data.whole.forEach((q, i) => { end += q[which][s]; rows[i][s].classList.toggle("n-todo", ms < end - 1e-6); });
+      c.clock.textContent = fmt(Math.round(Math.min(ms, all[s])));
+      let end = 0, busy = -1;
+      data.whole.forEach((q, i) => {
+        const time = q[which][s], begin = end;
+        end += time;
+        const todo = ms < end - 1e-6;
+        if (todo && busy < 0) busy = i;
+        rows[i][s].classList.toggle("n-todo", todo);
+        c.parts[i].style.transform = `scaleX(${Math.max(0, Math.min(1, (ms - begin) / time))})`;
+      });
+      c.now.textContent = busy < 0 ? `All ${asked.length} answered` : `${busy + 1} of ${asked.length}: ${asked[busy]}`;
     });
     rows.forEach((r) => r[2].classList.toggle("n-todo", r[0].classList.contains("n-todo") || r[1].classList.contains("n-todo")));
   };
-  const idle = () => { play.textContent = "Play again"; play.dataset.on = ""; };
+  const idle = () => { button.textContent = "Play again"; button.dataset.on = ""; };
   const start = () => {
     stop();
     const longest = Math.max(...totals());
-    play.textContent = "Stop"; play.dataset.on = "1";
+    button.textContent = "Stop"; button.dataset.on = "1";
     stop = run(longest, (t) => show(t === 1 ? Infinity : t * longest), idle);
   };
-  play.hidden = still.matches;
-  whenSeen(block.querySelector(".n-clocks"), start, 1);
-  play.addEventListener("click", () => { if (play.dataset.on) { stop(); show(Infinity); idle(); } else start(); });
+  button.hidden = still.matches;
+  whenSeen(block.querySelector(".n-clocks"), start, 0.8);
+  button.addEventListener("click", () => { if (button.dataset.on) { stop(); show(Infinity); idle(); } else start(); });
   tabs(block, (_, id) => {
     stop(); idle(); which = id;
+    const longest = Math.max(...totals());
     data.whole.forEach((q, i) => {
       const [k, m] = q[which];
       rows[i][0].textContent = fmt(k); rows[i][1].textContent = fmt(m); rows[i][2].textContent = speed(m / k);
+      clocks.forEach((c, s) => (c.parts[i].style.width = `${(100 * q[which][s]) / longest}%`));
     });
     start();
   });
-}
-
-// ---- A square for each megabyte.
-
-function memory(block, root, redraw) {
-  const parts = [...block.querySelectorAll("[data-mb]")].map((el) => ({ canvas: el.querySelector("canvas"), mb: +el.dataset.mb, who: el.dataset.who }));
-  let shown = still.matches ? 1 : 0;
-  const measure = () => parts.forEach((p) => {
-    const step = 13, w = p.canvas.getBoundingClientRect().width;
-    p.across = Math.max(1, Math.floor((w + 3) / step));
-    p.step = step;
-    Object.assign(p, canvasOf(p.canvas, Math.ceil(p.mb / p.across) * step));
-    p.colour = colour(root, p.who);
-  });
-  // The same number of squares a second for all, so the largest one takes longest to fill.
-  const draw = () => {
-    const most = Math.max(...parts.map((p) => p.mb));
-    for (const p of parts) {
-      p.ctx.clearRect(0, 0, p.w, p.h);
-      p.ctx.fillStyle = p.colour;
-      for (let i = 0; i < Math.min(p.mb, shown * most); i++) p.ctx.fillRect((i % p.across) * p.step, Math.floor(i / p.across) * p.step, 10, 10);
-    }
-  };
-  measure(); draw();
-  whenSeen(block, () => run(2600, (t) => { shown = t; draw(); }), 0.3);
-  redraw.push(() => { measure(); draw(); });
 }
 
 // ---- Lines
@@ -261,7 +276,7 @@ function steady(block, data, redraw) {
   const { step, kalkidb, mongodb } = data.timeline;
   const box = block.querySelector("[data-chart]"), play = block.querySelector("[data-play]");
   const count = kalkidb.length, LOW = 0.03, HIGH = 100;
-  let draw, shown = 0, stop = () => {};
+  let draw, shown = still.matches ? 1 : 0, stop = () => {};
   const build = () => {
     draw = lines(box, {
       count, series: { kalkidb: kalkidb.map((p) => p[0]), mongodb: mongodb.map((p) => p[0]) },
@@ -285,7 +300,7 @@ function growth(block, data, redraw) {
   const box = block.querySelector("[data-chart]"), what = block.querySelector("[data-what]");
   box.setAttribute("role", "img");
   const short = (n) => (n >= 1e6 ? `${n / 1e6}M` : n >= 1e3 ? `${n / 1e3}K` : `${n}`);
-  let now = measures[0], draw, shown = 0, stop = () => {};
+  let now = measures[0], draw, shown = still.matches ? 1 : 0, stop = () => {};
   const build = () => {
     const unit = { "per second": "/s", MB: " MB", s: " s" }[now.unit];
     const most = Math.max(...now.kalkidb, ...now.mongodb);
@@ -345,23 +360,23 @@ for (const root of document.querySelectorAll(".numbers")) {
   root.dataset.live = "";
   counters(root);
   scrollers(root);
-  root.querySelectorAll(".n-pair").forEach((p) => { p.querySelectorAll(".n-fill").forEach((f, i) => f.style.setProperty("--i", i)); reveal(p, 0.6); });
+  root.querySelectorAll(".n-cells").forEach((cells) => [...cells.children].forEach((c, i) => c.style.setProperty("--i", i)));
+  root.querySelectorAll("[data-reveal]").forEach((el) => reveal(el, 0.25));
+  const redraw = [];
+  root.querySelectorAll("[data-units]").forEach((block) => units(block, redraw));
   jumps(root);
   const source = root.querySelector("[data-numbers]");
-  if (!source) continue;
-  const data = JSON.parse(source.textContent), redraw = [];
-  const part = (name) => root.querySelector(`[data-${name}]`);
-  race(part("race"), root, data, redraw);
-  root.querySelectorAll(".n-work").forEach((w) => { w.querySelectorAll(".n-fill").forEach((f, i) => f.style.setProperty("--i", i)); reveal(w, 0.4); });
-  replay(part("replay"), data);
-  memory(part("memory"), root, redraw);
-  steady(part("steady"), data, redraw);
-  growth(part("growth"), data, redraw);
-  root.querySelectorAll(".n-area").forEach((a) => { a.querySelectorAll(".n-cells i").forEach((c, i) => c.style.setProperty("--i", i)); reveal(a, 0.2); });
-  root.querySelectorAll(".n-dots").forEach((d) => reveal(d, 0.5));
-  const behind = part("behind");
-  behind.closest("label").hidden = false;
-  behind.addEventListener("change", () => part("every").toggleAttribute("data-only-behind", behind.checked));
+  if (source) {
+    const data = JSON.parse(source.textContent);
+    const part = (name) => root.querySelector(`[data-${name}]`);
+    work(part("work"));
+    replay(part("replay"), data);
+    steady(part("steady"), data, redraw);
+    growth(part("growth"), data, redraw);
+    const behind = part("behind");
+    behind.closest("label").hidden = false;
+    behind.addEventListener("change", () => part("every").toggleAttribute("data-only-behind", behind.checked));
+  }
 
   const again = () => redraw.forEach((f) => f());
   let width = root.clientWidth;
