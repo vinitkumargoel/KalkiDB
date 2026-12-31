@@ -189,11 +189,11 @@ const tests = {
     p.on("console", m => { if (m.type() === "error") wrong.push(m.text()) });
     const files = [...(await (await fetch(server.base + "/")).text()).matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), declared = {};
     for (const f of files) {
-      const text = await (await fetch(`${server.base}/${f}`)).text();
+      const text = await (await fetch(`${server.base}/${f}`)).text();   // (strict as in the browser: a function in a block is then its own)
       for (const n of new Set([...text.matchAll(/(?:\b(?:const|let|class|function\*?)|[,{[])\s*([\w$]+)/g)].map(m => m[1]))) {
         const scope = createContext({});
         try { runInContext(`let ${n}`, scope) } catch { continue }   // a word of the language
-        try { runInContext("throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
+        try { runInContext((/^\s*"use strict"/.test(text) ? '"use strict"; ' : "") + "throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
       }
     }
     same(Object.keys(declared).length > 100, true);
