@@ -57,7 +57,7 @@ async function pollTop() {
 
 // ---- how to reach it ----
 /** What stands there is short, without what follows the port; what is copied is whole. */
-const ovAddress = (name, text) => `<div class="ov-address"><span>${name}</span><code class="cut" title="${esc(text)}">${esc(text.replace(/\/(\?.*)?$/, ""))}</code><button type="button" class="link" data-act="copy" data-arg="${esc(text)}" aria-label="Copy the address for ${name}">Copy</button></div>`;
+const ovAddress = (name, text) => `<div class="ov-address"><span>${name}</span><code class="cut" title="${esc(text)}">${esc(text.replace(/\/(\?.*)?$/, "")).replace("mongodb://", "<span>mongodb://</span>")}</code><button type="button" class="link" data-act="copy" data-arg="${esc(text)}" aria-label="Copy the address for ${name}">Copy</button></div>`;
 const ovAddresses = () => `<div class="ov-addresses">${ovAddress("MongoDB", uri(""))}${ME.s3Port ? ovAddress("S3", s3Url()) : `<div class="ov-address"><span>S3</span><span>Off</span>${btn("s3use", "Turn on", "link")}</div>`}</div>`;
 
 // ---- the numbers and their chart ----
