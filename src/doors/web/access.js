@@ -224,14 +224,13 @@ V.server = {
   load: async () => {
     // dbStats tells of the disk, and needs the name of a database that this user may read
     const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null);
-    const [all, host, opts, disk, log, tls, saved] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, may(look("admin", { getLog: "global" })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), loadStoredLine()]);
-    Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, log: log?.log.map(l => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean).reverse() });
+    const [all, host, opts, disk, tls, saved] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), loadStoredLine()]);
+    Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved });
   },
-  html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
+  html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`, `<a class="btn" href="#logs">Open the logs</a>`)
     + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], O.d?.buckets.length && ["Files", storedFact()], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
       ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>'], D.maySave && ["Backup", savedFact()]])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
-<section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
-${D.log ? `<section><div class="head"><h2>Log</h2><div class="row"><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label>${btn("logs", "Download")}</div></div><div id="log">${logRows()}</div></section>` : ""}`,
+<section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>`,
 };
 
 Object.assign(ACT, {

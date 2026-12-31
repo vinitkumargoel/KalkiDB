@@ -16,7 +16,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -205,13 +205,38 @@ const tests = {
     same(q.wrong, []);
   },
   async "the log of a time frame"() {
-    const server = await serve(), p = await open(server, { hash: "#server" });
+    const server = await serve(), p = await open(server, { hash: "#logs" });
     await p.click("[data-act=logs]");
     await p.waitForSelector("dialog [name=from]");
     await p.shot("logs");
     const [file] = await Promise.all([p.waitForEvent("download"), p.click("dialog button:has-text('Download')")]);
     const lines = readFileSync(await file.path(), "utf8").trim().split("\n").map(JSON.parse);
     same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
+    await ended(p);
+  },
+  async "the page of the log"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    const twice = () => p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await twice(); await twice();
+    await p.screen("logs");
+    await p.click("[data-act=lkind]:has-text('Errors')");
+    // alike ones are one line, until somebody wants each
+    const line = "[data-act=lopen]:has-text('E11000')";
+    await p.waitForSelector(`${line}:has-text('× 2')`);
+    await p.click(line);
+    await p.waitForSelector(".log-more:has-text('DuplicateKey')");
+    await p.shot("log-line");
+    // what comes in while a line is being read waits for a button, and a click still opens the line that it is on
+    await twice();
+    await p.click("[data-act=lnew]");
+    await p.waitForSelector(`${line}:has-text('× 3')`);
+    await p.click(line);
+    await p.click("[data-act=lsame]");
+    same(await p.locator(line).count(), 3);
+    await p.fill("#ltext", "no such words");
+    await p.waitForSelector("text=No line fits this.");
     await ended(p);
   },
   async "the whole way on a server with users"() {
@@ -1752,12 +1777,28 @@ const tests = {
     await p.evaluate(() => own("limit", { ms: 1 }));
     for (let i = 0; i < 3; i++) await p.run(`{ find: "orders", filter: { city: "c${i}" } }`, "shop");
     await p.screen("slow-queries");
-    await p.click("tr[data-act=slow]:has-text('Add an index')");
+    // which part of them is shown stands in the address, and is there again after going back
+    await p.click("[data-act=qkind]:text('Reads')");
+    await p.waitForFunction(() => location.hash === "#slow-queries/?kind=reads");
+    await p.click("tr[data-act=slow]:has-text('Full scan')");
     await p.waitForSelector("text=This index would help");
+    await p.waitForSelector(".q-step:has-text('COLLSCAN')");
+    await p.click("[data-act=qmeasure]");
+    await p.waitForSelector("text=/Measured now: .* 160,000 documents read, [0-9]+ found/");
     await p.shot("slow-query");
+    await p.goBack();
+    await p.waitForSelector("[data-act=qkind][aria-pressed=true]:text('Reads')");
+    // an operation of the chart, by keyboard
+    await p.focus("[data-dots] svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("[data-dots] .tip:has-text('shop.orders')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h2:has-text('The run at')");
+    await p.screen("slow-queries");
     // why something took long: it had to wait for a transaction, a lock or the disk
+    await p.click("[data-act=qtab][data-arg=waits]");
     same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
-    await p.click("button:text('Create')");
+    await p.click("button:text('Create index')");
     await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
@@ -1784,8 +1825,10 @@ const tests = {
     await p.run(`{ fsyncUnlock: 1 }`);
     await late;
     await p.screen("slow-queries");
+    await p.click("[data-act=qtab][data-arg=waits]");
     await p.waitForSelector("td:has-text('The lock of fsync')");
     await p.shot("waits");
+    await p.click("[data-act=qtab][data-arg=queries]");
     await p.click("tr[data-act=slow]:has-text('insert')");
     await p.waitForSelector("text=/The lock of fsync: [0-9]+ ms on average/");
     await p.shot("waits-one");
