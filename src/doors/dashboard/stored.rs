@@ -188,6 +188,7 @@ fn shown(c: &Card, all: bool) -> Vec<u8> {
         o.str("type", &c.kind);
         o.date("at", c.at);
         o.str("view", View::of(c).map_or("", View::name));
+        c.far.iter().for_each(|f| o.str("tier", &f.tier));
         if all {
             o.str("etag", &c.etag);
             pairs(o, "headers", &c.headers);
