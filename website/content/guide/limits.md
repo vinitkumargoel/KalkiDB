@@ -42,8 +42,8 @@ Free space on the disk: data files can be up to half as large again as the data,
 
 It speaks S3's protocol, but it is not all of Amazon's S3, and it is new (end of December 2026).
 
-- Object lock, access lists beyond `private`, and [bucket policies](file-buckets.md#make-a-folder-public-with-a-bucket-policy) beyond public reading.
-- Other storage classes, and rules that move files to one.
+- Access lists beyond `private`, and [bucket policies](file-buckets.md#make-a-folder-public-with-a-bucket-policy) beyond public reading.
+- Storage classes of Amazon by name. Old files can [move to cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) that you name yourself.
 - Encryption with your own keys, and signatures of version 2.
 - Replication to elsewhere, and sharded clusters.
 - Files live on the disks of your server or replica set, not in several data centres. A [backup](backups.md) elsewhere is up to you.
@@ -71,6 +71,6 @@ A request to change something it can't do is refused with `NotImplemented`, and 
 | [Dashboard](dashboard.md) | shows one server, sends no alerts |
 | [HTTP API](http-api.md) | no change streams, no clusters |
 | [AI agents](ai-agents.md) | no OAuth, no clusters |
-| [File storage](files.md) | no object lock, no clusters, not in `mongodump` |
+| [File storage](files.md) | no clusters, not in `mongodump` |
 | [Libraries](embedded.md) | Linux only, no users, no replication, no ready-made packages |
 | Windows and macOS | experimental, without `--compress` |

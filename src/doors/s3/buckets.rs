@@ -2,7 +2,7 @@
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, events, lifecycle, objects, plain, public, tags, versions};
+use super::{Call, cors, dates, events, lifecycle, locks, objects, plain, public, tags, versions};
 use crate::base::base64::base64;
 use crate::doors::files::Card;
 use crate::doors::web_server::{Answer, Method};
@@ -33,9 +33,7 @@ pub fn make(c: &mut Call) -> Result<Answer, No> {
         return Err(no("400 Bad Request", "InvalidBucketName", "A bucket's name has 3 to 63 small letters, digits, dots and dashes, and begins and ends with a letter or a digit."));
     }
     stays_private(c)?;
-    if c.r.header("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
-        return Err(not_here("locked files"));
-    }
+    let locks = c.r.header("x-amz-bucket-object-lock-enabled").is_some_and(|v| v.eq_ignore_ascii_case("true"));
     if !matches!(c.r.header("x-amz-object-ownership"), None | Some("BucketOwnerEnforced")) {
         return Err(not_here("files that belong to others than the bucket's owner"));
     }
@@ -48,7 +46,7 @@ pub fn make(c: &mut Call) -> Result<Answer, No> {
     if elements(&body, "Type").iter().any(|t| t.trim() == "Directory") {
         return Err(not_here("directory buckets"));
     }
-    if !c.files.make_bucket(&c.bucket)? {
+    if !c.files.make_bucket_with(&c.bucket, locks)? {
         return Err(no("409 Conflict", "BucketAlreadyOwnedByYou", "This bucket is there already."));
     }
     if !tags.is_empty() {
@@ -99,11 +97,16 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
 pub fn settings(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     if !c.key.is_empty() {
-        return if c.about == "tagging" { tags::of_file(c) } else { of_file(c) };
+        return match c.about {
+            "tagging" => tags::of_file(c),
+            "retention" | "legal-hold" => locks::of_file(c),
+            _ => of_file(c),
+        };
     }
     match c.about {
         "versions" | "versioning" => versions::of_bucket(c),
         "lifecycle" => lifecycle::of_bucket(c),
+        "object-lock" => locks::of_bucket(c),
         "tagging" => tags::of_bucket(c),
         "policy" | "policyStatus" | "publicAccessBlock" | "website" => public::of_bucket(c),
         "notification" => events::of_bucket(c),
@@ -139,7 +142,6 @@ fn setting(about: &str) -> Result<Answer, No> {
         "encryption" => none("ServerSideEncryptionConfigurationNotFoundError", "This bucket has no encryption of its own."),
         "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
-        "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),
     }
 }
@@ -170,7 +172,6 @@ fn of_file(c: &mut Call) -> Result<Answer, No> {
             rest(c)?;
             match about {
                 "acl" => Ok(page("AccessControlPolicy", &full_control())),
-                "retention" | "legal-hold" => Err(no("404 Not Found", "NoSuchObjectLockConfiguration", "This file is not locked.")),
                 "attributes" => attributes(c, &card),
                 _ => Err(not_here(&format!("{about} of a file"))),
             }

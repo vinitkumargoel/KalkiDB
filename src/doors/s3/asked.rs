@@ -102,6 +102,8 @@ const ALWAYS: [&str; 15] = [
 const SUMS: [&str; 7] = ["checksum-crc32", "checksum-crc32c", "checksum-crc64nvme", "checksum-md5", "checksum-sha1", "checksum-sha256", "checksum-sha512"];
 /// What a new file can have. It begins here, whatever class of storage it asks for: rules move it later.
 const FILE: [&str; 4] = ["acl", "server-side-encryption", "server-side-encryption-bucket-key-enabled", "storage-class"];
+/// How it is locked (locks.rs).
+const LOCK: [&str; 3] = ["object-lock-legal-hold", "object-lock-mode", "object-lock-retain-until-date"];
 /// The tags that a new file has from the beginning.
 const TAGS: [&str; 1] = ["tagging"];
 const SOURCE: [&str; 5] = ["copy-source", "copy-source-if-match", "copy-source-if-modified-since", "copy-source-if-none-match", "copy-source-if-unmodified-since"];
@@ -114,18 +116,18 @@ pub struct Asks {
     headers: &'static [&'static [&'static str]],
 }
 pub const NOTHING: Asks = Asks { words: &[], headers: &[] };
-pub const PUT: Asks = Asks { words: &[], headers: &[&FILE, &SUMS, &TAGS] };
+pub const PUT: Asks = Asks { words: &[], headers: &[&FILE, &LOCK, &SUMS, &TAGS] };
 /// (Which fields a form can have, form.rs says.)
 pub const FORM: Asks = PUT;
-pub const COPY: Asks = Asks { words: &[], headers: &[&FILE, &SOURCE, &TAGS, &["checksum-algorithm", "metadata-directive", "object-annotation-directive", "tagging-directive"]] };
+pub const COPY: Asks = Asks { words: &[], headers: &[&FILE, &LOCK, &SOURCE, &TAGS, &["checksum-algorithm", "metadata-directive", "object-annotation-directive", "tagging-directive"]] };
 pub const RENAME: Asks =
     Asks { words: &["renameObject"], headers: &[&["client-token", "rename-source", "rename-source-if-match", "rename-source-if-modified-since", "rename-source-if-none-match", "rename-source-if-unmodified-since"]] };
-pub const BEGIN: Asks = Asks { words: &["uploads"], headers: &[&FILE, &TAGS, &["checksum-algorithm", "checksum-type"]] };
+pub const BEGIN: Asks = Asks { words: &["uploads"], headers: &[&FILE, &LOCK, &TAGS, &["checksum-algorithm", "checksum-type"]] };
 pub const PART: Asks = Asks { words: &["partNumber", "uploadId"], headers: &[&FILE, &SUMS] };
 pub const PART_COPY: Asks = Asks { words: &["partNumber", "uploadId"], headers: &[&FILE, &SOURCE, &["copy-source-range"]] };
 pub const FINISH: Asks = Asks { words: &["uploadId"], headers: &[&FILE, &SUMS, &["checksum-type", "mp-object-size"]] };
 pub const ABORT: Asks = Asks { words: &["uploadId"], headers: &[&["if-match-initiated-time"]] };
-/// (Nothing is locked, and no bucket asks for a second proof of who deletes.)
+/// (No bucket asks for a second proof of who deletes.)
 pub const REMOVE: Asks = Asks { words: &["versionId"], headers: &[&["bypass-governance-retention", "if-match-last-modified-time", "if-match-size", "mfa"]] };
 pub const REMOVE_MANY: Asks = Asks { words: &["delete"], headers: &[&SUMS, &["bypass-governance-retention", "mfa"]] };
 pub const MAKE: Asks = Asks { words: &[], headers: &[&SUMS, &["acl", "bucket-namespace", "bucket-object-lock-enabled", "object-ownership"]] };
@@ -139,13 +141,13 @@ fn part_of(h: &str) -> &'static str {
         ("server-side-encryption-customer", "encryption with a key of the sender"),
         ("copy-source-server-side-encryption", "encryption with a key of the sender"),
         ("server-side-encryption", "encryption with a key of its own"),
-        ("object-lock", "locked files"),
+        ("object-lock", "a lock in this kind of request"),
         ("grant-", "access for others than the keys"),
         ("tagging", "tags in the header of a file"),
         ("website-redirect-location", "files that lead to another address"),
         ("write-offset-bytes", "adding to a file"),
         ("copy-source", "a copy in this kind of request"),
-        ("bucket-object-lock", "locked files"),
+        ("bucket-object-lock", "a lock in this kind of request"),
     ];
     known.iter().find(|k| h.starts_with(k.0)).map_or("a header", |k| k.1)
 }

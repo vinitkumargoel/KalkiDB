@@ -8,7 +8,7 @@
  *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
 const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
-const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
+const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|query|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
 const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}`;
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
@@ -72,7 +72,7 @@ const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.los
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
-const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", jobs: "Jobs", tiers: "Cheaper storage", keys: "Keys", use: "Connect" };
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", jobs: "Jobs", tiers: "Cheaper storage", keys: "Keys", functions: "Functions", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
 /** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
 const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
@@ -126,7 +126,7 @@ const FILE_ACTS = {
   adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
   s3key: (i, tr) => {
     const k = F.keys[i];
-    openSide(esc(plain(k.label || "Unnamed")), `<div class="row">${btn("edits3key", "Change", "main", i)}${btn("stops3key", k.stopped ? "Start again" : "Stop", "", i)}${btn("renews3key", "New secret", "", i)}${btn("dels3key", "Delete", "danger", i)}</div>${k.renew ? alert("This key came back from a backup without its secret. Give it a new one before it can be used.", "warn") : ""}
+    openSide(esc(plain(k.label || "Unnamed")), `<div class="row">${btn("edits3key", "Change", "main", i)}${btn("stops3key", k.stopped ? "Start again" : "Stop", "", i)}${btn("renews3key", "New secret", "", i)}${btn("tempendall", "End its temporary keys", "", k.id)}${btn("dels3key", "Delete", "danger", i)}</div>${k.renew ? alert("This key came back from a backup without its secret. Give it a new one before it can be used.", "warn") : ""}
 <section><h3>Key id</h3>${copy(k.id)}</section>${facts([["State", s3KeyState(k)], ...k.access.map((a, n) => [n ? "" : "Permissions", `${esc(s3Place(a))}<br><span class="help">${S3_MAY[a.level]}</span>`]), k.from?.length && ["Addresses", esc(k.from.join(", "))], ["Requests", `${num(k.calls || 0)} since the server started`], ["Expires", k.expires ? day(k.expires) : "Never"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
   },
   edits3key: i => { const k = F.keys[i]; ask(`Change ${esc(plain(k.label || k.id))}`, s3Form(k), "Save", async f => { await askS3Keys("update", { id: k.id, expires: null, ...s3From(f) }); await again(); say("Saved. It holds from the next request.") }) },

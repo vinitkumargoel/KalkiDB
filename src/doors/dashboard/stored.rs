@@ -8,6 +8,7 @@ mod content;
 mod find;
 mod parts;
 mod past;
+mod query;
 mod zip;
 
 pub(super) use content::{send, take};
@@ -19,7 +20,7 @@ use crate::base::report;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
 use crate::doors::files::public::Public;
-use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted};
+use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted, locks};
 use crate::doors::run;
 use crate::doors::s3;
 use crate::types::bson::*;
@@ -54,7 +55,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     let text = |k| opt_str(body, k).unwrap_or("");
     let (what, bucket) = (text("do"), text("bucket"));
     match what {
-        "buckets" | "list" | "find" | "card" | "there" | "zip" | "versions" | "deleted" => may_read(srv, sess, body)?,
+        "buckets" | "list" | "find" | "card" | "query" | "there" | "zip" | "versions" | "deleted" => may_read(srv, sess, body)?,
         "link" => {
             if opt_bool(body, "stores", false) { may_write(srv, sess, body)? } else { may_read(srv, sess, body)? }
             // it is signed with a key, so it takes the right to see keys as well
@@ -79,7 +80,17 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.doc("file", &shown(&c, true));
             o.bool("public", version.is_empty() && Public::of(&b).shows(&c.key));
             put_keep(o, &b);
+            o.bool("locks", locks::has(&b));
+            o.bool("opens", locks::has(&b) && may_write(srv, sess, body).is_ok() && super::bucket::may_open(srv, sess, body));
             Ok(())
+        }
+        "query" => {
+            let version = text("version");
+            let c = if version.is_empty() { files.card(bucket, text("key"))? } else { files.version(bucket, text("key"), version)?.filter(|c| !c.gone) };
+            match c {
+                Some(c) => query::query(&mut files, &c, body, o),
+                None => bad("This file is not there any more."),
+            }
         }
         "there" => {
             let mut there = vec![];
@@ -96,7 +107,11 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             if !s3::is_name(bucket) {
                 return bad("A bucket's name has 3 to 63 small letters, digits, dots and dashes, and begins with a letter or a digit.");
             }
-            if !files.make_bucket(bucket)? {
+            let locks = opt_bool(body, "locks", false);
+            if locks && !super::bucket::may_open(srv, sess, body) {
+                return err(UNAUTHORIZED, "Your user may not make a bucket that locks files.");
+            }
+            if !files.make_bucket_with(bucket, locks)? {
                 return bad(format!("There is a bucket {bucket} already."));
             }
             tell(bucket, "made", by);
@@ -119,7 +134,10 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.i32("n", n);
             Ok(())
         }
-        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" => past::manage(&mut files, what, &keys(body, "keys")?, body, o),
+        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" | "lock" | "hold" => {
+            let opens = super::bucket::may_open(srv, sess, body);
+            past::manage(&mut files, what, &keys(body, "keys")?, opens, body, o)
+        }
         "describe" => change::describe(&mut files, body),
         "carry" => change::carry(&mut files, &keys(body, "keys")?, body, o),
         "zip" => {
@@ -189,6 +207,16 @@ fn shown(c: &Card, all: bool) -> Vec<u8> {
         o.date("at", c.at);
         o.str("view", View::of(c).map_or("", View::name));
         c.far.iter().for_each(|f| o.str("tier", &f.tier));
+        if !c.lock.is_none() {
+            o.doc("lock", &doc(|o| {
+                if let Some((mode, until)) = c.lock.until {
+                    o.str("mode", mode.name());
+                    o.date("until", until);
+                }
+                o.bool("held", c.lock.held);
+                o.bool("on", c.lock.is_on());
+            }));
+        }
         if all {
             o.str("etag", &c.etag);
             pairs(o, "headers", &c.headers);
@@ -209,7 +237,11 @@ fn link(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     if !content::is_key(text("key")) {
         return bad("A file's name is UTF-8, with at most 1024 bytes and no NUL.");
     }
-    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores) {
+    let changed = opt_str(body, "function").filter(|f| !f.is_empty());
+    if stores && changed.is_some() {
+        return bad("A function changes files that are read, not those that are stored.");
+    }
+    match s3::link(&key, host, text("bucket"), text("key"), now_ms(), opt_int(body, "seconds", 3600), stores, changed) {
         Some(l) => o.str("link", &l),
         None => return bad(format!("This key may not {} this bucket.", if stores { "store files in" } else { "read" })),
     }

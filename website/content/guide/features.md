@@ -19,6 +19,8 @@ These have no counterpart in a MongoDB server.
 | HTTP API with a key for each program | `--http` | [HTTP API](http-api.md) |
 | File storage with S3's protocol | `--s3` | [Files](files.md) |
 | Versions, rules, tags, websites and events for files | settings of a bucket | [Bucket settings](file-buckets.md) |
+| Cheaper storage for old files | rules move them to S3, Google or Azure, and they are read as before | [Cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) |
+| Jobs for many files | copy or delete them at once, on the server | [Jobs](file-buckets.md#copy-or-delete-many-files-at-once) |
 | Backup of every change, to a disk or to S3, encrypted | `--backupTo` | [Backups](backups.md) |
 | Going back to any moment | `kalkidb restore --before` | [Undo a mistake](backups.md#undo-a-mistake) |
 | Copy of the running database | `createBackup` | [A copy by hand](backups.md#a-copy-by-hand) |
@@ -84,6 +86,8 @@ For collections, indexes, the server and replica sets. Run them with `db.runComm
 | `manageApiKeys` | keys for the [HTTP API](http-api.md) |
 | `manageS3Keys` | keys for [file storage](files.md) |
 | `manageFileEvents` | [tell a program of new files](file-buckets.md#tell-a-program-of-new-files) |
+| `manageFileTargets` | [send events to Kafka, Redis, PostgreSQL or RabbitMQ](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq) |
+| `manageFileFunctions` | services that [change files as they are read](files.md) |
 | `filesStatus` | how [file storage](files.md) is doing |
 
 ## Transactions and sign-in commands

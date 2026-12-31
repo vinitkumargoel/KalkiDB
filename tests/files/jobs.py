@@ -198,6 +198,15 @@ def batch(s):
     weak = client(*s.new_key([{"bucket": "source", "level": "read"}]))
     assert code_of(lambda: new(weak, ClientRequestToken="w")) == "AccessDenied" and weak.list_jobs(AccountId=me)["Jobs"] == []
     assert code_of(lambda: weak.describe_job(AccountId=me, JobId=id)) == "NoSuchJob"
+    # a temporary key begins one as well, which ends with it
+    t = boto3.client("sts", endpoint_url=f"http://127.0.0.1:{s.s3_port}", aws_access_key_id=s.key, aws_secret_access_key=s.secret, region_name="us-east-1").assume_role(RoleArn="arn:aws:iam::123456789012:role/any", RoleSessionName="late")["Credentials"]
+    short = boto3.client("s3control", endpoint_url=f"http://127.0.0.1:{s.s3_port}", aws_access_key_id=t["AccessKeyId"], aws_secret_access_key=t["SecretAccessKey"], aws_session_token=t["SessionToken"], region_name="us-east-1", config=Config(inject_host_prefix=False))
+    assert over(new(short, ClientRequestToken="short"))["ProgressSummary"]["NumberOfTasksSucceeded"] == 2
+    id = new(short, ClientRequestToken="late", ConfirmationRequired=True)
+    s.db.admin.command("temporaryS3Keys", "end", id=t["AccessKeyId"])
+    c.update_job_status(AccountId=me, JobId=id, RequestedJobStatus="Ready")
+    j = over(id)
+    assert j["Status"] == "Failed" and "SessionToken" not in str(j) and t["SessionToken"] not in str(job(s, "get", id=id)), j
     # a bucket may have the name of that address
     s3.create_bucket(Bucket="v20180820")
     s3.put_object(Bucket="v20180820", Key="jobs", Body=b"a file")

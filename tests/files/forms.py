@@ -162,7 +162,7 @@ def refusals(f):
         assert f.post(body(ranged(), b"x" * n))[0] == 204
     f.s3.delete_object(Bucket="box", Key="a")
     # what we don't have
-    for k, v in {"acl": "public-read", "x-amz-server-side-encryption": "aws:kms", "x-amz-object-lock-mode": "GOVERNANCE", "x-amz-copy-source": "/box/a"}.items():
+    for k, v in {"acl": "public-read", "x-amz-server-side-encryption": "aws:kms", "x-amz-bypass-governance-retention": "true", "x-amz-copy-source": "/box/a"}.items():
         f.no("NotImplemented", body(f.made(fields={k: v}), b"x"))
     f.no("KeyTooLongError", body(f.made("k" * 1025), b"x"))
     f.no("UserKeyMustBeSpecified", body(f.made("${filename}"), b"x", ""))

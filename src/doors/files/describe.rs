@@ -1,5 +1,5 @@
 //! Changes what is known of a file and leaves its content where it is: its type, headers, own words and tags.
-use super::{Card, Files, OBJECTS, place_if, tags};
+use super::{Card, Files, OBJECTS, locks, place_if, tags};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::types::bson::*;
@@ -43,6 +43,8 @@ pub(super) fn changed(old: &Card, change: &mut impl FnMut(&mut Card)) -> Res<Car
     let mut new = Card { kind: to.kind, headers: to.headers, meta: to.meta, tags: to.tags, ..old.clone() };
     check(old, &new)?;
     if (&new.kind, &new.headers, &new.meta) != (&old.kind, &old.headers, &old.meta) {
+        // (its tags are no part of what a lock keeps, as in S3)
+        locks::check(old, false)?;
         new.at = now_ms();
     }
     Ok(new)
@@ -136,7 +138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let srv = Arc::new(Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, None));
         let mut files = Files::new(&srv);
-        files.make_bucket("box").unwrap();
+        files.make_bucket_with("box", false).unwrap();
         let mut blob = files.blobs().begin();
         blob.add(b"content").unwrap();
         let (id, len) = blob.finish().unwrap();

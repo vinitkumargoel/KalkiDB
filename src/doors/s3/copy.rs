@@ -9,7 +9,7 @@ use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::room::What;
 use crate::doors::files::tiers::STANDARD;
-use crate::doors::files::{Card, Keep};
+use crate::doors::files::{Card, Keep, events};
 use crate::doors::web_server::Answer;
 use std::io::Read;
 
@@ -90,13 +90,16 @@ fn sums_of(c: &Call, old: &Card, new: Option<Sums>) -> Vec<(String, String)> {
 }
 /// PUT with x-amz-copy-source
 pub fn copy(c: &mut Call) -> Result<Answer, No> {
-    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    // (the lock of the source doesn't come along, as in S3)
+    crate::doors::files::locks::fits(&bucket, &objects::card_of(c)?)?;
     let anew = match c.r.header("x-amz-metadata-directive") {
         None | Some("COPY") => false,
         Some("REPLACE") => true,
         Some(_) => return Err(invalid("x-amz-metadata-directive is COPY or REPLACE.")),
     };
     let tags_anew = tags::anew(c)?;
+    let _how = events::made_by(events::COPY);
     let mut last = None;
     for _ in 0..5 {
         let old = source(c)?;

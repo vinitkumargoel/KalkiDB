@@ -1,7 +1,7 @@
 """Whether old files go to cheaper storage by the rules of their buckets, can be had from there as before, and are never lost on the way.
 Run: python3 tests/files/tiers.py [name of a cloud or a test ...]. Needs a debug build: a day of a rule lasts two seconds then.
 clouds.py says where the files go. MINIO and AZURITE name those programs, if they are not in the PATH."""
-import concurrent.futures, os, shutil, sys, tempfile, time
+import concurrent.futures, datetime, os, shutil, sys, tempfile, time
 import pymongo
 from clouds import HERE, LOCAL, Google, Kalki
 from lab import code_of, refused, until
@@ -349,6 +349,46 @@ def all_same(m, data):
     return all(content(m, "b-1", k) == v for k, v in data.items())
 
 
+def together():
+    """Moved files with a lock, with questions in SQL, and with another name."""
+    cloud = Kalki()
+    with Server(*LOCAL, env=HURRY) as s:
+        s3, b = s.s3, "locked"
+        tier(s, cloud)
+        s3.create_bucket(Bucket=b, ObjectLockEnabledForBucket=True)
+        data, end = os.urandom(200 * KB), datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=25)
+        a = s3.put_object(Bucket=b, Key="k", Body=data, ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=end)["VersionId"]
+        h = s3.put_object(Bucket=b, Key="held", Body=data, ObjectLockLegalHoldStatus="ON")["VersionId"]
+        give(s, b, rule())
+        moved(s, b, "k", "held")
+        r = s3.head_object(Bucket=b, Key="k")
+        assert r["ObjectLockMode"] == "COMPLIANCE" and abs((r["ObjectLockRetainUntilDate"] - end).total_seconds()) < 1 and s3.head_object(Bucket=b, Key="held")["ObjectLockLegalHoldStatus"] == "ON"
+        # a rule, a job and a program that would delete the versions leave them, and what they need there
+        id = s.db.admin.command("manageFileJobs", "create", kind="expire", bucket=b)["id"]
+        until(lambda: s.db.admin.command("manageFileJobs", "get", id=id)["job"]["state"] == "done", 20, "the job is done")
+        give(s, b, rule("old", to=None, NoncurrentVersionExpiration={"NoncurrentDays": 1}))
+        for k, v in [("k", a), ("held", h)]:
+            assert code_of(lambda: s3.delete_object(Bucket=b, Key=k, VersionId=v, BypassGovernanceRetention=True)) == "AccessDenied"
+        time.sleep(6)
+        assert datetime.datetime.now(datetime.timezone.utc) < end, "too slow to say anything"
+        assert content(s, b, "k", VersionId=a) == content(s, b, "held", VersionId=h) == data and len(cloud.names()) == 2
+        # when the lock has ended the rule deletes it, here and there
+        until(lambda: len(cloud.names()) == 1, 60, "the one whose lock has ended is gone there")
+        assert code_of(lambda: s3.get_object(Bucket=b, Key="k", VersionId=a)) == "NoSuchVersion" and content(s, b, "held", VersionId=h) == data
+        s3.create_bucket(Bucket="open")
+        s3.put_object(Bucket="open", Key="a.csv", Body=b"n,x\n" + b"".join(b"%d,%s\n" % (n, b"y" * 90) for n in range(3000)))
+        give(s, "open", rule())
+        moved(s, "open", "a.csv")
+        s3.rename_object(Bucket="open", Key="b.csv", RenameSource="/open/a.csv")
+        assert classes(s, "open") == {"b.csv": "COLD"}
+        r = s3.select_object_content(Bucket="open", Key="b.csv", Expression="SELECT s.n FROM S3Object s WHERE CAST(s.n AS INT) > 2997", ExpressionType="SQL", InputSerialization={"CSV": {"FileHeaderInfo": "USE"}}, OutputSerialization={"CSV": {}})
+        assert b"".join(e["Records"]["Payload"] for e in r["Payload"] if "Records" in e) == b"2998\n2999\n"
+        time.sleep(4)
+        assert len(content(s, "open", "b.csv")) > 270 * KB, "the content went with the old name"
+    cloud.end()
+    return "locks hold there as here, and a moved file can be asked and get another name"
+
+
 def tried(f):
     try:
         return f()
@@ -357,7 +397,7 @@ def tried(f):
 
 
 def main():
-    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, members]}
+    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, together, members]}
     chosen = sys.argv[1:] or list(tests)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         all = {n: pool.submit(tests[n]) for n in chosen}
