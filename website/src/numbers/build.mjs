@@ -200,7 +200,7 @@ ${headline.map((h) => `  <li class="n-tile"><span class="n-label">${h.title}</sp
 </ul>`;
 
 const homeFiles = `<div class="n-homefiles">
-<div class="n-homefiles-head"><h3>The same server stores files, over S3's protocol</h3><p>One server, written in Rust: a MongoDB-compatible database and S3-compatible file storage. <a href="/numbers#files">File storage measurements and their tests</a></p></div>
+<div class="n-homefiles-head"><h3>The same server stores files, over S3's protocol</h3><p>What S3-compatible file storage costs beside the database. <a href="/numbers#files">File storage measurements and their tests</a></p></div>
 <ul>
 ${files.main.filter((f) => f.title !== "Upload" && f.title !== "Download").map((f) => `<li>${figure(f)}<span>${{ "Files stored": "stored, of 4 KB each", "To open one": "to open one of a million", "Own memory": "of its own memory with a million" }[f.title]}</span></li>`).join("\n")}
 </ul>
