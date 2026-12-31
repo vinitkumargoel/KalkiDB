@@ -681,6 +681,29 @@ const tests = {
     same(await p.locator("tbody tr").count(), 1);
     await ended(p);
   },
+  async "Connect has every way in, makes a key, and sees its first request"() {
+    const http = await freePort(), mcp = await freePort(), s3 = await freePort();
+    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`), p = await begin(server);
+    await p.run(`{ insert: "orders", documents: [{ _id: 1 }] }`, "shop");
+    await p.click(".top [data-act=connect]");
+    for (const way of ["agents", "files", "shell", "db", "http"]) {
+      await p.click(`dialog [data-act=connway][data-arg=${way}]`);
+      await p.waitForSelector(`dialog [data-arg=${way}][aria-current=true]`);
+      await p.waitForSelector("dialog .connsteps .code");
+      await p.waitForSelector(".connwatch:has-text('Waiting')");
+    }
+    await p.click("dialog [data-act=connkey]");
+    await p.fill("dialog [name=label]", "Worker");
+    await p.selectOption("dialog [name=place]", "shop.");
+    await p.click("dialog button.main");
+    const key = (await p.textContent("dialog .copy code")).trim();
+    await p.click("dialog button:text('Done')");   // back to the steps, which need the key
+    await p.waitForSelector("dialog.connect .connwatch:has-text('Waiting')");
+    const r = await fetch(`http://127.0.0.1:${http}/v1/command`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: '{"find":"orders","$db":"shop"}' });
+    same(r.status, 200);
+    await p.waitForSelector(".connwatch:has-text('Worker')");
+    same(p.wrong, []);
+  },
   async "agents get a key and what they were given"() {
     const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
     const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
