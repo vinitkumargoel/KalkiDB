@@ -131,7 +131,6 @@ function showS3Key(title, id, secret) {
 
 // ---- how programs use it ----
 const awsSetup = (id, secret) => [["aws_access_key_id", id], ["aws_secret_access_key", secret], ["region", "us-east-1"], ["endpoint_url", s3Url()]].map(([k, v]) => `aws configure set ${k} ${v} --profile kalkidb`).join("\n");
-
 // ---- what buttons do ----
 const FILE_ACTS = {
   ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
@@ -171,3 +170,4 @@ const FILE_FORMS = {
     await newFolder(); $("[name=text]")?.focus({ preventScroll: true });
   },
 };
+V.files = { under: "buckets", load: loadFiles, html: filesPage, crumbs: () => F.bucket ? [F.bucket] : [] };

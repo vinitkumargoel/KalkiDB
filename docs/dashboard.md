@@ -22,7 +22,10 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
 
 **Connect** has the steps for a program, with this server's address and names filled in: for eight languages, the shell, backups, [HTTP](http.md), [files](files.md) and
-[AI agents](mcp.md). A password that you type there stays in the browser. While the window is open, it says when a new connection or the first request arrives. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
+[AI agents](mcp.md). A password that you type there stays in the browser. While the window is open, it says when a new connection or the first request arrives.
+
+The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
+the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
 
 ## Signing in
 

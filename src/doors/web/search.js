@@ -1,20 +1,20 @@
 "use strict";
 // The menu that Ctrl K opens: every page, collection, bucket and command by a part of its name, and documents by their _id. The right half
-// shows what is chosen before it is opened. Loaded after pages.js and before app.js; nothing here runs before app.js has.
+// shows what is chosen before it is opened. (What it is made of is in a function of its own, because all scripts share their names.)
 
-// (in a function of its own, because all scripts share their names)
-const { openSearch, searchKey, atPage, SEARCH_ACTS } = (() => {
-Object.assign(SIGNS, {
+const { openSearch, searchKey, atPage } = (() => {
+for (const [k, v] of Object.entries({
   fields: '<path d="M4 6h10M4 12h16M4 18h7"/>', index: '<path d="M13 3L5 14h6l-1 7 8-11h-6z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>', link: '<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3a4.5 4.5 0 0 0-6.4-6.4l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3a4.5 4.5 0 0 0 6.4 6.4l1-1"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>', down: '<path d="M12 5v14M6 13l6 6 6-6"/>', enter: '<path d="M20 5v6a3 3 0 0 1-3 3H5M9 10l-4 4 4 4"/>', right: '<path d="M5 12h14M13 6l6 6-6 6"/>',
   doc: '<path d="M8 4c-2 0-2.5 1-2.5 2.5v3C5.5 11 5 12 3.5 12 5 12 5.5 13 5.5 14.5v3C5.5 19 6 20 8 20M16 4c2 0 2.5 1 2.5 2.5v3c0 1.5.5 2.5 2 2.5-1.5 0-2 1-2 2.5v3c0 1.5-.5 2.5-2.5 2.5"/>', copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5v-3a2 2 0 0 0-2-2h-8a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>', done: '<path d="M4.5 12.5l5 5L20 7"/>',
-});
+})) SIGNS[k] ??= v;
 
 /** What a page is for, and other words that people look for it by. */
 const ABOUT = {
   overview: ["How the server is doing right now, and what needs you.", "home dashboard health"],
   metrics: ["Charts of up to a day: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
+  logs: ["What the server wrote down: warnings, errors, and who came.", "log messages errors warnings events"],
   databases: ["Every database with its size, and the collections in it.", "db size"],
   collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete remove drop aggregate"],
   "slow-queries": ["What took long, why, and the index that would help.", "performance profiler index explain"],
@@ -24,7 +24,7 @@ const ABOUT = {
   "api-keys": ["Keys for programs that use the database over HTTP.", "http token rest worker"],
   agents: ["AI agents: what each may see and change, and what waits for you.", "ai mcp claude cursor approve"],
   replication: ["The members of the replica set, and how far behind they are.", "replica set secondary primary"],
-  server: ["Settings, disk, certificate, log and backups.", "log settings backup version tls restore"],
+  server: ["Settings, disk, certificate, log and backups.", "settings backup version tls restore"],
 };
 /** Commands: name, what it does, other words for it, its sign, what runs, and whether there is a use for it here. */
 const COMMANDS = [
@@ -55,7 +55,7 @@ function places() {
   const colls = Object.entries(D.colls).flatMap(([db, all]) => HIDDEN.has(db) || !D.dbs.includes(db) ? [] : all.map(c => ({ kind: "coll", id: `coll:${db}.${c.name}`, name: c.name, by: db, sign: "collections", words: "", run: () => ACT.open(`${db}.${c.name}`), db, coll: c.name, view: c.type === "view", plain: c.type === "collection", n: c.count })));
   return [
     ...COMMANDS.filter(c => !c[6] || c[6]()).map(([id, name, about, words, sign, run]) => ({ kind: "command", id: `command:${id}`, name, sign, words, about, run })),
-    ...Object.entries(NAV).filter(([k]) => ABOUT[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)), sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
+    ...Object.entries(NAV).filter(([k]) => ABOUT[k] && V[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)), sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
     ...colls, ...(F.buckets || []).map(b => ({ kind: "bucket", id: `bucket:${b.name}`, name: b.name, sign: "buckets", words: "", made: b.at, run: () => { openBucket(b.name); return toBucket() } })),
   ];
 }
@@ -166,12 +166,12 @@ function drawPeek(p) {
   const e = $("#peek"), r = p && Q.seen[p.id], s = r?.stats;
   e.hidden = !p; $(".what-else", dlg).hidden = !p || !stepsOf(p).length;
   if (!p) return;
-  if (p.kind === "more") { e.innerHTML = `<div class="what"><span class="badge">${sign("down")}</span><div><h3>${KINDS_OF[p.of]}</h3><p class="help">Shows only these</p></div></div>`; return }
+  if (p.kind === "more") { e.innerHTML = `<div class="what"><span class="pic">${sign("down")}</span><div><h3>${KINDS_OF[p.of]}</h3><p class="help">Shows only these</p></div></div>`; return }
   const code = d => { const t = show(d, true); return `<pre class="peekdoc ${t.split("\n").length > 7 ? "long" : ""}">${paint(t.slice(0, 1500))}</pre>` };
   const more = { coll: () => (p.view ? '<p class="help">A view: a pipeline over another collection.</p>' : lines([["Documents", s ? num(s.count ?? 0) : r ? "Not known" : p.n != null ? num(p.n) : null], ["Data", s ? size(s.size) : r ? "Not known" : null], ["Indexes", s ? `${num(s.nindexes)} · ${size(s.totalIndexSize)}` : r ? "Not known" : null]])) + (r?.doc ? `<h4>${p.view ? "A document" : "Last document"}</h4>${code(r.doc)}` : ""),
     bucket: () => lines([["Files", s ? (s.files == null ? "Counting" : num(s.files)) : r ? "Not known" : null], ["Size", s ? (s.bytes == null ? "Counting" : size(s.bytes)) : r ? "Not known" : null], p.made && ["Created", day(p.made)]]),
     doc: () => code(p.doc) }[p.kind]?.() || (/^command:(connect|uri)$/.test(p.id) ? `<p class="help">${p.about}</p><code class="uri">${esc(uri("<password>"))}</code>` : "") || `<p class="help">${p.about}</p>`;
-  e.innerHTML = `<div class="what"><span class="badge">${sign(p.sign)}</span><div><h3 class="cut">${esc(plain(p.name))}</h3><p class="help cut">${p.kind === "coll" ? `${p.view ? "View" : "Collection"} in ${esc(plain(p.db))}` : p.kind === "doc" ? `Document in ${esc(plain(p.by))}` : p.kind === "page" ? `Page · ${p.by}` : { command: "Command", bucket: "Bucket" }[p.kind]}</p></div></div><div class="peekin">${more}</div>${stepsOf(p).length ? `<div class="steps">${stepsOf(p).map((x, i) => `<button type="button" data-step="${i}">${sign(x.s)}<span>${x.t}</span></button>`).join("")}</div>` : ""}`;
+  e.innerHTML = `<div class="what"><span class="pic">${sign(p.sign)}</span><div><h3 class="cut">${esc(plain(p.name))}</h3><p class="help cut">${p.kind === "coll" ? `${p.view ? "View" : "Collection"} in ${esc(plain(p.db))}` : p.kind === "doc" ? `Document in ${esc(plain(p.by))}` : p.kind === "page" ? `Page · ${p.by}` : { command: "Command", bucket: "Bucket" }[p.kind]}</p></div></div><div class="peekin">${more}</div>${stepsOf(p).length ? `<div class="steps">${stepsOf(p).map((x, i) => `<button type="button" data-step="${i}">${sign(x.s)}<span>${x.t}</span></button>`).join("")}</div>` : ""}`;
 }
 
 // ---- a document by its _id ----
@@ -238,5 +238,6 @@ document.addEventListener("keydown", e => {
   if (e.key !== " " && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) $("#q").focus(); // who types goes on searching
 });
 document.addEventListener("input", e => { if (e.target.id === "q") { Q.now = 0; findDoc(e.target.value); drawHits(); $("#hits").scrollTop = 0 } });
-return { openSearch, searchKey, atPage, SEARCH_ACTS };
+Object.assign(ACT, SEARCH_ACTS);
+return { openSearch, searchKey, atPage };
 })();

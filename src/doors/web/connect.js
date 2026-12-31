@@ -1,12 +1,12 @@
 "use strict";
 // How a program connects: what the button "Connect" opens, and the tab "Connect" of the page Buckets. Steps with the address and names of this
-// server filled in, for each language, and a line that turns green once the program is there. Loaded after pages.js and before app.js.
+// server filled in, for each language, and a line that turns green once the program is there.
 
 const { openConnect, usePage } = (() => {
 /** `kind` and `lang` are what is chosen. `pwd` stays in this page and goes when it closes. `from`: what was connected when it opened. */
 const C = { kind: "db", lang: {}, host: "", db: "", coll: "", bucket: "", pwd: "", env: "", back: "", open: null, from: null, came: null, timer: 0 };
 const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], agents: ["AI agents", "MCP server", "agents"] };
-Object.assign(SIGNS, { terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.4 5.7 12 3z"/>' });
+for (const [k, x] of Object.entries({ terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.4 5.7 12 3z"/>' })) SIGNS[k] ??= x;
 /** How each of the four doors is: its port if it is open, the option that opens it, and where it listens. */
 const doorOf = k => ({ http: { port: ME.httpPort, at: ME.httpAt, option: "--http", usual: 3000 }, files: { port: ME.s3Port, at: ME.s3At, option: "--s3", usual: 4000 }, agents: { port: ME.agentsPort, at: ME.agentsAt, option: "--mcp", usual: 2000 } })[k] || { port: ME.port, at: C.open, option: "--bind_ip" };
 const HOLE = "<password>", secret = () => C.pwd ? encodeURIComponent(C.pwd).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()) : HOLE;
@@ -205,7 +205,7 @@ function usePage() {
 
 // ---- what buttons do ----
 const keepConn = () => { try { localStorage.setItem("connect", JSON.stringify({ kind: C.kind, lang: C.lang, env: C.env })) } catch { } };
-Object.assign(PAGE_ACTS, SEARCH_ACTS, {
+Object.assign(ACT, {
   connect: a => openConnect(a),
   connway: a => { C.kind = a; keepConn(); drawConn(true); $(".connbody", dlg).scrollTop = 0; return watchConn(true) },
   connlang: (a, b) => { const e = b.closest(".conn"); C.lang[$(".connbody", e).dataset.connbody || C.kind] = a; keepConn(); drawConn(true); $(".langs [aria-selected=true]", e)?.focus() },
