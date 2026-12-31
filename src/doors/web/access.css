@@ -62,3 +62,4 @@ dialog.sheet .ask-body:has(.a-sheet)>.err{position:sticky;bottom:-20px;z-index:1
 tr:is(.on,:hover)>td .tag{box-shadow:inset 0 0 0 1px var(--line);background:var(--card)}.a-level{vertical-align:middle}
 @media(max-width:860px){dialog.sheet>form{max-height:92dvh}}
 @media(max-width:560px){.a-tools label{width:100%}.a-tools .seg{max-width:none}}
+@media(pointer:coarse){.a-secret button.only,.a-form .a-secret button.only{right:0;bottom:0;width:44px;height:44px}.ask-top:has(+.ask-body>.a-sheet){align-items:center}.ask-top:has(+.ask-body>.a-sheet) h2{padding:0}}
