@@ -954,14 +954,6 @@ const tests = {
     await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
     await p.waitForSelector("tr:has-text('invoice.txt')");
     same(await p.locator(".path b").textContent(), "b");
-    // in this folder only, or in all of the bucket
-    await find({ text: "invoice" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
-    await p.click(".seg button:text-is('This folder')");
-    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 1 && document.querySelector('[data-act=lookhere][data-arg="1"]').ariaPressed === "true");
-    await p.click(".seg button:text-is('Whole bucket')");
-    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 2);
-    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
-    await p.waitForSelector("tr:has-text('invoice.txt')");
     await p.goBack();
     await p.waitForSelector("tr:has-text('film.webm')");
     // a bucket that is not there: no other one is opened in its place
@@ -1012,6 +1004,14 @@ const tests = {
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=All files in this folder and those in it, in this order");
     same(await names(p), ["b/invoice.txt", "Invoice (1).pdf"]);
+    // in this folder only, or in all of the bucket
+    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
+    await p.waitForSelector("tr:has-text('invoice.txt')");
+    await find({ text: "invoice" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
+    await p.click(".seg button:text-is('This folder')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 1 && document.querySelector('[data-act=lookhere][data-arg="1"]').ariaPressed === "true");
+    await p.click(".seg button:text-is('Whole bucket')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 2);
     await ended(p);
   },
   async "files are renamed, moved, copied and described"() {
