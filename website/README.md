@@ -8,6 +8,7 @@ npm ci
 npm run dev        # http://localhost:4321, and changes show at once
 npm run build      # writes dist/
 node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault that search engines would see
+node tools/check_search.mjs   # after a build: exits with 1 if the guide's search no longer finds what it should
 ```
 
 | Where | What |
@@ -20,9 +21,10 @@ node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault t
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
 | `src/pages/ai-agents.astro`, `mongodb-compatibility.astro`, `s3-compatible-storage.astro`, `serverless.astro` | one page for each reason to choose KalkiDB. They say why, and the guide says how |
 | `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
-| `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group`, `order` and `seo` (its `<title>`, at most 60 characters) on top. It becomes `/guide/<slug>` |
+| `content/guide/<slug>.md` | a page of the guide, with `title`, `description` and `seo` (its `<title>`, at most 60 characters) on top. It becomes `/guide/<slug>`. Its group and place are in `src/guide/pages.ts`, and a page that is not in that list stops the build. See [Write for the guide](#write-for-the-guide) |
 | `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
 | `tools/check_seo.mjs` | checks all built pages: headings, titles, descriptions, canonical addresses, structured data, links, images, sitemap |
+| `tools/check_search.mjs` | asks the built search what people ask, and wants the right page near the top |
 | `tools/share.html`, `tools/make_images.cjs` | the picture of a shared link and the phone's icon, in `public/`. Remake: `NODE_PATH=$(npm root -g) node tools/make_images.cjs`, with Playwright installed globally |
 | `tools/check_guide.py` | runs the guide's examples for the shell on a server: `python3 website/tools/check_guide.py target/release/kalkidb` |
 
@@ -47,6 +49,15 @@ A page is a stack of full-width bands, as the database in the logo is a stack of
 
 - Colours are names of `tokens.css`. A `data-tone` changes what the names stand for, so a part looks right on every ground without rules of its own. Only pictures have to choose: on steel, take the one for the dark theme.
 - `.button` and `.button.main`, `.more-link`, `.lead`, `.muted`, `.sr` and `.wrap` are in `base.css`.
+
+## Write for the guide
+
+- **Links** name the file, such as `[backups](backups.md#to-s3)`, so they work in the repository too. One that leads to no page stops the build.
+- **Code:** a title with a dot, as in ` ```js title="app.mjs" `, is shown as the name of a file. `title="shell"` is the KalkiDB shell, and `check_guide.py` runs it.
+- **Tabs:** blocks of code that follow each other, each with its `tab="Node.js"`, become one block with tabs. The reader's choice holds for the whole guide, so use the same names everywhere: Node.js, Python, Go, Java, C#, Rust, curl.
+- **Boxes:** `> [!NOTE]`, `> [!TIP]` and `> [!WARNING]`.
+- **`##`** makes the entries of "On this page", so keep those headings short.
+- **Search** is made from the pages. `src/guide/find.ts` ranks, forgives a wrong letter, and has a short list of other words for the same thing.
 
 ## Search engines and AI assistants
 
