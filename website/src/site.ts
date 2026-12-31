@@ -4,6 +4,9 @@ export const published = true;
 export const repository = "https://github.com/vinitkumargoel/kalkidb";
 export const image = "ghcr.io/vinitkumargoel/kalkidb";
 
+// Trailcam, our own analytics: visits, heat maps and session replays. What it records is set in its dashboard, at the same address.
+export const trailcam = "https://trail.vinitk.dev/s/fa5bea7aa909.js";
+
 // What KalkiDB is, in the same words wherever the site says it as a whole. The order is always AI and MCP, MongoDB, S3, HTTP.
 // "AI-first" means that agents connect to the database itself, reading only at first, with approvals and a record. Not vector search.
 export const headline = "The AI-first database that speaks MongoDB and S3.";

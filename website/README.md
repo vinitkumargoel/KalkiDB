@@ -17,7 +17,7 @@ node tools/check_search.mjs   # after a build: exits with 1 if the guide's searc
 | `src/styles/base.css` | type, links, buttons and the width of a page |
 | `src/ui/` | the parts that all pages share. See [Build a page](#build-a-page) |
 | `src/layouts/Page.astro` | what every page has: the head, the header and the footer |
-| `src/site.ts` | the headline, the one sentence that says what KalkiDB is, the links in the header, and whether the repository and the downloads are public |
+| `src/site.ts` | the headline, the one sentence that says what KalkiDB is, the links in the header, whether the repository and the downloads are public, and the address of the analytics |
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
 | `src/pages/ai-agents.astro`, `mongodb-compatibility.astro`, `s3-compatible-storage.astro`, `serverless.astro` | one page for each reason to choose KalkiDB. They say why, and the guide says how |
 | `src/agents/` | the parts of `/ai-agents`: the example exchange, the permissions one can try, and which programs connect. The list of tools is read from the server's source, and the build stops if `mcp-tools.md` misses one |
@@ -32,7 +32,7 @@ node tools/check_search.mjs   # after a build: exits with 1 if the guide's searc
 | `tools/check_guide.py` | runs the guide's examples for the shell on a server: `python3 website/tools/check_guide.py target/release/kalkidb` |
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
-- **Nothing loads from other sites:** fonts and scripts are part of the build.
+- **Nothing loads from other sites** but our own analytics, Trailcam: fonts and scripts are part of the build. Its script is in every page of a build with `SITE_URL`, and records visits, clicks for the heat maps, and session replays. The address is in `src/site.ts`, the settings are at <https://trail.vinitk.dev>. To leave yourself out, open the site once with `#trailcam-off` at the end of the address.
 - **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines. Without it there is no canonical address, share picture or `sitemap.xml`, and no address is made up. Run the check with the same `SITE_URL`.
 
 ## Build a page
