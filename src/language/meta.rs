@@ -47,7 +47,7 @@ thread_local! {
 pub fn missing<T>(what: &str) -> Res<T> {
     err(40218, format!("query requires {what} metadata, but it is not available"))
 }
-const NAMES: [&str; 14] = ["timeseriesBucketMaxTime", "textScore", "geoNearDistance", "geoNearPoint", "sortKey", "score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
+const NAMES: [&str; 16] = ["searchScore", "vectorSearchScore", "timeseriesBucketMaxTime", "textScore", "geoNearDistance", "geoNearPoint", "sortKey", "score", "scoreDetails", "randVal", "recordId", "indexKey", "searchHighlights", "searchScoreDetails", "searchSequenceToken", "timeseriesBucketMinTime"];
 /// Refuses to tell what no document has here, and notes when those of another pipeline lack it.
 fn needs(bits: u8, what: &'static str) -> Res<()> {
     if known() & bits == 0 {
@@ -67,9 +67,9 @@ fn told(name: &str) -> Option<(u8, &'static str)> {
         "textScore" => (TEXT, "text score"),
         "geoNearDistance" => (GEO, "$geoNear distance"),
         "geoNearPoint" => (GEO, "$geoNear point"),
-        // nothing here gives these
-        "searchScore" => (0, "$search score"),
-        "vectorSearchScore" => (0, "$vectorSearch score"),
+        "searchScore" => (SCORE, "$search score"),
+        "vectorSearchScore" => (SCORE, "$vectorSearch score"),
+        // nothing here gives this one
         "searchRootDocumentId" => (0, "$search root document id"),
         _ => return None,
     })
@@ -122,6 +122,8 @@ pub fn sort_path(m: &El) -> Res<Path> {
             by("\0score")
         }
         Some("textScore") => by("\0textScore"),
+        Some("searchScore") => by("\0searchScore"),
+        Some("vectorSearchScore") => by("\0vectorSearchScore"),
         Some("geoNearDistance") => by("\0geoNearDistance"),
         // no document has such a number, so they are all the same
         Some("randVal") => by("\0randVal"),

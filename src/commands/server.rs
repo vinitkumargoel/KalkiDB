@@ -33,10 +33,10 @@ pub const COMMANDS: &[Command] = &[
         .with(WRITES)
         .secondary(OnSecondary::Refuses),
     row("shutdown", shutdown, Need::Cluster("shutdown")).pooled().options(&["force", "timeoutSecs"]).with(URGENT).router(AtRouter::Runs),
-    row("createSearchIndexes", search_indexes, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
-    row("updateSearchIndex", search_indexes, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
-    row("dropSearchIndex", search_indexes, Need::Ns("dropSearchIndex")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
-    row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
+    row("createSearchIndexes", crate::search::commands::run, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("updateSearchIndex", crate::search::commands::run, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("dropSearchIndex", crate::search::commands::run, Need::Ns("dropSearchIndex")).options(&["id", "name"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("listSearchIndexes", crate::search::commands::run, Need::Ns("listSearchIndexes")).options(&["id", "name", "cursor"]).secondary(OnSecondary::Refuses),
 ];
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
@@ -69,26 +69,6 @@ pub fn place(name: &str) -> Option<usize> {
 /// The letters for what MongoDB says of the command that stands there.
 pub fn traits(place: usize) -> &'static str {
     SAID.traits.get(place).copied().unwrap_or("")
-}
-/// The commands about Atlas Search, which only Atlas has.
-fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    cx.ns()?;
-    let name = cx.name;
-    let missing = |f: &str| crate::base::err::missing(&format!("{name}.{f}"));
-    match name {
-        "createSearchIndexes" => {
-            let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
-            if l.t != ARRAY {
-                return err(TYPE, format!("BSON field '{name}.indexes' is the wrong type '{}', expected type 'array'", type_name(l.t)));
-            }
-            if iter(l.v).any(|i| i.t == DOC && get(i.v, b"definition").is_none()) {
-                return missing("indexes.definition");
-            }
-        }
-        "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
-        _ => {}
-    }
-    err(crate::pipeline::parse::NEEDS_ATLAS, crate::pipeline::stages::info::no_search_indexes())
 }
 /// What a command does, in MongoDB's words.
 pub fn help(name: &str) -> String {
