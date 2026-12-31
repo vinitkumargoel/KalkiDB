@@ -1,6 +1,5 @@
 //! Going through the records of a volume, also of a damaged one.
 use super::volume::{HEAD, Head, Volume, sum};
-use crate::base::sys::FileExt;
 use std::io::ErrorKind;
 use std::sync::atomic::Ordering::*;
 
@@ -54,7 +53,7 @@ impl Window<'_> {
     }
     /// The same for the next page alone, after an error. Returns where it ends.
     fn page_by_page(&mut self, at: usize) -> usize {
-        let len = self.v.file.metadata().map_or(0, |m| m.len());
+        let len = self.v.file.len().unwrap_or(0);
         let failed = || _ = self.v.unread.fetch_add(1, Relaxed);
         let left = len.saturating_sub(self.from + at as u64).min((self.buf.len() - at) as u64) as usize;
         let page = &mut self.buf[at..at + left.min(PAGE)];

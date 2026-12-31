@@ -50,6 +50,9 @@ The server:
   --s3Proxy <addresses>       the same for --s3
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
                      photos.files.example.com is the bucket photos (docs/files.md)
+  --filesOn <directories>     spread stored files over these directories, each on a drive of its own, separated by commas: some of the drives may
+                     fail, and no file is lost (docs/drives.md). off: back to --dbpath
+  --filesSpare <n>            so many of them may fail (default: 1 of 2 or 3, 2 of 4 to 7, 3 of 8 to 11, 4 of 12 to 16)
   --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8;
                      without this only public ones may (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
@@ -160,6 +163,9 @@ pub struct Options {
     pub s3_domains: Option<Domains>,
     /// Where events of files may go beside public addresses.
     pub events_to: Option<Proxies>,
+    /// The drives that stored files are spread over, and how many may fail. None: as it was. An empty list: over none any more.
+    pub files_on: Option<Vec<String>>,
+    pub files_spare: Option<usize>,
     /// The log gets a line for each request there.
     pub s3_log: bool,
     /// What --http lets in, and the web servers in front of it that are believed.
@@ -210,6 +216,8 @@ impl Options {
             s3_proxies: None,
             s3_domains: None,
             events_to: None,
+            files_on: None,
+            files_spare: None,
             s3_log: false,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
@@ -315,6 +323,11 @@ impl Options {
             "--http" => self.http = Some(val()),
             "--s3" => self.s3 = Some(val()),
             "--s3Log" => self.s3_log = true,
+            "--filesOn" => {
+                let v = val();
+                self.files_on = Some(if v == "off" { vec![] } else { v.split(',').map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty()).collect() });
+            }
+            "--filesSpare" => self.files_spare = Some(number(&val(), |n| *n > 0, "--filesSpare needs a number from 1")),
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
             "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
@@ -389,6 +402,12 @@ impl Options {
         }
         if router && self.compress {
             quit("--configdb and --compress cannot be given together: a router keeps no data");
+        }
+        if router && self.files_on.is_some() {
+            quit("--configdb and --filesOn cannot be given together: a router keeps no files");
+        }
+        if self.files_spare.is_some() && self.files_on.as_ref().is_none_or(|d| d.is_empty()) {
+            quit("--filesSpare goes with --filesOn");
         }
         if self.compress && self.plain {
             quit("--compress and --no-compress cannot be given together");

@@ -30,8 +30,7 @@ use crate::replication::files::lacks;
 use crate::storage::blobs::{FRONT, Info, MOST, Piece, front, renamed};
 use crate::storage::store::{sealed, write_doc};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{ErrorKind, Seek, SeekFrom};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -556,13 +555,9 @@ fn read_known(file: &std::path::Path, archive: &str) -> io::Result<(String, BTre
 /// The bytes from..to of a volume, as the archive has them under this name. None: it is not there any more. (Once it is open it can be
 /// read to its end, even if it is deleted.)
 fn part(v: &Info, name: u64, from: u64, to: u64) -> io::Result<Option<Box<dyn Read>>> {
-    let mut f = match File::open(&v.path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        r => r?,
-    };
+    let Some(mut f) = v.open()? else { return Ok(None) };
     if from > 0 || name == v.id {
-        f.seek(SeekFrom::Start(from))?;
-        return Ok(Some(Box::new(f.take(to - from))));
+        return Ok(Some(Box::new(f.from(from).take(to - from))));
     }
     let mut front = [0; FRONT];
     f.read_exact(&mut front)?;

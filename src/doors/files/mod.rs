@@ -6,6 +6,7 @@
 //! leaves behind is a blob that no card names, which tend.rs finds. A bucket may keep the files that are replaced and deleted: versions.rs.
 mod card;
 mod describe;
+pub mod drives;
 pub mod events;
 mod hurt;
 mod list;

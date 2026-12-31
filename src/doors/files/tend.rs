@@ -122,8 +122,12 @@ impl Tending {
             let r = hurt::look(&self.srv);
             self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();
+            let r = blobs.tend_drives().map_err(Err::from);
+            let heals = matches!(r, Ok(true));
+            self.tell("looking after the drives with stored files", r.map(|_| ()));
             let due = looked.elapsed() >= self.times.look;
-            if more || due || blobs.wanted() {
+            // (with fewer pieces than there should be, those come before all else)
+            if (more || due) && !heals || blobs.wanted() {
                 if due && !more {
                     let r = blobs.check_some(CHECKED).map_err(Err::from);
                     self.tell("checking files", r);
@@ -133,6 +137,7 @@ impl Tending {
                 self.tell("freeing the space of deleted files", r.map(|_| ()));
                 looked = Instant::now();
             }
+            more |= heals;
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
                 blobs.look_again();

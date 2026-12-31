@@ -9,11 +9,11 @@ use crate::backups::files::{CATALOG, MEMBER};
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt};
 use crate::replication::repl::Repl;
-use crate::storage::blobs::{DIR, Info, volume_file, volumes_in};
+use crate::storage::blobs::{Bytes, DIR, Info, volume_file, volumes_in};
 use crate::storage::log::SEG;
 use crate::storage::store::{Db, older_catalogs};
 use std::collections::HashSet;
-use std::fs::{File, hard_link};
+use std::fs::hard_link;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
@@ -103,17 +103,17 @@ fn fill(db: &Db, dir: &Path) -> Res<Size> {
 struct Volumes {
     /// Those that have a link.
     linked: HashSet<u64>,
-    /// The one that was being written to at first. Open, it can be read even if it is deleted.
-    first: Option<(u64, File)>,
+    /// The one that was being written to at first, and those on several drives, which can't be linked. Open, they can be read even if they are deleted.
+    first: Vec<(u64, Bytes, u64)>,
 }
 impl Volumes {
     fn begin(db: &Db, dir: &Path) -> Res<Volumes> {
-        let mut v = Volumes { linked: HashSet::new(), first: None };
+        let mut v = Volumes { linked: HashSet::new(), first: vec![] };
         for i in db.blobs.volumes()? {
-            if i.full {
+            if i.full && i.is_file() {
                 v.link(&i, dir)?;
             } else {
-                v.first = open(&i.path)?.map(|f| (i.id, f));
+                v.first.extend(i.open()?.map(|f| (i.id, f, if i.full { i.bytes } else { 0 })));
             }
         }
         Ok(v)
@@ -133,7 +133,7 @@ impl Volumes {
     }
     fn end(mut self, db: &Db, dir: &Path) -> Res<Size> {
         let (mut copied, mut all) = (0, db.blobs.volumes()?);
-        let mut copy = |id: u64, from: &File, n: u64| -> Res<()> {
+        let mut copy = |id: u64, from: Bytes, n: u64| -> Res<()> {
             if sys::disk(dir).is_some_and(|(all, _, free)| free < (4 * SEG).min(all / 4) + n) {
                 return Err(sys::disk_full().into());
             }
@@ -148,29 +148,25 @@ impl Volumes {
         };
         all.retain(|i| !self.linked.contains(&i.id));
         for i in &all {
-            if i.full {
+            if i.full && i.is_file() {
                 self.link(i, dir)?;
-            } else if let Some(f) = open(&i.path)? {
-                copy(i.id, &f, i.bytes)?;
+            } else if let Some(f) = i.open()? {
+                copy(i.id, f, i.bytes)?;
                 self.linked.insert(i.id);
             }
         }
         // it is gone since: what it had in the end is still in the open file
-        if let Some((id, f)) = self.first.take().filter(|f| !self.linked.contains(&f.0)) {
-            copy(id, &f, f.metadata()?.len())?;
+        for (id, f, n) in std::mem::take(&mut self.first) {
+            if !self.linked.contains(&id) {
+                let n = if n > 0 { n } else { f.len()? };
+                copy(id, f, n)?;
+            }
         }
         let bytes = volumes_in(dir)?.iter().map(|v| v.1.metadata().map(|m| m.len())).sum::<io::Result<u64>>()?;
         if bytes > 0 {
             sys::sync_dir(&dir.join(DIR))?;
         }
         Ok(Size { bytes, copied })
-    }
-}
-/// None: it has been deleted.
-fn open(p: &Path) -> io::Result<Option<File>> {
-    match File::open(p) {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        r => r.map(Some),
     }
 }
 /// Links the saved indexes and returns their bytes. The server only ever replaces or deletes these files, so what is linked is

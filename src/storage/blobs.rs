@@ -10,6 +10,7 @@
 //! Locks, in this order: `sync`, `tail`, `known`. None is held while a reader waits for a client.
 mod check;
 mod clean;
+mod drives;
 mod footer;
 mod hands;
 mod mend;
@@ -37,9 +38,11 @@ pub use sound::{FRONT, renamed, sound};
 pub use write::Writer;
 
 use crate::base::lock::Mutex;
+use crate::storage::spread::{Body, Drives};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use clean::Needs;
 use volume::Volume;
@@ -81,6 +84,8 @@ struct Known {
     open: HashSet<Id>,
     /// What each volume holds that is needed (clean.rs).
     needs: Needs,
+    /// Pieces of blobs that are not whole here. The others may be on drives that are away (drives.rs).
+    rest: HashMap<Id, open::Parts>,
 }
 /// The volume that is written to.
 #[derive(Default)]
@@ -99,6 +104,46 @@ pub struct Info {
     pub bytes: u64,
     /// Nothing will be added to it any more.
     pub full: bool,
+    /// It is spread over several drives, so there is no file at `path`. (It can be read for as long as this lives.)
+    body: Option<Body>,
+}
+impl Info {
+    /// Is it one file, which can be linked?
+    pub fn is_file(&self) -> bool {
+        self.body.is_none()
+    }
+    /// Its bytes from the beginning. None: it has been deleted.
+    pub fn open(&self) -> io::Result<Option<Bytes>> {
+        match &self.body {
+            Some(b) => Ok(Some(Bytes { body: b.clone(), at: 0 })),
+            None => match std::fs::File::open(&self.path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                r => Ok(Some(Bytes { body: r?.into(), at: 0 })),
+            },
+        }
+    }
+}
+/// Reads a volume from one end to the other, whatever it lies on, and also when it has been deleted meanwhile.
+pub struct Bytes {
+    body: Body,
+    at: u64,
+}
+impl Bytes {
+    /// Goes on from there.
+    pub fn from(mut self, at: u64) -> Bytes {
+        self.at = at;
+        self
+    }
+    pub fn len(&self) -> io::Result<u64> {
+        self.body.len()
+    }
+}
+impl io::Read for Bytes {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.body.read_at(b, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
 }
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Usage {
@@ -126,10 +171,17 @@ pub struct Blobs {
     /// This member may have to go on with a backup that another one makes, and then needs what that one had yet to send.
     heir: AtomicBool,
     checks: check::Checks,
+    /// New volumes go to these drives, if there are some.
+    drives: RwLock<Option<Arc<Drives>>>,
 }
 /// The file of a volume in a data directory.
 pub fn volume_file(data: &Path, id: u64) -> PathBuf {
     data.join(DIR).join(volume::name(id))
+}
+/// Does this data directory have files on several drives?
+#[cfg(feature = "embed")]
+pub fn on_drives(data: &Path) -> bool {
+    crate::storage::spread::known(&data.join(DIR))
 }
 /// The volumes that lie in a data directory, whatever state they are in, oldest first.
 pub fn volumes_in(data: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
@@ -195,7 +247,7 @@ impl Blobs {
     /// All volumes, oldest first, as far as they are on disk. Blobs that are whole when this is called are in them.
     pub fn volumes(&self) -> std::io::Result<Vec<Info>> {
         self.flush()?;
-        let mut all: Vec<Info> = self.known(|k| k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.records_end(), full: v.full() }).collect());
+        let mut all: Vec<Info> = self.known(|k| k.volumes.values().map(|v| Info { id: v.id, path: v.path.clone(), bytes: v.records_end(), full: v.full(), body: v.file.spread().map(|_| v.file.clone()) }).collect());
         all.sort_by_key(|v| v.id);
         // one without a list is full too if there is a newer one. The newest may be written to again, though nobody has yet since a start
         let older = all.len().saturating_sub(1);

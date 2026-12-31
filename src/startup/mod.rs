@@ -145,6 +145,7 @@ fn serve() {
         say('I', "CONTROL", &format!("{NAME}: {docs} documents in {colls} collections, ready in {took} ms on {}:{} with {} threads{free}", o.bind, o.port, o.threads));
     };
     let end = net::serve(srv.clone(), listeners, o.threads, shown, jobs::of(&srv), ready);
+    srv.db.blobs.stop_drives();
     if let Some(s) = saving {
         srv.repl.iter().for_each(|r| r.commit(&srv)); // the last flush has just been made
         s.finish();
@@ -241,6 +242,15 @@ fn make_root(o: &Options, srv: &Arc<Server>) {
 }
 /// Has the data files compressed, all of them if that is asked for (and stored files too) and else those of time series, and says how large they can grow where that is less than elsewhere.
 fn files_in_background(o: &Options, srv: &Arc<Server>) {
+    if let Some(on) = &o.files_on {
+        srv.db.blobs.spread_over(on, o.files_spare).unwrap_or_else(|e| quit(format!("--filesOn: {e}")));
+    }
+    if let Some(s) = srv.db.blobs.shown_drives().filter(|s| s.on) {
+        say('I', "STORAGE", &format!("stored files are spread over {} drives. {}", s.drives.iter().filter(|d| !d.leaves).count(), crate::doors::files::drives::summary(&s).1));
+        if s.share_a_disk() {
+            say('W', "STORAGE", "some of the directories of --filesOn are on one disk. If that fails, all of them do");
+        }
+    }
     if o.compress {
         srv.db.blobs.compress();
         let at = srv.clone();

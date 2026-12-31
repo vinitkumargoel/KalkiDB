@@ -308,6 +308,9 @@ impl Engine {
             Some((r, cut)) => (Some(Arc::new(r)), cut),
             None => (None, None),
         };
+        if crate::storage::blobs::on_drives(Path::new(dir)) {
+            return Err(io::Error::other("the stored files of this directory are spread over several drives, which only the server can use"));
+        }
         let db = Db::open(dir, repl.is_some(), cut)?;
         db.keep_oplog(OPLOG << 20);
         if let Some(r) = &repl {

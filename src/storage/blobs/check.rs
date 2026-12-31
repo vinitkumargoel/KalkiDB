@@ -4,7 +4,6 @@ use super::walk::Found;
 use super::{Blobs, Id, Known, Spot};
 use crate::base::lock::Mutex;
 use crate::base::report::say;
-use crate::base::sys;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -46,13 +45,23 @@ pub(super) struct Checks {
 impl Checks {
     /// With what a start has found damaged: the blobs, where, and in which files.
     pub(super) fn of(all: impl Iterator<Item = (Id, Spot, String)>) -> Checks {
-        let hurt = all.map(|(id, spot, file)| (id, Seen { spot, why: format!("{file} is damaged at byte {}", spot.off), owner: Owner::Unknown })).collect();
+        let hurt = all.map(|(id, spot, file)| seen(id, spot, file)).collect();
         Checks { hurt: Mutex::new(hurt), ..Checks::default() }
     }
+}
+fn seen(id: Id, spot: Spot, file: String) -> (Id, Seen) {
+    (id, Seen { spot, why: format!("{file} is damaged at byte {}", spot.off), owner: Owner::Unknown })
 }
 /// So many files that lack their content are known by name.
 const NAMED: usize = 1000;
 impl Blobs {
+    /// The same for volumes that have come later.
+    pub(super) fn were_hurt(&self, all: impl Iterator<Item = (Id, Spot, String)>) {
+        let mut hurt = self.checks.hurt.lock().unwrap();
+        for (id, s) in all.map(|(id, spot, file)| seen(id, spot, file)) {
+            hurt.entry(id).or_insert(s);
+        }
+    }
     /// Checks up to so many bytes more, or a record more than that. Goes on where the last call ended, and begins anew after the last
     /// volume. Holds up nobody but another check.
     pub fn check_some(&self, bytes: u64) -> std::io::Result<()> {
@@ -81,7 +90,9 @@ impl Blobs {
                 left > 0
             });
             // the system need not keep what nobody asked for
-            sys::drop_cache(&v.file, from, to.saturating_sub(from));
+            // (its spare pieces too, if it has some, which nobody else reads while all is well)
+            v.file.spread().iter().for_each(|s| s.check(from, to));
+            v.file.drop_cache(from, to.saturating_sub(from));
             self.found_bad(&v, &bad);
             *at = if to < upto { (v.id, to) } else { (v.id + 1, HEADER) };
             if to >= upto {

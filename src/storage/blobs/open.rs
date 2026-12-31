@@ -6,22 +6,29 @@
 //! volume stays as it is until the cards have been looked at (`unsure`).
 use super::check::Checks;
 use super::footer::{Entry, List};
-use super::volume::{HEADER, Head, Volume, id_of};
+use super::volume::{HEADER, Head, Volume, id_of, name};
 use super::walk::Found;
 use super::{Blob, Blobs, DIR, Id, Known, Spot, shared};
 use crate::base::lock::Mutex;
-use crate::base::sys;
+use crate::storage::spread::{Body, Drives, Local, Spread};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::Ordering::*;
 
 /// The pieces of a blob met so far, and how many there have to be.
-#[derive(Default)]
-struct Parts {
+#[derive(Default, Clone)]
+pub(super) struct Parts {
     met: BTreeMap<u32, Spot>,
     count: Option<u32>,
+}
+impl Parts {
+    /// None: it is not whole.
+    fn blob(&self) -> Option<Blob> {
+        let spots: Vec<Spot> = Some(&self.met).filter(|m| self.count == Some(m.len() as u32))?.values().copied().collect();
+        Some(Blob { len: spots.iter().map(|s| s.len as u64).sum(), spots: spots.into() })
+    }
 }
 /// Gathers the pieces of all volumes.
 struct Gather {
@@ -45,15 +52,13 @@ impl Gather {
             b.count = Some(e.n + 1);
         }
     }
-    /// The blobs of which all pieces are there, and the volumes with pieces of others.
-    fn whole(mut self) -> (HashMap<Id, Blob>, HashSet<u64>) {
-        let mut rest = HashSet::new();
+    /// The blobs of which all pieces are there, and the pieces of others.
+    fn whole(mut self) -> (HashMap<Id, Blob>, HashMap<Id, Parts>) {
+        let mut rest = HashMap::new();
         for (id, p) in self.parts {
-            if p.count == Some(p.met.len() as u32) {
-                let spots: Vec<Spot> = p.met.into_values().collect();
-                self.blobs.insert(id, Blob { len: spots.iter().map(|s| s.len as u64).sum(), spots: spots.into() });
-            } else {
-                rest.extend(p.met.values().map(|s| s.vol));
+            match p.blob() {
+                Some(b) => _ = self.blobs.insert(id, b),
+                None => _ = rest.insert(id, p),
             }
         }
         (self.blobs, rest)
@@ -125,7 +130,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     {
         let cut = v.cut_short(from, upto);
         // Whoever writes next does so behind it, also behind the end that it would have had: else a start would skip what is there.
-        if list.is_none() && newest && sys::names(&v.file)? == 1 {
+        if list.is_none() && newest && v.file.goes_on()? {
             end = cut.map_or(upto.next_multiple_of(8), |(off, h)| off + h.size());
             v.file.set_len(end)?;
         }
@@ -146,7 +151,7 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     }
     v.unsure.store(holes > 0, Release);
     v.torn = torn;
-    v.doubt = v.unread.load(Relaxed) > 0;
+    v.doubt = v.unread.load(Relaxed) > 0 || v.file.spread().is_some_and(|s| s.doubt());
     if v.doubt {
         eprintln!("{}: the disk could not read all of it, so files may be missing until it can. This volume stays as it is", v.path.display());
     }
@@ -158,17 +163,33 @@ fn take_in(v: &mut Volume, len: u64, list: Option<List>, newest: bool, all: &mut
     }
     Ok(())
 }
+impl Known {
+    /// Volumes with pieces of blobs that are not whole stay for now.
+    fn rest_is_unsure(&self) {
+        let vols: HashSet<u64> = self.rest.values().flat_map(|p| p.met.values().map(|s| s.vol)).collect();
+        vols.iter().filter_map(|v| self.volumes.get(v)).for_each(|v| v.unsure.store(true, Release));
+    }
+}
 impl Blobs {
     /// Looks at the volumes in a data directory. Changes nothing, but that the newest one may get zeros at its end. There need not be any.
     pub fn open(data: &Path) -> io::Result<Arc<Blobs>> {
         let dir = data.join(DIR);
         let mut found = vec![];
         for p in paths(&dir)? {
-            let Some(v) = Volume::open(&p)? else { continue };
-            let len = v.file.metadata()?.len();
-            let list = v.find_list(len);
-            found.push((v, len, list));
+            found.extend(Volume::open(&p)?);
         }
+        let drives = Drives::load(&dir, Arc::new(Local), false)?;
+        for s in drives.iter().map(|d| d.open_all()).collect::<io::Result<Vec<_>>>()?.into_iter().flatten() {
+            found.extend(Volume::open_file(&dir.join(name(s.id())), Body::Many(s))?);
+        }
+        found.sort_by_key(|v| v.id);
+        let mut all = vec![];
+        for v in found {
+            let len = v.file.len()?;
+            let list = v.find_list(len);
+            all.push((v, len, list));
+        }
+        let found = all;
         // room for all at once: a table that grows is copied each time, and may end up with twice the room it needs
         let count = found.iter().filter_map(|f| f.2.as_ref()).map(|l| l.blobs as usize).sum();
         let mut all = Gather { blobs: HashMap::with_capacity(count), parts: HashMap::new() };
@@ -179,11 +200,48 @@ impl Blobs {
             take_in(&mut v, len, list, i == newest, &mut all, &mut hurt)?;
             known.volumes.insert(v.id, Arc::new(v));
         }
-        let rest;
-        (known.blobs, rest) = all.whole();
-        known.volumes.values().filter(|v| rest.contains(&v.id)).for_each(|v| v.unsure.store(true, Release));
+        (known.blobs, known.rest) = all.whole();
+        known.rest_is_unsure();
+        known.needs.highest = drives.as_ref().map_or(0, |d| d.highest());
         known.bytes = known.blobs.values().map(|b| b.len).sum();
         let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&{ spot.vol })?.path.display().to_string()))));
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks, drives: RwLock::new(drives) }))
+    }
+    /// Takes in volumes that could not be read before, or not all of them: a drive has come back.
+    pub(super) fn welcome(&self, new: Vec<Arc<Spread>>) -> io::Result<()> {
+        for s in new {
+            let Some(mut v) = Volume::open_file(&self.dir.join(name(s.id())), Body::Many(s))? else { continue };
+            let len = v.file.len()?;
+            let list = v.find_list(len);
+            let (mut met, mut hurt) = (Gather { blobs: HashMap::new(), parts: HashMap::new() }, vec![]);
+            take_in(&mut v, len, list, false, &mut met, &mut hurt)?;
+            let v = Arc::new(v);
+            let there: Vec<Id> = self.known(|k| {
+                k.needed(); // counted before there is more
+                k.volumes.insert(v.id, v.clone());
+                let mut whole: Vec<(Id, Blob)> = met.blobs.into_iter().collect();
+                for (id, p) in met.parts {
+                    let all = k.rest.entry(id).or_default();
+                    all.met.extend(p.met);
+                    all.count = all.count.or(p.count);
+                    if let Some(b) = all.blob() {
+                        k.rest.remove(&id);
+                        whole.push((id, b));
+                    }
+                }
+                whole.retain(|(id, _)| !k.blobs.contains_key(id));
+                for (id, b) in &whole {
+                    b.spots.iter().for_each(|s| k.opened(s));
+                    k.settle(&b.spots, true);
+                    k.bytes += b.len;
+                    k.blobs.insert(*id, b.clone());
+                }
+                k.rest_is_unsure();
+                whole.into_iter().map(|x| x.0).collect()
+            });
+            self.not_lost(&there);
+            self.were_hurt(hurt.into_iter().map(|(id, spot)| (id, spot, v.path.display().to_string())));
+        }
+        Ok(())
     }
 }

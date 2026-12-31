@@ -23,6 +23,7 @@ pub fn watch_alerts(srv: &std::sync::Arc<crate::commands::cmd::Server>) {
 pub const COMMANDS: &[Command] = &[
     row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN),
     row("filesStatus", files::status::command, Need::Signed).pooled().with(ADMIN),
+    row("manageFileDrives", files::drives::command, Need::Signed).pooled().with(ADMIN),
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
     row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN),
