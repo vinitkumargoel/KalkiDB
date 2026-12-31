@@ -60,7 +60,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "How much memory does it need?",
-    answer: "Little: with a million documents loaded it used 12 MB of its own memory in our benchmark, where MongoDB used 702 MB. That leaves out the system's file cache, and indexes must fit in memory, so the need grows with them. In Docker, give the server 512 MB or more.",
+    answer: "Little: with a million documents loaded it used 12 MB of its own memory in our benchmark, where MongoDB used 598 MB. That leaves out the system's file cache, and indexes must fit in memory, so the need grows with them. In Docker, give the server 512 MB or more.",
     page: "performance",
     link: "Speed and memory",
   },
