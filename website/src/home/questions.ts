@@ -6,7 +6,7 @@ import { published } from "../site";
 export const questions: { question: string; answer: string; page?: string; link?: string }[] = [
   {
     question: "What is KalkiDB?",
-    answer: "KalkiDB is one server, written in Rust, that is both a MongoDB-compatible database and S3-compatible file storage. It speaks the protocol of MongoDB 9.0 and that of Amazon's S3, so drivers and libraries made for those talk to it. It is in beta.",
+    answer: "KalkiDB is an AI-first database that is MongoDB-compatible and S3-compatible, with MCP and HTTP built in, in one server written in Rust. It speaks the protocols of MongoDB 9.0 and Amazon's S3, so drivers and libraries made for those talk to it. It is in beta.",
     page: "introduction",
     link: "What KalkiDB is",
   },
@@ -17,8 +17,20 @@ export const questions: { question: string; answer: string; page?: string; link?
     link: "Connect your application",
   },
   {
+    question: "Can AI agents such as Claude Code and Cursor use it?",
+    answer: "Yes, Claude Code, Codex, Cursor and other agents work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT and the connectors of claude.ai can't connect yet, because they need OAuth.",
+    page: "ai-agents",
+    link: "AI agents over MCP",
+  },
+  {
+    question: "Does it work with Cloudflare Workers, Vercel and AWS Amplify?",
+    answer: "Yes, over its HTTP API, started with --auth --http 30017: it works from Cloudflare Workers, and from Node.js code on Vercel Functions or AWS Amplify because it only needs fetch, though nobody has tested it on those two. The server has to be reachable from there, through a domain or a tunnel, and the key stays on your server side, as requests from web pages are refused. The @kalkidb/http package is tested in Node.js, Deno, Bun and Cloudflare's runtime, but isn't on npm yet.",
+    page: "http-api",
+    link: "HTTP API for serverless functions",
+  },
+  {
     question: "Can it take the place of MinIO or Amazon S3 in a self-hosted application?",
-    answer: "It can, if your files fit on the disk of your server and you need no object lock, access lists or encryption with your own keys. It can't if files must outlive a data centre or need more disks than one machine holds. Its S3-compatible storage is new, from the end of December 2026, so keep a copy of what you can't lose.",
+    answer: "It can, if your files fit on the disk of your server and you need no object lock, access lists or encryption with your own keys. It can't if files must outlive a data centre or need more disks than one machine holds. The S3-compatible storage is new, from the end of December 2026, so keep a copy of what you can't lose.",
     page: "files",
     link: "Self-hosted S3 storage: what works",
   },
