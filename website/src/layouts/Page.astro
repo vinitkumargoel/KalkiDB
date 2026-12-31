@@ -1,5 +1,6 @@
 ---
-import "@fontsource-variable/inter/opsz.css";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "../styles/base.css";
 import icon from "../../../docs/brand/icon.svg?url";
 import Header from "../components/Header.astro";
@@ -25,8 +26,8 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
     <meta property="og:type" content="website" />
     {canonical && <link rel="canonical" href={canonical} />}
     <link rel="icon" href={icon} type="image/svg+xml" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0c0f" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfbfc" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0f12" />
     <script is:inline>
       // before the first paint, so that the page never shows in the other theme first
       try {

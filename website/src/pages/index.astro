@@ -3,22 +3,26 @@ import Page from "../layouts/Page.astro";
 import HomeNumbers from "../components/HomeNumbers.astro";
 import Hero from "../home/Hero.astro";
 import OneLine from "../home/OneLine.astro";
+import Together from "../home/Together.astro";
 import Doors from "../home/Doors.astro";
 import Dashboard from "../home/Dashboard.astro";
 import Compatibility from "../home/Compatibility.astro";
 import Before from "../home/Before.astro";
+import Questions from "../home/Questions.astro";
 import Start from "../home/Start.astro";
 ---
 
-<Page title="KalkiDB: a small, fast database for your MongoDB code" description="KalkiDB speaks MongoDB's protocol, so your drivers, queries and tools work as they are. One small program, written in Rust.">
+<Page title="KalkiDB: MongoDB-compatible database and S3 storage in one server" description="One server, written in Rust, for your documents and your files. It speaks MongoDB's protocol and S3's, so the drivers and libraries you have work as they are.">
   <Hero />
   <OneLine />
+  <Together />
   <HomeNumbers />
   <div class="sections">
     <Doors />
     <Dashboard />
     <Compatibility />
     <Before />
+    <Questions />
   </div>
   <Start />
 </Page>
