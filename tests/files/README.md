@@ -30,6 +30,7 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `targets.py` | the same events sent to Kafka, Redis, PostgreSQL, RabbitMQ and a web address by S3's own setting: real servers of the test's own, with passwords, TLS, stops and kills. Needs those that it shall test, and `KAFKA` with the folder of one |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `temporary.py` | keys that end by themselves, from lasting keys, from the tokens of a provider that the test plays, and by hand: never more than the parent, ended with it, on three members, with Amazon's and MinIO's programs |
+| `gates.py` | limited keys, temporary keys, locked files, S3 Select and functions together: none of them is a way around another. And locks on three members whose primary dies or changes while keys try to delete what is locked |
 | `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
 | `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |

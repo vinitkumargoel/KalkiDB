@@ -349,20 +349,21 @@ def clocks():
 
 
 PARTS = [settings, requests, ways, database, race]
-if len(sys.argv) > 1:
-    PARTS = [f for f in PARTS if f.__name__ in sys.argv[1:]]
-with Server(inside=True) as s:
-    for f in PARTS:
-        f(s)
-    # all of it is still so after a kill
-    if ways in PARTS:
-        s.stop(kill=True)
-        s.start()
-        held = next(v for v in s.s3.list_object_versions(Bucket="ways", Prefix="h")["Versions"] if v["Size"] == 3 and s.s3.head_object(Bucket="ways", Key="h", VersionId=v["VersionId"]).get("ObjectLockLegalHoldStatus"))
-        refused(lambda: s.s3.delete_object(Bucket="ways", Key="h", VersionId=held["VersionId"]), "AccessDenied")
-if len(sys.argv) == 1 or "rules" in sys.argv:
-    with Server(inside=True, env=HURRY) as s:
-        rules(s)
-if len(sys.argv) == 1 or "clocks" in sys.argv:
-    clocks()
-print("ok")
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        PARTS = [f for f in PARTS if f.__name__ in sys.argv[1:]]
+    with Server(inside=True) as s:
+        for f in PARTS:
+            f(s)
+        # all of it is still so after a kill
+        if ways in PARTS:
+            s.stop(kill=True)
+            s.start()
+            held = next(v for v in s.s3.list_object_versions(Bucket="ways", Prefix="h")["Versions"] if v["Size"] == 3 and s.s3.head_object(Bucket="ways", Key="h", VersionId=v["VersionId"]).get("ObjectLockLegalHoldStatus"))
+            refused(lambda: s.s3.delete_object(Bucket="ways", Key="h", VersionId=held["VersionId"]), "AccessDenied")
+    if len(sys.argv) == 1 or "rules" in sys.argv:
+        with Server(inside=True, env=HURRY) as s:
+            rules(s)
+    if len(sys.argv) == 1 or "clocks" in sys.argv:
+        clocks()
+    print("ok")
