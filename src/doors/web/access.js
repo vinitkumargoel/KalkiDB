@@ -417,7 +417,7 @@ const TUNE = [
 async function loadServer() {
   // dbStats tells of the disk, and needs the name of a database that this user may read
   const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
-  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past]);
+  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, may(loadBackups())]);
   Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
 }
 const memoryOf = () => Number(D.now.all[MEMORY]) * 1024;
@@ -454,16 +454,11 @@ function settingsTab() {
   return `<p class="help">Changes apply immediately and are lost on restart. To keep one, start the server with <code>--setParameter name=value</code>.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="settings-list">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row"><span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div></section>`).join("")
     + (options.length ? `<section><h2>Startup options</h2><p class="help">Changing one needs a restart.</p>${table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`))}</section>` : "");
 }
-function backupTab() {
-  const b = D.saved;
-  return (D.maySave ? `<section><div class="head"><h2>Continuous backup</h2>${b ? late() || b.state === "failing" ? state("bad", "Behind") : b.state === "waiting" ? state("info", "Waiting") : state("ok", "Up to date") : ""}</div>${b ? facts([["State", savedFact()], b.savedUpTo && ["Holds all up to", moment(b.savedUpTo)], ["Full backup", b.fullBackupSince ? "Is being made" : b.lastFullBackup ? since(b.lastFullBackup) : "None yet"], ["Encryption", b.encrypted ? state("ok", "On") : "Off. The option <code>--backupKey</code> turns it on"]]) : `<p class="help">The server sends every change to another disk, and can restore any moment of the last days. Add these options; it needs a replica set, if only of one member.</p>${copy("--replSet rs0 --backupTo /mnt/other-disk")}`}</section>` : "")
-    + `<section><h2>Manual backup</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p><div class="a-two"><div><h3>Back up</h3>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">Documents that are there already stay as they are. To replace whole collections instead, add <code>--drop</code>.</p>${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</div></div></section>`;
-}
 const SERVER_PAGE = {
   load: loadServer,
-  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, backup: backupTab }[tab]() },
-  tick: () => D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
-  show: () => put("res", resources()),
+  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, backup: backupPage }[tab]() },
+  tick: () => S.servertab === "backup" ? backupTick() : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
+  show: () => S.servertab === "backup" ? backupShow() : put("res", resources()),
 };
 const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v % 60 ? `${num(v)} ${unit}` : v % 3600 ? many(v / 60, "minute") : many(v / 3600, "hour");
 const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);

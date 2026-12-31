@@ -17,7 +17,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
 | Replication | the members of a replica set, how far behind they are, and how many may fail |
-| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), and the commands for one |
+| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), a button to back up now, and the commands of `mongodump` |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
