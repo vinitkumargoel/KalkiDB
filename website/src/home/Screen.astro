@@ -1,0 +1,30 @@
+---
+// One picture of the dashboard, light or dark as the page is, with a sentence under it.
+import { Image } from "astro:assets";
+interface Props {
+  light: ImageMetadata;
+  dark: ImageMetadata;
+  alt: string;
+  text: string;
+}
+const { light, dark, alt, text } = Astro.props;
+const sizes = { widths: [640, 1100, 1600, 2400], sizes: "(min-width: 80rem) 75rem, 94vw" };
+---
+
+<figure>
+  <Image class="light" src={light} alt={alt} {...sizes} />
+  <Image class="dark" src={dark} alt={alt} {...sizes} />
+  <figcaption>{text}</figcaption>
+</figure>
+
+<style>
+  img { width: 100%; aspect-ratio: 16 / 9; background: var(--card); border: 1px solid var(--edge); border-radius: var(--round); }
+  figcaption { max-width: var(--measure); margin-top: 1rem; color: var(--muted); font-size: 1rem; }
+  .dark { display: none; } /* and so it isn't loaded: pictures are lazy */
+  @media (prefers-color-scheme: dark) {
+    :global(:root:not([data-theme="light"])) .dark { display: block; }
+    :global(:root:not([data-theme="light"])) .light { display: none; }
+  }
+  :global(:root[data-theme="dark"]) .dark { display: block; }
+  :global(:root[data-theme="dark"]) .light { display: none; }
+</style>

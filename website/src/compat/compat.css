@@ -1,0 +1,21 @@
+/* What /s3-compatible-storage and /mongodb-compatibility share. Both have the class "compat" on their sections. */
+.compat code { overflow-wrap: anywhere; }
+
+.compat .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1.5rem 2rem; }
+.compat .facts.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.compat .facts div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
+.compat .facts dd { font-size: clamp(1.75rem, 1.2rem + 2vw, 2.75rem); font-family: var(--display); font-weight: 700; line-height: 1.15; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+.compat .facts dt { margin-top: 0.25rem; color: var(--muted); font-size: var(--text-small); line-height: 1.45; }
+.compat .source { margin-top: 1.25rem; max-width: 52rem; color: var(--muted); font-size: var(--text-small); }
+
+.compat .links { display: flex; flex-wrap: wrap; gap: 0 2rem; margin-top: 1.5rem; }
+
+.compat .two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem clamp(2rem, 6vw, 6rem); }
+.compat .two h3 { padding-bottom: 0.75rem; border-bottom: 1px solid var(--edge); }
+.compat .two ul { margin: 0; padding: 0; list-style: none; }
+.compat .two li { padding-block: 0.75rem; border-bottom: 1px solid var(--line); }
+
+@media (max-width: 58rem) {
+  .compat .two { grid-template-columns: minmax(0, 1fr); }
+  .compat .facts, .compat .facts.three { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

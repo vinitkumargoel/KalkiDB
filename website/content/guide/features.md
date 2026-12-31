@@ -2,8 +2,6 @@
 title: Every feature
 description: "Every command, operator, aggregation stage and index type of this MongoDB-compatible database, and its S3 file features."
 seo: "All commands, operators and S3 features | KalkiDB"
-group: Reference
-order: 51
 ---
 
 KalkiDB is one server, written in Rust, with a MongoDB-compatible database and S3-compatible file storage. This lists what it can do, by name. Features that MongoDB has work as its [documentation](https://www.mongodb.com/docs/manual/) says, apart from [a few differences](limits.md#small-differences).
@@ -15,7 +13,7 @@ These have no counterpart in a MongoDB server.
 | Feature | Turn it on with | Guide |
 | --- | --- | --- |
 | Dashboard in the browser | on by itself | [Dashboard](dashboard.md) |
-| Operations on the command line, in JSON | `kalkidb find` and 21 more | [Command line](command-line.md) |
+| Operations on the command line, in JSON | `kalkidb find` and 22 more | [Command line](command-line.md) |
 | Shell inside the program | `kalkidb shell` | [The shell](shell.md) |
 | AI agents, with approvals and hidden fields | `--mcp` | [AI agents](ai-agents.md) |
 | HTTP API with a key for each program | `--http` | [HTTP API](http-api.md) |
@@ -31,14 +29,18 @@ These have no counterpart in a MongoDB server.
 | Logs without values of documents | `kalkidb logs` | [Monitoring](monitoring.md) |
 | Libraries for Python, Node.js, Rust and C | the packages | [Embedded](embedded.md) |
 | Faster clients for Node.js and Mongoose | the packages | [Node.js](node-clients.md) |
+| HTTP client for Cloudflare Workers and other JavaScript runtimes | the package | [HTTP API](http-api.md) |
+| A Docker image, packages for Linux, and downloads | | [Install](install.md) |
 
 Sharding works as in MongoDB, with shards, config servers, routers, zones and resharding. [Sharding](sharding.md)
 
 ## S3 file storage
 
-Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026. [Store files](files.md)
+Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026, and not available in a sharded cluster. [Store files](files.md) · [What of S3 works](s3-compatibility.md)
 
-Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Lifecycle rules · Tags · CORS · Public files · Static websites · Events to a web address · Bucket quotas · Access keys for each bucket
+Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Tags · CORS · Public files · Bucket quotas · Access keys for each bucket
+
+There, but only in part of what Amazon's S3 does: lifecycle rules, bucket policies, static websites, access lists and notifications of events to a web address.
 
 ## Reading and writing documents
 
@@ -51,6 +53,26 @@ The commands behind every driver's methods. [Work with documents](documents.md)
 For collections, indexes, the server and replica sets. Run them with `db.runCommand({ … })`, `db.adminCommand({ … })` or `kalkidb run`.
 
 `buildInfo` `hello` `isMaster` `ping` `whatsmyuri` `connectionStatus` `collMod` `collStats` `dbStats` `dataSize` `create` `drop` `dropDatabase` `createIndexes` `dropIndexes` `listCollections` `listIndexes` `listDatabases` `listCommands` `renameCollection` `validate` `compact` `reIndex` `convertToCapped` `cloneCollectionAsCapped` `dbHash` `currentOp` `killOp` `serverStatus` `top` `hostInfo` `getLog` `getCmdLineOpts` `connPoolStats` `dropConnections` `features` `lockInfo` `filemd5` `fsync` `fsyncUnlock` `profile` `getParameter` `setParameter` `logRotate` `setFeatureCompatibilityVersion` `planCacheClear` `planCacheSetFilter` `planCacheListFilters` `planCacheClearFilters` `setQuerySettings` `removeQuerySettings` `getDefaultRWConcern` `setDefaultRWConcern` `getClusterParameter` `setClusterParameter` `setUserWriteBlockMode` `autoCompact` `validateDBMetadata` `dbCheck` `rotateCertificates` `applyOps` `startSession` `endSessions` `refreshSessions` `killSessions` `killAllSessions` `killAllSessionsByPattern` `replSetGetStatus` `replSetGetConfig` `replSetFreeze` `replSetResizeOplog` `replSetInitiate` `replSetReconfig` `replSetStepDown` `replSetMaintenance` `replSetSyncFrom` `replSetAbortPrimaryCatchUp` `shutdown`
+
+## KalkiDB's own commands
+
+| Command | |
+| --- | --- |
+| `createBackup` | a [copy of the running database](backups.md#a-copy-by-hand) |
+| `manageApiKeys` | keys for the [HTTP API](http-api.md) |
+| `manageS3Keys` | keys for [file storage](files.md) |
+| `manageFileEvents` | [tell a program of new files](file-buckets.md#tell-a-program-of-new-files) |
+| `filesStatus` | how [file storage](files.md) is doing |
+
+## Transactions and sign-in commands
+
+`commitTransaction` `abortTransaction` `saslStart` `saslContinue` `authenticate` `logout`
+
+## Sharding commands
+
+At a router. [Sharding](sharding.md)
+
+`addShard` `removeShard` `listShards` `getShardMap` `enableSharding` `shardCollection` `reshardCollection` `refineCollectionShardKey` `analyzeShardKey` `unshardCollection` `moveCollection` `movePrimary` `split` `mergeChunks` `mergeAllChunksOnShard` `moveChunk` `moveRange` `clearJumboFlag` `addShardToZone` `removeShardFromZone` `updateZoneKeyRange` `balancerStart` `balancerStop` `balancerStatus` `balancerCollectionStatus` `configureCollectionBalancing` `checkMetadataConsistency`
 
 ## Query and projection operators
 

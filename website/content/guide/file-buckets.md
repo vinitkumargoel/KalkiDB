@@ -2,8 +2,6 @@
 title: Bucket settings
 seo: "S3 bucket versioning, lifecycle and policy | KalkiDB"
 description: "Set up S3 buckets on your own server: versioning, lifecycle rules, public folders, static websites, size limits and file events."
-group: Files
-order: 31
 ---
 
 A bucket holds files. All of this can be set in the [dashboard](dashboard.md) under **Buckets**, on the bucket's tab **Settings**, or with the programs for S3. Settings need an access key with the level `manage`.

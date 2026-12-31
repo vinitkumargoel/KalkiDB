@@ -2,8 +2,6 @@
 title: Aggregation
 description: "MongoDB-style aggregation pipelines with examples: $match, $group, $lookup joins, window functions, $facet and $merge, in 43 stages."
 seo: "MongoDB aggregation pipeline guide | KalkiDB"
-group: Work with data
-order: 11
 ---
 
 Aggregation answers questions about many documents at once: totals, averages, joins, ranks. You write a pipeline, a list of stages. Documents go into the first stage, and each stage hands its result to the next. Put `$match`, which filters, first, so that the rest has less to do.
@@ -49,7 +47,21 @@ The `_id` of `$group` is what to group by, and `$dateTrunc` cuts a date to its m
 | Places | `$geoNear` |
 | Rank several searches together | `$rankFusion` `$scoreFusion` `$score` |
 | Store the result | `$out` `$merge` |
-| Look into the server | `$indexStats` `$collStats` `$currentOp` `$planCacheStats` `$queryStats` `$listSessions` |
+| Watch for changes | `$changeStream` `$changeStreamSplitLargeEvent` |
+| Look into the server | `$indexStats` `$collStats` `$currentOp` `$planCacheStats` `$queryStats` `$querySettings` `$listSessions` `$listLocalSessions` `$listClusterCatalog` |
+
+## Accumulators
+
+Inside `$group`, these gather the values of a group:
+
+| To | Accumulators |
+| --- | --- |
+| Count and add | `$sum` `$avg` `$count` `$min` `$max` |
+| Keep values | `$push` `$addToSet` `$first` `$last` `$firstN` `$lastN` |
+| Keep the best | `$top` `$topN` `$bottom` `$bottomN` `$minN` `$maxN` |
+| Join lists and objects | `$concatArrays` `$setUnion` `$mergeObjects` |
+| Statistics | `$median` `$percentile` `$stdDevPop` `$stdDevSamp` |
+| Your own | `$accumulator`, in JavaScript |
 
 ## Join collections with $lookup
 

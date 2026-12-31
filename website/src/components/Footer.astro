@@ -1,21 +1,17 @@
 ---
 import icon from "../../../docs/brand/icon.svg?url";
 import logoDark from "../../../docs/brand/logo-dark.svg?url";
-import logoLight from "../../../docs/brand/logo-light.svg?url";
 import { allPages, href } from "../guide/pages";
-import { published, repository, summary } from "../site";
+import { nav, published, repository, summary } from "../site";
 
 // The most important pages of the guide. Their titles come from the guide itself, and a page that is gone stops the build.
 const map = [
-  { name: "Start here", ids: ["introduction", "install", "first-steps", "connect", "move-from-mongodb"] },
-  { name: "Connect", ids: ["ai-agents", "http-api", "dashboard", "shell", "embedded"] },
-  { name: "Database", ids: ["documents", "aggregation", "indexes", "search", "transactions"] },
-  { name: "File storage", ids: ["files", "file-buckets", "small-files"] },
-  { name: "Running it", ids: ["security", "backups", "replica-sets", "monitoring", "performance"] },
-  { name: "Reference", ids: ["server-options", "features", "limits"] },
+  { name: "Start here", ids: ["introduction", "install", "first-steps", "connect", "move-from-mongodb", "limits"] },
+  { name: "Use it", ids: ["ai-agents", "http-api", "documents", "files", "dashboard", "embedded"] },
+  { name: "Run it", ids: ["security", "backups", "replica-sets", "monitoring", "performance", "server-options"] },
 ];
 const pages = new Map((await allPages()).map((page) => [page.id, page]));
-const columns = map.map(({ name, ids }) => ({
+const columns: { name: string; links: { href: string; label: string }[] }[] = map.map(({ name, ids }) => ({
   name,
   links: ids.map((id) => {
     const page = pages.get(id);
@@ -23,24 +19,21 @@ const columns = map.map(({ name, ids }) => ({
     return { href: href(page), label: page.data.title };
   }),
 }));
-columns.at(-1)!.links.push({ href: "/#compatible", label: "MongoDB compatibility" }, { href: "/numbers", label: "Numbers" }, { href: "/guide", label: "The whole guide" });
-if (published) columns.at(-1)!.links.push({ href: repository, label: "GitHub" });
+columns.unshift({ name: "KalkiDB", links: nav.map(({ href, label }) => ({ href, label })) });
+if (published) columns[0].links.push({ href: repository, label: "GitHub" });
 
 // The logo has Kalki in it, and DESIGN.md keeps him off error pages: there the icon and the name stand in its place.
 const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
 ---
 
-<footer>
+<footer data-tone="steel">
   <div class="wrap">
     <div class="about">
       <a class="home" href="/">
         {plain ? (
           <span class="name"><img src={icon} alt="" width="32" height="32" />KalkiDB</span>
         ) : (
-          <>
-            <img class="logo light" src={logoLight} alt="KalkiDB home" width="1192" height="512" loading="lazy" />
-            <img class="logo dark" src={logoDark} alt="KalkiDB home" width="1192" height="512" loading="lazy" />
-          </>
+          <img class="logo" src={logoDark} alt="KalkiDB home" width="1192" height="512" loading="lazy" />
         )}
       </a>
       <p>{summary}</p>
@@ -62,30 +55,23 @@ const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
 </footer>
 
 <style>
-  footer { border-top: 1px solid var(--line); padding-block: clamp(2.5rem, 6vw, 4rem) 2rem; color: var(--muted); font-size: var(--text-small); }
-  .wrap { display: grid; gap: 2.5rem; }
-  .about { display: flex; flex-wrap: wrap; align-items: center; gap: 1.25rem 3rem; }
-  .home { display: block; min-height: 2.75rem; border-radius: var(--round-small); text-decoration: none; }
+  footer { padding-block: clamp(3rem, 6vw, 4.5rem) 2rem; color: var(--muted); font-size: 0.9375rem; }
+  .wrap { display: grid; gap: 2.5rem clamp(2rem, 6vw, 6rem); }
+  .about { display: grid; align-content: start; gap: 1.25rem; }
+  .home { display: block; justify-self: start; border-radius: var(--round-small); text-decoration: none; }
   /* the file has its own empty edge; the margin takes it back, so that the logo lines up with the text */
-  .logo { width: 12rem; height: auto; margin-left: -0.5rem; }
-  .dark { display: none; }
-  @media (prefers-color-scheme: dark) {
-    :global(:root:not([data-theme="light"])) .light { display: none; }
-    :global(:root:not([data-theme="light"])) .dark { display: block; }
-  }
-  :global(:root[data-theme="dark"]) .light { display: none; }
-  :global(:root[data-theme="dark"]) .dark { display: block; }
-  .name { display: flex; align-items: center; gap: 0.625rem; color: var(--ink); font-size: 1.125rem; font-weight: 600; }
-  .about p { flex: 1 1 18rem; max-width: var(--measure); color: var(--ink); font-size: 1rem; }
+  .logo { width: 15rem; height: auto; margin-left: -0.625rem; }
+  .name { display: flex; align-items: center; gap: 0.625rem; min-height: 2.75rem; color: var(--ink); font: 700 1.25rem var(--display); }
+  .about p { max-width: 30rem; line-height: 1.6; }
 
   nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 2rem 1.5rem; }
-  h2 { margin-bottom: 0.5rem; color: var(--ink); font-size: var(--text-small); letter-spacing: 0; }
+  h2 { margin-bottom: 0.5rem; color: var(--ink); font: 650 1rem var(--display); letter-spacing: -0.01em; }
   ul { margin: 0; padding: 0; list-style: none; }
-  nav a { display: flex; align-items: center; min-height: 2rem; line-height: 1.35; padding-block: 0.25rem; text-decoration: none; }
+  nav a { display: flex; align-items: center; min-height: 2.125rem; line-height: 1.35; padding-block: 0.25rem; text-decoration: none; }
   nav a:hover { color: var(--ink); text-decoration: underline; }
   @media (pointer: coarse) { nav a { min-height: 2.75rem; } }
 
-  .legal { padding-top: 1.5rem; border-top: 1px solid var(--line); line-height: 1.6; }
-  @media (min-width: 40rem) { nav { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-  @media (min-width: 68rem) { nav { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
+  .legal { grid-column: 1 / -1; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: var(--text-small); line-height: 1.6; }
+  @media (min-width: 44rem) { nav { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (min-width: 72rem) { .wrap { grid-template-columns: minmax(0, 1fr) minmax(0, 1.9fr); } }
 </style>

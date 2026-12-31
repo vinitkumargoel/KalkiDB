@@ -2,8 +2,6 @@
 title: Kinds of collections
 description: "Set up schema validation, views, time series, capped and clustered collections, and collations that sort text as a language does."
 seo: "Schema validation, views and time series | KalkiDB"
-group: Work with data
-order: 14
 ---
 
 A collection is a group of documents. It comes into being when you store the first document in it. Make it yourself, with `createCollection` or `createView`, when it should be more than that.
@@ -75,6 +73,12 @@ db.events.insertOne({ at: new Date(), what: "started" })
 db.events.find().sort({ $natural: -1 }).limit(10)
 ```
 
+A tailable cursor stays open and gives new documents as they arrive, as `tail -f` does for a file. In the shell:
+
+```js
+const cursor = db.events.find().tailable({ awaitData: true })
+```
+
 ## Clustered collections, ordered by _id
 
 Documents lie in the order of their `_id`, which makes ranges of `_id`s fast:
@@ -112,4 +116,4 @@ db.contacts.validate().valid                           // checks documents and i
 db.contacts.drop()
 ```
 
-Next: [change several documents together in a transaction](transactions.md).
+**Next:** [change several documents together in a transaction](transactions.md).
