@@ -1,5 +1,6 @@
 //! The command filesStatus: how file storage is doing. The dashboard asks it, and scripts may.
 use super::numbers::{Counted, counted};
+use super::public::Public;
 use super::{BUCKETS, DB, OBJECTS, hurt, own};
 use crate::base::err::*;
 use crate::base::sys;
@@ -75,7 +76,7 @@ fn put_buckets(srv: &Server, sess: &mut Session, all: Option<&Counted>, o: &mut 
     let r = super::ask(srv, sess, |o| {
         o.str("find", BUCKETS);
         o.doc("sort", &doc(|o| o.i32("_id", 1)));
-        o.doc("projection", &doc(|o| ["at", "most"].iter().for_each(|k| o.i32(k, 1))));
+        o.doc("projection", &doc(|o| ["at", "most", "versions", "rules.on", "public.read", "public.list", "public.bars"].iter().for_each(|k| o.i32(k, 1))));
         o.i32("limit", MOST);
         o.i32("batchSize", MOST);
         o.bool("singleBatch", true);
@@ -93,7 +94,15 @@ fn put_buckets(srv: &Server, sess: &mut Session, all: Option<&Counted>, o: &mut 
                     o.i64(k, *n as i64);
                 }
             }
-            get(d.v, b"most").iter().for_each(|e| o.el(e));
+            [&b"most"[..], b"versions"].iter().filter_map(|k| get(d.v, k)).for_each(|e| o.el(&e));
+            let open = Public::of(d.v);
+            if open.is_open() {
+                o.str("public", if open.read.iter().any(|r| r.is_empty()) { "all" } else { "some" });
+            }
+            let rules = get(d.v, b"rules").map_or(0, |r| r.items().filter(|r| opt_bool(r.v, "on", false)).count());
+            if rules > 0 {
+                o.i32("rules", rules as i32);
+            }
         })
     };
     let buckets = get(opt_doc(&r, "cursor"), b"firstBatch");

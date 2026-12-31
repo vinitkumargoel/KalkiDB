@@ -10,6 +10,7 @@ const guide = defineCollection({
     description: z.string(),
     group: z.string(),
     order: z.number(),
+    seo: z.string().max(60),
   }),
 });
 

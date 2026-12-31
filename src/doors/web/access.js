@@ -2,6 +2,8 @@
 // Who gets in, and what the server is: the sign-in, and the pages Users, API keys, Agents, Connections, Replication and Server. ui.js has
 // the pieces that all pages are made of, and app.js what asks the server.
 
+/** Only these are for other scripts; all else has its names for itself, so that no other script can take one of them. */
+const { door, here, plain, pollWaiting, pretty, urlOf, words } = (() => {
 Object.assign(SIGNS, {
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
   disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
@@ -557,3 +559,6 @@ const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => 
 
 document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
+
+return { door, here, plain, pollWaiting, pretty, urlOf, words };
+})();

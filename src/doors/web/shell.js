@@ -20,7 +20,9 @@ const homeOf = w => V[w].under || w;
 const kept = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v) } catch { } return null };
 const themeNow = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 if (kept("theme")) document.documentElement.dataset.theme = kept("theme");
-if (kept("nav") === "folded") document.documentElement.dataset.nav = "folded";
+/** The sidebar is folded when the person did that, and in a narrow window unless they opened it there. */
+const fitNav = () => { const k = kept("nav"); if (k === "folded" || k !== "open" && innerWidth <= 1080) document.documentElement.dataset.nav = "folded"; else delete document.documentElement.dataset.nav };
+fitNav(); addEventListener("resize", fitNav);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (inside()) draw() });
 
 // ---- the frame ----
@@ -42,9 +44,9 @@ function crumbLine() {
 }
 const brand = () => `<button type="button" class="brand" data-act="aboutserver" aria-haspopup="menu" aria-expanded="false" aria-label="KalkiDB, ${esc(address())}"><img src="icon.svg" alt=""><span><b>KalkiDB</b><span class="${D.fail?.code === "gone" ? "gone" : ""}">${D.fail?.code === "gone" ? "Can't be reached" : esc(address())}</span></span>${sign("both")}</button>`;
 const account = () => ME.auth ? `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false">${face(ME.user)}<span><b>${esc(ME.user)}</b><span>${ME.db && ME.db !== "admin" ? `User of ${esc(ME.db)}` : "Signed in"}</span></span>${sign("both")}</button>`
-  : `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false"><i class="face" aria-hidden="true">${sign("lock")}</i><span><b>No sign-in</b><span>Only from this machine</span></span>${sign("both")}</button>`;
+  : `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false"><i class="face" aria-hidden="true">${sign("lock")}</i><span><b>No sign-in</b><span>Page only on this machine</span></span>${sign("both")}</button>`;
 const frame = () => `<div class="shell"><header class="nav" id="nav"><div id="brand"></div>${seekBtn("seek")}<nav class="links" id="links" aria-label="Main"></nav><div id="who"></div></header>
-<div class="page"><div class="top"><a class="home" href="#overview" aria-label="KalkiDB, to the overview"><img src="icon.svg" alt=""></a>${signBtn("fold", "panel", `Fold the sidebar (${KEY}B)`, "", "ghost fold")}<nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>${seekBtn("only ghost seek-small")}<span id="light"></span>${btn("connect", `${sign("connections")}<span>Connect</span>`, "to-connect")}</div><main></main></div><nav class="thumb" id="thumb" aria-label="Quick"></nav></div>`;
+<div class="page"><div class="top"><a class="home" href="#overview" aria-label="KalkiDB, to the overview"><img src="icon.svg" alt=""></a>${signBtn("fold", "panel", `Fold the sidebar (${KEY}B)`, "", "ghost fold")}<nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>${seekBtn("only ghost seek-small")}<span id="light"></span>${btn("connect", `${sign("connections")}<span>Connect</span>`, "to-connect")}</div><main tabindex="-1"></main></div><nav class="thumb" id="thumb" aria-label="Quick"></nav></div>`;
 
 // ---- drawing ----
 let turn = 0;
@@ -59,7 +61,7 @@ function draw(keep = true) {
   const main = $("main", app);
   main.className = D.shown === w && V[w].cls || "";
   main.innerHTML = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
-  finish(main);
+  finish(main); linksEdge(); if (!keep) $(".links a[aria-current]")?.scrollIntoView({ block: "nearest" });
   scrollTo(0, keep ? y : 0);
 }
 /** Gets what the screen needs, then draws it, unless the person has gone on meanwhile. */
@@ -73,15 +75,23 @@ async function load(keep = true, what = V[where()].load) {
 const go = () => { D.fail = null; D.shown = null; draw(false); return load(false) };
 const again = () => load(true, V[where()].load), part = () => load(true, loadColl);
 
-const closeNav = () => { const s = $(".shell.open"); if (s) { s.classList.remove("open"); $("#menu")?.setAttribute("aria-expanded", false) } };
+/** Says at which end the list of pages goes on, for a window that is too low for it: that end fades. */
+const linksEdge = () => { const e = $("#links"); if (e) e.dataset.more = `${e.scrollTop > 4 ? "up" : ""} ${e.scrollTop + e.clientHeight < e.scrollHeight - 4 ? "down" : ""}` };
+document.addEventListener("scroll", e => { if (e.target.id === "links") linksEdge() }, true); addEventListener("resize", linksEdge);
+/** The sheet with all pages, on a phone. What is behind it can't be reached meanwhile. */
+function showNav(on) {
+  $(".shell").classList.toggle("open", on); $(".page").inert = $(".thumb").inert = on; $("#menu").setAttribute("aria-expanded", on);
+  if (on) { linksEdge(); ($(".links a[aria-current]") || $(".brand")).focus() }
+}
+const closeNav = focus => { if ($(".shell.open")) { showNav(false); if (focus) $("#menu").focus() } };
 Object.assign(ACT, {
   /** On a phone: all pages, in a sheet from the bottom. */
-  menu: (_, b) => { b.setAttribute("aria-expanded", $(".shell").classList.toggle("open")); if ($(".shell.open")) $(".links a[aria-current]")?.focus({ preventScroll: true }) },
-  fold: () => { const on = document.documentElement.dataset.nav !== "folded"; if (on) document.documentElement.dataset.nav = "folded"; else delete document.documentElement.dataset.nav; kept("nav", on ? "folded" : null); $$(".chart").forEach(chart) },
+  menu: () => showNav(true),
+  fold: () => { const on = document.documentElement.dataset.nav !== "folded"; kept("nav", on ? "folded" : innerWidth <= 1080 ? "open" : null); fitNav(); linksEdge(); $$(".chart").forEach(chart) },
   /** To the other of light and dark, or to the one that is asked for: light, dark or system. */
   theme: a => { const t = a || (themeNow() === "dark" ? "light" : "dark"); if (t === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; kept("theme", t === "system" ? null : t); draw() },
-  aboutserver: (_, b) => openMenu(b, [`KalkiDB ${esc(ME.version || "")}`, { text: "Copy the address", act: "copy", arg: uri("<password>"), sign: "copy" }, { text: "Connect a program", act: "connect", sign: "connections" }, "-", V.server && { text: "Settings of the server", href: "#server", sign: "server" }, V.replication && { text: ME.set ? `Replica set ${esc(ME.set)}` : "Replication", href: "#replication", sign: "replication" }]),
-  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, ["Colours", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "As the system", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...ME.auth ? ["-", { text: "Users and passwords", href: "#users", sign: "users" }, { text: "Sign out", act: "signout", sign: "out" }] : []]) },
+  aboutserver: (_, b) => openMenu(b, [`KalkiDB ${esc(ME.version || "")}`, { text: "Copy address", act: "copy", arg: uri("<password>"), sign: "copy" }, { text: "Connect a program", act: "connect", sign: "connections" }, "-", V.server && { text: "Server settings", href: "#server", sign: "server" }, V.replication && { text: ME.set ? `Replica set ${esc(ME.set)}` : "Replication", href: "#replication", sign: "replication" }]),
+  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, ["Theme", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "System", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...ME.auth ? ["-", { text: "Users and passwords", href: "#users", sign: "users" }, { text: "Sign out", act: "signout", sign: "out" }] : []]) },
 });
 /** The folded sidebar has signs only, so each shows its name. */
 document.addEventListener("pointerover", e => { const a = e.target.closest?.(".links a,.nav .seek"); if (!a) return; if (document.documentElement.dataset.nav === "folded" && innerWidth > 860) { a.dataset.tip = a.dataset.name || "Search"; a.dataset.side = "right" } else delete a.dataset.tip }, true);

@@ -72,7 +72,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
 // ---- settings ----
 
 /// Whoever works with the data can store and delete files, but what strangers may see is for those who manage the database.
-fn may_open(srv: &Server, sess: &mut Session, body: &[u8]) -> bool {
+pub(super) fn may_open(srv: &Server, sess: &mut Session, body: &[u8]) -> bool {
     run::with_rights(srv, sess, body, DB, |cx| if cx.granted(&On::Ns(DB, BUCKETS), "collMod") { Ok(()) } else { err(UNAUTHORIZED, "") }).is_ok()
 }
 fn document(files: &mut Files, bucket: &str) -> Res<Vec<u8>> {
