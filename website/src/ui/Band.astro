@@ -1,0 +1,18 @@
+---
+// A part of a page over its full width, on its own ground. What stands in it brings its own <section class="wrap">.
+//   <Band tone="steel" lid> … </Band>
+interface Props {
+  /** "canvas" is a light grey, "steel" is dark in both themes. "red" is for ui/Closing.astro alone. */
+  tone?: "page" | "canvas" | "steel" | "red";
+  /** The lower edge is round and hangs into the next band. For the opening of a page, and at most once more. */
+  lid?: boolean;
+  /** A light line under the lid, where another dark layer follows. */
+  cut?: boolean;
+  /** Goes on from a band of the same tone, without the space above. */
+  joined?: boolean;
+  class?: string;
+}
+const { tone = "page", lid, cut, joined, class: more } = Astro.props;
+---
+
+<div class:list={["band", { lid, cut, joined }, more]} data-tone={tone}><slot /></div>

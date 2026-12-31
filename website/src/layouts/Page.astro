@@ -1,16 +1,33 @@
 ---
-import "@fontsource-variable/inter/opsz.css";
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "../styles/base.css";
+import geist from "@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url";
+import archivo from "../fonts/archivo.woff2?url";
 import icon from "../../../docs/brand/icon.svg?url";
+import icon32 from "../../../docs/brand/icon-32.png?url";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
+import SearchDialog from "../guide/SearchDialog.astro";
+import { headline } from "../site";
+import { address, json, pagePath } from "../seo";
 
 interface Props {
   title: string;
   description: string;
+  type?: "website" | "article";
+  /** Kept out of search engines, and without a canonical address. */
+  noindex?: boolean;
+  /** schema.org objects that say what the page shows. */
+  data?: Record<string, unknown>[];
+  /** The path of this page's copy in Markdown. */
+  markdown?: string;
 }
-const { title, description } = Astro.props;
-const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
+const { title, description, type = "website", noindex = false, data = [], markdown } = Astro.props;
+const canonical = Astro.site && !noindex ? address(pagePath(Astro.url.pathname), Astro.site) : undefined;
+// an address of a picture has to be a full one, so there is none without SITE_URL
+const share = canonical && address("/share.png", Astro.site);
+const shareAlt = `KalkiDB. ${headline}`;
 ---
 
 <!doctype html>
@@ -20,13 +37,29 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    <meta name="robots" content={noindex ? "noindex" : "max-image-preview:large"} />
+    {canonical && <link rel="canonical" href={canonical} />}
+    {markdown && <link rel="alternate" type="text/markdown" href={address(markdown, Astro.site)} />}
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
-    <meta property="og:type" content="website" />
-    {canonical && <link rel="canonical" href={canonical} />}
+    <meta property="og:type" content={type} />
+    <meta property="og:site_name" content="KalkiDB" />
+    {canonical && <meta property="og:url" content={canonical} />}
+    {share && <meta property="og:image" content={share} />}
+    {share && <meta property="og:image:width" content="1200" />}
+    {share && <meta property="og:image:height" content="630" />}
+    {share && <meta property="og:image:alt" content={shareAlt} />}
+    <meta name="twitter:card" content={share ? "summary_large_image" : "summary"} />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    {share && <meta name="twitter:image" content={share} />}
+    {share && <meta name="twitter:image:alt" content={shareAlt} />}
+    <link rel="preload" href={archivo} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={geist} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href={icon32} type="image/png" sizes="32x32" />
     <link rel="icon" href={icon} type="image/svg+xml" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0c0f" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="theme-color" content="#101317" />
     <script is:inline>
       // before the first paint, so that the page never shows in the other theme first
       try {
@@ -34,13 +67,14 @@ const canonical = Astro.site && new URL(Astro.url.pathname, Astro.site).href;
         if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
       } catch {}
     </script>
-    <slot name="head" />
+    {data.map((item) => <script is:inline type="application/ld+json" set:html={json({ "@context": "https://schema.org", ...item })} />)}
   </head>
   <body>
     <a class="skip" href="#main">Skip to the content</a>
     <Header />
     <main id="main" tabindex="-1"><slot /></main>
     <Footer />
+    <SearchDialog />
   </body>
 </html>
 <style>

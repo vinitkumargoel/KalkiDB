@@ -1,0 +1,22 @@
+---
+// Questions with their answers open to read, and the same as structured data by faq() in questions.ts.
+import type { Question } from "./questions";
+interface Props { all: Question[] }
+---
+
+<dl>
+  {Astro.props.all.map(({ q, a, href, link }) => (
+    <div>
+      <dt>{q}</dt>
+      <dd>{a} {href && <a href={href}>{link}</a>}</dd>
+    </div>
+  ))}
+</dl>
+
+<style>
+  dl div { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 0.5rem clamp(1.5rem, 5vw, 5rem); padding-block: 1.5rem; border-top: 1px solid var(--line); }
+  dt { font-weight: 600; text-wrap: balance; }
+  dd { color: var(--muted); }
+  a { color: var(--ink); }
+  @media (max-width: 48rem) { dl div { grid-template-columns: minmax(0, 1fr); padding-block: 1.25rem; } }
+</style>

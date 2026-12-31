@@ -1,0 +1,36 @@
+---
+// The last band of every page beside the guide: what to do now. The page has no other red ground.
+import Band from "./Band.astro";
+import { beta, start } from "../site";
+interface Props {
+  title?: string;
+  text?: string;
+  /** The main button, and the plain one beside it. */
+  main?: { href: string; label: string };
+  other?: { href: string; label: string };
+}
+const { title = "Try it beside what you use now", text = "One server for documents, files, AI agents and serverless functions.", main = start, other = { href: "/guide", label: "Read the guide" } } = Astro.props;
+---
+
+<Band tone="red" lid cut class="closing">
+  <section class="wrap" aria-labelledby="closing">
+    <h2 id="closing">{title}</h2>
+    <div>
+      <p>{text} {beta}</p>
+      <p class="buttons"><a class="button main" href={main.href}>{main.label}</a><a class="button" href={other.href}>{other.label}</a></p>
+    </div>
+  </section>
+</Band>
+
+<style>
+  :global(.band.closing) { padding-block: clamp(3rem, 6vw, 5rem) clamp(2rem, 4vw, 3.5rem); }
+  section { display: grid; gap: 1.25rem clamp(2rem, 5vw, 5rem); align-items: center; }
+  h2 { max-width: 14ch; font-size: clamp(2.125rem, 1.4rem + 3vw, 3.75rem); line-height: 1.02; }
+  p { max-width: 34rem; font-size: var(--text-lead); line-height: 1.5; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.5rem; }
+  .button { background: none; }
+  .button:hover { background: var(--panel); border-color: var(--ink); }
+  .button.main { background: #ffffff; border-color: #ffffff; color: #12151a; }
+  .button.main:hover { background: #ffe9ec; }
+  @media (min-width: 60rem) { section { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+</style>
