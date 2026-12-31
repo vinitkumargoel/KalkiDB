@@ -4,7 +4,7 @@
 
 const { openConnect, usePage } = (() => {
 /** `kind` and `lang` are what is chosen. `pwd` stays in this page and goes when it closes. `from`: what was connected when it opened. */
-const C = { kind: "db", lang: {}, host: "", db: "", coll: "", bucket: "", pwd: "", env: true, open: null, from: null, came: null, timer: 0 };
+const C = { kind: "db", lang: {}, host: "", db: "", coll: "", bucket: "", pwd: "", env: "", back: "", open: null, from: null, came: null, timer: 0 };
 const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], agents: ["AI agents", "MCP server", "agents"] };
 Object.assign(SIGNS, { terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.4 5.7 12 3z"/>' });
 /** How each of the four doors is: its port if it is open, the option that opens it, and where it listens. */
@@ -41,10 +41,11 @@ const LANGS = {
 /** The steps: title, a line of help, code, and what else stands there. */
 const STEPS = {
   db(lang) {
-    const [name, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang], u = env => C.env ? env : lang === "php" ? php(reachUri(secret())) : js(reachUri(secret()));
+const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang], whole = reachUri(secret()), u = env => C.env ? env : lang === "php" ? php(whole) : js(whole);
+    const set = { "": () => code(whole, "uri", "Connection string"), sh: () => code(`export KALKIDB_URI=${sh(whole)}`, "sh", "macOS and Linux"), ps: () => code(`$env:KALKIDB_URI = '${whole}'`, "text", "Windows PowerShell") }[C.env] || (() => code(whole, "uri", "Connection string"));
     return [
+      ["Copy the connection string", !ME.auth ? "" : C.pwd ? "Special characters in the password are escaped for you. It never leaves this page." : "Type the password above, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
       ["Get the driver", where, code(install, as, where ? "pom.xml" : "Terminal")],
-      ["Set the address", !ME.auth ? "" : C.pwd ? "The password is encoded as an address needs it, and never leaves this page." : "Type the password above, or fill in the marked place.", code(C.env ? `export KALKIDB_URI=${sh(reachUri(secret()))}` : reachUri(secret()), C.env ? "sh" : "uri", C.env ? "Terminal" : "Connection string"), `<div class="seg" role="group" aria-label="Where the address stands"><button type="button" data-act="connenv" data-arg="1" aria-pressed="${C.env}">Environment variable</button><button type="button" data-act="connenv" data-arg="" aria-pressed="${!C.env}">In the code</button></div>`],
       ["Read a document", "", code(text(u, C.db, C.coll), kind, file)],
       ...run ? [["Run it", "", code(run, "sh", "Terminal")]] : [],
     ];
@@ -86,7 +87,7 @@ const STEPS = {
     }[lang], ["Ask it something", "", code(`Which collections are in the database ${C.db}, and what is in them?`, "text", "Prompt")]];
   },
 };
-const keyStep = (page, make, help) => ["Make a key", help, null, ME.auth ? `<div class="row">${btn("connkey", `${sign("plus")}${make === "newagent" ? "New agent" : "New key"}`, "small", `${page} ${make}`)}${C.from?.length ? `<span class="help">${many(C.from.length, make === "newagent" ? "agent" : "key")} so far</span>` : ""}</div>` : ""];
+const keyStep = (page, make, help) => ["Make a key", help, null, ME.auth ? `<div class="row">${btn("connkey", `${sign("plus")}${make === "newagent" ? "New agent" : "New key"}`, "small", `${page} ${make}`)}${C.from?.length ? `<span class="help">${many(C.from.length, make === "newagent" ? "agent" : "key")} so far</span>` : ""}</div>` : `<p class="help">The button for it is here once you have signed in.</p>`];
 
 // ---- code in colours, with what is still to be filled in marked ----
 const CODE_WORDS = { js: "import|from|const|let|await|async|new|return|export", py: "import|from|print|for|in|def|return", go: "package|import|func|var|if|nil|defer|map|any|string|return", java: "import|public|class|static|void|new|try|String", rust: "use|async|fn|let|await|pub|mut", php: "require|new|true|false", cs: "using|var|new|await", sh: "export|npm|pip|go|cargo|composer|pecl|dotnet|curl|node|python|php|aws|claude|mongosh|kalkidb|mongodump|mongorestore|mongoimport" };
@@ -102,7 +103,7 @@ function tint({ text, lang }) {
   for (const m of text.matchAll(/"(?:[^"\\\n]|\\.)*"|'(?:[^'\\]|\\.)*'/g)) { o += word(text.slice(at, m.index)) + `<i class="q">${holes(m[0])}</i>`; at = m.index + m[0].length }
   return o + word(text.slice(at));
 }
-const block = c => `<figure class="code${/^(export KALKIDB_URI|mongodb:)/.test(c.text) ? " folds" : ""}"><figcaption><span>${esc(c.name)}</span><button type="button" class="small" data-act="conncopy" data-arg="${esc(c.text)}" aria-label="Copy: ${esc(c.name)}">${sign("copy")}<span>Copy</span></button></figcaption><pre tabindex="0"><code>${tint(c)}</code></pre></figure>`;
+const block = c => `<figure class="code${/^(uri|text)$/.test(c.lang) || c.text.startsWith("export KALKIDB_URI") ? " folds" : c.lang === "sh" ? " cmdline" : ""}"><figcaption><span>${esc(c.name)}</span><button type="button" class="small" data-act="conncopy" data-arg="${esc(c.text)}" aria-label="Copy: ${esc(c.name)}">${sign("copy")}<span>Copy</span></button></figcaption><pre tabindex="0"><code>${tint(c)}</code></pre></figure>`;
 
 // ---- what it looks like ----
 const choice = (name, label, all, now) => `<label>${label}<select name="${name}" data-conn>${(all.includes(now) || !now ? all : [now, ...all]).map(x => `<option value="${esc(x)}" ${x === now ? "selected" : ""}>${esc(plain(x))}</option>`).join("")}</select></label>`;
@@ -114,30 +115,26 @@ function connFields() {
   const all = { db: host + db + coll + pwd, shell: host + db + coll, http: db + coll, files: choice("bucket", "Bucket", F.buckets?.length ? F.buckets.map(b => b.name) : [C.bucket], C.bucket), agents: "" }[k];
   return all ? `<div class="connfields">${all}</div>` : "";
 }
-/** What stands in the way, if anything does. */
+/** Whether what is chosen has to be turned on first. */
+const isOff = () => !["db", "shell"].includes(C.kind) && (!ME.auth || !doorOf(C.kind).port);
+/** What stands in the way of programs elsewhere, if anything does. */
 function connState() {
-  const d = doorOf(C.kind), out = [];
-  if (!["db", "shell"].includes(C.kind)) {
-    const port = ME.port + d.usual;
-    if (!ME.auth || !d.port) {
-      const opt = ME.auth ? `${d.option} ${port}` : `--auth ${d.option} ${port}`;
-      return `<div class="shut">${sign("server")}<div><b>${ME.auth ? "Not turned on yet" : "This needs users who sign in"}</b><p class="help">Restart the server with this, then follow the steps.</p></div><figure class="one"><code>${opt}</code><button type="button" class="small" data-act="conncopy" data-arg="${opt}">${sign("copy")}<span>Copy</span></button></figure></div>`;
-    }
-  }
-  if (d.at && d.at.split(",").every(a => /^(127\.|::1$|localhost$|\/)/.test(a.trim()))) {
-    const how = C.kind === "db" || C.kind === "shell" ? `${ME.auth ? "" : "--auth "}--bind_ip 0.0.0.0` : `${d.option} 0.0.0.0:${d.port}`;
-    out.push(`<p class="near">${icon("info")}<span>Only programs on the server's own machine can connect. For others, start it with <code>${how}</code></span></p>`);
-  }
-  return out.join("");
+  const d = doorOf(C.kind);
+  if (isOff() || !d.at || !d.at.split(",").every(a => /^(127\.|::1$|localhost$|\/)/.test(a.trim()))) return "";
+  const how = C.kind === "db" || C.kind === "shell" ? `${ME.auth ? "" : "--auth "}--bind_ip 0.0.0.0` : `${d.option} 0.0.0.0:${d.port}`;
+  return `<p class="near">${icon("info")}<span>Only programs on the server's own machine can connect. For others, start it with <code>${how}</code></span></p>`;
 }
-const connSteps = () => `<ol class="connsteps">${STEPS[C.kind](langNow()).map(([t, help, c, more]) => `<li><div class="steph"><div><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}</div>${c ? more || "" : ""}</div>${c ? block(c) : more || ""}</li>`).join("")}</ol>`;
+const turnOn = () => { const d = doorOf(C.kind); return ["Turn it on", `Add this to the command that starts the server, and restart it.${ME.auth ? "" : " From then on it asks for a sign-in, and this page has you create the first user."}`, code(`${ME.auth ? "" : "--auth "}${d.option} ${ME.port + d.usual}`, "text", "Server option")] };
+const connSteps = () => `<ol class="connsteps">${[...isOff() ? [turnOn()] : [], ...STEPS[C.kind](langNow())].map(([t, help, c, more]) => `<li><div class="steph"><div><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}</div>${c ? more || "" : ""}</div>${c ? block(c) : more || ""}</li>`).join("")}</ol>`;
 const langNow = () => { const all = LANGS[C.kind](); return C.lang[C.kind] in all ? C.lang[C.kind] : Object.keys(all)[0] };
-const connWatch = () => C.kind === "shell" && langNow() !== "mongosh" && langNow() !== "kalkidb" && langNow() !== "compass" || !C.from ? "" : C.came ? `<span class="dot on">${icon("ok")}</span><span><b>${C.came}</b></span>` : `<span class="dot"></span><span><b>Waiting for ${{ db: "your program", shell: "the shell", http: "the first request", files: "the first request", agents: "the first call" }[C.kind]}</b> <span class="help">This changes by itself once it is there.</span></span>`;
-const connBody = () => `<div class="langs" role="tablist" aria-label="Language or program">${Object.entries(LANGS[C.kind]()).map(([k, t]) => `<button type="button" role="tab" data-act="connlang" data-arg="${k}" aria-selected="${k === langNow()}" tabindex="${k === langNow() ? 0 : -1}">${t}</button>`).join("")}</div><div class="conndoor">${connState()}</div><div class="connform">${connFields()}</div><div class="connlist">${connSteps()}</div>`;
+const connWatch = () => isOff() || C.kind === "shell" && langNow() !== "mongosh" && langNow() !== "kalkidb" && langNow() !== "compass" || !C.from ? "" : C.came ? `<span class="dot on">${icon("ok")}</span><span><b>${C.came}</b></span>` : `<span class="dot"></span><span><b>Waiting for ${{ db: "your program", shell: "the shell", http: "the first request", files: "the first request", agents: "the first call" }[C.kind]}</b> <span class="help">This changes by itself once it is there.</span></span>`;
+const connBody = () => `<div class="langs" role="tablist" aria-label="Language or program">${Object.entries(LANGS[C.kind]()).map(([k, t]) => `<button type="button" role="tab" aria-controls="steps-${C.kind}" data-act="connlang" data-arg="${k}" aria-selected="${k === langNow()}" tabindex="${k === langNow() ? 0 : -1}">${t}</button>`).join("")}</div><div class="conndoor">${connState()}</div><div class="connform">${connFields()}</div><div class="connlist" role="tabpanel" id="steps-${C.kind}" aria-label="Steps">${connSteps()}</div>`;
+/** Does something for one of the ways, whichever is chosen in the dialog. The tab of the page Buckets always shows files. */
+const as = (kind, f) => { const was = C.kind; C.kind = kind; try { return f() } finally { C.kind = was } };
 /** Draws again what is open: all of it, or only what depends on the fields, so that nobody loses the one they type in. */
 function drawConn(whole) {
   for (const e of $$("[data-connbody]")) {
-    if (whole) e.innerHTML = connBody(); else $(".connlist", e).innerHTML = connSteps();
+    as(e.dataset.connbody || C.kind, () => { if (whole) e.innerHTML = connBody(); else $(".connlist", e).innerHTML = connSteps() });
     const w = $(".connwatch", e.closest(".conn")), t = connWatch();
     if (w && w.last !== t) { w.innerHTML = w.last = t; w.hidden = !t }
   }
@@ -161,8 +158,8 @@ async function openConnect(kind, more = {}) {
   connNames(more);
   const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && ME.auth ? "" : '<span class="off">Off</span>' };
   dlg.innerHTML = `<div class="conn"><header><div><h2 id="connt">Connect to KalkiDB</h2><p class="help"><code>${esc(address())}</code>${ME.set ? ` · replica set ${esc(ME.set)}` : ""}${ME.tls ? " · encrypted" : ""} · version ${esc(ME.version || "")}</p></div><button type="button" class="only" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
-<nav aria-label="Ways to connect">${Object.entries(WAYS).map(([k, [t, sub, s]]) => `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>`).join("")}</nav>
-<div class="connbody" data-connbody></div><footer class="connwatch" role="status" hidden></footer></div>`;
+<label class="waypick"><span class="hidden">Way to connect</span><select data-change="connway">${Object.entries(WAYS).map(([k, [t, sub]]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${t}: ${sub}${port(k) ? " (off)" : ""}</option>`).join("")}</select></label><nav aria-label="Ways to connect">${Object.entries(WAYS).map(([k, [t, sub, s]]) => `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>`).join("")}</nav>
+<div class="connbody" data-connbody=""></div><footer class="connwatch" role="status" hidden></footer></div>`;
   dlg.className = "connect"; dlg.setAttribute("aria-labelledby", "connt"); dlg.showModal();
   C.open = null; C.from = C.came = null;
   drawConn(true); $("[data-act=connway][aria-current=true]", dlg)?.focus();
@@ -179,7 +176,7 @@ const ARRIVED = {
   db: async () => {
     const [, r] = await Promise.all([pollConns(), may(look("admin", { serverStatus: 1 }))]);
     // (a program that ends at once, as the examples here do, is seldom there when one looks, but the server has counted it)
-    return [...D.conns.map(({ _id: c, n }) => ({ id: [c.app, c.driver, c.version, c.user, c.from].join("\n"), n, t: `${esc(plain(c.app || String(c.driver || "").split("|")[0] || "A program"))} is connected${c.from ? ` from ${esc(c.from)}` : ""}${c.user ? ` as ${esc(plain(c.user))}` : ""}` })), { id: "any", n: Number(r?.connections?.totalCreated || 0), t: "A program connected, and has ended since" }];
+    return [...D.conns.map(({ _id: c, n }) => ({ id: [c.app, c.driver, c.version, c.user, c.from].join("\n"), n, t: `${esc(plain(c.app || String(c.driver || "").split("|")[0] || "A program"))} is connected${c.from ? ` from ${esc(c.from)}` : ""}${c.user ? ` as ${esc(plain(c.user))}` : ""}` })), { id: "any", n: Number(r?.connections?.totalCreated || 0), t: "A new connection arrived, and has ended since" }];
   },
   http: async () => (await askKeys("list")).keys.map(k => ({ id: String(k.id), n: Number(k.calls || 0), t: `The first request came with the key ${esc(plain(k.label))}` })),
   files: async () => (await look("admin", { manageS3Keys: "list" })).keys.map(k => ({ id: k.id, n: Number(k.calls || 0), t: `The first request came with the key ${esc(plain(k.label || k.id))}` })),
@@ -202,8 +199,8 @@ async function watchConn(first) {
 }
 /** The tab "Connect" of the page Buckets has the same steps for files. */
 function usePage() {
-  C.kind = "files"; connNames(); C.from = null;
-  return `<section class="conn within"><div class="connbody" data-connbody>${connBody()}</div></section>`;
+  connNames();
+  return `<section class="conn within"><div class="connbody" data-connbody="files">${as("files", connBody)}</div></section>`;
 }
 
 // ---- what buttons do ----
@@ -211,9 +208,12 @@ const keepConn = () => { try { localStorage.setItem("connect", JSON.stringify({ 
 Object.assign(PAGE_ACTS, SEARCH_ACTS, {
   connect: a => openConnect(a),
   connway: a => { C.kind = a; keepConn(); drawConn(true); $(".connbody", dlg).scrollTop = 0; return watchConn(true) },
-  connlang: a => { C.lang[C.kind] = a; keepConn(); drawConn(true); $(".langs [aria-selected=true]")?.focus() },
-  connenv: a => { C.env = !!a; keepConn(); drawConn(); $(`.connlist .seg [aria-pressed=true]`)?.focus() },
-  connkey: a => { const [page, make] = a.split(" "); dlg.close(); return atPage(page, make, page === "buckets" ? () => F.all = "keys" : undefined) },
+  connlang: (a, b) => { const e = b.closest(".conn"); C.lang[$(".connbody", e).dataset.connbody || C.kind] = a; keepConn(); drawConn(true); $(".langs [aria-selected=true]", e)?.focus() },
+  connenv: (a, b) => { const e = b.closest(".conn"); C.env = a; keepConn(); drawConn(); $(".connlist .seg [aria-pressed=true]", e)?.focus() },
+  connkey: async a => { const [page, make] = a.split(" "); const kind = page === "buckets" ? "files" : page === "agents" ? "agents" : "http", { db, coll, bucket } = C;
+    dlg.close(); await atPage(page, make, page === "buckets" ? () => F.all = "keys" : undefined);
+    if (dlg.open) dlg.addEventListener("close", () => setTimeout(() => { if (!dlg.open) openConnect(kind, { db, coll, bucket }) }), { once: true }); // back to the steps, which need the key
+  },
   conncopy: async (a, b) => {
     try { await navigator.clipboard.writeText(a) } catch {
       const r = document.createRange(); r.selectNodeContents($("code", b.closest("figure"))); getSelection().removeAllRanges(); getSelection().addRange(r);
@@ -228,13 +228,14 @@ const connField = e => {
   const { name, value } = e.target;
   if (e.type === "input" && e.target.tagName === "SELECT") return;
   C[name] = name === "host" ? value.trim() : value;
-  if (name === "db") { C.coll = D.colls[C.db]?.[0]?.name || "orders"; const form = e.target.closest(".connform"); form.innerHTML = connFields(); $("[name=db]", form).focus() }
+  if (name === "db") { C.coll = D.colls[C.db]?.[0]?.name || "orders"; const form = e.target.closest(".connform"); form.innerHTML = as(form.closest(".connbody").dataset.connbody || C.kind, connFields); $("[name=db]", form).focus() }
   drawConn();
 };
 for (const t of ["input", "change"]) document.addEventListener(t, connField);
 document.addEventListener("keydown", e => {
-  const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
-  if (d && e.target.matches(".langs [role=tab]")) { e.preventDefault(); const all = $$("[role=tab]", e.target.parentNode); all[(all.indexOf(e.target) + d + all.length) % all.length].click() }
+  if (!e.target.matches?.(".langs [role=tab]")) return;
+  const all = $$("[role=tab]", e.target.parentNode), i = all.indexOf(e.target), to = { ArrowRight: (i + 1) % all.length, ArrowLeft: (i - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key];
+  if (to != null) { e.preventDefault(); all[to].click() }
 });
 return { openConnect, usePage };
 })();
