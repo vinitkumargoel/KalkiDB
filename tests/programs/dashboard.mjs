@@ -189,15 +189,23 @@ const tests = {
     p.on("console", m => { if (m.type() === "error") wrong.push(m.text()) });
     const files = [...(await (await fetch(server.base + "/")).text()).matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), declared = {};
     for (const f of files) {
-      const text = await (await fetch(`${server.base}/${f}`)).text();
+      const text = await (await fetch(`${server.base}/${f}`)).text();   // (strict as in the browser: a function in a block is then its own)
       for (const n of new Set([...text.matchAll(/(?:\b(?:const|let|class|function\*?)|[,{[])\s*([\w$]+)/g)].map(m => m[1]))) {
         const scope = createContext({});
         try { runInContext(`let ${n}`, scope) } catch { continue }   // a word of the language
-        try { runInContext("throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
+        try { runInContext((/^\s*"use strict"/.test(text) ? '"use strict"; ' : "") + "throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
       }
     }
     same(Object.keys(declared).length > 100, true);
     same(Object.entries(declared).filter(([, f]) => f.length > 1), []);
+    // nor do two sections give one class a look, as the later one would change the pages of the other. These three are shared on purpose
+    const styled = {};
+    for (const f of [...(await (await fetch(server.base + "/")).text()).matchAll(/href="([^"]+\.css)"/g)].map(m => m[1]).filter(f => f !== "app.css")) {
+      const text = (await (await fetch(`${server.base}/${f}`)).text()).replace(/\/\*[^]*?\*\//g, "");
+      for (const [, rule] of text.matchAll(/([^{}]+)\{/g)) for (const one of rule.replace(/\([^)]*\)/g, "").split(",")) { const c = /^\s*(?:dialog)?\.([\w-]+)(?![\w.-])/.exec(one)?.[1]; if (c) (styled[c] ??= new Set()).add(f) }
+    }
+    same(Object.keys(styled).length > 100, true);
+    same(Object.entries(styled).filter(([c, f]) => f.size > 1 && !["tip", "stats", "log-bars"].includes(c)).map(([c, f]) => [c, ...f]), []);
     // what each script puts into the shared lists, looked at after each of them
     await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
     await p.route("**/*.js", async r => {
@@ -256,6 +264,95 @@ const tests = {
     same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
     await ended(p);
   },
+  async "databases, and the collections and indexes in them"() {
+    const server = await serve(), p = await open(server), row = t => p.locator(`main tbody tr:has-text("${t}")`);
+    const pick = async (t, what, menu = p.locator(`main tbody [aria-label="Actions for ${t}"]`)) => { await menu.click(); await p.click(`#pop [role=menuitem]:has-text("${what}")`) };
+    const make = async (kind, name, fill) => { await p.click("main .head [data-act=newcoll]"); await p.fill("dialog [name=coll]", name); await p.check(`dialog [value=${kind}]`, { force: true }); await fill?.(); await p.click("dialog button.main"); await p.toast(`${name} created`); await row(name).waitFor() };
+    // the first database, with a wrong name before the right one
+    await p.screen("databases");
+    await p.click("main [data-act=newdb]");
+    await p.fill("dialog [name=db]", "my shop");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector("label:has([name=db]) .db-wrong:has-text('spaces')");
+    await p.fill("dialog [name=db]", "shop");
+    await p.click("dialog button.main");
+    await p.toast("shop created");
+    await p.waitForSelector("h1:has-text('shop')");
+    // each kind of collection
+    await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
+    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await make("capped", "last", () => p.fill("[name=max]", "10"));
+    await make("clustered", "ordered");
+    await make("view", "seen", () => p.fill("[name=on]", "first"));
+    same(await p.evaluate(async () => (await list("shop", { listCollections: 1, cursor: {} })).filter(c => !c.name.startsWith("system.")).map(c => [c.name, c.type, !!c.options.capped, !!c.options.clusteredIndex]).sort()), [["first", "collection", false, false], ["heat", "timeseries", false, false], ["last", "collection", true, false], ["ordered", "collection", false, true], ["seen", "view", false, false]]);
+    await p.shot("database");
+    // a name that is taken
+    await p.click("main .head [data-act=newcoll]");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector(".db-wrong:has-text('already a collection named first')");
+    await p.keyboard.press("Escape");
+    await pick("first", "Rename");
+    await p.fill("dialog [name=to]", "birds");
+    await p.click("dialog button.main");
+    await p.toast("Renamed to birds");
+    // an index of two fields, in the order they are put in, and one that lets documents expire
+    await p.run(`{ insert: "birds", documents: [{ _id: 1, a: { b: 1 }, c: new Date(0) }] }`.replace("new Date(0)", 'ISODate("2090-01-01T00:00:00Z")'), "shop");
+    await pick("birds", "New index");
+    await p.fill("dialog [name=field]", "a.b");
+    await p.click("[data-act=fieldadd]");
+    await p.locator("dialog [name=field]").nth(1).fill("c");
+    await p.locator("[data-act=fieldup]").nth(1).click();
+    await p.check("dialog [name=unique]");
+    await p.waitForSelector(`#db-shell:has-text('createIndex({ c: 1, "a.b": 1 }, { unique: true })')`);
+    await p.click("dialog button.main");
+    await p.toast("is ready");
+    await p.waitForSelector("tr:has-text('c_1_a.b_1'):has-text('Unique')");
+    same(await p.evaluate(() => location.hash), "#databases/shop/indexes");
+    await p.click("main [data-act=newindex]");
+    await p.selectOption("dialog [name=at]", "shop.birds");
+    await p.fill("dialog [name=field]", "c");
+    await p.click("dialog summary");
+    await p.fill("dialog [name=ttl]", "2");
+    await p.click("dialog button.main");
+    await p.toast("c_1 is ready");
+    await p.waitForSelector("tr:has-text('Expires after 2 days')");
+    await pick("Expires after", "Hide from queries", row("Expires after").locator("[data-menu]"));
+    await p.waitForSelector("tr:has-text('Expires after 2 days'):has-text('Hidden')");
+    await pick("Expires after", "Delete index", row("Expires after").locator("[data-menu]"));
+    await p.click("dialog button.danger");
+    await p.toast("Index deleted");
+    await p.shot("database-indexes");
+    // the menu by keyboard, and back to its button
+    await row("c_1_a.b_1").locator("[data-menu]").focus();
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("ArrowDown");
+    same(await p.evaluate(() => document.activeElement.textContent), "Copy name");
+    await p.keyboard.press("Escape");
+    same(await p.evaluate(() => document.activeElement.matches("[data-menu]")), true);
+    // sorting, finding, and the tab in the address
+    await p.click("[data-act=dbtab][data-arg=collections]");
+    await p.click("[data-act=dbsort][data-arg='colls name']");
+    same(await p.locator("main tbody tr .db-name button").allTextContents(), ["birds", "heat", "last", "ordered", "seen"]);
+    await p.fill("#db-find-colls", "zzz");
+    await p.waitForSelector("text=No collection matches");
+    await p.click("[data-act=dbclear]");
+    same(await row("").count(), 5);
+    // nothing goes without its name
+    await pick("last", "Delete collection");
+    same(await p.isDisabled("dialog button.danger"), true);
+    await p.fill("dialog [name=name]", "last");
+    await p.click("dialog button.danger");
+    await p.toast("last deleted");
+    await p.click("main .head [data-menu]");
+    await p.click("#pop [role=menuitem]:has-text('Delete database')");
+    await p.fill("dialog [name=name]", "shop");
+    await p.click("dialog button.danger");
+    await p.toast("Database shop deleted");
+    same(await p.evaluate(async () => (await look("admin", { listDatabases: 1 })).databases.some(d => d.name === "shop")), false);
+    await ended(p);
+  },
   async "the page of the log"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
@@ -297,10 +394,11 @@ const tests = {
     await click("dialog button.main");
     await p.toast("created");
     await click("text=Add document");
-    await p.fill("dialog textarea", '{ _id: 1, name: "heron", legs: 2, big: Long("9007199254740993"), d: 5.0, dec: Decimal128("1.10"), at: ISODate("2026-01-02T03:04:05Z") }');
-    await click("dialog button.main");
+    await p.fill("#doc", '{ _id: 1, name: "heron", legs: 2, big: Long("9007199254740993"), d: 5.0, dec: Decimal128("1.10"), at: ISODate("2026-01-02T03:04:05Z") }');
+    await click("#xsave button.main");
     await p.toast("added");
-    await click("tr[data-act=doc]");
+    await click("tr[data-row] [data-act=doc]");
+    await click("[data-act=xform][data-arg=json]");
     await p.shot("document");
     await p.fill("#doc", (await p.inputValue("#doc")).replace("legs: 2", "legs: 3"));
     await click("text=Save changes");
@@ -308,6 +406,7 @@ const tests = {
     const kept = await p.run("{ find: 'birds' }", "shop");
     same([/legs: 3\b/, /9007199254740993/, /d: 5\.0/, /1\.10/, /ISODate\("2026-01-02T03:04:05/].map(r => r.test(kept)), [true, true, true, true, true]);
     // finding, with mistakes
+    await click("[data-act=xraw]");
     const find = async f => { await p.fill("[name=filter]", f); await click("button.main:text('Find')") };
     await find("{ legs: 3 }");
     await p.waitForSelector("text=Reads all 1 document");
@@ -319,28 +418,28 @@ const tests = {
     await click("[role=tab]:text('Pipeline')");
     await p.fill("[name=pipe]", "[{ $group: { _id: null, n: { $sum: '$legs' } } }]");
     await click("button.main:text('Run')");
-    await p.waitForFunction(() => /n: 3/.test(document.querySelector("#piped pre")?.textContent));
+    await p.waitForFunction(() => /n: 3/.test(document.querySelector("#piped td:nth-child(3)") && [...document.querySelectorAll("#piped tbody tr")].map(r => "n: " + r.cells[2].textContent).join()));
     // indexes
     await click("[role=tab]:text('Indexes')");
     await click("text=New index");
-    await p.fill("dialog [name=key]", "{ legs: 1 }");
+    await p.fill("dialog [name=field]", "legs");
     await p.check("dialog [name=unique]");
     await click("dialog button.main");
     await p.toast("is ready");
     await p.waitForSelector("text=legs_1");
     await p.shot("indexes");
-    await click("text=Delete >> nth=0");
+    await click("tr:has-text('legs_1') [data-menu]");
+    await click("#pop [role=menuitem]:has-text('Delete index')");
     await click("dialog button.danger");
     await p.toast("Index deleted");
     // nothing goes without its name
     await click("[role=tab]:text('Details')");
     await click("text=Delete collection");
     await p.fill("dialog input", "nope");
-    await click("dialog button.danger");
-    await p.waitForSelector("dialog .err:not([hidden])");
+    same(await p.isDisabled("dialog button.danger"), true);
     await p.fill("dialog input", "birds");
     await click("dialog button.danger");
-    await p.toast("Deleted");
+    await p.toast("birds deleted");
     // users
     await p.screen("users");
     await click("text=Add user");
@@ -441,8 +540,8 @@ const tests = {
     await boss.unroute("**/api/past");
     // the names are remembered, and read anew once a database has been made
     await boss.screen("users");
-    await boss.screen("collections");
-    await boss.click("text=New collection");
+    await boss.screen("databases");
+    await boss.click("main [data-act=newdb]");
     await boss.fill("dialog [name=db]", "zoo");
     await boss.fill("dialog [name=coll]", "owls");
     await boss.click("dialog button.main");
@@ -472,7 +571,7 @@ const tests = {
     const shown = await p.innerText("main");
     same([/Your user may see no more than this/.test(shown), /free/.test(shown)], [true, true]);
     await p.screen("collections");
-    await p.waitForSelector("tr[data-act=doc]");
+    await p.waitForSelector("tr[data-row]");
     await p.click("[role=tab]:text('Indexes')");
     await p.waitForSelector("td:has-text('_id_')");
     await ended(p);
@@ -483,14 +582,14 @@ const tests = {
     await p.waitForSelector(".tiles");
     await p.evaluate(async () => { for (let i = 0; i < 40; i++) await cmd("shop", { insert: "big", documents: [{ _id: i, pad: "x".repeat(1e6) }] }) });
     await p.screen("collections");
-    const range = () => p.evaluate(() => [...document.querySelectorAll("main .help")].map(e => e.textContent).find(t => /^Documents \d/.test(t)));
-    const ids = () => p.evaluate(() => D.rows.slice(0, 20).map(d => Number(d.get("_id"))));
+    const range = () => p.evaluate(() => [...document.querySelectorAll(".x-range")].map(e => e.textContent)[0]);
+    const ids = () => p.evaluate(() => D.rows.map(d => Number(d.get("_id"))));
     const press = async which => {
       const was = await range();
       await p.click(`button:text('${which}')`);
-      await p.waitForFunction(was => [...document.querySelectorAll("main .help")].some(e => /^Documents \d/.test(e.textContent) && e.textContent !== was), was);
+      await p.waitForFunction(was => [...document.querySelectorAll(".x-range")].some(e => e.textContent !== was), was);
     };
-    await p.waitForSelector("tr[data-act=doc]");
+    await p.waitForSelector("tr[data-row]");
     const pages = [await ids()], ranges = [await range()];
     while (await p.isEnabled("button:text('Next')")) { await press("Next"); pages.push(await ids()); ranges.push(await range()) }
     same(pages.flat(), Array.from({ length: 40 }, (_, i) => i));
@@ -505,20 +604,20 @@ const tests = {
   async "a double click on Next goes one page on"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
-    await p.run(`{ insert: "c", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
+    await p.run(`{ insert: "c", documents: [${Array.from({ length: 120 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
     await p.screen("collections");
-    await p.waitForSelector("text=Documents 1 to 20");
+    await p.waitForSelector("text=Documents 1 to 50");
     await p.route("**/api/command", async r => { await wait(300); await r.continue() });   // both clicks come before the answer
     await p.dblclick("button:text('Next')");
     await wait(1000);
-    await p.waitForSelector("text=Documents 21 to 40");
+    await p.waitForSelector("text=Documents 51 to 100");
     await p.click("button:text('Next')");
-    await p.waitForSelector("text=Documents 41 to 50");
+    await p.waitForSelector("text=Documents 101 to 120");
     same(await p.isEnabled("button:text('Next')"), false);
     await p.click("button:text('Previous')");
-    await p.waitForSelector("text=Documents 21 to 40");
+    await p.waitForSelector("text=Documents 51 to 100");
     await p.click("button:text('Previous')");
-    await p.waitForSelector("text=Documents 1 to 20");
+    await p.waitForSelector("text=Documents 1 to 50");
     await ended(p);
   },
 
@@ -538,11 +637,11 @@ const tests = {
     await p.waitForSelector("td:has-text('c_last')");
     await (await answered).finished();
     await wait(200);
-    await p.click("tr[data-act=doc]");
-    same(/of: "(\w+)"/.exec(await p.inputValue("#doc"))[1], "c_last");
+    await p.click("tr[data-row] [data-act=doc]");
+    same(await p.inputValue("#xdoc [data-value='[\"of\"]']"), "c_last");
     // the same for an error: a filter that is wrong for one collection says nothing on the next
     await p.unroute("**/api/command");
-    await p.click("[data-act=close]");
+    await p.click("[data-act=xclosedoc]");
     await p.route("**/api/command", async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
     p.refused = true;
     const refused = p.waitForResponse(r => slow(r.request())), sent = p.waitForRequest(slow);
@@ -553,6 +652,117 @@ const tests = {
     await (await refused).finished();
     await wait(200);
     same(await p.evaluate(() => [D.wrong, D.rows.map(d => d.get("of"))]), ["", ["c_last"]]);
+    await ended(p);
+  },
+
+  async "a filter is the same as text and as conditions"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const round = t => p.evaluate(t => { const { conditions, filterOf } = V.collections, all = conditions(parseDoc(t)); return all && show(filterOf(all)) }, t);
+    for (const t of ['{ }', '{ status: "paid", total: { $gte: 100, $lt: 200 } }', '{ "a.b": { $in: [1, "x", null] } }', '{ a: { $exists: false }, b: { $exists: true } }', '{ a: RegExp("a\\\\.b", "i") }', '{ at: { $gte: ISODate("2026-01-02T00:00:00.000Z") }, n: Long("5"), d: 5.0 }', '{ $and: [{ a: { $ne: 1 } }, { a: { $ne: 2 } }] }', '{ a: { b: 1 } }'])
+      same(await round(t), t === "{ }" ? "{}" : t);
+    // what the list of conditions can't show stays text
+    for (const t of ['{ $or: [{ a: 1 }, { b: 2 }] }', '{ a: { $elemMatch: { b: 1 } } }', '{ a: RegExp("^a", "") }', '{ a: RegExp("a.b", "i") }', '{ $expr: { $eq: ["$a", 1] } }', '{ a: { $not: { $gt: 1 } } }']) same([t, await round(t)], [t, null]);
+    // a document goes out as extended JSON with each of its types
+    same(JSON.parse(await p.evaluate(() => V.collections.strict(parse('{ a: ObjectId("0123456789abcdef01234567"), b: 5, c: 5.0, d: Long("9007199254740993"), e: Decimal128("1.10"), f: ISODate("2026-01-02T03:04:05Z"), g: [null, true, { h: NaN }], i: /x/i }')))),
+      { a: { $oid: "0123456789abcdef01234567" }, b: 5, c: { $numberDouble: "5.0" }, d: { $numberLong: "9007199254740993" }, e: { $numberDecimal: "1.10" }, f: { $date: "2026-01-02T03:04:05.000Z" }, g: [null, true, { h: { $numberDouble: "NaN" } }], i: { $regularExpression: { pattern: "x", options: "i" } } });
+    await ended(p);
+  },
+
+  async "documents are found, changed, chosen and deleted in the grid"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 80 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i}.5, to: { city: "${i % 2 ? "Oslo" : "Pune"}" }, items: [{ n: 1 }] }`)}] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("tr[data-row]");
+    const one = async id => p.run(`{ find: "orders", filter: { _id: ${id} } }`, "shop"), row = i => `tr[data-row="${i}"]`, value = path => `#xdoc [data-value='${JSON.stringify(path)}']`;
+    // a condition, made by hand
+    await p.click(".x-add");
+    await p.fill("[data-fieldq]", "stat");
+    await p.keyboard.press("Enter");
+    await p.fill("#pop [name=value]", "paid");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("#xfoot :text('of 27')");
+    same(await p.evaluate(() => S.filter), '{ status: "paid" }');
+    // a cell: a wrong value says so, a right one is saved, and there is a way back
+    await p.dblclick(`${row(1)} td[data-c="2"]`);
+    await p.fill("td.edits input", "many");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("td.edits .err:text('This has to be a number')");
+    await p.fill("td.edits input", "7");
+    await p.keyboard.press("Enter");
+    await p.toast("total saved");
+    same(/total: 7\.0/.test(await one(3)), true); // still a double
+    await p.click("#toast [data-act=xundo]");
+    await p.toast("Undone");
+    same(/total: 3\.5/.test(await one(3)), true);
+    // the panel keeps to its document when other rows come
+    await p.click(`${row(1)} [data-act=doc]`);
+    await p.click("th:has-text('total') button");
+    await p.click("#pop [role=menuitem]:has-text('Sort descending')");
+    await p.waitForFunction(() => D.rows?.[0].get("_id") === 78 && document.querySelector("tr.now")?.dataset.row === "25");
+    await p.click("[data-act=xclear]");
+    await p.waitForSelector("#xdoc :text('Not in these results')");
+    // nothing is saved while a value can't be read, and it isn't dropped without a question
+    await p.fill(value(["total"]), "abc");
+    await p.fill(value(["to", "city"]), "Bergen");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector("#xsave :text('Correct total first')");
+    await p.click("[data-act=xclosedoc]");
+    await p.waitForSelector("dialog h2:text('Leave without saving?')");
+    await p.click("dialog [data-act=cancel]");
+    await p.fill(value(["total"]), "4");
+    await p.click("#xsave [data-act=save]");
+    await p.toast("Document saved");
+    const saved = await one(3);
+    same([/total: 4\.0/.test(saved), /city: "Bergen"/.test(saved)], [true, true]);
+    await p.click("[data-act=xdocmenu]");
+    await p.click("#pop [data-act=deldoc]");
+    await p.click("dialog button.danger");
+    await p.toast("Document deleted");
+    same(await p.evaluate(async () => (await cmd("shop", { find: "orders", filter: { _id: { $in: [3, 79] } } })).cursor.firstBatch.map(d => d.get("_id"))), [79]);
+    // a range of rows
+    await p.hover(row(0));
+    await p.click(`${row(0)} [data-mark]`);
+    await p.click(`${row(4)} [data-mark]`, { modifiers: ["Shift"] });
+    await p.click("[data-act=xdelmarked]");
+    await p.click("dialog button.danger");
+    await p.toast("5 documents deleted");
+    same(await p.evaluate(async () => Number((await look("shop", { count: "orders" })).n)), 74);
+    // a filter with a mistake leaves what was there in sight, and marks the place
+    await p.click("[data-act=xraw]");
+    await p.fill("[name=filter]", "{ status: }");
+    await p.click("button.main:text('Find')");
+    await p.waitForSelector("#xbar .say.bad:has-text('at character 11')");
+    same(await p.evaluate(() => [document.activeElement.name, document.activeElement.selectionStart, document.querySelectorAll(".x-dim tbody tr").length > 0]), ["filter", 10, true]);
+    await p.click("[data-act=clear]");
+    await p.waitForSelector("tr[data-row]");
+    // the keys
+    await p.click(`${row(0)} td[data-c="0"]`);
+    for (const k of ["ArrowDown", "ArrowRight", "Enter"]) await p.keyboard.press(k);
+    await p.waitForSelector("#xdoc .x-fields");
+    await p.keyboard.press("Escape");
+    same(await p.evaluate(() => [document.activeElement.parentNode.dataset.row, document.activeElement.dataset.c]), ["1", "1"]);
+    // from a bar of the fields to its documents
+    await p.click("[role=tab]:text('Fields')");
+    await p.click(".x-ft tr[data-arg=total]");
+    await p.click(".x-hist g >> nth=0");
+    await p.waitForSelector(".x-chip:has-text('total')");
+    // an address for each collection and tab; what was changed waits there
+    await p.click(`${row(0)} [data-act=doc]`, { force: true });
+    await p.fill(value(["total"]), "999");
+    await p.goBack();
+    await p.waitForSelector(".x-ft");
+    same(await p.evaluate(() => location.hash), "#collections/shop/orders/fields");
+    await p.run(`{ insert: "other", documents: [{ _id: 1 }] }`, "shop");
+    await p.evaluate(() => location.hash = "#collections/shop/other");
+    await p.waitForSelector("h1:has-text('other')"); await p.waitForSelector(row(0));
+    same(await p.isVisible("#xdoc"), false);
+    await p.evaluate(() => location.hash = "#collections/shop/orders");
+    await p.waitForSelector("#xdoc:visible");
+    same(await p.inputValue(value(["total"])), "999");
+    await p.evaluate(() => location.hash = "#collections/shop/none");
+    await p.waitForSelector("text=There is no collection shop.none");
     await ended(p);
   },
 
@@ -567,9 +777,9 @@ const tests = {
     for (const s of SCREENS) await p.screen(s);
     await p.screen("collections");
     await p.selectOption(".pick select", { index: 0 }).catch(() => {});
-    await p.waitForSelector("tr[data-act=doc]");
-    await p.click("tr[data-act=doc]");
-    for (const t of ["Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await wait(200); same([t, await p.locator("main img[src=x], dialog img[src=x]").count()], [t, 0]) }
+    await p.waitForSelector("tr[data-row]");
+    await p.click("tr[data-row] [data-act=doc]");
+    for (const t of ["Fields", "Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await wait(200); same([t, await p.locator("main img[src=x], dialog img[src=x]").count()], [t, 0]) }
     await ended(p);
   },
 
@@ -709,6 +919,29 @@ const tests = {
     same(await p.locator("tbody tr").count(), 1);
     await ended(p);
   },
+  async "Connect has every way in, makes a key, and sees its first request"() {
+    const http = await freePort(), mcp = await freePort(), s3 = await freePort();
+    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`), p = await begin(server);
+    await p.run(`{ insert: "orders", documents: [{ _id: 1 }] }`, "shop");
+    await p.click(".top [data-act=connect]");
+    for (const way of ["agents", "files", "shell", "db", "http"]) {
+      await p.click(`dialog [data-act=connway][data-arg=${way}]`);
+      await p.waitForSelector(`dialog [data-arg=${way}][aria-current=true]`);
+      await p.waitForSelector("dialog .connsteps .code");
+      await p.waitForSelector(".connwatch:has-text('Waiting')");
+    }
+    await p.click("dialog [data-act=connkey]");
+    await p.fill("dialog [name=label]", "Worker");
+    await p.selectOption("dialog [name=place]", "shop.");
+    await p.click("dialog button.main");
+    const key = (await p.textContent("dialog .copy code")).trim();
+    await p.click("dialog button:text('Done')");   // back to the steps, which need the key
+    await p.waitForSelector("dialog.connect .connwatch:has-text('Waiting')");
+    const r = await fetch(`http://127.0.0.1:${http}/v1/command`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: '{"find":"orders","$db":"shop"}' });
+    same(r.status, 200);
+    await p.waitForSelector(".connwatch:has-text('Worker')");
+    same(p.wrong, []);
+  },
   async "agents get a key and what they were given"() {
     const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
     const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
@@ -824,12 +1057,12 @@ const tests = {
     await p.click("[data-act=newfolder]");
     await p.fill("dialog [name=folder]", "2026/may");
     await p.click("dialog button.main");
-    await p.waitForSelector(".path b:text('may')");
+    await p.waitForSelector(".f-path b:text('may')");
     await p.evaluate(() => { const d = new DataTransfer(); d.items.add(new File(["one"], "one.txt", { type: "text/plain" })); d.items.add(new File(["two"], "two.txt")); for (const t of ["dragover", "drop"]) document.querySelector("main").dispatchEvent(new DragEvent(t, { dataTransfer: d, bubbles: true, cancelable: true })) });
     await stored(p, 2);
     await p.waitForSelector("tr:has-text('two.txt')");
     same([await names(p), await p.locator("main.drop").count()], [["one.txt", "two.txt"], 0]);
-    await p.click(".path a:text('photos')");
+    await p.click(".f-path a:text('photos')");
     await p.waitForSelector("tr[data-act=folder]:has-text('2026/')");
     await p.fill("[name=text]", "HERO"); // (it looks by itself, a moment after the last letter)
     await p.waitForFunction(() => document.querySelectorAll("#fblist tbody tr").length === 1);
@@ -916,7 +1149,7 @@ const tests = {
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
     same([readFileSync(await d.path(), "utf8"), await p.locator("main img[src=x], #side img[src=x]").count()], [`${evil}/${evil}`, 0]);
     await p.click("[data-act=close]");
-    await p.click(".path a");
+    await p.click(".f-path a");
     await p.click("tr[data-act=folder]:has-text('n/')");
     const seen = [], page = n => p.waitForSelector(`text=on page ${n}`);
     for (const n of [1, 2, 3]) { await page(n); seen.push(...await names(p)); if (n < 3) await p.dblclick("button:text('Next')") }
@@ -964,7 +1197,7 @@ const tests = {
     same(await names(p), ["a/", "c/", "n/", "film.webm", "odd.jpg", "zz\\.*"]);
     await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
     await p.waitForSelector("tr:has-text('invoice.txt')");
-    same(await p.locator(".path b").textContent(), "b");
+    same(await p.locator(".f-path b").textContent(), "b");
     await p.goBack();
     await p.waitForSelector("tr:has-text('film.webm')");
     // a bucket that is not there: no other one is opened in its place
@@ -1010,7 +1243,7 @@ const tests = {
     // in a folder: from there on down
     await p.click("[data-act=deep]");
     await p.click("tr[data-act=folder]:has-text('a/')");
-    await p.waitForSelector(".path b:text('a')");
+    await p.waitForSelector(".f-path b:text('a')");
     await p.click("[data-act=deep]");
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=All files in this folder and those in it, in this order");
@@ -1263,7 +1496,7 @@ const tests = {
     for (let i = 0; i < 5; i++) await put(`many/${i}`, "x");
     await p.evaluate(() => newFolder());
     await p.click("tr[data-act=folder]:has-text('a/')");
-    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .did") }, rows = () => p.locator("#olds .did").count(), nth = n => p.locator("#olds .did").nth(n);
+    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .f-did") }, rows = () => p.locator("#olds .f-did").count(), nth = n => p.locator("#olds .f-did").nth(n);
     await open();
     same([await rows(), /The file now.*Shown above/s.test(await nth(0).innerText())], [3, true]);
     await p.shot("files-versions");
@@ -1279,7 +1512,7 @@ const tests = {
     // the first is the file again, and what was there becomes older
     await nth(2).locator("text=Bring back").click();
     await p.toast("It is the file now");
-    await p.waitForFunction(() => document.querySelectorAll("#olds .did").length === 4);
+    await p.waitForFunction(() => document.querySelectorAll("#olds .f-did").length === 4);
     same(await now("a/note.txt"), "the first");
     await nth(1).locator("text=Delete").click();
     await p.click("dialog button.danger");
@@ -1297,7 +1530,7 @@ const tests = {
     await p.waitForSelector("tr[data-act=gonefile]");
     same(await names(p), ["note.txt"]);
     await p.click("tr[data-act=gonefile]");
-    await p.waitForSelector("#side:has-text('This file was deleted') #olds .did:nth-of-type(4)");
+    await p.waitForSelector("#side:has-text('This file was deleted') #olds .f-did:nth-of-type(4)");
     await p.shot("files-deleted");
     await p.click("#side >> [data-act=undelete]");
     await p.toast("The file is there again");
@@ -1561,7 +1794,7 @@ const tests = {
     const b = await open(two, { hash: "#files" });
     await show(b);
     await b.waitForSelector("text=This server is not the primary");
-    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later on a busy machine)
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later)
     await ended(b);
     const end = new Promise(r => two.process.on("exit", r));
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
@@ -1603,7 +1836,7 @@ const tests = {
   async "a panel with something unsaved asks before it closes"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     const now = () => p.evaluate(() => [document.querySelector("#dlg").open, document.querySelector("#side").hidden, document.activeElement.id]);
     const asked = async what => { same([what, ...await now()].slice(0, 3), [what, true, false]); await p.click("#dlg .end [data-act=cancel]"); same([what, ...await now()], [what, false, false, "unsaved"]) };
     await p.fill("#unsaved", "new");
@@ -1614,12 +1847,12 @@ const tests = {
     await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
     await p.waitForFunction(() => location.hash === "#databases" && D.shown === "databases" && document.querySelector("#side").hidden);
     // the browser's own way back asks too
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
     same(await p.evaluate(() => location.hash), "#databases");
     await p.goBack(); await p.click("#dlg .end .danger"); await p.waitForFunction(() => location.hash !== "#databases" && document.querySelector("#side").hidden);
     // with nothing changed it just closes
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     await p.keyboard.press("Escape"); same((await now()).slice(0, 2), [false, true]);
     same(p.wrong, []);
   },
@@ -1664,12 +1897,13 @@ const tests = {
     await p.waitForSelector("#unzoom:visible");
     // a database, and from it a collection with its fields
     await p.screen("databases");
-    await p.click("tr[data-act=viewdb]:has-text('shop')");
+    await p.click("tr:has-text('shop')");
+    await p.waitForSelector("h1:has-text('shop')");
     await p.click("tr:has-text('orders')");
-    await p.waitForSelector("h1:has-text('shop.orders')");
-    await p.waitForSelector("text=Select a row to see the whole document.");
-    await p.click("[data-act=shape][data-arg=json]");
-    await p.waitForSelector("text=Select a document to edit it.");
+    await p.waitForSelector("h1:has-text('orders')");
+    await p.waitForSelector("tr[data-row]");
+    await p.click("[data-act=xshape][data-arg=json]");
+    await p.waitForSelector(".x-card[data-row]");
     await p.click("[role=tab]:text('Fields')");
     await p.waitForSelector("tr:has-text('status'):has-text('paid'):has-text('67%')");
     await p.waitForSelector("tr:has-text('total'):has-text('5 to 9')");
@@ -1682,7 +1916,7 @@ const tests = {
     await p.fill("#q", "orde");
     await p.waitForSelector(".hit:has-text('orders')");
     await p.keyboard.press("Enter");
-    await p.waitForSelector("h1:has-text('shop.orders')");
+    await p.waitForSelector("h1:has-text('orders')");
     // with a typing error, to a tab, and to a document by its _id
     for (const [q, want] of [["ordres", "orders"], ["orders indexes", "Indexes"], ["photos", "photos"], ["connect", "Connect a program"]]) {
       await p.keyboard.press("Control+k");
@@ -1697,7 +1931,7 @@ const tests = {
     await p.fill("#q", "TEA-1");
     await p.waitForSelector(".hit:has-text('shop.skus')");
     await p.keyboard.press("Enter");
-    await p.waitForSelector("h1:has-text('shop.skus')");
+    await p.waitForSelector("h1:has-text('skus')");
     // how a program connects: the names of this server are in the code, and a program that comes is seen
     await p.click(".top [data-act=connect]");
     await p.waitForSelector(".connwatch:has-text('Waiting')");
@@ -1706,7 +1940,7 @@ const tests = {
     same((await p.textContent("dialog .connsteps li code")).trim(), `mongodb://localhost:${server.port}/shop`);
     const program = createConnection(server.port, "127.0.0.1");
     await p.waitForSelector(".connwatch:has-text('connect')");
-    await p.waitForSelector(".connwatch .dot.on");
+    await p.waitForSelector(".connwatch .c-dot.on");
     program.destroy();
     await p.keyboard.press("Escape");
     // the theme that was chosen stays
@@ -1998,7 +2232,7 @@ const tests = {
       const p = await open(server, { width, theme });
       for (const s of SCREENS) {
         await p.screen(s);
-        if (s === "collections" && await p.locator("tr[data-act=doc]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-act=doc], .docs") }
+        if (s === "collections" && await p.locator("tr[data-row]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-row]") }
         same([s, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [s, theme, width, "too wide by", 0]);
         const faint = await p.evaluate(contrast);
         same([s, theme, width, faint], [s, theme, width, []]);
@@ -2090,7 +2324,7 @@ const tests = {
     await p.setViewportSize({ width: 1360, height: 860 });
     await p.screen("overview");
     await p.click("tr[data-act=ovdb]");
-    await p.waitForSelector("h2:has-text('Collections in <b>zoo')");
+    await p.waitForSelector("h1:has-text('<b>zoo')");
     await ended(p);
   },
 

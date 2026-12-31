@@ -161,7 +161,7 @@ V.overview = {
 };
 Object.assign(ACT, {
   ovchart: k => { OV.chart = k; $$(".ov-numbers button").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === k)); $("#ovchart").innerHTML = ovChart(); $$("#ovchart .chart").forEach(chart) },
-  ovdb: name => { D.view = name; return turnTo("databases") },
+  ovdb: name => { location.hash = hrefTo("databases", name) },
   stop: a => {
     const o = D.ops.find(o => o.opid == a);
     if (o) ask("Stop this operation?", `<pre>${esc(opText(o).slice(0, 2000))}</pre><p>${esc(o.appName || "The program")} gets an error for it. Nothing it has already written is undone.</p>`, "Stop operation", async () => { await cmd("admin", { killOp: 1, op: o.opid }); await pollOps(); draw(); say("Operation stopped.") });

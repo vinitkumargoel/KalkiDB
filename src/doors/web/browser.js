@@ -61,7 +61,7 @@ const filesRight = () => F.writes ? btn("newfolder", `${sign("newfolder")}New fo
 function bucketPage() {
   return `${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}<div class="fb" id="fb" data-bucket="${esc(F.bucket)}">
 <div id="fbtools" class="fbtools">${fileTools()}</div>
-<section class="fbcard" aria-label="Files"><div class="fbtop"><nav class="path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
+<section class="fbcard" aria-label="Files"><div class="fbtop"><nav class="f-path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
 }
 const dropNote = () => `<div>${sign("upload")}<b>Drop to upload</b><span>to ${esc(plain(`${F.bucket}/${F.folder}`))}</span></div>`;
 /** What is listed, in numbers. */
@@ -71,7 +71,7 @@ function summary() {
   return n ? `${n === 1 ? "1 entry" : `${num(n)} entries`}${paged ? ` on page ${F.from.length + 1}` : ""}${bytes ? `, ${size(bytes)}` : ""}` : "";
 }
 function filePath() {
-  const parts = F.folder.split("/").slice(0, -1), sum = `<span class="help sum" role="status">${summary()}</span>`;
+  const parts = F.folder.split("/").slice(0, -1), sum = `<span class="help f-sum" role="status">${summary()}</span>`;
   if (F.find && !F.gone) {
     const n = listed().length, set = [F.find.text && `for “${esc(plain(F.find.text))}”`, ...Object.entries(FILTERS).map(([t, f]) => { const x = f(F.find); return x && `<span class="help">${t.toLowerCase()}</span> ${esc(x)}` })].filter(Boolean).join(", ");
     const scope = F.folder ? `<div class="seg" role="group" aria-label="Where to look">${[["", "Whole bucket"], ["1", "This folder"]].map(([k, t]) => `<button type="button" data-act="lookhere" data-arg="${k}" aria-pressed="${(F.find.here || "") === k}">${t}</button>`).join("")}</div>` : "";
