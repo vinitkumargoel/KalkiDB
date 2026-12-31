@@ -730,6 +730,50 @@ const tests = {
     await ended(p);
   },
 
+  async "all that a filter finds is updated or deleted"() {
+    const server = await serve(), p = await open(server);
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 300 }, (_, i) => `{ _id: ${i}, status: "${i % 3 ? "paid" : "open"}", total: ${i} }`)}] }`, "shop");
+    await p.goto(server.base + "/#collections/shop/orders");
+    await p.waitForSelector("#xgrid");
+    const count = f => p.evaluate(async f => Number((await cmd("shop", { count: "orders", query: parse(f) })).n), f), menu = async t => { await p.click(".bulk-open"); await p.click(`#pop button:has-text('${t}')`) };
+    same(await p.locator(".bulk-open").count(), 0); // nothing is offered without a filter
+    await p.click("[data-act=xraw]");
+    await p.fill("#xbar [name=filter]", '{ status: "open" }');
+    await p.click("#xbar form button.main");
+    await p.waitForSelector(".bulk-open");
+    // an update names the number, refuses a whole document, and changes every page
+    await p.shot("bulk-button");
+    await menu("Update all");
+    await p.waitForSelector("dialog h2:text('Update 100 documents')");
+    await p.shot("bulk-update");
+    await p.fill("dialog [name=change]", '{ status: "shipped" }');
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('operators')");
+    same(await count('{ status: "open" }'), 100);
+    await p.fill("dialog [name=change]", '{ $set: { checked: true } }');
+    await p.click("dialog button.main");
+    await p.toast("100 documents changed");
+    same([await count("{ checked: true }"), await count("{}")], [100, 300]);
+    // a delete asks for the name, and asks again when the number has changed
+    await menu("Delete all");
+    await p.waitForSelector("dialog h2:text('Delete 100 documents')");
+    await p.fill("dialog [name=name]", "wrong");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('That is not orders')");
+    await p.run(`{ insert: "orders", documents: [{ _id: 900, status: "open" }] }`, "shop");
+    await p.fill("dialog [name=name]", "orders");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('101 documents match now')");
+    same(await count("{}"), 301);
+    await p.shot("bulk-delete");
+    await p.click("dialog button.danger");
+    await p.toast("101 documents deleted");
+    same([await count("{}"), await count('{ status: "open" }')], [200, 0]);
+    await p.waitForSelector("text=No document matches");
+    await menu("Delete all");
+    await p.toast("No document matches this filter");
+    await ended(p);
+  },
   async "documents are found, changed, chosen and deleted in the grid"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
