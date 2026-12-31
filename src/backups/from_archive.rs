@@ -29,6 +29,8 @@ pub(super) struct Wanted {
     pub(super) before: Option<Before>,
     /// Go on if files are damaged.
     pub(super) even: bool,
+    /// The content of stored files is not fetched: only the documents are wanted (online.rs).
+    pub(super) data_only: bool,
 }
 impl Wanted {
     /// Makes the data in the directory `stage`.
@@ -118,12 +120,14 @@ impl Wanted {
         let late = logged && a.whole(&l.id).is_some_and(|w| db.log.last().ts > w.ts);
         let term = done.finish(db.clone(), hosts)?;
         let until = self.before.map_or(i64::MAX, Before::ms);
-        let (notes, short) = Fetcher::new(a, stage, listed)?.run(&db, until, self.even, late)?;
+        let (notes, short) = if self.data_only { (vec![], false) } else { Fetcher::new(a, stage, listed)?.run(&db, until, self.even, late)? };
         done.notes.extend(notes);
         // (whoever asked for damaged files to be left out has said that this will do)
         done.short = a.whole(&l.id).filter(|_| short && !self.even).map(|w| format!("{}:{}", w.ts >> 32, w.ts as u32 + 1));
         // (so that the first start is fast)
-        crate::storage::blobs::Blobs::open(stage)?.write_lists()?;
+        if !self.data_only {
+            crate::storage::blobs::Blobs::open(stage)?.write_lists()?;
+        }
         if done.is_of_cluster() && self.before.is_none() {
             done.notes.push("WARNING: this is the newest data of this replica set alone. Restore all sets of the cluster to one moment, which kalkidb backup common gives".into());
         }

@@ -55,6 +55,7 @@ const FILES: &[File] = &[
     ("/search.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/search.js.z")),
     ("/connect.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/connect.js.z")),
     ("/console.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/console.js.z")),
+    ("/restore.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/restore.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),
     ("/down.svg", "image/svg+xml", include_bytes!("../web/packed/down.svg.z")),

@@ -4,4 +4,8 @@ pub trait Saving: Send + Sync {
     fn shown(&self) -> Vec<u8>;
     /// Has a full backup made as soon as possible.
     fn make_now(&self);
+    /// What --backupTo names, and the file of the key if there is one.
+    fn place(&self) -> (String, Option<String>);
+    /// The stretches of time of which any moment can be restored, in milliseconds.
+    fn moments(&self) -> std::io::Result<Vec<(i64, i64)>>;
 }
