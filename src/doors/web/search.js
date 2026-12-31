@@ -15,6 +15,7 @@ const ABOUT = {
   overview: ["How the server is doing right now, and what needs you.", "home dashboard health"],
   metrics: ["Charts of up to a day: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
   logs: ["What the server wrote down: warnings, errors, and who came.", "log messages errors warnings events"],
+  console: ["A shell like mongosh: type commands and see what comes back.", "shell mongosh terminal command repl query script"],
   databases: ["Every database with its size, and the collections in it.", "db size"],
   collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete remove drop aggregate"],
   "slow-queries": ["What took long, why, and the index that would help.", "performance profiler index explain"],

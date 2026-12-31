@@ -1,6 +1,7 @@
 //! The dashboard. Its pages ask for everything with the commands that drivers use too, so that the roles of whoever has signed in decide
 //! what they get. Commands and answers are BSON: no type gets lost on the way, and a form on another website can't send it.
 mod bucket;
+mod console;
 mod files;
 mod logins;
 mod logs;
@@ -17,6 +18,7 @@ use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::doors::{agents, http};
 use crate::types::bson::*;
+pub use console::{Console, Line};
 use logins::Logins;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -37,6 +39,8 @@ pub struct Others {
     pub agents: Option<SocketAddr>,
     pub apps: Option<(SocketAddr, Arc<http::Door>)>,
     pub s3: Option<SocketAddr>,
+    /// What runs the lines of the page Console, where the program has it.
+    pub console: Option<Box<dyn Console>>,
 }
 struct Dashboard {
     others: Others,
@@ -149,6 +153,7 @@ impl Ask<'_> {
             "/api/bucket" => self.manage(|sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
             "/api/storage" => self.manage(|sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
+            "/api/console" => self.console(),
             "/api/signout" => {
                 let mut a = reply(|_| {});
                 a.more = self.board.logins.close(&self.r.cookie, self.visit.encrypted());
@@ -257,6 +262,19 @@ impl Ask<'_> {
         reply(|o| {
             let at = o.len();
             let r = f(&mut self.session(), by, o);
+            run::end_reply(o, at, r);
+        })
+    }
+    /// A line of the page Console. Its commands run as whoever is signed in.
+    fn console(&self) -> Answer {
+        let gone = || self.visit.gone() || self.srv.quit.load(Acquire);
+        let line = Line { srv: self.srv, peer: self.visit.peer(), user: self.user.as_ref(), body: self.body, gone: &gone };
+        reply(|o| {
+            let at = o.len();
+            let r = match &self.board.others.console {
+                Some(c) => c.run(line, o),
+                None => bad("This build of the server has no console."),
+            };
             run::end_reply(o, at, r);
         })
     }

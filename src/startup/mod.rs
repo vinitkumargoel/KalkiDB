@@ -250,7 +250,7 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
 /// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
 fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     let listen = |at: &str| web_server::listen(at, o.auth);
-    let mut others = dashboard::Others::default();
+    let mut others = dashboard::Others { console: Some(Box::new(crate::terminal::shell::console::Consoles::default())), ..Default::default() };
     if let Some(at) = &o.mcp {
         let first = listen(at).and_then(|l| agents::open(srv, l));
         others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
