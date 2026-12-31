@@ -7,7 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 const require = createRequire(import.meta.url), { chromium } = require("playwright");
@@ -1564,8 +1564,8 @@ const tests = {
     const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
     await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
     const seen = [await now()];
-    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
-    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("s"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "System", "Light"]);
     await p.keyboard.press("Escape");
     same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
     await p.click(".who"); await p.click("#pop >> text=Dark");
@@ -1580,6 +1580,29 @@ const tests = {
     await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
     same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
     same(q.wrong, []);
+  },
+  async "a panel with something unsaved asks before it closes"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    const now = () => p.evaluate(() => [document.querySelector("#dlg").open, document.querySelector("#side").hidden, document.activeElement.id]);
+    const asked = async what => { same([what, ...await now()].slice(0, 3), [what, true, false]); await p.click("#dlg .end [data-act=cancel]"); same([what, ...await now()], [what, false, false, "unsaved"]) };
+    await p.fill("#unsaved", "new");
+    await p.keyboard.press("Escape"); await asked("Escape");
+    await p.click("#side [data-act=close]"); await asked("the button");
+    await p.click(".links >> text=Databases"); await asked("a link");
+    same(await p.evaluate(() => location.hash), "");
+    await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
+    await p.waitForFunction(() => location.hash === "#databases" && document.querySelector("#side").hidden);
+    // the browser's own way back asks too
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
+    same(await p.evaluate(() => location.hash), "#databases");
+    await p.goBack(); await p.click("#dlg .end .danger"); await p.waitForFunction(() => location.hash !== "#databases" && document.querySelector("#side").hidden);
+    // with nothing changed it just closes
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.keyboard.press("Escape"); same((await now()).slice(0, 2), [false, true]);
+    same(p.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);
@@ -1641,6 +1664,32 @@ const tests = {
     await p.waitForSelector(".hit:has-text('orders')");
     await p.keyboard.press("Enter");
     await p.waitForSelector("h1:has-text('shop.orders')");
+    // with a typing error, to a tab, and to a document by its _id
+    for (const [q, want] of [["ordres", "orders"], ["orders indexes", "Indexes"], ["photos", "photos"], ["connect", "Connect a program"]]) {
+      await p.keyboard.press("Control+k");
+      await p.fill("#q", q);
+      await p.waitForSelector(`.hit[aria-selected=true]:has-text('${want}')`);
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("dialog", { state: "hidden" });
+    }
+    await p.run(`{ insert: "skus", documents: [{ _id: "TEA-1", price: 4 }] }`, "shop");
+    await p.keyboard.press("Control+k");
+    await p.waitForFunction(() => D.colls.shop?.some(c => c.name === "skus"));
+    await p.fill("#q", "TEA-1");
+    await p.waitForSelector(".hit:has-text('shop.skus')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h1:has-text('shop.skus')");
+    // how a program connects: the names of this server are in the code, and a program that comes is seen
+    await p.click(".top [data-act=connect]");
+    await p.waitForSelector(".connwatch:has-text('Waiting')");
+    await p.click("dialog [role=tab]:text('Python')");
+    await p.waitForSelector("dialog .code:has-text('[\"shop\"][\"skus\"]')");
+    same((await p.textContent("dialog .connsteps li code")).trim(), `mongodb://localhost:${server.port}/shop`);
+    const program = createConnection(server.port, "127.0.0.1");
+    await p.waitForSelector(".connwatch:has-text('connect')");
+    await p.waitForSelector(".connwatch .dot.on");
+    program.destroy();
+    await p.keyboard.press("Escape");
     // the theme that was chosen stays
     const dark = () => p.evaluate(() => getComputedStyle(document.body).backgroundColor), was = await dark();
     await p.click("[data-act=theme]");
