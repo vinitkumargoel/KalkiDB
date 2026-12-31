@@ -1,0 +1,95 @@
+---
+// The permissions of an agent beside the tools that it then hears of. The rows and their choices are those of the dashboard's form.
+import { tools, type Permission } from "./tools";
+
+const change = ["No", "After approval", "Yes"], see = ["No", "Yes"];
+const rows: { id: Permission; name: string; choices: string[] }[] = [
+  { id: "insert", name: "Add documents", choices: change },
+  { id: "update", name: "Change documents", choices: change },
+  { id: "delete", name: "Delete documents", choices: change },
+  { id: "create", name: "Create collections and indexes", choices: change },
+  { id: "drop", name: "Drop collections and indexes", choices: change.slice(0, 2) },
+  { id: "perf", name: "See how the server performs", choices: see },
+  { id: "log", name: "Read the server's log", choices: see },
+];
+const first = tools.filter((tool) => tool.needs === "data").length;
+---
+
+<div class="permissions" data-permissions>
+  <form aria-label="What the agent may do">
+    <p class="start"><span>It may read <code>shop.orders</code></span> <span class="short" aria-hidden="true"><b data-count>{first}</b> of {tools.length} tools</span></p>
+    {rows.map(({ id, name, choices }) => (
+      <fieldset>
+        <legend>{name}</legend>
+        <div class="choices">
+          {choices.map((choice, i) => <label><input type="radio" name={id} value={choice} checked={i === 0} /><span>{choice}</span></label>)}
+        </div>
+      </fieldset>
+    ))}
+  </form>
+  <div class="tools">
+    <p class="count" role="status"><b data-count>{first}</b> of {tools.length} tools</p>
+    <ul>
+      {tools.map(({ name, title, needs }) => (
+        <li class:list={{ off: needs !== "data" }} data-needs={needs}><code>{name}</code><span class="title">{title}</span><span class="state">{needs === "data" ? "" : "Not offered"}</span></li>
+      ))}
+    </ul>
+  </div>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLElement>("[data-permissions]").forEach((box) => {
+    const form = box.querySelector("form")!;
+    const show = () => {
+      const chosen = Object.fromEntries([...new FormData(form)].map(([name, value]) => [name, String(value)]));
+      const changes = ["insert", "update", "delete", "create", "drop"].map((name) => chosen[name]);
+      let count = 0;
+      box.querySelectorAll<HTMLElement>("[data-needs]").forEach((tool) => {
+        const needs = tool.dataset.needs!;
+        const value = needs === "data" ? "Yes" : needs === "changes" ? (changes.some((c) => c !== "No") ? "Yes" : "No") : chosen[needs];
+        tool.classList.toggle("off", value === "No");
+        tool.querySelector(".state")!.textContent = value === "No" ? "Not offered" : value === "After approval" ? "Asks you first" : "";
+        if (value !== "No") count++;
+      });
+      box.querySelectorAll("[data-count]").forEach((place) => (place.textContent = String(count)));
+    };
+    form.addEventListener("change", show);
+    show(); // a browser may have kept the choices of the last visit
+  });
+</script>
+
+<style>
+  .permissions { display: grid; gap: 2rem clamp(2rem, 5vw, 4.5rem); align-items: start; }
+  form { min-width: 0; border-top: 1px solid var(--line); }
+  .start, fieldset { display: grid; gap: 0.5rem 1rem; align-items: center; min-height: 3.75rem; margin: 0; padding: 0.5rem 0; border: 0; border-bottom: 1px solid var(--line); }
+  .start { display: flex; justify-content: space-between; font-weight: 500; }
+  legend { float: left; padding: 0; font-weight: 500; } /* a floated legend takes part in the grid */
+  .choices { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+  label { position: relative; }
+  input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  label span { display: grid; place-items: center; min-height: 2.25rem; min-width: 2.75rem; padding: 0 0.75rem; border: 1px solid transparent; border-radius: var(--round-small); color: var(--muted); font-size: 0.9375rem; }
+  input:hover + span { color: var(--ink); }
+  input:checked + span { border-color: var(--edge); background: var(--panel); color: var(--ink); font-weight: 500; }
+  input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  .tools { min-width: 0; }
+  .count { font-size: var(--text-lead); }
+  .count b { font: 700 var(--title-2)/1 var(--display); letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
+  ul { margin: 1rem 0 0; padding: 0; list-style: none; }
+  li { display: grid; grid-template-columns: 12.5rem minmax(0, 1fr) auto; gap: 0 1rem; align-items: baseline; padding-block: 0.3125rem; font-size: 0.9375rem; line-height: 1.5; }
+  li code { font-weight: 600; }
+  .title, .state { color: var(--muted); font-size: var(--text-small); }
+  .state { color: var(--ink); font-weight: 500; }
+  .off code { color: var(--muted); font-weight: 400; text-decoration: line-through; text-decoration-color: var(--edge); }
+  .off .state { color: var(--muted); font-weight: 400; }
+
+  /* on a phone the list is far below, so the number stays in sight while one chooses */
+  @media (max-width: 59.99rem) { .start { position: sticky; top: var(--header); z-index: 1; background: var(--page); } }
+  @media (min-width: 60rem) { .short { display: none; } .permissions { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); } }
+  @media (min-width: 34rem) { fieldset { grid-template-columns: minmax(0, 1fr) auto; } }
+  @media (max-width: 34rem) {
+    li { grid-template-columns: minmax(0, 1fr) auto; }
+    .title { display: none; }
+  }
+  @media (pointer: coarse) { label span { min-height: 2.75rem; } }
+</style>
