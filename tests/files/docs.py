@@ -238,11 +238,12 @@ def versions(text, s):
     bash(gone.replace("…", new), s)
     left = s.s3.list_object_versions(Bucket="photos")
     assert new not in [v["VersionId"] for v in left["Versions"]]
-    # a mark is what a delete leaves, a key that writes may take versions away, and a bucket with versions stays
+    # a mark is what a delete leaves, only a key that manages takes versions away, and a bucket with versions stays
     mark = s.s3.delete_object(Bucket="photos", Key="cat.jpg")["VersionId"]
     refused(lambda: s.s3.get_object(Bucket="photos", Key="cat.jpg"), "NoSuchKey")
     writes = s.client(*s.new_key([{"bucket": "photos", "level": "write"}]))
-    writes.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark)
+    refused(lambda: writes.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark), "AccessDenied")
+    s.s3.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark)
     assert s.s3.get_object(Bucket="photos", Key="cat.jpg")["Body"].read() == CAT
     s.s3.delete_object(Bucket="photos", Key="cat.jpg")
     refused(lambda: s.s3.delete_bucket(Bucket="photos"), "BucketNotEmpty")

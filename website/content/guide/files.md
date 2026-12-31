@@ -24,7 +24,7 @@ Three words of S3 come up below. A **bucket** holds files, much as a top folder 
    The database listens on port 27017, the dashboard on 28017 and S3 on 31017. All of them answer only the same machine.
 
 2. Open <http://localhost:28017> on that machine. It asks you to make the first user, who may do everything.
-3. Go to **Buckets**, tab **Keys**, and press **New key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
+3. Go to **Buckets**, tab **Keys**, and press **Create key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
 4. Copy the **id** and the **secret**. The secret is shown only this once.
 
 Without a browser, make the user and the key in [the shell](shell.md):
@@ -219,7 +219,7 @@ db.adminCommand({ filesStatus: 1 })
 
 Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
 
-**Not there:** object lock, access lists, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
+**Not there:** object lock, access lists beyond `private`, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 
 A request to change something the server can't do is refused with the code `NotImplemented`, and nothing is changed. [Every S3 action by name, and the limits](s3-compatibility.md)
 

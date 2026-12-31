@@ -49,7 +49,7 @@ Open **Collections** and pick one. Filter by conditions or by text, sort, choose
 You sign in as a user of the database, and may do there what that user may do anywhere.
 
 - **Without `--auth`** nobody signs in, and only a browser on the same machine gets an answer.
-- **With `--auth` and no users yet,** the page asks for the first one. Only a browser on the same machine may answer.
+- **With `--auth` and no users yet,** the page asks for the first one, with a password of at least 12 characters. Only a browser on the same machine may answer.
 - **In a container,** name the first user with [`KALKIDB_ROOT_USERNAME`](security.md#make-the-first-user).
 
 A user is a name and a password with rights; `--auth` makes the server ask for one. A sign-in lasts 12 hours. After five wrong passwords, that address waits a minute.

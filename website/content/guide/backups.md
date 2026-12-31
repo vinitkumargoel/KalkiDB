@@ -18,7 +18,8 @@ Take `--backupTo` for anything that matters. It saves documents and stored [file
 Make a key once, then start the server with it:
 
 ```bash
-openssl rand -base64 48 > /etc/kalkidb/backup.key
+mkdir -p /etc/kalkidb
+(umask 077; openssl rand -base64 48 > /etc/kalkidb/backup.key)     # only you can read it
 kalkidb --dbpath /data --replSet rs0 --backupTo /mnt/backup/shop --backupKey /etc/kalkidb/backup.key
 ```
 
@@ -27,6 +28,7 @@ Then start the set once, [with the name](transactions.md#turn-them-on) by which 
 - `/mnt/backup/shop` is an empty directory that exists already, on another disk or, better, another machine.
 - `--backupKey` encrypts everything. **Keep a copy of the key file elsewhere: without it nobody can read the backup, you included.**
 - `--replSet` makes the server a [replica set](replica-sets.md), which may have just this one member. It keeps the log of changes that point in time restore needs. Without it, only the daily full backups are made.
+- With the service of the [Linux installer or package](install.md#linux-installer), the options go into `/etc/kalkidb/kalkidb.conf`, and the user `kalkidb` has to own the key file and the backup's directory: `sudo chown kalkidb /etc/kalkidb/backup.key /mnt/backup/shop`.
 - Keep the options you already use, such as `--auth` and `--s3`. With `--auth`, a replica set needs `--keyFile` too.
 
 | Option | |
@@ -41,6 +43,9 @@ Then start the set once, [with the name](transactions.md#turn-them-on) by which 
 export AWS_REGION=eu-central-1 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
 kalkidb --dbpath /data --replSet rs0 --backupTo s3://my-bucket/shop --backupKey /etc/kalkidb/backup.key
 ```
+
+> [!NOTE]
+> This was tried with versitygw, another server that speaks S3, and not yet with Amazon S3 itself. [Check the backup](#is-it-working) and [try a restore](#test-a-restore-before-you-need-it) before you rely on it.
 
 The bucket must exist. On EC2, ECS and EKS (with Pod Identity) the role of the machine is used when there are no keys, so there is no secret to lose. `AWS_SESSION_TOKEN` works for temporary keys. For another service that speaks S3, set `AWS_ENDPOINT_URL_S3`. The server doesn't read `~/.aws`, EKS service account tokens (IRSA) or proxy settings.
 

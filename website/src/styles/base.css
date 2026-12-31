@@ -55,6 +55,9 @@ a:hover { text-decoration-color: currentColor; }
 /* read aloud, not shown */
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
+/* what lies over the page keeps it from moving under a finger. With a mouse the scroll bar would go and the page would jump. */
+@media (hover: none) { html:has(dialog[open], [popover]:popover-open) { overflow: hidden; } }
+
 /* A page is a stack of bands (ui/Band.astro), like the layers of the database in the logo. */
 .band { position: relative; padding-block: var(--section); }
 .band.lid { z-index: 1; }
@@ -70,4 +73,26 @@ a:hover { text-decoration-color: currentColor; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+/* Colours of the reader's own (Windows' contrast themes) take away grounds and shadows, so what is chosen gets a line */
+@media (forced-colors: active) {
+  [aria-selected="true"], [aria-pressed="true"], [aria-current], input:checked + span { outline: 2px solid Highlight !important; outline-offset: -2px !important; }
+  .n-key, .n-units, .n-fill, .n-spot, .n-span, .n-cells i { forced-color-adjust: none; }
+}
+
+/* What does nothing without JavaScript isn't offered */
+@media (scripting: none) {
+  [data-search], #theme { display: none !important; }
+}
+
+/* On paper: what one reads, without what one presses. Dark parts keep their ground, or their light text would be lost. */
+@media print {
+  :root, :root[data-theme] { color-scheme: light; }
+  body > header, body > footer, .skip, .band.closing, .n-jump, .n-bar, [data-copy] { display: none !important; }
+  [data-tone], .code-frame, .tabs { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .code-frame, tr { break-inside: avoid; }
+  .code-frame pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .code-frame pre code { width: auto; }
+  h1, h2, h3 { break-after: avoid; }
 }
