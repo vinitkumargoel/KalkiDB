@@ -82,8 +82,8 @@ const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets"
 const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };
 const s3Place = a => a.bucket == null ? "All buckets" : a.bucket;
 const s3KeyOpen = k => !k.stopped && !k.renew && !(k.expires && k.expires <= Date.now());
-const s3KeyState = k => k.renew ? state("warn", "Needs a new secret") : k.stopped ? state("warn", "Stopped") : !s3KeyOpen(k) ? state("warn", "Expired") : ME.s3Port ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
-const s3Off = () => ME.s3Port ? "" : alert("<b>No program can connect yet.</b> Restart the server with one more option. Programs on this machine then connect to the port that it names. This page works without it.", "warn") + copy(`--s3 ${ME.port + 4000}`);
+const s3KeyState = k => k.renew ? state("warn", "Needs a new secret") : k.stopped ? state("warn", "Stopped") : !s3KeyOpen(k) ? state("warn", "Expired") : ME.s3Port || ME.sftpPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
+const s3Off = () => ME.s3Port || ME.sftpPort ? "" : alert("<b>No program can connect yet.</b> Restart the server with one more option. Programs on this machine then connect to the port that it names. This page works without it.", "warn") + copy(`--s3 ${ME.port + 4000}`);
 const s3NoAuth = () => alert("<b>This server doesn't ask for a sign-in,</b> so it can't take keys, and programs can't store files. Start it with --auth and --s3.", "warn") + copy(`kalkidb --auth --s3 ${ME.port + 4000} …`);
 function s3KeysPage() {
   if (!ME.auth) return s3NoAuth();

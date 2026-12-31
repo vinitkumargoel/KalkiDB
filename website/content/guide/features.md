@@ -18,6 +18,7 @@ These have no counterpart in a MongoDB server.
 | AI agents, with approvals and hidden fields | `--mcp` | [AI agents](ai-agents.md) |
 | HTTP API with a key for each program | `--http` | [HTTP API](http-api.md) |
 | File storage with S3's protocol | `--s3` | [Files](files.md) |
+| The same files over SFTP | `--sftp` | [SFTP](files.md#use-sftp-filezilla-and-scp) |
 | Versions, rules, tags, websites and events for files | settings of a bucket | [Bucket settings](file-buckets.md) |
 | Backup of every change, to a disk or to S3, encrypted | `--backupTo` | [Backups](backups.md) |
 | Going back to any moment | `kalkidb restore --before` | [Undo a mistake](backups.md#undo-a-mistake) |

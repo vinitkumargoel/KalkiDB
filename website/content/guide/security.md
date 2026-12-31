@@ -89,6 +89,7 @@ kalkidb --auth --bind_ip 0.0.0.0
 | --- | --- | --- |
 | 27017 | the database | your applications |
 | 31017 | file storage, if you give `--s3 0.0.0.0:31017` | your applications, or whoever downloads files |
+| 33017 | the same files over SFTP, if you give `--sftp 0.0.0.0:33017` | your applications, or whoever sends files |
 | 30017 | the HTTP API, if you give `--http 0.0.0.0:30017` | your applications |
 | 29017 | AI agents, if you give `--mcp 0.0.0.0:29017` | the machines that run your agents |
 | 28017 | the dashboard | nobody. Use a tunnel: `ssh -L 28017:localhost:28017 <server>` |

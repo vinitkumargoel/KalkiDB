@@ -106,6 +106,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Let AI agents use the data, with approval for changes, and look at slow queries | `--mcp 29017`, together with `--auth`, then [make a key](docs/mcp.md) in the dashboard |
 | Let Cloudflare Workers and other programs use the data over HTTP | `--http 30017`, together with `--auth`, then [make a key](docs/http.md) in the dashboard |
 | Store files too, with the programs and libraries for Amazon's S3 | `--s3 31017`, together with `--auth`, then [make a key](docs/files.md) in the dashboard |
+| Let FileZilla, `scp` and others use the same files over SFTP | `--sftp 33017`, together with `--auth`, then [connect with a key](docs/sftp.md) |
 | Let Prometheus and load balancers watch the server | `--metrics 32017`, then [tell Prometheus](docs/metrics.md) |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `kalkidb shell` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
@@ -202,6 +203,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [On Windows](docs/windows.md): how to build it, what is different, and what nobody has tried yet
 - [On macOS](docs/macos.md): how to build it, what is different, and what nobody has tried yet
 - [Alerts](docs/alerts.md): being told by email, Slack or webhook when the disk fills up, a backup fails or a member goes down
+- [Files over SFTP](docs/sftp.md): FileZilla, `scp` and others on the same buckets
 - [Metrics for Prometheus](docs/metrics.md), and a health check for load balancers
 - [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock

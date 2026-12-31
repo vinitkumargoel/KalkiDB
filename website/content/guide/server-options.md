@@ -44,10 +44,11 @@ These are the options of the server itself. Options go behind the program's name
 | `--s3 <address:port>` | [file storage](files.md), by convention on port 31017 |
 | `--s3Proxy <addresses>` | web servers in front of it that are believed |
 | `--s3Domain <names>` | domains below which each bucket has a name of its own |
+| `--sftp <address:port>` | the same files [over SFTP](files.md#use-sftp-filezilla-and-scp), by convention on port 33017 |
 | `--metrics <address:port>` | numbers for [Prometheus](monitoring.md#prometheus-and-health-checks) and a health check, by convention on port 32017 |
 | `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files) |
 
-A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).
+A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http`, `--s3` and `--sftp` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).
 
 ## Log
 
@@ -117,7 +118,7 @@ TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setPar
 
 | If you give | Then |
 | --- | --- |
-| `--mcp`, `--http` or `--s3` | `--auth` is needed, and no sharded cluster |
+| `--mcp`, `--http`, `--s3` or `--sftp` | `--auth` is needed, and no sharded cluster |
 | `--bind_ip` with other machines' addresses | `--auth`, `--noAuth` or TLS with client certificates is needed |
 | `--auth` and `--replSet` | `--keyFile` is needed |
 | `--shardsvr` or `--configsvr` | `--replSet` is needed. Only one of them or `--configdb` |
