@@ -173,8 +173,13 @@ KalkiDB is chosen for its small footprint, and its dashboard has to match.
 
 The public site in `website/` has the same logo, colours, fonts and words. A page is read there, not operated, so these differ:
 
-- **Sizes** are larger and grow with the window: 40 to 76 px for the title of a page, 28 to 44 for a section, 17 for text and 14 for the smallest. They are in `website/src/styles/tokens.css`.
-- **Sections are not cards.** Space and a `line` keep them apart. A card holds only what is a thing of its own, such as code or a picture.
+- **A page is a stack of layers,** like the database under Kalki: bands over the full width, each on its own ground. The opening lies on `steel` and its lower edge is round, as the lid of the drum is. The bands after it change between `page` and `canvas`, with at most one more on `steel`. The last is the call to try it, on red, over a footer on `steel` with the logo's light cut between them.
+- **Red as a ground** is for that last band alone, `#c91d37` with white on it. No logo stands on it.
+- **`steel`** is `#101317`, and `#161a1f` on the dark theme's page. What lies on it takes the colours of the dark theme.
+- **Titles** are in **Archivo**, wide (112%) and 700 to 750, which has the weight of the figure in the logo. Everything else stays in Geist. The page is plain white, `#ffffff`, in the light theme.
+- **Sizes** are larger and grow with the window: 38 to 72 px for the title of a page, 28 to 46 for a section, 17 for text and 14 for the smallest. They are in `website/src/styles/tokens.css`.
+- **Code** is on `steel` in both themes. The line that matters is marked and the others step back.
+- **Sections are not cards.** Their ground and space keep them apart. A card holds only what is a thing of its own, such as code or a picture.
 - **Motion** may take up to a second and a half where it shows something: a number that grows, a line of code that changes. It runs once, never moves what is being read, and the result is there without it.
 - **Kalki stands still.** The symbol is large on the homepage, whole and unanimated.
 - **Links** in text are underlined, not red. Red marks the page and the tab one is on.

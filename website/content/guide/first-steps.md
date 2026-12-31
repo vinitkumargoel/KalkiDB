@@ -1,14 +1,34 @@
 ---
 title: First steps
-description: "A five-minute tutorial: start the KalkiDB server, insert documents, find, update and delete them, add an index and open the dashboard."
+description: "A five-minute tutorial: start KalkiDB, insert documents, find, update and delete them, group them, add an index and open the dashboard."
 seo: "First steps: your first database | KalkiDB"
-group: Start here
-order: 3
 ---
 
-This takes about five minutes. You need the program, from [any of the ways to install it](install.md).
+This takes about five minutes. You start a server, store a few orders, ask questions about them and look at them in a browser.
 
 Two words first. A **document** is one record, written like a JSON object. A **collection** is a group of documents, what an SQL database calls a table. Documents in one collection need not have the same fields.
+
+## Before you start
+
+KalkiDB is one program, `kalkidb`, and this page needs nothing else. Take the line that fits you:
+
+| You have | Do this |
+| --- | --- |
+| nothing yet | [get the program](install.md), then start at step 1 |
+| Docker | run the two commands below, then go on with step 3 |
+| the Linux service from the installer or a package | it runs already: go on with step 2 |
+
+With Docker:
+
+```bash
+docker run -d --name kalkidb -v kalkidb-data:/data \
+  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \
+  -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD=change-me \
+  ghcr.io/vinitkumargoel/kalkidb:latest --dashboard 0.0.0.0:28017
+docker exec -it kalkidb kalkidb shell shop -u admin
+```
+
+The shell asks for the password, here `change-me`.
 
 ## 1. Start the database server
 
@@ -17,8 +37,6 @@ kalkidb --dbpath ./data
 ```
 
 It makes the directory `data` and listens on `localhost:27017`. Only programs on this machine can connect, and nobody has to sign in. Leave this terminal open: Ctrl+C stops the server.
-
-The installer's service runs already, so skip this step. With [Docker](install.md#run-it-with-docker), skip this step too: open the [shell in the container](install.md#run-it-with-docker), type `use shop` and go on with step 3.
 
 ## 2. Open the shell
 
@@ -89,9 +107,11 @@ An [index](indexes.md) lets a query go straight to what it asks for. The answer 
 
 ## 8. Look at it in the browser
 
-Open <http://localhost:28017> on the same machine. Under **Collections** you can browse and edit the orders, see which fields they have, and build indexes.
+Open <http://localhost:28017> on the same machine. Under **Collections** you can browse and edit the orders, see which fields they have, and build indexes. With Docker, sign in as `admin`. [More about the dashboard](dashboard.md)
 
 ## Where to go next
+
+- [Connect an AI agent](ai-agents.md) to the same database
 
 - [Connect your application](connect.md), in Node.js, Python or another language
 - [Store files over S3's protocol](files.md) on the same server

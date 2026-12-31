@@ -1,130 +1,34 @@
 ---
-// What AI agents can do with the server over MCP, and what stops them.
-import GuideLink from "./GuideLink.astro";
+// AI agents over MCP, in short. The page /ai-agents has the rest.
+import Exchange from "../agents/Exchange.astro";
+import Code from "../ui/Code.astro";
 
 const facts = [
-  { name: "Served by the database itself", text: "The server speaks MCP, the Model Context Protocol. There is nothing else to install or keep running." },
-  { name: "Reads only, until you allow more", text: "You choose its collections. For adding, changing, deleting and creating, each can be no, after approval or yes. Dropping always needs approval." },
-  { name: "Hidden fields stay out", text: "They are removed from each document before the agent's query sees it, so it can't search or sort by them. Check what your views show." },
-  { name: "Every change is recorded", text: "Who asked, who approved, and each changed document before and after. Kept for a year unless you say otherwise." },
+  { name: "Nothing else to install", text: "The database is the MCP server. It works with Claude Code, Codex, Gemini CLI and other agents that send a key." },
+  { name: "Reads only, at first", text: "You choose the collections, hide fields, and decide for each kind of change: no, after approval or yes." },
+  { name: "Every change is recorded", text: "Who asked, who approved, and each document before and after." },
 ];
 ---
 
 <section class="wrap agents" aria-labelledby="agents">
   <div class="about">
-    <h2 id="agents">AI agents connect over MCP, and you decide what they may do</h2>
-    <p class="lead">Ask Claude Code, Codex or Cursor about your data or a slow query. Then approve or refuse what they want to change.</p>
+    <h2 id="agents">AI agents work with the database itself, and you stay in charge</h2>
+    <p class="lead">KalkiDB speaks MCP, the protocol that AI agents use for outside tools. Ask yours about your data, and approve what it wants to change.</p>
     <dl>
-      {facts.map(({ name, text }) => (
-        <div>
-          <dt>{name}</dt>
-          <dd class="muted">{text}</dd>
-        </div>
-      ))}
+      {facts.map(({ name, text }) => <div><dt>{name}</dt><dd>{text}</dd></div>)}
     </dl>
+    <Code label="Let agents in" code="kalkidb --auth --mcp 29017" />
+    <a class="more-link" href="/ai-agents">AI agents over MCP: what they can do</a>
   </div>
-
-  <figure>
-    <figcaption class="muted">An example exchange. The tools and the approval are real; the data is made up.</figcaption>
-    <ol>
-      <li>
-        <span class="by">You</span>
-        <p class="said">Why is the search for orders slow?</p>
-      </li>
-      <li>
-        <span class="by">Agent</span>
-        <div>
-          <p><code>slow_queries</code> <span class="muted">The search on <code>shop.orders</code> reads the whole collection.</span></p>
-          <p><code>suggest_indexes</code> <span class="muted">An index is missing: <code>{"{ status: 1, createdAt: -1 }"}</code></span></p>
-        </div>
-      </li>
-      <li>
-        <span class="by">Agent</span>
-        <p><code>create_index</code> <span class="muted">Nothing has been changed yet: a person has to approve this in the dashboard, on the page Agents.</span></p>
-      </li>
-      <li class="you">
-        <span class="by">You</span>
-        <div class="ask">
-          <p>The agent wants to create an index in <code>shop.orders</code></p>
-          <p class="choice"><span class="yes">Approve</span><span>Refuse</span></p>
-        </div>
-      </li>
-      <li>
-        <span class="by">Agent</span>
-        <p><code>check_approval</code> <span class="muted">Approved. Done: create index.</span></p>
-      </li>
-    </ol>
-  </figure>
-
-  <div class="connect">
-    <p>Start with <code>kalkidb --auth --mcp 29017</code>, make a key on the dashboard's page Agents, then for Claude Code:</p>
-    <pre tabindex="0" aria-label="Command that adds KalkiDB to Claude Code"><code>claude mcp add --transport http kalkidb \
-  http://localhost:29017/mcp \
-  --header "Authorization: Bearer kalki_..."</code></pre>
-    <p class="small muted">Works with Claude Code, Codex, Cursor and others that take a key. Programs that can only sign in with OAuth, such as ChatGPT and the connectors of claude.ai, can't connect yet.</p>
-    <p class="more"><GuideLink page="ai-agents">Connect an AI agent to your database</GuideLink></p>
-  </div>
+  <Exchange story="index" />
 </section>
 
 <style>
-  .agents { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); grid-template-areas: "about talk" "about connect"; grid-template-rows: auto 1fr; gap: 1.75rem clamp(2rem, 5vw, 4rem); align-items: start; }
-  .about { grid-area: about; display: grid; gap: 1.25rem; }
-  dl { margin: 0.5rem 0 0; border-top: 1px solid var(--line); }
-  dl > div { padding-block: 0.75rem; border-bottom: 1px solid var(--line); }
+  .agents { display: grid; gap: 2.5rem clamp(2rem, 5vw, 4.5rem); align-items: center; }
+  .about { display: grid; gap: 1.25rem; min-width: 0; }
+  dl { display: grid; gap: 1rem; margin-block: 0.5rem; }
   dt { font-weight: 600; }
-  dd { margin: 0; font-size: var(--text-small); line-height: 1.5; }
-
-  figure { grid-area: talk; margin: 0; display: grid; gap: 0.75rem; min-width: 0; }
-  figcaption { font-size: var(--text-small); }
-  ol { margin: 0; padding: 0.5rem 1.25rem; list-style: none; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); }
-  li { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 0.75rem; align-items: baseline; padding-block: 0.75rem; font-size: 0.9375rem; }
-  li + li { border-top: 1px solid var(--line); }
-  li > div { display: grid; gap: 0.5rem; min-width: 0; }
-  .by { font-size: var(--text-small); color: var(--muted); }
-  .said { font-size: var(--text); font-weight: 500; }
-  li p > code:first-child { display: block; font-weight: 600; }
-  .ask { padding: 0.875rem 1rem; border: 1px solid var(--edge); border-radius: var(--round-small); }
-  .ask p > code:first-child { display: inline; font-weight: 400; }
-  .choice { display: flex; gap: 0.5rem; }
-  .choice span { padding: 0.25rem 0.875rem; border: 1px solid var(--edge); border-radius: var(--round-small); font-size: var(--text-small); font-weight: 500; }
-  .choice .yes { background: var(--ink); border-color: var(--ink); color: var(--page); }
-
-  .connect { grid-area: connect; display: grid; gap: 0.75rem; min-width: 0; }
-  pre { margin: 0; padding: 0.875rem 1rem; overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: var(--round-small); font-size: 0.8125rem; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-  pre code { font-size: inherit; }
-  .small { font-size: var(--text-small); }
-  .more a { display: inline-block; padding-block: 0.25rem; font-weight: 500; }
-
-  /* The exchange plays once as it comes into view: the script hides the steps only while they are still below the window. */
-  ol:global(.wait) li { opacity: 0; }
-  ol:global(.play) li { animation: step 0.4s ease-out backwards; }
-  ol:global(.play) li:nth-child(2) { animation-delay: 0.27s; }
-  ol:global(.play) li:nth-child(3) { animation-delay: 0.54s; }
-  ol:global(.play) li:nth-child(4) { animation-delay: 0.81s; }
-  ol:global(.play) li:nth-child(5) { animation-delay: 1.08s; }
-  @keyframes step { from { opacity: 0; transform: translateY(0.375rem); } }
-
-  @media (max-width: 62rem) {
-    .agents { grid-template-columns: minmax(0, 1fr); grid-template-areas: "about" "talk" "connect"; grid-template-rows: none; }
-  }
-  @media (max-width: 40rem) {
-    ol { padding-inline: 1rem; }
-    li { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
-  }
-  @media (pointer: coarse) {
-    .more a { padding-block: 0.625rem; }
-  }
+  dd { color: var(--muted); max-width: var(--measure); }
+  .more-link { justify-self: start; }
+  @media (min-width: 60rem) { .agents { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); } }
 </style>
-
-<script>
-  const talk = document.querySelector(".agents ol");
-  if (talk && !matchMedia("(prefers-reduced-motion: reduce)").matches && talk.getBoundingClientRect().top > innerHeight) {
-    talk.classList.add("wait");
-    const seen = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      talk.classList.replace("wait", "play");
-      seen.disconnect();
-    }, { threshold: 0.15 });
-    seen.observe(talk);
-  }
-</script>

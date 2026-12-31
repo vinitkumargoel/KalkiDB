@@ -2,11 +2,18 @@
 title: Faster Node.js and Mongoose
 seo: "Faster Node.js and Mongoose clients | KalkiDB"
 description: "Two Node.js packages with the methods of MongoDB's driver and Mongoose, for when the driver, not the database, is the bottleneck."
-group: Tools
-order: 23
 ---
 
 One Node.js process is busy with MongoDB's driver long before the database is. These packages send many commands in one write, and so get about ten times as many single reads and writes done under load as MongoDB's driver does with MongoDB (one Node.js process with 64 requests at a time, on one test machine). You don't need them to use KalkiDB: MongoDB's own driver works.
+
+| One Node.js process, 64 requests at a time, per second | MongoDB with its driver | KalkiDB with `@kalkidb/client` |
+| --- | ---: | ---: |
+| Read by id | 15,600 | 186,000 |
+| Insert | 21,900 | 228,000 |
+| Update | 22,600 | 223,000 |
+| Query for 20 documents | 5,300 | 21,800 |
+
+With MongoDB's driver on both, KalkiDB is only a little faster, because the driver is the limit.
 
 ## Which package to use
 
@@ -44,6 +51,8 @@ It gains the more, the more requests your program handles at a time. With one at
 
 What it lacks: `mongodb+srv://`, X.509 sign-in, GridFS, reading from secondaries, client-side encryption and compression.
 
+It takes the same options as MongoDB's driver, such as `tls`, `replicaSet`, `directConnection`, `retryWrites`, `writeConcern` and `maxPoolSize`. An option that it doesn't know is an error, not ignored. Errors carry MongoDB's codes: 11000 for a value that is there already. A change stream goes on after the last change by itself.
+
 ## Speed up Mongoose
 
 Load it once, where your program starts. Models, schemas and hooks stay as they are:
@@ -59,6 +68,8 @@ node --import @kalkidb/mongoose server.js
 ```
 
 `find`, `findOne`, `save`, `create`, `updateOne`, `deleteOne`, `countDocuments`, `aggregate` and their kind become fast. Sessions, transactions, cursors, change streams and `bulkWrite` go through MongoDB's driver as before.
+
+It works with Mongoose 8 and 9. Use 9: Mongoose 8 brings a version of the `mongodb` driver with a serious fault that is not fixed for it. Tools that watch MongoDB's driver, such as OpenTelemetry's `mongodb` instrumentation, don't see the fast operations, unless you set `monitorCommands: true`, which puts everything back on the driver.
 
 See whether it is on:
 

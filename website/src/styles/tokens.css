@@ -3,8 +3,8 @@
   color-scheme: light dark;
 
   --canvas: light-dark(#f3f4f6, #08090b);
-  --page: light-dark(#fbfbfc, #0d0f12);
-  --card: light-dark(#ffffff, #13161a);
+  --page: light-dark(#ffffff, #0c0e11);
+  --card: light-dark(#ffffff, #161a1f);
   --panel: light-dark(#f2f3f5, #1c2025);
   --line: light-dark(#e5e7eb, #23282f);
   --edge: light-dark(#d0d4db, #39404a);
@@ -12,6 +12,10 @@
   --muted: light-dark(#59616d, #9ba4b1);
   --accent: light-dark(#d01f3a, #ff5166);
   --mark: light-dark(#16191d, #ffffff); /* the body of the logo, nothing else */
+
+  /* the dark ground of the header, the footer and bands with data-tone="steel": the same steel as the tile of the icon */
+  --steel: light-dark(#101317, #161a1f);
+  --ground: light-dark(#ffffff, #0c0e11); /* --page of the whole site, whatever band asks */
 
   --ok: light-dark(#0f7043, #45c98c);
   --warn: light-dark(#8a5300, #f2b544);
@@ -25,6 +29,7 @@
   --series-5: light-dark(#d6469b, #dd55a4);
 
   --sans: "Geist Variable", system-ui, sans-serif;
+  --display: "Archivo KalkiDB", "Geist Variable", system-ui, sans-serif; /* titles only */
   --mono: "Geist Mono Variable", ui-monospace, Menlo, Consolas, monospace;
 
   /* The website's sizes. A page of text is read, not operated, so they are larger than the dashboard's. */
@@ -32,13 +37,14 @@
   --text: 1.0625rem;
   --text-lead: clamp(1.125rem, 1rem + 0.5vw, 1.3125rem);
   --title-3: 1.1875rem;
-  --title-2: clamp(1.75rem, 1.3rem + 1.9vw, 2.75rem);
-  --title-1: clamp(2.5rem, 1.5rem + 4.4vw, 4.75rem);
+  --title-2: clamp(1.75rem, 1.25rem + 2vw, 2.875rem);
+  --title-1: clamp(2.375rem, 1.45rem + 3.9vw, 4.5rem);
 
   --wide: 75rem; /* the page */
   --measure: 40rem; /* a paragraph */
   --gutter: clamp(1rem, 4vw, 2.5rem);
-  --section: clamp(4.5rem, 10vw, 8.5rem); /* between the sections of a page */
+  --section: clamp(3.5rem, 7.5vw, 6.5rem); /* above and under what stands in a band */
+  --lid: clamp(1.25rem, 3.6vw, 3.5rem); /* how far the round edge of a band hangs into the next one */
   --header: 4rem;
 
   --round: 12px;
@@ -46,3 +52,14 @@
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
+
+/* Resolved once, on the root: inside a dark band the others turn dark and these stay what they are. */
+@property --steel { syntax: "<color>"; inherits: true; initial-value: #101317; }
+@property --ground { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
+
+/* A part of the page on another ground. All names above follow, so what stands in it needs no colours of its own. */
+[data-tone] { background: var(--page); color: var(--ink); }
+[data-tone="canvas"] { --page: var(--canvas); }
+[data-tone="steel"] { color-scheme: dark; --page: var(--steel); --card: #1c2127; --panel: #252b32; --line: #2b323b; --edge: #48515d; }
+/* Red, for the last call of a page and nothing else. No logo on it, and no small grey text. */
+[data-tone="red"] { color-scheme: dark; --page: #c91d37; --ink: #ffffff; --muted: #fff0f2; --accent: #ffffff; --card: #b3162e; --panel: #b3162e; --line: #e0566a; --edge: #f0a3ae; }

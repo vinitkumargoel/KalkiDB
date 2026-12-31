@@ -2,6 +2,7 @@
 // The first three steps: start everything, make a user, make keys. The guide has the walk that follows.
 // The start command was run against the server. With `published` on, the ways to get the program come first.
 import { image, published, repository } from "../site";
+import Code from "../ui/Code.astro";
 import GuideLink from "./GuideLink.astro";
 
 const run = published ? "./kalkidb" : "kalkidb";
@@ -38,6 +39,14 @@ const steps = [
   },
 ];
 
+const ports = [
+  { number: 27017, name: "Database, MongoDB's protocol", on: "always on" },
+  { number: 28017, name: "Dashboard, in a browser", on: "always on" },
+  { number: 29017, name: "AI agents, MCP", on: "with --auth --mcp 29017" },
+  { number: 30017, name: "Serverless functions, HTTP", on: "with --auth --http 30017" },
+  { number: 31017, name: "Files, S3's protocol", on: "with --auth --s3 31017" },
+];
+
 const next = [
   ["files", "Store a first file over S3"],
   ["ai-agents", "Let an AI agent in over MCP"],
@@ -55,25 +64,22 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
       <header>
         <h2 id="start">Try it with your own data</h2>
         <p class="lead">{published ? "Get the program, then three steps." : "The downloads aren't public yet. This is all it takes once you have the program."}</p>
-        <dl>
-          <div><dt>Database, MongoDB's protocol</dt><dd>localhost:27017</dd></div>
-          <div><dt>Files, S3's protocol</dt><dd>localhost:31017</dd></div>
-          <div><dt>AI agents, MCP</dt><dd>localhost:29017</dd></div>
-          <div><dt>Serverless functions, HTTP</dt><dd>localhost:30017</dd></div>
-          <div><dt>Dashboard, in a browser</dt><dd>localhost:28017</dd></div>
-        </dl>
       </header>
-      <div>
+      <aside aria-labelledby="ports">
+        <h3 id="ports">What listens where</h3>
+        <dl>
+          {ports.map((port) => <div><dt>{port.name}<span>{port.on}</span></dt><dd>{port.number}</dd></div>)}
+        </dl>
+        <p class="only">All of them answer only this machine until you say otherwise. No server wanted? <GuideLink page="embedded">Use it as a library</GuideLink> in Python, Node.js, Rust or C.</p>
+      </aside>
+      <div class="walk">
         <ol>
           {steps.map((step) => (
             <li class:list={[{ plain: "unnumbered" in step }]}>
               <h3>{step.title}</h3>
               {step.text && <p>{words(step.text).map((w) => w.code ? <code>{w.part}</code> : w.part)}</p>}
               {step.blocks?.map((block) => (
-                <figure>
-                  <figcaption><span>{block.label}</span><button type="button" class="copy" aria-label={`Copy: ${step.title}, ${block.label}`} hidden>Copy</button></figcaption>
-                  <pre tabindex="0"><code>{block.code}</code></pre>
-                </figure>
+                <div class="code"><Code label={block.label} code={block.code} /></div>
               ))}
               {step.keys && (
                 <ul class="keys">
@@ -88,51 +94,18 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
         </ul>
       </div>
     </div>
-
-    <div class="end">
-      <h3>AI-first, <span>MongoDB-compatible,</span> <span>S3-compatible</span></h3>
-      <p>One server written in Rust, with MCP for AI agents and HTTP for serverless functions built in. It is in beta: try it beside what you use now.</p>
-      <p class="links">
-        <a class="button main" href="/guide">Read the guide</a>
-        <a href="/numbers">See the numbers</a>
-      </p>
-    </div>
   </div>
-  <p class="spoken" role="status"></p>
 </section>
 
-<script>
-  const status = document.querySelector<HTMLElement>('section[aria-labelledby="start"] [role="status"]')!;
-  document.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="start"] .copy').forEach((button) => {
-    let back = 0;
-    button.hidden = false; // without JavaScript there is nothing to press
-    button.addEventListener("click", async () => {
-      const code = button.closest("figure")!.querySelector("code")!;
-      let said = "Copied";
-      try {
-        await navigator.clipboard.writeText(code.textContent!);
-      } catch {
-        // without the right to the clipboard, the text is at least selected
-        getSelection()?.selectAllChildren(code);
-        said = "Selected";
-      }
-      button.textContent = status.textContent = said;
-      clearTimeout(back);
-      back = window.setTimeout(() => {
-        button.textContent = "Copy";
-        status.textContent = "";
-      }, 2000);
-    });
-  });
-</script>
-
 <style>
-  section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
-  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); grid-template-rows: auto 1fr; gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
   header { display: grid; gap: 1.25rem; }
-  dl { margin-top: 0.75rem; border-bottom: 1px solid var(--line); }
+  .walk { grid-column: 2; grid-row: 1 / span 2; min-width: 0; }
+  aside h3 { font-size: 1rem; }
+  dl { margin: 0.75rem 0 0; border-bottom: 1px solid var(--line); }
   dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.75rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
-  dt { color: var(--muted); }
+  dt span { display: block; color: var(--muted); }
+  .only { margin-top: 1rem; color: var(--muted); font-size: var(--text-small); }
   dd { font-family: var(--mono); }
 
   /* the numbers stand on one line that runs through the steps */
@@ -146,14 +119,7 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
   ol > li.plain { counter-increment: none; }
   ol > li.plain::before, ol > li.plain::after { content: none; }
 
-  figure { margin: 0.75rem 0 0; border: 1px solid var(--line); border-radius: var(--round); background: var(--panel); overflow: hidden; }
-  figcaption { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.75rem; padding-left: 1rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
-  .copy { flex: none; min-width: 5.5rem; min-height: 2.75rem; padding: 0 1rem; border: 0; background: none; color: var(--ink); font: 500 0.8125rem var(--sans); cursor: pointer; }
-  .copy:hover { text-decoration: underline; text-underline-offset: 0.2em; }
-  .copy:focus-visible { outline-offset: -3px; }
-  pre { padding: 0.875rem 1rem; font-size: 0.84375rem; line-height: 1.7; overflow-x: auto; }
-  pre code { font-size: inherit; }
-  pre:focus-visible { outline-offset: -3px; }
+  .code { margin-top: 0.75rem; }
 
   .keys { margin: 0.75rem 0 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
   .keys li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.625rem; border-top: 1px solid var(--line); }
@@ -162,16 +128,11 @@ const words = (text: string) => text.split("`").map((part, i) => ({ part, code: 
   .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
   .next li :global(a) { display: block; padding-block: 0.75rem; border-top: 1px solid var(--line); font-weight: 500; }
 
-  .end { display: grid; justify-items: center; gap: 0.875rem; margin-top: var(--section); padding-top: var(--section); border-top: 1px solid var(--line); text-align: center; }
-  .end h3 { font-size: var(--title-2); line-height: 1.12; letter-spacing: -0.025em; max-width: 48rem; }
-  .end h3 span { white-space: nowrap; }
-  .end p { max-width: var(--measure); color: var(--muted); }
-  .end .links { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem 1.75rem; margin-top: 1.25rem; color: var(--ink); }
-  .links :global(a:not(.button)) { display: inline-block; padding-block: 0.625rem; }
 
-  .spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   @media (max-width: 56rem) {
     .grid { grid-template-columns: minmax(0, 1fr); }
+    .walk { grid-column: 1; grid-row: auto; }
+    aside { order: 1; }
     ol > li { padding-left: 2.5rem; }
     ol > li::before { width: 1.75rem; height: 1.75rem; }
     ol > li:not(:last-child)::after { left: 0.875rem; }

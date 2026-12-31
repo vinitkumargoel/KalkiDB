@@ -2,8 +2,6 @@
 title: Replica sets
 description: "Set up a replica set of three servers, so documents and S3 files are on several machines and another takes over in a failure."
 seo: "Set up a replica set with failover | KalkiDB"
-group: Run it
-order: 43
 ---
 
 A replica set is several servers, called members, that hold the same data: documents and stored files. One member is the primary and takes the writes. The others (secondaries) copy it, and elect a new primary when it is gone. A set goes on as long as more than half of its members do, so take three on three machines. Two are no safer than one for writes.
@@ -72,10 +70,15 @@ rs.stepDown()                                  // the primary hands over
 
 A member's `priority` says how much it wants to be primary; 0 means never. With `secondaryDelaySecs`, a member of priority 0 stays behind on purpose, and still has what the others dropped a moment ago.
 
+A member that was away is caught up from the log of changes, which keeps `--oplogSize` megabytes (990 by default), and up to 8 GB more for a member that is away, while the disks have room. One that was away longer, or whose files are damaged, copies everything again by itself. `--setParameter resyncAutomatically=false` turns that off.
+
+`settings.electionTimeoutMillis` in `rs.conf()` changes how long the others wait for a silent machine (10 seconds).
+
 ## Read and write safely
 
 - **`w: "majority"`** is the default. What it confirms survives the loss of any one of three servers.
-- **`w: 1`** is faster, but a failover can undo such a write.
+- **`w: 1`** is faster, but a failover can undo such a write. Undone writes are saved under `rollback/` in the data directory.
+- **`j: true`** waits for the disk, for writes that must survive a power cut.
 - **Reading from secondaries** (`readPreference=secondaryPreferred`) may give data that is a little old.
 
 ## Replicate stored files (S3)
@@ -93,6 +96,10 @@ Start **every** member with `--s3`, for example `--s3 0.0.0.0:31017`. An upload 
 - Watch `rs.status()`, or **Replication** in the dashboard. The server sends no alerts itself.
 - Try it: stop the primary at a quiet hour, before a failure does.
 - Make [backups](backups.md) as well. A replica set copies mistakes, too.
+
+## Arbiters and two sites
+
+An arbiter votes but keeps no data. It lets a set of two data members elect a primary, but with one of them down, writes that ask for a majority wait. With two sites, a set can't tell a lost site from a cut line, so put a third member or an arbiter in a third place.
 
 A MongoDB server can't be a member of a KalkiDB set, nor the other way round.
 

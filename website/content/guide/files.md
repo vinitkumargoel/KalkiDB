@@ -2,11 +2,9 @@
 title: Store files, as with S3
 seo: "Self-hosted S3-compatible storage | KalkiDB"
 description: "Self-hosted S3-compatible storage in a MongoDB-compatible database server. Upload with aws, boto3, JavaScript or rclone."
-group: Files
-order: 30
 ---
 
-KalkiDB is self-hosted, S3-compatible file storage in one server program with a MongoDB-compatible database, written in Rust. You run it on your own machine, as an alternative to Amazon S3 or MinIO when your files fit on its disk. Your program keeps its documents and its images, films or backups there, using the drivers for MongoDB and the programs and libraries for Amazon's S3.
+KalkiDB is one server, written in Rust, with a MongoDB-compatible database and S3-compatible file storage. You run it on your own machine, and your program keeps its documents and its images, films or backups there. It uses MongoDB's drivers for the documents, and the programs and libraries for Amazon's S3 for the files.
 
 > [!NOTE]
 > KalkiDB is in beta, and nobody has run it in production. File storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk. Keep a copy of what you can't lose.
@@ -143,18 +141,19 @@ This also moves files from another S3: give rclone both, and `rclone sync old:ph
 
 A presigned link lets whoever has it get or store one file, without an access key, until it ends. Your server makes it, with the `s3` client from above:
 
-```python title="boto3"
+```python tab="Python"
 link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key": "hello.txt"}, ExpiresIn=3600)
 print(link)  # http://localhost:31017/photos/hello.txt?X-Amz-Algorithm=…
 ```
 
-Open it in a browser, or `curl "<the link>"`: it prints `hello`. In JavaScript:
-
-```js title="JavaScript"
+```js tab="Node.js"
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
-const link = await getSignedUrl(s3, new GetObjectCommand({ Bucket: "photos", Key: "hello.txt" }), { expiresIn: 3600 });
+const wanted = new GetObjectCommand({ Bucket: "photos", Key: "hello.txt" });
+const link = await getSignedUrl(s3, wanted, { expiresIn: 3600 });
 ```
+
+Open it in a browser, or `curl "<the link>"`: it prints `hello`.
 
 A link holds for a week at most, and ends early when its access key is stopped or renewed. Whoever has it can use it, so keep the time short. To open a whole folder to everyone, without links, [set a bucket policy](file-buckets.md#make-a-folder-public-with-a-bucket-policy).
 
@@ -216,23 +215,11 @@ db.adminCommand({ filesStatus: 1 })
 
 ## What works with S3's protocol, and what doesn't
 
-| | |
-| --- | --- |
-| Files | put, get, head, delete, copy, rename, parts of a file (`Range`), own headers |
-| Conditions | `If-Match` and `If-None-Match`, for reading and for storing |
-| Large files | uploads in parts, up to 10,000 of them |
-| Checksums | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 |
-| Buckets | [versions, rules, tags, public files, websites and events](file-buckets.md) |
+Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
 
-**Not there:** object lock, access lists, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. A request for something the server can't do is refused, never passed over in silence. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
+**Not there:** object lock, access lists, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 
-| Limit | |
-| --- | --- |
-| One upload in a single request | 5 GB. Larger files go in parts, which most programs do by themselves |
-| Name of a file | 1,024 bytes |
-| Name of a bucket | 3 to 63 small letters, digits, dots and dashes |
-| Requests at a time | 256 |
-| Everything together | what the disk holds |
+A request to change something the server can't do is refused with the code `NotImplemented`, and nothing is changed. [Every S3 action by name, and the limits](s3-compatibility.md)
 
 ## Run it behind a proxy, with TLS
 
@@ -268,4 +255,4 @@ For addresses such as `photos.files.example.com`, start with `--s3Domain files.e
 
 The protocol is the same, so moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.
 
-**Next:** [set up your buckets](file-buckets.md), or [decide between files and documents for small images](small-files.md).
+**Next:** [set up your buckets](file-buckets.md), look up [an S3 action](s3-compatibility.md), or [decide between files and documents for small images](small-files.md).

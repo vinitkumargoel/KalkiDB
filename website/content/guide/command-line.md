@@ -2,8 +2,6 @@
 title: Command line
 seo: "Database command line with JSON for scripts | KalkiDB"
 description: "Query and change your MongoDB-compatible database from the command line: one command each, JSON in and out, for scripts and AI agents."
-group: Tools
-order: 21
 ---
 
 Each operation is one command. It takes JSON and answers with one line of JSON, so scripts and AI agents such as Claude Code or Codex can use it without a driver (the library your program would use to connect).
@@ -76,7 +74,40 @@ kalkidb run admin '{"currentOp": 1}'
 | `--seconds`, `--after`, `--fullDocument` | for `watch` |
 | `--timeout <seconds>` | default: 60 for what only reads |
 
-At most 100 documents are shown. `"more": true` says that there are others, and `--limit 0` shows all.
+At most 100 documents or 1 MB are shown. Whole numbers that JavaScript would round come as `{"$numberLong": "..."}`. `"more": true` says that there are others, and `--limit 0` shows all.
+
+## Where the server is
+
+Without anything, it is `localhost:27017`. Otherwise give an address as the last argument or in `KALKIDB_URI`, or use:
+
+| Option | |
+| --- | --- |
+| `--host`, `--port` | the server. `--host rs0/a:27017,b:27017` for a replica set |
+| `--db <name>` | so a collection is just its name. Use it for names with a dot |
+| `-u`, `-p`, `--passwordFile` | who signs in. `KALKIDB_PASSWORD` holds a password too |
+| `--authenticationDatabase`, `--authenticationMechanism` | where the user was made (default: `admin`), and how |
+| `--tls`, `--tlsCAFile`, `--tlsCertificateKeyFile` | encrypt, and prove who you are |
+| `--readOnly` | refuse anything that would change something |
+
+The operations never ask for a password: a missing one is an error.
+
+## Change many things at once
+
+`batch` takes an array of commands, or one on each line. With `--transaction` all happen or none, which needs a [replica set](replica-sets.md), also of one member. A transaction that conflicts with another is tried again, up to five times in all.
+
+```bash title="run"
+kalkidb batch '[{"insert": "orders", "documents": [{"item": "rice"}]},
+  {"delete": "orders", "deletes": [{"q": {"item": "milk"}, "limit": 1}]}]' --db shop
+```
+
+## Follow changes
+
+`watch` shows changes for some seconds, because an agent can't read what never ends. Start the next call where it stopped, with the `resumeToken` it gave. It needs a replica set.
+
+```bash
+kalkidb watch shop.orders --seconds 30
+kalkidb watch shop.orders --seconds 30 --after '{"_data": "..."}'
+```
 
 ## Send and read JSON
 

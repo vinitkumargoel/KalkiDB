@@ -2,8 +2,6 @@
 title: Server options
 description: "Every command line option and environment variable of the KalkiDB server, with defaults: network, memory, S3, backups, TLS."
 seo: "Server options and environment variables | KalkiDB"
-group: Reference
-order: 50
 ---
 
 These are the options of the server itself. Options go behind the program's name, as `--port 27018` or `--port=27018`. An option that comes twice, has an empty value or can't do anything is refused. `kalkidb --help` prints this list for your version.
@@ -80,6 +78,21 @@ A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--ht
 | `--shardsvr`, `--configsvr` | be a part of a [cluster](sharding.md) |
 | `--configdb <set/host:port,…>` | be a router |
 
+## Parameters
+
+`--setParameter <name>=<value>` sets one at the start, and `db.adminCommand({ setParameter: 1, <name>: <value> })` changes many while the server runs. `db.adminCommand({ getParameter: "*" })` lists all. The ones you are likely to need:
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `cursorTimeoutMillis` | 600000 | how long an idle cursor stays |
+| `transactionLifetimeLimitSeconds` | 60 | how long a transaction may stay open |
+| `ttlMonitorEnabled` | true | delete expired documents |
+| `ttlMonitorSleepSecs` | 60 | how often |
+| `resyncAutomatically` | true | a damaged or lagging member copies the data again |
+| `orphanCleanupDelaySecs` | 900 | when a shard deletes what it has moved away |
+| `notablescan` | false | refuse queries that would read every document |
+| `tlsUseSystemCA` | false | trust the authorities that the system trusts, at the start only |
+
 ## TLS
 
 | Option | |
@@ -98,6 +111,20 @@ A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--ht
 | `--tlsLogVersions <list>` | note who uses these in the log |
 
 TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setParameter tlsUseSystemCA=true`). MongoDB's older `--ssl…` names work too.
+
+## What goes together
+
+| If you give | Then |
+| --- | --- |
+| `--mcp`, `--http` or `--s3` | `--auth` is needed, and no sharded cluster |
+| `--bind_ip` with other machines' addresses | `--auth`, `--noAuth` or TLS with client certificates is needed |
+| `--auth` and `--replSet` | `--keyFile` is needed |
+| `--shardsvr` or `--configsvr` | `--replSet` is needed. Only one of them or `--configdb` |
+| `--configdb` | no `--dbpath`, `--replSet`, `--compress` or `--backupTo` |
+| `--backupKey`, `--backupEvery`, `--backupFull`, `--backupKeep` | only with `--backupTo` |
+| `--s3Proxy`, `--s3Log`, `--s3Domain` | only with `--s3` |
+| `--httpProxy` | only with `--http` |
+| `--repairTo` | only with `--dbpath` |
 
 ## Environment
 

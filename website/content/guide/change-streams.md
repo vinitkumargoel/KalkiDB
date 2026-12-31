@@ -2,8 +2,6 @@
 title: Change streams
 description: "Watch inserts, updates and deletes as they happen with change streams, from the terminal, Node.js or Python, and resume after a restart."
 seo: "Change streams: watch data changes | KalkiDB"
-group: Work with data
-order: 16
 ---
 
 A change stream tells a program what changed, in order. Use it to refresh a cache, feed a search engine, or show changes live. It needs a replica set, as [transactions](transactions.md#turn-them-on) do; one member is enough, so [turn that on](transactions.md#turn-them-on) first.
@@ -22,11 +20,11 @@ kalkidb insert shop.orders '{"item": "tea"}'
 
 After 30 seconds `watch` ends and shows the changes it saw, with a `resumeToken` from which the next run can go on.
 
-## Change streams in Node.js
+## Watch changes from your application
 
-With a `client` that is [connected](connect.md#connect-from-nodejs), the loop waits for the next change and runs until you stop the program:
+With a `client` that is [connected](connect.md#connect-from-your-language), the loop waits for the next change and runs until you stop the program:
 
-```js
+```js tab="Node.js"
 const orders = client.db("shop").collection("orders");
 const stream = orders.watch([{ $match: { operationType: "insert" } }]);
 for await (const change of stream) {
@@ -34,9 +32,7 @@ for await (const change of stream) {
 }
 ```
 
-## Change streams in Python
-
-```python
+```python tab="Python"
 orders = client.shop.orders
 with orders.watch(full_document="updateLookup") as stream:
     for change in stream:
@@ -85,4 +81,4 @@ A stream that waits costs next to nothing until something is written. Ten of the
 
 To be told of new **files**, a bucket can also [send a web request](file-buckets.md#tell-a-program-of-new-files).
 
-Next: [who may do what](security.md).
+**Next:** [who may do what](security.md).

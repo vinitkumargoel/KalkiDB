@@ -38,7 +38,10 @@ const links = {
   },
 };
 
-const LANGUAGES = { bash: "Terminal", js: "JavaScript", python: "Python", go: "Go", java: "Java", csharp: "C#", rust: "Rust", c: "C", json: "JSON", yaml: "YAML", html: "HTML", nginx: "nginx", markdown: "Markdown" };
+const LANGUAGES = { bash: "Terminal", js: "JavaScript", python: "Python", ts: "TypeScript", toml: "TOML", ini: "Settings", jsonc: "JSON", go: "Go", java: "Java", csharp: "C#", rust: "Rust", c: "C", json: "JSON", yaml: "YAML", html: "HTML", nginx: "nginx", markdown: "Markdown" };
+const SIGN = /(?<=[a-zA-Z0-9)][_./|-])(?=[a-zA-Z0-9])/;
+/** Long names also between their words, as in tlsAllow|Connections|Without|Certificates. */
+const NAME = /(?<=[a-zA-Z0-9)][_./|-])(?=[a-zA-Z0-9])|(?<=[a-z0-9])(?=[A-Z][a-z])/;
 /** How many tables each page has had so far, so that no two of them have the same name. */
 const tables = new Map();
 /** Code says what it is and can be copied. What stands in the shell has the title "shell": tools/check_guide.py runs it. */
@@ -50,9 +53,12 @@ const frames = {
       visit(node, ctx) {
         const { dataTitle, "data-title": title = dataTitle, dataLanguage, "data-language": language = dataLanguage } = node.properties;
         const inShell = language === "js" && /^(shell|cluster)\b/.test(title ?? "");
-        const button = element("button", { type: "button", className: ["copy"] }, [text("Copy")]);
-        const caption = element("figcaption", {}, [element("span", {}, [text(inShell ? "KalkiDB shell" : (LANGUAGES[language] ?? "Text"))]), button]);
-        ctx.replaceNode(node, element("figure", { className: ["code"] }, [caption, node]));
+        const tab = node.properties["data-tab"] ?? node.properties.dataTab;
+        // a title with a dot is the name of a file; the others are for the tests
+        const file = /^\S+\.\w+$/.test(title ?? "") && title;
+        const button = element("button", { type: "button", "data-copy": "", hidden: true }, [text("Copy")]);
+        const name = element("span", { className: [file ? "file" : "kind"] }, [text(file || (inShell ? "KalkiDB shell" : (LANGUAGES[language] ?? "Text")))]);
+        ctx.replaceNode(node, element("figure", { className: ["code-frame"], ...(tab && { "data-tab": tab }) }, [element("figcaption", {}, [name, button]), node]));
       },
     },
     {
@@ -79,6 +85,20 @@ const frames = {
     },
   ],
 };
+/** In the first column of a table, a name may go on below after _ . / | or -, and a long one between its words, but not in the middle of a word. */
+const names = {
+  name: "guide-names",
+  element: {
+    filter: ["code"],
+    visit(node, ctx) {
+      const cell = ctx.parent(node);
+      if (cell?.tagName !== "td" || ctx.parent(cell).children.find((c) => c.type === "element" && c.tagName === "td") !== cell) return;
+      const name = ctx.textContent(node);
+      const parts = name.split(name.length > 18 ? NAME : SIGN);
+      if (parts.length > 1) ctx.replaceNode(node, element("code", node.properties, parts.flatMap((part, i) => (i ? [element("wbr", {}, []), text(part)] : [text(part)]))));
+    },
+  },
+};
 /** Room beside a heading for the link to it. The page's script gives it its address, which is known only later. */
 const headings = {
   name: "guide-headings",
@@ -91,12 +111,35 @@ const headings = {
   },
 };
 
-/** Keeps the title of a code block, which the highlighter would drop. */
+const tabOf = (node) => node?.type === "element" && node.tagName === "figure" && (node.properties["data-tab"] ?? node.properties.dataTab);
+/** Blocks of code with a tab="…" that follow each other become one block. Without scripts all of them show, each under its name. */
+const tabs = {
+  name: "guide-tabs",
+  element: {
+    filter: ["figure"],
+    visit(node, ctx) {
+      if (!tabOf(node)) return;
+      const beside = ctx.parent(node).children.filter((c) => c.type !== "text" || c.value.trim());
+      // the node is found again by what it says: a page can have several runs with the same names, and a frame has no position
+      const said = ctx.textContent(node);
+      const at = beside.findIndex((c) => c === node || (tabOf(c) === tabOf(node) && ctx.textContent(c) === said));
+      if (tabOf(beside[at - 1])) return ctx.removeNode(node);
+      let end = at + 1;
+      while (tabOf(beside[end])) end++;
+      const run = beside.slice(at, end);
+      const names = run.map(tabOf);
+      if (new Set(names).size !== names.length) throw new Error(`Two tabs beside each other are called the same: ${names.join(", ")} (${ctx.fileURL})`);
+      const list = element("div", { className: ["names"] }, names.map((name) => element("button", { type: "button", "data-tab": name }, [text(name)])));
+      ctx.replaceNode(node, element("div", { className: ["tabs"] }, [list, ...run]));
+    },
+  },
+};
+
+/** Keeps the title and the tab of a code block, which the highlighter would drop. */
 export const titles = {
   name: "guide-titles",
   pre(node) {
-    const title = /title="([^"]+)"/.exec(this.options.meta?.__raw ?? "")?.[1];
-    if (title) node.properties["data-title"] = title;
+    for (const [, name, value] of (this.options.meta?.__raw ?? "").matchAll(/\b(title|tab)="([^"]+)"/g)) node.properties[`data-${name}`] = value;
   },
 };
-export const plugins = [callouts, links, frames, headings];
+export const plugins = [callouts, links, frames, names, tabs, headings];
