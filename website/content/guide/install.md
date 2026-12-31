@@ -168,7 +168,7 @@ Use Docker, or the Linux download inside WSL 2. We tried it with WSL's kernel an
 
 ## Run it on macOS
 
-Use Docker, or the experimental build for macOS 14.4 or later. It has never run on a real Mac, and it isn't signed, so macOS has to be told once that you trust it:
+Use Docker, or the experimental build for macOS 14.4 or later. The one for Apple silicon has run this guide's examples on one Mac, the one for Intel has never run on a real Mac. Neither is signed, so macOS has to be told once that you trust it:
 
 ```bash
 xattr -d com.apple.quarantine kalkidb

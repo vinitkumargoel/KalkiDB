@@ -66,7 +66,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Does KalkiDB run in Docker, on Windows and on macOS?",
-    answer: "Yes, in Docker and on Linux; Windows and macOS builds are experimental. The Docker image is for x86-64, and Linux builds are for x86-64 and 64-bit ARM. The Windows and macOS builds have never run on a real Windows or Mac, so use Docker there, or WSL on Windows.",
+    answer: "Yes, in Docker and on Linux; Windows and macOS builds are experimental. The Docker image is for x86-64, and Linux builds are for x86-64 and 64-bit ARM. The Windows build has never run on a real Windows, and the macOS build has hardly been tried on a real Mac, so use Docker there, or WSL on Windows.",
     page: "install",
     link: "Install KalkiDB",
   },

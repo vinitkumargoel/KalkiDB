@@ -189,5 +189,8 @@ installer/check-package.sh target/packages/kalkidb-0.1.72-linux-x86_64.deb ubunt
 installer/check-package.sh target/packages/kalkidb-0.1.72-linux-x86_64.rpm fedora:45 rockylinux/rockylinux:9 redhat/ubi9-init
 ```
 
-Try `kalkidb.exe` with Wine. Then make a release of the tag on GitHub, and attach
-all files in `target/packages`.
+Try `kalkidb.exe` with Wine. Then make the new version public:
+
+1. Make a release of the tag on GitHub, and attach all files in `target/packages`. Its notes name the image as `docker pull ghcr.io/vinitkumargoel/kalkidb:0.1.72`, with `docker load` of the attached file for use without the registry, and link to the guide on [kalkidb.com](https://kalkidb.com).
+2. See that the image opens without signing in: `docker logout ghcr.io && docker pull ghcr.io/vinitkumargoel/kalkidb:0.1.72`.
+3. [Put the website online](../website/README.md#put-it-online) from the same commit. A merge into `main` doesn't do that.
