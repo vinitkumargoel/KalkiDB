@@ -1,0 +1,26 @@
+---
+import Page from "../layouts/Page.astro";
+import Search from "../guide/Search.astro";
+---
+
+<Page title="Page not found: KalkiDB" description="There is no page at this address. The KalkiDB guide, its search and the homepage lead on from here.">
+  <div class="wrap missing">
+    <p class="code">Error 404</p>
+    <h1>This page isn't here</h1>
+    <p class="lead">There is nothing at this address. It may be mistyped, or the page may have moved.</p>
+    <div class="search-box"><Search large /></div>
+    <noscript><style>.search-box { display: none; }</style></noscript>
+    <p class="ways">
+      <a class="button main" href="/guide">Read the guide</a>
+      <a class="button" href="/">Go to the homepage</a>
+    </p>
+  </div>
+</Page>
+
+<style>
+  .missing { display: grid; justify-items: start; align-content: start; gap: 1.25rem; padding-block: clamp(3.5rem, 12vh, 8rem) var(--section); }
+  .code { color: var(--muted); font: 0.875rem var(--mono); }
+  h1 { max-width: 48rem; }
+  .search-box { width: 100%; max-width: 30rem; margin-top: 1rem; }
+  .ways { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+</style>
