@@ -2,8 +2,6 @@
 title: Sharding
 description: "Set up a sharded cluster: spread a collection over several replica sets with shards, config servers and a router."
 seo: "Set up a sharded database cluster | KalkiDB"
-group: Run it
-order: 44
 ---
 
 > [!WARNING]

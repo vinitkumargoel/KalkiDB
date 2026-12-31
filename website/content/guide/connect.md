@@ -2,8 +2,6 @@
 title: Connect your application
 description: "Connect Node.js, Python, Go, Java, C# or Rust to KalkiDB with MongoDB drivers: connection strings, working code and how to fix errors."
 seo: "Connect with a MongoDB driver | KalkiDB"
-group: Start here
-order: 4
 ---
 
 A driver is the library through which your code talks to the database. KalkiDB needs none of its own: take MongoDB's driver for your language and give it KalkiDB's address. The server has to be running, as in [first steps](first-steps.md).

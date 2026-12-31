@@ -2,8 +2,6 @@
 title: Monitoring and logs
 description: "What to watch on a KalkiDB server, with its database and S3 storage, where the log is and how to send it without values."
 seo: "Monitor the server and read its log | KalkiDB"
-group: Run it
-order: 46
 ---
 
 The server sends no alerts itself. Let your monitoring ask it, with a user that has the role `clusterMonitor`:

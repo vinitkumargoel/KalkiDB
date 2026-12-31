@@ -2,8 +2,6 @@
 title: Dashboard
 seo: "Web dashboard for your database and files | KalkiDB"
 description: "A web dashboard built into the server: browse documents and files, build indexes, find slow queries, approve AI agents and manage users."
-group: Tools
-order: 22
 ---
 
 The dashboard is a web page that the server serves itself, to look at your data and [stored files](files.md) in a browser.

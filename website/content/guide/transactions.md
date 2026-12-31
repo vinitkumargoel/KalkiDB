@@ -2,8 +2,6 @@
 title: Transactions
 description: "Multi-document transactions: turn them on with a replica set of one member, then commit changes together from the shell, Node.js or Python."
 seo: "Multi-document ACID transactions | KalkiDB"
-group: Work with data
-order: 15
 ---
 
 A change to one document is always whole. You need a transaction only when several documents have to change together, such as money that leaves one account and reaches another.

@@ -2,8 +2,6 @@
 title: What KalkiDB is
 seo: "AI-first database: MongoDB and S3 compatible | KalkiDB"
 description: "What KalkiDB is: one server for AI agents over MCP, MongoDB-compatible documents, S3-compatible files and an HTTP API for serverless."
-group: Start here
-order: 1
 ---
 
 KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compatible documents, S3-compatible file storage, MCP for AI agents and an HTTP API for serverless apps in one server.

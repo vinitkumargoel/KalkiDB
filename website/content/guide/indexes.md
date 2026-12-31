@@ -2,8 +2,6 @@
 title: Indexes
 description: "Create single, compound, unique, TTL, text and geo indexes, check with explain that a query uses one, and reckon the memory they need."
 seo: "Database indexes: create and check them | KalkiDB"
-group: Work with data
-order: 12
 ---
 
 An index is a sorted list of the values of some fields, which the database keeps up to date. Without a fitting index, a query looks at every document. With one, it goes straight to those that match.

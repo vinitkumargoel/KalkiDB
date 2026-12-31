@@ -2,8 +2,6 @@
 title: Security
 description: "Secure a KalkiDB server before others reach it: passwords, users and roles, TLS, firewall ports and keys for S3 file storage."
 seo: "Secure the database and S3 storage | KalkiDB"
-group: Run it
-order: 40
 ---
 
 At first a server only listens on its own machine and asks nobody for a password. Everyone who can sign in to the machine can read and change everything. Before other machines may reach it, do these five things:

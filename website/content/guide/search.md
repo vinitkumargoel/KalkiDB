@@ -2,8 +2,6 @@
 title: Search text, places and vectors
 description: "Full-text search with $text, nearby places with 2dsphere indexes and GeoJSON, and vector similarity for embeddings, with working examples."
 seo: "Full-text, geo and vector search | KalkiDB"
-group: Work with data
-order: 13
 ---
 
 Three kinds of search go beyond exact values: words in text, places near a point, and lists of numbers that are alike.

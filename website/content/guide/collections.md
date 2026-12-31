@@ -2,8 +2,6 @@
 title: Kinds of collections
 description: "Set up schema validation, views, time series, capped and clustered collections, and collations that sort text as a language does."
 seo: "Schema validation, views and time series | KalkiDB"
-group: Work with data
-order: 14
 ---
 
 A collection is a group of documents. It comes into being when you store the first document in it. Make it yourself, with `createCollection` or `createView`, when it should be more than that.

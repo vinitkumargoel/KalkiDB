@@ -2,8 +2,6 @@
 title: First steps
 description: "A five-minute tutorial: start KalkiDB, insert documents, find, update and delete them, group them, add an index and open the dashboard."
 seo: "First steps: your first database | KalkiDB"
-group: Start here
-order: 3
 ---
 
 This takes about five minutes. You start a server, store a few orders, ask questions about them and look at them in a browser.

@@ -2,8 +2,6 @@
 title: Limits and differences
 description: "What differs from MongoDB and from Amazon's S3, what is missing, and how large documents, files and data may be."
 seo: "Limits and differences from MongoDB | KalkiDB"
-group: Reference
-order: 52
 ---
 
 This page is what to know before you rely on KalkiDB. Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answer in every case and 23 differ in part. In single cases that is 14,369 of 14,423 (26 December 2026). [Look up a feature](/mongodb-compatibility#features). What is left out on purpose isn't among the 561, and stands [below](#what-is-missing-from-the-database).

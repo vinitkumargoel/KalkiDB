@@ -2,8 +2,6 @@
 title: Faster Node.js and Mongoose
 seo: "Faster Node.js and Mongoose clients | KalkiDB"
 description: "Two Node.js packages with the methods of MongoDB's driver and Mongoose, for when the driver, not the database, is the bottleneck."
-group: Tools
-order: 23
 ---
 
 One Node.js process is busy with MongoDB's driver long before the database is. These packages send many commands in one write, and so get about ten times as many single reads and writes done under load as MongoDB's driver does with MongoDB (one Node.js process with 64 requests at a time, on one test machine). You don't need them to use KalkiDB: MongoDB's own driver works.

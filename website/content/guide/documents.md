@@ -2,8 +2,6 @@
 title: Work with documents
 description: "Insert, find, update and delete documents with MongoDB's methods: examples in the shell, every query and update operator, and write concern."
 seo: "Insert, find, update and delete documents | KalkiDB"
-group: Work with data
-order: 10
 ---
 
 A document is one record, written like a JSON object, and documents live in collections. The examples are for the [shell](shell.md), where `db.books` is the collection `books`; it is made by the first insert. Run them from top to bottom, as each goes on with what the ones above have stored. Drivers have the same methods, sometimes with other capitals: `insert_one` in Python, `InsertOne` in Go.

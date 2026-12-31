@@ -2,8 +2,6 @@
 title: S3 actions by name
 seo: "S3 API reference: which actions work | KalkiDB"
 description: "Every action of Amazon's S3, and whether KalkiDB's S3-compatible storage does it, does part of it or refuses it. Checked with boto3."
-group: Files
-order: 33
 ---
 
 KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same server as the database. This page names every action that boto3 1.45.11 knows and says what the server does with it. To set it up, read [store files](files.md).

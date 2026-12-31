@@ -2,8 +2,6 @@
 title: AWS Amplify and Lambda
 seo: "MongoDB-compatible database for AWS Amplify | KalkiDB"
 description: "Read and write a MongoDB-compatible database over HTTPS from an AWS Amplify app, an Amplify Gen 2 function or any AWS Lambda function."
-group: Tools
-order: 29
 ---
 
 An app on AWS Amplify can query KalkiDB with the methods of MongoDB's driver. The package `@kalkidb/http` sends each query as an HTTPS request, so a function needs no database connection and no place in your server's network.

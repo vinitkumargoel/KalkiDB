@@ -13,6 +13,7 @@ const alike: Record<string, string[]> = {
   auth: ["password", "sign in", "first user"], authentication: ["password", "sign in", "first user"], login: ["password", "sign in", "first user"], ssl: ["tls"], https: ["tls"],
   join: ["$lookup"], joins: ["$lookup"], sum: ["$sum"], schema: ["validat"], crash: ["breaks"], upgrade: ["updat"], migrate: ["move"], migration: ["move"],
   lambda: ["serverless"], edge: ["cloudflare"], cluster: ["replica set", "shard"], config: ["option"], configuration: ["option"], env: ["environment variable"],
+  python: ["connect"], pymongo: ["connect"], node: ["connect"], "node.js": ["connect"], nodejs: ["connect", "node.js"], go: ["connect"], golang: ["connect"], java: ["connect"], "c#": ["connect"],
   cursor: ["mcp"], claude: ["mcp"], llm: ["mcp"], embedding: ["vector"], embeddings: ["vector"], geo: ["2dsphere"], slow: ["performance"], logs: ["log"], upload: ["putobject"], url: ["address"],
 };
 const escaped = (w: string) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

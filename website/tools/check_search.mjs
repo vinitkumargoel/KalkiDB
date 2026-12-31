@@ -6,7 +6,7 @@ const index = prepare(JSON.parse(readFileSync(new URL("../dist/guide/search.json
 // what is asked, and the page that has to be among the first three
 const wanted = {
   backup: "backups", "$lookup": "aggregation", "--tlsMode": "server-options", "presigned": "files", "how do i install it": "install",
-  replca: "replica-sets", "transacton": "transactions", mongoose: "node-clients", python: "connect", "claude code": "ai-agents", cursor: "ai-agents",
+  replca: "replica-sets", "transacton": "transactions", mongoose: "node-clients", python: "connect", go: "connect", java: "connect", "c#": "connect", "node.js": "connect", "claude code": "ai-agents", cursor: "ai-agents",
   login: "security", join: "aggregation", rclone: "files", "vector search": "search", docker: "install", shard: "sharding", "forgot password": "recovery",
   "create index": "indexes", "slow queries": "performance", mongodump: "move-from-mongodb", "ttl": "indexes", "watch changes": "change-streams", upgrade: "updating",
 };

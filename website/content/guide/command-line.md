@@ -2,8 +2,6 @@
 title: Command line
 seo: "Database command line with JSON for scripts | KalkiDB"
 description: "Query and change your MongoDB-compatible database from the command line: one command each, JSON in and out, for scripts and AI agents."
-group: Tools
-order: 21
 ---
 
 Each operation is one command. It takes JSON and answers with one line of JSON, so scripts and AI agents such as Claude Code or Codex can use it without a driver (the library your program would use to connect).
