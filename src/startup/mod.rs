@@ -3,6 +3,7 @@ mod jobs;
 mod options;
 mod signals;
 
+use crate::commands::history;
 use crate::commands::table;
 use crate::types::show;
 use crate::base::cluster_part;
@@ -119,6 +120,10 @@ fn serve() {
         mesh::meet(&srv);
     }
     afar::meet(&srv);
+    match history::History::open(&Path::new(&o.dir).join(history::DIR)) {
+        Ok(h) => _ = srv.history.set(h),
+        Err(e) => say('W', "CONTROL", &format!("there will be no change log: {e}")),
+    }
     if o.part == Part::Shard {
         srv.repl.iter().for_each(|r| r.take_up_with(prepare::reopen));
     }

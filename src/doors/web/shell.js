@@ -3,8 +3,8 @@
 
 // ---- the pages ----
 /** Name of each page. One is in the sidebar once V has it. */
-const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", users: "Users", "api-keys": "API keys", agents: "Agents", replication: "Replication", sharding: "Sharding", server: "Server" };
-const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets"], Access: ["users", "api-keys", "agents"], System: ["replication", "sharding", "server"] };
+const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", users: "Users", "api-keys": "API keys", agents: "Agents", changes: "Change log", replication: "Replication", sharding: "Sharding", server: "Server" };
+const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets"], Access: ["users", "api-keys", "agents", "changes"], System: ["replication", "sharding", "server"] };
 /** The pages that a phone has at the bottom, with names that fit there. */
 const THUMB = { overview: "Overview", collections: "Data", buckets: "Buckets", metrics: "Metrics" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
@@ -91,7 +91,7 @@ Object.assign(ACT, {
   /** To the other of light and dark, or to the one that is asked for: light, dark or system. */
   theme: a => { const t = a || (themeNow() === "dark" ? "light" : "dark"); if (t === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; kept("theme", t === "system" ? null : t); draw() },
   aboutserver: (_, b) => openMenu(b, [`KalkiDB ${esc(ME.version || "")}`, { text: "Copy address", act: "copy", arg: uri("<password>"), sign: "copy" }, { text: "Connect a program", act: "connect", sign: "connections" }, "-", V.server && { text: "Server settings", href: "#server", sign: "server" }, V.replication && { text: ME.set ? `Replica set ${esc(ME.set)}` : "Replication", href: "#replication", sign: "replication" }]),
-  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, ["Theme", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "System", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...ME.auth ? ["-", { text: "Users and passwords", href: "#users", sign: "users" }, { text: "Sign out", act: "signout", sign: "out" }] : []]) },
+  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, ["Theme", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "System", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...ME.auth ? ["-", { text: "Users and passwords", href: "#users", sign: "users" }, { text: "Two-step sign-in", act: "twostep", sign: "shield" }, { text: "Sign out", act: "signout", sign: "out" }] : []]) },
 });
 /** The folded sidebar has signs only, so each shows its name. */
 document.addEventListener("pointerover", e => { const a = e.target.closest?.(".links a,.nav .seek"); if (!a) return; if (document.documentElement.dataset.nav === "folded" && innerWidth > 860) { a.dataset.tip = a.dataset.name || "Search"; a.dataset.side = "right" } else delete a.dataset.tip }, true);

@@ -18,6 +18,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
+| Change log | [who changed what, and when](#change-log) |
 | Replication | the members of a replica set, how far behind they are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
 | Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones |
 | Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), a button to back up now, [restoring from it](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
@@ -71,6 +72,56 @@ You sign in as a user of the database, and may do there what that user may do an
 
 A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords, that
 address waits a minute. A user who was made in another database than `admin` gives its name under "Another authentication database".
+
+### Two-step sign-in
+
+Each user can turn it on for themselves, under their name at the bottom of the sidebar, **Two-step sign-in**. Signing in then takes the
+password and a code from an authenticator app (Google Authenticator, 1Password and the like: TOTP, RFC 6238). Turning it on shows ten spare
+codes, each good for one sign-in without the phone. It is off for everyone until they turn it on.
+
+- **It protects the dashboard only.** Drivers and `mongosh` can't ask for a code, and sign in with the password alone, as before.
+- **A lost phone and no spare code:** someone who may change that user's password turns it off, on the page Users or with
+  `db.getSiblingDB("admin").runCommand({ twoStep: "bob", off: true })`. It can't be turned on from a program.
+- Ten wrong codes, and the user has to wait 15 minutes.
+- It is kept with the user, so every member of a replica set asks for it. A dump of the users does not carry it, and a server of a version
+  without two-step sign-in drops it the next time it saves a user.
+- A spare code is crossed out as it is used, which takes the primary of a replica set.
+
+### Single sign-on
+
+With OpenID Connect (Google, Microsoft, Okta, Auth0, Keycloak and others), the sign-in page gets a second button. It is off until these
+are set in the server's environment, and needs `--auth`:
+
+| Variable | What it is |
+| --- | --- |
+| `KALKIDB_SSO_ISSUER` | the provider's address, such as `https://accounts.google.com`. `https`, but for one on this machine |
+| `KALKIDB_SSO_CLIENT_ID` | the id that the provider gave this application |
+| `KALKIDB_SSO_CLIENT_SECRET`, or `…_FILE` | its secret, or a file that holds it |
+| `KALKIDB_SSO_NAME` | what the button says after "Sign in with". Default: single sign-on |
+| `KALKIDB_SSO_CLAIM` | which part of the provider's answer is the user's name. Default: `email`, which the provider has to say it has checked |
+| `KALKIDB_SSO_REDIRECT` | the address to come back to, if it is not the one in the browser, as behind a proxy |
+
+Register `https://<the dashboard>/sso/callback` with the provider as the redirect address. Signing in makes no users: create one first,
+whose name is the person's email address, with the roles that they are to have. Without a password:
+
+```js
+db.getSiblingDB("$external").createUser({ user: "sam@example.com", roles: [{ role: "readWrite", db: "shop" }] })
+```
+
+A user of `admin` with that name works too, and keeps the password. Two-step sign-in is not asked for after single sign-on: the provider
+has its own.
+
+## Change log
+
+The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
+
+- **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
+  roles, collections, indexes, settings and the replica set.
+- **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
+  which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
+- Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.
+- It is kept in `changes/` in the data directory, at most 16 MB: the oldest go first. No command can change it. Backups don't take it, and in
+  a replica set each member notes what was done through it.
 
 ## From other machines
 

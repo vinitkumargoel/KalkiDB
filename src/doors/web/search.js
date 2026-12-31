@@ -27,6 +27,7 @@ const ABOUT = {
   agents: ["AI agents: what each may see and change, and what waits for you.", "ai mcp claude cursor approve"],
   replication: ["The members of the replica set, and how far behind they are.", "replica set secondary primary"],
   sharding: ["Shards, the balancer, and where each collection and database is.", "shard cluster router chunk zone scale"],
+  changes: ["Who changed what, and when.", "audit history trail who changed"],
   server: ["Settings, disk, certificate, log and backups.", "settings backup version tls restore"],
 };
 /** Commands: name, what it does, other words for it, its sign, what runs, and whether there is a use for it here. */
