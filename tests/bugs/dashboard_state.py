@@ -36,7 +36,7 @@ const fresh = () => [{ db: "d", coll: "old", tab: "pipeline", filter: "{a:1}", s
     if (act === "newcoll" && S.coll !== "new") bad.push([act, "not selected", S.coll]);
   }
   const S = { range: "day" }, D = { past: {}, live: [] };
-  const poll = new Function("S", "D", `const own = async () => { S.range = "hour"; return { v: null, step: 60 } }, points = () => [1];${pollPast}; return pollPast;`)(S, D);
+  const poll = new Function("S", "D", `const own = async () => { S.range = "hour"; return {} }, tierOf = () => ({}), pastOf = () => [1];${pollPast}; return pollPast;`)(S, D);
   await poll();
   if (D.past.hour || !D.past.day) bad.push(["pollPast", Object.keys(D.past)]);
   console.log("wrong:", JSON.stringify(bad));
