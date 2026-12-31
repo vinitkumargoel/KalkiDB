@@ -1,0 +1,145 @@
+---
+// The button that opens the search, and the dialog. `large` is the one on the guide's first page.
+interface Props {
+  large?: boolean;
+}
+const { large = false } = Astro.props;
+---
+
+<button type="button" class:list={["search", { large }]} data-search>
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.5 4.5"></path></svg>
+  <span>Search the guide</span>
+  <kbd>/</kbd>
+</button>
+
+<dialog id="search" aria-label="Search the guide">
+  <form method="dialog">
+    <input type="search" placeholder="Search the guide" aria-label="Search the guide" aria-controls="found" autocomplete="off" spellcheck="false" />
+    <button>Close</button>
+  </form>
+  <p class="state" role="status">Try “backup”, “$lookup” or “--tlsMode”.</p>
+  <ul id="found"></ul>
+</dialog>
+
+<script>
+  interface Section { page: string; heading: string; href: string; text: string }
+  const dialog = document.querySelector<HTMLDialogElement>("#search")!;
+  const input = dialog.querySelector("input")!;
+  const list = dialog.querySelector("ul")!;
+  const state = dialog.querySelector<HTMLElement>(".state")!;
+  const hint = state.textContent!;
+  let sections: Promise<Section[]> | undefined;
+
+  function open() {
+    if (dialog.open) return;
+    dialog.showModal();
+    input.select();
+    sections ??= fetch("/guide/search.json").then((r) => (r.ok ? r.json() : Promise.reject(r.status)));
+    sections.catch(() => (sections = undefined));
+  }
+  const count = (text: string, word: string) => text.split(word).length - 1;
+  /** Every word has to be in the section, its heading or the title of its page. Headings count most. */
+  function score(s: Section, words: string[]) {
+    const [page, heading, text] = [s.page, s.heading, s.text].map((t) => t.toLowerCase());
+    let sum = 0;
+    for (const w of words) {
+      const n = (heading.includes(w) ? 12 : 0) + (page.includes(w) ? (s.heading ? 4 : 16) : 0) + Math.min(count(text, w), 4);
+      if (!n) return 0;
+      sum += n;
+    }
+    return sum;
+  }
+  /** Text with the words marked, begun a little before the first of them. */
+  function marked(text: string, words: string[], most: number) {
+    const first = Math.min(...words.map((w) => text.toLowerCase().indexOf(w)).filter((i) => i >= 0), text.length);
+    let from = first === text.length || first < 50 ? 0 : text.indexOf(" ", first - 40) + 1;
+    if (from > first) from = first;
+    const cut = (from ? "… " : "") + text.slice(from, from + most) + (from + most < text.length ? " …" : "");
+    const pattern = new RegExp(`(${words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})`, "gi");
+    return cut.split(pattern).map((part, i) => {
+      if (i % 2 === 0) return part;
+      const mark = document.createElement("mark");
+      mark.textContent = part;
+      return mark;
+    });
+  }
+  function result(s: Section, words: string[]) {
+    const item = document.createElement("li"), a = document.createElement("a"), title = document.createElement("strong"), text = document.createElement("span");
+    a.href = s.href;
+    title.append(...marked(s.heading ? `${s.page}: ${s.heading}` : s.page, words, 120));
+    text.append(...marked(s.text, words, 130));
+    a.append(title, text);
+    item.append(a);
+    return item;
+  }
+  async function find() {
+    const asked = input.value;
+    const words = asked.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) {
+      list.replaceChildren();
+      state.textContent = hint;
+      return;
+    }
+    try {
+      const all = await (sections ?? Promise.reject());
+      if (asked !== input.value) return;
+      const found = all.map((s) => ({ s, n: score(s, words) })).filter((x) => x.n).sort((a, b) => b.n - a.n).slice(0, 12);
+      list.replaceChildren(...found.map((x) => result(x.s, words)));
+      state.textContent = found.length ? "" : `Nothing in the guide has “${asked.trim()}”. Try fewer words.`;
+    } catch {
+      state.textContent = "The search could not be loaded. Close this and try again.";
+    }
+  }
+  document.querySelectorAll("[data-search]").forEach((b) => b.addEventListener("click", open));
+  input.addEventListener("input", find);
+  // Enter goes to the first answer, and the arrows walk through all of them
+  dialog.addEventListener("keydown", (e) => {
+    const links = [...list.querySelectorAll("a")], at = links.indexOf(document.activeElement as HTMLAnchorElement);
+    if (e.key === "Enter" && document.activeElement === input) {
+      e.preventDefault();
+      links[0]?.click();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const to = at + (e.key === "ArrowDown" ? 1 : -1);
+      (to < 0 ? input : links[Math.min(to, links.length - 1)])?.focus();
+    }
+  });
+  dialog.addEventListener("click", (e) => {
+    // a click beside the box, or on an answer that is on this very page
+    if (e.target === dialog || (e.target as Element).closest("#found a")) dialog.close();
+  });
+  document.addEventListener("keydown", (e) => {
+    const typing = (e.target as Element).closest?.("input, textarea, select, [contenteditable]");
+    if ((e.key === "/" && !typing && !e.ctrlKey && !e.metaKey) || (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey))) {
+      e.preventDefault();
+      open();
+    }
+  });
+</script>
+
+<style>
+  .search { display: flex; align-items: center; gap: 0.625rem; width: 100%; min-height: 2.75rem; padding: 0 0.75rem; border: 1px solid var(--edge); border-radius: var(--round-small); background: var(--card); color: var(--muted); font: inherit; font-size: 0.9375rem; text-align: left; cursor: pointer; }
+  .search:hover { border-color: var(--muted); }
+  .search span { flex: 1; white-space: nowrap; overflow: hidden; }
+  .search.large { min-height: 3.5rem; padding-inline: 1.125rem; font-size: 1.0625rem; }
+  kbd { padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); font-size: 0.75rem; }
+
+  dialog { width: min(40rem, calc(100vw - 2rem)); max-height: min(36rem, 80vh); margin: 10vh auto auto; padding: 0; border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); color: var(--ink); overflow: hidden; }
+  dialog[open] { display: flex; flex-direction: column; }
+  dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+  form { display: flex; border-bottom: 1px solid var(--line); }
+  input { flex: 1; min-width: 0; padding: 1rem 1.125rem; border: 0; background: none; color: inherit; font: inherit; }
+  input:focus-visible { outline: none; }
+  form:focus-within { border-bottom-color: var(--accent); }
+  form button { padding: 0 1.125rem; border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.875rem; cursor: pointer; }
+  form button:hover { color: var(--ink); }
+  .state { padding: 1rem 1.125rem; color: var(--muted); font-size: 0.9375rem; }
+  .state:empty { display: none; }
+  ul { margin: 0; padding: 0.5rem; overflow-y: auto; list-style: none; }
+  ul:empty { display: none; }
+  ul :global(a) { display: block; padding: 0.625rem; border-radius: var(--round-small); text-decoration: none; }
+  ul :global(a:hover), ul :global(a:focus-visible) { background: var(--panel); }
+  ul :global(strong) { display: block; font-size: 0.9375rem; font-weight: 600; }
+  ul :global(a span) { display: block; color: var(--muted); font-size: 0.875rem; line-height: 1.45; overflow-wrap: anywhere; }
+  ul :global(mark) { background: none; color: var(--ink); font-weight: 600; text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 0.2em; }
+</style>

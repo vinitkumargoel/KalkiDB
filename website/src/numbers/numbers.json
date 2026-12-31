@@ -1,0 +1,52 @@
+{
+  "about": "The headline figures, made by build.mjs. For other pages of the website.",
+  "headline": [
+    {
+      "id": "reads",
+      "title": "Reads by id",
+      "value": 238700,
+      "unit": "a second",
+      "line": "MongoDB 37,000",
+      "lead": "6.5x as many",
+      "conditions": "2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.",
+      "source": "docs/benchmarks.md"
+    },
+    {
+      "id": "inserts",
+      "title": "Inserts",
+      "value": 202100,
+      "unit": "a second",
+      "line": "MongoDB 32,500",
+      "lead": "6.2x as many",
+      "conditions": "2 cores, 1 million documents, 64 connections. KalkiDB's figure is an estimate for the machine MongoDB was measured on.",
+      "source": "docs/benchmarks.md"
+    },
+    {
+      "id": "memory",
+      "title": "Own memory",
+      "value": 12,
+      "unit": "MB",
+      "line": "MongoDB 702 MB",
+      "lead": "1/59 of it",
+      "conditions": "1 million documents loaded. The system's file cache, which KalkiDB relies on, is not counted.",
+      "source": "docs/benchmarks.md"
+    },
+    {
+      "id": "answers",
+      "title": "Same answer as MongoDB",
+      "value": 14369,
+      "unit": "of 14,423 cases",
+      "line": "538 of 561 features in full",
+      "lead": "",
+      "conditions": "Each case ran on both and the full answers were compared. MongoDB 9.0.9.",
+      "source": "docs/compatibility.md"
+    }
+  ],
+  "compatibility": {
+    "works": 538,
+    "partly": 23,
+    "missing": 0,
+    "passed": 14369,
+    "cases": 14423
+  }
+}

@@ -1,0 +1,30 @@
+---
+// The pictures are of a real server under a small load. Take both again, in the same minute, when the dashboard's design changes.
+import light from "./dashboard-light.png";
+import dark from "./dashboard-dark.png";
+import { Image } from "astro:assets";
+import GuideLink from "./GuideLink.astro";
+const alt = "The dashboard's overview: reads and writes per second, processor, memory and connections, with charts of operations and response times.";
+const sizes = { widths: [640, 1100, 1600, 2400], sizes: "(min-width: 80rem) 75rem, 94vw" };
+---
+
+<section class="wrap" aria-labelledby="dashboard">
+  <header>
+    <h2 id="dashboard">See what it is doing</h2>
+    <p class="lead">The dashboard is part of the program. It charts the last day, says which query needs an index, and loads nothing from the internet. <GuideLink page="dashboard">Around the dashboard</GuideLink></p>
+  </header>
+  <Image class="light" src={light} alt={alt} {...sizes} />
+  <Image class="dark" src={dark} alt={alt} {...sizes} />
+</section>
+
+<style>
+  header { display: grid; gap: 1.25rem; margin-bottom: clamp(2rem, 5vw, 3.5rem); }
+  img { width: 100%; border: 1px solid var(--line); border-radius: var(--round); }
+  .dark { display: none; } /* and so it isn't loaded: pictures are lazy */
+  @media (prefers-color-scheme: dark) {
+    :global(:root:not([data-theme="light"])) .dark { display: block; }
+    :global(:root:not([data-theme="light"])) .light { display: none; }
+  }
+  :global(:root[data-theme="dark"]) .dark { display: block; }
+  :global(:root[data-theme="dark"]) .light { display: none; }
+</style>

@@ -1,0 +1,44 @@
+---
+import Page from "../../layouts/Page.astro";
+import Search from "../../guide/Search.astro";
+import { allPages, grouped, href } from "../../guide/pages";
+const groups = grouped(await allPages());
+---
+
+<Page title="Guide: KalkiDB" description="How to do everything with KalkiDB: install it, work with data, store files, run it safely, and find every feature by name.">
+  <div class="wrap guide">
+    <header>
+      <h1>Guide</h1>
+      <p class="lead">How to do everything with KalkiDB, from the first document to a cluster. The examples can be copied as they are.</p>
+      <div class="find"><Search large /></div>
+      <p class="ways">New here? Take the <a href="/guide/first-steps">first steps</a>. Coming from MongoDB? See <a href="/guide/move-from-mongodb">how to move</a>. Looking for a name? <a href="/guide/features">Every feature</a> is in one list.</p>
+    </header>
+    {groups.map((group) => (
+      <section>
+        <h2>{group.name}</h2>
+        <ul>
+          {group.pages.map((page) => (
+            <li><a href={href(page)}><strong>{page.data.title}</strong><span>{page.data.description}</span></a></li>
+          ))}
+        </ul>
+      </section>
+    ))}
+  </div>
+</Page>
+
+<style>
+  .guide { padding-block: clamp(3rem, 7vw, 5.5rem) var(--section); }
+  h1 { font-size: clamp(2.5rem, 2rem + 3vw, 4rem); }
+  .lead { margin-top: 1.25rem; }
+  .find { max-width: 40rem; margin-top: 2rem; }
+  .ways { max-width: 40rem; margin-top: 1.25rem; color: var(--muted); }
+  .ways a { color: var(--ink); text-decoration-color: var(--muted); }
+  section { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1rem 2rem; margin-top: 3.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
+  h2 { font-size: 1.375rem; letter-spacing: -0.015em; }
+  ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr)); gap: 0.25rem 1.5rem; margin: -0.625rem 0 0 -0.75rem; padding: 0; list-style: none; }
+  li a { display: block; height: 100%; padding: 0.625rem 0.75rem; border-radius: var(--round-small); text-decoration: none; }
+  li a:hover { background: var(--panel); }
+  strong { display: block; font-weight: 600; }
+  li span { display: block; margin-top: 0.125rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
+  @media (max-width: 52rem) { section { grid-template-columns: 1fr; margin-top: 2.5rem; } ul { margin-top: 0; } }
+</style>
