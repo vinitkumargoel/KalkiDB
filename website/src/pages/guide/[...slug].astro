@@ -3,11 +3,11 @@ import { render } from "astro:content";
 import Page from "../../layouts/Page.astro";
 import Contents from "../../guide/Contents.astro";
 import Search from "../../guide/Search.astro";
-import SearchDialog from "../../guide/SearchDialog.astro";
 import { allPages, groupId, groupOf, href } from "../../guide/pages";
 import { published } from "../../site";
 import { needsRepository, notPublic } from "../../guide/markdown-copy";
 import { address } from "../../seo";
+import "../../ui/code.css";
 import "../../guide/prose.css";
 
 export async function getStaticPaths() {
@@ -45,7 +45,7 @@ const data = [
       <Search />
       <nav class="contents" aria-label="Guide"><Contents here={page.id} /></nav>
     </div>
-    <!-- on a narrow screen, one bar under the header has the pages, the parts of this page and the search -->
+    <!-- on a narrow screen, one bar under the header has the pages and the parts of this one -->
     <div class="bar">
       <button type="button" class="pages" aria-haspopup="dialog">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13" /></svg>
@@ -59,9 +59,6 @@ const data = [
           </nav>
         </details>
       )}
-      <button type="button" class="look" data-search aria-label="Search the guide" aria-haspopup="dialog">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.5 4.5"></path></svg>
-      </button>
     </div>
     <article>
       <header>
@@ -105,11 +102,11 @@ const data = [
     <form method="dialog"><b>Pages of the guide</b><button>Close</button></form>
     <nav aria-label="Guide"><Contents here={page.id} /></nav>
   </dialog>
-  <SearchDialog />
 </Page>
-<noscript><style is:inline>.tabs .names { display: none !important; } .tabs figure { display: block !important; }</style></noscript>
+<noscript><style is:inline>.tabs .names { display: none !important; } .tabs .code-frame { display: block !important; } .tabs figcaption .kind { display: block !important; }</style></noscript>
 
 <script>
+  import "../../ui/copy";
   // the last pages read, which the search offers before one types
   try {
     const page = { title: document.querySelector("h1")!.textContent!, href: location.pathname.replace(/\/$/, "") };
@@ -176,19 +173,19 @@ const data = [
   });
 
   // A block whose lines are cut off gets a button that wraps them
-  const wraps = [...document.querySelectorAll<HTMLElement>(".prose figure.code")].map((figure) => {
+  const wraps = [...document.querySelectorAll<HTMLElement>(".prose .code-frame")].map((figure) => {
     const button = document.createElement("button"), pre = figure.querySelector("pre")!;
     button.type = "button";
     button.className = "wraps";
     button.textContent = "Wrap lines";
     button.hidden = true;
     button.setAttribute("aria-pressed", "false");
-    button.addEventListener("click", () => button.setAttribute("aria-pressed", String(figure.toggleAttribute("data-wrap"))));
-    figure.querySelector(".copy")!.before(button);
+    button.addEventListener("click", () => button.setAttribute("aria-pressed", String(figure.classList.toggle("wrapped"))));
+    figure.querySelector("[data-copy]")!.before(button);
     return { figure, pre, button };
   });
   function wide() {
-    const cut = wraps.map(({ figure, pre }) => figure.hasAttribute("data-wrap") || pre.scrollWidth > pre.clientWidth + 1);
+    const cut = wraps.map(({ figure, pre }) => figure.classList.contains("wrapped") || pre.scrollWidth > pre.clientWidth + 1);
     wraps.forEach(({ button }, i) => (button.hidden = !cut[i]));
   }
   let kept: string | null = null;
@@ -223,23 +220,6 @@ const data = [
     clearTimeout(quiet);
     quiet = window.setTimeout(() => (said.textContent = ""), 1800);
   }
-
-  document.querySelectorAll<HTMLButtonElement>(".copy").forEach((button) =>
-    button.addEventListener("click", async () => {
-      const code = button.closest("figure")!.querySelector("pre")!;
-      try {
-        await navigator.clipboard.writeText(code.textContent!);
-        button.textContent = "Copied";
-        say("Copied");
-      } catch {
-        // without the right to the clipboard, the text is at least selected
-        getSelection()?.selectAllChildren(code);
-        button.textContent = "Selected";
-        say("Selected: copy it with your keyboard");
-      }
-      setTimeout(() => (button.textContent = "Copy"), 1600);
-    }),
-  );
 
   // the links beside the headings: they lead there, and their address is copied
   document.querySelectorAll<HTMLAnchorElement>(".prose .anchor").forEach((a) => {
@@ -345,9 +325,8 @@ const data = [
     .side { display: none; }
     .bar { max-width: none; margin-inline: calc(-1 * var(--gutter)); }
     .bar > button { display: flex; flex: none; align-items: center; gap: 0.5rem; min-width: 2.75rem; min-height: 2.75rem; padding: 0 1rem 0 var(--gutter); border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
-    .bar > .look { justify-content: center; margin-left: auto; padding: 0 var(--gutter) 0 1rem; }
     .bar > button:focus-visible, .jump summary:focus-visible { outline-offset: -2px; }
-    .jump { padding-inline: 0.875rem; border-inline: 1px solid var(--line); }
+    .jump { padding-inline: 0.875rem; border-left: 1px solid var(--line); }
     article { padding-block: 1.75rem 4rem; }
     .turn { gap: 0.625rem; }
     .turn .of { display: none; }

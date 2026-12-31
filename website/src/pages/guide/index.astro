@@ -1,7 +1,8 @@
 ---
 import Page from "../../layouts/Page.astro";
 import Search from "../../guide/Search.astro";
-import SearchDialog from "../../guide/SearchDialog.astro";
+import Opening from "../../ui/Opening.astro";
+import Code from "../../ui/Code.astro";
 import { allPages, grouped, groupId, href, pageOf } from "../../guide/pages";
 const pages = await allPages();
 const groups = grouped(pages);
@@ -19,30 +20,22 @@ const first = pageOf(pages, "first-steps");
 ---
 
 <Page title="KalkiDB guide: MongoDB and S3, MCP and HTTP, in Rust" description="How to use KalkiDB, the AI-first database in one Rust server: MongoDB-compatible and S3-compatible, with MCP and HTTP built in.">
-  <div class="wrap guide">
-    <header>
-      <div>
-        <h1>KalkiDB guide</h1>
-        <p class="lead">How to do everything, from the first document to several servers: the database, AI agents, serverless functions and file storage.</p>
-        <div class="find">
-          <Search large />
-          <p class="tries">
-            <span>Try</span>
-            {tries.map((word) => <button type="button" data-search={word}>{word}</button>)}
-          </p>
-        </div>
-      </div>
-      <section class="quick" aria-labelledby="quick">
-        <h2 id="quick">The first document</h2>
-        <ol>
-          <li><p>Start the server</p><pre tabindex="0"><code>kalkidb --dbpath ./data</code></pre></li>
-          <li><p>Open the shell in another terminal</p><pre tabindex="0"><code>kalkidb shell shop</code></pre></li>
-          <li><p>Store something and find it again</p><pre tabindex="0"><code>{`db.orders.insertOne({ item: "tea", amount: 2 })\ndb.orders.find({ item: "tea" })`}</code></pre></li>
-        </ol>
-        <a href={href(first)}>{first.data.title}, in five minutes</a>
-      </section>
-    </header>
-
+  <Opening title="KalkiDB guide" lead="How to do everything, from the first document to several servers: the database, AI agents, serverless functions and file storage.">
+    <div class="find">
+      <Search large />
+      <p class="tries">
+        <span>Try</span>
+        {tries.map((word) => <button type="button" data-search={word}>{word}</button>)}
+      </p>
+    </div>
+    <div class="quick" slot="picture">
+      <Code label="1. Start the server" lang="bash" code="kalkidb --dbpath ./data" />
+      <Code label="2. Open the shell in another terminal" lang="bash" code="kalkidb shell shop" />
+      <Code label="3. Store something and find it again" lang="js" wrap code={`db.orders.insertOne({ item: "tea", amount: 2 })\ndb.orders.find({ item: "tea" })`} />
+      <a class="more-link" href={href(first)}>{first.data.title}, in five minutes</a>
+    </div>
+  </Opening>
+  <div class="band"><div class="wrap">
     <section class="routes" aria-labelledby="routes">
       <h2 id="routes">Where do you start?</h2>
       {routes.map((route) => (
@@ -74,31 +67,20 @@ const first = pageOf(pages, "first-steps");
         </section>
       ))}
     </section>
-  </div>
-  <SearchDialog />
+  </div></div>
 </Page>
 
 <style>
-  .guide { padding-block: clamp(2.5rem, 5vw, 4rem) var(--section); }
-  header { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 28rem); gap: 2.5rem clamp(2rem, 6vw, 5rem); align-items: center; }
-  h1 { font-size: clamp(2.5rem, 1.6rem + 3vw, 4rem); }
-  .lead { margin-top: 1.125rem; }
-  .find { margin-top: 2rem; }
+  .find { flex: 1; min-width: 0; max-width: 40rem; }
   .tries { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; color: var(--muted); font-size: 0.875rem; }
   .tries button { min-height: 2rem; padding: 0 0.625rem; border: 1px solid var(--line); border-radius: var(--round-small); background: none; color: var(--ink); font: 0.8125rem var(--mono); cursor: pointer; }
   .tries button:hover { border-color: var(--edge); background: var(--panel); }
   ol, ul { margin: 0; padding: 0; list-style: none; }
 
-  .quick { min-width: 0; padding: 1.25rem 1.5rem 0.75rem; border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); }
-  .quick h2 { font-size: 1.0625rem; letter-spacing: -0.01em; }
-  .quick li { margin-top: 0.875rem; }
-  .quick p { color: var(--muted); font-size: 0.875rem; }
-  .quick pre { margin-top: 0.25rem; padding: 0.5rem 0.75rem; border-radius: var(--round-small); background: var(--panel); font-size: 0.8125rem; line-height: 1.7; overflow-x: auto; }
-  .quick code { font-size: inherit; }
-  .quick a { display: inline-flex; align-items: center; min-height: 2.75rem; margin-top: 0.375rem; font-size: 0.9375rem; font-weight: 500; }
+  .quick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
 
   h2 { font-size: 1.75rem; }
-  .routes, .all { margin-top: clamp(3.5rem, 7vw, 5.5rem); }
+  .all { margin-top: var(--section); }
   .routes h2, .all h2 { margin-bottom: 1.25rem; }
   h3 { font-size: 1.125rem; }
   .routes section, .set { display: grid; grid-template-columns: 18rem minmax(0, 1fr); gap: 0.75rem 2.5rem; border-top: 1px solid var(--line); }
@@ -122,14 +104,12 @@ const first = pageOf(pages, "first-steps");
   .set span { display: block; margin-top: 0.125rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
 
   @media (max-width: 64rem) {
-    header { grid-template-columns: minmax(0, 1fr); }
     .routes section, .set { grid-template-columns: minmax(0, 1fr); }
     .set ul { margin-top: 0; }
   }
   @media (max-width: 40rem) {
     .set ul { grid-template-columns: minmax(0, 1fr); }
     .tries button { min-height: 2.75rem; }
-    .quick { padding-inline: 1rem; }
     .routes section { padding-block: 1.25rem; }
     .routes ol { display: grid; gap: 0.5rem; }
     .routes li:not(:last-child)::after { display: none; }

@@ -53,9 +53,9 @@ const frames = {
         const tab = node.properties["data-tab"] ?? node.properties.dataTab;
         // a title with a dot is the name of a file; the others are for the tests
         const file = /^\S+\.\w+$/.test(title ?? "") && title;
-        const button = element("button", { type: "button", className: ["copy"] }, [text("Copy")]);
+        const button = element("button", { type: "button", "data-copy": "", hidden: true }, [text("Copy")]);
         const name = element("span", { className: [file ? "file" : "kind"] }, [text(file || (inShell ? "KalkiDB shell" : (LANGUAGES[language] ?? "Text")))]);
-        ctx.replaceNode(node, element("figure", { className: ["code"], ...(tab && { "data-tab": tab }) }, [element("figcaption", {}, [name, button]), node]));
+        ctx.replaceNode(node, element("figure", { className: ["code-frame"], ...(tab && { "data-tab": tab }) }, [element("figcaption", {}, [name, button]), node]));
       },
     },
     {

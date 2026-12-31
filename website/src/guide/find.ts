@@ -10,7 +10,7 @@ export interface Found { sections: Section[]; words: string[]; total: number; /*
 const small = new Set("a an and are can do does for from how i in is it my of on or the to what with".split(" "));
 // what people call things that the guide calls otherwise
 const alike: Record<string, string[]> = {
-  auth: ["password", "sign in"], authentication: ["password", "sign in"], login: ["sign in"], ssl: ["tls"], https: ["tls"],
+  auth: ["password", "sign in", "first user"], authentication: ["password", "sign in", "first user"], login: ["password", "sign in", "first user"], ssl: ["tls"], https: ["tls"],
   join: ["$lookup"], joins: ["$lookup"], sum: ["$sum"], schema: ["validat"], crash: ["breaks"], upgrade: ["updat"], migrate: ["move"], migration: ["move"],
   lambda: ["serverless"], edge: ["cloudflare"], cluster: ["replica set", "shard"], config: ["option"], configuration: ["option"], env: ["environment variable"],
   cursor: ["mcp"], claude: ["mcp"], llm: ["mcp"], embedding: ["vector"], embeddings: ["vector"], geo: ["2dsphere"], slow: ["performance"], logs: ["log"], upload: ["putobject"], url: ["address"],
@@ -63,7 +63,7 @@ function fit(text: string, word: string): number {
 const times = (text: string, word: string) => Math.min(text.split(word).length - 1, 4);
 
 function value(k: Kept, word: string): number {
-  const inPage = fit(k.page, word) * (k.heading ? 5 : 20);
+  const inPage = fit(k.page, word) * (k.heading ? 5 : 32);
   const inText = fit(k.text, word), inCode = fit(k.code, word);
   return fit(k.heading, word) * 14 + inPage + inText * (2 + times(k.text, word)) + inCode * (1 + times(k.code, word) / 2);
 }
