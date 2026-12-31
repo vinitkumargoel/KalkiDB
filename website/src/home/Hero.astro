@@ -1,28 +1,140 @@
 ---
+// The opening: what KalkiDB is, and the four ways into its one server, each with an example on the same shop.
+// All but MongoDB's port are off until their option is given. The examples were run on one server: after an order of 3 teas, they give the agent's answer.
 import Symbol from "./Symbol.astro";
+import { headline } from "../site";
+import benchmarks from "../../../docs/benchmarks.json";
+
+// Both databases on one machine on one day, so nothing here is an estimate.
+const reads = benchmarks.sections.find((s) => s.id === "check")?.rows.find((r) => r.id === "check.read-by-id-64-connections")?.values as { kalkidb: number; mongodb: number } | undefined;
+if (!reads) throw new Error("Hero.astro: the reads measured side by side are not where they were in docs/benchmarks.json");
+const count = (n: number) => n.toLocaleString("en-US");
+
+const ways = [
+  {
+    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Grok Build",
+    talk: { ask: "How many teas did we sell?", tool: "aggregate", on: "shop.orders", answer: "5 teas, in 2 orders." },
+  },
+  {
+    name: "MongoDB drivers", port: 27017, page: "/mongodb-compatibility", who: "Node.js, Python, Go, Mongoose",
+    code: `await orders.insertOne({\n  item: "tea",\n  amount: 2,\n});`,
+  },
+  {
+    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "AWS SDKs, aws cli, rclone",
+    code: `aws s3 cp receipt.pdf \\\n  s3://shop/receipts/1.pdf`,
+  },
+  {
+    name: "HTTP for serverless", port: 30017, page: "/serverless", who: "Cloudflare Workers, Vercel, Amplify",
+    code: `await connect(url, key)\n  .db("shop")\n  .collection("orders")\n  .find().toArray();`,
+  },
+];
+const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
 ---
 
 <section class="wrap hero">
   <div class="words">
-    <h1>Keep your MongoDB code. Change one line.</h1>
-    <p class="lead">KalkiDB is a small, fast database that speaks MongoDB's protocol. Your drivers, queries and tools already know how to talk to it.</p>
+    <h1>{headline.replace("and S3", "and\u00a0S3")}</h1>
+    <p class="lead"><span class="keep">MongoDB-compatible</span> documents and <span class="keep">S3-compatible</span> files, in one server written in Rust. AI agents connect over MCP, and serverless functions over HTTP.</p>
     <div class="buttons">
-      <a class="button main" href="/guide">Read the guide</a>
-      <a class="button" href="/numbers">See the numbers</a>
+      <a class="button main" href="/guide/first-steps">Get started</a>
+      <a class="button" href="/guide/ai-agents">Connect an AI agent</a>
     </div>
-    <p class="beta">In beta: try it beside MongoDB, not yet instead of it. <a href="#before">What to know first</a></p>
+    <p class="speed"><strong>{count(reads.kalkidb)} reads a second, where MongoDB does {count(reads.mongodb)}.</strong> Reads by id, both with 2 cores of one machine and 64 connections. <a href="/numbers">See the numbers</a></p>
+    <p class="beta">In beta, and the S3 part is new. <a href="#before">What to know first</a></p>
   </div>
   <div class="symbol"><Symbol /></div>
+
+  <div class="server">
+    <ul aria-label="Four ways into one KalkiDB server">
+      {ways.map((way) => (
+        <li>
+          <p class="name"><a href={way.page}>{way.name}</a> <code>:{way.port}</code></p>
+          <p class="who">{way.who}</p>
+          {way.code && <pre><code>{way.code}</code></pre>}
+          {way.talk && (
+            <div class="talk">
+              <p>“{way.talk.ask}”</p>
+              <p class="tool"><code>{way.talk.tool}</code> on <code>{way.talk.on}</code></p>
+              <p>{way.talk.answer}</p>
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+    <p class="start"><span>One command opens all four:</span> <code>kalkidb {options.map((option) => <><span>{option}</span>{" "}</>)}</code></p>
+  </div>
 </section>
 
 <style>
-  .hero { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: clamp(2rem, 5vw, 5rem); align-items: center; padding-block: clamp(2.5rem, 6vw, 5.5rem) clamp(2.5rem, 5vw, 4.5rem); }
-  .lead { margin-top: 1.5rem; max-width: 34rem; }
-  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
-  .beta { margin-top: 1.5rem; color: var(--muted); font-size: var(--text-small); }
-  .symbol { justify-self: end; width: min(100%, 29rem); }
-  @media (max-width: 56rem) {
-    .hero { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
-    .symbol { order: -1; justify-self: start; width: 11rem; margin-left: -0.5rem; }
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr);
+    grid-template-areas: "words symbol" "server server";
+    column-gap: clamp(2rem, 5vw, 4.5rem);
+    padding-block: clamp(2rem, 4vw, 3.25rem) clamp(2.5rem, 5vw, 4.5rem);
+  }
+  .words { grid-area: words; align-self: center; padding-bottom: 2.25rem; }
+  h1 { font-size: min(3.625rem, 4.4vw); } /* "The AI-first database" stays on one line */
+  .keep { white-space: nowrap; }
+  .lead { margin-top: 1.25rem; max-width: 35rem; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
+  .speed { margin-top: 1.5rem; max-width: 35rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.5; }
+  .speed a { white-space: nowrap; }
+  .speed strong { color: var(--ink); font-weight: 600; }
+  .beta { margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
+  .symbol { grid-area: symbol; justify-self: center; align-self: end; width: min(100%, 26rem); padding-bottom: 2.25rem; }
+
+  /* The one server: its four ways in open one after another, once, and then the agent answers. */
+  .server { grid-area: server; position: relative; border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); }
+  ul { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
+  li { position: relative; min-width: 0; padding: 1.25rem 1.25rem 1.375rem; }
+  li + li { border-left: 1px solid var(--line); }
+  li::before { content: ""; position: absolute; top: -1px; left: 1.25rem; width: 1.5rem; height: 2px; background: var(--accent); transform-origin: left; animation: open 0.4s ease-out backwards; }
+  li:nth-child(1)::before { animation-delay: 0.3s; }
+  li:nth-child(2)::before { animation-delay: 0.45s; }
+  li:nth-child(3)::before { animation-delay: 0.6s; }
+  li:nth-child(4)::before { animation-delay: 0.75s; }
+  @keyframes open { from { transform: scaleX(0); } }
+  .name { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 0.5rem; font-size: 1rem; font-weight: 600; line-height: 1.4; }
+  .name a { text-decoration: none; }
+  .name a:hover { text-decoration: underline; }
+  .name code { color: var(--muted); font-size: 0.8125rem; font-weight: 400; }
+  .who { color: var(--muted); font-size: var(--text-small); line-height: 1.45; }
+  pre, .talk { margin-top: 0.875rem; font-size: 0.8125rem; line-height: 1.65; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre code { font-size: inherit; }
+  .talk { display: grid; gap: 0.25rem; font-size: 0.875rem; line-height: 1.5; }
+  .tool { color: var(--muted); }
+  .talk p + p { animation: appear 0.4s ease-out 0.6s backwards; }
+  .talk p + p + p { animation-delay: 1s; }
+  @keyframes appear { from { opacity: 0; } }
+  .start { display: flex; flex-wrap: wrap; gap: 0.125rem 0.75rem; align-items: baseline; padding: 0.875rem 1.25rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  .start > span { color: var(--muted); }
+  .start code { font-size: 0.8125rem; }
+  .start code span { white-space: nowrap; } /* an option stays with its port */
+
+  @media (max-width: 68rem) {
+    ul { grid-template-columns: 1fr 1fr; }
+    li + li:nth-child(3) { border-left: 0; }
+    li:nth-child(n + 3) { border-top: 1px solid var(--line); }
+    li:nth-child(n + 3)::before { display: none; }
+  }
+  @media (max-width: 48rem) {
+    .hero { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "symbol" "server"; padding-top: 1.75rem; }
+    h1 { font-size: min(3.5rem, 9.6vw); } /* and here "MongoDB and S3." */
+    .words { padding-bottom: 1.75rem; }
+    .symbol { width: 11rem; padding-bottom: 1.25rem; }
+  }
+  @media (max-width: 36rem) {
+    ul { grid-template-columns: minmax(0, 1fr); }
+    li { padding: 1rem 1rem 1.125rem; }
+    li + li { border-left: 0; border-top: 1px solid var(--line); }
+    li + li::before { display: none; }
+    li::before { left: 1rem; }
+    .start { padding-inline: 1rem; }
+  }
+  /* small links need room for a tap */
+  @media (pointer: coarse) {
+    .speed a, .beta a, .name a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
   }
 </style>

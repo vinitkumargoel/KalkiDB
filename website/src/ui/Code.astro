@@ -1,0 +1,35 @@
+---
+// Code in a frame, always on steel, with its file or program above it and a button that copies.
+//   <Code label="Terminal" lang="bash" code={`kalkidb --auth`} />
+//   <Code label="orders.js" lang="js" code={…} mark={[3, 4]} />   lines 3 and 4 stand out and the others step back
+import { Code as Lines } from "astro:components";
+import "./code.css";
+import theme from "./code-theme";
+interface Props {
+  code: string;
+  lang?: "bash" | "js" | "ts" | "python" | "go" | "rust" | "json" | "yaml" | "java" | "csharp" | "text";
+  label?: string;
+  mark?: number[];
+  /** Long lines go on below instead of scrolling. */
+  wrap?: boolean;
+  /** Without a frame, for code that stands in a frame already. */
+  bare?: boolean;
+  copy?: boolean;
+}
+const { code, lang = "bash", label = "Terminal", mark = [], wrap = false, bare = false, copy = true } = Astro.props;
+const marks = {
+  name: "kalkidb-marks",
+  line(node: any, line: number) {
+    if (mark.includes(line)) node.properties["data-mark"] = "";
+  },
+};
+---
+
+<figure class:list={["code-frame", { bare, wrapped: wrap, marked: mark.length > 0 }]}>
+  <figcaption><span>{label}</span>{copy && <button type="button" data-copy aria-label={`Copy: ${label}`} hidden>Copy</button>}</figcaption>
+  <Lines code={code} lang={lang} theme={theme as any} transformers={[marks]} />
+</figure>
+
+<script>
+  import "./copy";
+</script>

@@ -1,31 +1,140 @@
 ---
-import { published, repository } from "../site";
-const steps = [
-  ...(published ? [{ text: "Build it. This takes a few minutes, and needs Linux, Rust and a C compiler.", code: `git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release` }] : []),
-  { text: "Start it. The data goes into that directory.", code: `${published ? "./" : ""}kalkidb --dbpath ./data` },
-  { text: "Look around, in the shell or in the dashboard at localhost:28017.", code: `${published ? "./" : ""}kalkidb shell` },
-  { text: "Copy a database over from MongoDB, here with KalkiDB on port 27018, and run your tests against it.", code: "mongodump --uri mongodb://localhost:27017 --db shop --archive |\n  mongorestore --uri mongodb://localhost:27018 --archive" },
+// The first three steps: start everything, make a user, make keys. The guide has the walk that follows.
+// The start command was run against the server. With `published` on, the ways to get the program come first.
+import { image, published, repository } from "../site";
+import Code from "../ui/Code.astro";
+import GuideLink from "./GuideLink.astro";
+
+const run = published ? "./kalkidb" : "kalkidb";
+const terminal = (code: string, label = "Terminal") => ({ label, code });
+
+const get = [
+  terminal(`git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release`, "Build from source: Linux, Rust, a C compiler"),
+  terminal(
+    `openssl rand -hex 24 > kalkidb-password\nsudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password\ndocker run -d --name kalkidb --stop-timeout 60 -v kalkidb-data:/data \\\n  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \\\n  -p 127.0.0.1:29017:29017 -p 127.0.0.1:30017:30017 \\\n  -p 127.0.0.1:31017:31017 \\\n  -e KALKIDB_ROOT_USERNAME=admin \\\n  -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \\\n  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \\\n  ${image}:latest \\\n  --dashboard 0.0.0.0:28017 --s3 0.0.0.0:31017 \\\n  --mcp 0.0.0.0:29017 --http 0.0.0.0:30017`,
+    "Or Docker, which does steps 1 and 2",
+  ),
 ];
+
+const steps = [
+  ...(published ? [{ title: "Get the program", text: "", blocks: get, unnumbered: true }] : []),
+  {
+    title: "Start the server with everything on",
+    text: "One program for documents, files, AI agents and HTTP. `--auth` makes everyone sign in or bring a key. Only the database? `--dbpath ./data` is enough.",
+    blocks: [terminal(`${run} --dbpath ./data --auth --s3 31017 --mcp 29017 --http 30017`)],
+  },
+  {
+    title: "Make the first user",
+    text: "In a second terminal on the same machine. It asks for a password.",
+    blocks: [terminal(`${run} shell admin \\\n  --eval 'db.createUser({\n    user: "admin", pwd: passwordPrompt(), roles: ["root"] })'`)],
+  },
+  {
+    title: "Make keys in the dashboard",
+    text: "Open `localhost:28017` and sign in. Each door has its own keys, and each key opens only what you choose.",
+    keys: [
+      ["Programs that store files", "Buckets, tab Keys"],
+      ["AI agents such as Claude Code", "Agents, New agent"],
+      ["Serverless functions", "API keys, New key"],
+    ],
+  },
+];
+
+const ports = [
+  { number: 27017, name: "Database, MongoDB's protocol", on: "always on" },
+  { number: 28017, name: "Dashboard, in a browser", on: "always on" },
+  { number: 29017, name: "AI agents, MCP", on: "with --auth --mcp 29017" },
+  { number: 30017, name: "Serverless functions, HTTP", on: "with --auth --http 30017" },
+  { number: 31017, name: "Files, S3's protocol", on: "with --auth --s3 31017" },
+];
+
+const next = [
+  ["files", "Store a first file over S3"],
+  ["ai-agents", "Let an AI agent in over MCP"],
+  ["http-api", "Call it from a serverless function"],
+  ["move-from-mongodb", "Move your data from MongoDB"],
+];
+
+/** What stands between backticks in a sentence is code. */
+const words = (text: string) => text.split("`").map((part, i) => ({ part, code: i % 2 === 1 }));
 ---
 
 <section aria-labelledby="start">
   <div class="wrap">
-    <header>
-      <h2 id="start">Try it with your own data</h2>
-      {!published && <p class="lead">The downloads aren't public yet. This is all it takes once you have the program.</p>}
-      <a class="button main" href="/guide">Read the guide</a>
-    </header>
-    <ol>
-      {steps.map((step) => <li><p>{step.text}</p><pre tabindex="0"><code>{step.code}</code></pre></li>)}
-    </ol>
+    <div class="grid">
+      <header>
+        <h2 id="start">Try it with your own data</h2>
+        <p class="lead">{published ? "Get the program, then three steps." : "The downloads aren't public yet. This is all it takes once you have the program."}</p>
+      </header>
+      <aside aria-labelledby="ports">
+        <h3 id="ports">What listens where</h3>
+        <dl>
+          {ports.map((port) => <div><dt>{port.name}<span>{port.on}</span></dt><dd>{port.number}</dd></div>)}
+        </dl>
+        <p class="only">All of them answer only this machine until you say otherwise. No server wanted? <GuideLink page="embedded">Use it as a library</GuideLink> in Python, Node.js, Rust or C.</p>
+      </aside>
+      <div class="walk">
+        <ol>
+          {steps.map((step) => (
+            <li class:list={[{ plain: "unnumbered" in step }]}>
+              <h3>{step.title}</h3>
+              {step.text && <p>{words(step.text).map((w) => w.code ? <code>{w.part}</code> : w.part)}</p>}
+              {step.blocks?.map((block) => (
+                <div class="code"><Code label={block.label} code={block.code} /></div>
+              ))}
+              {step.keys && (
+                <ul class="keys">
+                  {step.keys.map(([who, where]) => <li><span>{who}</span><strong>{where}</strong></li>)}
+                </ul>
+              )}
+            </li>
+          ))}
+        </ol>
+        <ul class="next" aria-label="Next, in the guide">
+          {next.map(([page, text]) => <li><GuideLink page={page}>{text}</GuideLink></li>)}
+        </ul>
+      </div>
+    </div>
   </div>
 </section>
 
 <style>
-  section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
-  .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); }
-  header { display: grid; gap: 1.25rem; align-content: start; justify-items: start; }
-  ol { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
-  pre { margin-top: 0.625rem; padding: 0.875rem 1.125rem; border-radius: var(--round-small); background: var(--panel); overflow-x: auto; font-size: 0.9375rem; line-height: 1.65; }
-  @media (max-width: 56rem) { .wrap { grid-template-columns: minmax(0, 1fr); } }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); grid-template-rows: auto 1fr; gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
+  header { display: grid; gap: 1.25rem; }
+  .walk { grid-column: 2; grid-row: 1 / span 2; min-width: 0; }
+  aside h3 { font-size: 1rem; }
+  dl { margin: 0.75rem 0 0; border-bottom: 1px solid var(--line); }
+  dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.75rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  dt span { display: block; color: var(--muted); }
+  .only { margin-top: 1rem; color: var(--muted); font-size: var(--text-small); }
+  dd { font-family: var(--mono); }
+
+  /* the numbers stand on one line that runs through the steps */
+  ol { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+  ol > li { counter-increment: step; position: relative; padding: 0 0 2.25rem 3.25rem; min-width: 0; }
+  ol > li::before { content: counter(step); position: absolute; left: 0; top: -0.25rem; width: 2rem; height: 2rem; display: grid; place-items: center; border: 1px solid var(--edge); border-radius: 50%; font: 500 var(--text-small) var(--mono); }
+  ol > li:not(:last-child)::after { content: ""; position: absolute; left: 1rem; top: 2.25rem; bottom: 0.75rem; border-left: 1px solid var(--line); }
+  ol > li > p { margin-top: 0.375rem; color: var(--muted); }
+  ol > li > p code { overflow-wrap: anywhere; color: var(--ink); }
+
+  ol > li.plain { counter-increment: none; }
+  ol > li.plain::before, ol > li.plain::after { content: none; }
+
+  .code { margin-top: 0.75rem; }
+
+  .keys { margin: 0.75rem 0 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
+  .keys li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.625rem; border-top: 1px solid var(--line); }
+  .keys strong { font-weight: 500; }
+
+  .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
+  .next li :global(a) { display: block; padding-block: 0.75rem; border-top: 1px solid var(--line); font-weight: 500; }
+
+
+  @media (max-width: 56rem) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    .walk { grid-column: 1; grid-row: auto; }
+    aside { order: 1; }
+    ol > li { padding-left: 2.5rem; }
+    ol > li::before { width: 1.75rem; height: 1.75rem; }
+    ol > li:not(:last-child)::after { left: 0.875rem; }
+  }
 </style>
