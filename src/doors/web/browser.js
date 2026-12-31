@@ -4,19 +4,24 @@
 // pages are made of; nothing here runs before that has.
 
 // ---- signs and kinds ----
-const FILE_SIGNS = {
-  film: '<rect x="3" y="5" width="13" height="14" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>', sound: '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
-  text: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4"/>', code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/>', sheet: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/>',
-  archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>', download: '<path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5M4.5 20h15"/>', upload: '<path d="M12 16V5M7.5 9L12 4.5 16.5 9M4.5 20h15"/>',
-  link: '<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3-3A4.5 4.5 0 0 0 13 4.6l-1 1M14 10a4.5 4.5 0 0 0-6.4 0l-3 3A4.5 4.5 0 0 0 11 19.4l1-1"/>', dots: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="2.8"/>', trash: '<path d="M4 7h16M9.5 7V4.5h5V7M6 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5L18 7M10 11v6M14 11v6"/>',
-  move: '<path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 13.5h6M12.5 11l2.5 2.5-2.5 2.5"/>', rename: '<path d="M4 20l1-4.5L16 4.5a2.1 2.1 0 0 1 3 0l.5.5a2.1 2.1 0 0 1 0 3L8.5 19z"/>', duplicate: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>', list: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
-  grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>', refresh: '<path d="M20 11a8 8 0 0 0-14.3-4L3.5 9.5M3.5 4.5v5h5M4 13a8 8 0 0 0 14.3 4l2.2-2.5M20.5 19.5v-5h-5"/>',
-  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>', expand: '<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>', details: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>', plus: '<path d="M12 5v14M5 12h14"/>',
-  newfolder: '<path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/>', back: '<path d="M15 6l-6 6 6 6"/>', down: '<path d="M6 9.5l6 6 6-6"/>', up: '<path d="M6 14.5l6-6 6 6"/>', restore: '<path d="M4 9h10a6 6 0 0 1 0 12h-3M8 4.5L3.5 9 8 13.5"/>', cross: '<path d="M6 6l12 12M18 6L6 18"/>',
-};
-const fsign = k => FILE_SIGNS[k] ? `<svg class="s" viewBox="0 0 24 24" aria-hidden="true">${FILE_SIGNS[k]}</svg>` : sign(k);
-/** A button with a sign alone. Its name is read out, and shown when the pointer rests on it. */
-const signBtn = (act, k, name, arg = "", cls = "", more = "") => `<button type="button" class="only tipped ${cls}" data-act="${act}" data-arg="${esc(arg)}" aria-label="${esc(name)}" data-tip="${esc(name)}" ${more}>${fsign(k)}</button>`;
+/** A button with only a sign, with more attributes. */
+const signBtnWith = (more, ...of) => signBtn(...of).replace("<button", `<button ${more}`);
+Object.assign(SIGNS, {
+  film: '<rect x="3" y="5" width="13" height="14" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
+  sound: '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
+  text: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4"/>',
+  code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14"/>',
+  sheet: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M10 10v10"/>',
+  archive: '<rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>',
+  move: '<path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM9 13.5h6M12.5 11l2.5 2.5-2.5 2.5"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+  grid: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>',
+  eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
+  expand: '<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>',
+  newfolder: '<path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5"/>',
+  back: '<path d="M15 6l-6 6 6 6"/>',
+  restore: '<path d="M4 9h10a6 6 0 0 1 0 12h-3M8 4.5L3.5 9 8 13.5"/>',
+});
 
 /** How a file is called and which sign it has: [sign, words]. Programs often send no type, and then its name tells. */
 const NAMED_TYPES = { "application/pdf": "PDF", "application/json": "JSON", "application/zip": "ZIP archive", "application/gzip": "GZIP archive", "image/svg+xml": "SVG image", "text/plain": "Text", "text/csv": "CSV", "text/html": "HTML", "text/css": "CSS", "text/markdown": "Markdown", "text/javascript": "JavaScript", "application/javascript": "JavaScript", "application/xml": "XML", "text/xml": "XML", "video/quicktime": "QuickTime video", "audio/mpeg": "MP3 audio" };
@@ -30,10 +35,10 @@ function kindOfFile(f) {
 }
 /** Pictures up to this size are shown small beside their names, and up to the second as tiles: each comes whole from the server. */
 const THUMBS = [1e6, 6e6];
-const fileSign = (f, large) => { const [k] = kindOfFile(f); return `<span class="kind k-${k}">${f.view === "image" && Number(f.size) && Number(f.size) <= THUMBS[+!!large] && !F.gone ? `<img class="thumb" src="${esc(viewUrl(f.key, "", 1))}" alt="" loading="lazy" decoding="async" draggable="false">` : ""}${fsign(k === "pdf" ? "text" : k)}</span>` };
-const FOLDER_SIGN = () => `<span class="kind k-folder">${fsign("files")}</span>`;
+const fileSign = (f, large) => { const [k] = kindOfFile(f); return `<span class="kind k-${k}">${f.view === "image" && Number(f.size) && Number(f.size) <= THUMBS[+!!large] && !F.gone ? `<img class="thumbnail" src="${esc(viewUrl(f.key, "", 1))}" alt="" loading="lazy" decoding="async" draggable="false">` : ""}${sign(k === "pdf" ? "text" : k)}</span>` };
+const FOLDER_SIGN = () => `<span class="kind k-folder">${sign("files")}</span>`;
 // a picture that can't be shown gives way to its sign (an event of this kind doesn't rise, so it is caught on its way down)
-document.addEventListener("error", e => { if (e.target.matches?.("img.thumb")) e.target.remove() }, true);
+document.addEventListener("error", e => { if (e.target.matches?.("img.thumbnail")) e.target.remove() }, true);
 
 /** Which file the panel shows, for those who can't see it. */
 function markOpen(key) { for (const r of $$("#fblist [data-key]")) { const on = r.dataset.key === key; r.classList.toggle("on", on); if (on) r.setAttribute("aria-current", "true"); else r.removeAttribute("aria-current") } }
@@ -51,13 +56,13 @@ const listed = () => F.list ? F.list.files.filter(f => !isMark(f)) : [];
 const fileOf = key => F.list?.files.find(f => f.key === key);
 
 /** The buttons at the right of the page's head. */
-const filesRight = () => F.writes ? btn("newfolder", `${fsign("newfolder")}New folder`, "signed") + `<span class="split">${btn("upload", `${fsign("upload")}Upload files`, "main signed")}<button type="button" class="main only" data-act="upmenu" aria-haspopup="menu" aria-label="More ways to upload">${fsign("down")}</button></span>` : "";
+const filesRight = () => F.writes ? btn("newfolder", `${sign("newfolder")}New folder`, "signed") + `<span class="join">${btn("upload", `${sign("upload")}Upload files`, "main signed")}<button type="button" class="main only" data-act="upmenu" aria-haspopup="menu" aria-label="More ways to upload">${sign("down")}</button></span>` : "";
 function bucketPage() {
   return `${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}<div class="fb" id="fb" data-bucket="${esc(F.bucket)}">
 <div id="fbtools" class="fbtools">${fileTools()}</div>
 <section class="fbcard" aria-label="Files"><div class="fbtop"><nav class="path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
 }
-const dropNote = () => `<div>${fsign("upload")}<b>Drop to upload</b><span>to ${esc(plain(`${F.bucket}/${F.folder}`))}</span></div>`;
+const dropNote = () => `<div>${sign("upload")}<b>Drop to upload</b><span>to ${esc(plain(`${F.bucket}/${F.folder}`))}</span></div>`;
 /** What is listed, in numbers. */
 function summary() {
   if (!F.list) return "";
@@ -69,12 +74,12 @@ function filePath() {
   if (F.find && !F.gone) {
     const n = listed().length, set = [F.find.text && `for “${esc(plain(F.find.text))}”`, ...Object.entries(FILTERS).map(([t, f]) => { const x = f(F.find); return x && `<span class="help">${t.toLowerCase()}</span> ${esc(x)}` })].filter(Boolean).join(", ");
     const scope = F.folder ? `<div class="seg" role="group" aria-label="Where to look">${[["", "Whole bucket"], ["1", "This folder"]].map(([k, t]) => `<button type="button" data-act="scope" data-arg="${k}" aria-pressed="${(F.find.here || "") === k}">${t}</button>`).join("")}</div>` : "";
-    return `${fsign("search")}<b class="results" role="status">${!F.list ? "Looking" : `${num(n)}${F.list.next ? " or more" : ""} ${n === 1 ? "result" : "results"}`} <span>${set}</span></b><span class="end2">${scope}</span>`;
+    return `${sign("search")}<b class="results" role="status">${!F.list ? "Looking" : `${num(n)}${F.list.next ? " or more" : ""} ${n === 1 ? "result" : "results"}`} <span>${set}</span></b><span class="end2">${scope}</span>`;
   }
   const all = [F.bucket, ...parts].map((p, i) => [plain(p) || "/", parts.slice(0, i).map(p => p + "/").join("")]), last = all.length - 1;
   // (of a deep path only the ends are shown, and the rest is in a menu)
   const shown = all.map(([t, to], i) => i === last ? `<b title="${esc(t)}">${esc(t)}</b>` : last > 4 && i > 0 && i < last - 1 ? i === 1 ? `<button type="button" data-act="pathmenu" aria-haspopup="menu" aria-label="Folders between">…</button>` : "" : `<a href="${esc(placeUrl(F.bucket, to))}" data-act="folder" data-arg="${esc(to)}" data-drop="${esc(to)}" title="${esc(t)}">${esc(t)}</a>`).filter(Boolean);
-  return `${fsign("buckets")}${shown.join(`<span class="help" aria-hidden="true">/</span>`)}${signBtn("copy", "duplicate", "Copy S3 address", `s3://${F.bucket}/${F.folder}`, "ghost")}${sum}`;
+  return `${sign("buckets")}${shown.join(`<span class="help" aria-hidden="true">/</span>`)}${signBtn("copy", "copy", "Copy S3 address", `s3://${F.bucket}/${F.folder}`, "ghost")}${sum}`;
 }
 
 // ---- filters ----
@@ -87,13 +92,13 @@ const FILTERS = {
 };
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 function fileTools() {
-  const w = F.find || {}, views = `<div class="seg" role="group" aria-label="Show as">${[["list", "List"], ["tiles", "Tiles"]].map(([k, t]) => `<button type="button" class="tipped" data-act="fview" data-arg="${k}" aria-pressed="${FB.view === k}" aria-label="${t}" data-tip="${t}">${fsign(k === "tiles" ? "grid" : k)}</button>`).join("")}</div>`;
-  const right = `<div class="row end">${F.keeps || F.gone ? `<button type="button" class="signed toggle" data-act="goners" aria-pressed="${F.gone}" title="Deleted files">${fsign("trash")}Deleted files</button>` : ""}${signBtn("refiles", "refresh", "Refresh")}${F.gone ? "" : views}${signBtn("toolmenu", "dots", "More", "", "narrow", 'aria-haspopup="menu"')}</div>`;
+  const w = F.find || {}, views = `<div class="seg" role="group" aria-label="Show as">${[["list", "List"], ["tiles", "Tiles"]].map(([k, t]) => `<button type="button" data-act="fview" data-arg="${k}" aria-pressed="${FB.view === k}" aria-label="${t}" data-tip="${t}">${sign(k === "tiles" ? "grid" : k)}</button>`).join("")}</div>`;
+  const right = `<div class="row end">${F.keeps || F.gone ? `<button type="button" class="signed toggle" data-act="goners" aria-pressed="${F.gone}" title="Deleted files">${sign("trash")}Deleted files</button>` : ""}${signBtn("refiles", "refresh", "Refresh")}${F.gone ? "" : views}${signBtnWith('aria-haspopup="menu"', "toolmenu", "more", "More", "", "narrow")}</div>`;
   if (F.gone) return `<p class="help">Files that were deleted ${F.folder ? "from this folder and those in it" : "from this bucket"}, of which older versions are kept.</p>${right}`;
   const field = (name, t, more) => `<label>${t}<input name="${name}" value="${esc(w[name] || "")}" autocomplete="off" ${more}></label>`;
-  const chip = (t, body) => { const set = FILTERS[t](w); return `<details class="chip ${set ? "set" : ""}" name="filter"><summary>${set ? "" : fsign("plus")}<span>${t}</span>${set ? `<b>${esc(set)}</b>` : ""}</summary><div class="pop">${body}</div></details>` };
+  const chip = (t, body) => { const set = FILTERS[t](w); return `<details class="chip ${set ? "set" : ""}" name="filter"><summary>${set ? "" : sign("plus")}<span>${t}</span>${set ? `<b>${esc(set)}</b>` : ""}</summary><div class="pop">${body}</div></details>` };
   const quick = (t, more) => `<button type="button" aria-pressed="${Object.entries(more).every(([k, v]) => (w[k] || "") === v)}" data-act="quick" data-arg="${esc(JSON.stringify(more))}">${t}</button>`, ago = n => isoDay(new Date(Date.now() - n * 864e5)), use = '<button class="main">Apply</button>';
-  return `<form class="find files fbfind" data-form="filefind"><label class="with seekfile">${fsign("search")}<input name="text" value="${esc(w.text || "")}" placeholder="Find by name in this bucket" aria-label="Part of the name" autocomplete="off" spellcheck="false" enterkeyhint="search"><kbd>/</kbd>${w.text ? signBtn("notext", "cross", "Clear the name", "", "ghost") : ""}</label>
+  return `<form class="find files fbfind" data-form="filefind"><label class="with seekfile">${sign("search")}<input name="text" value="${esc(w.text || "")}" placeholder="Find by name in this bucket" aria-label="Part of the name" autocomplete="off" spellcheck="false" enterkeyhint="search"><kbd>/</kbd>${w.text ? signBtn("notext", "close", "Clear the name", "", "ghost") : ""}</label>
 ${chip("Kind", `<div class="picks" role="radiogroup" aria-label="Kind">${[["", "Any kind"], ...Object.entries(FILE_KINDS)].map(([k, t]) => `<label><input type="radio" name="kind" value="${k}" ${(w.kind || "") === k ? "checked" : ""}>${t}</label>`).join("")}</div>`)}
 ${chip("Size", `<div class="quick">${quick("Up to 1 MB", { least: "", most: "1" })}${quick("Over 10 MB", { least: "10", most: "" })}${quick("Over 100 MB", { least: "100", most: "" })}</div><div class="pair">${field("least", "At least, in MB", 'inputmode="decimal" placeholder="0"')}${field("most", "At most, in MB", 'inputmode="decimal" placeholder="Any"')}</div>${use}`)}
 ${chip("Stored", `<div class="quick">${quick("Today", { since: ago(0), until: "" })}${quick("Last 7 days", { since: ago(6), until: "" })}${quick("Last 30 days", { since: ago(29), until: "" })}</div><div class="pair">${field("since", "Since", 'type="date"')}${field("until", "Until", 'type="date"')}</div>${use}`)}
@@ -107,7 +112,7 @@ const sorter = (by, t) => btn("sortfiles", `${t}${F.sort === by ? F.down ? " ↓
 const sorted = by => F.sort === by ? `aria-sort="${F.down ? "descending" : "ascending"}"` : "";
 // (one entry of the list is in the order of the key Tab, and the arrow keys lead to the others: X chooses, Shift F10 opens the menu)
 const pickBox = (key, name) => `<label class="hit"><input type="checkbox" tabindex="-1" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></label>`;
-const moreBtn = (key, name) => signBtn("filemenu", "dots", "More", key, "ghost", `tabindex="-1" aria-haspopup="menu"`).replace('aria-label="More"', `aria-label="More for ${esc(plain(name))}"`);
+const moreBtn = (key, name) => signBtnWith(`tabindex="-1" aria-haspopup="menu"`, "filemenu", "more", "More", key, "ghost").replace('aria-label="More"', `aria-label="More for ${esc(plain(name))}"`);
 /** All that is shown, folders first: [key, name, file, or null for a folder]. */
 const entries = () => { const base = listBase(); return [...F.list.folders.map(f => [f, f.slice(base.length), null]), ...listed().map(f => [f.key, f.key.slice(base.length) || "(the folder itself)", f])] };
 /** A name, with the folders before it paler. */
@@ -131,7 +136,7 @@ const orderBar = all => `<div class="fborder ${FB.view === "tiles" ? "" : "narro
 function fileTable(all) {
   const row = ([key, name, f]) => {
     const what = f && !F.gone && kindOfFile(f)[1];
-    return `<tr ${rowHead(key, f)}><td class="box">${pickBox(key, name)}</td><td class="cut" title="${esc(plain(key))}" data-sub="${!f ? "Folder" : F.gone ? `Deleted ${esc(lately(f.at))}` : `${size(f.size)} · ${esc(lately(f.at))}`}"><span class="entry">${f ? fileSign(f) : FOLDER_SIGN()}${nameOfEntry(key, name, f)}</span></td>${F.gone ? "" : `<td class="what ${f ? "" : "help"}" title="${f ? esc(f.type) : ""}">${f ? esc(plain(what)) : "Folder"}</td><td class="n">${f ? size(f.size) : '<span class="help">–</span>'}</td>`}<td class="nowrap when" ${f ? `title="${esc(f.at.toLocaleString("en-GB"))}"` : ""}>${f ? lately(f.at) : '<span class="help">–</span>'}</td><td class="acts2">${F.gone ? F.writes ? signBtn("undelete", "restore", "Bring back", key, "ghost", 'tabindex="-1"') : "" : `${f ? signBtn("getfile", "download", "Download", key, "ghost quiet", 'tabindex="-1"') : ""}${moreBtn(key, name)}`}</td></tr>`;
+    return `<tr ${rowHead(key, f)}><td class="box">${pickBox(key, name)}</td><td class="cut" title="${esc(plain(key))}" data-sub="${!f ? "Folder" : F.gone ? `Deleted ${esc(lately(f.at))}` : `${size(f.size)} · ${esc(lately(f.at))}`}"><span class="entry">${f ? fileSign(f) : FOLDER_SIGN()}${nameOfEntry(key, name, f)}</span></td>${F.gone ? "" : `<td class="what ${f ? "" : "help"}" title="${f ? esc(f.type) : ""}">${f ? esc(plain(what)) : "Folder"}</td><td class="n">${f ? size(f.size) : '<span class="help">–</span>'}</td>`}<td class="nowrap when" ${f ? `title="${esc(f.at.toLocaleString("en-GB"))}"` : ""}>${f ? lately(f.at) : '<span class="help">–</span>'}</td><td class="acts2">${F.gone ? F.writes ? signBtnWith('tabindex="-1"', "undelete", "restore", "Bring back", key, "ghost") : "" : `${f ? signBtnWith('tabindex="-1"', "getfile", "download", "Download", key, "ghost quiet") : ""}${moreBtn(key, name)}`}</td></tr>`;
   };
   return `<table class="fbtable" role="grid" aria-multiselectable="true"><thead><tr><th class="box">${pickAll(all)}</th>${F.gone ? "<th>Name</th><th>Deleted</th>" : `<th ${sorted("name")}>${sorter("name", "Name")}</th><th class="what">Type</th><th class="n" ${sorted("size")}>${sorter("size", "Size")}</th><th class="when" ${sorted("time")}>${sorter("time", "Stored")}</th>`}<th class="acts2"><span class="hidden">Actions</span></th></tr></thead><tbody>${all.map(row).join("")}</tbody></table>`;
 }
@@ -141,7 +146,7 @@ function fileTiles(all) {
 ${files.length ? `<div class="tilesof" role="rowgroup">${files.map(([k, n, f]) => tile(k, n, f, "ftile", `<div class="face2">${fileSign(f, true)}</div><div class="under">${title(k, n, f)}<span class="help">${size(f.size)} · ${lately(f.at)}</span></div>`)).join("")}</div>` : ""}</div>`;
 }
 function noFiles() {
-  const box = (k, t, help, more = "", cls = "") => `<div class="fbnone ${cls}"><span class="ring">${fsign(k)}</span><h2>${t}</h2><p class="help">${help}</p>${more ? `<div class="row">${more}</div>` : ""}</div>`;
+  const box = (k, t, help, more = "", cls = "") => `<div class="fbnone ${cls}"><span class="ring">${sign(k)}</span><h2>${t}</h2><p class="help">${help}</p>${more ? `<div class="row">${more}</div>` : ""}</div>`;
   if (F.gone) return F.list.early ? box("search", "Nothing found yet.", "Search on for the rest of the bucket.") : box("trash", "No deleted files.", "What is deleted here can be brought back for as long as its versions are kept.");
   if (F.list.early) return box("search", "Nothing found yet.", "Search on for the rest of the bucket.");
   if (F.find) return box("search", "No file is like that.", F.find.here ? "Try the whole bucket, or fewer filters." : "Try a shorter part of the name, or fewer filters.", btn("allfiles", "Clear filters"));
@@ -154,8 +159,8 @@ function noFiles() {
 function pickedBar() {
   if (!F.picked.size) return "";
   const files = listed().filter(f => F.picked.has(f.key)), bytes = files.reduce((s, f) => s + Number(f.size || 0), 0), dirs = F.picked.size - files.length, one = F.picked.size === 1;
-  const b = (act, k, t, cls = "") => `<button type="button" class="small signed ${cls}" data-act="${act}" data-arg="" aria-label="${t}">${fsign(k)}<span>${t}</span></button>`, sum = [files.length && dirs ? `${many(dirs, "folder")}, ${many(files.length, "file")}` : "", bytes ? `${size(bytes)}${dirs ? " plus folder contents" : ""}` : ""].filter(Boolean).join(" · ");
-  return `${signBtn("unpick", "cross", "Clear selection", "", "ghost")}<b role="status">${num(F.picked.size)} selected</b><span class="help">${sum}</span><div class="row">${F.gone ? F.writes ? b("undeletes", "restore", "Bring back") : "" : b("zipfiles", "download", "Download")}${F.writes && !F.gone ? (one ? b("renamepick", "rename", "Rename", "wider") : "") + b("movefiles", "move", "Move", "wider") + b("copyfiles", "duplicate", "Copy", "wider") + b("delfiles", "trash", "Delete", "danger") + signBtn("pickmenu", "dots", "More", "", "ghost narrow", 'aria-haspopup="menu"') : ""}</div>`;
+  const b = (act, k, t, cls = "") => `<button type="button" class="small signed ${cls}" data-act="${act}" data-arg="" aria-label="${t}">${sign(k)}<span>${t}</span></button>`, sum = [files.length && dirs ? `${many(dirs, "folder")}, ${many(files.length, "file")}` : "", bytes ? `${size(bytes)}${dirs ? " plus folder contents" : ""}` : ""].filter(Boolean).join(" · ");
+  return `${signBtn("unpick", "close", "Clear selection", "", "ghost")}<b role="status">${num(F.picked.size)} selected</b><span class="help">${sum}</span><div class="row">${F.gone ? F.writes ? b("undeletes", "restore", "Bring back") : "" : b("zipfiles", "download", "Download")}${F.writes && !F.gone ? (one ? b("renamepick", "edit", "Rename", "wider") : "") + b("movefiles", "move", "Move", "wider") + b("copyfiles", "copy", "Copy", "wider") + b("delfiles", "trash", "Delete", "danger") + signBtnWith('aria-haspopup="menu"', "pickmenu", "more", "More", "", "ghost narrow") : ""}</div>`;
 }
 
 // ---- drawing anew ----
@@ -222,28 +227,14 @@ addEventListener("hashchange", e => {
 
 // ---- menus ----
 /** A menu at a button, or at the pointer. Each entry: [sign, words, action, argument, { danger, keys }], or null for a line between. */
-function openMenu(all, at) {
-  $("#fmenu")?.remove();
-  const m = Object.assign(document.createElement("div"), { id: "fmenu", popover: "auto" }), from = document.activeElement;
-  m.setAttribute("role", "menu");
-  m.innerHTML = all.map(e => e ? `<button type="button" role="menuitem" tabindex="-1" class="${e[4]?.danger ? "danger" : ""}" data-act="${e[2]}" data-arg="${esc(e[3] ?? "")}">${fsign(e[0])}<span>${e[1]}</span>${e[4]?.keys ? `<kbd>${e[4].keys}</kbd>` : ""}</button>` : '<div role="separator"></div>').join("");
-  document.body.append(m); m.showPopover();
-  const r = at.getBoundingClientRect?.(), w = m.offsetWidth, h = m.offsetHeight, x = r ? r.right - w : at.x, y = r ? r.bottom + 4 : at.y;
-  m.style.left = Math.max(8, Math.min(x < 8 && r ? r.left : x, innerWidth - w - 8)) + "px";
-  m.style.top = Math.max(8, y + h > innerHeight - 8 ? (r ? r.top - h - 4 : y - h) : y) + "px";
-  const items = $$("button", m);
-  items[0]?.focus();
-  m.addEventListener("keydown", e => { const i = items.indexOf(document.activeElement), to = { ArrowDown: i + 1, ArrowUp: i - 1, Home: 0, End: items.length - 1 }[e.key]; if (to !== undefined) { e.preventDefault(); items.at(to % items.length).focus() } if (e.key === "Tab") m.hidePopover(); e.stopPropagation() });
-  m.addEventListener("click", () => { if (from?.isConnected) from.focus({ preventScroll: true }); m.hidePopover() }, true);
-  m.addEventListener("toggle", e => { if (e.newState === "closed") { if (m.contains(document.activeElement) && from?.isConnected) from.focus({ preventScroll: true }); m.remove() } });
-}
+const fileMenu = (all, at) => openMenu(at, all.map(e => e ? { sign: e[0], text: e[1], act: e[2], arg: e[3], ...e[4] } : "-"), { right: at instanceof Element });
 function entryMenu(key, at) {
-  if (F.gone) return openMenu([["eye", "See versions", "gonefile", key], ...F.writes ? [["restore", "Bring back", "undelete", key]] : []], at);
+  if (F.gone) return fileMenu([["eye", "See versions", "gonefile", key], ...F.writes ? [["restore", "Bring back", "undelete", key]] : []], at);
   const many = F.picked.size > 1 && F.picked.has(key), f = fileOf(key), dir = key.endsWith("/") && !f;
-  if (many) return openMenu([["download", "Download as zip", "zipfiles"], ...F.writes ? [["move", "Move", "movefiles"], ["duplicate", "Copy", "copyfiles"], null, ["trash", `Delete ${num(F.picked.size)} entries`, "delfiles", "", { danger: true }]] : []], at);
+  if (many) return fileMenu([["download", "Download as zip", "zipfiles"], ...F.writes ? [["move", "Move", "movefiles"], ["copy", "Copy", "copyfiles"], null, ["trash", `Delete ${num(F.picked.size)} entries`, "delfiles", "", { danger: true }]] : []], at);
   const uri = ["link", "Copy S3 address", "copy", `s3://${F.bucket}/${key}`];
-  openMenu(dir ? [["files", "Open", "folder", key, { keys: "Enter" }], ["download", "Download as zip", "zipfolder", key], null, uri, ...F.writes ? [null, ["rename", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefolder", key], ["duplicate", "Copy", "copyfolder", key], null, ["trash", "Delete", "delfolder", key, { danger: true }]] : []]
-    : [["eye", "Preview", "bigfile", key, { keys: "Space" }], ["details", "Details", "file", key, { keys: "Enter" }], ["download", "Download", "getfile", key], null, ...ME.s3Port ? [["out", "Share with a link", "filelink", key]] : [], uri, ...F.writes ? [null, ["rename", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefile", key], ["duplicate", "Copy", "copyfile", key], ["text", "Change details", "editkey", key], null, ["trash", "Delete", "delfile", key, { danger: true, keys: "Del" }]] : []], at);
+  fileMenu(dir ? [["files", "Open", "folder", key, { keys: "Enter" }], ["download", "Download as zip", "zipfolder", key], null, uri, ...F.writes ? [null, ["edit", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefolder", key], ["copy", "Copy", "copyfolder", key], null, ["trash", "Delete", "delfolder", key, { danger: true }]] : []]
+    : [["eye", "Preview", "bigfile", key, { keys: "Space" }], ["settings", "Details", "file", key, { keys: "Enter" }], ["download", "Download", "getfile", key], null, ...ME.s3Port ? [["out", "Share with a link", "filelink", key]] : [], uri, ...F.writes ? [null, ["edit", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editkey", key], null, ["trash", "Delete", "delfile", key, { danger: true, keys: "Del" }]] : []], at);
 }
 document.addEventListener("contextmenu", e => { const r = e.target.closest("#fblist [data-key]"); if (r && !(e.shiftKey && e.button === 2)) { e.preventDefault(); r.focus({ preventScroll: true }); entryMenu(r.dataset.key, e.button === 2 ? { x: e.clientX, y: e.clientY } : $("[data-act=filemenu]", r) || r) } });
 
@@ -265,7 +256,7 @@ document.addEventListener("click", e => {
 }, true);
 document.addEventListener("dblclick", e => { const r = e.target.closest?.("#fblist [data-act=file]"); if (r && !e.target.closest("button,input")) act("bigfile", r.dataset.key, r) });
 document.addEventListener("keydown", e => {
-  if (!$("#fb") || dlg.open || $("#fmenu") || e.altKey) return;
+  if (!$("#fb") || dlg.open || popFrom || e.altKey) return;
   const typing = e.target.matches("input:not([type=checkbox],[type=radio]),textarea,select"), ctrl = e.ctrlKey || e.metaKey, row = e.target.closest("#fblist [data-key]"), own = row === e.target, key = row?.dataset.key;
   if (e.key === "Escape") { const d = $("details.chip[open]"); if (d) { stopHere(e); d.open = false; $("summary", d).focus() } else if (typing && e.target.name === "text" && e.target.value) { stopHere(e); e.target.value = ""; act("allfiles") } else if (side.hidden && F.picked.size) { F.picked.clear(); showPicked() } return }
   if (typing) return;
@@ -332,8 +323,8 @@ const BROWSE_ACTS = {
   scope: here => { F.find = { ...F.find, here }; F.from = []; F.picked.clear(); return newFolder() },
   deep: () => { const on = !F.deep; F.deep = on; F.from = []; F.list = null; F.picked.clear(); return newFolder() },
   notext: () => { const form = $(".fbfind"); form.elements.text.value = ""; form.elements.text.focus(); form.requestSubmit() },
-  toolmenu: (_, b) => openMenu([["refresh", "Refresh", "refiles"], ...F.gone || F.find ? [] : [["list", F.deep ? "Show folders" : "Include subfolders", "deep"]], ...F.keeps || F.gone ? [["trash", F.gone ? "Back to the files" : "Deleted files", "goners"]] : []], b),
-  pickmenu: (_, b) => openMenu([...F.picked.size === 1 ? [["rename", "Rename", "renamepick"]] : [], ["move", "Move", "movefiles"], ["duplicate", "Copy", "copyfiles"]], b),
+  toolmenu: (_, b) => fileMenu([["refresh", "Refresh", "refiles"], ...F.gone || F.find ? [] : [["list", F.deep ? "Show folders" : "Include subfolders", "deep"]], ...F.keeps || F.gone ? [["trash", F.gone ? "Back to the files" : "Deleted files", "goners"]] : []], b),
+  pickmenu: (_, b) => fileMenu([...F.picked.size === 1 ? [["edit", "Rename", "renamepick"]] : [], ["move", "Move", "movefiles"], ["copy", "Copy", "copyfiles"]], b),
   renamepick: () => askRename([...F.picked][0]), renameone: key => askRename(key),
   allfiles: () => { clearTimeout(FB.typing); const e = $("#fb [name=text]"); if (e) e.value = ""; openFolder(F.folder); return newFolder() },
   refiles: () => newFolder(),
@@ -345,8 +336,8 @@ const BROWSE_ACTS = {
   unpick: () => { F.picked.clear(); showPicked() },
   quick: (a, b) => { const form = b.closest("form"); for (const [k, v] of Object.entries(JSON.parse(a))) form.elements[k].value = v; form.requestSubmit() },
   filemenu: (key, b) => entryMenu(key, b),
-  upmenu: (_, b) => openMenu([["file", "Upload files", "upload"], ["files", "Upload a folder", "upfolder"], ...ME.s3Port && ME.auth ? [null, ["link", "Link for uploading", "uplink"]] : []], b),
-  pathmenu: (_, b) => { const parts = F.folder.split("/").slice(0, -1); openMenu(parts.slice(0, -2).map((p, i) => ["files", esc(plain(p) || "/"), "folder", parts.slice(0, i + 1).map(p => p + "/").join("")]), b) },
+  upmenu: (_, b) => fileMenu([["file", "Upload files", "upload"], ["files", "Upload a folder", "upfolder"], ...ME.s3Port && ME.auth ? [null, ["link", "Link for uploading", "uplink"]] : []], b),
+  pathmenu: (_, b) => { const parts = F.folder.split("/").slice(0, -1); fileMenu(parts.slice(0, -2).map((p, i) => ["files", esc(plain(p) || "/"), "folder", parts.slice(0, i + 1).map(p => p + "/").join("")]), b) },
   newfolder: () => ask("New folder", `<label>Name<input name="folder" autocomplete="off" spellcheck="false" required></label><p class="help">In ${esc(plain(`${F.bucket}/${F.folder}`))}. A slash makes one folder in another.</p>`, "Create folder", async f => {
     const name = f.get("folder").trim().replace(/^\/+|\/+$/g, "");
     if (!name) throw Error("Give the folder a name.");
@@ -370,3 +361,5 @@ const BROWSE_FORMS = {
     await newFolder();
   },
 };
+Object.assign(ACT, BROWSE_ACTS); Object.assign(FORMS, BROWSE_FORMS);
+readPlace(); // the address names the bucket and the folder: that is known before anything is loaded

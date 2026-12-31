@@ -59,26 +59,23 @@ const publicUrl = key => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIC
 const s3Uri = key => `s3://${F.bucket}/${key}`;
 const exactly = d => d.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 /** One line that can be copied. */
-const line = (t, name) => `<div class="line"><code title="${esc(t)}">${esc(plain(t))}</code>${signBtn("copy", "duplicate", `Copy ${name}`, t, "ghost")}</div>`;
+const line = (t, name) => `<div class="line"><code title="${esc(t)}">${esc(plain(t))}</code>${signBtn("copy", "copy", `Copy ${name}`, t, "ghost")}</div>`;
 const pairTable = all => `<table class="pairs"><tbody>${all.map(([k, v]) => `<tr><th scope="row">${esc(plain(k))}</th><td>${esc(plain(v))}</td></tr>`).join("")}</tbody></table>`;
 /** The files of the list before and after this one, for the arrows of the large view. */
 const besides = key => { const all = listed().map(f => f.key), i = all.indexOf(key); return [i, all.length, all[i - 1], all[i + 1]] };
-/** Puts more signs into the head of the panel, before its button "Close". */
-function sideHead(html) { $(".head", side).insertAdjacentHTML("beforeend", `<div class="row tools">${html}</div>`); $(".head>[data-act=close]", side).remove(); $(".head .tools", side).insertAdjacentHTML("beforeend", signBtn("close", "cross", "Close", "", "ghost")) }
 /** Opens the panel of a file, or of an older version of it. */
 async function openFile(key, tr, version = "") {
   const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key))), id = JSON.stringify([key, version]), dir = key.slice(0, key.lastIndexOf("/") + 1), [, , before, after] = besides(key), at = document.activeElement, inList = at?.closest?.("#fblist"), step = side.contains(at) && at.dataset.act === "file" && at.getAttribute("aria-label");
   F.file = f;
-  const more = !F.writes ? "" : version ? btn("bringback", `${fsign("restore")}Bring back`, "signed", id) + btn("endversion", `${fsign("trash")}Delete this version`, "danger signed", id) : `<button type="button" class="signed" data-act="sidemenu" data-arg="${esc(key)}" aria-haspopup="menu">More${fsign("down")}</button>`;
+  const more = !F.writes ? "" : version ? btn("bringback", `${sign("restore")}Bring back`, "signed", id) + btn("endversion", `${sign("trash")}Delete this version`, "danger signed", id) : `<button type="button" class="signed" data-act="sidemenu" data-arg="${esc(key)}" aria-haspopup="menu">More${sign("down")}</button>`;
   openSide(name, `<div class="pane">
 ${version ? alert(`<b>An older version,</b> stored ${exactly(f.at)}.`, "info") : ""}${preview(f, version)}
-<div class="row doing"><a class="btn main signed" href="${esc(viewUrl(key, version))}" download>${fsign("download")}Download</a>${ME.s3Port && !version ? btn("filelink", `${fsign("link")}Share`, "signed", key) : ""}${more}</div>
+<div class="row doing"><a class="btn main signed" href="${esc(viewUrl(key, version))}" download>${sign("download")}Download</a>${ME.s3Port && !version ? btn("filelink", `${sign("link")}Share`, "signed", key) : ""}${more}</div>
 <section><h3>Details</h3>${facts([["Type", `${esc(plain(kindOfFile(f)[1]))}<br><span class="help">${esc(f.type)}</span>`], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` <span class="help">${num(f.size)} bytes</span>`}`], ["Stored", exactly(f.at)], ["Folder", `<a class="btn-link" data-act="folder" data-arg="${esc(dir)}" href="${esc(placeUrl(F.bucket, dir))}">${esc(plain(`${F.bucket}/${dir}`))}</a>`]])}<div class="tagline"><span class="help">ETag</span>${line(f.etag, "ETag")}</div></section>
 <section><h3>Address</h3>${line(s3Uri(key), "S3 address")}${open ? ME.s3Port ? `<div>${state("warn", "Public")}</div><p class="help">Anyone can read this file here, without a key or a link:</p>${line(publicUrl(key), "public address")}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>' : `<p class="help">Private: only keys${ME.s3Port ? " and links that you share" : ""} can read it.</p>`}${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Connect" on the page Buckets says how.</p>'}</section>
 ${[["Tags", f.tags], ["Own words", f.meta], ["Headers", f.headers]].map(([t, all]) => all.length ? `<section><h3>${t}</h3>${pairTable(all)}</section>` : "").join("")}
-<div id="olds"></div></div>`, tr || rowOf(key));
+<div id="olds"></div></div>`, tr || rowOf(key), { right: (version ? "" : signBtnWith(before ? "" : "disabled", "file", "back", "The file before", before || "", "ghost") + signBtnWith(after ? "" : "disabled", "file", "next", "The next file", after || "", "ghost")) + signBtnWith(version ? "hidden" : "", "bigfile", "expand", "Large view", key, "ghost") });
   side.key = key; markOpen(key);
-  sideHead((version ? "" : signBtn("file", "back", "The file before", before || "", "ghost", before ? "" : "disabled") + signBtn("file", "next", "The next file", after || "", "ghost", after ? "" : "disabled")) + signBtn("bigfile", "expand", "Large view", key, "ghost", version ? "hidden" : ""));
   // the keyboard stays where it was: in the list, or on the arrow that led here. Closing leads to the row of this file
   const row = rowOf(key), arrows = $$(".head [data-act=file]", side).filter(b => !b.disabled);
   back = row || back;
@@ -92,7 +89,7 @@ async function openLarge(key) {
   if (dlg.open && !was) return;
   const arrow = (to, k, t) => to ? signBtn("bigfile", k, t, to, `go ${k}`) : "";
   dlg.className = "large";
-  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${fsign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${fsign("details")}<span>Details</span></button>${signBtn("cancel", "cross", "Close")}</div></div><div class="stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
+  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("settings")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
   if (!was) dlg.showModal();
   dlg.focus();
   if (f.view === "text") loadText(key, "", Number(f.size), "biglook");
@@ -118,8 +115,8 @@ async function loadOlds(key, now, after) {
 }
 /** The panel of a file that was deleted. */
 async function openGone(key, tr) {
-  openSide(esc(plain(fileName(key))), `<div class="pane">${alert("<b>This file was deleted.</b> Its versions are kept.", "info")}<div class="row doing">${F.writes ? btn("undelete", `${fsign("restore")}Bring back`, "main signed", key) : ""}</div><section><h3>Address</h3>${line(s3Uri(key), "S3 address")}</section><div id="olds"></div></div>`, tr || rowOf(key));
-  side.key = key; markOpen(key); sideHead("");
+  openSide(esc(plain(fileName(key))), `<div class="pane">${alert("<b>This file was deleted.</b> Its versions are kept.", "info")}<div class="row doing">${F.writes ? btn("undelete", `${sign("restore")}Bring back`, "main signed", key) : ""}</div><section><h3>Address</h3>${line(s3Uri(key), "S3 address")}</section><div id="olds"></div></div>`, tr || rowOf(key));
+  side.key = key; markOpen(key);
   await loadOlds(key, "gone");
 }
 
@@ -215,8 +212,8 @@ async function showPlaces(bucket, at) {
   if (!box) return;
   const turn = box.turn = {}, r = await askFiles("list", { bucket, prefix: at });
   if (box.turn !== turn || !box.isConnected) return;
-  const up = at.split("/").slice(0, -2).map(p => p + "/").join(""), to = (k, t, p) => btn("placein", `${fsign(k)}<span class="cut">${t}</span>`, "", JSON.stringify([bucket, p]));
-  box.innerHTML = `<div class="now">${fsign("files")}<span class="cut">${esc(plain(`${bucket}/${at}`))}</span></div>${at ? to("back", "Up", up) : ""}${r.folders.map(f => to("files", esc(plain(f.slice(at.length))), f)).join("") || (at ? "" : '<p class="help">There are no folders. A new name with a slash makes one.</p>')}`;
+  const up = at.split("/").slice(0, -2).map(p => p + "/").join(""), to = (k, t, p) => btn("placein", `${sign(k)}<span class="cut">${t}</span>`, "", JSON.stringify([bucket, p]));
+  box.innerHTML = `<div class="now">${sign("files")}<span class="cut">${esc(plain(`${bucket}/${at}`))}</span></div>${at ? to("back", "Up", up) : ""}${r.folders.map(f => to("files", esc(plain(f.slice(at.length))), f)).join("") || (at ? "" : '<p class="help">There are no folders. A new name with a slash makes one.</p>')}`;
 }
 function askDelete(keys, folders) {
   const bucket = F.bucket, all = [...folders, ...keys], text = samples10(all), kept = F.keeps === "on";
@@ -263,7 +260,7 @@ const ONE_FILE_ACTS = {
   largeinfo: key => { dlg.close(); return openFile(key) },
   getfile: key => fetchFrom(fileUrl(key)),
   editkey: async key => { F.file = (await askFiles("card", { bucket: F.bucket, key })).file; editFile() },
-  sidemenu: (key, b) => openMenu([["rename", "Rename", "renameone", key], ["move", "Move", "movefile", key], ["duplicate", "Copy", "copyfile", key], ["text", "Change details", "editfile"], null, ["trash", "Delete", "delfile", key, { danger: true }]], b),
+  sidemenu: (key, b) => fileMenu([["edit", "Rename", "renameone", key], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editfile"], null, ["trash", "Delete", "delfile", key, { danger: true }]], b),
   lookas: (a, b) => { const box = b.closest(".look"); $$("[data-act=lookas]", box).forEach(x => x.setAttribute("aria-pressed", x === b)); $(".csv", box).hidden = a !== "csv"; $(".code", box).parentNode.hidden = a === "csv" },
   placebucket: bucket => { $("[name=name]", dlg).value = ""; showBecomes(); return showPlaces(bucket, "") },
   placein: a => { const [bucket, at] = JSON.parse(a); $("[name=name]", dlg).value = at; showBecomes(); return showPlaces(bucket, at) },

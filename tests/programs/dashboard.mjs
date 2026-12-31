@@ -88,7 +88,7 @@ async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent(
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
 const names = p => p.locator("#fblist tbody td.cut").allTextContents();
 /** Something in the menu of the panel of a file. */
-const more = async (p, t) => { await p.click("#side [data-act=sidemenu]"); await p.click(`#fmenu button:has-text('${t}')`) };
+const more = async (p, t) => { await p.click("#side [data-act=sidemenu]"); await p.click(`#pop button:has-text('${t}')`) };
 /** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
  *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
 const pretend = (p, change) => p.evaluate(change => {
@@ -295,7 +295,7 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
-    await click("text=Sign out");
+    await click(".who"); await click("#pop >> text=Sign out");
     await p.waitForSelector("form");
     await p.fill("[name=user]", "reader");
     await p.fill("[name=pwd]", "wrong");
@@ -1225,12 +1225,12 @@ const tests = {
     await boss.screen("files");
     await boss.run('{ manageS3Keys: "create", label: "reads", access: [{ bucket: "box", level: "read" }] }');
     await boss.click("[data-act=upmenu]");
-    await boss.click("#fmenu button:has-text('Link for uploading')");
+    await boss.click("#pop button:has-text('Link for uploading')");
     await boss.waitForSelector("dialog:has-text('A link needs a key')");
     await boss.click("dialog button:text('Cancel')");
     await boss.run('{ manageS3Keys: "create", label: "writes", access: [{ bucket: "box", level: "write" }] }');
     await boss.click("[data-act=upmenu]");
-    await boss.click("#fmenu button:has-text('Link for uploading')");
+    await boss.click("#pop button:has-text('Link for uploading')");
     await boss.fill("dialog [name=key]", "in/ü 1.txt");
     await boss.click("dialog button.main");
     await boss.waitForSelector("dialog h2:text('The link')");
@@ -1438,6 +1438,38 @@ const tests = {
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
+  },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);

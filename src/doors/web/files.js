@@ -6,8 +6,6 @@
  *  that are not; `lost`: a bucket that the address names and that is not there; `find` what is looked for, null: the folder is shown as it is;
  *  `deep`: files in folders are listed too, without their folders; `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
 const F = { tab: "files", deep: false, all: "buckets", buckets: null, bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
-// (the address names the bucket and the folder, and is read before anything is loaded)
-readPlace();
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -129,7 +127,7 @@ function usePage() {
 
 // ---- what buttons do ----
 const FILE_ACTS = {
-  ...UPLOAD_ACTS, ...ONE_FILE_ACTS, ...BROWSE_ACTS,
+  ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
   ftab: async a => { if (a in FILE_TABS) await toBucket(a); else await toBuckets(a); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
   newbucket: () => ask("New bucket", `<label>Name<input name="bucket" autocomplete="off" spellcheck="false" placeholder="photos" required></label><p class="help">3 to 63 small letters, digits, dots and dashes. It can't be renamed later.</p>`, "Create bucket", async f => { const bucket = f.get("bucket").trim(); await askFiles("make", { bucket }); openBucket(bucket); await toBucket(); say("Bucket created.") }),
   dropbucket: () => sure(`Delete bucket ${esc(F.bucket)}?`, "Only an empty bucket can be deleted. Keys that name it stay as they are.", F.bucket, "Delete bucket", async () => { await askFiles("drop", { bucket: F.bucket }); await toBuckets("buckets"); say("Bucket deleted.") }),
@@ -145,4 +143,5 @@ const FILE_ACTS = {
   renews3key: i => { const k = F.keys[i]; ask("Make a new secret?", `<p>The secret that ${esc(plain(k.label || k.id))} has now stops working at once, and so do links signed with it. The id and what it may do stay as they are.</p>`, "Make a new secret", async () => { const r = await askS3Keys("renew", { id: k.id }); await again(); showS3Key("The new secret", r.id || k.id, r.secret) }) },
   dels3key: i => { const k = F.keys[i], name = k.label || k.id; sure(`Delete key ${esc(plain(name))}?`, "Programs that use it are refused at once, and links signed with it end.", name, "Delete key", async () => { await askS3Keys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
 };
-const FILE_FORMS = { ...BROWSE_FORMS };
+const FILE_FORMS = {};
+V.files = { under: "buckets", load: loadFiles, html: filesPage, crumbs: () => F.bucket || F.lost ? [F.bucket || F.lost] : [] };
