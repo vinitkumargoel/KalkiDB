@@ -95,6 +95,15 @@ cd kalkidb-*/
 sudo ./install.sh
 ```
 
+That is for x86-64. On ARM, the file ends in `-linux-aarch64.tar.gz`. On Alpine, whose `sha256sum` has fewer options and which has no `sudo` at first, run this as root:
+
+```bash
+grep alpine SHA256SUMS | sha256sum -c     # has to say OK
+tar xzf kalkidb-*-alpine.tar.gz
+cd kalkidb-*/
+./install.sh
+```
+
 It makes a service that starts with the machine, for systemd or OpenRC.
 
 | | |
