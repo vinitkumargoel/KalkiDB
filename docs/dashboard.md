@@ -77,8 +77,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
   subfolders" lists all files below a folder; without it, a folder with many pages is sorted by size or time one page at a time. In the order of
   names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
   looked at for every page, and after 10 seconds it says so and ends.
-- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there already stay, unless you say
-  otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
+- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there
+  already stay, unless you say otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
   type, the headers, your own words and tags.
 - **New folder** stores an empty file whose name ends with a slash, as the console of S3 does. The page doesn't list it, but programs see it.
 - **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
