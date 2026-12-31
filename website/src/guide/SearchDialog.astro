@@ -1,0 +1,196 @@
+---
+// The dialog of the search, once in a page. Anything with data-search opens it, with the words of that attribute if it has some.
+import { allPages, groupOf, href, pageOf } from "./pages";
+const pages = await allPages();
+// what one sees before the first letter
+const starts = ["first-steps", "connect", "ai-agents", "http-api", "files", "features"].map((id) => pageOf(pages, id));
+---
+
+<dialog id="search" aria-label="Search the guide">
+  <form method="dialog">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.5 4.5"></path></svg>
+    <input type="search" role="combobox" placeholder="Search the guide" aria-label="Search the guide" aria-controls="found" aria-expanded="false" aria-autocomplete="list" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" />
+    <button>Close</button>
+  </form>
+  <p class="state" role="status"></p>
+  <div id="found" role="listbox" aria-label="Results"></div>
+  <p class="none" hidden>Look through <a href="/guide/features">every feature by name</a>, the <a href="/guide/limits">limits and differences</a>, or <a href="/guide">all pages</a>.</p>
+  <p class="keys" aria-hidden="true"><span><kbd>↑</kbd> <kbd>↓</kbd> choose</span><span><kbd>Enter</kbd> open</span><span><kbd>Esc</kbd> close</span></p>
+  <template>
+    {starts.map((page) => <a href={href(page)} data-group={groupOf(page)}>{page.data.title}</a>)}
+  </template>
+</dialog>
+
+<script>
+  import { excerpt, find, prepare, type Index, type Section } from "./find";
+  const dialog = document.querySelector<HTMLDialogElement>("#search")!;
+  const input = dialog.querySelector("input")!;
+  const list = dialog.querySelector<HTMLElement>("#found")!;
+  const state = dialog.querySelector<HTMLElement>(".state")!;
+  const none = dialog.querySelector<HTMLElement>(".none")!;
+  const starts = [...dialog.querySelector("template")!.content.querySelectorAll("a")];
+  let index: Promise<Index> | undefined;
+  let chosen = 0;
+
+  /** Fetched as soon as someone comes near the search, so that the first letter is answered at once. */
+  function load() {
+    if (index) return;
+    index = fetch("/guide/search.json").then((r) => (r.ok ? (r.json() as Promise<Section[]>) : Promise.reject(r.status))).then(prepare);
+    index.catch(() => (index = undefined));
+  }
+  function open(asked?: string) {
+    if (dialog.open) return;
+    load();
+    dialog.showModal();
+    if (asked) input.value = asked;
+    input.select();
+    look();
+  }
+  function make<K extends keyof HTMLElementTagNameMap>(name: K, ...inside: (Node | string)[]) {
+    const e = document.createElement(name);
+    e.append(...inside);
+    return e;
+  }
+  const marked = (parts: string[]) => parts.map((part, i) => (i % 2 ? make("mark", part) : part));
+  /** The pages one read last, which the guide's pages note down in this browser. */
+  function read(): { title: string; href: string }[] {
+    try {
+      const pages = JSON.parse(localStorage.getItem("guide-read") ?? "[]");
+      return Array.isArray(pages) ? pages.filter((p) => typeof p?.title === "string" && /^\/guide\/[\w-]+$/.test(p.href) && p.href !== location.pathname).slice(0, 4) : [];
+    } catch {
+      return [];
+    }
+  }
+  function option(href: string, ...inside: (Node | string)[]) {
+    const a = make("a", ...inside);
+    a.href = href;
+    a.tabIndex = -1;
+    a.setAttribute("role", "option");
+    return a;
+  }
+  function group(name: string, more: string, options: HTMLElement[]) {
+    const label = make("p", make("b", name), more), box = make("div", label, ...options);
+    label.id = `in-${list.childElementCount}-${name.replace(/\W+/g, "-")}`;
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-labelledby", label.id);
+    return box;
+  }
+  /** One result is the chosen one: Enter opens it, and the focus stays in the field. */
+  function choose(to: number, move = true) {
+    const links = [...list.querySelectorAll("a")];
+    chosen = links.length ? (to + links.length) % links.length : 0;
+    links.forEach((a, i) => { a.id = `found-${i}`; a.setAttribute("aria-selected", String(i === chosen)); });
+    if (links[chosen]) {
+      input.setAttribute("aria-activedescendant", links[chosen].id);
+      if (move) chosen ? links[chosen].scrollIntoView({ block: "nearest" }) : (list.scrollTop = 0);
+    } else input.removeAttribute("aria-activedescendant");
+    input.setAttribute("aria-expanded", String(links.length > 0));
+  }
+  function show(groups: HTMLElement[], text: string, nothing = false) {
+    list.replaceChildren(...groups);
+    list.scrollTop = 0;
+    state.textContent = text;
+    none.hidden = !nothing;
+    choose(0);
+  }
+  async function look() {
+    const asked = input.value;
+    if (!asked.trim()) {
+      const last = read();
+      return show([
+        ...(last.length ? [group("You read last", "", last.map((p) => option(p.href, make("strong", p.title))))] : []),
+        group("Good places to start", "", starts.map((a) => option(a.getAttribute("href")!, make("strong", a.textContent!), make("small", a.dataset.group!)))),
+      ], "");
+    }
+    try {
+      const all = await (index ?? Promise.reject());
+      if (asked !== input.value) return;
+      const { sections, words, total, all: every, instead } = find(all, asked);
+      const pages = new Map<string, Section[]>();
+      for (const s of sections) pages.set(s.page, [...(pages.get(s.page) ?? []), s]);
+      const groups = [...pages].map(([page, of]) => group(page, of[0].group, of.map((s) => {
+        const low = s.text.toLowerCase(), code = s.code.toLowerCase();
+        const inCode = !words.some((w) => low.includes(w)) && words.some((w) => code.includes(w));
+        const text = make("span", ...marked(excerpt(inCode ? s.code : s.text, words, 130)));
+        if (inCode) text.className = "code";
+        return option(s.href, make("strong", ...marked(excerpt(s.heading || s.page, words, 120))), text);
+      })));
+      const q = `“${asked.trim()}”`;
+      const said = !sections.length ? `Nothing in the guide has ${q}. Try one word, or another word for it.`
+        : instead.length ? `Nothing has ${instead.map(([w]) => `“${w}”`).join(" or ")}. These have ${instead.map(([, w]) => `“${w}”`).join(" and ")}.`
+        : !every ? `No section has all of ${q}. These have some of it.`
+        : total > sections.length ? `The best ${sections.length} of ${total} sections` : total === 1 ? "1 section" : `${total} sections`;
+      show(groups, said, !sections.length);
+    } catch {
+      show([], "The search could not be loaded. Close this and try again.");
+    }
+  }
+  document.querySelectorAll<HTMLElement>("[data-search]").forEach((b) => {
+    b.addEventListener("click", () => open(b.dataset.search));
+    b.addEventListener("pointerenter", load, { once: true });
+    b.addEventListener("focus", load, { once: true });
+  });
+  input.addEventListener("input", look);
+  input.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      list.querySelectorAll("a")[chosen]?.click();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      choose(chosen + (e.key === "ArrowDown" ? 1 : -1));
+    }
+  });
+  list.addEventListener("pointermove", (e) => {
+    const a = (e.target as Element).closest("a");
+    const at = a ? [...list.querySelectorAll("a")].indexOf(a) : -1;
+    if (at >= 0 && at !== chosen) choose(at, false);
+  });
+  dialog.addEventListener("click", (e) => {
+    // a click beside the box, or on an answer that is on this very page
+    if (e.target === dialog || (e.target as Element).closest("#found a, .none a")) dialog.close();
+  });
+  document.addEventListener("keydown", (e) => {
+    const typing = (e.target as Element).closest?.("input, textarea, select, [contenteditable]");
+    if ((e.key === "/" && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) || (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey)) {
+      e.preventDefault();
+      open();
+    }
+  });
+</script>
+
+<style>
+  kbd { padding: 0.05rem 0.4rem; border: 1px solid var(--line); border-radius: 4px; background: var(--panel); font-size: 0.6875rem; }
+  dialog { width: min(44rem, calc(100vw - 2rem)); max-width: none; max-height: min(42rem, 80vh); margin: 10vh auto auto; padding: 0; border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); color: var(--ink); overflow: hidden; }
+  dialog[open] { display: flex; flex-direction: column; }
+  dialog::backdrop { background: rgb(0 0 0 / 0.5); }
+  form { flex: none; display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+  form svg { flex: none; margin-left: 1.125rem; color: var(--muted); }
+  form:focus-within { border-bottom-color: var(--ink); }
+  input { flex: 1; min-width: 0; min-height: 3.5rem; padding: 0 0.75rem; border: 0; background: none; color: inherit; font: inherit; }
+  input:focus-visible { outline: none; }
+  input::-webkit-search-cancel-button { filter: grayscale(1); cursor: pointer; }
+  form button { min-width: 4.5rem; min-height: 2.75rem; padding: 0 1.125rem; border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.875rem; cursor: pointer; }
+  form button:hover { color: var(--ink); }
+  .state { padding: 0.75rem 1.125rem 0; color: var(--muted); font-size: 0.875rem; }
+  .state:empty { display: none; }
+  #found { min-height: 0; padding: 0.5rem; overflow-y: auto; overscroll-behavior: contain; }
+  #found:empty { display: none; }
+  #found :global([role="group"] + [role="group"]) { margin-top: 0.5rem; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+  #found :global(p) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 1rem; padding: 0.375rem 0.625rem; color: var(--muted); font-size: 0.8125rem; line-height: 1.4; }
+  #found :global(p b) { font-weight: 500; }
+  #found :global(a) { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 1rem; padding: 0.5rem 0.625rem; border-radius: var(--round-small); text-decoration: none; }
+  #found :global(a[aria-selected="true"]) { background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge); }
+  #found :global(small) { color: var(--muted); font-size: 0.8125rem; }
+  #found :global(strong) { font-size: 1rem; font-weight: 600; line-height: 1.4; }
+  #found :global(a span) { flex-basis: 100%; color: var(--muted); font-size: 0.875rem; line-height: 1.45; overflow-wrap: anywhere; }
+  #found :global(a span.code) { font-family: var(--mono); font-size: 0.8125rem; }
+  #found :global(mark) { background: none; color: var(--ink); font-weight: 600; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 0.2em; }
+  .none { padding: 0.5rem 1.125rem 1.125rem; font-size: 0.9375rem; }
+  .keys { flex: none; display: flex; gap: 1.25rem; margin-top: auto; padding: 0.5rem 1.125rem; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.75rem; }
+  @media (hover: none) { .keys { display: none; } }
+  @media (max-width: 40rem) {
+    /* the keyboard takes the lower half, so the box begins at the top */
+    dialog { width: 100vw; max-height: 100dvh; margin: 0 auto auto; border-width: 0 0 1px; border-radius: 0 0 var(--round) var(--round); }
+  }
+</style>

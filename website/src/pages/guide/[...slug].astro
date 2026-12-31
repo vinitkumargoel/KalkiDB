@@ -3,7 +3,8 @@ import { render } from "astro:content";
 import Page from "../../layouts/Page.astro";
 import Contents from "../../guide/Contents.astro";
 import Search from "../../guide/Search.astro";
-import { allPages, groupId, href } from "../../guide/pages";
+import SearchDialog from "../../guide/SearchDialog.astro";
+import { allPages, groupId, groupOf, href } from "../../guide/pages";
 import { published } from "../../site";
 import { needsRepository, notPublic } from "../../guide/markdown-copy";
 import { address } from "../../seo";
@@ -17,7 +18,11 @@ const { page, before, after } = Astro.props;
 const { Content, headings } = await render(page);
 const parts = headings.filter((h) => h.depth === 2);
 const at = (path: string) => address(path, Astro.site);
-const group = `/guide#${groupId(page.data.group)}`;
+const name = groupOf(page);
+const group = `/guide#${groupId(name)}`;
+// 200 words a minute, and a third of that for code, which nobody reads word by word
+const code = (page.body!.match(/^ *```[\s\S]*?^ *```/gm) ?? []).join(" ").split(/\s+/).length;
+const minutes = Math.max(1, Math.round((page.body!.split(/\s+/).length - code * 0.67) / 200));
 const data = [
   {
     "@type": "TechArticle",
@@ -29,7 +34,7 @@ const data = [
   },
   {
     "@type": "BreadcrumbList",
-    itemListElement: [["Guide", "/guide"], [page.data.group, group], [page.data.title, href(page)]].map(([name, path], i) => ({ "@type": "ListItem", position: i + 1, name, item: at(path) })),
+    itemListElement: [["Guide", "/guide"], [name, group], [page.data.title, href(page)]].map(([name, path], i) => ({ "@type": "ListItem", position: i + 1, name, item: at(path) })),
   },
 ];
 ---
@@ -39,23 +44,13 @@ const data = [
     <div class="side">
       <Search />
       <nav class="contents" aria-label="Guide"><Contents here={page.id} /></nav>
-      <details class="menu">
-        <summary>All pages</summary>
-        <nav aria-label="Guide"><Contents here={page.id} /></nav>
-      </details>
     </div>
-    <article>
-      <header>
-        <nav class="crumbs" aria-label="Breadcrumb">
-          <ol>
-            <li><a href="/guide">Guide</a></li>
-            <li><a href={group}>{page.data.group}</a></li>
-            <li aria-current="page">{page.data.title}</li>
-          </ol>
-        </nav>
-        <h1>{page.data.title}</h1>
-        <p class="lead">{page.data.description}</p>
-      </header>
+    <!-- on a narrow screen, one bar under the header has the pages, the parts of this page and the search -->
+    <div class="bar">
+      <button type="button" class="pages" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h13" /></svg>
+        Pages
+      </button>
       {parts.length > 1 && (
         <details class="jump">
           <summary><span>On this page</span><b></b></summary>
@@ -64,6 +59,26 @@ const data = [
           </nav>
         </details>
       )}
+      <button type="button" class="look" data-search aria-label="Search the guide" aria-haspopup="dialog">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"></circle><path d="m16 16 4.5 4.5"></path></svg>
+      </button>
+    </div>
+    <article>
+      <header>
+        <nav class="crumbs" aria-label="Breadcrumb">
+          <ol>
+            <li><a href="/guide">Guide</a></li>
+            <li><a href={group}>{name}</a></li>
+          </ol>
+        </nav>
+        <h1>{page.data.title}</h1>
+        <p class="lead">{page.data.description}</p>
+        <div class="about">
+          <span>{minutes} min read</span>
+          <button type="button" class="take" data-from={`${href(page)}.md`}>Copy page for an AI assistant</button>
+          <a href={`${href(page)}.md`}>View as Markdown</a>
+        </div>
+      </header>
       <div class="prose">
         {!published && needsRepository.includes(page.id) && (
           <aside class="callout">
@@ -74,8 +89,8 @@ const data = [
         <Content />
       </div>
       <nav class="turn" aria-label="Next and previous page">
-        {before && <a href={href(before)} rel="prev"><span>Previous<span class="of">, {before.data.group}</span></span>{before.data.title}</a>}
-        {after && <a class="after" href={href(after)} rel="next"><span>Next<span class="of">, {after.data.group}</span></span>{after.data.title}</a>}
+        {before && <a href={href(before)} rel="prev"><span>Previous<span class="of">, {groupOf(before)}</span></span>{before.data.title}</a>}
+        {after && <a class="after" href={href(after)} rel="next"><span>Next<span class="of">, {groupOf(after)}</span></span>{after.data.title}</a>}
       </nav>
       <p class="said" role="status"></p>
     </article>
@@ -86,9 +101,115 @@ const data = [
       </nav>
     )}
   </div>
+  <dialog class="sheet" aria-label="Pages of the guide">
+    <form method="dialog"><b>Pages of the guide</b><button>Close</button></form>
+    <nav aria-label="Guide"><Contents here={page.id} /></nav>
+  </dialog>
+  <SearchDialog />
 </Page>
+<noscript><style is:inline>.tabs .names { display: none !important; } .tabs figure { display: block !important; }</style></noscript>
 
 <script>
+  // the last pages read, which the search offers before one types
+  try {
+    const page = { title: document.querySelector("h1")!.textContent!, href: location.pathname.replace(/\/$/, "") };
+    const last = JSON.parse(localStorage.getItem("guide-read") ?? "[]");
+    localStorage.setItem("guide-read", JSON.stringify([page, ...(Array.isArray(last) ? last.filter((p) => p?.href !== page.href) : [])].slice(0, 5)));
+  } catch {}
+
+  const sheet = document.querySelector<HTMLDialogElement>(".sheet")!;
+  document.querySelector(".pages")!.addEventListener("click", () => {
+    sheet.showModal();
+    sheet.querySelector("[aria-current]")?.scrollIntoView({ block: "center" });
+  });
+  sheet.addEventListener("click", (e) => { if (e.target === sheet) sheet.close(); });
+  matchMedia("(min-width: 58rem)").addEventListener("change", (wide) => { if (wide.matches) sheet.close(); });
+
+  // Tabs of code: one choice for the whole guide, kept in this browser
+  const tabs = [...document.querySelectorAll<HTMLElement>(".tabs")];
+  function pick(name: string) {
+    for (const box of tabs) {
+      const buttons = [...box.querySelectorAll<HTMLButtonElement>(".names button")];
+      if (!buttons.some((b) => b.dataset.tab === name)) continue;
+      for (const b of buttons) {
+        const on = b.dataset.tab === name;
+        b.setAttribute("aria-selected", String(on));
+        b.tabIndex = on ? 0 : -1;
+      }
+      for (const f of box.querySelectorAll<HTMLElement>("figure")) f.toggleAttribute("data-on", f.dataset.tab === name);
+    }
+    wide();
+  }
+  tabs.forEach((box, i) => {
+    const list = box.querySelector(".names")!;
+    const buttons = [...list.querySelectorAll<HTMLButtonElement>("button")];
+    const figures = [...box.querySelectorAll<HTMLElement>("figure")];
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-label", "The same in several ways");
+    buttons.forEach((b, j) => {
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(!j));
+      b.tabIndex = j ? -1 : 0;
+      const panel = figures[j].querySelector("pre")!;
+      b.id = `tab-${i}-${j}`;
+      panel.id = `panel-${i}-${j}`;
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", b.id);
+      b.setAttribute("aria-controls", panel.id);
+      const chosen = () => {
+        // other blocks above this one may grow or shrink: what was clicked stays where it is
+        const top = b.getBoundingClientRect().top;
+        pick(b.dataset.tab!);
+        scrollBy({ top: b.getBoundingClientRect().top - top, behavior: "instant" });
+        try { localStorage.setItem("guide-tab", b.dataset.tab!); } catch {}
+      };
+      b.addEventListener("click", chosen);
+      b.addEventListener("keydown", (e) => {
+        const to = { ArrowRight: j + 1, ArrowLeft: j - 1, Home: 0, End: buttons.length - 1 }[e.key];
+        if (to === undefined) return;
+        e.preventDefault();
+        const next = buttons[(to + buttons.length) % buttons.length];
+        next.click();
+        next.focus();
+      });
+    });
+  });
+
+  // A block whose lines are cut off gets a button that wraps them
+  const wraps = [...document.querySelectorAll<HTMLElement>(".prose figure.code")].map((figure) => {
+    const button = document.createElement("button"), pre = figure.querySelector("pre")!;
+    button.type = "button";
+    button.className = "wraps";
+    button.textContent = "Wrap lines";
+    button.hidden = true;
+    button.setAttribute("aria-pressed", "false");
+    button.addEventListener("click", () => button.setAttribute("aria-pressed", String(figure.toggleAttribute("data-wrap"))));
+    figure.querySelector(".copy")!.before(button);
+    return { figure, pre, button };
+  });
+  function wide() {
+    const cut = wraps.map(({ figure, pre }) => figure.hasAttribute("data-wrap") || pre.scrollWidth > pre.clientWidth + 1);
+    wraps.forEach(({ button }, i) => (button.hidden = !cut[i]));
+  }
+  let kept: string | null = null;
+  try { kept = localStorage.getItem("guide-tab"); } catch {}
+  if (kept) pick(kept);
+  document.fonts.ready.then(wide);
+  addEventListener("resize", wide, { passive: true });
+
+  const take = document.querySelector<HTMLButtonElement>(".take")!;
+  take.addEventListener("click", async () => {
+    try {
+      const text = fetch(take.dataset.from!).then((r) => (r.ok ? r.text() : Promise.reject(r.status)));
+      // Safari lets a page write to the clipboard only at once, so it gets the promise of the text
+      if (typeof ClipboardItem === "function") await navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((t) => new Blob([t], { type: "text/plain" })) })]);
+      else await navigator.clipboard.writeText(await text);
+      say("Page copied as Markdown");
+    } catch {
+      location.href = take.dataset.from!;
+    }
+  });
+
   // the contents begin where this page stands in them
   const contents = document.querySelector<HTMLElement>(".contents");
   const current = contents?.querySelector<HTMLElement>("[aria-current]");
@@ -154,7 +275,14 @@ const data = [
   .guide { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0 clamp(2rem, 4vw, 4rem); align-items: start; }
   .side { position: sticky; top: var(--header); display: flex; flex-direction: column; gap: 1.5rem; height: calc(100vh - var(--header)); padding-top: 2rem; }
   .contents { flex: 1; overflow-y: auto; padding-bottom: 3rem; scrollbar-width: thin; }
-  .menu { display: none; }
+  .bar { display: none; }
+  .sheet { width: min(24rem, 100vw); max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0; border-right: 1px solid var(--edge); background: var(--page); color: var(--ink); }
+  .sheet[open] { display: flex; flex-direction: column; }
+  .sheet::backdrop { background: rgb(0 0 0 / 0.5); }
+  .sheet form { flex: none; display: flex; align-items: center; justify-content: space-between; height: var(--header); padding-left: var(--gutter); border-bottom: 1px solid var(--line); }
+  .sheet b { font-weight: 600; }
+  .sheet button { min-height: 2.75rem; padding-inline: var(--gutter); border: 0; background: none; color: var(--muted); font: inherit; font-size: 0.9375rem; cursor: pointer; }
+  .sheet nav { overflow-y: auto; overscroll-behavior: contain; padding: 0.5rem var(--gutter) 2rem; }
   article { min-width: 0; padding-block: 2.5rem 6rem; }
   header { margin-bottom: 2.5rem; }
   .crumbs ol { display: flex; flex-wrap: wrap; align-items: center; margin: -0.5rem 0 0.75rem; padding: 0; list-style: none; color: var(--muted); font-size: 0.875rem; }
@@ -162,9 +290,11 @@ const data = [
   .crumbs li + li::before { content: "/"; margin-inline: 0.625rem; color: var(--edge); }
   .crumbs a { display: inline-flex; align-items: center; min-height: 2rem; text-decoration: none; }
   .crumbs a:hover { color: var(--ink); text-decoration: underline; }
-  .crumbs [aria-current] { color: var(--ink); }
+  .about { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.25rem; margin-top: 1rem; color: var(--muted); font-size: 0.875rem; }
+  .about button, .about a { display: inline-flex; align-items: center; min-height: 2rem; padding: 0; border: 0; background: none; color: var(--ink); font: inherit; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 0.2em; cursor: pointer; }
+  .about button:hover, .about a:hover { text-decoration-color: currentColor; }
+  @media (pointer: coarse) { .about button, .about a { min-height: 2.75rem; } }
 
-  .jump { display: none; }
   .said { position: fixed; bottom: 1.25rem; left: 50%; translate: -50% 0; z-index: 30; padding: 0.5rem 0.875rem; border-radius: var(--round-small); background: var(--ink); color: var(--page); font-size: 0.875rem; white-space: nowrap; }
   .said:empty { padding: 0; }
   h1 { font-size: clamp(2rem, 1.5rem + 2vw, 3rem); line-height: 1.08; }
@@ -183,20 +313,27 @@ const data = [
     .here { display: block; position: sticky; top: var(--header); max-height: calc(100vh - var(--header)); padding-block: 2.75rem 2rem; overflow-y: auto; font-size: 0.875rem; line-height: 1.4; scrollbar-width: thin; }
     .here p { margin-bottom: 0.5rem; font-weight: 600; }
     .here ul { margin: 0; padding: 0; list-style: none; }
-    .here a { display: block; padding-block: 0.3rem; color: var(--muted); text-decoration: none; }
+    .here a { display: block; padding: 0.3rem 0 0.3rem 0.75rem; border-left: 2px solid var(--line); color: var(--muted); text-decoration: none; }
     .here a:hover, .here a[data-on] { color: var(--ink); }
-    .here a[data-on] { font-weight: 500; }
+    .here a[data-on] { border-color: var(--ink); font-weight: 500; }
   }
   @media (max-width: 75.99rem) {
     /* what "On this page" is where it has no column: a bar that stays under the header */
     :global(html:has(.jump)) { scroll-padding-top: calc(var(--header) + 4.25rem); }
-    .jump { display: block; position: sticky; top: var(--header); z-index: 5; max-width: 46rem; margin-bottom: 2rem; border-block: 1px solid var(--line); background: var(--page); font-size: 0.9375rem; }
+    .bar { grid-column: 2; display: flex; align-items: stretch; position: sticky; top: var(--header); z-index: 5; max-width: 46rem; border-bottom: 1px solid var(--line); background: var(--page); font-size: 0.9375rem; }
+    .bar > button { display: none; }
+    .guide { grid-template-rows: auto 1fr; }
+    .side { grid-row: 1 / span 2; }
+    article { grid-column: 2; }
+    .jump { flex: 1; min-width: 0; }
     .jump summary { display: flex; align-items: center; gap: 0.625rem; min-height: 2.75rem; cursor: pointer; list-style: none; }
     .jump summary::-webkit-details-marker { display: none; }
-    .jump summary::after { content: ""; width: 0.45rem; height: 0.45rem; margin-left: auto; margin-right: 0.25rem; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); rotate: 45deg; translate: 0 -0.15rem; }
+    .jump summary::after { content: ""; flex: none; width: 0.45rem; height: 0.45rem; margin-left: auto; margin-right: 0.25rem; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); rotate: 45deg; translate: 0 -0.15rem; }
     .jump[open] summary::after { rotate: 225deg; translate: 0 0.1rem; }
     .jump span { flex: none; font-weight: 600; }
-    .jump b { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-weight: 400; }
+    .jump:has(b:not(:empty)) span { display: none; }
+    .jump b:empty { display: none; }
+    .jump b { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; }
     .jump nav { position: absolute; inset-inline: 0; top: 100%; max-height: 60vh; overflow-y: auto; border: 1px solid var(--edge); border-radius: 0 0 var(--round) var(--round); background: var(--card); box-shadow: 0 0.75rem 1.5rem color-mix(in srgb, var(--ink) 10%, transparent); }
     .jump ul { margin: 0; padding: 0.375rem; list-style: none; }
     .jump a { display: flex; align-items: center; min-height: 2.75rem; padding: 0.25rem 0.75rem; border-radius: var(--round-small); text-decoration: none; }
@@ -205,13 +342,13 @@ const data = [
   }
   @media (max-width: 58rem) {
     .guide { display: block; }
-    .side { position: static; height: auto; gap: 0.75rem; padding-top: 1.25rem; }
-    .contents { display: none; }
-    .menu { display: block; border: 1px solid var(--edge); border-radius: var(--round-small); background: var(--card); }
-    .menu summary { padding: 0.625rem 0.75rem; font-size: 0.9375rem; font-weight: 500; cursor: pointer; }
-    .menu nav { padding: 0.75rem; border-top: 1px solid var(--line); }
-    .menu :global(a) { padding-block: 0.5rem; }
-    article { padding-block: 2rem 4rem; }
+    .side { display: none; }
+    .bar { max-width: none; margin-inline: calc(-1 * var(--gutter)); }
+    .bar > button { display: flex; flex: none; align-items: center; gap: 0.5rem; min-width: 2.75rem; min-height: 2.75rem; padding: 0 1rem 0 var(--gutter); border: 0; background: none; color: var(--ink); font: inherit; font-weight: 600; cursor: pointer; }
+    .bar > .look { justify-content: center; margin-left: auto; padding: 0 var(--gutter) 0 1rem; }
+    .bar > button:focus-visible, .jump summary:focus-visible { outline-offset: -2px; }
+    .jump { padding-inline: 0.875rem; border-inline: 1px solid var(--line); }
+    article { padding-block: 1.75rem 4rem; }
     .turn { gap: 0.625rem; }
     .turn .of { display: none; }
   }

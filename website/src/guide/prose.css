@@ -31,15 +31,35 @@
 .prose code.short { white-space: nowrap; }
 .prose a code { background: none; padding: 0; }
 
-.prose .code { border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); overflow: hidden; }
-.prose figcaption { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-left: 1rem; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 0.8125rem; font-weight: 500; }
-.prose .copy { min-height: 2.25rem; min-width: 5.5rem; padding: 0 1rem; border: 0; border-left: 1px solid var(--line); background: none; color: var(--ink); font: inherit; cursor: pointer; }
-.prose .copy:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); }
-.prose .copy:focus-visible { outline-offset: -3px; }
-.prose pre { padding: 0.875rem 1rem; background: none !important; font-size: 0.84375rem; line-height: 1.65; overflow-x: auto; tab-size: 4; }
+.prose .code, .prose .tabs { border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); overflow: hidden; }
+.prose figcaption { display: flex; align-items: center; gap: 0.25rem; min-height: 2.5rem; padding: 0 0.375rem 0 1rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; font-weight: 500; }
+.prose figcaption span { min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prose figcaption .file { color: var(--ink); font-family: var(--mono); font-weight: 400; }
+.prose figcaption button { flex: none; min-height: 1.875rem; padding: 0 0.625rem; border: 0; border-radius: 6px; background: none; color: var(--muted); font: inherit; cursor: pointer; }
+.prose figcaption button[hidden] { display: none; }
+.prose .copy { min-width: 4.5rem; }
+.prose figcaption .copy { color: var(--ink); }
+.prose figcaption button:hover, .prose figcaption button[aria-pressed="true"] { background: var(--panel); color: var(--ink); }
+.prose figcaption button:focus-visible { outline-offset: -2px; }
+.prose pre { padding: 1rem; background: none !important; font-size: 0.84375rem; line-height: 1.7; overflow-x: auto; tab-size: 4; }
 .prose pre:focus-visible { outline-offset: -2px; }
 .prose pre code { font-size: inherit; }
-@media (pointer: coarse) { .prose .copy { min-height: 2.75rem; } }
+.prose [data-wrap] pre { white-space: pre-wrap !important; overflow-wrap: anywhere; }
+
+/* Several ways to do the same: their names on the left, and the buttons of the chosen one in the same row */
+.prose .tabs { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.prose .tabs .names { display: flex; overflow-x: auto; padding-left: 0.375rem; border-bottom: 1px solid var(--line); scrollbar-width: none; }
+.prose .names button { flex: none; min-height: 2.5rem; padding: 0 0.75rem; border: 0; background: none; color: var(--muted); font: 500 0.875rem var(--sans); white-space: nowrap; cursor: pointer; }
+.prose .names button:hover { color: var(--ink); }
+.prose .names button:focus-visible { outline-offset: -3px; }
+.prose .names button[aria-selected="true"], .prose .names:not([role]) button:first-child { color: var(--ink); box-shadow: inset 0 -2px var(--ink); }
+.prose .tabs figure { display: contents; }
+.prose .tabs:has([data-on]) figure:not([data-on]), .prose .tabs:not(:has([data-on])) figure ~ figure { display: none; }
+.prose .tabs figcaption { padding-left: 0.375rem; }
+.prose .tabs .kind { display: none; }
+.prose .tabs pre { grid-column: 1 / -1; min-width: 0; }
+@media (max-width: 40rem) { .prose .tabs .file { display: none; } }
+@media (pointer: coarse) { .prose figcaption button, .prose .names button { min-height: 2.75rem; } }
 
 .prose .table { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--round); background: var(--card); }
 .prose table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; line-height: 1.5; font-variant-numeric: tabular-nums; }
