@@ -117,6 +117,7 @@ impl Talk {
     pub fn remove(&mut self, place: &Place) -> Did<()> {
         let Place::In(b, k) = place else { return failure("This is a folder.") };
         let now = self.guest.now()?;
+        self.store_first(b, k)?;
         self.traced("delete", Some(Sum::Deletes), b, k, |me| {
             now.may(Act::DeleteObject, b, k)?;
             me.guest.may_change_here()?;
@@ -138,6 +139,7 @@ impl Talk {
         if from == to {
             return if self.stat(from).is_ok() { Ok(()) } else { missing() };
         }
+        self.store_first(b, k)?;
         let now = self.guest.now()?;
         self.guest.may_change_here()?;
         let seen = now.can(Act::GetObject, b, k);
@@ -237,6 +239,10 @@ impl Talk {
             return self.stat(place).map(|_| ());
         }
         let Place::In(b, k) = place else { return self.stat(place).map(|_| ()) };
+        if let Some(w) = self.writing(b, k) {
+            a.time.iter().for_each(|t| w.set_time(*t));
+            return a.size.map_or(Ok(()), |n| w.set_size(n));
+        }
         if self.stat(place)?.is_folder() {
             return Ok(());
         }

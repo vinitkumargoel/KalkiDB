@@ -20,6 +20,8 @@ enum Open {
     Reads(Reading),
     Writes(Box<Writing>),
     Lists(Listed),
+    /// Written and stored before the program closed it, with what the closing will say.
+    Stored(Did<()>, Attrs),
 }
 pub struct Talk {
     pub guest: Guest,
@@ -125,6 +127,7 @@ impl Talk {
             }
             wire::CLOSE => match self.open.remove(&handle(f)?) {
                 Some(Open::Writes(w)) => w.close().map(done),
+                Some(Open::Stored(how, _)) => how.map(done),
                 Some(_) => Ok(Reply::Done),
                 None => failure("There is nothing open under this handle."),
             },
@@ -132,6 +135,7 @@ impl Talk {
             wire::FSTAT => match self.open.get(&handle(f)?) {
                 Some(Open::Reads(r)) => Ok(Reply::Attrs(r.attrs())),
                 Some(Open::Writes(w)) => Ok(Reply::Attrs(w.attrs())),
+                Some(Open::Stored(_, a)) => Ok(Reply::Attrs(*a)),
                 Some(Open::Lists(_)) => Ok(Reply::Attrs(Attrs::folder(self.since))),
                 None => failure("There is nothing open under this handle."),
             },
@@ -188,7 +192,11 @@ impl Talk {
         let (h, at) = (handle(f)?, f.u64()?);
         let Some(open) = self.open.get_mut(&h) else { return failure("There is nothing open under this handle.") };
         if kind == wire::WRITE {
-            let Open::Writes(w) = open else { return denied() };
+            let w = match open {
+                Open::Writes(w) => w,
+                Open::Stored(..) => return failure("This file was renamed or deleted while it was open, and takes nothing more."),
+                _ => return denied(),
+            };
             return w.write(at, f.bytes()?).map(|()| Reply::Done);
         }
         let len = f.u32()? as usize;
@@ -196,6 +204,7 @@ impl Talk {
             Open::Reads(r) => r.read(at, len),
             Open::Writes(w) => w.read(at, len),
             Open::Lists(_) => return failure("This is a folder."),
+            Open::Stored(..) => return failure("Open this file again to read it."),
         };
         data?.map_or_else(|| no(Code::End, "That is all."), |d| Ok(Reply::Data(d)))
     }
@@ -205,7 +214,7 @@ impl Talk {
         self.open.retain(|_, o| match o {
             Open::Reads(r) => now.can(Act::GetObject, r.key().0, r.key().1),
             Open::Writes(w) => now.can(Act::PutObject, w.key().0, w.key().1),
-            Open::Lists(_) => true,
+            Open::Lists(_) | Open::Stored(..) => true,
         });
         Ok(())
     }
@@ -219,6 +228,27 @@ impl Talk {
         self.open.insert(self.next, o);
         self.next = self.next.wrapping_add(1);
         Ok(Reply::Handle(self.next.wrapping_sub(1)))
+    }
+    /// A file that this session is writing.
+    pub fn writing(&mut self, bucket: &str, key: &str) -> Option<&mut Writing> {
+        self.open.values_mut().find_map(|o| match o {
+            Open::Writes(w) if w.key() == (bucket, key) => Some(&mut **w),
+            _ => None,
+        })
+    }
+    /// Stores what this session is writing there, before something else is done with the file: sshfs tells of the end of a file only
+    /// after that.
+    pub fn store_first(&mut self, bucket: &str, key: &str) -> Did<()> {
+        let all: Vec<u32> = self.open.iter().filter(|(_, o)| matches!(o, Open::Writes(w) if w.key() == (bucket, key))).map(|(h, _)| *h).collect();
+        for h in all {
+            if let Some(Open::Writes(w)) = self.open.remove(&h) {
+                let a = w.attrs();
+                let how = w.close();
+                self.open.insert(h, Open::Stored(how.clone(), a));
+                how?;
+            }
+        }
+        Ok(())
     }
     /// What is known of a file that this session is writing.
     pub fn written(&self, bucket: &str, key: &str) -> Option<Attrs> {

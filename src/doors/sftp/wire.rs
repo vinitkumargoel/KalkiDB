@@ -133,7 +133,8 @@ impl<'a> Fields<'a> {
         }
         if flags & MORE != 0 {
             for _ in 0..self.u32()? {
-                (self.bytes()?, self.bytes()?);
+                self.bytes()?;
+                self.bytes()?;
             }
         }
         Ok(a)

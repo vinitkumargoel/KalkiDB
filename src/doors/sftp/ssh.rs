@@ -31,6 +31,8 @@ pub const CHANNELS: usize = 10;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// So long may it take to read an answer.
 const SLOWEST: Duration = Duration::from_secs(300);
+/// So much may a program ask ahead while it doesn't take the answers.
+const AHEAD: usize = 4 << 20;
 /// Answers go together up to this size.
 const TOGETHER: usize = 64 << 10;
 
@@ -109,13 +111,7 @@ pub async fn accept(door: Arc<Door>, l: TcpListener) {
             continue;
         }
         let server = sock.local_addr().map_or(client, |a| a.ip().to_canonical());
-        let line = Arc::new(Line {
-            door: door.clone(),
-            peer: Peer { addr: from.to_string(), client, server },
-            new: AtomicBool::new(true),
-            sessions: AtomicUsize::new(0),
-            idle: Mutex::new(Instant::now()),
-        });
+        let line = Arc::new(Line { door: door.clone(), peer: Peer { addr: from.to_string(), client, server }, new: AtomicBool::new(true), sessions: AtomicUsize::new(0), idle: Mutex::new(Instant::now()) });
         tokio::spawn(serve(line, sock));
     }
 }
@@ -212,7 +208,7 @@ impl Handler for Visitor {
         }
         self.line.sessions.fetch_add(1, AcqRel);
         let place = Seat { line: self.line.clone(), who };
-        let talk = Conversation { talk: Talk::new(guest), rt: self.line.door.rt.clone(), line: channel.into_stream(), ssh: session.handle(), id, _seat: place };
+        let talk = Conversation { talk: Talk::new(guest), rt: self.line.door.rt.clone(), line: channel.into_stream(), over: false, ssh: session.handle(), id, _seat: place };
         // (when it can't begin, its place is given back)
         match std::thread::Builder::new().name("sftp session".into()).stack_size(STACK).spawn(move || {
             // (the end of a channel is told to the client by a task, and a task needs to know its runtime)
@@ -242,6 +238,8 @@ struct Conversation {
     talk: Talk,
     rt: Handle,
     line: ChannelStream<Msg>,
+    /// No more messages will come.
+    over: bool,
     ssh: russh::server::Handle,
     id: ChannelId,
     _seat: Seat,
@@ -273,14 +271,20 @@ impl Conversation {
                 if !self.talk.answer(m, &mut o) {
                     return false;
                 }
-                if o.len() >= TOGETHER && !self.send(&mut o) {
+                if o.len() >= TOGETHER && !self.send(&mut o, &mut came) {
                     return false;
                 }
             }
             came.drain(..at);
             at = 0;
-            if !self.send(&mut o) {
+            if !self.send(&mut o, &mut came) {
                 return false;
+            }
+            if message(&came).is_some() {
+                continue;
+            }
+            if self.over {
+                return came.is_empty();
             }
             came.reserve(TOGETHER);
             match self.rt.block_on(async { timeout(ASKED, self.line.read_buf(&mut came)).await }) {
@@ -295,8 +299,28 @@ impl Conversation {
             }
         }
     }
-    fn send(&mut self, o: &mut Vec<u8>) -> bool {
-        let r = o.is_empty() || matches!(self.rt.block_on(async { timeout(SLOWEST, self.line.write_all(o)).await }), Ok(Ok(())));
+    /// Sends the answers. What comes meanwhile goes into `came`: where that waited, the whole connection would stand still, and with it the
+    /// word of the other side that it has room for more of the answers.
+    fn send(&mut self, o: &mut Vec<u8>, came: &mut Vec<u8>) -> bool {
+        if o.is_empty() {
+            return true;
+        }
+        let (mut from, mut to) = tokio::io::split(&mut self.line);
+        let (over, rt) = (&mut self.over, &self.rt);
+        let both = async {
+            let mut write = std::pin::pin!(to.write_all(o));
+            loop {
+                tokio::select! {
+                    sent = &mut write => return sent.is_ok(),
+                    n = from.read_buf(came), if !*over && came.len() < AHEAD => match n {
+                        Ok(0) => *over = true,
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    },
+                }
+            }
+        };
+        let r = rt.block_on(async { timeout(SLOWEST, both).await }).unwrap_or(false);
         o.clear();
         // (an answer with content is large, and most have none)
         o.shrink_to(TOGETHER);

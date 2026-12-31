@@ -286,6 +286,56 @@ def closes_with_error(f):
 
 
 @test
+def changes_before_the_end(s):
+    """sshfs says that a file is written only after it has asked for more to be done with it."""
+    c = s.sftp()
+    c.mkdir("/box")
+    f = c.open("/box/a", "wb")
+    f.write(b"new")
+    c.utime("/box/a", (1, 1_000_000_000))
+    same(s.keys("box"), [])
+    c.posix_rename("/box/a", "/box/b")
+    same((s.keys("box"), c.stat("/box/b").st_mtime, f.stat().st_size), (["b"], 1_000_000_000, 3))
+    refused(f.write, b"more", code="failure")
+    f.close()
+    g = c.open("/box/b", "wb")
+    g.write(b"never")
+    c.remove("/box/b")
+    g.close()
+    same(s.keys("box"), [])
+    # but nobody else's
+    f = c.open("/box/a", "wb")
+    f.write(b"1")
+    refused(s.sftp().rename, "/box/a", "/box/b", code="missing")
+    f.close()
+    same(s.keys("box"), ["a"])
+
+
+@test
+def many_questions_at_once(s):
+    """Far more is asked for than there is room for on the line, and nobody takes the answers at first."""
+    data = os.urandom(20_000_000)
+    s.s3.create_bucket(Bucket="box")
+    s.s3.put_object(Bucket="box", Key="f", Body=data)
+    c = s.sftp()
+    f = c.open("/box/f")
+    ch, got = c.get_channel(), {}
+    ch.settimeout(20)
+    ch.in_window_threshold = 0   # it says of each byte it takes that there is room again, as rclone does
+    for i in range(0, len(data), 10_000):
+        m = struct.pack(">BI", 5, i) + struct.pack(">I", len(f.handle)) + f.handle + struct.pack(">QI", i, 10_000)
+        ch.sendall(struct.pack(">I", len(m)) + m)
+    more = b""
+    while len(got) < len(data) // 10_000:
+        more += ch.recv(3000)
+        while len(more) >= 4 and len(more) >= 4 + (n := struct.unpack(">I", more[:4])[0]):
+            kind, id, size = struct.unpack(">BII", more[4:13])
+            same((kind, size, n), (103, 10_000, 10_009))
+            got[id], more = more[13:4 + n], more[4 + n:]
+    assert b"".join(got[i] for i in range(0, len(data), 10_000)) == data
+
+
+@test
 def two_at_the_same_file(s):
     a, b = s.sftp(), s.sftp()
     a.mkdir("/box")
@@ -801,7 +851,7 @@ def programs(s):
         same(back(), want)
         clean()
     if "lftp" in there:
-        url = f"set sftp:auto-confirm yes; set net:max-retries 2; open -u {s.key},{s.secret} sftp://127.0.0.1:{s.at};"
+        url = f"set sftp:connect-program 'ssh -a -x -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'; set net:max-retries 2; open -u {s.key},{s.secret} sftp://127.0.0.1:{s.at};"
         run(["lftp", "-c", f"{url} mirror -R -P 4 {src} /box/lftp; mirror -P 4 /box/lftp {d}/back; mirror -R {src} /box/lftp; rm -r /box/lftp/sub; ls /box/lftp"], s)
         same(back(), want)
         same([k for k in s.keys("box") if k.startswith("lftp/sub/")], [])
@@ -828,6 +878,10 @@ def programs(s):
                 same(tree(m + "/mounted"), want)
                 with open(m + "/mounted/a.txt", "a") as f:
                     f.write("more")
+                for _ in range(50):   # (sshfs doesn't wait for the end of a file)
+                    if len(s.get("box", "mounted/a.txt")) > 10:
+                        break
+                    time.sleep(.1)
                 same(s.get("box", "mounted/a.txt"), open(src + "/a.txt", "rb").read() + b"more")
                 os.rename(m + "/mounted/a.txt", m + "/mounted/empty")
                 shutil.rmtree(m + "/mounted")
