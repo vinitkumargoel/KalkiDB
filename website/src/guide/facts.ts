@@ -1,7 +1,7 @@
 // What the texts for language models say before anything else: /llms.txt and /llms-full.txt begin with the same facts.
 import compatibility from "../../../docs/compatibility.md?raw";
 import { questions } from "../home/questions";
-import { imagePublished, imageUrl, published, repository, tagline } from "../site";
+import { image, published, repository, tagline } from "../site";
 
 const total = /^\| \**Total\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+) of ([\d,]+)\** \|$/m.exec(compatibility);
 if (!total) throw new Error("llms: the total in docs/compatibility.md is not where it was");
@@ -19,7 +19,7 @@ export const facts = `> ${tagline}
 - MCP server for AI agents such as Claude Code, Codex and Gemini CLI, built into the database: \`--auth --mcp 29017\`. At first an agent only reads.
 - HTTP API for serverless functions such as Cloudflare Workers, Vercel Functions and AWS Amplify: \`--auth --http 30017\`.
 - Web dashboard on port 28017.
-${published ? `- Source code: ${repository}\n- Downloads: ${repository}/releases${imagePublished ? "" : `\n- The Docker image is not in a registry yet. It is a file of the release, for \`docker load\`: ${imageUrl}`}\n- The packages for Node.js and Python are not on npm or PyPI yet. They are built from the source.` : "- The repository, downloads, Docker image and npm package are not public yet."}
+${published ? `- Source code: ${repository}\n- Downloads: ${repository}/releases\n- Docker image, for x86-64: ${image}\n- The packages for Node.js and Python are not on npm or PyPI yet. They are built from the source.` : "- The repository, downloads, Docker image and npm package are not public yet."}
 
 ### What it isn't
 

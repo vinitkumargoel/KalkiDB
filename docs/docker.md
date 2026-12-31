@@ -11,17 +11,6 @@ The image is `ghcr.io/vinitkumargoel/kalkidb`, for Linux on x86-64. It is 14 MB 
 Without the registry: each [release](https://github.com/vinitkumargoel/kalkidb/releases) has the image as a file, `kalkidb-<version>-docker-x86_64.tar.gz`. After `docker load -i <file>` its name is
 `kalkidb:<version>`.
 
-## Sign in to pull it
-
-The image is private, as the repository is. On each machine that pulls it, once:
-
-1. Make a [classic token](https://github.com/settings/tokens/new?scopes=read:packages&description=pull%20kalkidb) with the scope `read:packages` alone. GitHub's fine-grained tokens don't work for images.
-2. Sign in with it as the password:
-
-   ```bash
-   docker login ghcr.io -u vinitkumargoel
-   ```
-
 ## Start it
 
 Copy [docker/compose.yaml](../docker/compose.yaml) to the server and run this beside it:
@@ -163,7 +152,7 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
 - **Tuned for common work:** the build runs the server under a load of reads, queries, inserts and updates ([tools/train.rs](../tools/train.rs)) and has the compiler
   lay the program out for what it counted. `tools/tuned.sh` makes the same program without Docker, as `target/tuned/kalkidb`. It takes about three times as long as `cargo build --release`.
   Inserts, updates and indexed queries came out 11 to 14% faster, reads by `_id` 4%.
-- **Published images** carry a list of their parts (SBOM) and say which commit they were built from:
+- **Published images** say with `--version` which commit they were built from. They carry a record of the build, and from `0.1.72` on also a list of their parts (SBOM):
   `docker buildx imagetools inspect ghcr.io/vinitkumargoel/kalkidb:0.1.71 --format '{{json .Provenance}}'`.
 
 There is no published ARM image. The Dockerfile can build one on an ARM machine, which we have not tried on a real one.
