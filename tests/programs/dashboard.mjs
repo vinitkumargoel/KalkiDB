@@ -216,7 +216,7 @@ const tests = {
   },
   async "databases, and the collections and indexes in them"() {
     const server = await serve(), p = await open(server), row = t => p.locator(`main tbody tr:has-text("${t}")`);
-    const pick = async (t, what) => { await row(t).locator("[data-menu]").click(); await p.click(`#pop [role=menuitem]:has-text("${what}")`) };
+    const pick = async (t, what, menu = p.locator(`main tbody [aria-label="Actions for ${t}"]`)) => { await menu.click(); await p.click(`#pop [role=menuitem]:has-text("${what}")`) };
     const make = async (kind, name, fill) => { await p.click("main .head [data-act=newcoll]"); await p.fill("dialog [name=coll]", name); await p.check(`dialog [value=${kind}]`, { force: true }); await fill?.(); await p.click("dialog button.main"); await p.toast(`${name} created`); await row(name).waitFor() };
     // the first database, with a wrong name before the right one
     await p.screen("databases");
@@ -268,9 +268,9 @@ const tests = {
     await p.click("dialog button.main");
     await p.toast("c_1 is ready");
     await p.waitForSelector("tr:has-text('Expires after 2 days')");
-    await pick("Expires after", "Hide from queries");
+    await pick("Expires after", "Hide from queries", row("Expires after").locator("[data-menu]"));
     await p.waitForSelector("tr:has-text('Expires after 2 days'):has-text('Hidden')");
-    await pick("Expires after", "Delete index");
+    await pick("Expires after", "Delete index", row("Expires after").locator("[data-menu]"));
     await p.click("dialog button.danger");
     await p.toast("Index deleted");
     await p.shot("database-indexes");
@@ -419,8 +419,8 @@ const tests = {
     await boss.unroute("**/api/past");
     // the names are remembered, and read anew once a database has been made
     await boss.screen("users");
-    await boss.screen("collections");
-    await boss.click("text=New collection");
+    await boss.screen("databases");
+    await boss.click("main [data-act=newdb]");
     await boss.fill("dialog [name=db]", "zoo");
     await boss.fill("dialog [name=coll]", "owls");
     await boss.click("dialog button.main");
@@ -1870,7 +1870,7 @@ const tests = {
     await p.setViewportSize({ width: 1360, height: 860 });
     await p.screen("overview");
     await p.click("tr[data-act=ovdb]");
-    await p.waitForSelector("h2:has-text('Collections in <b>zoo')");
+    await p.waitForSelector("h1:has-text('<b>zoo')");
     await ended(p);
   },
 
