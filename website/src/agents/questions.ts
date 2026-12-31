@@ -2,14 +2,14 @@
 export const questions: { question: string; answer: string }[] = [
   {
     question: "Is KalkiDB a vector database?",
-    answer: "No. AI-first means that agents connect to the database itself and work with your documents, under permissions that you set. It has no vector search.",
+    answer: "No. AI-first means that agents connect to the database itself and work with your documents, under permissions that you set. It can compare vectors document by document, but has no vector index and no $vectorSearch.",
   },
   {
     question: "Do I need a separate MCP server?",
     answer: "No, the database is the MCP server, once you start it with --auth --mcp 29017. MongoDB's own MCP server works with KalkiDB too, as a separate program that signs in like any other user, so hidden fields, approvals and the record of changes on this page don't apply to it.",
   },
   {
-    question: "Can ChatGPT connect to it?",
+    question: "Can ChatGPT connect to KalkiDB?",
     answer: "ChatGPT on the web can't yet, because it needs OAuth and KalkiDB takes only a key in a header. Codex can, and the ChatGPT desktop app shares the settings of Codex.",
   },
   {
