@@ -1,30 +1,26 @@
 "use strict";
-// Who gets in, and what the server is: the sign-in, and the pages Users, API keys, Agents, Connections, Replication and Server. Loaded before
-// app.js, which has the pieces that all pages are made of; nothing here runs before that has, but for the two listeners at the end.
+// Who gets in, and what the server is: the sign-in, and the pages Users, API keys, Agents, Connections, Replication and Server. ui.js has
+// the pieces that all pages are made of, and app.js what asks the server.
 
 Object.assign(SIGNS, {
-  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', lock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
-  shield: '<path d="M12 3l8 3v5.5c0 4.6-3.3 8-8 9.5-4.7-1.5-8-4.9-8-9.5V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/>', plus: '<path d="M12 5v14M5 12h14"/>', disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
+  disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
   memory: '<rect x="3" y="7" width="18" height="10" rx="2"/><path d="M7 11v2M12 11v2M17 11v2M7 17v3M12 17v3M17 17v3"/>', cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M10 10h4v4h-4zM9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5.5 5 12.5 0 18M12 3c-5 5.5-5 12.5 0 18"/>',
-  backup: '<path d="M7 18.500a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 8.500a5 5 0 0 1-.5 10M12 21v-8.500M8.8 15.5L12 12.3l3.200 3.200"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>', edit: '<path d="M4 20h4L19.5 8.500l-4-4L4 16zM13 7l4 4"/>',
+  backup: '<path d="M7 18.500a4.5 4.5 0 0 1-.6-9A6 6 0 0 1 18 8.500a5 5 0 0 1-.5 10M12 21v-8.500M8.8 15.5L12 12.3l3.200 3.200"/>', 
 });
 
 // ---- pieces of these pages ----
 /** Numbers side by side in one card: [name, value, a line of help]. */
-const strip = all => `<div class="a-strip">${all.filter(Boolean).map(([k, v, help = ""]) => `<div><span>${k}</span><b>${v}</b><span>${help}</span></div>`).join("")}</div>`;
+const strip = all => `<div class="tiles strip a-strip">${all.filter(Boolean).map(a => tile(...a)).join("")}</div>`;
 /** What a page shows while it has nothing. `steps`: what to do, as [title, text, command]. */
-const blank = (pic, title, text, right = "", steps = []) => `<section class="a-blank"><div class="a-badge">${sign(pic)}</div><h2>${title}</h2><p class="help">${text}</p>${right ? `<div class="row">${right}</div>` : ""}${stepsOf(steps)}</section>`;
-const stepsOf = all => all.length ? `<ol class="a-steps">${all.map(([t, text, command]) => `<li><div><h3>${t}</h3><p class="help">${text}</p>${command ? copy(command) : ""}</div></li>`).join("")}</ol>` : "";
-/** Two letters on a tint that stays the same for a name. */
-const face = name => `<i class="a-face t${[...name].reduce((n, c) => (n * 31 + c.codePointAt(0)) >>> 0, 7) % 5}" aria-hidden="true">${esc((name.split(/[\s._@-]+/).filter(Boolean).slice(0, 2).map(w => [...w][0]).join("") || "?").toUpperCase())}</i>`;
+const blank = (pic, title, text, right = "", steps = []) => steps.length ? `<div class="empty"><span class="mark">${sign(pic)}</span><h2>${title}</h2><p class="help">${text}</p>${right ? `<div class="row">${right}</div>` : ""}<ol class="a-steps">${steps.map(([t, text, command]) => `<li><div><h3>${t}</h3><p class="help">${text}</p>${command ? copy(command) : ""}</div></li>`).join("")}</ol></div>` : empty(pic, title, text, right);
 const titled = (pic, name, sub) => `<span class="a-who">${pic}<span><b>${name}</b>${sub ? `<span class="help">${sub}</span>` : ""}</span></span>`;
 const pic = k => `<i class="a-pic" aria-hidden="true">${sign(k)}</i>`;
 /** One of several, as a row of buttons that go with a form. */
 const oneOf = (name, all, now) => `<div class="a-seg">${all.map(([v, t]) => `<label><input type="radio" name="${name}" value="${v}" ${v === now ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>`;
-const bigChoice = (name, value, on, title, help, picture) => `<label class="a-choice"><input type="radio" name="${name}" value="${value}" ${on ? "checked" : ""}>${sign(picture)}<span><b>${title}</b><span class="help">${help}</span></span></label>`;
 const block = (title, help, body, cls = "") => `<fieldset class="a-block ${cls}"><legend>${title}</legend>${help ? `<p class="help">${help}</p>` : ""}${body}</fieldset>`;
 /** A long form: it opens at the side, over the whole height. */
-const sheet = body => `<div class="a-sheet">${body}</div>`;
+const askLong = (title, body, yes, done) => ask(title, `<div class="a-sheet">${body}</div>`, yes, done, "main", { shape: "sheet" });
 const tabsFor = (act, all, now) => `<div class="tabs" role="tablist">${all.map(([k, t]) => `<button type="button" role="tab" data-act="${act}" data-arg="${k}" aria-selected="${k === now}">${t}</button>`).join("")}</div>`;
 /** When a key ends, from today on. */
 const ends = d => { if (!d) return '<span class="help">Never</span>'; const left = Math.ceil((d - Date.now()) / 86400000); return `<span title="${day(d)}">${left <= 0 ? state("warn", "Ended") : left <= 14 ? state("warn", `In ${many(left, "day")}`) : `In ${many(left, "day")}`}</span>` };
@@ -129,7 +125,7 @@ function usersPage() {
 }
 const EVERY = "All databases";
 const grantRow = (g = {}) => `<div class="a-grant"><label>Database<input name="grantdb" list="dbs" value="${esc(g.db === "*" ? EVERY : g.db || "")}" placeholder="Choose or type a name" autocomplete="off" spellcheck="false"></label><label>Permission<select name="grantrole">${Object.entries(GRANTS).map(([k, t]) => `<option value="${k}" ${k === (g.role || "read") ? "selected" : ""}>${t}</option>`).join("")}</select></label><button type="button" class="only" data-act="dropgrant" aria-label="Remove this database">${sign("close")}</button></div>`;
-const rightsForm = s => `${block("Access", "", `<div class="a-choices">${bigChoice("preset", "some", !s.full, "Specific databases", "For programs, and most people", "databases")}${bigChoice("preset", "full", s.full, "Full access", "Everything, including users and settings", "shield")}</div>`)}
+const rightsForm = s => `${block("Access", "", `<div class="choices">${choice("preset", "some", "Specific databases", "For programs, and most people", !s.full)}${choice("preset", "full", "Full access", "Everything, including users and settings", s.full)}</div>`)}
 <div class="a-some">${block("Databases", "You can name a database that doesn't exist yet. Permissions on the same database add up.", `<div class="a-grants">${(s.grants.length ? s.grants : [{}]).map(grantRow).join("")}</div><div>${btn("addgrant", "Add database", "small")}</div><datalist id="dbs"><option>${EVERY}</option>${D.dbs.filter(d => !HIDDEN.has(d)).map(d => `<option>${esc(d)}</option>`).join("")}</datalist>`)}
 ${block("Bucket access", "To the files in all buckets, on this dashboard. Programs need an S3 key instead.", oneOf("files", [["", "None"], ["read", "View"], ["readWrite", "View and edit"]], s.files))}
 ${block("Server", "", tick("monitor", s.monitor, "Can view monitoring", "Metrics, connections, slow queries and the log. These can include values from other users' queries."))}
@@ -192,10 +188,10 @@ const removeRow = `<button type="button" class="only" data-act="dropplace" aria-
 const keyRow = (a = {}) => `<div class="place a-place"><label>Database or collection<select name="place">${placeOptions(nowOf(a), c => c.startsWith("system."))}</select></label><label>Permission<select name="level">${Object.entries(KEY_MAY).map(([k, t]) => `<option value="${k}" ${a.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>${removeRow}</div>`;
 const limitFields = (all, limits) => `<div class="a-limits">${all.map(([n, t, d]) => `<label>${t}<input name="${n}" inputmode="numeric" value="${limits ? num(limits[n]).replaceAll(",", "") : d}" autocomplete="off" required></label>`).join("")}</div>`;
 const nameBlock = (label, example) => `<label>Name<input name="label" value="${esc(label || "")}" maxlength="80" placeholder="${example}" autocomplete="off" required><span class="help">Only shown in this dashboard.</span></label>`;
-const keyForm = k => sheet(`${nameBlock(k.label, "Checkout worker")}
+const keyForm = k => `${nameBlock(k.label, "Checkout worker")}
 ${block("Access", "", `<div class="places">${(k.access || [{}]).map(keyRow).join("")}<div>${btn("addkeyplace", "Add another", "small")}</div></div><details><summary>A database that doesn't exist yet</summary><label>Its name<input name="newdb" autocomplete="off" spellcheck="false" placeholder="shop"><span class="help">The key gets the permission of the first line above.</span></label></details>`)}
 ${expiryBlock(k.expires)}
-<details class="a-more"><summary>Limits and addresses</summary>${limitFields(KEY_LIMITS, k.limits)}<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address. Behind a tunnel or another web server, this needs --httpProxy.</span></label></details>`);
+<details class="a-more"><summary>Limits and addresses</summary>${limitFields(KEY_LIMITS, k.limits)}<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address. Behind a tunnel or another web server, this needs --httpProxy.</span></label></details>`;
 function limitsFrom(f, all, digits) { const o = {}; for (const [k, t] of all) { if (!RegExp(`^\\d{1,${digits}}$`).test(f.get(k).trim())) throw Error(`${t}: give a whole number.`); o[k] = +f.get(k) } return o }
 function endFrom(f, o) { if (f.get("expires")) { o.expires = new Date(f.get("expires") + "T23:59:59Z"); if (o.expires <= Date.now()) throw Error("The key has to end on a later day.") } return o }
 function keyFrom(f) {
@@ -206,8 +202,8 @@ function keyFrom(f) {
 }
 /** The only time that a key can be seen. `ways`: how to use it, as [name, help, text], one at a time. */
 function showSecret(title, key, ways) {
-  ask(title, sheet(`<div class="a-key"><h3>${sign("api-keys")}Copy the key now</h3><p class="help">You won't be able to see this key again. If you lose it, replace it with a new one.</p>${copy(key)}</div>
-<div class="a-ways"><h3>How to use it</h3>${tabsFor("way", ways.map(([t], i) => [i, t]), 0)}${ways.map(([, help, text], i) => `<div class="a-way" ${i ? "hidden" : ""}><p class="help">${help}</p>${copy(text)}</div>`).join("")}</div>`), "Done", () => {});
+  askLong(title, `<div class="a-key"><h3>${sign("api-keys")}Copy the key now</h3><p class="help">You won't be able to see this key again. If you lose it, replace it with a new one.</p>${copy(key)}</div>
+<div class="a-ways"><h3>How to use it</h3>${tabsFor("way", ways.map(([t], i) => [i, t]), 0)}${ways.map(([, help, text], i) => `<div class="a-way" ${i ? "hidden" : ""}><p class="help">${help}</p>${copy(text)}</div>`).join("")}</div>`, "Done", () => {});
   $(".end [data-act=cancel]", dlg).remove();
 }
 function showApiKey(title, key, access) {
@@ -226,6 +222,48 @@ ${strip([["Commands", num(k.calls), "since restart"], ["Last used", k.last ? sin
 <section><h3>Access</h3>${k.access.map(a => `<div class="a-line">${sign(a.coll == null ? "databases" : "collections")}<b>${esc(keyPlace(a))}</b><span class="help">${KEY_MAY[a.level]}</span></div>`).join("")}</section>
 <section><h3>Details</h3>${facts([["Expires", k.expires ? day(k.expires) : "Never"], ["Limits", limitsText([`${many(k.limits.seconds, "second")} for a command`, `${many(k.limits.minute, "command")} a minute`, `${num(k.limits.once)} at a time`])], ["Addresses", k.from.length ? esc(k.from.join(", ")) : "Any"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}</section>`, tr);
 }
+
+// ---- what agents change ----
+const WRITE = { insert: "Add documents", update: "Change documents", delete: "Delete documents", "create collection": "Create collection", "create index": "Create index", "drop collection": "Drop collection", "drop index": "Drop index",
+  made: "Agent created", changed: "Settings changed", "new key": "New key", stopped: "Agent stopped", started: "Agent started", deleted: "Agent deleted" };
+const WSTATE = { waiting: ["info", "Waiting"], running: ["info", "Running"], done: ["ok", "Done"], failed: ["bad", "Failed"], refused: ["warn", "Refused"], expired: ["warn", "Nobody decided"], interrupted: ["bad", "Interrupted"] };
+const wstate = w => state(...(WSTATE[w.state] || ["bad", esc(w.state)]));
+/** Characters that nobody can see, or that turn the text around, are shown as their numbers: what is approved has to be what it looks like. */
+const plain = s => s.replace(/[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb]|[\u{e0000}-\u{e0fff}]/gu, c => `\\u{${c.codePointAt(0).toString(16)}}`);
+/** JSON with line breaks. It works on the text, so that no number or repeated field gets lost. */
+function pretty(json) {
+  let o = "", deep = 0;
+  const line = () => "\n" + "  ".repeat(deep);
+  for (const [t] of json.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s"{}[\],:]+/g)) o += t === "{" || t === "[" ? (deep++, t + line()) : t === "}" || t === "]" ? (deep--, line() + t) : t === "," ? t + line() : t === ":" ? ": " : t;
+  return plain(o.replace(/([{[])\s+([}\]])/g, "$1$2"));
+}
+/** The fields of an object in JSON, each with its text. Null: it is something else, or one is there twice. */
+function parts(json) {
+  if (json?.[0] !== "{") return null;
+  const all = new Map();
+  let deep = 0, key = null, text = "";
+  for (const [t] of json.matchAll(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s"{}[\],:]+/g)) {
+    if (deep === 1 && t === ":" && key === null) { key = text; text = ""; continue }
+    if (deep === 1 && (t === "," || t === "}")) { if (key !== null) { if (all.has(key)) return null; all.set(key, text) } key = null; text = ""; if (t === "}") deep--; continue }
+    if (t === "}" || t === "]") deep--;
+    if (deep++ || t !== "{") text += t;
+    if (t !== "{" && t !== "[") deep--;
+  }
+  return all;
+}
+/** What differs between two objects: the path, and its text before and after. */
+function differ(a, b, at = "") {
+  const x = parts(a), y = parts(b);
+  if (!x || !y || at && Object.keys(JSON.parse(a)).concat(Object.keys(JSON.parse(b))).some(k => k[0] === "$")) return [[at, a, b]];
+  return [...new Set([...x.keys(), ...y.keys()])].filter(k => x.get(k) !== y.get(k)).flatMap(k => { const p = (at && at + ".") + JSON.parse(k); return x.has(k) && y.has(k) ? differ(x.get(k), y.get(k), p) : [[p, x.get(k), y.get(k)]] });
+}
+const lineOf = (k, sign, t) => `<div class="${k}"><b>${sign}</b><code>${esc(pretty(t))}</code></div>`;
+/** One changed document: all of it if it came or went, or else the fields that differ. */
+const change = c => {
+  const [a, b] = [c.before, c.after], id = parts(b || a)?.get('"_id"') || "";
+  const rows = a && b ? differ(a, b).map(([p, x, y]) => `<div class="path">${esc(plain(p))}</div>${x == null ? "" : lineOf("was", "−", x)}${y == null ? "" : lineOf("is", "+", y)}`).join("") : a ? lineOf("was", "−", a) : b ? lineOf("is", "+", b) : "";
+  return `<div class="diff"><div class="row"><b>_id</b> <code>${esc(plain(id))}</code></div>${rows}</div>`;
+};
 
 // ---- agents ----
 const askAgents = (what, more = {}) => own("agents", { do: what, ...more });
@@ -291,11 +329,11 @@ const placeRow = (a = {}) => {
 };
 const LIMITS = [["seconds", "Seconds for a call", 10], ["docs", "Documents in an answer", 100], ["kb", "Kilobytes in an answer", 256], ["minute", "Calls in a minute", 60], ["once", "Calls at a time", 2], ["writes", "Documents changed by a call", 100]];
 const tick = (name, on, text, help) => `<label class="check"><input type="checkbox" name="${name}" ${on ? "checked" : ""}><span>${text}<span class="help">${help}</span></span></label>`;
-const agentForm = a => sheet(`${nameBlock(a.label, "Claude Code, shop team")}
+const agentForm = a => `${nameBlock(a.label, "Claude Code, shop team")}
 ${block("Collections", "An agent never sees a hidden field, and can't search by it. Where it has one, it can only read.", `<div class="places">${(a.access || [{}]).map(placeRow).join("")}<div>${btn("addplace", "Add another", "small")}</div></div>`)}
 ${block("Server access", "", `${tick("perf", a.perf, "How the server performs", "Slow queries, running operations, missing indexes, load. These can include the names of all collections and fields.")}${tick("values", a.values, "Values in slow queries", "Without this, an agent sees &lt;string&gt; in place of what people searched for. With it, also values of hidden fields.")}${tick("log", a.log, "The server's log", "Its lines can hold user names, addresses and parts of documents.")}`)}
 ${expiryBlock(a.expires)}
-<details class="a-more"><summary>Limits and addresses</summary>${limitFields(LIMITS, a.limits)}${tick("scans", a.scans, "May read large collections from end to end", "Otherwise a search in more than 100,000 documents needs an index.")}<label>Only from these addresses<input name="from" value="${esc((a.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address.</span></label></details>`);
+<details class="a-more"><summary>Limits and addresses</summary>${limitFields(LIMITS, a.limits)}${tick("scans", a.scans, "May read large collections from end to end", "Otherwise a search in more than 100,000 documents needs an index.")}<label>Only from these addresses<input name="from" value="${esc((a.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address.</span></label></details>`;
 const words = s => s.split(",").map(x => x.trim()).filter(Boolean);
 function agentFrom(f) {
   const hide = f.getAll("hide"), write = f.getAll("write"), each = ACTS.map(([k]) => f.getAll(`may-${k}`));
@@ -306,7 +344,6 @@ function agentFrom(f) {
   if (!access.length && !o.perf && !o.log) throw Error("Choose a collection, or something else that this agent may see.");
   return endFrom(f, o);
 }
-async function formNames() { await loadNames(); await Promise.all(D.dbs.filter(d => !HIDDEN.has(d)).slice(0, 50).map(d => may(loadColls(d)))) }
 function showKey(title, key) {
   const url = agentsUrl(), auth = `Authorization: Bearer ${key}`;
   showSecret(title, key, [["Claude Code", "Run this in a terminal:", `claude mcp add --transport http kalkidb ${url} --header "${auth}"`],
@@ -395,7 +432,7 @@ const generalTab = () => `<div id="res">${resources()}</div><section><h2>This se
 const dashboardAt = () => { const all = D.opts?.argv || [], i = all.findIndex(a => /^--dashboard(=|$)/.test(a)), v = i < 0 ? "" : all[i].split("=")[1] ?? all[i + 1] ?? ""; return v.includes(":") ? v.replace(/:\d+$/, "").replace(/^\[|\]$/g, "") : here() ? "127.0.0.1" : "0.0.0.0" };
 /** The doors of this server: what listens where. */
 const doors = () => { const at = ip => onlyHere(ip) ? "This machine only" : `Other machines (${/^(0\.0\.0\.0|::)$/.test(ip) ? "every address" : esc(ip)})`, bind = D.opts?.parsed.net?.bindIp; return [["databases", "MongoDB protocol", ME.port, bind == null ? "Unknown" : bind.split(",").every(onlyHere) ? at("127.0.0.1") : at(bind.split(",").find(b => !onlyHere(b))), ""], ["overview", "Dashboard", location.port || (location.protocol === "https:" ? 443 : 80), at(dashboardAt()), ""], ["buckets", "S3 protocol", ME.s3Port, at(ME.s3At), "--s3"], ["api-keys", "Commands over HTTP", ME.httpPort, at(ME.httpAt), "--http"], ["agents", "Agents, over MCP", ME.agentsPort, at(ME.agentsAt), "--mcp"]] };
-function checks() {
+function audit() {
   const till = certificate(), left = till && Math.floor((till - Date.now()) / 86400000), o = [];
   o.push(ME.auth ? ["ok", "Everyone has to sign in", "Programs and people need a user or a key."] : ["warn", "Nobody has to sign in", "Whoever reaches the port may do everything. Create a user, then start the server with --auth."]);
   o.push(!ME.tls ? [doors().some(d => d[2] && /^Other/.test(d[3])) ? "warn" : "info", "Connections are not encrypted", "Fine while only this machine connects. Across a network, start the server with --tlsMode requireTLS and --tlsCertificateKeyFile."] : till && left < 30 ? ["warn", `The certificate ends ${left < 0 ? "too early: it is no longer valid" : `in ${many(left, "day")}`}`, "Put a new one in the place of the file, then load it again here. No connection is lost."] : ["ok", "Connections can be encrypted", till ? `The certificate is valid until ${day(till)}.` : "The server has a certificate."]);
@@ -404,14 +441,14 @@ function checks() {
   return o.sort((a, b) => WORST.indexOf(a[0]) - WORST.indexOf(b[0]));
 }
 const WORST = ["bad", "warn", "info", "ok"];
-const securityTab = () => { const all = checks(), open = all.filter(c => /bad|warn/.test(c[0])).length; return `<section><div class="head"><h2>Security checks</h2><span class="help">${open ? `${num(open)} to look at` : "Nothing to look at"}</span></div><ul class="a-checks">${all.map(([k, t, text]) => `<li><span class="${k}">${icon(k)}</span><div><b>${t}</b><p class="help">${text}</p></div></li>`).join("")}</ul>${ME.tls && D.host ? `<div>${btn("certs", "Reload certificate")}</div>` : ""}</section>
+const securityTab = () => { const all = audit(), open = all.filter(c => /bad|warn/.test(c[0])).length; return `<section><div class="head"><h2>Security checks</h2><span class="help">${open ? `${num(open)} to look at` : "Nothing to look at"}</span></div>${checks(all.map(([kind, title, help]) => ({ kind, title, help })))}${ME.tls && D.host ? `<div>${btn("certs", "Reload certificate")}</div>` : ""}</section>
 <section><h2>Ports</h2>${table(["Service", "Port", "Reachable from"], doors().map(([p, t, port, from, option]) => `<tr><td><span class="named">${sign(p)}<b>${t}</b></span></td><td class="mono">${port || '<span class="help">Off</span>'}</td><td>${port ? from : `<span class="help">Turn it on with ${option}</span>`}</td></tr>`))}</section>` };
 const flat = (d, at = "") => Object.entries(d || {}).flatMap(([k, v]) => v && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype ? flat(v, `${at}${k}.`) : [[at + k, v]]);
 const worth = v => typeof v === "boolean" ? v ? "On" : "Off" : typeof v === "number" || typeof v === "bigint" ? num(v) : Array.isArray(v) ? v.map(worth).join(", ") : String(v?.valueOf() ?? "");
 function settingsTab() {
   const p = D.params, options = flat(D.opts?.parsed);
   if (!p) return alert(explained({ code: 13 }), "info");
-  return `<p class="help">Changes apply immediately and are lost on restart. To keep one, start the server with <code>--setParameter name=value</code>.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="a-sets">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => `<div><div><b>${name}</b><p class="help">${help}</p><code>${k}</code></div><div class="row">${typeof p[k] === "boolean" ? `<button type="button" role="switch" class="a-switch" aria-checked="${p[k]}" aria-label="${name}" data-act="flip" data-arg="${k}"><i></i></button>` : `<span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}`}</div></div>`).join("")}</div></section>`).join("")
+  return `<p class="help">Changes apply immediately and are lost on restart. To keep one, start the server with <code>--setParameter name=value</code>.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="settings-list">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row"><span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div></section>`).join("")
     + (options.length ? `<section><h2>Startup options</h2><p class="help">Changing one needs a restart.</p>${table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`))}</section>` : "");
 }
 function backupTab() {
@@ -428,17 +465,18 @@ const SERVER_PAGE = {
 const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v % 60 ? `${num(v)} ${unit}` : v % 3600 ? many(v / 60, "minute") : many(v / 3600, "hour");
 const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);
 
-// ---- what app.js takes from here ----
-const ACCESS_PAGES = {
+// ---- the pages, and what their buttons and forms do ----
+Object.assign(V, {
   connections: CONNECTIONS_PAGE,
   users: { load: loadUsers, html: usersPage },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentCards()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth || !D.keys?.length ? [] : [loadKeys()], show: () => { if (D.keys?.length) { put("keynums", keyNumbers()); put("keys", keyTable()) } } },
   replication: { load: loadReplication, html: replication },
   server: SERVER_PAGE,
-};
-const ACCESS_FORMS = { signin: f => enter("signin", f), first: f => enter("first", f) };
-const ACCESS_ACTS = {
+});
+Object.assign(FORMS, { signin: f => enter("signin", f), first: f => enter("first", f) });
+Object.assign(ACT, {
+  signout: async () => { await api("signout"); const all = ["theme", "nav"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); location.reload() },
   peek: (_, b) => { const e = $("input", b.parentNode), on = e.type === "password"; e.type = on ? "text" : "password"; b.setAttribute("aria-pressed", on) },
   makepwd: (_, b) => { const form = b.closest("form"), e = $("[name=pwd]", form), p = randomPassword(); e.value = p; e.type = "text"; $("[data-act=peek]", form).setAttribute("aria-pressed", true); showStrength(e); navigator.clipboard?.writeText(p).then(() => say("Copied. Keep it in a safe place."), () => {}); e.focus(); e.select() },
   way: (i, b) => { $$("[role=tab]", b.parentNode).forEach(t => t.setAttribute("aria-selected", t === b)); $$(".a-way", dlg).forEach((w, n) => w.hidden = n !== +i) },
@@ -448,12 +486,12 @@ const ACCESS_ACTS = {
   user: openUser,
   addgrant: (_, b) => { $(".a-grants", b.closest("fieldset")).insertAdjacentHTML("beforeend", grantRow()); $$("[name=grantdb]", dlg).at(-1).focus() },
   dropgrant: (_, b) => b.closest(".a-grant").remove(),
-  adduser: () => { const s = sorted([]); ask("Add user", sheet(`<label>Username<input name="user" autocomplete="off" autocapitalize="none" spellcheck="false" required></label><div class="fields">${secretField(true)}</div>${rightsForm(s)}`), "Add user", async f => {
+  adduser: () => { const s = sorted([]); askLong("Add user", `<label>Username<input name="user" autocomplete="off" autocapitalize="none" spellcheck="false" required></label><div class="fields">${secretField(true)}</div>${rightsForm(s)}`, "Add user", async f => {
     const user = f.get("user").trim(), roles = rightsFrom(f, s);
     if (!roles.length) throw Error("Choose a database, or something else that this user can access.");
     await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles }); await again(); say(`User ${user} added.`);
   }) },
-  rights: i => { const u = D.users[i], s = u.has; ask(`Edit access of ${esc(u.user)}`, sheet(rightsForm(s)), "Save access", async f => {
+  rights: i => { const u = D.users[i], s = u.has; askLong(`Edit access of ${esc(u.user)}`, rightsForm(s), "Save access", async f => {
     const roles = rightsFrom(f, s);
     if (isMe(u) && s.full && f.get("preset") !== "full") throw Error("You can't take full access from yourself. Another user who has it can.");
     await cmd(u.db, { updateUser: u.user, roles }); await again(); say("Saved. It holds at once.");
@@ -465,18 +503,18 @@ const ACCESS_ACTS = {
   }) },
   deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
 
-  newkey: async () => { await formNames(); ask("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }) },
+  newkey: async () => { await formNames(); askLong("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }) },
   apikey: openKey,
-  editkey: async i => { const k = D.keys[i]; await formNames(); ask(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
+  editkey: async i => { const k = D.keys[i]; await formNames(); askLong(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
   stopkey: async i => { const k = D.keys[i]; await askKeys("stop", { id: k.id, stopped: !k.stopped }); await again(); say(k.stopped ? "Resumed. The key works again." : "Paused. The next command is refused.") },
   renewkey: i => { const k = D.keys[i]; ask("Replace the key?", `<p>The key that ${esc(k.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askKeys("key", { id: k.id }); await again(); showApiKey("Key replaced", r.key, k.access) }) },
   delkey: i => { const k = D.keys[i]; sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
   addkeyplace: (a, b) => b.parentNode.insertAdjacentHTML("beforebegin", keyRow()),
 
   agenttab: k => { S.agenttab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
-  newagent: async () => { await formNames(); ask("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }) },
+  newagent: async () => { await formNames(); askLong("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }) },
   agent: openAgent,
-  editagent: async i => { const a = D.agents[i]; await formNames(); ask(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
+  editagent: async i => { const a = D.agents[i]; await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
   stopagent: async i => { const a = D.agents[i]; await askAgents("stop", { id: a.id, stopped: !a.stopped }); await again(); say(a.stopped ? "Resumed. The agent can call again." : "Paused. Its next call is refused.") },
   stopagents: () => ask("Pause all agents?", "<p>Their next calls are refused. You can resume each one, with the key that it has.</p>", "Pause all", async () => { await askAgents("stopAll"); await again(); say("All agents are paused.") }),
   rekey: i => { const a = D.agents[i]; ask("Replace the key?", `<p>The key that ${esc(a.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askAgents("key", { id: a.id }); await again(); showKey("Key replaced", r.key) }) },
@@ -510,10 +548,10 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
   refuse: id => ask("Refuse this change?", `<label>Reason<input name="why" maxlength="500" autocomplete="off" placeholder="Not needed"><span class="help">The agent reads it, so it can tell it what to do instead.</span></label>`, "Refuse", async f => { await askAgents("refuse", { write: id, why: f.get("why") }); await again(); say("Refused. Nothing was changed.") }),
 
   servertab: k => { S.servertab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
-  flip: async (k, b) => { const to = b.getAttribute("aria-checked") !== "true"; await cmd("admin", { setParameter: 1, [k]: to }); await again(); $(`[data-act=flip][data-arg=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
+  flip: async k => { const to = !D.params[k]; try { await cmd("admin", { setParameter: 1, [k]: to }) } finally { await again() } $(`[role=switch][name=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
   tune: k => { const [, name, help, unit, times = 1] = tuned(k); ask(name, `<label>${unit ? `In ${unit === "ms" ? "milliseconds" : unit}` : "How many"}<input name="n" inputmode="numeric" value="${Number(D.params[k]) / times}" autocomplete="off"></label><p class="help">${help} Applies immediately, and is lost on restart.</p>`, "Save", async f => { if (!/^\d{1,9}$/.test(f.get("n").trim())) throw Error("Give a whole number."); await cmd("admin", { setParameter: 1, [k]: +f.get("n") * times }); await again(); say("Saved.") }) },
   certs: async () => { await cmd("admin", { rotateCertificates: 1 }); await again(); say("The certificate was read again.") },
-};
+});
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));
 
 document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });

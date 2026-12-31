@@ -312,7 +312,7 @@ const tests = {
     // nobody shuts themselves out
     await click("tr:has-text('You')");
     await click("#side >> text=Edit access");
-    await click("dialog .a-choice:has-text('Specific')");
+    await click("dialog .choice:has-text('Specific')");
     await click("dialog button.main");
     await p.waitForSelector("dialog .err:text('full access from yourself')");
     await click("dialog [data-act=cancel]");
@@ -325,19 +325,19 @@ const tests = {
     await p.screen("server");
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     await click("[role=tab]:text('Settings')");
-    await click("[data-act=flip][data-arg=notablescan]");
+    await click("[role=switch][name=notablescan]");
     await p.toast("on");
     await click("[data-act=tune][data-arg=cursorTimeoutMillis]");
     await p.fill("dialog [name=n]", "90");
     await click("dialog button.main");
     await p.waitForSelector("text=90 seconds");
     same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
-    await click("[data-act=flip][data-arg=notablescan]");
+    await click("[role=switch][name=notablescan]");
     await p.toast("off");
     for (const t of ["Security", "Backup", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
-    await click("text=Sign out");
+    await click(".who"); await click("#pop >> text=Sign out");
     await p.waitForSelector("form");
     await p.fill("[name=user]", "reader");
     await p.fill("[name=pwd]", "wrong");
@@ -561,7 +561,7 @@ const tests = {
     await p.waitForSelector("#side:has(h2:text('Add documents')) .diff");
     same((await p.innerText("#side .diff")).includes("\\u{202e}txt"), true);
     // no, and why
-    await p.click("#side >> text=Close");
+    await p.click("#side [data-act=close]");
     await call("delete_documents", { filter: { _id: 3 } });
     await p.waitForSelector("#waits >> text=delete documents", { timeout: 15000 });
     await p.click("#waits [data-act=write]");
@@ -1437,6 +1437,38 @@ const tests = {
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
+  },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);
