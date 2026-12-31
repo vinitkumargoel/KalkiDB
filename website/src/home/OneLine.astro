@@ -1,5 +1,6 @@
 ---
 // Both halves of one server, side by side: the database line and the files line. Only the address differs.
+import table from "../../../docs/compatibility.md?raw";
 import Head from "../ui/Head.astro";
 import Tabs from "../ui/Tabs.astro";
 import Halves from "./Halves.astro";
@@ -62,10 +63,14 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     },
   },
 ];
+
+// how many cases give MongoDB's own answer, as the tests last counted them
+const same = table.match(/^\| \*\*Total\*\* .*\*\*([\d,]+) of ([\d,]+)\*\* \|$/m);
+if (!same) throw new Error("The table in docs/compatibility.md changed: OneLine.astro reads its last row");
 ---
 
 <section class="wrap" aria-labelledby="one-line">
-  <Head id="one-line" shape="side" title="Keep your drivers. Change the address." lead="Programs written for MongoDB and for Amazon S3 talk to KalkiDB as they are." />
+  <Head id="one-line" shape="side" title="Keep your drivers. Change the address." lead={`Programs written for MongoDB and for Amazon S3 talk to KalkiDB as they are. ${same[1]} of ${same[2]} test cases give the same answer as a real MongoDB 9.0.9.`} />
   <div class="play">
     <Tabs label="Language" items={examples.map(({ id, name }) => ({ id, name }))}>
       <Halves slot="node" example={examples[0]} />
@@ -79,6 +84,7 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     <div><dt>MongoDB tools we test</dt><dd>mongosh, mongodump, mongorestore, mongoexport, mongoimport, mongofiles, mongotop, mongostat</dd></div>
     <div><dt>S3 clients we test</dt><dd>aws cli, boto3, rclone, s3cmd, and the AWS SDK for JavaScript</dd></div>
   </dl>
+  <p class="links"><a class="more-link" href="/mongodb-compatibility">What works with MongoDB</a><a class="more-link" href="/s3-compatible-storage">What works with S3</a></p>
   <p class="note">S3 is off until you start with <code>--auth --s3 31017</code> and <GuideLink page="files">make a key</GuideLink>. The database then wants a user name and password in its address.</p>
 </section>
 
@@ -97,7 +103,8 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
   dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.25rem clamp(1.5rem, 4vw, 3.5rem); margin: 1.75rem 0 0; }
   dt { font-weight: 600; }
   dd { margin-top: 0.25rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.55; }
-  .note { max-width: 52rem; margin-top: 1.25rem; color: var(--muted); font-size: var(--text-small); }
+  .links { display: flex; flex-wrap: wrap; column-gap: 2rem; margin-top: 0.75rem; }
+  .note { max-width: 52rem; margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
   .note code { color: var(--ink); white-space: nowrap; }
   .note :global(a) { display: inline-block; color: var(--ink); }
   @media (max-width: 48rem) { dl { grid-template-columns: minmax(0, 1fr); } }
