@@ -1,7 +1,197 @@
 ---
-// The section that says why the database and the files are in one server.
+// The section that says why the database and the files are in one server. Every claim is from docs/ (files.md, backups.md, docker.md):
+// change them together.
+import GuideLink from "./GuideLink.astro";
+
+const apart = [
+  { name: "Database", parts: ["Its process", "Its data", "Its copies", "Its users", "Its backup", "Its monitoring"] },
+  { name: "Object store", parts: ["Its process", "Its data", "Its copies", "Its keys", "Its backup", "Its monitoring"] },
+];
+const together = ["One process", "One data directory", "One replica set", "Users and keys in one place", "One backup", "One dashboard"];
+
+const s3 = [
+  ["Large files", "Uploads in parts, side by side, up to 10,000 of them; reading part of a file."],
+  ["Presigned links and forms", "A browser downloads or uploads without ever seeing a key."],
+  ["Versions", "Every replaced or deleted file kept, and brought back."],
+  ["Lifecycle rules", "Old files, old versions and unfinished uploads deleted by themselves."],
+  ["Events", "A signed message to your address when a file is stored or deleted."],
+  ["Public files and websites", "Open a bucket or a folder, with an index page and an error page."],
+  ["Safe writes", "Store only if new or unchanged, checksums up to SHA-512, rename without a copy."],
+  ["Tags, limits and CORS", "Label files, cap a bucket in bytes or files, say which pages may use it."],
+];
 ---
 
 <section class="wrap" aria-labelledby="together">
-  <h2 id="together">Your documents and your files, in one server</h2>
+  <header>
+    <h2 id="together">MongoDB and S3 in one server, written in Rust</h2>
+    <p class="lead">Most applications need a database and a place for files, and run two services for that. KalkiDB is one program that does both: a MongoDB-compatible database and S3-compatible storage. The drivers and S3 libraries you have connect to it.</p>
+  </header>
+
+  <figure aria-describedby="together-drawing">
+    <div class="side apart">
+      <h3>Two services to run</h3>
+      <p class="app">Your application</p>
+      <div class="wires two" aria-hidden="true"><i></i><i></i></div>
+      <div class="stacks">
+        {apart.map((service) => (
+          <div class="stack">
+            <p class="name">{service.name}</p>
+            <ul>{service.parts.map((part) => <li>{part}</li>)}</ul>
+          </div>
+        ))}
+      </div>
+    </div>
+    <div class="side one">
+      <h3>One KalkiDB</h3>
+      <p class="app">Your application</p>
+      <div class="wires two" aria-hidden="true"><i></i><i></i></div>
+      <div class="stack">
+        <p class="name doors">
+          <span>Database <small>port 27017</small></span>
+          <span>Files <small>port 31017</small></span>
+        </p>
+        <ul>{together.map((part) => <li>{part}</li>)}</ul>
+      </div>
+    </div>
+    <figcaption id="together-drawing">Left: your application talks to a database and to a separate object store, and each has its own process, data, copies, sign-in, backup and monitoring. Right: it talks to one server through two ports, and there is one of each.</figcaption>
+  </figure>
+
+  <div class="why">
+    <div>
+      <h3>One backup, one moment</h3>
+      <p><code>--backupTo</code> saves documents and files all the time. A restore brings both back to the same moment of the last 7 days (or as many as you set), and files deleted since are there again.</p>
+      <p class="note">Choosing the moment needs <code>--replSet</code>, a set of one is enough. Files still on their way when a server is lost are named. <code>mongodump</code> saves no file content. <GuideLink page="backups">Set up backups</GuideLink></p>
+    </div>
+    <div>
+      <h3>One replica set carries both</h3>
+      <p>An upload is answered when a majority of the members has the file on disk, so with three machines, losing one loses nothing that was confirmed.</p>
+      <p class="note">Uploads go to the primary. Sharded clusters have no file storage.</p>
+    </div>
+    <div>
+      <h3>A key for each application</h3>
+      <p>A key opens the buckets you choose, to read, write or manage. It can end on a date, or work only from your own addresses.</p>
+      <p class="note">The dashboard shows collections and buckets side by side, and makes users and keys.</p>
+    </div>
+    <div>
+      <h3>Small, and nothing to tune first</h3>
+      <p>The Docker image is 14 MB to download, and an idle server takes about 3 MB of memory. KalkiDB is written in Rust: one native program, with no Java runtime and no garbage collector to size.</p>
+      <p class="note">A file costs about 140 bytes of memory, however large it is. More for files sent in parts.</p>
+    </div>
+    <div class="query">
+      <h3>Your files are documents you can query</h3>
+      <p>Name, size, type and tags of every file are in the database <code>kalkidb_files</code>. Ask for them with any MongoDB driver.</p>
+      <pre tabindex="0" aria-label="A query for photos larger than 100 MB"><code>db.getSiblingDB("kalkidb_files")
+  .objects.find(&#123;
+    b: "photos", n: &#123; $gt: 100e6 &#125;
+  &#125;)
+  <span class="muted">// photos larger than 100 MB</span></code></pre>
+    </div>
+  </div>
+
+  <div class="s3">
+    <header>
+      <h3>What the <span class="whole">S3-compatible</span> storage does</h3>
+      <p class="muted">It is off until you start with <code>--auth --s3 31017</code>. <GuideLink page="files">Store your first file</GuideLink>, or read about <GuideLink page="file-buckets">versions, rules and public buckets</GuideLink>.</p>
+    </header>
+    <dl>
+      {s3.map(([name, text]) => <div><dt>{name}</dt><dd>{text}</dd></div>)}
+    </dl>
+    <p class="missing muted"><strong>Not there:</strong> object lock, access lists, bucket policies beyond public reading, encryption with your own keys, replication to elsewhere. A request for one of these is refused, never silently ignored.</p>
+  </div>
+
+  <div class="real">
+    <h3>When Amazon S3 is the better choice</h3>
+    <div>
+      <p>Take it if files must survive the loss of a building, if they don't fit on one machine, if people far away download a lot of them, or if you need one of the parts above. KalkiDB keeps files on one disk, or on those of your replica set.</p>
+      <p>This part is also new, from the end of December 2026. It passes our tests, but nobody has used it for real yet, so keep a copy of what you can't lose.</p>
+    </div>
+  </div>
 </section>
+
+<script>
+  // The drawing of one server starts in two halves and closes into one, once, when it is seen.
+  const box = document.querySelector("section[aria-labelledby='together'] .one .stack");
+  if (box) {
+    const seen = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      box.classList.add("join");
+      seen.disconnect();
+    }, { threshold: 0.6 });
+    seen.observe(box);
+  }
+</script>
+
+<style>
+  header { display: grid; gap: 1.25rem; }
+  h2 { max-width: 22ch; }
+
+  figure { margin: clamp(2.5rem, 6vw, 4.5rem) 0 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 clamp(2rem, 5vw, 5rem); }
+  .side { display: flex; flex-direction: column; }
+  .side h3 { margin-bottom: 1.25rem; }
+  .apart h3 { color: var(--muted); }
+  .app { align-self: stretch; padding: 0.625rem 1rem; border: 1px solid var(--edge); border-radius: var(--round-small); text-align: center; font-weight: 500; }
+  .wires { display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem; height: 2.25rem; }
+  .wires i { justify-self: center; width: 1px; background: var(--edge); }
+  .apart .wires i { background: repeating-linear-gradient(var(--edge) 0 5px, transparent 5px 9px); }
+  .one .wires i { background: var(--ink); }
+  .stacks { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0.75rem; }
+  .stack { display: flex; flex-direction: column; border: 1px solid var(--edge); border-radius: var(--round-small); overflow: hidden; }
+  .apart .stack { color: var(--muted); }
+  .one .stack { flex: 1; background: var(--card); border-color: var(--ink); box-shadow: inset 0 3px var(--accent); }
+  .name { display: grid; align-content: center; min-height: 4.25rem; padding: 0.625rem 0.875rem; font-weight: 600; line-height: 1.3; }
+  .doors { grid-template-columns: 1fr 1fr; padding: 0; }
+  .doors span { display: grid; align-content: center; padding: 0.625rem 0.875rem; }
+  .doors span + span { border-left: 1px solid var(--line); }
+  small { color: var(--muted); font: 400 0.875rem var(--mono); }
+  ul { flex: 1; display: grid; grid-auto-rows: 1fr; margin: 0; padding: 0; list-style: none; }
+  li { position: relative; display: flex; align-items: center; min-height: 2.75rem; padding: 0.375rem 0.875rem; border-top: 1px solid var(--line); font-size: 0.9375rem; line-height: 1.35; }
+  .one li { color: var(--ink); font-weight: 500; }
+  .one li::after { content: ""; position: absolute; inset: 0 auto 0 50%; width: 1px; background: var(--edge); transform: scaleY(0); }
+  .join li::after { animation: join 0.5s ease-in-out both; }
+  .join li:nth-child(2)::after { animation-delay: 0.1s; }
+  .join li:nth-child(3)::after { animation-delay: 0.2s; }
+  .join li:nth-child(4)::after { animation-delay: 0.3s; }
+  .join li:nth-child(5)::after { animation-delay: 0.4s; }
+  .join li:nth-child(6)::after { animation-delay: 0.5s; }
+  @keyframes join { 0%, 45% { transform: scaleY(1); } 100% { transform: scaleY(0); } }
+  figcaption { grid-column: 1 / -1; margin-top: 1rem; max-width: var(--measure); color: var(--muted); font-size: var(--text-small); }
+
+  .why { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: clamp(2rem, 5vw, 5rem); margin-top: clamp(3.5rem, 7vw, 5.5rem); }
+  .why > div { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 0.5rem; padding-block: 1.75rem; border-top: 1px solid var(--line); }
+  .why p { max-width: var(--measure); }
+  .note { color: var(--muted); font-size: var(--text-small); }
+  .why > .query { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: auto 1fr; column-gap: clamp(2rem, 5vw, 5rem); }
+  .query h3, .query p { grid-column: 1; }
+  .query pre { grid-column: 2; grid-row: 1 / span 2; align-self: start; overflow-x: auto; padding: 1.125rem 1.25rem; background: var(--card); border: 1px solid var(--line); border-radius: var(--round-small); line-height: 1.7; }
+  .query pre code { font-size: 0.8125rem; }
+
+  .s3 { margin-top: clamp(2.5rem, 6vw, 4.5rem); }
+  .s3 header { gap: 0.5rem; }
+  .whole { white-space: nowrap; }
+  .s3 h3, .real h3 { font-size: clamp(1.375rem, 1.2rem + 0.7vw, 1.75rem); letter-spacing: -0.02em; }
+  dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: clamp(2rem, 5vw, 5rem); margin: 1.5rem 0 0; }
+  dl > div { display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: 0.25rem 1.25rem; align-items: baseline; padding-block: 0.875rem; border-top: 1px solid var(--line); }
+  dt { font-weight: 600; line-height: 1.35; }
+  dd { color: var(--muted); font-size: 0.9375rem; line-height: 1.5; }
+  .missing { padding-top: 1rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  .missing strong { color: var(--ink); font-weight: 600; }
+
+  .real { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 1rem clamp(2rem, 5vw, 5rem); margin-top: clamp(3rem, 6vw, 4.5rem); padding-top: 2rem; border-top: 1px solid var(--ink); }
+  .real > div { display: grid; gap: 1rem; max-width: var(--measure); }
+
+  @media (max-width: 70rem) {
+    dl > div { grid-template-columns: minmax(0, 1fr); align-content: start; }
+  }
+  @media (max-width: 56rem) {
+    figure, .why, .real, .why > .query { grid-template-columns: minmax(0, 1fr); }
+    .one { margin-top: 2.5rem; }
+    .why > .query { grid-template-rows: none; }
+    .query pre { grid-column: 1; grid-row: auto; margin-top: 0.5rem; }
+  }
+  @media (max-width: 38rem) {
+    dl { grid-template-columns: minmax(0, 1fr); }
+    .name, li { padding-inline: 0.75rem; }
+    .doors { padding-inline: 0; }
+    .query pre { padding-inline: 0.875rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  }
+</style>
