@@ -24,6 +24,8 @@ node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault t
 | `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
 | `tools/check_seo.mjs` | checks all built pages: headings, titles, descriptions, canonical addresses, structured data, links, images, sitemap |
 | `tools/share.html`, `tools/make_images.cjs` | the picture of a shared link and the phone's icon, in `public/`. Remake: `NODE_PATH=$(npm root -g) node tools/make_images.cjs`, with Playwright installed globally |
+| `src/pages/s3-compatible-storage.astro`, `src/pages/mongodb-compatibility.astro`, `src/compat/` | what works of S3 and of MongoDB. The facts are read from `content/guide/s3-compatibility.md`, [docs/files.md](../docs/files.md) and [docs/compatibility.md](../docs/compatibility.md) at the build, which stops when their form changes |
+| `tools/check_s3.py` | asks a server for every S3 action that the guide names, and compares: `pip install boto3 pymongo && python3 website/tools/check_s3.py target/release/kalkidb` |
 | `tools/check_guide.py` | runs the guide's examples for the shell on a server: `python3 website/tools/check_guide.py target/release/kalkidb` |
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
