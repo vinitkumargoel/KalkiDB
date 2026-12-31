@@ -16,8 +16,11 @@ order: 47
 | --- | --- |
 | Docker Compose | change the version in `compose.yaml`, then `docker compose pull && docker compose up -d --wait` |
 | The installer | unpack the new download, and run its `sudo ./install.sh`. Data and settings stay |
-| A package | install the newer file. A service that runs is started again |
+| A `.deb` or `.rpm` package | install the newer file with `apt`, `dnf` or `zypper`. A running service is started again |
+| `docker run` | stop and remove the container, then run it again with the newer tag and the same volume |
 | The source | `git pull && cargo build --release` |
+
+In Docker, name an exact version, such as `0.1.71`, and change it when you decide to. `0.1` and `latest` move by themselves. If you downloaded a file, check it against `SHA256SUMS` first: `sha256sum --check --ignore-missing SHA256SUMS`.
 
 The first start of a new version builds all indexes again, so it takes longer than others: seconds for millions of documents.
 

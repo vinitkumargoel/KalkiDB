@@ -25,6 +25,8 @@ It writes a file `kalkidb-logs-….log` and shows what is in it. Then find your 
 | Most members of a set are gone | [see below](#most-members-are-lost) |
 | Nobody knows the password | [see below](#a-lost-password) |
 | A stored file is damaged, missing or deleted by mistake | [see below](#stored-files-s3) |
+| The key file is lost | give all members a new one and restart them |
+| The certificate has expired | replace the file and run `db.adminCommand({ rotateCertificates: 1 })`, with no restart |
 
 ## Damaged files
 
@@ -48,6 +50,19 @@ The damaged directory is only read, never changed. Stop the server first. The ne
 | 1 | the repair itself failed |
 
 If the catalog is damaged, make your users again, and look at the settings of your buckets.
+
+What the report may say:
+
+| It says | What it means |
+| --- | --- |
+| the document is damaged and was not saved | no intact version is left, unless you had deleted it later |
+| an older version was saved | you have the document as it was before its last change |
+| it was deleted, but the document is back | delete it again |
+| a second document with this `_id` was left out | an older one came back, and a newer one has its `_id` |
+| the index does not fit, and was left out | mostly a unique index: fix the duplicate and create it again |
+| the bucket may have older settings | it is private and deletes nothing until you check its settings |
+
+The repaired copy belongs to no replica set. To make a set of it, start it with `--replSet` and a new name.
 
 ## The disk is full
 
@@ -81,6 +96,14 @@ rs.reconfig(cfg, { force: true })
 ```
 
 It answers `ok: 1`, and within seconds `rs.status()` shows a `PRIMARY`. Then add new members one at a time, with `rs.add("d.example.com:27017")`, waiting for each to be `SECONDARY`. Writes that a majority had confirmed are there only if this member had them.
+
+## Writes undone after a failover
+
+A primary that was cut off can hold writes that no majority confirmed. When it rejoins, they are undone and saved as BSON under `rollback/` in its data directory. Read them with `bsondump`, and write back what you need. `w: "majority"`, the default, avoids this.
+
+## A clock that is wrong
+
+A clock that jumps ahead ends the life of every document with an expiry date. If you doubt a machine's clock, start the server with `--setParameter ttlMonitorEnabled=false`, fix the clock, and restart it as usual.
 
 ## A lost password
 

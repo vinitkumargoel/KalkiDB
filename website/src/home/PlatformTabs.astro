@@ -1,0 +1,14 @@
+---
+// One query, from each platform.
+import Code from "../ui/Code.astro";
+import Tabs from "../ui/Tabs.astro";
+import { examples, items } from "./serverless-examples";
+const [workers, vercel, amplify, curl] = examples.map(({ lang, label, mark, code }) => ({ lang, label, mark: [...mark], code }));
+---
+
+<Tabs label="Where your code runs" {items}>
+  <Code slot="workers" bare {...workers} />
+  <Code slot="vercel" bare {...vercel} />
+  <Code slot="amplify" bare {...amplify} />
+  <Code slot="curl" bare {...curl} />
+</Tabs>

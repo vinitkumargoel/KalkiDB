@@ -15,7 +15,10 @@ export function markdown(page: GuidePage, site: URL | undefined, depth = 1): str
     if (mark) {
       if (!fence) {
         fence = mark;
-        return line.replace(/ title="[^"]*"/, ""); // titles are for the page and the tests
+        // titles are for the page and the tests, but a tab has to say here too which of several ways it is
+        const tab = / tab="([^"]*)"/.exec(line)?.[1];
+        const plain = line.replace(/ (title|tab)="[^"]*"/g, "");
+        return tab ? `${/^\s*/.exec(line)![0]}${tab}:\n\n${plain}` : plain;
       }
       if (mark.startsWith(fence)) fence = "";
       return line;

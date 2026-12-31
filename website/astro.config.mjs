@@ -1,6 +1,7 @@
 import { defineConfig } from "astro/config";
 import { satteri } from "@astrojs/markdown-satteri";
 import { fileURLToPath } from "node:url";
+import theme from "./src/ui/code-theme.ts";
 import { plugins, titles } from "./src/guide/markdown.mjs";
 
 export default defineConfig({
@@ -11,6 +12,6 @@ export default defineConfig({
   vite: { server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } } },
   markdown: {
     processor: satteri({ hastPlugins: plugins }),
-    shikiConfig: { transformers: [titles], themes: { light: "github-light-default", dark: "github-dark-default" }, defaultColor: "light-dark()" },
+    shikiConfig: { transformers: [titles], theme },
   },
 });

@@ -9,7 +9,7 @@ import datetime, hashlib, hmac, json, os, pathlib, re, subprocess, sys, tempfile
 
 PORT = 27517
 GUIDE = pathlib.Path(__file__).resolve().parent.parent / "content/guide"
-BLOCK = re.compile(r'^( *)```js title="(shell[^"]*)"\n(.*?)^\1```', re.S | re.M)
+BLOCK = re.compile(r'^( *)```js(?: tab="[^"]*")? title="(shell[^"]*)"(?: tab="[^"]*")?\n(.*?)^\1```', re.S | re.M)
 
 
 def shell(server, code, *args):
