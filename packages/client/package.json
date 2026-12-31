@@ -1,6 +1,6 @@
 {
   "name": "@kalkidb/client",
-  "version": "0.1.0",
+  "version": "0.1.71",
   "description": "The fast way from Node.js to a KalkiDB server: the methods of MongoDB's driver, with many commands in each write",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/vinitkumargoel/kalkidb.git", "directory": "packages/client" },

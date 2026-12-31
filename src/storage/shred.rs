@@ -23,7 +23,7 @@ const APART: u8 = 2;
 /// its first bytes, which are always the same, and may refer to the dictionary of the file.
 const WHOLE_2: u8 = 3;
 const APART_2: u8 = 4;
-/// Since version 0.1.72 what is taken apart is written as streams.rs has it.
+/// Since version 0.1.71 what is taken apart is written as streams.rs has it.
 const APART_3: u8 = 5;
 /// How to read what zstd made: None: as in the older blocks.
 type With<'a> = Option<Option<&'a Dict>>;

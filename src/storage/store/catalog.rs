@@ -24,7 +24,7 @@ pub(super) struct Stored {
     pub(super) next_local: u32,
     /// Everything up to this optime is in here.
     pub(super) ts: u64,
-    /// The file does not say so. Servers before 0.1.72 left it out when they ran without --replSet, and what they changed then is in
+    /// The file does not say so. Servers before 0.1.71 left it out when they ran without --replSet, and what they changed then is in
     /// no note: whatever the log has to say of users and collections is older.
     pub(super) undated: bool,
     pub(super) colls: BTreeMap<u32, Vec<u8>>,

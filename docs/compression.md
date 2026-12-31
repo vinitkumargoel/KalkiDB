@@ -22,9 +22,9 @@ The size of all data files in MB, without indexes and MongoDB's journal, after t
 | Text in nested documents, 10 KB | 259.5 | 78.4 | 158.8 | 106.1 |
 | Text, 1 MB | 257.4 | 70.5 | 157.2 | 71.1 |
 
-Since then (version 0.1.72) files got smaller again, most of all where values repeat or are numbers. Measured on 30 December 2026 with 210 MB of each kind, made up for this, on the same machine with both versions:
+Since then files got smaller again, most of all where values repeat or are numbers. Measured on 30 December 2026 with 210 MB of each kind, made up for this, on the same machine before and after:
 
-| Data | 0.1.71 | 0.1.72 |
+| Data | Before | Version 0.1.71 |
 | --- | ---: | ---: |
 | Orders | 23.8 | 17.1 |
 | Readings of sensors | 16.3 | 7.3 |
@@ -61,7 +61,7 @@ has written anything for 10 seconds it ends early, if it holds 4 MB or more, and
 - **Older versions can't open the directory** once a compressed file is in it. They say so and change nothing.
 - A [backup](backups.md) sends volumes that were written anew once more, unless it has the same files already.
 
-Measured on 30 December 2026 on 4 cores that the clients shared, short runs with `--compress`, version 0.1.71 and this one. The photos and mixed PDFs are 77 and 762 files from public collections, 126 MB of each kind. The 400 invoices were made up for this,
+Measured on 30 December 2026 on 4 cores that the clients shared, short runs with `--compress`, before and with version 0.1.71. The photos and mixed PDFs are 77 and 762 files from public collections, 126 MB of each kind. The 400 invoices were made up for this,
 with one logo and one font:
 
 | | Photos (JPG): before | now | Mixed PDFs: before | now | Invoices of one kind (PDF): before | now |
