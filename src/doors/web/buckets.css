@@ -1,0 +1,2 @@
+/* The pages Buckets and the settings of one. The colours, sizes and shared pieces are in app.css. */
+.reqs{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:end}.reqs label{width:220px}.reqs .check{width:auto;height:34px;align-items:center}.reqs .check input{margin:0}

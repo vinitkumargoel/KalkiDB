@@ -214,4 +214,4 @@ Found an answer that differs from MongoDB's? [Open an issue](https://github.com/
 ## License
 
 [Apache 2.0](LICENSE). The sort orders of languages come from Unicode data ([license](src/types/collation-LICENSE.txt)) the rules for reading dates from
-timelib ([MIT](src/types/timelib-LICENSE.txt)), and the dashboard's font is Inter ([license](src/doors/web/inter-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.
+timelib ([MIT](src/types/timelib-LICENSE.txt)), and the dashboard's fonts are Geist and Geist Mono ([license](src/doors/web/geist-LICENSE.txt)). MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.

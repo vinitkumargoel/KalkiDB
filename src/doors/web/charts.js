@@ -31,8 +31,8 @@ const CHARTS = {
   slow: { title: "When they ran, and how long they took", names: ["Reads", "Writes"], dots: () => D.each || [] },
   ...CHARTS_OF_FILES,
 };
-/** The server keeps an hour in steps of 5 seconds, and a day in steps of a minute. */
-const RANGES = { live: ["Live", 120, 1], hour15: ["15 min", 900, 5], hour: ["1 hour", 3600, 5], day6: ["6 hours", 21600, 60], day: ["24 hours", 86400, 60] };
+/** The server keeps an hour in steps of 5 seconds, and a day in steps of a minute. Name, seconds, seconds of a step, and the name on a phone. */
+const RANGES = { live: ["Live", 120, 1], hour15: ["15 min", 900, 5, "15m"], hour: ["1 hour", 3600, 5, "1h"], day6: ["6 hours", 21600, 60, "6h"], day: ["24 hours", 86400, 60, "24h"] };
 const clock = (t, range) => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...range === "live" ? { second: "2-digit" } : {}, hourCycle: "h23" });
 const helpOf = c => typeof c.help === "function" ? c.help() : c.help || "";
 const colorOf = (c, i) => c.colors?.[i] ?? i;

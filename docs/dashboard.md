@@ -19,7 +19,8 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Server | settings, disk, certificate, the log and [a file with that of a time frame](logs.md), whether [the backup](backups.md) gets everything, and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
-the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
+the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
+the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
 
 ## Metrics
 
