@@ -36,15 +36,16 @@ Use the names, never the codes, in dashboard code. `Contrast` is against the pag
 | Name | Light | Contrast | Dark | Contrast | Use |
 | --- | --- | ---: | --- | ---: | --- |
 | `canvas` | `#f3f4f6` | | `#08090b` | | What the page lies on: the sidebar, and the margin around the page |
-| `page` | `#fbfbfc` | | `#0d0f12` | | Page background |
-| `card` | `#ffffff` | | `#13161a` | | Cards, tables, inputs |
-| `float` | `#ffffff` | | `#181c21` | | Menus, dialogs, the side panel |
-| `panel` | `#f2f3f5` | | `#1c2025` | | What is selected, tracks of bars, tags |
+| `page` | `#fbfbfc` | | `#0c0e11` | | Page background |
+| `card` | `#ffffff` | | `#161a1f` | | Cards, tables, inputs |
+| `float` | `#ffffff` | | `#1c2127` | | Menus, dialogs, the side panel |
+| `panel` | `#f2f3f5` | | `#20252b` | | What is selected, tracks of bars, tags |
 | `hover` | 4% of ink | | 5% of ink | | What is under the pointer, on whatever it lies |
-| `line` | `#e5e7eb` | | `#23282f` | | Borders and dividers, decoration only |
-| `edge` | `#d0d4db` | | `#39404a` | | Borders of buttons and inputs |
-| `ink` | `#12151a` | 17.7 | `#f1f3f6` | 17.3 | Text, main buttons |
-| `muted` | `#59616d` | 6.1 | `#9ba4b1` | 7.6 | Labels, help text, icons |
+| `line` | `#e5e7eb` | | `#272d35` | | Borders and dividers, decoration only |
+| `edge` | `#d0d4db` | | `#3d4550` | | Borders of buttons |
+| `field` | `#8d95a1` | 2.9 | `#67707e` | 3.9 | Borders of inputs, which nothing else tells from what is around them |
+| `ink` | `#12151a` | 17.7 | `#f1f3f6` | 17.4 | Text, main buttons |
+| `muted` | `#59616d` | 6.1 | `#9ba4b1` | 7.7 | Labels, help text, icons |
 | `accent` | `#d01f3a` | 5.2 | `#ff5166` | 6.1 | The icon of the page one is on, the line under the selected tab, focus |
 
 The names are light and dark in one, with `light-dark()`. Only the panel beside the sign-in form is `steel`, `#101317`, in both themes.
@@ -54,10 +55,10 @@ The greys lean a little to blue, as steel does.
 
 | Name | Light | Contrast | Dark | Contrast | Icon |
 | --- | --- | ---: | --- | ---: | --- |
-| `ok` | `#0f7043` | 5.9 | `#45c98c` | 9.1 | Tick |
-| `warn` | `#8a5300` | 6.1 | `#f2b544` | 10.5 | Triangle |
+| `ok` | `#0f7043` | 5.9 | `#45c98c` | 9.2 | Tick |
+| `warn` | `#8a5300` | 6.1 | `#f2b544` | 10.6 | Triangle |
 | `error` | `#b42318` | 6.4 | `#ff8a75` | 8.4 | Circle with a cross |
-| `info` | `#1b5bb0` | 6.4 | `#6fb1ff` | 8.6 | Circle with an i |
+| `info` | `#1b5bb0` | 6.4 | `#6fb1ff` | 8.7 | Circle with an i |
 
 **Our red is not an error.** The accent and `error` are both reds, so colour alone can't tell them apart:
 
@@ -78,7 +79,7 @@ The greys lean a little to blue, as steel does.
 ## 5. Layout
 
 - Spacing in steps of 4 px: 4, 8, 12, 16, 20, 24, 32, 48.
-- **The sidebar lies on the canvas, and the page is a sheet beside it,** with corners of 14 px. The sidebar is 248 px, or 60 when it is folded (`Ctrl B`); then it has icons only, and their names as tips. On top is the server with a menu of what one does with it, then the search, then the pages in groups: Monitor, Database, Storage, Access, System. At the bottom is who is signed in, with the theme and the way out.
+- **The sidebar lies on the canvas, and the page is a sheet beside it,** with corners of 14 px. The sidebar is 248 px, or 60 when it is folded (`Ctrl B`, and by itself in a window of up to 1080 px); then it has icons only, and their names as tips. On top is the server with a menu of what one does with it, then the search, then the pages in groups: Monitor, Database, Storage, Access, System. At the bottom is who is signed in, with the theme and the way out.
 - **On a phone,** up to 860 px, four pages and "Menu" stand at the bottom, in reach of the thumb. "Menu" brings all pages up in a sheet. Dialogs and the side panel come from the bottom too. Every page works down to 360 px.
 - The bar on top says where one is, and has light or dark and how to connect.
 - A page starts with its title, one line of help or numbers, and its buttons at the right. Tabs come under that.
@@ -113,7 +114,7 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 - **Steps**, as in Connect, are numbered: a title, one line of help and at most one block of code, with its file or program above it. What is to be filled in is marked.
 - **Icons:** lines of 1.7 on a grid of 24, 16 px large, from the list `SIGNS`.
 - **Fields** have their label above, and errors under them, in words.
-- **Focus:** a 2 px `accent` ring, 2 px away from the control; around a field a soft one. Never remove it.
+- **Focus:** a 2 px `accent` ring, 2 px away from the control; around a field an `ink` border with a soft ring, because a red field looks like an error. Never remove it.
 - **Destroying data:** the person types the name of the collection or database to confirm.
 - **Motion:** 200 ms or less, and none under `prefers-reduced-motion`. Things come from where they belong: a menu from its button, a sheet from its edge.
 

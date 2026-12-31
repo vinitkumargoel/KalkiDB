@@ -1514,7 +1514,7 @@ const tests = {
     const b = await open(two, { hash: "#files" });
     await show(b);
     await b.waitForSelector("text=This server is not the primary");
-    same(await b.textContent("#storetiles .tile b"), "1");
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later on a busy machine)
     await ended(b);
     const end = new Promise(r => two.process.on("exit", r));
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
@@ -1536,8 +1536,8 @@ const tests = {
     const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
     await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
     const seen = [await now()];
-    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
-    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("s"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "System", "Light"]);
     await p.keyboard.press("Escape");
     same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
     await p.click(".who"); await p.click("#pop >> text=Dark");
@@ -1552,6 +1552,29 @@ const tests = {
     await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
     same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
     same(q.wrong, []);
+  },
+  async "a panel with something unsaved asks before it closes"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    const now = () => p.evaluate(() => [document.querySelector("#dlg").open, document.querySelector("#side").hidden, document.activeElement.id]);
+    const asked = async what => { same([what, ...await now()].slice(0, 3), [what, true, false]); await p.click("#dlg .end [data-act=cancel]"); same([what, ...await now()], [what, false, false, "unsaved"]) };
+    await p.fill("#unsaved", "new");
+    await p.keyboard.press("Escape"); await asked("Escape");
+    await p.click("#side [data-act=close]"); await asked("the button");
+    await p.click(".links >> text=Databases"); await asked("a link");
+    same(await p.evaluate(() => location.hash), "");
+    await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
+    await p.waitForFunction(() => location.hash === "#databases" && document.querySelector("#side").hidden);
+    // the browser's own way back asks too
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
+    same(await p.evaluate(() => location.hash), "#databases");
+    await p.goBack(); await p.click("#dlg .end .danger"); await p.waitForFunction(() => location.hash !== "#databases" && document.querySelector("#side").hidden);
+    // with nothing changed it just closes
+    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.keyboard.press("Escape"); same((await now()).slice(0, 2), [false, true]);
+    same(p.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);

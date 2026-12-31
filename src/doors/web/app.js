@@ -119,7 +119,7 @@ Object.assign(ACT, FILE_ACTS, STORAGE_ACTS, BUCKET_ACTS, {
   pause: () => { S.paused = !S.paused; draw() },
   copy: a => navigator.clipboard?.writeText(a).then(() => say("Copied."), () => say("Your browser didn't allow copying. Select the text instead.")) ?? say("Browsers only copy over an encrypted connection. Select the text instead."),
   cancel: () => dlg.close(),
-  close: closeSide,
+  close: () => leaveSide(),
   goto: a => { dlg.close(); location.hash = a },
   gobucket: a => { dlg.close(); openBucket(a); return toBucket() },
   s3use: () => { dlg.close(); return toBuckets("use") },
@@ -129,8 +129,16 @@ Object.assign(ACT, FILE_ACTS, STORAGE_ACTS, BUCKET_ACTS, {
 Object.assign(FORMS, FILE_FORMS, STORAGE_FORMS, BUCKET_FORMS);
 const act = async (name, arg, b) => { try { await ACT[name](arg, b) } catch (e) { say(e.message); if (!(e instanceof Refused)) console.error(e) } };
 
+/** What leaves the page as it is, so that a panel with something unsaved can stay open. */
+const HARMLESS = new Set(["copy", "search", "connect", "account", "aboutserver", "fold", "menu", "cancel"]);
+document.addEventListener("click", e => {
+  const b = e.target.closest('[data-act],a[href^="#"],button:not([type=button])');
+  if (!b || b.disabled || HARMLESS.has(b.dataset.act) || b.closest("#side,#dlg") || pop.contains(b) && side.contains(popFrom) || !unsaved()) return;
+  e.preventDefault(); e.stopPropagation();
+  leaveSide(() => b.dataset.act ? act(b.dataset.act, b.dataset.arg, b) : b.hash ? location.hash = b.hash : b.form?.requestSubmit());
+}, true);
 document.addEventListener("click", e => { const b = e.target.closest("[data-act]"); if (b && !b.disabled) act(b.dataset.act, b.dataset.arg, b) });
-document.addEventListener("keydown", e => { if (e.key?.toLowerCase() === "b" && (e.metaKey || e.ctrlKey) && inside() && !dlg.open) { e.preventDefault(); ACT.fold(); return } if (e.key?.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); openSearch(); return } if (e.target.id === "q") return searchKey(e); if (e.key === "Escape" && !dlg.open) closeSide(); if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-act],pre[data-act]")) { e.preventDefault(); e.target.click() } });
+document.addEventListener("keydown", e => { if (e.key?.toLowerCase() === "b" && (e.metaKey || e.ctrlKey) && inside() && !dlg.open) { e.preventDefault(); ACT.fold(); return } if (e.key?.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); openSearch(); return } if (e.target.id === "q") return searchKey(e); if (e.key === "Escape" && !dlg.open) { if ($(".shell.open")) closeNav(true); else if (!side.hidden) { e.preventDefault(); leaveSide() } } if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-act],pre[data-act]")) { e.preventDefault(); e.target.click() } });
 document.addEventListener("submit", async e => {
   e.preventDefault();
   const form = e.target, f = new FormData(form);
@@ -141,8 +149,14 @@ document.addEventListener("submit", async e => {
 document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
 document.addEventListener("input", e => { if (e.target.id === "treeq") sift(e.target) });
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
-document.addEventListener("click", e => { if (e.target.matches(".shell.open")) closeNav(); if (e.target === dlg && dlg.className) dlg.close() });
-addEventListener("hashchange", go);
+document.addEventListener("click", e => { if (e.target.matches(".shell.open")) closeNav(true); if (e.target.id === "shade") leaveSide(); if (e.target === dlg && dlg.className) dlg.close() });
+addEventListener("hashchange", e => {
+  if (!unsaved()) return go();
+  const to = location.hash; // Back, or an address typed by hand: it waits for the answer
+  history.pushState(null, "", e.oldURL);
+  leaveSide(() => { location.hash = to });
+});
+addEventListener("beforeunload", e => { if (unsaved()) e.preventDefault() });
 let wide = innerWidth;
 addEventListener("resize", () => { if (wide !== innerWidth) { wide = innerWidth; $$(".chart").forEach(chart) } });
 
