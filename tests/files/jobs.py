@@ -1,6 +1,6 @@
 """Whether jobs copy and delete the files that they are for, and no others, whatever comes in between. Run: python3 tests/files/jobs.py
 Needs a debug build, for the part in which the server dies."""
-import os, time
+import os, socket, time
 import boto3, pymongo
 from botocore.config import Config
 from lab import code_of, until
@@ -134,7 +134,10 @@ def stops(s):
 
 def batch(s):
     """The same as a program for S3 Batch Operations asks for it."""
-    client = lambda key, secret: boto3.client("s3control", endpoint_url=f"http://127.0.0.1:{s.s3_port}", aws_access_key_id=key, aws_secret_access_key=secret, region_name="us-east-1",
+    # (boto puts the account before the name of the host. Whoever uses it has such a name, and here it is made up)
+    known = socket.getaddrinfo
+    socket.getaddrinfo = lambda host, *a, **k: known("127.0.0.1" if str(host).endswith((".127.0.0.1", "files.test")) else host, *a, **k)
+    client = lambda key, secret, host="127.0.0.1": boto3.client("s3control", endpoint_url=f"http://{host}:{s.s3_port}", aws_access_key_id=key, aws_secret_access_key=secret, region_name="us-east-1",
                                               config=Config(inject_host_prefix=False, retries={"total_max_attempts": 1}))
     c, me = client(s.key, s.secret), "123456789012"
     s3 = s.s3
@@ -145,7 +148,7 @@ def batch(s):
                 Operation={"S3PutObjectCopy": {"TargetResource": "arn:aws:s3:::batch", "TargetKeyPrefix": "in"}})
     manifest = {"Spec": {"Format": "S3BatchOperations_CSV_20180820", "Fields": ["Bucket", "Key"]}, "Location": {"ObjectArn": "arn:aws:s3:::source/list.csv", "ETag": tag}}
     new = lambda c=c, **more: c.create_job(**{**base, "ConfirmationRequired": False, "Manifest": manifest, **more})["JobId"]
-    over = lambda id: until(lambda: c.describe_job(AccountId=me, JobId=id)["Job"]["Status"] in ("Complete", "Failed", "Cancelled"), 30, "it ends") or c.describe_job(AccountId=me, JobId=id)["Job"]
+    over = lambda id: until(lambda: c.describe_job(AccountId=me, JobId=id)["Job"]["Status"] in ("Complete", "Failed", "Cancelled"), 30, "it ends") and c.describe_job(AccountId=me, JobId=id)["Job"]
     id = new(ClientRequestToken="once")
     assert new(ClientRequestToken="once") == id
     j = over(id)
@@ -163,9 +166,11 @@ def batch(s):
     assert over(id)["ProgressSummary"]["NumberOfTasksSucceeded"] == 10 and len(keys(s, "batch", "in/a/01")) == 10
     listed = c.list_jobs(AccountId=me, JobStatuses=["Complete"])["Jobs"]
     assert {"once": 0, id: 0}.keys() & {x["JobId"] for x in listed} == {id} and len(c.list_jobs(AccountId=me, MaxResults=1)["Jobs"]) == 1
+    assert len(client(s.key, s.secret, "files.test").list_jobs(AccountId=me)["Jobs"]) >= 2
     # what is not there is refused, and a key does what it may
     for more in [dict(Report={"Enabled": True, "Bucket": "arn:aws:s3:::x", "Format": "Report_CSV_20180820", "ReportScope": "AllTasks"}), dict(Operation={"S3PutObjectTagging": {"TagSet": []}}), dict(Operation={"LambdaInvoke": {}})]:
-        assert code_of(lambda: new(**more, ClientRequestToken="no")) == "NotImplemented"
+        code = code_of(lambda: new(**more, ClientRequestToken="no"))
+        assert code == "NotImplemented", (code, more)
     weak = client(*s.new_key([{"bucket": "source", "level": "read"}]))
     assert code_of(lambda: new(weak, ClientRequestToken="w")) == "AccessDenied" and weak.list_jobs(AccountId=me)["Jobs"] == []
     assert code_of(lambda: weak.describe_job(AccountId=me, JobId=id)) == "NoSuchJob"
@@ -209,7 +214,7 @@ def cut():
 
 
 def main():
-    with Server(env=HURRY) as s:
+    with Server("--s3Domain", "files.test", env=HURRY) as s:
         for f in [copies, expires, fails, stops, batch]:
             f(s)
             print(f"{f.__name__}: ok", flush=True)

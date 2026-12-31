@@ -7,7 +7,7 @@ use super::keys::Level;
 use super::lifecycle::{inside, number, parts, text, yes};
 use super::no::{No, denied, invalid, no, no_bucket, not_here};
 use super::xml::{body, malformed, put};
-use super::{Call, dates, unescape};
+use super::{Call, dates};
 use crate::base::err::DUP;
 use crate::base::hash::{hex, sha256};
 use crate::doors::files::jobs::{self, Job, Manifest, State, Target, Who};
@@ -18,7 +18,14 @@ const ROOT: &str = "v20180820";
 const LIST: &str = "S3BatchOperations_CSV_20180820";
 
 pub fn is_one(c: &Call) -> bool {
-    c.bucket == ROOT && c.r.header("x-amz-account-id").is_some()
+    path(c).is_some()
+}
+/// What comes behind the version in the path. None: it is no request of this kind.
+fn path(c: &Call) -> Option<String> {
+    let account = c.r.header("x-amz-account-id")?;
+    // (programs put the account before the name of the host, where it looks like the name of a bucket)
+    let rest = if c.hosted && c.bucket == account { c.key.strip_prefix(ROOT)?.strip_prefix('/')? } else { Some(&c.key[..]).filter(|_| c.bucket == ROOT)? };
+    Some(rest.trim_end_matches('/').into())
 }
 fn page(name: &str, inside: &str) -> Answer {
     of_kind("application/xml", format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<{name} xmlns=\"http://awss3control.amazonaws.com/doc/2018-08-20/\">{inside}</{name}>").into())
@@ -33,7 +40,7 @@ pub fn answer(c: &mut Call, from: &Peer) -> Result<Answer, No> {
     {
         return Err(no("503 Service Unavailable", "ServiceUnavailable", format!("This member of the replica set only reads. The primary is {host}.")));
     }
-    let path = c.key.trim_end_matches('/').to_string();
+    let path = path(c).unwrap_or_default();
     match (c.r.method, &path.split('/').collect::<Vec<_>>()[..]) {
         (Method::Post, ["jobs"]) => create(c, from),
         (Method::Get, ["jobs"]) => list(c),
@@ -272,8 +279,7 @@ fn describe(c: &mut Call, id: &str) -> Result<Answer, No> {
 }
 /// The values that a word of the query has.
 fn asked(c: &Call, name: &str) -> Vec<String> {
-    let one = |p: &str| p.split_once('=').filter(|p| p.0 == name).map(|p| String::from_utf8_lossy(&unescape(p.1)).into_owned());
-    c.r.query.split('&').filter_map(one).collect()
+    c.q.all().filter(|p| p.0 == name).map(|p| p.1.clone()).collect()
 }
 fn list(c: &mut Call) -> Result<Answer, No> {
     let wanted = asked(c, "jobStatuses");

@@ -165,9 +165,10 @@ pub(super) fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
             left = rest.trim_start();
             continue;
         }
-        // (none of the elements here has one of its own name in it)
-        let end = rest.find(&format!("</{name}")).ok_or_else(malformed)?;
-        let (_, behind) = rest[end..].split_once('>').filter(|(t, _)| t[2 + name.len()..].trim().is_empty()).ok_or_else(malformed)?;
+        // (none of the elements here has one of its own name in it, but one whose name only begins so, as Report has a ReportScope)
+        let is_end = |at: &usize| rest[at + 2 + name.len()..].split_once('>').is_some_and(|t| t.0.trim().is_empty());
+        let end = rest.match_indices(&format!("</{name}")).map(|m| m.0).find(is_end).ok_or_else(malformed)?;
+        let (_, behind) = rest[end..].split_once('>').ok_or_else(malformed)?;
         all.push((short, &rest[..end]));
         left = behind.trim_start();
     }
