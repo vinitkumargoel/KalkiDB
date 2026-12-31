@@ -13,19 +13,20 @@ const processor = v => v[13] / 1e4 / (D.now?.cores || 1);
 const persec = v => per(v) + "/s", bytesec = v => size(v) + "/s", percent = v => num(v, v < 10 ? 1 : 0) + "%", millis = v => num(v, v < 10 ? 2 : 0) + " ms";
 /** Of each chart its title, the lines with their names, how a value reads, and the least that its height stands for. `colors`: a measure
  *  has the same one everywhere (reads 0, writes 1). `unit`: what the numbers beside the chart count, as base and names. `most`: it never
- *  needs to be higher. `data`: points of its own, only live ones. `stack`: the lines are parts of a whole. `help`: what it means. */
+ *  needs to be higher. `data`: points of its own, only live ones. `stack`: the lines are parts of a whole. `help`: what it means.
+ *  `limit`: what it can't go over, drawn once it gets near. */
 const CHARTS = {
   ops: { title: "Operations per second", lines: [reads, writes], names: ["Reads", "Writes"], fmt: persec, least: 3, help: "Queries, pipelines and next batches are reads. Inserts, updates and deletes are writes." },
   time: { title: "Average response time", lines: [ratio(v => v[7], v => v[8], 1000), ratio(v => v[9], v => v[10], 1000)], names: ["Reads", "Writes"], fmt: millis, least: 0.03, unit: " ms", help: "How long the server took to answer, without the network." },
-  kinds: { title: "Operations by kind", lines: [v => v[1], v => v[0], v => v[2], v => v[3], v => v[6]], names: ["Queries", "Inserts", "Updates", "Deletes", "Pipelines"], colors: [0, 2, 3, 1, 4], fmt: persec, least: 3, stack: true, help: "All kinds on top of each other. Select a name to see it alone." },
+  kinds: { title: "Operations by kind", lines: [v => v[1], v => v[0], v => v[2], v => v[3], v => v[6] + v[4]], names: ["Queries", "Inserts", "Updates", "Deletes", "Other reads"], colors: [0, 2, 3, 1, 4], fmt: persec, least: 3, stack: true, help: "Together they are all operations. Other reads are pipelines and next batches. Select a name to see it alone." },
   commands: { title: "Other commands", lines: [v => v[5], v => v[4]], names: ["Commands", "Next batches"], colors: [0, 3], fmt: persec, least: 3, help: "Commands that are no reads or writes, and requests for more of a long result." },
   failed: { title: "Failed commands", lines: [v => v[17]], names: ["Failed"], colors: ["e"], fmt: persec, least: 3, help: "Commands of programs that ended in an error." },
   docs: { title: "Documents", lines: [v => v[14], v => v[16]], names: ["Returned", "Written"], fmt: persec, least: 3, help: "How many went to programs, and how many were changed." },
-  seen: { title: "Documents looked at for each returned", lines: [ratio(v => v[15], v => v[14])], names: ["Looked at"], fmt: v => num(v, v < 10 ? 1 : 0), least: 3, help: "Close to 1 is best. A high number means that an index is missing." },
+  seen: { title: "Documents scanned per result", lines: [ratio(v => v[15], v => v[14])], names: ["Scanned"], fmt: v => num(v, v < 10 ? 1 : 0), least: 3, help: "Close to 1 is best. A high number means that an index is missing." },
   net: { title: "Network", lines: [v => v[12], v => v[11]], names: ["Out", "In"], colors: [0, 2], fmt: bytesec, least: 3000, bytes: true, unit: "/s", help: "What went to programs, and what came from them." },
   cpu: { title: "Processor", lines: [processor], names: ["Of all cores"], fmt: percent, least: 3, most: 100, help: "What the database takes of all cores together." },
   memory: { title: "Memory", lines: [v => v[MEMORY] * 1024], names: ["Own memory"], fmt: v => size(v), least: 3e6, bytes: true, help: "What the database holds itself, without the system's cache of its files." },
-  conns: { title: "Connections", lines: [v => v[CONNS]], names: ["Open"], fmt: v => num(v), least: 3, help: "Programs often keep several open." },
+  conns: { title: "Connections", lines: [v => v[CONNS]], names: ["Open"], fmt: v => num(v), least: 3, limit: () => Number(D.now?.most) || 0, help: () => D.now ? `${num(D.now.most)} are allowed at a time. ${Number(D.now.refused) ? num(D.now.refused) : "None"} refused since the server started.` : "" },
   open: { title: "Open connections", lines: [v => v[CONNS]], names: ["Open"], fmt: v => num(v), least: 3, data: () => D.live },
   slow: { title: "When they ran, and how long they took", names: ["Reads", "Writes"], dots: () => D.each || [] },
   ...CHARTS_OF_FILES,
@@ -33,14 +34,16 @@ const CHARTS = {
 /** The server keeps an hour in steps of 5 seconds, and a day in steps of a minute. */
 const RANGES = { live: ["Live", 120, 1], hour15: ["15 min", 900, 5], hour: ["1 hour", 3600, 5], day6: ["6 hours", 21600, 60], day: ["24 hours", 86400, 60] };
 const clock = (t, range) => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...range === "live" ? { second: "2-digit" } : {}, hourCycle: "h23" });
+const helpOf = c => typeof c.help === "function" ? c.help() : c.help || "";
 const colorOf = (c, i) => c.colors?.[i] ?? i;
 const seriesOf = (c, range) => c.data ? c.data() : range === "live" ? D.live : D.past[range] || [];
 /** The time that a chart shows, and its points. On the page Metrics a part of the past can be chosen, S.zoom. */
 function frameOf(c) {
+  // a live point is the mean of the 5 seconds before it, as those of the past are: one for each 5 seconds, and the newest, say it all
   const range = c.data ? "live" : S.range, zoom = !c.data && where() === "metrics" && S.zoom;
   if (zoom) { const [from, to] = zoom, near = D.past.hour || [], fine = near[0]?.t <= from + 5000, all = (fine ? near : D.past.day) || []; return { start: from, end: to, step: fine ? 5 : 60, seconds: to - from < 600000, seen: all.filter(p => p.t >= from && p.t <= to), zoom: true } }
-  const d = seriesOf(c, range), [, secs, step] = RANGES[range], end = d.at(-1)?.t || Date.now(), start = Math.max(end - secs * 1000, Math.min(d[0]?.t || 0, end - 30000 * Math.min(step, 10)));
-  return { start, end, step, seconds: range === "live", seen: d.filter(p => p.t >= start), live: range === "live" };
+  const d = seriesOf(c, range), [, secs, step] = RANGES[range], end = d.at(-1)?.t || Date.now(), start = end - secs * 1000, slot = p => Math.floor(p.t / 5000);
+  return { start, end, step, seconds: range === "live", seen: d.filter((p, i) => p.t >= start && (range !== "live" || i === d.length - 1 || slot(d[i + 1]) !== slot(p))), live: range === "live" };
 }
 /** The mean of a line over some points: null if there is none. */
 function meanOf(f, some) {
@@ -63,8 +66,11 @@ function thin(lines, seen, most) {
   }
   return { bin, all: o };
 }
-/** The steps of an axis: three or four round numbers. `base`: 1000 for bytes, whose units have to be round too. */
-function steps(top) { const unit = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(top / 3))).find(s => s * 3 >= top * 0.999); return { unit, max: unit * 3, digits: (String(+unit.toFixed(4)).split(".")[1] || "").length } }
+/** The steps of an axis: three or four, between round numbers, with as little as possible left empty above the highest value. */
+function steps(top) {
+  const all = [3, 4].flatMap(n => [1, 2, 2.5, 5, 10].map(m => ({ n, unit: +(m * 10 ** Math.floor(Math.log10(top / n))).toPrecision(3) }))).filter(s => s.unit * s.n >= top * .999), { n, unit } = all.reduce((a, b) => b.unit * b.n < a.unit * a.n * .999 ? b : a);
+  return { n, unit, max: unit * n, digits: (String(+unit.toFixed(4)).split(".")[1] || "").length };
+}
 /** Round moments for the axis of time, as many as have room. */
 function moments(start, end, room) {
   const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 43200].find(s => (end - start) / 1000 / s <= Math.max(2, room)) * 1000 || 864e5, zone = new Date(end).getTimezoneOffset() * 60000, o = [];
@@ -82,25 +88,28 @@ function chart(box) {
   const { start, end, step, seconds, seen, live } = frameOf(c), on = shownOf(c, k), stack = c.stack && on.length > 1, big = H > 240, L = c.unit ? 72 : c.bytes ? 56 : 46, R = W - 6, T = big ? 22 : 8, B = H - 24;
   const { bin, all: mean } = thin(c.lines, seen, Math.min(240, W / 2.5)), before = !c.data && S.compare && where() === "metrics" ? thin(c.lines, beforeOf(start, end), 240).all.map(p => ({ ...p, t: p.t + end - start })) : [];
   // where a line is: at its value, or on top of those below it
-  const at = (p, i) => p.y[i] === null ? null : stack ? on.slice(0, on.indexOf(i) + 1).reduce((a, j) => a + (p.y[j] || 0), 0) : p.y[i], last = on.at(-1), whole = p => stack ? [at(p, last)] : on.map(i => p.y[i]);
-  const { max: high, digits } = steps(Math.max(c.least, ...mean.flatMap(whole), ...before.flatMap(whole), ...bin > 1 && on.length < 3 ? mean.flatMap(p => on.map(i => p.high[i])) : [])), max = Math.min(high, c.most || high), x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max;
-  const label = v => c.bytes ? size(v).replace(/\.0 /, " ") + (c.unit || "") : c.unit ? +v.toFixed(4) + c.unit : c.most ? num(v, digits) + "%" : max >= 10000 ? short(v) : num(v, digits);
-  let o = [0, 1, 2, 3].map(i => max * i / 3).map((v, i) => `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${i ? "grid" : "edge"})"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${label(max === high ? v : Math.round(v))}</text>`).join("");
+  const at = (p, i) => p.y[i] === null ? null : stack ? on.slice(0, on.indexOf(i) + 1).reduce((a, j) => a + (p.y[j] || 0), 0) : p.y[i], last = on.at(-1), band = bin > 1 && on.length < 3 && !before.length, limit = c.limit?.() || 0, near = limit && Math.max(...mean.map(p => p.y[0])) > limit * .6, whole = p => stack ? [at(p, last)] : on.map(i => p.y[i]);
+  const { n: lines, max: high, digits } = steps(Math.max(c.least, ...mean.flatMap(whole), ...before.flatMap(whole), near ? limit : 0, ...band ? mean.flatMap(p => on.map(i => p.high[i])) : [])), max = Math.min(high, c.most || high), x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max;
+  const label = v => c.bytes ? (v >= 1000 && v < 1e6 ? +(v / 1000).toFixed(1) + " KB" : size(v)).replace(/\.0 /, " ") + (c.unit || "") : c.unit ? +v.toFixed(4) + c.unit : c.most ? num(v, digits) + "%" : max >= 10000 ? v && v < 1e6 ? +(v / 1000).toFixed(1) + "K" : short(v) : num(v, digits);
+  let o = Array.from({ length: lines + 1 }, (_, i) => max * i / lines).map((v, i) => `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${i ? "grid" : "edge"})"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${label(max === high ? v : Math.round(v))}</text>`).join("");
   const times = moments(start, end, (R - L) / (seconds ? 100 : 76));
   o += times.all.filter(t => x(t) > L + 16 && x(t) < R - 16).map(t => `<text x="${x(t).toFixed(1)}" y="${H - 5}" text-anchor="middle">${clock(t, times.fine ? "live" : "")}</text>`).join("");
   /** The parts of a line: what is missing stays a gap, but the past comes in steps of 5 seconds. */
   const parts = (all, of, most) => { const o = []; let was = null; for (const p of all) { const v = of(p); if (v === null) { was = null; continue } if (!was || p.t - was > most) o.push([]); o.at(-1).push([x(p.t).toFixed(1), y(Math.min(v, max)).toFixed(1), p]); was = p.t } return o };
   const gap = live ? 15000 : 4000 * step * bin, path = all => all.map(s => "M" + s.map(q => q[0] + " " + q[1]).join("L") + (s.length < 2 ? `L${s[0][0]} ${s[0][1]}` : "")).join(""), id = box.wash ??= ++washes;
-  if (before.length) for (const i of stack ? [last] : on) o += `<path d="${path(parts(before, p => at(p, i), 1e9))}" fill="none" stroke="var(--${stack ? "muted" : "c" + colorOf(c, i)})" stroke-opacity=".45" stroke-width="1.5"/>`;
+  if (before.length) for (const i of stack ? [last] : on) o += `<path d="${path(parts(before, p => at(p, i), 1e9))}" fill="none" stroke="var(--${stack ? "muted" : "c" + colorOf(c, i)})" stroke-opacity=".75" stroke-width="1.5" stroke-dasharray="2 4" stroke-linecap="round"/>`;
+  if (near) o += `<path d="M${L} ${y(limit)}H${R}" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="6 4"/><text x="${R}" y="${y(limit) + 16}" text-anchor="end">Limit ${num(limit)}</text>`;
   for (const i of stack ? [...on].reverse() : on) {
     const color = `var(--c${colorOf(c, i)})`, all = parts(mean, p => at(p, i), gap), under = on[on.indexOf(i) - 1];
     if (stack) o += all.map(s => `<path d="M${s.map(q => q[0] + " " + q[1]).join("L")}L${[...s].reverse().map(q => q[0] + " " + (under == null ? B : y(Math.min(at(q[2], under) ?? 0, max)).toFixed(1))).join("L")}Z" fill="${color}" fill-opacity=".3"/>`).join("");
     else if (on.length < 3) {
       o += `<linearGradient id="w${id}-${i}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${T}" y2="${B}"><stop stop-color="${color}" stop-opacity=".2"/><stop offset="1" stop-color="${color}" stop-opacity=".02"/></linearGradient>` + all.map(s => `<path d="M${s[0][0]} ${B}L${s.map(q => q[0] + " " + q[1]).join("L")}V${B}Z" fill="url(#w${id}-${i})"/>`).join("");
-      if (bin > 1) o += all.map(s => `<path d="M${s.map(q => q[0] + " " + y(Math.min(q[2].high[i], max)).toFixed(1)).join("L")}L${[...s].reverse().map(q => q[0] + " " + y(Math.min(q[2].low[i], max)).toFixed(1)).join("L")}Z" fill="${color}" fill-opacity=".16"/>`).join("");
+      if (band) o += all.map(s => `<path d="M${s.map(q => q[0] + " " + y(Math.min(q[2].high[i], max)).toFixed(1)).join("L")}L${[...s].reverse().map(q => q[0] + " " + y(Math.min(q[2].low[i], max)).toFixed(1)).join("L")}Z" fill="${color}" fill-opacity=".16"/>`).join("");
     }
     o += `<path d="${path(all)}" fill="none" stroke="${color}" stroke-width="${stack ? 1.5 : 2}" stroke-linejoin="round" stroke-linecap="round"/>`;
   }
+  // what was before the server started, or before it kept anything
+  if (seen.length && x(seen[0].t) > L + 170) o += `<text x="${((L + x(seen[0].t)) / 2).toFixed(1)}" y="${(T + B) / 2}" text-anchor="middle">Nothing before ${clock(seen[0].t, seconds ? "live" : "")}</text>`;
   const sums = c.lines.map(f => sumUp(f, seen));
   if (big && mean.length > 2 && !stack) { // the highest of all, with its number
     const i = on.reduce((a, b) => (sums[b].high?.y ?? -1) > (sums[a].high?.y ?? -1) ? b : a), h = sums[i].high;
@@ -108,7 +117,7 @@ function chart(box) {
   }
   if (live && mean.length > 2 && !stack) o += on.map(i => { const p = mean.at(-1), v = at(p, i); return v === null ? "" : `<circle cx="${x(p.t)}" cy="${y(Math.min(v, max))}" r="4" fill="var(--c${colorOf(c, i)})" stroke="var(--card)" stroke-width="2"/>` }).join("");
   const none = mean.length < 3;
-  if (none) o = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">${S.zoom ? "Nothing was kept of this time" : "Collecting data"}</text>`;
+  if (none) o = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">${S.zoom ? "Nothing was kept of this time" : "Collecting data. The first line takes about 15 seconds."}</text>`;
   svg.innerHTML = o + '<path class="x" stroke="var(--muted)"/>' + c.lines.map((_, i) => `<circle class="at" r="4.5" fill="var(--c${colorOf(c, i)})" stroke="var(--card)" stroke-width="2" visibility="hidden"/>`).join("") + '<path class="sel" fill="var(--ink)" fill-opacity=".09"/>';
   box.plot = { mean: none ? [] : mean, x, y, L, R, T, B, c, k, on, at, stack, range: seconds || (end - start < 600000) ? "live" : "", max, start, end, sums, before };
   legend(box); stats(box);
@@ -116,12 +125,12 @@ function chart(box) {
 }
 /** The names of the lines, each with a value: the last one, or that under the pointer. A name shows its line alone. */
 function legend(box, p) {
-  const e = $(".legend", box), { c, k, sums, on } = box.plot;
+  const e = $(".legend", box), { c, k, sums, on, before } = box.plot;
   if (!e) return;
-  const is = c.names.join() + on, pick = c.names.length > 1 && e.dataset.pick;
+  const old = before.length ? beforeName() : "", is = c.names.join() + on + old, pick = c.names.length > 1 && e.dataset.pick;
   if (e.is !== is) { // else a name that has the focus would lose it every second
     e.is = is;
-    e.innerHTML = c.names.map((n, i) => { const t = `<i class="c${colorOf(c, i)}"></i>${n} <b></b>`; return pick ? `<button type="button" data-act="solo" data-arg="${k}:${i}" aria-pressed="${on.length === 1 && on[0] === i}" class="${on.includes(i) ? "" : "off"}">${t}</button>` : `<span>${t}</span>` }).join("");
+    e.innerHTML = c.names.map((n, i) => { const t = `<i class="c${colorOf(c, i)}"></i>${n} <b></b>`; return pick ? `<button type="button" data-act="solo" data-arg="${k}:${i}" aria-pressed="${on.length === 1 && on[0] === i}" class="${on.includes(i) ? "" : "off"}">${t}</button>` : `<span>${t}</span>` }).join("") + (old ? `<span class="old"><svg viewBox="0 0 18 4" aria-hidden="true"><path d="M1 2H17" stroke="currentColor" stroke-width="2" stroke-dasharray="1 4" stroke-linecap="round"/></svg>${old[0].toUpperCase() + old.slice(1)}</span>` : "");
   }
   const fixed = e.dataset.pick && !frameOf(c).live;
   $$("b", e).forEach((b, i) => { const v = p ? p.y[i] : fixed ? sums[i].mean : sums[i].now, t = v == null ? "–" : c.fmt(v); if (b.textContent !== t) b.textContent = t });
@@ -150,9 +159,9 @@ function hover(box, px, told = true) {
 }
 /** Single operations: when each one was, and how long it took. */
 function dots(box, c, svg, W, H) {
-  const all = c.dots(), L = 56, R = W - 8, T = 8, B = H - 22, end = Math.max(Date.now(), ...all.map(p => p.t)), start = Math.min(end - 60000, ...all.map(p => p.t)), { unit, max } = steps(Math.max(10, ...all.map(p => p.y)));
+  const all = c.dots(), L = 56, R = W - 8, T = 8, B = H - 22, end = Math.max(Date.now(), ...all.map(p => p.t)), start = Math.min(end - 60000, ...all.map(p => p.t)), { n: lines, unit, max } = steps(Math.max(10, ...all.map(p => p.y)));
   const x = t => L + (R - L) * (t - start) / (end - start), y = v => B - (B - T) * v / max, when = t => end - start > 86400000 ? new Date(t).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : clock(t, end - start < 600000 ? "live" : "");
-  svg.innerHTML = [0, 1, 2, 3].map(i => `<path d="M${L} ${y(unit * i)}H${R}" stroke="var(--grid)"/><text x="${L - 8}" y="${y(unit * i) + 4}" text-anchor="end">${took(unit * i * 1000)}</text>`).join("")
+  svg.innerHTML = Array.from({ length: lines + 1 }, (_, i) => i).map(i => `<path d="M${L} ${y(unit * i)}H${R}" stroke="var(--grid)"/><text x="${L - 8}" y="${y(unit * i) + 4}" text-anchor="end">${took(unit * i * 1000)}</text>`).join("")
     + [0, .5, 1].map((f, k) => `<text x="${L + (R - L) * f}" y="${H - 4}" text-anchor="${["start", "middle", "end"][k]}">${when(start + (end - start) * f)}</text>`).join("")
     + all.map(p => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.y).toFixed(1)}" r="4" fill="var(--c${p.kind})" fill-opacity=".75" stroke="var(--card)"/>`).join("") + '<circle class="at" r="6" fill="none" stroke="var(--ink)" stroke-width="2" visibility="hidden"/>';
   $(".legend", box).innerHTML = c.names.map((n, i) => `<span><i class="c${i}"></i>${n}</span>`).join("");
@@ -169,7 +178,7 @@ function hoverDots(box, px) {
 /** The card of a chart. */
 const plot = (k, title = CHARTS[k].title) => `<section class="plot"><h2>${title}</h2>${drawing(k, title)}</section>`;
 /** Its inside. `pick`: the names in the legend can be chosen. `more`: what comes after it, such as a place for its table. */
-const drawing = (k, title = CHARTS[k].title, pick = "", more = "") => `<div class="chart" data-chart="${k}"><div class="legend" ${pick && 'data-pick="1"'}></div><div class="draw"><svg role="img" ${pick && 'tabindex="0"'} aria-label="${title}: ${CHARTS[k].names.join(", ").toLowerCase()}"></svg><div class="tip" hidden></div></div>${more}</div>`;
+const drawing = (k, title = CHARTS[k].title, pick = "", more = "") => `<div class="chart" data-chart="${k}"><div class="legend" ${pick && 'data-pick="1"'}></div><div class="draw"><svg role="img" ${pick && 'tabindex="0"'} aria-label="${title}: ${CHARTS[k].names.join(", ").toLowerCase()}${pick && ". The arrow keys left and right read out its values"}"></svg><div class="tip" hidden></div></div>${more}</div>`;
 /** A small line without axes, for a tile. */
 function spark(f, color = 0) {
   const v = D.live.slice(-60).map(p => f(p.v) ?? 0), most = Math.max(...v, 1e-9), n = v.length - 1, at = (y, i) => `${(100 * i / n).toFixed(1)} ${(27 - 24 * y / most).toFixed(1)}`;

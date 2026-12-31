@@ -1402,6 +1402,35 @@ const tests = {
     await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
     same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // one of the numbers on top is drawn large, a name in a legend shows its line alone, and a chart opens larger with all its values
+    await p.click("#v-net");
+    same(await p.locator(".stage h2").textContent(), "Network");
+    await p.click(".grid [data-act=solo][data-arg='kinds:1']");
+    await p.waitForFunction(() => document.querySelectorAll(".grid [data-chart=kinds] .draw path[stroke-linejoin]").length === 1);
+    await p.click("[data-act=grow][data-arg=ops]");
+    await p.click("dialog summary");
+    await p.waitForSelector("dialog td[data-name=Reads]");
+    await p.click("dialog button:text('Close')");
+    // a time that is dragged over a chart is shown in all of them, and the way back
+    const past = (n, step) => p.evaluate(([n, step]) => { const now = Date.now(); D.past.hour = D.past.hour15 = Array.from({ length: n }, (_, i) => ({ t: now - (n - 1 - i) * step, v: Array.from({ length: POINT }, (_, k) => 10 + k + i % 7) })); pollKept = async () => { }; pollPast = async () => { } }, [n, step]);
+    await past(720, 5000);
+    await p.click("[data-act=span][data-arg=hour15]");
+    await p.evaluate(() => scrollTo(0, 0));
+    const box = await p.locator(".stage .draw").boundingBox(), y = box.y + 100;
+    await p.mouse.move(box.x + 300, y); await p.mouse.down(); await p.mouse.move(box.x + 420, y, { steps: 3 }); await p.mouse.up();
+    await p.waitForSelector("#unzoom:visible");
+    same(await p.evaluate(() => [S.zoom[1] - S.zoom[0] < 300000, [...document.querySelectorAll(".chart")].every(b => b.plot.start === S.zoom[0])]), [true, true]);
+    await p.keyboard.press("Escape");
+    await p.waitForSelector("#unzoom", { state: "hidden" });
+    // the time before is there to compare with, the keyboard reads a chart out, and moves the time on the strip
+    await p.check("[data-change=compare]");
+    await p.waitForSelector(".stage .legend:has-text('The 15 minutes before')");
+    await p.focus(".stage .draw svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForFunction(() => /^\d\d:\d\d.*: Out .*, In /.test(document.querySelector(".told").textContent));
+    await p.focus("#strip svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("#unzoom:visible");
     // a database, and from it a collection with its fields
     await p.screen("databases");
     await p.click("tr[data-act=viewdb]:has-text('shop')");

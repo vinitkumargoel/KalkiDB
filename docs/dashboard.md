@@ -6,7 +6,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Screen | What it shows and does |
 | --- | --- |
 | Overview | operations, response times, network, memory and connections, live or for up to a day; the busiest collections; a warning when a query needs an index or the backup falls behind |
-| Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
+| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak and how it changed; the one you select is drawn large. Below it are charts of all that the server counts, and the disk. [How to use it](#metrics) |
 | Databases | how large each database and collection is |
 | Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
 | Buckets | [stored files](files.md): all buckets; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
@@ -20,6 +20,19 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
 the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system.
+
+## Metrics
+
+- **Choose a time:** live, the last 15 minutes, hour, 6 hours or day. Or drag over any chart, or on the strip with the last day: all charts then show that
+  time. `Esc` or a double click goes back. On the strip, the arrow keys move the time and change its length.
+- **Compare** draws the same length of time before as a dotted line. The arrows in the numbers on top compare the averages of the two.
+- **Point at a chart** to read it, and the same moment in all others. With the keyboard, the arrow keys do that. A name in a legend shows its line alone,
+  and the button at the right of a chart enlarges it and lists all its values.
+- **Short spikes stay visible.** In a long time each point is the mean of several, and a pale band goes from the lowest to the highest of them.
+- **A warning** appears when, in the worst minutes of the time that is shown, over 5% of the commands failed, the processor was over 85% busy, queries looked at over
+  100 documents for each result, or over 80% of the connections were taken; and when the disk is over 90% full.
+- The last hour is kept in steps of 5 seconds, and the day in steps of a minute, in memory only: a restart begins anew. "Download CSV" gives the numbers of the
+  time that is shown.
 
 ## Signing in
 
