@@ -1,6 +1,6 @@
 # Security
 
-KalkiDB is in beta. [docs/security.md](docs/security.md) says how to run it safely.
+[docs/security.md](docs/security.md) says how to run it safely.
 
 ## Which versions get fixes
 

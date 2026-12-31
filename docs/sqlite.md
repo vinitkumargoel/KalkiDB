@@ -9,7 +9,7 @@ documents. KalkiDB is also a server, for data that several programs share. [How 
 | A program that starts often, looks something up and ends | **SQLite**: opens a million documents in 2 ms, KalkiDB in 211 ms |
 | Least memory | **SQLite**: 2.5 MB with a million documents, KalkiDB 12 MB |
 | Tables that refer to each other, reports in SQL | **SQLite** |
-| Data that has to be safe in production today | **SQLite**: used everywhere for two decades. KalkiDB is a beta. |
+| Data that has to be safe in production today | **SQLite**: used everywhere for two decades. Nobody has run KalkiDB in production yet. |
 | Mostly reads by id from Python or Node.js | **SQLite**: 1.8 to 3.4 times as fast there. From C with one thread the two are about equal. |
 | Many writes, or several threads that write | **KalkiDB**: 4.6 to 6.7 times as fast from C, 1.4 to 2.4 times from Python and Node.js. One thread that waits for the disk on each write: SQLite is 1.3 times as fast |
 | Documents of varying shape, or code that uses a MongoDB driver | **KalkiDB** |

@@ -2,7 +2,7 @@
 import icon from "../../../docs/brand/icon.svg?url";
 import logoDark from "../../../docs/brand/logo-dark.svg?url";
 import { allPages, href } from "../guide/pages";
-import { nav, published, repository, summary } from "../site";
+import { nav, published, repository, tagline } from "../site";
 
 // The most important pages of the guide. Their titles come from the guide itself, and a page that is gone stops the build.
 const map = [
@@ -36,7 +36,7 @@ const plain = Astro.url.pathname.replace(/\/$/, "") === "/404";
           <img class="logo" src={logoDark} alt="KalkiDB home" width="1192" height="512" loading="lazy" />
         )}
       </a>
-      <p>{summary}</p>
+      <p>{tagline}</p>
     </div>
 
     <nav aria-label="Site map">

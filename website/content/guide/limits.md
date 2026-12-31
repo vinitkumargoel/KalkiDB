@@ -8,7 +8,7 @@ This page is what to know before you rely on KalkiDB. Of the 561 features that a
 
 ## Know this before you rely on it
 
-- **It is in beta.** Nobody has run it in production yet. Sharding and file storage are the newest parts.
+- **It is new.** Nobody has run it in production yet. Sharding and file storage are the newest parts.
 - **Indexes must fit in memory.** Past three quarters of it, new documents are refused.
 - **Some big queries must fit in memory too.** Sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Other stages may hold 512 MB.
 - **After a crash, a start reads and checks all data.** That takes under a second for a gigabyte in the cache, and about 10 seconds for each on a hard disk. After a normal stop it takes milliseconds.

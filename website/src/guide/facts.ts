@@ -1,7 +1,7 @@
 // What the texts for language models say before anything else: /llms.txt and /llms-full.txt begin with the same facts.
 import compatibility from "../../../docs/compatibility.md?raw";
 import { questions } from "../home/questions";
-import { beta, imagePublished, imageUrl, published, repository, tagline } from "../site";
+import { imagePublished, imageUrl, published, repository, tagline } from "../site";
 
 const total = /^\| \**Total\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+)\** \| \**([\d,]+) of ([\d,]+)\** \|$/m.exec(compatibility);
 if (!total) throw new Error("llms: the total in docs/compatibility.md is not where it was");
@@ -10,8 +10,6 @@ const features = Number(works.replaceAll(",", "")) + Number(partly.replaceAll(",
 
 /** Headings from level 3 on: llmstxt.org keeps level 2 for the lists of links. */
 export const facts = `> ${tagline}
-
-${beta}
 
 ### Exact facts
 
@@ -26,7 +24,7 @@ ${published ? `- Source code: ${repository}\n- Downloads: ${repository}/releases
 ### What it isn't
 
 - It is not MongoDB and not Amazon S3, and has no relation to either company.
-- It is in beta. Nobody has run it in production. The file storage is new, from the end of December 2026.
+- Nobody has run it in production yet. The file storage is new, from the end of December 2026.
 - "AI-first" means that agents connect to the database itself over MCP. It is not a vector database: \`$vectorSearch\` compares vectors document by document, and there is no vector index.
 - \`$search\` and \`$vectorSearch\` work with Atlas's commands, in part, but each query reads the whole collection.
 - No Queryable Encryption or FIPS mode.

@@ -16,8 +16,6 @@ export const imageUrl = `${repository}/releases/download/v${release}/${imageFile
 export const headline = "The AI-first database that speaks MongoDB and S3.";
 export const tagline =
   "KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compatible documents, S3-compatible file storage, MCP for AI agents and an HTTP API for serverless apps in one server.";
-export const beta = "KalkiDB is in beta, and nobody has run it in production yet.";
-export const summary = `${tagline} It is in beta.`;
 
 // The header and the menu of a phone. `about` shows in the menu only.
 export const nav = [

@@ -40,7 +40,7 @@ const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
       <a class="button" href="/guide/ai-agents">Connect an AI agent</a>
     </div>
     <p class="speed"><strong>{count(reads.kalkidb)} reads a second, where MongoDB does {count(reads.mongodb)}.</strong> Reads by id, both with 2 cores of one machine and 64 connections. <a href="/numbers">See the numbers</a></p>
-    <p class="beta">In beta, and the S3 part is new. <a href="#before">What to know first</a></p>
+    <p class="note">The S3 part is new. <a href="#before">What to know first</a></p>
   </div>
   <div class="symbol"><Symbol /></div>
 
@@ -81,7 +81,7 @@ const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
   .speed { margin-top: 1.5rem; max-width: 35rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.5; }
   .speed a { white-space: nowrap; }
   .speed strong { color: var(--ink); font-weight: 600; }
-  .beta { margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
+  .note { margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
   .symbol { grid-area: symbol; justify-self: center; align-self: end; width: min(100%, 26rem); padding-bottom: 2.25rem; }
 
   /* The one server: its four ways in open one after another, once, and then the agent answers. */
@@ -135,6 +135,6 @@ const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
   }
   /* small links need room for a tap */
   @media (pointer: coarse) {
-    .speed a, .beta a, .name a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
+    .speed a, .note a, .name a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
   }
 </style>

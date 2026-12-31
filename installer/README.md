@@ -2,7 +2,7 @@
 
 A small, fast database that speaks MongoDB's protocol: your MongoDB drivers, `mongosh` and `mongodump` work with it.
 
-> **Beta.** Nobody has run it in production yet, so use data you have a copy of. [Its limits](docs/limits.md)
+> **Before you start:** nobody has run it in production yet, so use data you have a copy of. [Its limits](docs/limits.md)
 
 ## Try it
 

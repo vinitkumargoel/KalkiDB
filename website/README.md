@@ -48,7 +48,7 @@ A page is a stack of full-width bands, as the database in the logo is a stack of
 | `Code` | code with its file's name, a copy button and marked lines. Always on steel |
 | `Tabs` | a few views of one thing, with the arrow keys. `frame="code"` around `<Code bare>` |
 | `Mark` | works, partly or not there, with a sign and a word |
-| `Closing` | the last band, with what to do now and the word on the beta |
+| `Closing` | the last band, with what to do now |
 
 - Colours are names of `tokens.css`. A `data-tone` changes what the names stand for, so a part looks right on every ground without rules of its own. Only pictures have to choose: on steel, take the one for the dark theme.
 - `.button` and `.button.main`, `.more-link`, `.lead`, `.muted`, `.sr` and `.wrap` are in `base.css`.

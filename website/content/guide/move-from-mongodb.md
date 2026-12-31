@@ -9,7 +9,7 @@ Try KalkiDB beside MongoDB first, on a copy of your data. Nothing in steps 1 to 
 **Stay with MongoDB for now** if your application needs Queryable Encryption or FIPS mode, because they aren't there, or fast Atlas Search or `$vectorSearch` over large collections, because [each query reads the whole collection](search.md#search-with-atlass-commands). For anything else, [look up the feature](/mongodb-compatibility#features).
 
 > [!NOTE]
-> KalkiDB is in beta, and nobody has run it in production. Keep MongoDB, or a copy of the data, until you are sure.
+> Nobody has run KalkiDB in production yet. Keep MongoDB, or a copy of the data, until you are sure.
 
 ## 1. Start KalkiDB on another port
 

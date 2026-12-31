@@ -6,7 +6,7 @@ import { published } from "../site";
 export const questions: { question: string; answer: string; page?: string; link?: string }[] = [
   {
     question: "What is KalkiDB?",
-    answer: "KalkiDB is an AI-first database that is MongoDB-compatible and S3-compatible, with MCP and HTTP built in, in one server written in Rust. It speaks the protocols of MongoDB 9.0 and Amazon's S3, so drivers and libraries made for those talk to it. It is in beta.",
+    answer: "KalkiDB is an AI-first database that is MongoDB-compatible and S3-compatible, with MCP and HTTP built in, in one server written in Rust. It speaks the protocols of MongoDB 9.0 and Amazon's S3, so drivers and libraries made for those talk to it.",
     page: "introduction",
     link: "What KalkiDB is",
   },
@@ -48,7 +48,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Can I use KalkiDB in production?",
-    answer: "Not yet: it is in beta, and nobody has run it in production. A single server is ready for a trial beside MongoDB, on data that you have a copy of.",
+    answer: "Not yet: nobody has run it in production. A single server is ready for a trial beside MongoDB, on data that you have a copy of.",
     page: "limits",
     link: "Limits and differences",
   },

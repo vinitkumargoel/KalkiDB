@@ -1,13 +1,13 @@
 ---
 // The honest part: each limit, what it means for you and what to do about it. From docs/limits.md and docs/files.md.
-// The opening's note about the beta leads to #before.
+// The opening's note leads to #before.
 import GuideLink from "./GuideLink.astro";
 ---
 
 <section class="wrap" aria-labelledby="before">
   <header>
     <h2 id="before">What to know before you rely on it</h2>
-    <p class="lead">KalkiDB is in beta, and nobody has run it in production. A single server passes all our tests that kill it, cut its power, fill its disk and attack it, but tests are not a year of your traffic.</p>
+    <p class="lead">Nobody has run KalkiDB in production yet. A single server passes all our tests that kill it, cut its power, fill its disk and attack it, but tests are not a year of your traffic.</p>
     <p><strong>So run it beside what you use now,</strong> and let <code>--backupTo</code> save every change to another place.</p>
     <p class="all"><GuideLink page="limits">All limits and differences from MongoDB</GuideLink></p>
   </header>

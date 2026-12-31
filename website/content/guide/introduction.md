@@ -7,7 +7,7 @@ description: "What KalkiDB is: one server for AI agents over MCP, MongoDB-compat
 KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compatible documents, S3-compatible file storage, MCP for AI agents and an HTTP API for serverless apps in one server.
 
 > [!WARNING]
-> KalkiDB is in beta, and nobody has run it in production yet. Try it with data you have a copy of, and keep a [backup](backups.md).
+> Nobody has run KalkiDB in production yet. Try it with data you have a copy of, and keep a [backup](backups.md).
 
 ## What you get in one server
 

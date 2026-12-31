@@ -1,7 +1,7 @@
 ---
 // The last band of every page beside the guide: what to do now. The page has no other red ground.
 import Band from "./Band.astro";
-import { beta, start } from "../site";
+import { start } from "../site";
 interface Props {
   title?: string;
   text?: string;
@@ -16,7 +16,7 @@ const { title = "Try it beside what you use now", text = "One server for documen
   <section class="wrap" aria-labelledby="closing">
     <h2 id="closing">{title}</h2>
     <div>
-      <p>{text} {beta}</p>
+      <p>{text}</p>
       <p class="buttons"><a class="button main" href={main.href}>{main.label}</a><a class="button" href={other.href}>{other.label}</a></p>
     </div>
   </section>
