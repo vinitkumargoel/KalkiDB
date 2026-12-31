@@ -2,12 +2,13 @@
 //!
 //! It has a thread of its own, since the other end can be slow, and nothing else should wait for that. An hour lies between two looks at all
 //! rules, as with the rules that delete. A tier that doesn't answer is left alone for a while, and its files stay where they are.
-use super::super::list::{Start, card as light, range};
+use super::super::list::Start;
 use super::super::rules::{self, Rule};
 use super::super::tend::Times;
-use super::super::{Card, Far, Files, OBJECTS};
+use super::super::{Card, Far, Files};
 use super::cloud::{Cloud, Reader, part_of};
 use super::{left, settings, told};
+use crate::backups::restore::RESTORED;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::{Md5, hex};
@@ -31,8 +32,6 @@ const BATCH: usize = 1000;
 const ENDS: u64 = 64 << 10;
 /// Parts that are larger go one at a time: each is in memory as a whole.
 const LARGE: u64 = 32 << 20;
-/// In this file a restore says that it made this directory (backups/restore.rs).
-pub const RESTORED: &str = "restored";
 
 /// Why the last thing with a tier went wrong, and since when that is so.
 static TROUBLE: LazyLock<Mutex<HashMap<String, (i64, String)>>> = LazyLock::new(Mutex::default);
@@ -191,19 +190,7 @@ impl Mover {
     fn files(&self, files: &mut Files, bucket: &str, prefix: &str, all: &[Rule], moved: &Mutex<(u64, u64)>) -> Res<()> {
         let mut from = Start::At(prefix.into());
         loop {
-            let r = files.ask(|o| {
-                o.str("find", OBJECTS);
-                o.doc("filter", &doc(|o| {
-                    o.str("b", bucket);
-                    o.doc("k", &range(prefix, &from));
-                }));
-                o.doc("sort", &doc(|o| ["b", "k"].iter().for_each(|k| o.i32(k, 1))));
-                o.doc("projection", &doc(|o| ["h", "m", "s", "cs", "c"].iter().for_each(|k| o.i32(k, 0))));
-                o.i32("limit", BATCH as i32);
-                o.i32("batchSize", BATCH as i32);
-                o.bool("singleBatch", true);
-            })?;
-            let cards = get(opt_doc(&r, "cursor"), b"firstBatch").iter().flat_map(|b| b.items()).map(|d| light(d.v)).collect::<Res<Vec<_>>>()?;
+            let cards = files.cards_with_tags(bucket, prefix, &from, BATCH)?;
             let (n, now) = (cards.len(), now_ms());
             from = cards.last().map_or(Start::End, |c| Start::After(c.key.clone()));
             let due = cards.into_iter().filter_map(|card| Some(Due { to: rules::place_of(all, &card, now)?.into(), card, old: false })).collect();

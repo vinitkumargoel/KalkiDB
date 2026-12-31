@@ -1,11 +1,15 @@
 """Whether old files go to cheaper storage by the rules of their buckets, can be had from there as before, and are never lost on the way.
 Run: python3 tests/files/tiers.py [name of a cloud or a test ...]. Needs a debug build: a day of a rule lasts two seconds then.
 clouds.py says where the files go. MINIO and AZURITE name those programs, if they are not in the PATH."""
-import concurrent.futures, hashlib, os, sys, time
+import concurrent.futures, os, shutil, sys, tempfile, time
 import pymongo
 from clouds import HERE, LOCAL, Google, Kalki
 from lab import code_of, refused, until
-from server import Server
+from server import MEMBERS, Server
+
+KEY = os.path.join(tempfile.mkdtemp(prefix="kalkidb-key-"), "key")
+with open(os.open(KEY, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+    f.write(MEMBERS)
 
 HURRY = {"KALKIDB_FILES_HURRY": "1"}
 KB, MB = 1 << 10, 1 << 20
@@ -267,8 +271,93 @@ def cut():
         cloud.end()
 
 
+def restored():
+    """A server from a backup reads what was moved, and takes nothing from the one that the backup is of. That one keeps what its backups need."""
+    cloud, base = Kalki(), tempfile.mkdtemp(prefix="kalkidb-backup-")
+    with Server(*LOCAL, "--backupTo", base + "/all", env=HURRY) as s:
+        tier(s, cloud)
+        s.s3.create_bucket(Bucket="b-1")
+        all = {k: os.urandom(150 * KB) for k in "abc"}
+        for k, v in all.items():
+            s.s3.put_object(Bucket="b-1", Key=k, Body=v)
+        give(s, "b-1", rule())
+        moved(s, "b-1", *all)
+        s.db.admin.command("createBackup", backupDir=base + "/one")
+        s.s3.delete_object(Bucket="b-1", Key="a")
+        s.s3.put_object(Bucket="b-1", Key="b", Body=b"new")
+        time.sleep(18)
+        assert len(cloud.names()) == 3, "a backup may still need what was deleted"
+        with Server(*LOCAL, dir=base + "/one", env=HURRY) as z:
+            for k, v in all.items():
+                assert content(z, "b-1", k) == v
+            until(lambda: z.db.admin.command("manageFileTiers", "list")["held"], 30, "it is held")
+            z.s3.delete_object(Bucket="b-1", Key="c")
+            z.s3.put_object(Bucket="b-1", Key="d", Body=all["a"])
+            time.sleep(18)
+            assert len(cloud.names()) == 3 and classes(z, "b-1")["d"] == "STANDARD" and content(s, "b-1", "c") == all["c"]
+            z.db.admin.command("manageFileTiers", "takeOver")
+            assert not z.db.admin.command("manageFileTiers", "list")["held"]
+            moved(z, "b-1", "a", "b", "d")
+            until(lambda: len(cloud.names()) == 3, 40, "the one that nobody needs is gone")   # a, b and d
+    cloud.end()
+    shutil.rmtree(base)
+    return "backups and restores keep what was moved"
+
+
+def members():
+    """All members of a replica set serve what was moved, and another one goes on when the primary is gone."""
+    cloud, all = Kalki(), []
+    try:
+        all = [Server(*LOCAL, "--replSet", "rs", "--keyFile", KEY, env=HURRY) for _ in range(3)]
+        bare = lambda m: pymongo.MongoClient("127.0.0.1", m.port, directConnection=True)
+        bare(all[0]).admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": i, "host": f"127.0.0.1:{m.port}"} for i, m in enumerate(all)], "settings": {"electionTimeoutMillis": 2000, "heartbeatIntervalMillis": 300}})
+        good = lambda f: lambda: tried(f)
+        until(good(lambda: bare(all[0]).admin.command("createUser", "root", pwd="root", roles=["root"])), 40, "a user")
+        primary = lambda: next((m for m in all if m.process.poll() is None and bare(m).admin.command("hello")["isWritablePrimary"]), None)
+        until(primary, 40, "a primary")
+        p = primary()
+        tier(p, cloud)
+        id, secret = p.new_key()
+        for m in all:
+            m.made = (id, secret)
+        until(good(lambda: p.s3.create_bucket(Bucket="b-1")), 40, "a bucket")
+        data = {f"k{n}": os.urandom(140 * KB + n) for n in range(6)}
+        for k, v in data.items():
+            p.s3.put_object(Bucket="b-1", Key=k, Body=v)
+        give(p, "b-1", rule())
+        moved(p, "b-1", *data)
+        for m in all:
+            until(lambda: all_far(m.db.kalkidb_files, "b-1", data), 20, "all members know it")
+            assert all_same(m, data)
+        p.stop(kill=True)
+        all.remove(p)
+        until(good(lambda: primary() is not None), 40, "another primary")
+        q = primary()
+        q.own = None
+        until(good(lambda: q.s3.put_object(Bucket="b-1", Key="late", Body=data["k0"])), 40, "it takes files")
+        moved(q, "b-1", "late")
+        q.s3.delete_object(Bucket="b-1", Key="k1")
+        until(lambda: len(cloud.names()) == 6, 60, "it deletes there, too")
+        assert all_same(q, {k: v for k, v in data.items() if k != "k1"})
+        return "members of a set share what was moved"
+    finally:
+        [m.stop(kill=True) or shutil.rmtree(m.dir) for m in all]
+        cloud.end()
+
+
+def all_same(m, data):
+    return all(content(m, "b-1", k) == v for k, v in data.items())
+
+
+def tried(f):
+    try:
+        return f()
+    except Exception:
+        return None
+
+
 def main():
-    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut]}
+    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, members]}
     chosen = sys.argv[1:] or list(tests)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         all = {n: pool.submit(tests[n]) for n in chosen}

@@ -1,6 +1,7 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. The files themselves are doors/files.
 mod asked;
+mod batch;
 mod buckets;
 mod chunked;
 mod conditions;
@@ -48,7 +49,7 @@ use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Ru
 use crate::replication::files;
 use crate::types::bson::random_bytes;
 use host::Place;
-use keys::Level;
+pub use keys::Level;
 pub use keys::command;
 use no::{No, busy, denied, invalid, no, not_here};
 use sign::{Payload, Signed};
@@ -272,6 +273,9 @@ impl Door {
         let own = asked::unfolded(r, &q)?;
         let r = own.as_ref().unwrap_or(r);
         let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
+        if batch::is_one(&c) {
+            return batch::answer(&mut c, &peer);
+        }
         let (work, level, asks) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {

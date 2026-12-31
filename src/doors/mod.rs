@@ -26,5 +26,6 @@ pub const COMMANDS: &[Command] = &[
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileTiers", files::tiers::command, Need::Signed).pooled().with(ADMIN),
+    row("manageFileJobs", files::jobs::command, Need::Signed).pooled().with(ADMIN),
     row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN),
 ];

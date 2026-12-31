@@ -285,6 +285,7 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     }
     files::tend(srv);
     files::tiers::start(srv);
+    files::jobs::start(srv);
     files::events::start(srv, o.events_to.take().unwrap_or_default());
     crate::doors::watch_alerts(srv);
     // (a server in a sharded cluster has none unless it is asked for)
