@@ -147,6 +147,8 @@ fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
     let write = |w: Work, a: Asks| (w, Level::Write, Some(a));
     let manage = |w: Work, a: Asks| (w, Level::Manage, Some(a));
     Ok(match c.r.method {
+        // (an address that begins with two slashes must not pass for the list of buckets: a program would save that as the file)
+        _ if c.bucket.is_empty() && !c.key.is_empty() => return Err(no("400 Bad Request", "InvalidBucketName", "The address names no bucket. Does it begin with two slashes?")),
         Get if c.bucket.is_empty() => read(buckets::all),
         Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),

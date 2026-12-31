@@ -386,6 +386,10 @@ impl Files {
     /// In a replica set this may be done as soon as `write` has said that all went well: a majority has the change then, so no member
     /// that becomes primary can go back to a card that names them. After an error nobody knows that, and they have to stay.
     pub fn drop_blobs(&self, ids: &[Id]) {
+        // where changes are backed up, a member that was away still has to fetch what they name: the sweep takes these later
+        if self.blobs().is_heir() && self.srv.repl.as_ref().is_some_and(|r| r.several()) {
+            return;
+        }
         self.blobs().remove(ids);
         others::dropped(&self.srv, ids);
     }

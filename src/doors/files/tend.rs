@@ -232,8 +232,13 @@ impl Tending {
     fn may_sweep(&self, files: &mut Files) -> Res<Option<(bool, u32)>> {
         let now = now_ms() / 1000;
         let before = |second: i64| (second - self.times.margin.as_secs() as i64).clamp(0, u32::MAX as i64) as u32;
-        if self.srv.repl.is_none() {
-            return Ok(Some((true, before(now))));
+        // A server that is alone writes every card itself, and none for what was stored before it started and has none. So what was deleted
+        // shortly before a restart does not hold its room for another hour or two
+        if self.srv.repl.as_ref().is_none_or(|r| !r.several()) {
+            let started = (now - self.start.elapsed().as_secs() as i64 - 2).clamp(0, u32::MAX as i64) as u32;
+            if self.srv.repl.as_ref().is_none_or(|r| r.primary()) {
+                return Ok(Some((true, before(now).max(started))));
+            }
         }
         let ask = doc(|o| {
             o.i32("replSetGetStatus", 1);

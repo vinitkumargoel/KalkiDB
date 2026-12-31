@@ -169,7 +169,11 @@ fn fits(k: &Kind, e: &El) -> bool {
 pub fn statement(cmd: &str, s: &[u8]) -> Res<()> {
     let update = cmd == "update";
     let at = |k: &[u8]| format!("{cmd}.{cmd}s.{}", String::from_utf8_lossy(k));
-    for e in iter(s) {
+    for (i, e) in iter(s).enumerate() {
+        // (unknown ones are refused elsewhere, so there are never many before the first one that is said twice)
+        if i < 16 && iter(s).take(i).any(|x| x.key == e.key) {
+            return err(IDL_DUPLICATE_FIELD, format!("BSON field '{}' is a duplicate field", at(e.key)));
+        }
         let k = match e.key {
             b"q" if e.t == DOC => continue,
             b"q" => Kind::Must(DOC),
@@ -448,6 +452,8 @@ mod tests {
         };
         assert!(once("find", &doc(&["find", "filter", "limit", "skip", "sort", "lsid", "$db"])).is_ok());
         assert!(once("ping", &doc(&["ping", "ping", "$db"])).is_ok()); // as in MongoDB
+        let e = statement("delete", &doc(&["multi", "multi"])).unwrap_err();
+        assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'delete.deletes.multi' is a duplicate field"));
         let e = once("find", &doc(&["find", "filter", "limit", "filter", "$db"])).unwrap_err();
         assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'find.filter' is a duplicate field"));
     }

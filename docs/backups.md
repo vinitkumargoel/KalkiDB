@@ -94,6 +94,8 @@ kalkidb --dbpath /data --replSet rs0 --backupTo /mnt/backup/shop --backupKey bac
 
 Then add the other members, empty, with `rs.add()`. If the newest full backup is damaged, an older one is used with more changes on top, and the command says so.
 If the content of stored [files](files.md) is damaged or missing in the backup, `restore` names them and stops. With `--evenDamaged` it restores all else; those files are still listed, but can't be read until they are stored again.
+
+Files that were still on their way to the backup when the server was lost are another case: the newest data is restored, those files are named, and `restore` ends with exit status 3. It also says which `--before` gives the last moment at which data and files are both whole.
 Rules that delete old files go on after a restore, from a minute after the start, and count from the day a file was stored: files that are overdue by then go. If you need them, take the rules of their buckets away within that minute.
 
 ### A sharded cluster

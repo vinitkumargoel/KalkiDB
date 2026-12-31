@@ -23,7 +23,7 @@ pub fn is_name(b: &str) -> bool {
 /// Access lists open nothing. Whoever wants that should not believe that it is so.
 pub fn stays_private(c: &Call) -> Result<(), No> {
     let others = c.r.headers.iter().any(|(k, _)| k.starts_with("x-amz-grant-"));
-    if others || !matches!(c.r.header("x-amz-acl"), None | Some("private" | "bucket-owner-full-control" | "bucket-owner-read")) {
+    if others || !matches!(c.r.header("x-amz-acl"), None | Some("" | "private" | "bucket-owner-full-control" | "bucket-owner-read")) {
         return Err(not_here("access lists for others than the keys. A bucket policy can let everyone read"));
     }
     Ok(())
@@ -154,7 +154,7 @@ fn acl(c: &mut Call) -> Result<Answer, No> {
     let body = rest(c)?;
     let own = OWNER.split(['<', '>']).nth(4);
     let of_owner = elements(&body, "Grantee").iter().all(|g| elements(g, "ID").first().map(|i| i.trim()) == own && elements(g, "EmailAddress").is_empty() && elements(g, "URI").is_empty());
-    if c.r.header("x-amz-acl").is_none() && (elements(&body, "Permission")[..] != ["FULL_CONTROL"] || !of_owner) {
+    if c.r.header("x-amz-acl").is_none_or(str::is_empty) && (elements(&body, "Permission")[..] != ["FULL_CONTROL"] || !of_owner) {
         return Err(not_here("access lists for others than the keys. A bucket policy can let everyone read"));
     }
     Ok(plain("200 OK", String::new()))

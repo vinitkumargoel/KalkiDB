@@ -79,11 +79,12 @@ impl<'a> Fetcher<'a> {
         Ok(Fetcher { archive, stage, listed, there, bad: vec![] })
     }
     /// Fetches what the cards of the data need. `until`: the moment it is of, in milliseconds. `late`: content of the newest files may not
-    /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it.
-    pub(super) fn run(mut self, db: &Db, until: i64, even: bool, late: bool) -> Res<Vec<String>> {
+    /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it, and whether files were
+    /// restored without content for that reason.
+    pub(super) fn run(mut self, db: &Db, until: i64, even: bool, late: bool) -> Res<(Vec<String>, bool)> {
         let mut needed = needed(db)?;
         if needed.is_empty() {
-            return Ok(vec![]);
+            return Ok((vec![], false));
         }
         let newest = self.listed.keys().max().copied().unwrap_or(0);
         for id in self.listed.keys().filter(|id| !self.there.contains_key(id)) {
@@ -107,12 +108,12 @@ impl<'a> Fetcher<'a> {
                 hurt = check(self.stage, &needed)?;
             }
         }
-        let late = late && self.bad.is_empty() && is_absent(self.stage, &hurt)?;
+        let late = late && self.bad.is_empty() && is_absent(self.stage, &hurt, &needed)?;
         let mut notes: Vec<String> = verdict(db, &hurt, &self.bad, even, late)?.into_iter().collect();
         if hurt.is_empty() && !self.bad.is_empty() {
             notes.push(format!("WARNING: the backup is damaged, but no file that was restored needs what is lost: {}", self.bad.join("; ")));
         }
-        Ok(notes)
+        Ok((notes, late && !hurt.is_empty()))
     }
     /// Fetches these volumes. False: there is no room for them, which is only an error if they `must` be had.
     fn fetch(&mut self, ids: Vec<u64>, must: bool) -> Res<bool> {
@@ -261,13 +262,13 @@ fn check(data: &Path, needed: &[(Id, u64)]) -> Res<HashSet<Id>> {
     })?;
     Ok(hurt.into_inner().unwrap())
 }
-/// Are these not here at all? Else some are damaged.
-fn is_absent(data: &Path, hurt: &HashSet<Id>) -> Res<bool> {
+/// Are these not here, or only the beginning of them, as of what was on its way? Else some are damaged.
+fn is_absent(data: &Path, hurt: &HashSet<Id>, needed: &[(Id, u64)]) -> Res<bool> {
     if hurt.is_empty() {
         return Ok(true);
     }
     let blobs = Blobs::open(data)?;
-    Ok(hurt.iter().all(|id| blobs.len(id).is_none()))
+    Ok(needed.iter().filter(|n| hurt.contains(&n.0)).all(|(id, len)| blobs.len(id).is_none_or(|have| have < *len)))
 }
 /// Says which files are hurt, as an error or, if the restore is to go on `even` so, as a note. `late`: they had not been saved yet.
 /// None: all is well.

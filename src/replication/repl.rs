@@ -135,6 +135,11 @@ impl Repl {
         let c = st.kept.config.as_ref()?;
         Some(Standing { id: c.id.map_or(vec![], |i| i.to_vec()), name: c.name.clone(), role: st.role })
     }
+    /// The address under which the set knows this member.
+    pub fn own_address(&self) -> Option<String> {
+        let st = self.lock();
+        Some(st.kept.config.as_ref()?.members[st.me?].host.clone())
+    }
     pub(super) fn lock(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap()
     }
