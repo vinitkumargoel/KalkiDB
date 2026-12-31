@@ -14,7 +14,7 @@ use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
-use crate::commands::{history, params, recent, status};
+use crate::commands::{history, kept, params, recent, status};
 use crate::doors::http::apps;
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
@@ -187,7 +187,9 @@ impl Ask<'_> {
             "/api/past" => self.own("serverStatus", recent::past),
             // what others ran shows the values they looked for, as the list of running operations does
             "/api/slow" => self.own("inprog", recent::slow),
-            "/api/limit" => self.own("setParameter", recent::set_limit),
+            "/api/limit" => self.setting(kept::set_slow),
+            "/api/settings" => self.own("getParameter", kept::list),
+            "/api/setting" => self.setting(kept::change),
             "/api/agents" => self.noted("agent", &["list", "writes", "write", "log"], |sess, by, o| agents::manage(self.srv, sess, by, self.body, o)),
             "/api/keys" => {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);
@@ -212,6 +214,20 @@ impl Ask<'_> {
         let mut s = run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref());
         s.person = true;
         s
+    }
+    /// Changes a setting of the server's, and notes that in the change log.
+    fn setting(&self, f: fn(&mut Cx, &mut Vec<u8>) -> Res<()>) -> Answer {
+        let a = self.own("setParameter", f);
+        if get(&a.body, b"ok").is_some_and(|x| x.truthy()) {
+            match opt_str(self.body, "reset") {
+                Some(name) => self.note("setting: reset", "", name),
+                None => {
+                    let set = iter(opt_doc(self.body, "set")).next().map(|e| String::from_utf8_lossy(e.key).into_owned());
+                    self.note("setParameter", "admin", set.as_deref().unwrap_or("slowms"));
+                }
+            }
+        }
+        a
     }
     /// Puts into the change log something that a person did here and that is no command.
     fn note(&self, did: &str, on: &str, what: &str) {

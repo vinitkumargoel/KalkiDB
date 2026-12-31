@@ -143,6 +143,17 @@ impl Param {
         was
     }
 }
+/// A parameter's value.
+pub fn current(name: &str) -> Option<V<'static>> {
+    find(name).map(Param::get)
+}
+/// Changes one that can be changed while the server runs.
+pub fn change(name: &str, e: &El) -> Res<()> {
+    let Some(p) = find(name).filter(|p| p.has('r')) else { return err(INVALID_OPTIONS, format!("{name} can't be changed while the server runs")) };
+    p.put(p.take(e)?);
+    unheard(p);
+    Ok(())
+}
 /// The value of a parameter that is a number.
 pub fn int(name: &str) -> i64 {
     find(name).and_then(|p| p.get().el().as_i64()).unwrap_or(0)

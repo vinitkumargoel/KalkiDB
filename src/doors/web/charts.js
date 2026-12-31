@@ -31,9 +31,18 @@ const CHARTS = {
   slow: { title: "When they ran, and how long they took", names: ["Reads", "Writes"], dots: () => D.each || [] },
   ...CHARTS_OF_FILES,
 };
-/** The server keeps an hour in steps of 5 seconds, and a day in steps of a minute. Name, seconds, seconds of a step, and the name on a phone. */
-const RANGES = { live: ["Live", 120, 1], hour15: ["15 min", 900, 5, "15m"], hour: ["1 hour", 3600, 5, "1h"], day6: ["6 hours", 21600, 60, "6h"], day: ["24 hours", 86400, 60, "24h"] };
+/** The points of the past, each with its moment: the server says how many seconds old it is, as it did not run all the time. */
+const pastOf = r => { const ago = new DataView(r.ago.bytes.buffer, 5), now = Date.now(); return points(r.v).map((v, i) => ({ t: now - ago.getFloat32(4 * i, true) * 1000, v })) };
+/** Which of what the server keeps to ask for. */
+const tierOf = range => /^day/.test(range) ? { day: true } : FAR.test(range) ? { month: true } : {};
+const FAR = /^(week|month)$/;
+/** The server keeps an hour in steps of 5 seconds, a day in steps of a minute and a month in steps of 15 minutes. Name, seconds, seconds of a step, and the name on a phone. */
+const RANGES = { live: ["Live", 120, 1], hour15: ["15 min", 900, 5, "15m"], hour: ["1 hour", 3600, 5, "1h"], day6: ["6 hours", 21600, 60, "6h"], day: ["24 hours", 86400, 60, "24h"], week: ["7 days", 604800, 900, "7d"], month: ["30 days", 2592000, 900, "30d"] };
 const clock = (t, range) => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", ...range === "live" ? { second: "2-digit" } : {}, hourCycle: "h23" });
+/** A moment of a chart, with its day when it is more than one ago. */
+const chartTime = (t, range) => `${Date.now() - t > 86400000 ? `${new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}, ` : ""}${clock(t, range)}`;
+/** A moment on the axis of time. */
+const axisTime = (t, times) => times.days ? new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : clock(t, times.fine ? "live" : "");
 const helpOf = c => typeof c.help === "function" ? c.help() : c.help || "";
 const colorOf = (c, i) => c.colors?.[i] ?? i;
 const seriesOf = (c, range) => c.data ? c.data() : range === "live" ? D.live : D.past[range] || [];
@@ -41,7 +50,11 @@ const seriesOf = (c, range) => c.data ? c.data() : range === "live" ? D.live : D
 function frameOf(c) {
   // a live point is the mean of the 5 seconds before it, as those of the past are: one for each 5 seconds, and the newest, say it all
   const range = c.data ? "live" : S.range, zoom = !c.data && where() === "metrics" && S.zoom;
-  if (zoom) { const [from, to] = zoom, near = D.past.hour || [], fine = near[0]?.t <= from + 5000, all = (fine ? near : D.past.day) || []; return { start: from, end: to, step: fine ? 5 : 60, seconds: to - from < 600000, seen: all.filter(p => p.t >= from && p.t <= to), zoom: true } }
+  if (zoom) {
+    // the finest that reaches back far enough
+    const [from, to] = zoom, kept = [[D.past.hour, 5], [D.past.day, 60], [D.past.month, 900]].filter(([a]) => a?.length), [all, step] = kept.find(([a]) => a[0].t <= from + 5000) || kept.at(-1) || [[], 60];
+    return { start: from, end: to, step, seconds: to - from < 600000, seen: all.filter(p => p.t >= from && p.t <= to), zoom: true };
+  }
   const d = seriesOf(c, range), [, secs, step] = RANGES[range], end = d.at(-1)?.t || Date.now(), start = end - secs * 1000, slot = p => Math.floor(p.t / 5000);
   return { start, end, step, seconds: range === "live", seen: d.filter((p, i) => p.t >= start && (d !== D.live || i === d.length - 1 || slot(d[i + 1]) !== slot(p))), live: range === "live" };
 }
@@ -73,9 +86,9 @@ function steps(top) {
 }
 /** Round moments for the axis of time, as many as have room. */
 function moments(start, end, room) {
-  const step = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 43200].find(s => (end - start) / 1000 / s <= Math.max(2, room)) * 1000 || 864e5, zone = new Date(end).getTimezoneOffset() * 60000, o = [];
+  const long = end - start > 2 * 864e5, step = (long ? [86400, 172800, 432000, 864000] : [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 43200]).find(s => (end - start) / 1000 / s <= Math.max(2, room)) * 1000 || 864e5, zone = new Date(end).getTimezoneOffset() * 60000, o = [];
   for (let t = Math.ceil((start - zone) / step) * step + zone; t <= end; t += step) o.push(t);
-  return { all: o, fine: step < 60000 };
+  return { all: o, fine: step < 60000, days: long };
 }
 /** The lines of a chart that are shown: all, or the one that was chosen in its legend. */
 const shownOf = (c, k) => { const one = S.solo?.[k]; return c.lines.map((_, i) => i).filter(i => one == null || i === one) };
@@ -93,7 +106,7 @@ function chart(box) {
   const label = v => c.bytes ? (v >= 1000 && v < 1e6 ? +(v / 1000).toFixed(1) + " KB" : size(v)).replace(/\.0 /, " ") + (c.unit || "") : c.unit ? +v.toFixed(4) + c.unit : c.most ? num(v, digits) + "%" : max >= 10000 ? v && v < 1e6 ? +(v / 1000).toFixed(1) + "K" : short(v) : num(v, digits);
   let o = Array.from({ length: lines + 1 }, (_, i) => max * i / lines).map((v, i) => `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${i ? "grid" : "edge"})"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${label(max === high ? v : Math.round(v))}</text>`).join("");
   const times = moments(start, end, (R - L) / (seconds ? 100 : 76));
-  o += times.all.filter(t => x(t) > L + 16 && x(t) < R - 16).map(t => `<text x="${x(t).toFixed(1)}" y="${H - 5}" text-anchor="middle">${clock(t, times.fine ? "live" : "")}</text>`).join("");
+  o += times.all.filter(t => x(t) > L + 16 && x(t) < R - 16).map(t => `<text x="${x(t).toFixed(1)}" y="${H - 5}" text-anchor="middle">${axisTime(t, times)}</text>`).join("");
   /** The parts of a line: what is missing stays a gap, but the past comes in steps of 5 seconds. */
   const parts = (all, of, most) => { const o = []; let was = null; for (const p of all) { const v = of(p); if (v === null) { was = null; continue } if (!was || p.t - was > most) o.push([]); o.at(-1).push([x(p.t).toFixed(1), y(Math.min(v, max)).toFixed(1), p]); was = p.t } return o };
   const gap = live ? 15000 : 4000 * step * bin, path = all => all.map(s => "M" + s.map(q => q[0] + " " + q[1]).join("L") + (s.length < 2 ? `L${s[0][0]} ${s[0][1]}` : "")).join(""), id = box.wash ??= ++washes;
@@ -109,7 +122,7 @@ function chart(box) {
     o += `<path d="${path(all)}" fill="none" stroke="${color}" stroke-width="${stack ? 1.5 : 2}" stroke-linejoin="round" stroke-linecap="round"/>`;
   }
   // what was before the server started, or before it kept anything
-  if (seen.length && x(seen[0].t) > L + 170) o += `<text x="${((L + x(seen[0].t)) / 2).toFixed(1)}" y="${(T + B) / 2}" text-anchor="middle">Nothing before ${clock(seen[0].t, seconds ? "live" : "")}</text>`;
+  if (seen.length && x(seen[0].t) > L + 170) o += `<text x="${((L + x(seen[0].t)) / 2).toFixed(1)}" y="${(T + B) / 2}" text-anchor="middle">Nothing before ${chartTime(seen[0].t, seconds ? "live" : "")}</text>`;
   const sums = c.lines.map(f => sumUp(f, seen));
   if (big && mean.length > 2 && !stack) { // the highest of all, with its number
     const i = on.reduce((a, b) => (sums[b].high?.y ?? -1) > (sums[a].high?.y ?? -1) ? b : a), h = sums[i].high;
@@ -139,7 +152,7 @@ function legend(box, p) {
 function stats(box) {
   const e = $(".stats", box), { c, sums, on, before, range } = box.plot;
   if (!e) return;
-  const v = x => x == null ? "–" : c.fmt(x), when = h => h ? `${v(h.y)} <span class="help">at ${clock(h.t, range)}</span>` : "–", html = `<table><thead><tr><th>${before.length ? "Line" : '<span class="hidden">Line</span>'}</th><th class="n">Last</th><th class="n">Average</th>${before.length ? '<th class="n">Average before</th>' : ""}<th class="n">Lowest</th><th class="n">Highest</th></tr></thead><tbody>${c.names.map((n, i) => `<tr class="${on.includes(i) ? "" : "off"}"><td><i class="c${colorOf(c, i)}"></i>${n}</td><td class="n" data-name="Last">${v(sums[i].now)}</td><td class="n" data-name="Average"><b>${v(sums[i].mean)}</b></td>${before.length ? `<td class="n" data-name="Average before">${v(meanOf(c.lines[i], beforeOf(box.plot.start, box.plot.end)))}</td>` : ""}<td class="n" data-name="Lowest">${when(sums[i].low)}</td><td class="n" data-name="Highest">${when(sums[i].high)}</td></tr>`).join("")}</tbody></table>`;
+  const v = x => x == null ? "–" : c.fmt(x), when = h => h ? `${v(h.y)} <span class="help">at ${chartTime(h.t, range)}</span>` : "–", html = `<table><thead><tr><th>${before.length ? "Line" : '<span class="hidden">Line</span>'}</th><th class="n">Last</th><th class="n">Average</th>${before.length ? '<th class="n">Average before</th>' : ""}<th class="n">Lowest</th><th class="n">Highest</th></tr></thead><tbody>${c.names.map((n, i) => `<tr class="${on.includes(i) ? "" : "off"}"><td><i class="c${colorOf(c, i)}"></i>${n}</td><td class="n" data-name="Last">${v(sums[i].now)}</td><td class="n" data-name="Average"><b>${v(sums[i].mean)}</b></td>${before.length ? `<td class="n" data-name="Average before">${v(meanOf(c.lines[i], beforeOf(box.plot.start, box.plot.end)))}</td>` : ""}<td class="n" data-name="Lowest">${when(sums[i].low)}</td><td class="n" data-name="Highest">${when(sums[i].high)}</td></tr>`).join("")}</tbody></table>`;
   if (e.last !== html) e.innerHTML = e.last = html;
 }
 /** Shows the values at a place of a chart, `px` from its left. The other charts of the same time show the same moment, in their legends: `told` is false for them. */
@@ -154,7 +167,7 @@ function hover(box, px, told = true) {
   $$(".at", box).forEach((e, i) => { const n = on.includes(i) ? at(p, i) : null; e.setAttribute("visibility", n === null ? "hidden" : "visible"); e.setAttribute("cx", cx); e.setAttribute("cy", y(Math.min(n ?? 0, max))) });
   legend(box, p);
   if (!told) return;
-  tip.innerHTML = `${old ? `<div class="then"><span></span><span>${clock(p.t, range)}</span><span>${clock(old.t - end + start, range)}</span></div>` : `<b>${clock(p.t, range)}</b>`}${on.map(i => `<div><span><i class="c${colorOf(c, i)}"></i>${c.names[i]}</span><span>${v(p.y[i])}</span>${old ? `<span>${v(old.y[i])}</span>` : ""}</div>`).join("")}${stack ? `<div class="sum"><span>Together</span><span>${v(at(p, on.at(-1)))}</span>${old ? `<span>${v(at(old, on.at(-1)))}</span>` : ""}</div>` : ""}`;
+  tip.innerHTML = `${old ? `<div class="then"><span></span><span>${chartTime(p.t, range)}</span><span>${chartTime(old.t - end + start, range)}</span></div>` : `<b>${chartTime(p.t, range)}</b>`}${on.map(i => `<div><span><i class="c${colorOf(c, i)}"></i>${c.names[i]}</span><span>${v(p.y[i])}</span>${old ? `<span>${v(old.y[i])}</span>` : ""}</div>`).join("")}${stack ? `<div class="sum"><span>Together</span><span>${v(at(p, on.at(-1)))}</span>${old ? `<span>${v(at(old, on.at(-1)))}</span>` : ""}</div>` : ""}`;
   tip.style.left = Math.max(0, cx + 14 + tip.offsetWidth > box.clientWidth ? cx - 14 - tip.offsetWidth : cx + 14) + "px";
 }
 /** Single operations: when each one was, and how long it took. */

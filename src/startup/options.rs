@@ -272,6 +272,10 @@ impl Options {
         }
         o
     }
+    /// Does the command line set this setting of the dashboard?
+    pub fn names(&self, setting: &str) -> bool {
+        self.given.contains("--slowms") && setting == "slowms" || self.given.contains(&format!("--setParameter {setting}"))
+    }
     /// Notes that an option was given, which happens once: with two, one of them would be ignored.
     fn once(&mut self, name: String, said: &str) {
         if !self.given.insert(name.clone()) {

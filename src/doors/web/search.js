@@ -13,7 +13,7 @@ for (const [k, v] of Object.entries({
 /** What a page is for, and other words that people look for it by. */
 const ABOUT = {
   overview: ["How the server is doing right now, and what needs you.", "home dashboard health"],
-  metrics: ["Charts of up to a day: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
+  metrics: ["Charts of up to 30 days: operations, speed, network and the machine.", "charts graphs monitoring cpu memory latency"],
   logs: ["What the server wrote down: warnings, errors, and who came.", "log messages errors warnings events"],
   console: ["A shell like mongosh: type commands and see what comes back.", "shell mongosh terminal command repl query script"],
   alerts: ["Get told by email, Slack or webhook when something is wrong.", "notifications email slack webhook smtp disk backup member down"],
