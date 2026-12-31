@@ -87,6 +87,8 @@ The names are light and dark in one, with `light-dark()`. Only the panel beside 
 - **Tables:** 40 px rows, numbers aligned right. A row that opens something says so when the pointer is on it. Long documents open in a side panel.
   On a phone each row becomes a small list with the names of its columns, except for documents, which scroll sideways.
 - **Tiles:** a label, one number and one line about it. A small line under it shows how the number went.
+- **Numbers that open charts:** on the page Overview the tiles stand in one strip, and the selected one opens its chart under them.
+- **Health:** one line for each thing that can go wrong: a sign, a name, what is so, and where it leads. Problems come first. What is only switched off is grey, not a warning.
 - **Icons:** lines of 1.7 on a grid of 24, 16 px large, from the list in `pages.js`. They stand beside words, never in place of them; only the menu and light or dark have a name for screen readers alone.
 - **Focus:** a 2 px `accent` ring, 2 px away from the control. Never remove it.
 - **Empty states:** say what goes here and give the one action or command that fills it.

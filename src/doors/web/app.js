@@ -87,20 +87,6 @@ async function pollPast() {
 }
 const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, { $match: { active: true, microsecs_running: { $gte: 1000000 } } }, { $sort: { microsecs_running: -1 } }, { $limit: 50 }], cursor: {} };
 const pollOps = async () => D.ops = await list("admin", RUNNING);
-/** Which collections took the most time since the last look. */
-async function pollTop() {
-  const t = (await look("admin", { top: 1 })).totals, now = performance.now(), before = D.top;
-  D.top = { t, now };
-  if (!before) return;
-  const secs = (now - before.now) / 1000, zero = { time: 0, count: 0 }, all = [];
-  for (const [name, x] of Object.entries(t)) {
-    if (name === "note" || /^(admin|config|local|kalkidb_files)\.|\.system\./.test(name)) continue; // the server's own: mostly this page asking
-    const was = before.t[name] || {}, d = (k, f) => Math.max(0, Number(x[k][f]) - Number((was[k] || zero)[f]));
-    if (d("total", "count")) all.push({ name, time: d("total", "time"), r: d("readLock", "count") / secs, w: d("writeLock", "count") / secs });
-  }
-  const sum = all.reduce((s, h) => s + h.time, 0) || 1;
-  D.hot = all.sort((a, b) => b.time - a.time).slice(0, 8).map(h => ({ ...h, share: 100 * h.time / sum }));
-}
 async function pollConns() {
   D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
     { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", user: { $first: "$effectiveUsers.user" }, from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
@@ -241,36 +227,14 @@ async function loadColl() {
 // ---- screens: what each needs, and what it shows ----
 const opsTable = brief => table(["Operation", ...(brief ? [] : ["Collection", "Program"]), ">Running for", ""], D.ops.map(o => { const what = opText(o); return `<tr><td class="cut mono" title="${esc(what)}">${brief ? esc(o.ns) + " " : ""}${esc(what)}</td>${brief ? "" : `<td>${esc(o.ns)}</td><td>${esc(o.appName || "")}</td>`}<td class="n">${num(Number(o.microsecs_running) / 1e6, 1)} s</td><td class="n">${btn("stop", "Stop", "small", o.opid)}</td></tr>` }), "No operation has been running for longer than a second.");
 const opText = o => { const { lsid, $db, $clusterTime, cursor, ...c } = o.command || {}, [name, , ...rest] = Object.entries(c).flatMap(([k, v], i) => i ? [[k, v]] : [k, v]); return `${name || o.op} ${rest.length ? show(Object.fromEntries(rest)) : ""}` };
-const tiles = () => {
-  const p = D.live.at(-1)?.v, n = D.now;
-  if (!n) return "";
-  const each1 = (time, runs) => { const ms = p && each(time, runs); return ms ? `${num(ms, 2)} ms each` : "None right now" };
-  return tile("Reads per second", p ? per(reads(p)) : "–", p ? each1(p[7], p[8]) : "", spark(reads)) + tile("Writes per second", p ? per(writes(p)) : "–", p ? each1(p[9], p[10]) : "", spark(writes, 1))
-    + tile("Processor", p ? percent(processor(p)) : "–", `of ${many(n.cores, "core")}`, spark(processor, 2)) + tile("Memory", size(n.all[MEMORY] * 1024), `and ${size(Number(n.file) * 1024)} of file cache`, spark(v => v[MEMORY], 4))
-    + tile("Connections", num(n.all[CONNS]), `of ${num(n.most)} allowed`, spark(v => v[CONNS], 3));
-};
 const up = () => state("ok", `Running for ${span(Number(D.now.up) / 1000)}`);
-const hot = () => D.hot ? table(["Collection", "Share of time", ">Reads/s", ">Writes/s"], D.hot.map(h => `<tr><td>${btn("open", esc(h.name), "link", h.name)}</td><td><div class="share"><span>${num(h.share, 1)}%</span><span>${bar(h.share)}</span></div></td><td class="n">${per(h.r)}</td><td class="n">${per(h.w)}</td></tr>`), "Nothing was read or written in the last seconds.") : '<p class="help">Measuring for a few seconds.</p>';
-const charts = () => `<div class="two">${plot("ops")}${plot("time")}${plot("net")}${plot("docs")}</div>`;
-/** What this server is and how it is set up, in short. */
-const deployed = () => facts([["Version", esc(ME.version)], ["Kind", ME.set ? `${D.hello?.isWritablePrimary ? "Primary" : "Member"} of ${esc(ME.set)}` : "Single server"], ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off")], ["Encryption", ME.tls ? state("ok", "On") : '<span class="help">Off</span>'],
-  D.maySave && ["Backup", !D.saved ? state("info", "Off") : late() || D.saved.state === "failing" ? state("bad", "Behind") : D.saved.state === "waiting" ? state("info", "Waiting") : state("ok", "Up to date")], D.disk && ["Free disk", `${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} of ${size(D.disk.fsTotalSize)}`], D.used != null && ["Data on the disk", size(D.used)]]);
 const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(ME.set)}` : ` · member of ${esc(ME.set)}` : "";
-const asksAlert = () => D.waits4me?.length ? alert(`<b>${D.waits4me.length === 1 ? "An agent waits" : `${num(D.waits4me.length)} changes wait`} for your approval.</b> Nothing happens until you decide. <a href="#agents">Review</a>`, "warn") : "";
 // what the server says of --backupTo
 const loadSaved = async () => { D.saved = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb?.backup };
 const late = () => D.saved && (D.saved.state === "failing" || D.saved.state === "ok" && !D.saved.message && Number(D.saved.secondsBehind) > 300);
-const savedAlert = () => late() ? alert(`<b>The backup doesn't get what is new.</b> ${esc(D.saved.message || "")} ${D.saved.savedUpTo ? `It holds everything up to ${since(D.saved.savedUpTo)}.` : "It holds nothing yet."}`) : "";
 const savedFact = () => { const b = D.saved; return !b ? state("info", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
 const V = {
-  overview: {
-    load: async () => { const past = pollPast(); await Promise.all([look("admin", { hello: 1 }).then(r => D.hello = r), past, pollNow(past), pollOps(), pollTop(), may(loadSlow()), may(loadSaved().then(() => true)).then(r => D.maySave = r), pollWaiting(), loadStoredLine(), loadSizes()]) },
-    html: () => head("Overview", `${esc(address())}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ranges())
-      + (missing().length ? alert(`<b>${many(missing().length, "slow query")} would be faster with an index.</b> The slowest took ${num(Math.max(...missing().map(s => s.max)))} ms. <a href="#slow-queries">Show slow queries</a>`, "warn") : "")
-      + `<div id="saved">${savedAlert()}</div><div id="storedalert">${storedAlert()}</div><div id="asks">${asksAlert()}</div><div class="tiles five" id="tiles">${tiles()}</div>${charts()}<div class="most"><section><div class="head"><h2>Busiest collections</h2><a class="more" href="#databases">All databases</a></div><div id="hot">${hot()}</div></section><section><div class="head"><h2>This server</h2><a class="more" href="#server">Settings and log</a></div>${deployed()}<div id="stored">${storedShort()}</div></section></div><section><h2>Running now</h2><div id="ops">${opsTable(true)}</div></section>`,
-    tick: n => { const p = S.paused ? [] : [pollNow()]; if (n % 2 === 0) p.push(pollOps()); if (n % 5 === 2) p.push(pollTop()); if (n % 5 === 4 && ME.auth) p.push(pollWaiting()); if (n % 30 === 9) p.push(may(loadSaved()), loadStoredLine()); return [...p, ...pastDue(n)] },
-    show: () => { put("up", up()); put("saved", savedAlert()); put("storedalert", storedAlert()); put("stored", storedShort()); put("asks", asksAlert()); put("nwaits", waitCount()); put("tiles", tiles()); put("hot", hot()); put("ops", opsTable(true)); drawCharts() },
-  },
+  overview: OVERVIEW_PAGE,
   metrics: METRICS_PAGE, databases: DATABASES_PAGE, buckets: BUCKETS_PAGE,
   collections: { load: async () => { await loadDbs(); await loadColl() }, html: collections },
   files: { load: loadFiles, html: filesPage },
@@ -581,7 +545,7 @@ function draw(keep = true) {
   closeSide();
   if (!inside()) { document.title = "Sign in · KalkiDB"; app.innerHTML = ME.auth ? door() : `<main>${alert(esc(ME.failed || "Loading."), ME.failed ? "bad" : "info")}</main>`; return }
   document.title = `${NAV[w]} · KalkiDB`;
-  const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
+  const body = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : V[w].wait?.() || head(NAV[w], "Loading.") + '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
   const page = w === "files" ? "buckets" : w, link = k => `<a href="#${k}" ${k === page ? 'aria-current="page"' : ""}>${sign(k)}<span>${NAV[k]}</span>${k === "slow-queries" && missing().length ? `<b>${missing().length}</b>` : ""}${k === "agents" ? `<b id="nwaits">${waitCount()}</b>` : ""}</a>`;
   const place = w === "collections" && S.coll && D.shown === w ? [S.db, S.coll] : w === "files" && F.bucket && D.shown === w ? [F.bucket] : [], crumbs = [Object.keys(GROUPS).find(g => GROUPS[g].includes(page)), w === page ? NAV[w] : `<a href="#${page}">${NAV[page]}</a>`, ...place.map(p => esc(plain(p)))];
   app.innerHTML = `<div class="shell"><header class="nav" id="nav"><div><a class="brand" href="#overview"><img src="icon.svg" alt=""><span><b>KalkiDB</b><span>${esc(address())}</span></span></a><nav class="links" aria-label="Main">${Object.entries(GROUPS).map(([g, all]) => `<div><h2>${g}</h2>${all.map(link).join("")}</div>`).join("")}</nav><div class="who">${ME.auth ? `<i aria-hidden="true">${esc((ME.user[0] || "?").toUpperCase())}</i><span>Signed in as <b>${esc(ME.user)}</b></span>${btn("signout", "Sign out", "link")}` : "<span>No sign-in required</span>"}</div></div></header>
@@ -637,7 +601,7 @@ const select = (db, coll) => {
   D.piped = D.stats = D.rows = null;
 };
 const ACT = {
-  ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
+  ...OVERVIEW_ACTS, ...FILE_ACTS, ...STORAGE_ACTS, ...BUCKET_ACTS,
   ...PAGE_ACTS,
   menu: (_, b) => b.setAttribute("aria-expanded", $(".shell").classList.toggle("open")),
   signout: async () => { await api("signout"); const t = localStorage.getItem("theme"); localStorage.clear(); if (t) localStorage.setItem("theme", t); location.reload() },
