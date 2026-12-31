@@ -13,11 +13,11 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
 | Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
-| Users | users, roles and passwords, and who may see or change stored files |
-| Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
-| API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
-| Replication | the members of a replica set and how far behind they are |
-| Server | settings, disk, certificate, whether [the backup](backups.md) gets everything, and the commands for one |
+| Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
+| Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
+| API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
+| Replication | the members of a replica set, how far behind they are, and how many may fail |
+| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
 the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
@@ -51,7 +51,7 @@ You sign in as a user of the database, and may do there what that user may do an
   `KALKIDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
 
 A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords, that
-address waits a minute.
+address waits a minute. A user who was made in another database than `admin` gives its name under "Another authentication database".
 
 ## From other machines
 
@@ -72,7 +72,7 @@ gave has to work. Servers with `--shardsvr`, `--configsvr` or `--configdb` have 
 
 The pages work with or without `--s3`. Only links need that option, and programs do.
 
-- **Who may do what.** The page Users gives a user the right to see files, or to change them too, with the button "Files". These are the roles
+- **Who may do what.** The page Users gives a user the right to see files, or to change them too, under "Bucket access". These are the roles
   `read` and `readWrite` on the database `kalkidb_files`, and hold for all buckets. Whoever may read or write every database, as `root`, needs
   neither. Opening a bucket for everyone, or more of it, takes the right to manage that database, as `dbAdmin` on `kalkidb_files` or `root` has it.
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
