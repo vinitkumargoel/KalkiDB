@@ -66,7 +66,7 @@ A page is a stack of full-width bands, as the database in the logo is a stack of
 
 - `src/layouts/Page.astro` writes the head: title, description, canonical address, Open Graph, Twitter card and structured data (JSON-LD). Structured data says only what the page shows. Page addresses have no slash at the end.
 - `/robots.txt` allows everyone and names the crawlers of AI search and assistants. `/sitemap.xml` lists every page that may be indexed.
-- For language models: `/llms.txt` ([llmstxt.org](https://llmstxt.org)), `/llms-full.txt` with the whole guide, and each guide page as Markdown at `/guide/<slug>.md`. All are made from the same files as the pages. The Markdown copies are `noindex`, so that they don't compete with the pages.
+- For language models: `/llms.txt` ([llmstxt.org](https://llmstxt.org)), `/llms-full.txt` with the same facts (`src/guide/facts.ts`) and the whole guide, and each guide page as Markdown at `/guide/<slug>.md`. All are made from the same files as the pages. The Markdown copies are `noindex`, so that they don't compete with the pages.
 
 ## Put it online
 
@@ -84,7 +84,8 @@ The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/
 
    **The first build makes the site public,** at an address that ends in `workers.dev`. From then on, each change on `main` goes online by itself.
 2. Once the domain is in the same Cloudflare account, put it into `routes` in `wrangler.jsonc` and set `SITE_URL`.
-3. In the domain's settings at Cloudflare, check that bots for search, agents and training are allowed and that the managed `robots.txt` is off: either would keep out the assistants that our `robots.txt` lets in.
-4. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
+3. In the domain's settings at Cloudflare, open **Security > Settings > AI Crawler and Agent access policies**. Search, Agents and Training should each say *Allow (do not block)*, the default for a new domain: a block there would keep out assistants that our `robots.txt` lets in, and with *Bot Preference Sync* on Cloudflare would also write it on top of our `robots.txt`.
+4. Open `https://<domain>/robots.txt` and see that it begins with `User-agent: *` and names the sitemap.
+5. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
 
 To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.
