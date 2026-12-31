@@ -15,10 +15,15 @@
 //!
 //! A full disk takes no messages, but it still deletes files. Those messages wait in memory, and only they are lost if the server ends
 //! before there is room again.
+//!
+//! Besides its own addresses, a bucket can have rules (rules.rs, S3's own setting) that name targets of the server: a queue or a database,
+//! say (targets). Their messages take the same way, in one lane for each target.
 mod keeper;
 pub(super) mod post;
+pub mod rules;
 mod sender;
 mod settings;
+pub mod targets;
 
 pub use settings::{KEEPER, command};
 
@@ -30,6 +35,7 @@ use crate::commands::cmd::Server;
 use crate::doors::proxies::Proxies;
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
+use rules::Rule;
 use settings::Address;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -83,6 +89,51 @@ static NEWS: Condvar = Condvar::new();
 thread_local! {
     /// `before` has looked after the change that this thread makes now.
     static LOOKED: Cell<bool> = const { Cell::new(false) };
+    /// How this thread stores files now, if S3 has a name of its own for it.
+    static HOW: Cell<Option<&'static str>> = const { Cell::new(None) };
+}
+/// While it lives, what this thread stores is told as made so.
+pub struct How(());
+pub const COPY: &str = "ObjectCreated:Copy";
+pub const POST: &str = "ObjectCreated:Post";
+pub fn made_by(how: &'static str) -> How {
+    HOW.set(Some(how));
+    How(())
+}
+impl Drop for How {
+    fn drop(&mut self) {
+        HOW.set(None);
+    }
+}
+/// Who is told of the files of a bucket.
+enum Ear {
+    /// A web address of its own.
+    Address(Address),
+    /// A target, by a rule.
+    Rule(Rule),
+}
+impl Ear {
+    /// Where its messages wait.
+    fn lane(&self) -> String {
+        match self {
+            Ear::Address(a) => a.id.clone(),
+            Ear::Rule(r) => targets::lane_of(&r.target),
+        }
+    }
+    /// What it calls the change. `marks`: a file that is deleted now gets a marker.
+    fn name(&self, now: Option<&Card>, marks: bool) -> &'static str {
+        match (self, now, HOW.get()) {
+            // (web addresses have always been told of copies as Put)
+            (Ear::Rule(_), Some(_), Some(how)) => how,
+            _ => name_of(now, marks),
+        }
+    }
+    fn wants(&self, key: &str, now: Option<&Card>, marks: bool) -> bool {
+        match self {
+            Ear::Address(a) => a.wants(key, now.is_some()),
+            Ear::Rule(r) => r.wants(key, self.name(now, marks)),
+        }
+    }
 }
 /// While it lives, nobody else changes the files that messages were written for.
 pub(super) struct Telling(Vec<(String, String)>);
@@ -154,10 +205,13 @@ impl State {
 }
 
 /// The document of a message: for whom, of which file, and what the message says of it. `now`: None if it was deleted.
-fn message(id: i64, to: &Address, bucket: &str, key: &str, what: &str, now: Option<&Card>) -> Vec<u8> {
+fn message(id: i64, to: &Ear, bucket: &str, key: &str, what: &str, now: Option<&Card>) -> Vec<u8> {
     doc(|o| {
         o.i64("_id", id);
-        o.str("t", &to.id);
+        o.str("t", &to.lane());
+        if let Ear::Rule(r) = to {
+            o.str("r", &r.id);
+        }
         o.str("b", bucket);
         o.str("k", key);
         o.str("what", what);
@@ -177,7 +231,7 @@ fn message(id: i64, to: &Address, bucket: &str, key: &str, what: &str, now: Opti
     })
 }
 /// The message that this version was deleted for good.
-fn last_message(id: i64, to: &Address, gone: &Card) -> Vec<u8> {
+fn last_message(id: i64, to: &Ear, gone: &Card) -> Vec<u8> {
     let d = message(id, to, &gone.bucket, &gone.key, name_of(None, false), None);
     doc(|o| {
         iter(&d).for_each(|e| o.el(&e));
@@ -193,11 +247,11 @@ fn name_of(now: Option<&Card>, versions: bool) -> &'static str {
         None => "ObjectRemoved:Delete",
     }
 }
-/// The addresses of a bucket that are told, and whether it keeps versions. `bucket`: its document.
-fn addresses(bucket: Option<&[u8]>) -> (Vec<Address>, bool) {
+/// Those of a bucket that are told, and whether it keeps versions. `bucket`: its document.
+fn ears(bucket: Option<&[u8]>) -> (Vec<Ear>, bool) {
     let Some(b) = bucket else { return (vec![], false) };
-    let all = settings::addresses(b).into_iter().filter(|a| a.on).collect();
-    (all, opt_str(b, "versions").is_some())
+    let addresses = settings::addresses(b).into_iter().filter(|a| a.on).map(Ear::Address);
+    (addresses.chain(rules::of(b).into_iter().map(Ear::Rule)).collect(), opt_str(b, "versions").is_some())
 }
 
 /// Has to be called right before the write that changes the cards of these files, and what it returns kept until after `changed`. A card:
@@ -219,12 +273,14 @@ fn both(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], gone: Op
 fn announce(files: &mut Files, d: Option<&[u8]>, bucket: &str, all: &[(&str, Option<&Card>)], gone: Option<&Card>) -> Telling {
     // (made only where it is returned, as its end has a meaning)
     let none = || Telling(vec![]);
-    let (to, versions) = addresses(d);
+    let (to, versions) = ears(d);
     LOOKED.set(true);
     if to.is_empty() {
         return none();
     }
-    let wanted = |key: &str, now: Option<&Card>| to.iter().any(|a| a.wants(key, now.is_some()));
+    // (a version that goes for good leaves no marker)
+    let marks = versions && gone.is_none();
+    let wanted = |key: &str, now: Option<&Card>| to.iter().any(|a| a.wants(key, now, marks));
     let mut all: Vec<_> = all.iter().filter(|(k, now)| wanted(k, *now)).collect();
     // to delete what is not there is no news (of many, all are there)
     if let [(key, None)] = all[..]
@@ -247,13 +303,13 @@ fn announce(files: &mut Files, d: Option<&[u8]>, bucket: &str, all: &[(&str, Opt
     }
     let mut notes = vec![];
     for (key, now) in &all {
-        for a in to.iter().filter(|a| a.wants(key, now.is_some())) {
+        for a in to.iter().filter(|a| a.wants(key, *now, marks)) {
             let id = s.number();
             let doc = match gone.filter(|_| now.is_none()) {
                 Some(g) => last_message(id, a, g),
-                None => message(id, a, bucket, key, name_of(*now, versions), *now),
+                None => message(id, a, bucket, key, a.name(*now, marks), *now),
             };
-            notes.push(Note { id, to: a.id.clone(), doc, kept: true });
+            notes.push(Note { id, to: a.lane(), doc, kept: true });
         }
     }
     keys.iter().for_each(|k| _ = s.held.insert(k.clone(), (vec![], End::Unclear)));
@@ -291,8 +347,8 @@ pub(super) fn changed(files: &mut Files, was: Option<&Card>, now: Option<&Card>)
     }
     // Nobody has called `before`, or it couldn't do anything: the message begins its life now.
     let Ok(d) = files.bucket(&c.bucket) else { return };
-    let to = addresses(d.as_deref()).0;
-    let to: Vec<_> = to.iter().filter(|a| a.wants(&c.key, now.is_some())).collect();
+    let to = ears(d.as_deref()).0;
+    let to: Vec<_> = to.iter().filter(|a| a.wants(&c.key, now, false)).collect();
     if to.is_empty() {
         return;
     }
@@ -300,7 +356,7 @@ pub(super) fn changed(files: &mut Files, was: Option<&Card>, now: Option<&Card>)
     if s.begin(files).is_ok() {
         for a in to {
             let id = s.number();
-            let n = Note { id, to: a.id.clone(), doc: message(id, a, &c.bucket, &c.key, name_of(now, false), now), kept: false };
+            let n = Note { id, to: a.lane(), doc: message(id, a, &c.bucket, &c.key, a.name(now, false), now), kept: false };
             s.news.push_back((n, End::Done));
         }
         NEWS.notify_all();

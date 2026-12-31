@@ -34,6 +34,7 @@ What a server needs before other machines may reach it, the most important first
 - **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, and use TLS here too: whoever reads a signed link on its way can use it until it ends.
   [More about keys](files.md#keys-from-a-script)
 - **Web addresses that are told of new files** can't lead to this machine or into a private network, unless `--fileEventsTo` names them. Name single addresses, not whole networks: who may set them could look around there.
+  The same holds for [event targets](event-targets.md), such as Kafka and PostgreSQL. A password goes to them over TLS, or without it only to addresses that are named there.
 - **Copies of buckets on other servers** have the same limit, with `--bucketCopiesTo`. Give a copy a key of the other server that may only use that one bucket.
 
 ## Replica sets and clusters

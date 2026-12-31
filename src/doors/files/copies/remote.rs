@@ -113,7 +113,7 @@ impl Remote {
     fn connect(&self) -> io::Result<Conn> {
         let other = |why: String| io::Error::other(why);
         let name = &self.host.name;
-        let all = post::resolve(&self.host, allowed()).ok_or_else(|| other(format!("The name {name} can't be resolved.")))?;
+        let all = post::resolve(&self.host.name, self.host.port, allowed()).ok_or_else(|| other(format!("The name {name} can't be resolved.")))?;
         if all.is_empty() {
             return Err(other(format!("{name} leads to this machine or into a private network. The server has to be started with --bucketCopiesTo to allow that.")));
         }

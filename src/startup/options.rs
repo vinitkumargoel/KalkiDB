@@ -50,8 +50,8 @@ The server:
   --s3Proxy <addresses>       the same for --s3
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
                      photos.files.example.com is the bucket photos (docs/files.md)
-  --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8;
-                     without this only public ones may (docs/files.md)
+  --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8, by web or
+                     as Kafka, Redis, PostgreSQL and RabbitMQ; without this only public ones may (docs/event-targets.md)
   --bucketCopiesTo <addresses>  the same for servers that get a live copy of a bucket (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)

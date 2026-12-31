@@ -12,7 +12,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::rights::On;
 use crate::types::bson::*;
-pub(super) use settings::KEEPER;
+pub(super) use settings::{KEEPER, keep, kept};
 use std::sync::Arc;
 
 pub(super) fn start(srv: &Arc<Server>) {

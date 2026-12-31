@@ -174,27 +174,30 @@ impl Config {
 
 /// The settings as they are now, and whether someone has set any.
 pub(super) fn load(srv: &Server) -> Res<Config> {
+    Ok(kept(srv, KEEPER)?.map_or_else(Config::default, |d| Config::read(&d)))
+}
+/// A document that such a user keeps. None: there is none yet.
+pub(in crate::doors) fn kept(srv: &Server, keeper: &str) -> Res<Option<Vec<u8>>> {
     let cat = srv.db.catalog()?;
-    let kept = cat.users.iter().find(|u| u.name == KEEPER && u.db == "$external").and_then(|u| {
+    Ok(cat.users.iter().find(|u| u.name == keeper && u.db == "$external").and_then(|u| {
         let text = opt_str(get(&u.custom, KEEPS.field.as_bytes())?.v, KEEPS.secret)?;
         unhex(text)
-    });
-    Ok(kept.map_or_else(Config::default, |d| Config::read(&d)))
+    }))
 }
 fn unhex(s: &str) -> Option<Vec<u8>> {
     let digit = |c: u8| (c as char).to_digit(16);
     let d: Vec<u8> = s.as_bytes().chunks(2).map(|p| Some((digit(p[0])? * 16 + digit(*p.get(1)?)?) as u8)).collect::<Option<_>>()?;
     (validate_sent(&d).is_ok_and(|x| x.len() == d.len())).then_some(d)
 }
-fn keep(srv: &Server, c: &Config) -> Res<()> {
-    let there = srv.db.catalog()?.users.iter().any(|u| u.name == KEEPER && u.db == "$external");
-    let all = doc(|o| c.write(o, true));
+/// Has this user keep a document.
+pub(in crate::doors) fn keep(srv: &Server, keeper: &str, all: &[u8]) -> Res<()> {
+    let there = srv.db.catalog()?.users.iter().any(|u| u.name == keeper && u.db == "$external");
     let body = doc(|o| {
-        o.str(if there { "updateUser" } else { "createUser" }, KEEPER);
+        o.str(if there { "updateUser" } else { "createUser" }, keeper);
         if !there {
             o.raw(ARRAY, b"roles", EMPTY);
         }
-        let keeps = doc(|o| o.str(KEEPS.secret, &hex(&all)));
+        let keeps = doc(|o| o.str(KEEPS.secret, &hex(all)));
         o.doc("customData", &doc(|o| o.doc(KEEPS.field, &keeps)));
         o.str("$db", "$external");
     });
@@ -247,7 +250,7 @@ pub(super) fn manage(srv: &Server, what: &str, by: &str, body: &[u8], o: &mut Ve
             "a place that is told was removed"
         }
     };
-    keep(srv, &c)?;
+    keep(srv, KEEPER, &doc(|o| c.write(o, true)))?;
     watch::wake();
     let by = if by.is_empty() { String::new() } else { format!(" by {by}") };
     say('I', "CONTROL", &format!("alerts: {done}{by}"));

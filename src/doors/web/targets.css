@@ -1,0 +1,4 @@
+/* The page Event targets. Its names begin with tg-. */
+.tg-list{list-style:none;margin:0;padding:0;display:grid}.tg-list li{display:grid;grid-template-columns:32px minmax(0,1fr) auto auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}.tg-list li:first-child{border:0;padding-top:0}.tg-list li:last-child{padding-bottom:0}.tg-list b{font-weight:500}.tg-list .err{margin-top:2px;font-weight:400;overflow-wrap:anywhere}
+.tg-pic{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--panel);color:var(--muted)}
+@media(max-width:560px){.tg-list li{grid-template-columns:32px minmax(0,1fr)}.tg-list li>span:not(.tg-pic),.tg-list li>.row{grid-column:2;justify-self:start}}

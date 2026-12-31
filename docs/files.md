@@ -260,7 +260,8 @@ db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" }) 
 db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 ```
 
-S3's own setting (`put-bucket-notification-configuration`) names queues and functions of Amazon, which the server can't reach. It is refused.
+**To Kafka, Redis, PostgreSQL or RabbitMQ,** or to one web address for many buckets: make an [event target](event-targets.md), and name it in S3's own setting (`put-bucket-notification-configuration`).
+Amazon's queues, topics and functions are refused there, as the server can't reach them.
 
 ### Keep a copy on another server
 
@@ -376,7 +377,7 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
-| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
+| **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files). With `put-bucket-notification-configuration` also [Kafka, Redis, PostgreSQL and RabbitMQ](event-targets.md) |
 | **Copies** | live copies of a bucket on other servers, with S3's rules. [More about them](#keep-a-copy-on-another-server) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
@@ -398,6 +399,7 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
+| [Event targets](event-targets.md) of a server, and rules of a bucket that name them | 50, and 100 |
 | Copies of a bucket on other servers | 10 |
 | Everything together | what the disk holds |
 

@@ -17,7 +17,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -2478,6 +2478,96 @@ const tests = {
     same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, "paused", null, null]);
     await ended(p);
   },
+  async "event targets: a queue is added, tested, used by a bucket, paused and deleted"() {
+    // (as much of Redis as it takes to be a target: what it is told is noted)
+    const got = [], redis = createServer(c => {
+      let text = "", many = 0;
+      c.on("error", () => {});
+      c.on("data", d => {
+        text += d.toString("latin1");
+        for (let m; m = /^\*(\d+)\r\n/.exec(text);) {
+          let at = m[0].length; const words = [];
+          while (words.length < +m[1]) { const n = /^\$(\d+)\r\n/.exec(text.slice(at)); if (!n || text.length < at + n[0].length + +n[1] + 2) return; at += n[0].length; words.push(text.slice(at, at + +n[1])); at += +n[1] + 2 }
+          text = text.slice(at);
+          if (words[0] === "MULTI") many = 0;
+          if (words[0] === "RPUSH") got.push(...words.slice(2));
+          c.write(words[0] === "TYPE" ? "+list\r\n" : words[0] === "EXEC" ? `*${many}\r\n${":1\r\n".repeat(many)}` : words[0] === "RPUSH" && many++ >= 0 ? "+QUEUED\r\n" : "+OK\r\n");
+        }
+      });
+    });
+    const at = await new Promise(r => redis.listen(0, "127.0.0.1", () => r(redis.address().port)));
+    const server = await serve("--auth", "--fileEventsTo", "127.0.0.1"), p = await begin(server, "targets");
+    const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
+    const add = async kind => { await p.click("main >> text=Add target"); await p.click(`#pop [data-act=tgadd][data-arg=${kind}]`) }, more = async (name, act) => { await p.click(`#tg-list li:has-text("${name}") [aria-haspopup]`); await p.click(`#pop [data-act=${act}]`) };
+    await p.waitForSelector("text=No targets yet");
+    // a bucket has nowhere to send yet, and says where to make one
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await settingsTab(p);
+    await p.click("[data-act=bsnewgoal]"); await p.click("dialog >> text=Go to Event targets");
+    await p.waitForSelector("main h1:text('Event targets')");
+    await add("redis");
+    await p.fill("dialog [name=name]", "queue"); await p.fill("dialog [name=host]", "10.0.0.1:6379"); await p.fill("dialog [name=key]", "changes"); await wrong("--fileEventsTo");
+    await p.fill("dialog [name=host]", `127.0.0.1:${at}`); await p.fill("dialog [name=password]", "not to be seen"); await yes("Target added");
+    await p.click("#tg-list >> text=Send test"); await p.toast("The test message was taken");
+    same([got.length, JSON.parse(got[0]).Event], [1, "s3:TestEvent"]);
+    // its form knows that there is a password, but not which
+    await more("queue", "tgedit");
+    same([await p.inputValue("dialog [name=key]"), await p.inputValue("dialog [name=password]"), await p.getAttribute("dialog [name=password]", "placeholder")], ["changes", "", "Unchanged"]);
+    await p.shot("targets-edit"); await yes("Target saved");
+    same(await p.evaluate(async () => (await look("admin", { manageFileTargets: "list" })).targets.map(t => [t.name, t.hasPassword, "password" in t])), [["queue", true, false]]);
+    // one of each other kind can be made from its form
+    for (const [kind, name, fields] of [["kafka", "stream", { host: "kafka.example.com", topic: "files" }], ["postgresql", "table", { host: "db.example.com", database: "shop", table: "file_events", user: "shop" }], ["amqp", "rabbit", { host: "rabbit.example.com", routingKey: "files" }]]) {
+      await add(kind); await p.fill("dialog [name=name]", name);
+      for (const [k, v] of Object.entries(fields)) await p.fill(`dialog [name=${k}]`, v);
+      await yes("Target added"); await p.waitForSelector(`#tg-list li:has-text("${fields.host}")`);
+    }
+    await add("webhook"); await p.fill("dialog [name=name]", "hook"); await p.fill("dialog [name=url]", "https://shop.example/<b>x"); await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')"); same(/^[0-9a-f]{64}$/.test((await p.textContent("dialog .copy code")).trim()), true);
+    await p.click("text=I have the secret");
+    same(await p.locator("#tg-list li").count(), 5);
+    // a rule of the bucket: only copies and what is deleted
+    await settingsTab(p);
+    await p.click("[data-act=bsnewgoal]"); await p.selectOption("dialog [name=target]", "queue");
+    for (const w of ["Post", "CompleteMultipartUpload", "Copy"]) await p.uncheck(`dialog [value="s3:ObjectCreated:${w}"]`);
+    await p.fill("dialog [name=prefix]", "images/"); await yes("Rule saved");
+    const rules = () => p.evaluate(async () => (await askTells("list")).addresses.map(a => [a.target, a.events, a.prefix || ""]));
+    same(await rules(), [["queue", ["s3:ObjectCreated:Put", "s3:ObjectRemoved:*"], "images/"]]);
+    await p.waitForSelector(".bs-tell:has-text('Uploaded or deleted')");
+    await p.evaluate(() => fetch(fileUrl("images/a.png", "&type=image/png"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }));
+    for (let i = 0; i < 100 && got.length < 2; i++) await wait(50);
+    same([got.length, JSON.parse(got[1]).Key], [2, "photos/images/a.png"]);
+    await p.click("[data-act=bsgoal]"); await p.shot("targets-rule"); await p.click("#side >> text=Change"); await p.check('dialog [value="s3:ObjectCreated:Copy"]'); await p.check('dialog [value="s3:ObjectCreated:Post"]'); await p.check('dialog [value="s3:ObjectCreated:CompleteMultipartUpload"]'); await yes("Rule saved");
+    same((await rules())[0][1].sort(), ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]);
+    // paused: what comes waits, and is sent afterwards
+    await p.screen("targets");
+    await more("queue", "tgon"); await p.toast("Paused");
+    await p.evaluate(() => { F.bucket = "photos"; return fetch(fileUrl("images/b.png", "&type=image/png"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }) });
+    await p.waitForSelector("#tg-list >> text=1 message waiting"); same(got.length, 2);
+    await p.shot("targets");
+    await more("queue", "tgon"); await p.toast("Resumed");
+    for (let i = 0; i < 100 && got.length < 3; i++) await wait(50);
+    same(JSON.parse(got[2]).Key, "photos/images/b.png");
+    // one that is used stays
+    await more("queue", "tgdelete"); await wrong("still used by the bucket photos"); await p.click("dialog >> text=Cancel");
+    await settingsTab(p); await p.click("[data-act=bsgoal]"); await p.click("#side >> text=Delete"); await yes("Rule deleted", true);
+    await p.screen("targets"); await more("queue", "tgdelete"); await yes("Target deleted", true);
+    same(await p.locator("#tg-list li").count(), 4);
+    // and all of it fits, in both themes
+    await p.evaluate(() => askTells("create", { bucket: "photos", target: "hook" }));
+    const cookies = await p.context().cookies();
+    await ended(p);
+    await Promise.all(["light", "dark"].flatMap(theme => [1360, 768, 390].map(async width => {
+      const p = await open(server, { width, theme });
+      await p.context().addCookies(cookies); await p.reload(); await p.waitForSelector(".tiles");
+      const fits = async what => { same([what, theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [what, theme, width, 0, []]); await p.shot(`${what}-${theme}-${width}`) };
+      await p.screen("targets"); await fits("targets");
+      await p.click("main >> text=Add target"); await p.click("#pop [data-arg=postgresql]"); await wait(300); await fits("targets-form"); await p.click("dialog .end [data-act=cancel]");
+      await settingsTab(p); await p.locator("[data-group=Events]").scrollIntoViewIfNeeded(); await fits("targets-events");
+      await ended(p);
+    })));
+    redis.close();
+  },
+
   async "a bucket is made with its settings, found, and deleted"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
     await p.click("[data-act=newbucket]");

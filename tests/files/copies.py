@@ -173,6 +173,8 @@ def settings():
         shut.s3.create_bucket(Bucket="near")
         fails(lambda: manage(shut, "create", **good), 2, "--bucketCopiesTo")
         r = new(prefix="in/", deletes=True)
+        log = b"".join(open(os.path.join(d, f), "rb").read() for d, _, names in os.walk(a.dir) for f in names if "log" in d or f.endswith(".log"))
+        assert b"starting: process" in log and b.secret.encode() not in log
         fails(new, 2, "already")
         # nobody sees the secret
         user = [u for u in a.db["$external"].command("usersInfo", 1)["users"] if u["user"] == f"s3.copy.{r['id']}"]
