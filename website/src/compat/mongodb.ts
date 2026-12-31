@@ -64,7 +64,7 @@ export const areas = counts.filter((row) => row.area !== MOVING).map((row) => {
 /** What the comparison leaves out, because it isn't there. After docs/limits.md and the end of "Small things" in docs/compatibility.md. */
 export const missing = [
   { name: "Queryable Encryption", also: "createEncryptedCollection compactStructuredEncryptionData encrypted", text: "`createEncryptedCollection` is refused. Client-side field level encryption works: the driver does it." },
-  { name: "Atlas Search and `$vectorSearch`", also: "$search $searchMeta vector embeddings", text: "There are text indexes, and operators that compare vectors document by document." },
+  { name: "An index behind `$search` and `$vectorSearch`", also: "Atlas Search $searchMeta vector embeddings", text: "Both stages work, with Atlas's commands, but each query reads the whole collection, so its time grows with it. They are not part of the comparison." },
   { name: "FIPS mode", also: "", text: "It won't be added." },
   { name: "Members from MongoDB", also: "replica set cluster mixed", text: "A MongoDB server can't be a member of a KalkiDB replica set or cluster, nor the other way round." },
 ];

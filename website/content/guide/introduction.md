@@ -16,7 +16,7 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 - **S3-compatible file storage.** Images, documents and backups, over the protocol of Amazon's S3.
 - **An HTTP API for serverless.** Cloudflare Workers, Vercel Functions, AWS Amplify and anything else that sends web requests can use the database.
 
-"AI-first" means that agents connect to the database itself, carefully. It does not mean vector search: KalkiDB can [compare vectors](search.md#vector-similarity-search), but has no vector index.
+"AI-first" means that agents connect to the database itself, carefully. It does not mean a vector database: KalkiDB has [`$vectorSearch`](search.md#search-with-atlass-commands), but no vector index.
 
 ## Five ways in
 
@@ -61,7 +61,7 @@ It is tested against a real MongoDB. Of 561 tested features, 538 give MongoDB's 
 | --- | --- | --- |
 | Store and query documents | any MongoDB driver | [Documents](documents.md), [Aggregation](aggregation.md) |
 | Make queries fast | indexes, and columns that come by themselves | [Indexes](indexes.md), [Performance](performance.md) |
-| Search words, places or vectors | `$text`, `$near`, similarity operators | [Search](search.md) |
+| Search words, places or vectors | `$text`, `$near`, `$search`, `$vectorSearch` | [Search](search.md) |
 | Change several documents or none | transactions | [Transactions](transactions.md) |
 | React to changes | change streams | [Change streams](change-streams.md) |
 | Keep data in shape | schemas, views, time series | [Kinds of collections](collections.md) |

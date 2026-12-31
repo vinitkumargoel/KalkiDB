@@ -1,6 +1,6 @@
 ---
 title: Search text, places and vectors
-description: "Full-text search with $text, nearby places with 2dsphere indexes and GeoJSON, and vector similarity for embeddings without a vector index."
+description: "Full-text search with $text, nearby places with 2dsphere indexes and GeoJSON, and Atlas's $search and $vectorSearch without a vector index."
 seo: "Text search, geo search, vector similarity | KalkiDB"
 ---
 
@@ -88,7 +88,41 @@ db.notes.aggregate([
 
 The nearer `likeness` is to 1, the more alike: `tea with milk` comes first. The vectors here have three numbers to be short; a model's have hundreds.
 
-This looks at every document, so put a `$match` before it that leaves thousands of documents rather than millions. There is no vector index, and `$vectorSearch` and Atlas Search are not available.
+This looks at every document, so put a `$match` before it that leaves thousands of documents rather than millions. There is no vector index.
+
+## Search with Atlas's commands
+
+`$search` and `$vectorSearch` work as in MongoDB Atlas, with the same definitions of indexes. In `mongosh`, `db.jackets.createSearchIndex()` makes an index too. Search words, with a wrong letter forgiven:
+
+```js title="shell"
+db.jackets.insertMany([
+  { title: "Red rain jacket", v: [0.9, 0.1, 0.0] },
+  { title: "Wool scarf", v: [0.0, 0.2, 0.9] },
+])
+db.runCommand({ createSearchIndexes: "jackets", indexes: [
+  { name: "default", definition: { mappings: { dynamic: true } } },
+] })
+db.jackets.aggregate([
+  { $search: { text: { query: "rain jaket", path: "title", fuzzy: { maxEdits: 1 } } } },
+  { $project: { _id: 0, title: 1, score: { $meta: "searchScore" } } },
+])
+```
+
+Search by meaning, with the vectors that your model makes:
+
+```js title="shell"
+db.runCommand({ createSearchIndexes: "jackets", indexes: [
+  { name: "by_meaning", type: "vectorSearch", definition: { fields: [
+    { type: "vector", path: "v", numDimensions: 3, similarity: "cosine" },
+  ] } },
+] })
+db.jackets.aggregate([
+  { $vectorSearch: { index: "by_meaning", path: "v", queryVector: [0.8, 0.2, 0.1], numCandidates: 10, limit: 1 } },
+  { $project: { _id: 0, title: 1, score: { $meta: "vectorSearchScore" } } },
+])
+```
+
+Both find the red rain jacket. A search index here is only its definition, and each query reads the whole collection. With 100,000 documents on 4 cores, `$search` over 40 words took 1.4 s and `$vectorSearch` over 768 numbers 0.7 s. Neither works in a sharded cluster. [What is supported of them](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/search.md)
 
 ## Combine searches with $rankFusion
 

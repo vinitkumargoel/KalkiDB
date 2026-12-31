@@ -12,7 +12,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Is KalkiDB a MongoDB alternative that works with my driver and Mongoose?",
-    answer: "Yes, MongoDB's drivers, mongosh and Mongoose work with it, and an application usually only needs another address. In our tests 14,369 of 14,423 cases give the same answer as a real MongoDB 9.0.9. Atlas Search, Queryable Encryption and FIPS mode are not there.",
+    answer: "Yes, MongoDB's drivers, mongosh and Mongoose work with it, and an application usually only needs another address. In our tests 14,369 of 14,423 cases give the same answer as a real MongoDB 9.0.9. Queryable Encryption and FIPS mode are not there.",
     page: "connect",
     link: "Connect your application",
   },
