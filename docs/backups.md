@@ -16,7 +16,10 @@ There are two ways to back up a server while it is in use:
 db.adminCommand({ createBackup: 1, backupDir: "/data/backup-monday" })
 ```
 
-`backupDir` is an absolute path on the server's machine to a directory that does not exist yet, or is empty. The answer says how many `bytes` the
+The [dashboard](dashboard.md) does the same with **Back up now** on its Backups page.
+
+`backupDir` is an absolute path on the server's machine to a directory that does not exist yet, or is empty, or just a name that begins with
+`backup`, for a directory inside the data directory. The answer says how many `bytes` the
 backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB has a command of the same name.
 
 - **Writes go on meanwhile.** The backup holds every write that was confirmed before the command, and may hold some that came during it.

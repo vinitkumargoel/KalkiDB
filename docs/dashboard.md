@@ -13,7 +13,8 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
-| Server | settings, disk, certificate, the log, and the commands for a backup |
+| Backups | **Back up now** ([a copy of the data directory](backups.md)) with its result, the backups in the server's log, and the commands of `mongodump` |
+| Server | settings, disk, certificate and the log |
 
 ## Signing in
 

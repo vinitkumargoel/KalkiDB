@@ -26,6 +26,7 @@ const FILES: &[File] = &[
     ("/app.css", "text/css; charset=utf-8", include_bytes!("web/packed/app.css.z")),
     ("/bson.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/bson.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/app.js.z")),
+    ("/backup.js", "text/javascript; charset=utf-8", include_bytes!("web/packed/backup.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("web/packed/logo.svg.z")),
     ("/icon.svg", "image/svg+xml", include_bytes!("web/packed/icon.svg.z")),
     // a font of this kind is packed already

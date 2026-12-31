@@ -4,7 +4,7 @@
 // usage: node tests/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const binary = option("binary", here("../target/release/kalkidb")), shots = opti
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "collections", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -235,6 +235,47 @@ const tests = {
     await p.click("[role=tab]:text('Indexes')");
     await p.waitForSelector("td:has-text('_id_')");
     await ended(p);
+  },
+
+  async "a backup from the dashboard"() {
+    const server = await serve(), p = await open(server);
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop");
+    await p.screen("backups");
+    await p.waitForSelector("text=The server's log tells of no backup");
+    const name = await p.inputValue("[name=dir]");
+    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.click("text=Back up now");
+    await p.toast("Backup made");
+    await p.waitForSelector("text=Backup made");
+    same(existsSync(`${server.home}/${name}/catalog`), true);
+    await p.waitForSelector(`td:text-matches("${name}$")`);
+    await p.shot("backups");
+    // one that can't be made says why
+    await p.fill("[name=dir]", "somewhere");
+    await p.click("text=Back up now");
+    await p.waitForFunction(() => document.querySelector("#backup-state .say.bad")?.textContent.includes("absolute path"));
+    same(await p.inputValue("[name=dir]"), "somewhere");
+    await ended(p);
+  },
+
+  async "a backup needs the right to make one"() {
+    const server = await serve("--auth"), say = "a long password", boss = await open(server);
+    await boss.fill("[name=pwd]", say);
+    await boss.click("form button.main");
+    await boss.waitForSelector(".tiles");
+    await boss.run(`{ createUser: "reader", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);
+    await ended(boss);
+    const p = await open(server);
+    await p.fill("[name=user]", "reader");
+    await p.fill("[name=pwd]", say);
+    await p.click("form button.main");
+    await p.waitForSelector(".nav");
+    await p.screen("backups");
+    await p.waitForSelector("text=may not read the server's log");
+    await p.click("text=Back up now");
+    await p.waitForFunction(() => document.querySelector("#backup-state .say.bad")?.textContent.includes("may not make backups"));
+    same(p.wrong.filter(w => !/40[13]/.test(w)), []);
+    await p.context().close();
   },
 
   async "large documents can all be reached, page by page"() {

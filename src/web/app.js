@@ -338,7 +338,7 @@ const V = {
     html: () => head("Server", `KalkiDB ${esc(ME.version)}, speaks the MongoDB 9.0 protocol`)
       + `<div class="two"><section><h2>This server</h2>${facts([["Address", esc(address())], D.opts && ["Data folder", esc(D.opts.parsed.storage?.dbPath || "")], D.disk && ["Disk", `${D.used != null ? `${size(D.used)} used by the database, ` : ""}${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free of ${size(D.disk.fsTotalSize)}`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`],
         ["Sign-in", ME.auth ? state("ok", "Required") : state("warn", "Off: start with --auth to require it")], ["Encryption", ME.tls ? state("ok", D.tls?.SSLServerCertificateExpirationDate ? `On, certificate valid until ${D.tls.SSLServerCertificateExpirationDate.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}` : "On") : '<span class="help">Off</span>']])}${D.host ? "" : `<p class="help">Your user may see no more than this.</p>`}</section>
-<section><h2>Back up and restore</h2><p class="help">Run these on any machine that has MongoDB's tools.${ME.auth ? " They ask for the password." : ""}</p>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</section></div>
+<section><h2>Back up and restore</h2><p>Back up the server, and see the backups made, under <a href="#backups">Backups</a>.</p></section></div>
 ${D.log ? `<section><div class="head"><h2>Log</h2><label class="search"><input id="logq" placeholder="Search the log" aria-label="Search the log" value="${esc(S.log)}"></label></div><div id="log">${logRows()}</div></section>` : ""}`,
   },
 };
@@ -597,7 +597,7 @@ ${location.protocol === "http:" && !here() ? alert("<b>This connection isn't enc
 <label>Username<input name="user" autocomplete="username" ${first ? 'value="admin"' : ""} required autofocus></label><label>Password<input name="pwd" type="password" autocomplete="${first ? "new-password" : "current-password"}" ${first ? 'minlength="12"' : ""} required>${first ? '<span class="help">At least 12 characters.</span>' : ""}</label><p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button><p class="help">${first ? "Only a browser on the server's own machine sees this page." : "Use the name and password of any database user. You see what that user may see."}</p></form></div></div>` };
 
 // ---- drawing ----
-const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", server: "Server" };
+const NAV = { overview: "Overview", collections: "Collections", "slow-queries": "Slow queries", connections: "Connections", users: "Users", agents: "Agents", "api-keys": "API keys", replication: "Replication", backups: "Backups", server: "Server" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
 const inside = () => ME.auth === false || !!ME.user;
 const where = () => V[location.hash.slice(1)] ? location.hash.slice(1) : "overview";
@@ -841,4 +841,5 @@ setInterval(async () => {
   catch (e) { if (e.code === "gone" && !D.fail) { D.fail = e; draw() } }
   busy = false;
 }, 1000);
-api("state").then(r => { ME = r; go() }, e => { ME = { failed: e.message }; draw() });
+// the scripts after this one add their pages and buttons first
+addEventListener("DOMContentLoaded", () => api("state").then(r => { ME = r; go() }, e => { ME = { failed: e.message }; draw() }));
