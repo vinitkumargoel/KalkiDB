@@ -87,6 +87,7 @@ def md5(b):
 
 
 members, fixed, wrong = [], {}, []
+lone = [None]   # when the primary was damaged
 stop, reads, writes = threading.Event(), [0], [0]
 
 
@@ -117,7 +118,14 @@ def writer(n, kept):
                 target.s3.delete_object(Bucket="docs", Key=key)
                 kept.pop(key, None)
             else:
-                target.s3.put_object(Bucket="docs", Key=key, Body=body)
+                start = time.monotonic()
+                try:
+                    target.s3.put_object(Bucket="docs", Key=key, Body=body)
+                except ClientError as e:
+                    # its content was damaged on the primary before any other member had it: nobody can mend that, so it has to be refused
+                    if not ("too few members have taken" in str(e) and lone[0] and start < lone[0] + .5):
+                        raise
+                    target.s3.put_object(Bucket="docs", Key=key, Body=body)
                 kept[key] = md5(body)
             writes[0] += 1
         except Exception as e:
@@ -181,6 +189,8 @@ try:
     others = [m for m in members if m is not target]
     for hurt in ([others[0]], [target], others):
         n = [damage(m, .3) for m in hurt]
+        if target in hurt:
+            lone[0] = time.monotonic()
         start, most = time.monotonic(), 0
         while time.monotonic() - start < 6:
             most = max([most, *(counts(m)["damaged"] for m in hurt)])
