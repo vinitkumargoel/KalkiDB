@@ -1,67 +1,57 @@
 ---
 // The honest part: each limit, what it means for you and what to do about it. From docs/limits.md and docs/files.md.
+// The opening's note about the beta leads to #before.
 import GuideLink from "./GuideLink.astro";
 ---
 
 <section class="wrap" aria-labelledby="before">
   <header>
     <h2 id="before">What to know before you rely on it</h2>
-    <p class="lead">KalkiDB is in beta. A single server passes all our tests that kill it, cut its power, fill its disk and attack it.</p>
+    <p class="lead">KalkiDB is in beta, and nobody has run it in production. A single server passes all our tests that kill it, cut its power, fill its disk and attack it, but tests are not a year of your traffic.</p>
+    <p><strong>So run it beside what you use now,</strong> and let <code>--backupTo</code> save every change to another place.</p>
+    <p class="all"><GuideLink page="limits">All limits and differences from MongoDB</GuideLink></p>
   </header>
 
-  <div class="columns" aria-hidden="true"><span>The limit</span><span>What it means</span><span>What to do</span></div>
   <ul>
     <li>
-      <h3>Nobody has run it in production</h3>
-      <p>Tests are not a year of your application's traffic.</p>
-      <p><span>What to do: </span>Run it beside what you use now. <code>--backupTo</code> saves every change to another place.</p>
-    </li>
-    <li>
-      <h3>The S3 part is new and not complete</h3>
-      <p>From the end of December 2026. No object lock, access lists, policies beyond public reading, own encryption keys, replication to elsewhere or sharded clusters.</p>
-      <p><span>What to do: </span>Keep a copy of files you can't lose, and check that your program needs none of these. A request for one is refused.</p>
+      <h3>File storage is new, and not all of S3</h3>
+      <p>It came at the end of December 2026 and lacks object lock, access lists and encryption, among others. Keep a copy of what you can't lose. <a href="/s3-compatible-storage">What works</a></p>
     </li>
     <li>
       <h3>Files are on your own disks</h3>
-      <p>On one server or its replica set, not in several data centres.</p>
-      <p><span>What to do: </span>Back up with <code>--backupTo</code>, as <code>mongodump</code> leaves file content out. To survive the loss of a building, use Amazon S3.</p>
+      <p>On one server or its replica set, not in several data centres. To survive the loss of a building, use Amazon S3.</p>
     </li>
     <li>
       <h3>Indexes must fit in memory</h3>
-      <p>A million documents with one extra index take 23 MB.</p>
-      <p><span>What to do: </span>Give the server memory. When indexes fill it, new documents are refused (code 146).</p>
+      <p>A million documents with one extra index take 23 MB. When indexes fill the memory, new documents are refused.</p>
     </li>
     <li>
       <h3>Sharding is new</h3>
-      <p>It passes tests that kill servers while data moves, but faults that lost writes were fixed only recently.</p>
-      <p><span>What to do: </span>Take a single server or a replica set where you can.</p>
+      <p>Faults that lost writes were fixed only recently. Take a single server or a replica set. S3, MCP and HTTP don't work in a sharded cluster.</p>
     </li>
     <li>
       <h3>A power cut can lose 100 ms</h3>
-      <p>As with MongoDB's defaults. A crash of the database alone loses no answered write.</p>
-      <p><span>What to do: </span>Write with <code>j: true</code> what must not be lost.</p>
+      <p>As with MongoDB's defaults. Write with <code>j: true</code> what must not be lost. A crash of the database alone loses no answered write.</p>
+    </li>
+    <li>
+      <h3>No vector search, Atlas Search or OAuth</h3>
+      <p>There is text search and geo search. Agents need a key, so programs that can only sign in with OAuth can't connect yet.</p>
     </li>
   </ul>
-  <p class="all"><GuideLink page="limits">All limits and differences from MongoDB</GuideLink></p>
 </section>
 
 <style>
-  header { display: grid; gap: 1.25rem; margin-bottom: 2rem; }
-  .columns, li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1.25fr); gap: 0.5rem 2.5rem; }
-  .columns { padding-bottom: 0.75rem; color: var(--muted); font-size: var(--text-small); }
-  ul { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
-  li { padding-block: 0.875rem; border-top: 1px solid var(--line); }
-  h3 { line-height: 1.35; }
-  li p { color: var(--muted); line-height: 1.5; font-size: 1rem; }
-  li p + p { color: var(--ink); }
-  li span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  li code { overflow-wrap: anywhere; }
-  .all { margin-top: 1.25rem; }
+  section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
+  header { display: grid; gap: 1.25rem; }
   .all :global(a) { display: inline-block; padding-block: 0.5rem; }
-  @media (max-width: 56rem) {
-    .columns { display: none; }
-    li { grid-template-columns: minmax(0, 1fr); }
-    li p + p { margin-top: 0.25rem; }
-    li span { position: static; width: auto; height: auto; overflow: visible; clip-path: none; font-weight: 600; }
-  }
+  ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 clamp(1.5rem, 3vw, 3rem); margin: 0; padding: 0; list-style: none; }
+  li { padding-block: 1.25rem 1.75rem; border-top: 1px solid var(--edge); }
+  h3 { line-height: 1.35; }
+  li p { margin-top: 0.5rem; color: var(--muted); font-size: 1rem; line-height: 1.55; }
+  code { white-space: nowrap; }
+  li code { color: var(--ink); }
+  li a { display: inline-block; color: var(--ink); }
+  @media (max-width: 62rem) { section { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 38rem) { ul { grid-template-columns: minmax(0, 1fr); } li { padding-bottom: 1.25rem; } }
+  @media (pointer: coarse) { li a { padding-block: 0.625rem; } }
 </style>

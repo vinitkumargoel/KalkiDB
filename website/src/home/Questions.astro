@@ -1,5 +1,6 @@
 ---
 // The questions people ask before they try it. Each answer is in the HTML, folded away with details, so that it opens without JavaScript.
+import Head from "../ui/Head.astro";
 import GuideLink from "./GuideLink.astro";
 import { questions } from "./questions";
 
@@ -14,7 +15,7 @@ const columns = [questions.slice(0, half), questions.slice(half)];
 ---
 
 <section class="wrap" aria-labelledby="questions">
-  <h2 id="questions">Drivers, AI agents, hosting and cost: short answers</h2>
+  <Head id="questions" title="Questions people ask first" />
   <div class="columns">
     {columns.map((column, at) => (
       <div>
@@ -36,8 +37,7 @@ const columns = [questions.slice(0, half), questions.slice(half)];
 </section>
 
 <style>
-  h2 { max-width: 40rem; }
-  .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(2rem, 5vw, 4rem); align-items: start; margin-top: clamp(1.5rem, 3vw, 2.5rem); }
+  .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(2rem, 5vw, 4rem); align-items: start; }
   details { border-top: 1px solid var(--line); }
   summary { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 3.75rem; padding-block: 0.875rem; cursor: pointer; list-style: none; }
   summary::-webkit-details-marker { display: none; }

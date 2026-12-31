@@ -3,18 +3,26 @@
 // again when the dashboard's design changes; they all have the same size, so that nothing moves when the screen is changed.
 import overview from "./dashboard-light.png";
 import overviewDark from "./dashboard-dark.png";
+import agents from "./dashboard-agents-light.png";
+import agentsDark from "./dashboard-agents-dark.png";
 import files from "./dashboard-files-light.png";
 import filesDark from "./dashboard-files-dark.png";
 import slow from "./dashboard-slow-light.png";
 import slowDark from "./dashboard-slow-dark.png";
-import { Image } from "astro:assets";
-import GuideLink from "./GuideLink.astro";
+import Head from "../ui/Head.astro";
+import Tabs from "../ui/Tabs.astro";
+import Screen from "./Screen.astro";
 
 const screens = [
   {
     id: "overview", name: "Overview", light: overview, dark: overviewDark,
     alt: "Dashboard overview with the database and S3 addresses, figures and charts for operations, response time, file requests and memory, and a health list.",
     text: "Operations, response time, file requests, connections, processor and memory, each with its chart. The health list says what needs an index and how full the disk is.",
+  },
+  {
+    id: "agents", name: "Agents", light: agents, dark: agentsDark,
+    alt: "The page Agents: two changes that Claude Code asks for wait for a review, and two agents are listed with the collections they may read or change.",
+    text: "Make a key for each AI agent, choose what it may read or change, and approve or refuse what it asks for. Every change stays on record, with the documents before and after.",
   },
   {
     id: "files", name: "Files", light: files, dark: filesDark,
@@ -27,75 +35,14 @@ const screens = [
     text: "The last 200 slow operations: when each ran, why it was slow and which index would save the most time, with a button that creates it.",
   },
 ];
-const sizes = { widths: [640, 1100, 1600, 2400], sizes: "(min-width: 80rem) 75rem, 94vw" };
 ---
 
 <section class="wrap" aria-labelledby="dashboard">
-  <header>
-    <h2 id="dashboard">One dashboard for collections and buckets</h2>
-    <p class="lead">It is part of the program, so there is nothing else to install: start the server and open port 28017 in a browser. It loads nothing from the internet. <GuideLink page="dashboard">Around the dashboard</GuideLink></p>
-  </header>
-  <div id="screens">
-    <div class="tabs" role="tablist" aria-label="Screen of the dashboard">
-      {screens.map((screen, i) => (
-        <button type="button" role="tab" id={`screen-tab-${screen.id}`} aria-controls={`screen-${screen.id}`} aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1}>{screen.name}</button>
-      ))}
-    </div>
-    {screens.map((screen, i) => (
-      <figure role="tabpanel" id={`screen-${screen.id}`} aria-labelledby={`screen-tab-${screen.id}`} hidden={i !== 0}>
-        <Image class="light" src={screen.light} alt={screen.alt} {...sizes} />
-        <Image class="dark" src={screen.dark} alt={screen.alt} {...sizes} />
-        <figcaption class="muted">{screen.text}</figcaption>
-      </figure>
-    ))}
-  </div>
+  <Head id="dashboard" shape="side" title="See all of it in one dashboard" lead="Documents, files, AI agents and slow queries, on port 28017 as soon as the server runs. It is part of the program and loads nothing from the internet." link={{ href: "/guide/dashboard", label: "Tour the dashboard" }} />
+  <Tabs label="Screen of the dashboard" frame="plain" items={screens.map(({ id, name }) => ({ id, name }))}>
+    <Screen slot="overview" {...screens[0]} />
+    <Screen slot="agents" {...screens[1]} />
+    <Screen slot="files" {...screens[2]} />
+    <Screen slot="slow" {...screens[3]} />
+  </Tabs>
 </section>
-
-<script>
-  const box = document.getElementById("screens")!;
-  const tabs = [...box.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-  const choose = (tab: HTMLButtonElement) => {
-    for (const other of tabs) {
-      const on = other === tab;
-      other.setAttribute("aria-selected", String(on));
-      other.tabIndex = on ? 0 : -1;
-      document.getElementById(other.getAttribute("aria-controls")!)!.hidden = !on;
-    }
-  };
-  tabs.forEach((tab, i) => {
-    tab.addEventListener("click", () => choose(tab));
-    tab.addEventListener("keydown", (event) => {
-      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: -1 }[event.key];
-      if (to === undefined) return;
-      event.preventDefault();
-      const next = tabs.at(to % tabs.length)!;
-      choose(next);
-      next.focus();
-    });
-  });
-</script>
-
-<style>
-  header { display: grid; gap: 1.25rem; margin-bottom: clamp(2rem, 5vw, 3rem); }
-  .tabs { display: flex; gap: 0.25rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
-  .tabs button { min-height: 2.875rem; padding: 0 0.875rem; border: 0; background: none; color: var(--muted); font: 500 0.9375rem var(--sans); cursor: pointer; white-space: nowrap; }
-  .tabs button:first-child { padding-left: 0.125rem; }
-  .tabs button:hover { color: var(--ink); }
-  .tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); }
-  .tabs button:focus-visible { outline-offset: -3px; }
-  img { width: 100%; aspect-ratio: 16 / 9; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); }
-  figcaption { max-width: var(--measure); margin-top: 1rem; }
-  .dark { display: none; } /* and so it isn't loaded: pictures are lazy, as are those of the screens that are not chosen */
-  @media (prefers-color-scheme: dark) {
-    :global(:root:not([data-theme="light"])) .dark { display: block; }
-    :global(:root:not([data-theme="light"])) .light { display: none; }
-  }
-  :global(:root[data-theme="dark"]) .dark { display: block; }
-  :global(:root[data-theme="dark"]) .light { display: none; }
-  @media (scripting: none) {
-    /* without scripts the tabs can't work, so all screens stand below each other */
-    .tabs { display: none; }
-    figure[hidden] { display: block; }
-    figure + figure { margin-top: 2.5rem; }
-  }
-</style>
