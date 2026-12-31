@@ -1,0 +1,234 @@
+//! The change log: who changed what, and when. docs/dashboard.md.
+//!
+//! Noted are the changes that a person makes on the dashboard, and from every program the commands that change users, roles,
+//! collections, indexes and settings. Documents that programs write are not: that would double each of their writes.
+//!
+//! It is a file of its own beside the data, so that no command can change it: BSON documents, one after the other. Each member of a
+//! set notes what was done through it.
+use crate::base::clock::now_ms;
+use crate::commands::cmd::Cx;
+use crate::storage::people::MEMBER_ID;
+use crate::types::bson::*;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The directory for the file inside the data directory.
+pub const DIR: &str = "changes";
+/// A file is this large at most. There are two: the one that is written, and the one before it.
+const MOST: u64 = 8 << 20;
+/// Commands that change who may do what, what there is, or how the server runs. They are noted whoever sends them.
+const ALWAYS: &[&str] = &[
+    "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
+    "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "collMod",
+    "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
+    "replSetStepDown", "replSetFreeze", "replSetMaintenance", "killOp",
+];
+/// What createIndexes says when it had nothing to do, as when a program that starts sends it again.
+const NOTHING_NEW: &[u8] = b"all indexes already exist";
+
+struct Open {
+    file: File,
+    len: u64,
+}
+pub struct History {
+    dir: PathBuf,
+    open: Mutex<Open>,
+}
+/// One change. Empty texts and a missing number are left out.
+#[derive(Default)]
+pub struct Change<'a> {
+    pub by: &'a str,
+    pub from: &'a str,
+    pub via: &'a str,
+    pub did: &'a str,
+    pub on: &'a str,
+    pub what: &'a str,
+    pub n: Option<i64>,
+}
+
+/// The documents at the beginning of these bytes, and how many bytes they take. What follows them was cut off as it was written.
+fn whole(b: &[u8]) -> (Vec<&[u8]>, usize) {
+    let (mut all, mut at) = (vec![], 0);
+    while let Some(len) = b.get(at..at + 4).map(|l| rd32(l) as usize) {
+        let Some(d) = b.get(at..at.saturating_add(len)).filter(|d| len >= 5 && validate_sent(d).is_ok_and(|v| v.len() == len)) else { break };
+        all.push(d);
+        at += len;
+    }
+    (all, at)
+}
+
+impl History {
+    pub fn open(dir: &Path) -> io::Result<History> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join("changes.bson");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let old = fs::read(&path)?;
+        let len = whole(&old).1;
+        if len < old.len() {
+            file.set_len(len as u64)?;
+        }
+        Ok(History { dir: dir.into(), open: Mutex::new(Open { file, len: len as u64 }) })
+    }
+    pub fn add(&self, c: &Change) {
+        let d = doc(|o| {
+            o.date("t", now_ms());
+            for (k, v) in [("by", c.by), ("from", c.from), ("via", c.via), ("did", c.did), ("on", c.on), ("what", c.what)] {
+                if !v.is_empty() {
+                    let cut = (0..=v.len().min(500)).rev().find(|&i| v.is_char_boundary(i)).unwrap_or(0);
+                    o.str(k, &v[..cut]);
+                }
+            }
+            c.n.iter().for_each(|n| o.i64("n", *n));
+        });
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.len + d.len() as u64 > MOST {
+            let (now, before) = (self.dir.join("changes.bson"), self.dir.join("changes.old.bson"));
+            // (a disk that refuses this lets the file grow, which is better than losing the changes)
+            if fs::rename(&now, before).is_ok()
+                && let Ok(file) = OpenOptions::new().create(true).append(true).open(&now)
+            {
+                *open = Open { file, len: 0 };
+            }
+        }
+        match open.file.write_all(&d) {
+            Ok(()) => open.len += d.len() as u64,
+            // what is half there would hide all that comes after it
+            Err(e) => {
+                let _ = open.file.set_len(open.len);
+                crate::base::report::say('W', "CONTROL", &format!("a change could not be noted: {e}"));
+            }
+        }
+    }
+    /// The newest first: at most `most` of those that hold `find`, after the first `skip` of them. And whether there are more.
+    pub fn read(&self, find: &str, skip: usize, most: usize) -> (Vec<Vec<u8>>, bool) {
+        let find = find.to_lowercase();
+        let holds = |d: &[u8]| find.is_empty() || ["by", "from", "via", "did", "on", "what"].iter().any(|k| opt_str(d, k).is_some_and(|v| v.to_lowercase().contains(&find)));
+        let (mut found, mut passed) = (vec![], 0);
+        for name in ["changes.bson", "changes.old.bson"] {
+            let bytes = fs::read(self.dir.join(name)).unwrap_or_default();
+            for d in whole(&bytes).0.into_iter().rev().filter(|d| holds(d)) {
+                if passed < skip {
+                    passed += 1;
+                } else if found.len() < most {
+                    found.push(d.to_vec());
+                } else {
+                    return (found, true);
+                }
+            }
+        }
+        (found, false)
+    }
+}
+
+/// An `_id` in the few letters that the log has room for.
+fn id_text(id: &El) -> String {
+    let mut o = vec![];
+    let d = doc(|o| o.el(id));
+    crate::types::ejson::write_plain(&d, &mut o).map_or_else(|_| String::new(), |()| String::from_utf8_lossy(&o).into_owned())
+}
+/// The document that an update or delete names by its `_id`, if it is one statement that does so.
+fn named(cx: &Cx, list: &str) -> String {
+    let mut all = get(cx.body, list.as_bytes()).filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).map(|s| s.v).collect::<Vec<_>>();
+    if let Some((_, docs)) = cx.seqs.iter().find(|s| s.0 == list) {
+        all.extend(whole(docs).0);
+    }
+    let [one] = &all[..] else { return String::new() };
+    of_filter(&opt_doc(one, "q"))
+}
+fn of_filter(q: &[u8]) -> String {
+    let mut fields = iter(q);
+    match (fields.next(), fields.next()) {
+        (Some(e), None) if e.key == b"_id" && e.t != DOC => id_text(&e),
+        _ => String::new(),
+    }
+}
+/// What more there is to say than the command and where it ran. No values of documents or settings: they may be anything.
+fn what(cx: &Cx) -> String {
+    let arg = cx.arg.as_str().unwrap_or("");
+    match cx.name {
+        "createUser" | "updateUser" | "dropUser" | "grantRolesToUser" | "revokeRolesFromUser" | "createRole" | "updateRole" | "dropRole" | "grantPrivilegesToRole" | "revokePrivilegesFromRole" | "grantRolesToRole"
+        | "revokeRolesFromRole" => {
+            let mut s = arg.to_string();
+            // which of its parts, never what is in them
+            if cx.name == "updateUser" {
+                let parts: Vec<&str> = [("pwd", "password"), ("roles", "roles"), ("customData", "custom data"), ("authenticationRestrictions", "restrictions")].iter().filter(|p| get(cx.body, p.0.as_bytes()).is_some()).map(|p| p.1).collect();
+                s = format!("{s}: {}", parts.join(", "));
+            }
+            s
+        }
+        "twoStep" => format!("{arg}: {}", match get(cx.body, b"set") {
+            None => "turned off",
+            Some(d) => opt_str(d.v, "told").unwrap_or("changed"),
+        }),
+        "renameCollection" => format!("to {}", opt_str(cx.body, "to").unwrap_or("")),
+        "createIndexes" => get(cx.body, b"indexes").iter().flat_map(|l| l.items()).filter_map(|i| opt_str(i.v, "name")).collect::<Vec<_>>().join(", "),
+        "dropIndexes" => get(cx.body, b"index").and_then(|e| e.as_str()).unwrap_or("").into(),
+        "setParameter" | "setClusterParameter" => iter(cx.body).skip(1).filter(|e| !e.key.starts_with(b"$") && !matches!(e.key, b"lsid" | b"writeConcern" | b"comment")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect::<Vec<_>>().join(", "),
+        "update" => named(cx, "updates"),
+        "delete" => named(cx, "deletes"),
+        "findAndModify" => of_filter(&opt_doc(cx.body, "query")),
+        _ => String::new(),
+    }
+}
+/// Notes a command that is over, if it is one that the log is for.
+pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
+    let Some(history) = cx.srv.history.get() else { return };
+    // what the members of a cluster send each other is noted where a client has asked for it
+    if failed.is_some() || cx.sess.ids == [MEMBER_ID] {
+        return;
+    }
+    let always = ALWAYS.contains(&cx.name);
+    if !(always || cx.sess.person && cx.writes()) {
+        return;
+    }
+    if cx.name == "createIndexes" && reply.windows(NOTHING_NEW.len()).any(|w| w == NOTHING_NEW) {
+        return;
+    }
+    let did = &cx.tally.did;
+    let n = match cx.name {
+        "insert" => Some(did[0]),
+        "update" => Some(cx.tally.nmod + did[0]),
+        "delete" => Some(did[2]),
+        _ => None,
+    };
+    if n == Some(0) {
+        return;
+    }
+    let what = what(cx);
+    // the roles that the dashboard makes for keys of its own are noted as what was done with the key
+    if cx.db == "$external" && ["agent.", "app.", "s3."].iter().any(|k| what.starts_with(k)) {
+        return;
+    }
+    let arg = cx.arg.as_str().unwrap_or("");
+    let on = match cx.name {
+        "renameCollection" => arg.to_string(),
+        "create" | "drop" | "createIndexes" | "dropIndexes" | "collMod" | "insert" | "update" | "delete" | "findAndModify" | "compact" | "convertToCapped" => format!("{}.{arg}", cx.db),
+        _ => cx.db.to_string(),
+    };
+    let by = cx.sess.users.iter().map(|u| format!("{}@{}", u.0, u.1)).collect::<Vec<_>>().join(", ");
+    history.add(&Change { by: &by, from: &cx.sess.client.to_string(), via: cx.sess.who.app(), did: cx.name, on: &on, what: &what, n });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_newest_come_first_and_half_of_one_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("kalkidb-changes-{}", crate::base::hash::hex(&random_bytes::<8>())));
+        let h = History::open(&dir).unwrap();
+        for who in ["anna@admin", "bob@admin", "anna@admin"] {
+            h.add(&Change { by: who, did: "drop", on: "shop.x", ..Default::default() });
+        }
+        let (all, more) = h.read("", 0, 2);
+        assert!(all.len() == 2 && more && opt_str(&all[0], "by") == Some("anna@admin") && opt_str(&all[1], "by") == Some("bob@admin"));
+        let (found, more) = h.read("ANNA", 1, 5);
+        assert!(found.len() == 1 && !more);
+        OpenOptions::new().append(true).open(dir.join("changes.bson")).unwrap().write_all(&[200, 0, 0, 0, 3]).unwrap();
+        let h = History::open(&dir).unwrap();
+        h.add(&Change { by: "eve@admin", did: "drop", ..Default::default() });
+        assert_eq!(h.read("", 0, 9).0.len(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

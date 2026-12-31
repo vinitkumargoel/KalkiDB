@@ -48,17 +48,26 @@ const door = () => {
 <div class="a-host">${sign(safe ? "lock" : near ? "server" : "unlock")}<span class="cut">${esc(location.host)}</span>${safe ? state("ok", "Encrypted") : near ? '<span class="help">This machine</span>' : state("warn", "Not encrypted")}</div>
 ${!safe && !near ? alert("<b>Others on the network could read your password.</b> Start the server with <code>--tlsMode</code>, or come through an SSH tunnel.", "warn") : ""}
 <label>Username<input name="user" autocomplete="username" autocapitalize="none" spellcheck="false" ${first ? 'value="admin"' : ""} required autofocus></label>${secretField(first)}
+<label class="a-code" hidden>Code<input name="code" inputmode="numeric" autocomplete="one-time-code" spellcheck="false"><span class="help">The six digits that your authenticator app shows, or a spare code.</span></label>
 ${first ? "" : '<details><summary>Another authentication database</summary><label>Authentication database<input name="db" placeholder="admin" autocomplete="off" autocapitalize="none" spellcheck="false"></label></details>'}
-<p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button></form>
+<p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button>${ME.sso && !first ? `<a class="btn t-sso" href="/sso/start">Sign in with ${esc(ME.sso)}</a>` : ""}</form>
 <footer class="help">${first ? "Only a browser on the server's own machine sees this page." : "You see what your user has access to. A sign-in lasts 12 hours."}</footer></div>
 <div class="a-poster"><img src="logo.svg" alt="KalkiDB"><ul>${[["databases", "Databases", "Works with MongoDB drivers"], ["buckets", "Buckets", "Works with S3 tools"], ["metrics", "Metrics", "Live, and for the last 24 hours"]].map(([k, t, text]) => `<li>${sign(k)}<span><b>${t}</b><span>${text}</span></span></li>`).join("")}</ul></div></div>`;
 };
 /** Starts the page afresh, so that nothing is left of what another user saw. */
 async function enter(path, f) {
-  try { await api(path, { user: f.get("user"), pwd: f.get("pwd"), ...f.get("db")?.trim() && { db: f.get("db").trim() } }) } catch (e) {
+  let r;
+  try { r = await api(path, { user: f.get("user"), pwd: f.get("pwd"), ...f.get("db")?.trim() && { db: f.get("db").trim() }, ...f.get("code")?.trim() && { code: f.get("code").trim() } }) } catch (e) {
     const secs = e.code === 429 && +/(\d+) seconds/.exec(e.message)?.[1];
     if (secs) setTimeout(() => pause(secs)); // (after submit() has given the button back)
     throw e;
+  }
+  // the password is right, and this user has two-step sign-in
+  if (r.code) {
+    const field = $(".a-form .a-code");
+    field.hidden = false;
+    setTimeout(() => $("input", field).focus()); // (after submit() has given the button back)
+    return;
   }
   location.reload();
 }
@@ -111,13 +120,14 @@ const filesOf = s => s.full || s.files === "readWrite" || s.grants.some(g => g.d
 const FILES_TOLD = { "": '<span class="help">None</span>', read: "View", readWrite: "View and edit" };
 const USER_KINDS = [["", "All", () => true], ["full", "Full access", u => u.has.full], ["some", "Limited", u => !u.has.full]];
 async function loadUsers() {
-  const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]);
+  const [r, , two] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null, ME.auth ? may(own("twostep", { do: "who" })) : null]);
+  D.twoStep = new Set(two?.users);
   D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app|s3)\./.test(u.user))).map(u => ({ ...u, has: rolesIn(u.roles) }));
 }
 function userRows() {
   const q = (S.userq || "").toLowerCase(), kind = USER_KINDS.find(k => k[0] === (S.userkind || ""))[2];
   const rows = D.users.map((u, i) => [u, i]).filter(([u]) => (!q || `${u.user} ${u.db} ${u.roles.map(r => `${r.role} ${r.db}`).join(" ")}`.toLowerCase().includes(q)) && kind(u));
-  return table(["User", "Database access", "Bucket access"], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? ' <span class="tag">You</span>' : ""), u.db === "admin" ? "" : `Signs in on ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : tagsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td>${FILES_TOLD[filesOf(u.has)]}</td></tr>`), "No user matches.");
+  return table(["User", "Database access", "Bucket access"], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? ' <span class="tag">You</span>' : "") + (D.twoStep.has(`${u.db}.${u.user}`) ? ' <span class="tag">Two-step</span>' : ""), u.db === "admin" ? "" : `Signs in on ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : tagsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td>${FILES_TOLD[filesOf(u.has)]}</td></tr>`), "No user matches.");
 }
 function usersPage() {
   const all = D.users || [];
@@ -161,7 +171,7 @@ async function openUser(i, tr) {
   const u = D.users[i], r = await may(look(u.db, { usersInfo: { user: u.user, db: u.db }, showPrivileges: true })), rights = r?.users[0]?.inheritedPrivileges, dbs = [...new Set([...D.dbs, ...u.has.grants.map(g => g.db)])].filter(d => d !== "*" && !HIDDEN.has(d)).slice(0, 30);
   const old = ME.user;
   openSide(esc(u.user), `<div class="a-id">${face(u.user)}<div>${u.has.full ? fullTag : "<b>Limited access</b>"}<p class="help">${isMe(u) ? "This is you. " : ""}Signs in on the database ${esc(u.db)}${u.mechanisms?.length ? ` with ${esc(u.mechanisms.join(" or "))}` : ""}.</p></div></div>
-${manageRow(btn("rights", "Edit access", "", i), btn("password", "Change password", "", i), isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
+${manageRow(btn("rights", "Edit access", "", i), btn("password", "Change password", "", i), D.twoStep.has(`${u.db}.${u.user}`) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
 ${rights && dbs.length ? `<section><h3>Effective access</h3>${table(["Database", ...DOES.map(d => d[0])], dbs.map(d => `<tr><td><span class="named">${sign("databases")}<b>${esc(d)}</b></span></td>${reach(rights, d).map(k => `<td>${REACHED()[k]}</td>`).join("")}</tr>`), "", "wideonly a-matrix")}</section>` : ""}
 <section><h3>Roles</h3><div class="row">${u.roles.map(r => `<span class="tag mono" title="${esc(r.role)} on ${esc(r.db)}">${esc(r.role)}<span class="help"> on ${esc(r.db)}</span></span>`).join("") || '<span class="help">None, so this user can sign in and do nothing.</span>'}</div></section>
 ${ME.auth ? `<section><h3>Connection string</h3>${copy(uri("<password>").replace(`//${encodeURIComponent(old)}:`, `//${encodeURIComponent(u.user)}:`).replace(/authSource=[^&]*/, `authSource=${encodeURIComponent(u.db)}`))}<p class="help">Replace &lt;password&gt; with the password of this user.</p></section>` : ""}`, tr);
@@ -504,6 +514,7 @@ Object.assign(ACT, {
     if (isMe(u)) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
     say("Password changed.");
   }) },
+  twostepreset: i => { const u = D.users[i]; twoStepOff(u.user, u.db, again) },
   deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
 
   newkey: async () => { await formNames(); askLong("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }) },

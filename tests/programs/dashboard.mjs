@@ -17,7 +17,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
