@@ -201,7 +201,8 @@ fn check_values(c: &Call) -> Result<(), No> {
     }
     if c.about.is_empty() || c.about == "acl" {
         buckets::stays_private(c)?;
-    } else if r.header("x-amz-acl").is_some() {
+    // (some programs send it empty with every request, which asks for nothing)
+    } else if r.header("x-amz-acl").is_some_and(|v| !v.is_empty()) {
         return Err(refused("acl"));
     }
     if r.method == Method::Put && r.header("content-range").is_some() {

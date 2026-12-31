@@ -55,6 +55,8 @@ pub(super) struct Health {
     pub(super) maintenance: i32,
     /// When the disk last did not answer for longer than the set does without a primary. None: it is well, and has been for a while.
     pub(super) stuck: Option<Instant>,
+    /// Since when the disk has had no room for new writes. None: it has.
+    pub(super) full: Option<Instant>,
     /// It has said that there is no room to copy everything.
     pub(super) no_room_told: bool,
 }

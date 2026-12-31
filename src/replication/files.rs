@@ -21,6 +21,7 @@ pub use lacking::{Member, lacking};
 pub use mend::mend;
 
 use crate::base::err::*;
+use crate::base::report;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::repl;
@@ -65,6 +66,8 @@ const AGAIN: (Duration, Duration) = (Duration::from_millis(500), Duration::from_
 const RUN: usize = 256;
 /// A pause while there is nothing to be told of.
 const SOON: Duration = Duration::from_millis(50);
+/// Once the pause for a blob that no card names has grown to this, nobody asks for it any more.
+const GIVE_UP: Duration = Duration::from_secs(30);
 
 /// Where a card is: its collection and its record.
 type Place = (u32, u32);
@@ -483,17 +486,24 @@ impl Shared {
                 self.rest(|l| !l.now.is_empty());
                 continue;
             };
-            // the file may have been replaced or deleted since
+            // the file may have been replaced or deleted since. A member that may save the changes fetches it all the same, as long as
+            // somebody has it: the backup has the changes that named it
             let card = cards(srv).into_iter().find(|c| c.id == lack.card.0);
             let wanted = card.is_some_and(|c| c.read().doc(&srv.db.log, lack.card.1).is_some_and(|d| named(d).any(|i| i == id)));
-            let here = !wanted
+            let heir = srv.db.blobs.is_heir();
+            let here = !wanted && !heir
                 || self.bring(r, srv, &id, None, false).unwrap_or_else(|e| {
                     eprintln!("replication: cannot store the content of a file: {}", e.msg);
                     // (a full disk stays full for a while)
                     std::thread::sleep(Duration::from_secs(1));
                     false
                 });
-            self.done(id, lack, here);
+            // (of one that no file has any more, there may be no copy left)
+            let gone = !here && !wanted && lack.pause >= GIVE_UP;
+            if gone {
+                report::say('W', "BACKUP", &format!("the content of a file that has been replaced or deleted since is on no member any more, so the backup lacks it ({})", crate::base::hash::hex(&id)));
+            }
+            self.done(id, lack, here || gone);
         }
     }
     /// Waits for a moment, or until something is so.

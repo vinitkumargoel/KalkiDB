@@ -1,5 +1,6 @@
 //! Full backups for an archive: the copy that createBackup makes too (snapshot.rs), but sent away file by file, and only those files
 //! that are not there yet.
+use crate::backups::writer::own_name;
 use crate::backups::archive::{Archive, Full, Piece, object_of, writer_of};
 use crate::backups::files;
 use crate::backups::keeper::{Keeper, Reach, Told};
@@ -183,7 +184,7 @@ fn is_writer(k: &Keeper, srv: &Server, line: &str) -> bool {
         return true;
     }
     let d = k.reach().and_then(|r| r.archive.vault.get_doc(&writer_of(line)).ok());
-    d.is_some_and(|d| opt_str(&d, "host") == Some(&srv.host()))
+    d.is_some_and(|d| opt_str(&d, "host") == Some(&own_name(srv)))
 }
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.

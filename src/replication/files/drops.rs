@@ -4,8 +4,8 @@
 //! The primary drops blobs once a majority has the change that no card names them after. Another member may still have the old card, so it
 //! waits until it has all that the primary had then, and knows that nobody can take that back.
 //!
-//! With `--backupTo` all this is left to the sweep, which takes an hour or two: when the member that saves the changes is lost, another one
-//! goes on, and needs the content that those changes name, also if it has been replaced since.
+//! With `--backupTo` all this is left to the sweep, which takes an hour or two: the member that saves the changes may have been away and
+//! still has to fetch what they name, also if it has been replaced since. And when it is lost, another one goes on, which needs the same.
 use super::{ANSWER, SOON, Shared, id_of};
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};

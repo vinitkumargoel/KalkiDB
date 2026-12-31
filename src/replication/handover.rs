@@ -16,12 +16,12 @@ impl Repl {
     fn follower(&self, srv: &Server, st: &State, secs: u64) -> Option<usize> {
         let last = srv.db.log.last();
         let level = |x: &Other| if secs == 0 { order(&x.applied) == order(&last) } else { x.applied.term == last.term && (x.applied.ts >> 32) + secs >= last.ts >> 32 };
-        st.heirs().filter(|(.., x)| level(x)).max_by(|(_, a, _), (_, b, _)| a.priority.total_cmp(&b.priority)).map(|(i, ..)| i)
+        st.heirs().filter(|(.., x)| level(x)).max_by(|(_, a, x), (_, b, y)| (!x.full).cmp(&!y.full).then(a.priority.total_cmp(&b.priority))).map(|(i, ..)| i)
     }
     /// The member that is to follow a primary whose disk no longer answers: the one that has got furthest.
     pub(super) fn successor(&self, srv: &Server, st: &State) -> Option<usize> {
         let term = srv.db.log.last().term;
-        st.heirs().filter(|(.., x)| x.applied.term == term).max_by_key(|(_, m, x)| (x.applied.ts, (m.priority * 1000.0) as i64)).map(|(i, ..)| i)
+        st.heirs().filter(|(.., x)| x.applied.term == term).max_by_key(|(_, m, x)| (!x.full, x.applied.ts, (m.priority * 1000.0) as i64)).map(|(i, ..)| i)
     }
     /// Holds the writes back for a moment, if a member is close behind, until it is level. None: it did not get there, and writes go on, or
     /// this member is no longer primary.

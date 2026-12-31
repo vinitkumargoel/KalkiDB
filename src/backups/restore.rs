@@ -28,6 +28,7 @@ From what a server saves with --backupTo:
   --backupKey <file> the secret, if the backup is encrypted
   --evenDamaged      goes on if the content of some stored files is missing or damaged in the backup, and says which. Without it
                      nothing is restored then
+It ends with exit status 3 if it restored files whose content had not been saved yet, and says which --before has all of them.
 
 For each replica set of a sharded cluster, once, with the moment that kalkidb backup common gives:
 
@@ -75,12 +76,14 @@ pub(super) struct Done {
     pub(super) set: Option<String>,
     /// What it is in a sharded cluster: shard or config.
     part: Option<&'static str>,
+    /// Files were restored whose content had not been saved yet. The moment up to which all of it had.
+    pub(super) short: Option<String>,
     /// What else there is to know.
     pub(super) notes: Vec<String>,
 }
 impl Done {
     pub(super) fn new(set: Option<String>, notes: Vec<String>) -> Done {
-        Done { entries: 0, last: Stamp { ts: 0, wall: 0, term: 0, flags: 0 }, left: None, set, part: None, notes }
+        Done { entries: 0, last: Stamp { ts: 0, wall: 0, term: 0, flags: 0 }, left: None, set, part: None, short: None, notes }
     }
     pub(super) fn is_of_cluster(&self) -> bool {
         self.part.is_some()
@@ -103,7 +106,13 @@ pub fn command(args: impl Iterator<Item = String>) {
         Err(m) => crate::base::stop::quit(m),
     };
     let done = run(&ask).unwrap_or_else(|e| crate::base::stop::quit(format!("restore: {}", e.msg)));
+    let short = done.short.clone();
     tell(&ask, done);
+    if let Some(moment) = short {
+        // a script must not take this for a restore of all there was
+        eprintln!("restore: not all files have their content (exit status 3). With --before {moment} and another new directory, data and files are both whole");
+        std::process::exit(3);
+    }
 }
 /// Says what has been made and what to do with it.
 fn tell(ask: &Ask, done: Done) {

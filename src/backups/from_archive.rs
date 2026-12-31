@@ -118,7 +118,10 @@ impl Wanted {
         let late = logged && a.whole(&l.id).is_some_and(|w| db.log.last().ts > w.ts);
         let term = done.finish(db.clone(), hosts)?;
         let until = self.before.map_or(i64::MAX, Before::ms);
-        done.notes.extend(Fetcher::new(a, stage, listed)?.run(&db, until, self.even, late)?);
+        let (notes, short) = Fetcher::new(a, stage, listed)?.run(&db, until, self.even, late)?;
+        done.notes.extend(notes);
+        // (whoever asked for damaged files to be left out has said that this will do)
+        done.short = a.whole(&l.id).filter(|_| short && !self.even).map(|w| format!("{}:{}", w.ts >> 32, w.ts as u32 + 1));
         // (so that the first start is fast)
         crate::storage::blobs::Blobs::open(stage)?.write_lists()?;
         if done.is_of_cluster() && self.before.is_none() {

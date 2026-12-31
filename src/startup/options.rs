@@ -253,7 +253,9 @@ impl Options {
                 _ => o.take(&k, &mut val),
             }
         }
-        o.backup = save.map(|to| keeper::Plan { to, ..plan });
+        // a directory may be named from where the server is started, as --dbpath may
+        let whole = |to: String| if to.contains("://") { to } else { std::path::absolute(&to).ok().and_then(|p| p.to_str().map(Into::into)).unwrap_or(to) };
+        o.backup = save.map(|to| keeper::Plan { to: whole(to), ..plan });
         o.check();
         // browsers bring no certificate, so where that is what keeps strangers out, the dashboard would let them in
         if !o.auth && o.tls.guards() {

@@ -40,6 +40,8 @@ pub struct Other {
     pub refused: Option<Instant>,
     /// Its data files are damaged.
     pub damaged: bool,
+    /// Its disk has no room for new writes.
+    pub full: bool,
 }
 impl Other {
     pub fn new(id: i64, host: &str) -> Other {
@@ -65,6 +67,7 @@ impl Other {
             avoid: None,
             refused: None,
             damaged: false,
+            full: false,
         }
     }
     pub fn up(&self, within: Duration) -> bool {

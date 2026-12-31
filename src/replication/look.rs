@@ -125,7 +125,8 @@ impl Repl {
     fn look_past_primary(&self, srv: &Server, mut st: MutexGuard<State>, c: &Config, me: usize) -> Duration {
         let (limit, first) = (st.timeout(), st.primary.unwrap());
         let own = c.members[me].priority;
-        if own <= c.members[first].priority {
+        // (a member with a full disk would only have to hand over again)
+        if own <= c.members[first].priority || st.health.full.is_some() {
             st.election.takeover = None;
             return Duration::from_millis(100).max(limit / 20);
         }
