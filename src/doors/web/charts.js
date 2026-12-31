@@ -14,12 +14,12 @@ const persec = v => per(v) + "/s", bytesec = v => size(v) + "/s", percent = v =>
 /** Of each chart its title, the lines with their names, how a value reads, and the least that its height stands for. `colors`: a measure
  *  has the same one everywhere (reads 0, writes 1). `unit`: what the numbers beside the chart count, as base and names. `most`: it never
  *  needs to be higher. `data`: points of its own, only live ones. `stack`: the lines are parts of a whole. `help`: what it means.
- *  `limit`: what it can't go over, drawn once it gets near. */
+ *  `plain`: lines that run close to each other, without a wash. `limit`: what it can't go over, drawn once it gets near. */
 const CHARTS = {
   ops: { title: "Operations per second", lines: [reads, writes], names: ["Reads", "Writes"], fmt: persec, least: 3, help: "Queries, pipelines and next batches are reads. Inserts, updates and deletes are writes." },
   time: { title: "Average response time", lines: [ratio(v => v[7], v => v[8], 1000), ratio(v => v[9], v => v[10], 1000)], names: ["Reads", "Writes"], fmt: millis, least: 0.03, unit: " ms", help: "How long the server took to answer, without the network." },
   kinds: { title: "Operations by kind", lines: [v => v[1], v => v[0], v => v[2], v => v[3], v => v[6] + v[4]], names: ["Queries", "Inserts", "Updates", "Deletes", "Other reads"], colors: [0, 2, 3, 1, 4], fmt: persec, least: 3, stack: true, help: "Together they are all operations. Other reads are pipelines and next batches. Select a name to see it alone." },
-  commands: { title: "Other commands", lines: [v => v[5], v => v[4]], names: ["Commands", "Next batches"], colors: [0, 3], fmt: persec, least: 3, help: "Commands that are no reads or writes, and requests for more of a long result." },
+  commands: { title: "Other commands", lines: [v => v[5], v => v[4]], names: ["Commands", "Next batches"], colors: [0, 3], fmt: persec, least: 3, plain: true, help: "Commands that are no reads or writes, and requests for more of a long result." },
   failed: { title: "Failed commands", lines: [v => v[17]], names: ["Failed"], colors: ["e"], fmt: persec, least: 3, help: "Commands of programs that ended in an error." },
   docs: { title: "Documents", lines: [v => v[14], v => v[16]], names: ["Returned", "Written"], fmt: persec, least: 3, help: "How many went to programs, and how many were changed." },
   seen: { title: "Documents scanned per result", lines: [ratio(v => v[15], v => v[14])], names: ["Scanned"], fmt: v => num(v, v < 10 ? 1 : 0), least: 3, help: "Close to 1 is best. A high number means that an index is missing." },
@@ -43,7 +43,7 @@ function frameOf(c) {
   const range = c.data ? "live" : S.range, zoom = !c.data && where() === "metrics" && S.zoom;
   if (zoom) { const [from, to] = zoom, near = D.past.hour || [], fine = near[0]?.t <= from + 5000, all = (fine ? near : D.past.day) || []; return { start: from, end: to, step: fine ? 5 : 60, seconds: to - from < 600000, seen: all.filter(p => p.t >= from && p.t <= to), zoom: true } }
   const d = seriesOf(c, range), [, secs, step] = RANGES[range], end = d.at(-1)?.t || Date.now(), start = end - secs * 1000, slot = p => Math.floor(p.t / 5000);
-  return { start, end, step, seconds: range === "live", seen: d.filter((p, i) => p.t >= start && (range !== "live" || i === d.length - 1 || slot(d[i + 1]) !== slot(p))), live: range === "live" };
+  return { start, end, step, seconds: range === "live", seen: d.filter((p, i) => p.t >= start && (d !== D.live || i === d.length - 1 || slot(d[i + 1]) !== slot(p))), live: range === "live" };
 }
 /** The mean of a line over some points: null if there is none. */
 function meanOf(f, some) {
@@ -102,7 +102,7 @@ function chart(box) {
   for (const i of stack ? [...on].reverse() : on) {
     const color = `var(--c${colorOf(c, i)})`, all = parts(mean, p => at(p, i), gap), under = on[on.indexOf(i) - 1];
     if (stack) o += all.map(s => `<path d="M${s.map(q => q[0] + " " + q[1]).join("L")}L${[...s].reverse().map(q => q[0] + " " + (under == null ? B : y(Math.min(at(q[2], under) ?? 0, max)).toFixed(1))).join("L")}Z" fill="${color}" fill-opacity=".3"/>`).join("");
-    else if (on.length < 3) {
+    else if (on.length < (c.plain ? 2 : 3)) {
       o += `<linearGradient id="w${id}-${i}" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="${T}" y2="${B}"><stop stop-color="${color}" stop-opacity=".2"/><stop offset="1" stop-color="${color}" stop-opacity=".02"/></linearGradient>` + all.map(s => `<path d="M${s[0][0]} ${B}L${s.map(q => q[0] + " " + q[1]).join("L")}V${B}Z" fill="url(#w${id}-${i})"/>`).join("");
       if (band) o += all.map(s => `<path d="M${s.map(q => q[0] + " " + y(Math.min(q[2].high[i], max)).toFixed(1)).join("L")}L${[...s].reverse().map(q => q[0] + " " + y(Math.min(q[2].low[i], max)).toFixed(1)).join("L")}Z" fill="${color}" fill-opacity=".16"/>`).join("");
     }
@@ -116,8 +116,8 @@ function chart(box) {
     if (h?.y > 0) { const px = x(h.t), py = y(Math.min(h.y, max)); o += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="4" fill="var(--c${colorOf(c, i)})" stroke="var(--card)" stroke-width="2"/><text class="peak" x="${px.toFixed(1)}" y="${(py - 10).toFixed(1)}" text-anchor="${px < L + 50 ? "start" : px > R - 50 ? "end" : "middle"}">${c.fmt(h.y)}</text>` }
   }
   if (live && mean.length > 2 && !stack) o += on.map(i => { const p = mean.at(-1), v = at(p, i); return v === null ? "" : `<circle cx="${x(p.t)}" cy="${y(Math.min(v, max))}" r="4" fill="var(--c${colorOf(c, i)})" stroke="var(--card)" stroke-width="2"/>` }).join("");
-  const none = mean.length < 3;
-  if (none) o = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">${S.zoom ? "Nothing was kept of this time" : "Collecting data. The first line takes about 15 seconds."}</text>`;
+  const none = mean.length < (live ? 2 : 3);
+  if (none) o = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">${S.zoom ? "Nothing was kept of this time" : "Collecting data. The first line takes a few seconds."}</text>`;
   svg.innerHTML = o + '<path class="x" stroke="var(--muted)"/>' + c.lines.map((_, i) => `<circle class="at" r="4.5" fill="var(--c${colorOf(c, i)})" stroke="var(--card)" stroke-width="2" visibility="hidden"/>`).join("") + '<path class="sel" fill="var(--ink)" fill-opacity=".09"/>';
   box.plot = { mean: none ? [] : mean, x, y, L, R, T, B, c, k, on, at, stack, range: seconds || (end - start < 600000) ? "live" : "", max, start, end, sums, before };
   legend(box); stats(box);

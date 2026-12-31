@@ -1799,7 +1799,7 @@ const tests = {
     await ended(other);
     await p.screen("overview");
     await wait(5500);
-    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
   },
 

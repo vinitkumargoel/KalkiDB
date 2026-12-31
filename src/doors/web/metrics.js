@@ -41,7 +41,7 @@ function beforeOf(start, end) {
 const keptOf = () => { const day = D.past.day || [], hour = D.past.hour || []; return day.length > 60 ? [...day, ...hour.filter(p => p.t > day.at(-1).t)] : hour };
 const windowText = () => {
   const { start, end, step } = frameOf(CHARTS.ops), days = new Date(start).toDateString() !== new Date(end).toDateString(), exact = end - start < 10 * MINUTE, at = t => `${days ? new Date(t).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) + ", " : ""}${clock(t, exact ? "live" : "")}`;
-  return `<b>${at(start)} – ${at(end)}</b> <span>${step === 1 ? "means of 5 s, new each second" : step === 5 ? "every 5 s" : "every minute"}</span>`;
+  return `<b>${at(start)} – ${at(end)}</b> <span>${step === 1 ? "5-second averages, updated every second" : step === 5 ? "every 5 s" : "every minute"}</span>`;
 };
 function zoomTo(from, to, final = true) {
   const all = keptOf(), first = all[0]?.t, last = all.at(-1)?.t;
@@ -106,7 +106,7 @@ function strip(svg) {
   const area = pieces(some.map(p => p.y[0]), (v, i) => `${x(some[i].t).toFixed(1)} ${(B - (B - 6) * v / most).toFixed(1)}`).map(p => areaOf(p, B)).join(""), times = moments(first, last, W / 90), out = b - a < 28 ? 5 : 0; // the handles of a short time are beside it, so that it can be moved
   svg.innerHTML = `<clipPath id="chosen"><rect x="${a}" width="${b - a}" height="${B}"/></clipPath><path d="${area}" fill="var(--muted)" fill-opacity=".22"/><path d="${area}" fill="var(--c0)" fill-opacity=".45" clip-path="url(#chosen)"/><path d="M0 ${B + .5}H${W}" stroke="var(--edge)"/>`
     + times.all.map(t => { const px = x(t); return px < 20 || px > W - 20 ? "" : `<text x="${px.toFixed(1)}" y="${H - 3}" text-anchor="middle">${clock(t, times.fine ? "live" : "")}</text>` }).join("")
-    + `<rect class="chosen" x="${a}" y=".5" width="${b - a}" height="${B}" rx="3" fill="var(--c0)" fill-opacity=".08" stroke="var(--c0)"/>` + [a - out, b + out].map(p => `<rect class="grip" x="${out ? p - 3.5 : Math.max(0, Math.min(W - 7, p - 3.5))}" y="${B / 2 - 9}" width="7" height="18" rx="3.5" fill="var(--card)" stroke="var(--c0)"/>`).join("");
+    + `<rect class="chosen" x="${a}" y=".5" width="${b - a}" height="${B}" rx="3" fill="var(--c0)" fill-opacity=".08" stroke="var(--c0)"/>` + [a - out, b + out].map(p => `<rect class="grip" x="${Math.max(0, Math.min(W - 7, p - 3.5))}" y="${B / 2 - 9}" width="7" height="18" rx="3.5" fill="var(--card)" stroke="var(--c0)"/>`).join("");
   put("kept", last - first > 23.5 * 36e5 ? "Last 24 hours" : `Since ${clock(first, "")}`);
   svg.plot = { first, last, x, a, b, out, W, start, end, time: px => first + (last - first) * px / W };
 }
