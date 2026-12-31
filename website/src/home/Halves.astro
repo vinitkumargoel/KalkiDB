@@ -1,0 +1,56 @@
+---
+// The two halves of one language in OneLine.astro: the database line and the files line, old and new.
+type Half = { top: string[]; line: [string, string]; end: string[] };
+interface Props {
+  example: { db: Half; s3: Half };
+}
+const halves = [
+  { key: "db", title: "Database", about: "port 27017", scheme: "mongodb://", old: "mongo:27017", fresh: "kalkidb:27017" },
+  { key: "s3", title: "Files", about: "port 31017", scheme: "http://", old: "s3:9000", fresh: "kalkidb:31017" },
+] as const;
+const { example } = Astro.props;
+---
+
+<div class="halves">
+  {halves.map((half) => {
+    const { top, line: [a, c], end } = example[half.key];
+    return (
+      <div class="half">
+        <p class="name"><strong>{half.title}</strong> <span>{half.about}</span></p>
+        <pre><code>{top.map((text) => <span class="rest">{text}</span>)}<del><span>- </span>{a}{half.scheme}<b>{half.old}</b>{c}</del><ins><span>+ </span>{a}{half.scheme}<b>{half.fresh}</b>{c}</ins>{end.map((text) => <span class="rest">{text}</span>)}</code></pre>
+      </div>
+    );
+  })}
+</div>
+
+<style>
+  .halves { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); color: var(--ink); }
+  .half { min-width: 0; padding-block: 1.25rem 1.5rem; }
+  .half + .half { border-left: 1px solid var(--line); }
+  .name { padding-inline: 1.5rem; margin-bottom: 0.75rem; }
+  .name strong { margin-right: 0.5rem; font-weight: 600; }
+  .name span { color: var(--muted); font: 400 0.8125rem var(--mono); }
+  /* The address is what matters, so a long line goes on below instead of out of sight. */
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: clamp(0.8125rem, 0.76rem + 0.2vw, 0.9rem); line-height: 1.8; }
+  code { font-size: inherit; }
+  .rest, del, ins { display: block; padding-inline: calc(1.5rem + 2ch) 1rem; min-height: 1lh; text-decoration: none; }
+  del, ins { text-indent: -2ch; }
+  .rest, del { color: var(--muted); }
+  del b { font-weight: 400; background: linear-gradient(currentColor, currentColor) 0 55% / 100% 1px no-repeat; }
+  ins { background: rgb(255 255 255 / 0.075); box-shadow: inset 3px 0 var(--accent); }
+  ins b { font-weight: 600; }
+  @media (max-width: 64rem) {
+    .halves { grid-template-columns: minmax(0, 1fr); }
+    .half + .half { border-left: 0; border-top: 1px solid var(--line); }
+  }
+  @media (max-width: 40rem) {
+    pre { font-size: 0.75rem; }
+    .name { padding-inline: 1rem; }
+    .rest, del, ins { padding-inline: calc(1rem + 2ch) 0.75rem; }
+  }
+  /* The new line is written once, when it is seen. The script in OneLine.astro sets both classes. */
+  :global(.play.go) del b { animation: strike 0.35s 0.4s ease-out backwards; }
+  :global(.play.go) ins { animation: arrive 0.45s 0.75s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; }
+  @keyframes strike { from { background-size: 0 1px; } }
+  @keyframes arrive { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+</style>

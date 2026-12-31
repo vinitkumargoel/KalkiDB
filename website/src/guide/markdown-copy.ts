@@ -4,7 +4,7 @@ import { published } from "../site";
 import { href, type GuidePage } from "./pages";
 
 // These pages tell how to get something out of the repository.
-export const needsRepository = ["install", "embedded", "node-clients"];
+export const needsRepository = ["install", "first-steps", "embedded", "node-clients"];
 export const notPublic = "KalkiDB's source, downloads and Docker image can't be reached by everyone yet. This page describes how it works once they can.";
 
 /** The text of one page. `depth` is the level of its title: 1 alone, 2 within the whole guide. */
@@ -15,7 +15,10 @@ export function markdown(page: GuidePage, site: URL | undefined, depth = 1): str
     if (mark) {
       if (!fence) {
         fence = mark;
-        return line.replace(/ title="[^"]*"/, ""); // titles are for the page and the tests
+        // titles are for the page and the tests, but a tab has to say here too which of several ways it is
+        const tab = / tab="([^"]*)"/.exec(line)?.[1];
+        const plain = line.replace(/ (title|tab)="[^"]*"/g, "");
+        return tab ? `${/^\s*/.exec(line)![0]}${tab}:\n\n${plain}` : plain;
       }
       if (mark.startsWith(fence)) fence = "";
       return line;

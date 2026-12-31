@@ -32,6 +32,7 @@ const ABOUT = {
 const COMMANDS = [
   ["connect", "Connect a program", "The address, with steps for your language, the shell, files, HTTP and AI agents.", "connection string uri driver mongosh compass code", "link", () => openConnect()],
   ["uri", "Copy the connection string", "The address of this server, for any MongoDB driver.", "uri address url", "copy", () => ACT.copy(uri("<password>"))],
+  ["backup", "Back up now", "A backup of the server, from the tab Backup.", "backup copy dump save snapshot", "download", () => { S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
   ["coll", "New collection", "In a database that is there, or in a new one.", "create add database", "plus", () => ACT.newcoll()],
   ["bucket", "New bucket", "A place for files, beside the database.", "create add s3 storage", "plus", () => atPage("buckets", "newbucket", () => F.all = "buckets"), () => F.writes],
   ["user", "Add a user", "A name and a password, and what they open.", "create new role access", "plus", () => atPage("users", "adduser"), () => ME.auth],

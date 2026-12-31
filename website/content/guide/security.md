@@ -2,8 +2,6 @@
 title: Security
 description: "Secure a KalkiDB server before others reach it: passwords, users and roles, TLS, firewall ports and keys for S3 file storage."
 seo: "Secure the database and S3 storage | KalkiDB"
-group: Run it
-order: 40
 ---
 
 At first a server only listens on its own machine and asks nobody for a password. Everyone who can sign in to the machine can read and change everything. Before other machines may reach it, do these five things:
@@ -69,6 +67,16 @@ db.revokeRolesFromUser("app", [{ role: "read", db: "stock" }])
 db.dropUser("report")
 ```
 
+## What is off until you turn it on
+
+| Door | Turned on by | Needs `--auth` | In a sharded cluster |
+| --- | --- | --- | --- |
+| [AI agents over MCP](ai-agents.md) | `--mcp <port>` | yes | no |
+| [HTTP API](http-api.md) | `--http <port>` | yes | no |
+| [S3 file storage](files.md) | `--s3 <port>` | yes | no |
+
+A port given alone, as in `--http 30017`, listens on this machine only. The [dashboard](dashboard.md) is on from the start, for this machine only. To open it to others it needs `--auth`.
+
 ## Let other machines in
 
 ```bash
@@ -82,6 +90,7 @@ kalkidb --auth --bind_ip 0.0.0.0
 | 27017 | the database | your applications |
 | 31017 | file storage, if you give `--s3 0.0.0.0:31017` | your applications, or whoever downloads files |
 | 30017 | the HTTP API, if you give `--http 0.0.0.0:30017` | your applications |
+| 29017 | AI agents, if you give `--mcp 0.0.0.0:29017` | the machines that run your agents |
 | 28017 | the dashboard | nobody. Use a tunnel: `ssh -L 28017:localhost:28017 <server>` |
 
 Docker publishes ports past the machine's firewall, so write `127.0.0.1:27017:27017` where only this machine needs one.
@@ -110,7 +119,14 @@ The dashboard, `--http`, `--mcp` and `--s3` use the same certificate. Replace th
 
 Without TLS, whoever is between an application and the server can read the data.
 
-**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, and sign in with the mechanism `MONGODB-X509`.
+A server with a `--tlsCAFile` asks every client for a certificate, unless you give `--tlsAllowConnectionsWithoutCertificates`. Don't use `--tlsAllowInvalidCertificates` outside tests: it gives up most of what TLS is for.
+
+**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, and sign in with the mechanism `MONGODB-X509`:
+
+```bash
+kalkidb shell "mongodb://db.example.com/shop" --tls --tlsCAFile ca.pem \
+  --tlsCertificateKeyFile client.pem --authenticationMechanism MONGODB-X509
+```
 
 ## Protect stored files (S3)
 
@@ -130,12 +146,20 @@ db.adminCommand({ manageS3Keys: "list" })
 
 The first prints the `id` and the `secret`, this once. The second never shows a secret. If one has leaked, `db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })` gives the key a new secret and ends the old one at once.
 
+## Replica sets and clusters
+
+- **The key file** makes a server a member, which may do everything. Make a long random one (`openssl rand -base64 756`), use the same for all members, and let only the server's user read it. The server refuses a key file that others can read.
+- **Members talk in plain text without TLS.** Between machines, turn on TLS with `--tlsClusterFile`.
+- **Let applications reach the routers only,** never the shards or config servers. A user needs the role `directShardOperations` to read or change data on a shard directly.
+
 ## Keep the secrets
 
 - **Not on a command line,** where others on the machine can read them. The tools ask, or take `--passwordFile`.
 - **The data directory isn't encrypted.** It holds stored files and, unencrypted, the secrets of `--s3` keys. Put it on an encrypted disk if someone could take the disk.
 - **Encrypt backups** with `--backupKey`, and keep a copy of that file elsewhere.
 - **The log** never holds passwords or values of documents. The profiler (`system.profile`) keeps whole queries.
+
+The server also warns when others on the machine can read a key file or a password file. `chmod 400` fixes that.
 
 ## Turn off what you don't use
 
@@ -146,3 +170,14 @@ The first prints the `id` and the `secret`, this once. The second never shows a 
 After 10 wrong passwords from one address within a minute, answers to more of them wait for 1 to 30 seconds. That stops guessing. Use long random passwords all the same: `openssl rand -hex 24`.
 
 Next: set up [backups](backups.md), and decide what to [watch](monitoring.md).
+
+The Linux packages run the server as a user of its own, which may not change the system, see other users' files or become root. `systemd-analyze security kalkidb` shows what it may do.
+
+## Before you go live
+
+- `--auth` is on, and the first user exists
+- each application has its own user with rights for its own database
+- TLS is on for every connection that leaves the machine
+- the firewall opens only the ports in use, and not the dashboard's
+- key files and password files can be read by the server's user only
+- [backups](backups.md) run, are encrypted, and a restore was tried

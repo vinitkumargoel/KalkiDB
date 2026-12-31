@@ -17,8 +17,8 @@ export const questions: { question: string; answer: string; page?: string; link?
     link: "Connect your application",
   },
   {
-    question: "Can AI agents such as Claude Code and Cursor use it?",
-    answer: "Yes, Claude Code, Codex, Cursor and other agents work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT and the connectors of claude.ai can't connect yet, because they need OAuth.",
+    question: "Can AI agents such as Claude Code and Codex use it?",
+    answer: "Yes, Claude Code, Codex, Grok Build (formerly Cursor), Gemini CLI and other agents that can send a key work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.",
     page: "ai-agents",
     link: "AI agents over MCP",
   },
@@ -60,7 +60,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "How much memory does it need?",
-    answer: "Little: with a million documents loaded it used 12 MB of its own memory in our benchmark, where MongoDB used 702 MB. That leaves out the system's file cache, and indexes must fit in memory, so the need grows with them. In Docker, give the server 512 MB or more.",
+    answer: "Little: with a million documents loaded it used 12 MB of its own memory in our benchmark, where MongoDB used 598 MB. That leaves out the system's file cache, and indexes must fit in memory, so the need grows with them. In Docker, give the server 512 MB or more.",
     page: "performance",
     link: "Speed and memory",
   },

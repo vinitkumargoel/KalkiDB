@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -253,6 +253,67 @@ const tests = {
     const off = await serve(), q = await open(off, { hash: "#server" });
     await q.waitForSelector("text=start with --backupTo");
     same(q.wrong, []);
+  },
+  async "a backup now, to a folder"() {
+    const server = await serve(), p = await open(server);
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("text=The server's log tells of none");
+    const name = await p.inputValue("[name=dir]");
+    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.click("button:text('Back up now')");
+    await p.toast("Backup made");
+    same(existsSync(`${server.home}/${name}/catalog`), true);
+    await p.waitForSelector(`td:text-matches("${name}$")`);
+    // one that can't be made says why, and keeps what was typed
+    await p.fill("[name=dir]", "somewhere");
+    await p.click("button:text('Back up now')");
+    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("absolute path"));
+    same(await p.inputValue("[name=dir]"), "somewhere");
+    await ended(p);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
+      const q = await open(server, { width, theme, hash: "#server" });
+      await q.waitForSelector("[role=tab]:text('Backup')");
+      await q.click("[role=tab]:text('Backup')");
+      await q.waitForSelector("[name=dir]");
+      same([theme, width, "too wide by", await q.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [theme, width, "too wide by", 0]);
+      same([theme, width, await q.evaluate(contrast)], [theme, width, []]);
+      await q.shot(`backup-folder-${theme}-${width}`);
+      await ended(q);
+    }
+  },
+  async "a full backup now, where the server saves all the time"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    await p.waitForSelector(".head h1");
+    await p.run("{ replSetInitiate: {} }");
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop").catch(async () => { await wait(2000); await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop") });
+    await until(p, async () => (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup.state === "ok", 30000);
+    await p.reload();
+    await p.click("[role=tab]:text('Backup')");
+    const before = await p.evaluate(() => +D.saved.lastFullBackup);
+    await p.click("button:text('Back up now')");
+    await p.toast("Full backup made");
+    same(await p.evaluate(() => +D.saved.lastFullBackup) > before, true);
+    await p.shot("backup-full");
+    await ended(p);
+  },
+  async "a backup needs the right to make one"() {
+    const server = await serve("--auth"), boss = await begin(server), say = "a long password";
+    await boss.run(`{ createUser: "reader", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);
+    await ended(boss);
+    const p = await open(server);
+    await p.fill("[name=user]", "reader");
+    await p.fill("[name=pwd]", say);
+    await p.click("form button.main");
+    await p.waitForSelector("main .head h1");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("text=may not read the server's log");
+    await p.click("button:text('Back up now')");
+    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("may not make backups"));
+    same(p.wrong.filter(w => !/40[13]/.test(w)), []);
+    await p.context().close();
   },
   async "the log of a time frame"() {
     const server = await serve(), p = await open(server, { hash: "#logs" });

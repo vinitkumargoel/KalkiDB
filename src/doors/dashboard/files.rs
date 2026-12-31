@@ -45,6 +45,7 @@ const FILES: &[File] = &[
     ("/queries.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/queries.js.z")),
     ("/buckets.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/buckets.js.z")),
     ("/browser.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/browser.js.z")),
+    ("/backup.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/backup.js.z")),
     ("/access.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/access.js.z")),
     ("/roles.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/roles.js.z")),
     ("/replset.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/replset.js.z")),

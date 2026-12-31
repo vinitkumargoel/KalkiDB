@@ -1,13 +1,34 @@
 ---
 import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Opening from "../ui/Opening.astro";
 import "../numbers/numbers.css";
 import html from "../numbers/numbers.html?raw"; // made by numbers/build.mjs from ../docs
+
+const [speed, rest] = html.split("<!--jump-->");
+const [groups, data] = rest.split("<!--data-->");
+const [jump, ...blocks] = groups.split("<!--band:");
+const bands = blocks.map((block) => {
+  const end = block.indexOf("-->");
+  return { tone: block.slice(0, end) as "page" | "canvas" | "steel", html: block.slice(end + 3) };
+});
 ---
 
-<Page title="KalkiDB benchmarks: MongoDB-compatible database in Rust" description="Speed and memory beside MongoDB for KalkiDB: AI-first, MongoDB and S3 compatible, one server in Rust with MCP and HTTP. Some speeds are estimates.">
-  <div class="wrap" style="padding-block: clamp(2.5rem, 6vw, 5rem) var(--section)">
-    <Fragment set:html={html} />
+<Page title="KalkiDB benchmarks: MongoDB-compatible database in Rust" description="KalkiDB's speed, memory and disk beside MongoDB, DocumentDB and SQLite, with the test behind each figure, and every measurement where it is behind.">
+  <div class="numbers">
+    <Opening
+      title="KalkiDB benchmarks beside MongoDB"
+      lead="Speed, memory and disk of a MongoDB-compatible database in Rust, with the test behind each figure and every place where the others are ahead."
+    >
+      <p class="n-note">Each block says whether both sides were measured on one machine, or KalkiDB's side is an estimate. <a href="#method">How to read these figures</a></p>
+      <Fragment slot="under" set:html={speed} />
+    </Opening>
+    <Fragment set:html={jump} />
+    {bands.map((band) => <Band tone={band.tone}><div class="wrap" set:html={band.html} /></Band>)}
+    <Fragment set:html={data} />
   </div>
+  <Closing />
 </Page>
 <script>
   import "../numbers/numbers.js";

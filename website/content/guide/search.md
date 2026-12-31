@@ -2,8 +2,6 @@
 title: Search text, places and vectors
 description: "Full-text search with $text, nearby places with 2dsphere indexes and GeoJSON, and vector similarity for embeddings, with working examples."
 seo: "Full-text, geo and vector search | KalkiDB"
-group: Work with data
-order: 13
 ---
 
 Three kinds of search go beyond exact values: words in text, places near a point, and lists of numbers that are alike.
@@ -24,6 +22,14 @@ db.pages.find({ $text: { $search: "garden bridge" } }, { title: 1, score: { $met
 ```
 
 Both pages are found, Bridges of Kerala first. The `score` says how well a page fits, and `weights` makes a word in the title count five times as much as one in the text.
+
+The words are taken as English unless you say otherwise. The languages are Danish, Dutch, English, Finnish, French, German, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish and Turkish. Set one for the index with `default_language`, or `"none"` to match words as they are written:
+
+```js title="shell"
+db.artikel.createIndex({ text: "text" }, { default_language: "german" })
+db.artikel.insertOne({ text: "Die Gärten blühen" })
+db.artikel.find({ $text: { $search: "Garten" } })
+```
 
 | Search for | Finds |
 | --- | --- |
@@ -100,4 +106,4 @@ db.pages.aggregate([
 
 Bridges of Kerala comes first again, as it stands high in both.
 
-Next: [the kinds of collections](collections.md).
+**Next:** [the kinds of collections](collections.md).

@@ -2,18 +2,17 @@
 title: Limits and differences
 description: "What differs from MongoDB and from Amazon's S3, what is missing, and how large documents, files and data may be."
 seo: "Limits and differences from MongoDB | KalkiDB"
-group: Reference
-order: 52
 ---
 
-Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answer in every case and 23 differ in part. None is missing. In single cases that is 14,369 of 14,423 (26 December 2026).
+This page is what to know before you rely on KalkiDB. Of the 561 features that are compared with MongoDB 9.0.9, 538 give the same answer in every case and 23 differ in part. In single cases that is 14,369 of 14,423 (26 December 2026). [Look up a feature](/mongodb-compatibility#features). What is left out on purpose isn't among the 561, and stands [below](#what-is-missing-from-the-database).
 
 ## Know this before you rely on it
 
-- **It is in beta.** Nobody has run it in production yet.
+- **It is in beta.** Nobody has run it in production yet. Sharding and file storage are the newest parts.
 - **Indexes must fit in memory.** Past three quarters of it, new documents are refused.
 - **Some big queries must fit in memory too.** Sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Other stages may hold 512 MB.
 - **After a crash, a start reads and checks all data.** That takes under a second for a gigabyte in the cache, and about 10 seconds for each on a hard disk. After a normal stop it takes milliseconds.
+- **A power cut can lose the last 100 ms of writes,** as with MongoDB's own setting, and a second or two if the disk can't keep up. Writes with `j: true` are on the disk when they are answered. A crash of the program alone loses nothing that was answered.
 - **Sets and clusters can't mix** KalkiDB with MongoDB servers.
 
 ## Size limits
@@ -34,7 +33,7 @@ Free space on the disk: data files can be up to half as large again as the data,
 ## What is missing from the database
 
 - Queryable Encryption (`createEncryptedCollection`). Client-side field level encryption works.
-- Atlas Search and `$vectorSearch`. There are [text indexes and operators for vectors](search.md).
+- Atlas Search and `$vectorSearch`. There is no index for vectors. There are [text indexes and operators for vectors](search.md).
 - FIPS mode.
 - The parts of `serverStatus` about MongoDB's own storage engine.
 - `Proxy`, typed arrays and `with` in server-side JavaScript.
@@ -43,12 +42,13 @@ Free space on the disk: data files can be up to half as large again as the data,
 
 It speaks S3's protocol, but it is not all of Amazon's S3, and it is new (end of December 2026).
 
-- Object lock, access lists, and bucket policies beyond public reading.
+- Object lock, access lists, and [bucket policies](file-buckets.md#make-a-folder-public-with-a-bucket-policy) beyond public reading.
+- Other storage classes, and rules that move files to one.
 - Encryption with your own keys, and signatures of version 2.
 - Replication to elsewhere, and sharded clusters.
 - Files live on the disks of your server or replica set, not in several data centres. A [backup](backups.md) elsewhere is up to you.
 
-A request for something it can't do is refused with `NotImplemented` and changes nothing.
+A request to change something it can't do is refused with `NotImplemented`, and nothing is changed. [Every S3 action by name](s3-compatibility.md)
 
 ## Safer than MongoDB, on purpose
 

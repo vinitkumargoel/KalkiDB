@@ -2,8 +2,6 @@
 title: Sharding
 description: "Set up a sharded cluster: spread a collection over several replica sets with shards, config servers and a router."
 seo: "Set up a sharded database cluster | KalkiDB"
-group: Run it
-order: 44
 ---
 
 > [!WARNING]
@@ -47,6 +45,23 @@ db.getSiblingDB("shop").orders.getShardDistribution()
 
 `listShards` shows `a` and `b`, and `getShardDistribution` how much each holds. When you are done, `kill %1 %2 %3 %4` in the first terminal stops the four. Clients connect to the router as to any server. Start several, and name all of them in the address.
 
+## Sign-in and TLS
+
+Give every server, routers included, the same `--keyFile`, which turns on `--auth`. Users and roles live on the config servers, and you make them through a router. Use TLS between machines, with `--tlsClusterFile`.
+
+A shard's own first user has to be made before `sh.addShard`: once it belongs to a cluster, the exception for the same machine is over.
+
+## How commands run
+
+| Command | What happens |
+| --- | --- |
+| a filter on the shard key | goes to the shards that can have matches |
+| anything else | goes to all shards, and the router merges the answers |
+| a write of one document without the key | finds it first, then changes it where it is |
+| a change of the shard key | moves the document in a transaction |
+| transactions over several shards | commit on all or none. `snapshot` reads see one moment everywhere |
+| change streams | give the events of all shards in the order of their times |
+
 ## Choose the shard key
 
 The shard key is the field, or fields, of a document that the cluster sorts documents by.
@@ -66,6 +81,7 @@ db.adminCommand({ reshardCollection: "shop.orders", key: { region: 1, customer: 
 ## Balance, back up and remove shards
 
 - **The balancer** moves data by itself, so that shards stay equally full. `sh.stopBalancer()` and `sh.startBalancer()` stop and start it.
+- **Commands you may need:** `split`, `mergeChunks`, `moveChunk`, `moveRange`, `movePrimary`, `moveCollection`, `unshardCollection`, `refineCollectionShardKey`, `analyzeShardKey` and `checkMetadataConsistency`.
 - **Zones** keep ranges of the key on certain shards, for example customers of a country in that country: `sh.addShardToZone` and `sh.updateZoneKeyRange`.
 - **To take a shard out,** run `db.adminCommand({ removeShard: "b" })`, and again until it says `completed`.
 - **Back up** each shard and the config servers with [`--backupTo`](backups.md#a-cluster).
@@ -73,4 +89,7 @@ db.adminCommand({ reshardCollection: "shop.orders", key: { region: 1, customer: 
 
 ## What doesn't work in a cluster
 
-AI agents, the HTTP API, [S3 file storage](files.md) (a cluster's servers refuse `--s3`), and sharded time series. A cluster can't contain MongoDB servers.
+- [AI agents over MCP](ai-agents.md), the [HTTP API](http-api.md) and [S3 file storage](files.md): a cluster's servers refuse `--mcp`, `--http` and `--s3`.
+- Sharded time series, `configureQueryAnalyzer`, and `defragmentCollection`.
+- `replSetGetStatus`, `fsync`, `createBackup`, `compact` and `profile` at a router: send them to a shard.
+- A cluster can't contain MongoDB servers.
