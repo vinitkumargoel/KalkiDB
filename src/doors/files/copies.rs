@@ -119,6 +119,12 @@ impl State {
         self.term = now;
         Ok(())
     }
+    /// Every mark that will ever have a smaller number is written. Without a limit at the last number given, a copier could see the
+    /// second of two marks that are written right now, go on after it, and never see the first.
+    fn settled(&mut self, files: &mut Files) -> Res<i64> {
+        self.begin(files)?;
+        Ok(self.unwritten.first().copied().unwrap_or(self.last + 1))
+    }
     fn number(&mut self) -> i64 {
         self.last = (self.last + 1).max(now_ms() * 1000);
         self.last

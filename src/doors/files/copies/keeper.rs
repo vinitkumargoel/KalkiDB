@@ -295,8 +295,13 @@ impl Lane {
                 return Ok(None);
             }
             k.news = false;
-            // (what gets a smaller number later is not written yet)
-            let below = lock(&STATE).unwritten.first().copied().unwrap_or(i64::MAX);
+            let below = match lock(&STATE).settled(files) {
+                Ok(n) => n,
+                Err(e) => {
+                    k.news = true;
+                    return Err(e);
+                }
+            };
             let r = files.ask(|o| {
                 o.str("find", COPIES);
                 let range = doc(|o| {

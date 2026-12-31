@@ -56,7 +56,10 @@ def idle(s, bucket):
 
 
 def settled(s, bucket, most=60):
-    until("all is copied", lambda: idle(s, bucket), most)
+    try:
+        until("all is copied", lambda: idle(s, bucket), most)
+    except AssertionError as e:
+        raise AssertionError(f"{e}: {manage(s, 'list', bucket=bucket)['copies']}, {list(s.db.kalkidb_files.copies.find().limit(5))}") from None
 
 
 def files(s3, bucket):

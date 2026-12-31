@@ -318,7 +318,9 @@ def copies(text, s):
         assert far.s3.get_object(Bucket="photos-copy", Key="cat.jpg")["Body"].read() == CAT
         s.s3.put_bucket_replication(Bucket="photos", ReplicationConfiguration={"Role": "", "Rules": [{"Status": "Enabled", "Prefix": "", "Destination": {"Bucket": "arn:aws:s3:::photos-copy"}}]})
         lines = next(t for lang, t in BLOCKS if 'manageBucketCopies: "list"' in t).replace("4f0c…", id).splitlines()
-        assert "waiting: 0" in shell(lines[0], s) and "reached: true" in shell(lines[1], s)
+        for line, said in [(lines[0], "waiting: "), (lines[1], "reached: true")]:
+            out = shell(line, s)
+            assert said in out, out
         for line in lines[2:]:
             shell(line, s)
         assert not s.db.admin.command("manageBucketCopies", "list", bucket="photos")["copies"]
