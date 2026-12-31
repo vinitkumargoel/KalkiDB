@@ -33,6 +33,7 @@ const COMMANDS = [
   ["coll", "New collection", "In a database that is there, or in a new one.", "create add database", "plus", () => ACT.newcoll()],
   ["bucket", "New bucket", "A place for files, beside the database.", "create add s3 storage", "plus", () => atPage("buckets", "newbucket", () => F.all = "buckets"), () => F.writes],
   ["user", "Add a user", "A name and a password, and what they open.", "create new role access", "plus", () => atPage("users", "adduser"), () => ME.auth],
+  ["role", "New role", "Permissions on databases and collections, to give to users.", "create add custom permissions access rbac", "plus", () => atPage("roles", "newrole"), () => ME.auth],
   ["key", "New API key", "For a program that uses the database over HTTP.", "create add token", "plus", () => atPage("api-keys", "newkey"), () => ME.auth],
   ["agent", "New agent", "A key for an AI agent, with what it may see and change.", "create add mcp ai claude", "plus", () => atPage("agents", "newagent"), () => ME.auth],
   ["theme", "Change between light and dark", "This browser remembers what you choose.", "theme mode appearance colour color", "moon", () => ACT.theme()],
