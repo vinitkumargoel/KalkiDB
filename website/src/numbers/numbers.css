@@ -1,6 +1,6 @@
 /* The numbers page and its strip on the homepage. Colours are the names of tokens.css. KalkiDB is series 1 and the others are greys, always with their name beside them. */
 .numbers { --us: var(--series-1); --them: color-mix(in srgb, var(--muted) 72%, var(--card)); --third: color-mix(in srgb, var(--muted) 38%, var(--card)); --jump: 3.25rem; min-width: 0; }
-.numbers [id] { scroll-margin-top: 2.5rem; }
+.numbers [id] { scroll-margin-top: 3.25rem; }
 .numbers canvas, .numbers svg { max-width: none; }
 .n-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .n-head p { color: var(--muted); max-width: var(--measure); }
@@ -156,6 +156,10 @@
 /* where it is behind */
 .n-table th small, .n-table td small { display: block; font-size: 0.8125rem; font-weight: 400; color: var(--muted); }
 .n-rest summary { cursor: pointer; min-height: 2.75rem; display: flex; align-items: center; justify-content: center; border-top: 1px solid var(--line); font-size: 0.9375rem; font-weight: 500; }
+.n-rest summary::-webkit-details-marker { display: none; }
+.n-rest summary::after { content: ""; width: 0.45em; height: 0.45em; margin: -0.2em 0 0 0.65em; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.n-rest[open] summary::after { margin-top: 0.25em; transform: rotate(225deg); }
+.n-rest summary:hover { text-decoration: underline; text-underline-offset: 0.2em; }
 .n-rest[open] summary { margin-bottom: 1rem; }
 
 /* charts */

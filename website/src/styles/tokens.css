@@ -57,6 +57,12 @@
 @property --steel { syntax: "<color>"; inherits: true; initial-value: #101317; }
 @property --ground { syntax: "<color>"; inherits: true; initial-value: #ffffff; }
 
+/* Browsers before 2024 don't know light-dark(). They show the light theme, whatever is chosen. */
+@supports not (color: light-dark(#fff, #000)) {
+  :root, :root[data-theme] { color-scheme: light; --canvas: #f3f4f6; --page: #ffffff; --card: #ffffff; --panel: #f2f3f5; --line: #e5e7eb; --edge: #d0d4db; --ink: #12151a; --muted: #59616d; --accent: #d01f3a; --mark: #16191d; --steel: #101317; --ground: #ffffff; --ok: #0f7043; --warn: #8a5300; --error: #b42318; --info: #1b5bb0; --series-1: #2f6fed; --series-2: #ea6a1a; --series-3: #0f9d8a; --series-4: #8b5cf6; --series-5: #d6469b; }
+  [data-tone="steel"], [data-tone="red"] { --ink: #f1f3f6; --muted: #9ba4b1; --accent: #ff5166; --mark: #ffffff; --ok: #45c98c; --warn: #f2b544; --error: #ff8a75; --info: #6fb1ff; --series-1: #4c8dff; --series-2: #f0762b; --series-3: #1fab96; --series-4: #9b74f7; --series-5: #dd55a4; }
+}
+
 /* A part of the page on another ground. All names above follow, so what stands in it needs no colours of its own. */
 [data-tone] { background: var(--page); color: var(--ink); }
 [data-tone="canvas"] { --page: var(--canvas); }
