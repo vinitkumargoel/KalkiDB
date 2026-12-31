@@ -1,86 +1,140 @@
 ---
-import { headline } from "../site";
+// The opening: what KalkiDB is, and the four ways into its one server, each with an example on the same shop.
+// All but MongoDB's port are off until their option is given. The examples were run on one server: after an order of 3 teas, they give the agent's answer.
 import Symbol from "./Symbol.astro";
+import { headline } from "../site";
+import benchmarks from "../../../docs/benchmarks.json";
 
-// The one server's four ports. All but the first are off until their option is given, with --auth.
-const ports = [
-  { number: 27017, name: "MongoDB drivers", guide: "/guide/connect" },
-  { number: 31017, name: "S3 files", guide: "/guide/files" },
-  { number: 29017, name: "AI agents (MCP)", guide: "/guide/ai-agents" },
-  { number: 30017, name: "HTTP for serverless", guide: "/guide/http-api" },
+// Both databases on one machine on one day, so nothing here is an estimate.
+const reads = benchmarks.sections.find((s) => s.id === "check")?.rows.find((r) => r.id === "check.read-by-id-64-connections")?.values as { kalkidb: number; mongodb: number } | undefined;
+if (!reads) throw new Error("Hero.astro: the reads measured side by side are not where they were in docs/benchmarks.json");
+const count = (n: number) => n.toLocaleString("en-US");
+
+const ways = [
+  {
+    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Cursor",
+    talk: { ask: "How many teas did we sell?", tool: "aggregate", on: "shop.orders", answer: "5 teas, in 2 orders." },
+  },
+  {
+    name: "MongoDB drivers", port: 27017, page: "/mongodb-compatibility", who: "Node.js, Python, Go, Mongoose",
+    code: `await orders.insertOne({\n  item: "tea",\n  amount: 2,\n});`,
+  },
+  {
+    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "AWS SDKs, aws cli, rclone",
+    code: `aws s3 cp receipt.pdf \\\n  s3://shop/receipts/1.pdf`,
+  },
+  {
+    name: "HTTP for serverless", port: 30017, page: "/serverless", who: "Cloudflare Workers, Vercel, Amplify",
+    code: `await connect(url, key)\n  .db("shop")\n  .collection("orders")\n  .find().toArray();`,
+  },
 ];
+const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
 ---
 
 <section class="wrap hero">
   <div class="words">
-    <h1>
-      {headline}
-    </h1>
-    <p class="lead">One server, written in Rust. MongoDB drivers and S3 libraries connect as they are. AI agents such as Claude Code and Cursor connect over MCP, and serverless functions over HTTP.</p>
+    <h1>{headline.replace("and S3", "and\u00a0S3")}</h1>
+    <p class="lead"><span class="keep">MongoDB-compatible</span> documents and <span class="keep">S3-compatible</span> files, in one server written in Rust. AI agents connect over MCP, and serverless functions over HTTP.</p>
     <div class="buttons">
-      <a class="button main" href="/guide">Read the guide</a>
-      <a class="button" href="/numbers">See the numbers</a>
+      <a class="button main" href="/guide/first-steps">Get started</a>
+      <a class="button" href="/guide/ai-agents">Connect an AI agent</a>
     </div>
+    <p class="speed"><strong>{count(reads.kalkidb)} reads a second, where MongoDB does {count(reads.mongodb)}.</strong> Reads by id, both with 2 cores of one machine and 64 connections. <a href="/numbers">See the numbers</a></p>
     <p class="beta">In beta, and the S3 part is new. <a href="#before">What to know first</a></p>
   </div>
   <div class="symbol"><Symbol /></div>
-  <div class="doors">
-    <ul aria-label="The four ports of one KalkiDB server">
-      {ports.map((port) => (
-        <li><a href={port.guide}><code>{port.number}</code><span>{port.name}</span></a></li>
+
+  <div class="server">
+    <ul aria-label="Four ways into one KalkiDB server">
+      {ways.map((way) => (
+        <li>
+          <p class="name"><a href={way.page}>{way.name}</a> <code>:{way.port}</code></p>
+          <p class="who">{way.who}</p>
+          {way.code && <pre><code>{way.code}</code></pre>}
+          {way.talk && (
+            <div class="talk">
+              <p>“{way.talk.ask}”</p>
+              <p class="tool"><code>{way.talk.tool}</code> on <code>{way.talk.on}</code></p>
+              <p>{way.talk.answer}</p>
+            </div>
+          )}
+        </li>
       ))}
     </ul>
-    <p>Ports on localhost. The last three are each switched on by an option.</p>
+    <p class="start"><span>One command opens all four:</span> <code>kalkidb {options.map((option) => <><span>{option}</span>{" "}</>)}</code></p>
   </div>
 </section>
 
 <style>
   .hero {
     display: grid;
-    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-    grid-template-areas: "words symbol" "words doors";
-    align-content: center;
+    grid-template-columns: minmax(0, 1.95fr) minmax(0, 1fr);
+    grid-template-areas: "words symbol" "server server";
     column-gap: clamp(2rem, 5vw, 4.5rem);
-    padding-block: clamp(2.5rem, 5vw, 4rem) clamp(2.5rem, 5vw, 4.5rem);
+    padding-block: clamp(2rem, 4vw, 3.25rem) clamp(2.5rem, 5vw, 4.5rem);
   }
-  .words { grid-area: words; align-self: center; }
-  /* "MongoDB-compatible." is the longest word and stays whole, so the size follows the width of the words */
-  h1 { font-size: min(4.25rem, 4.6vw); }
-  .term { white-space: nowrap; }
-  .one { display: block; margin-top: 1.25rem; font-size: var(--text-lead); line-height: 1.4; letter-spacing: -0.01em; }
-  .lead { margin-top: 0.5rem; max-width: 33rem; }
-  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
-  .beta { margin-top: 1.25rem; color: var(--muted); font-size: var(--text-small); }
-  .symbol { grid-area: symbol; justify-self: center; align-self: end; width: min(100%, 27rem); position: relative; left: -2.8%; } /* puts the database, not the box, over the fork */
+  .words { grid-area: words; align-self: center; padding-bottom: 2.25rem; }
+  h1 { font-size: min(3.625rem, 4.4vw); } /* "The AI-first database" stays on one line */
+  .keep { white-space: nowrap; }
+  .lead { margin-top: 1.25rem; max-width: 35rem; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }
+  .speed { margin-top: 1.5rem; max-width: 35rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.5; }
+  .speed a { white-space: nowrap; }
+  .speed strong { color: var(--ink); font-weight: 600; }
+  .beta { margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
+  .symbol { grid-area: symbol; justify-self: center; align-self: end; width: min(100%, 26rem); padding-bottom: 2.25rem; }
 
-  /* Four ways in to the one program: a fine line forks from under the database. */
-  .doors { grid-area: doors; align-self: start; text-align: center; }
-  ul { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 2rem 0 0; list-style: none; }
-  ul::before { content: ""; position: absolute; left: 50%; top: 0; height: 1rem; border-left: 1px solid var(--edge); }
-  li { position: relative; }
-  li::before { content: ""; position: absolute; top: -1rem; left: 50%; height: 0.75rem; border-left: 1px solid var(--edge); }
-  li::after { content: ""; position: absolute; top: -1rem; left: 0; right: 0; height: 1px; background: var(--edge); }
-  li:first-child::after { left: 50%; }
-  li:last-child::after { right: calc(50% - 1px); }
-  li a { display: grid; justify-items: center; align-content: start; gap: 0.25rem; min-height: 2.75rem; padding-inline: 0.25rem; text-decoration: none; }
-  code { font-size: 0.9375rem; }
-  li span { color: var(--muted); font-size: var(--text-small); line-height: 1.35; text-wrap: balance; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 0.2em; }
-  li a:hover span { color: var(--ink); text-decoration-color: currentColor; }
-  .doors p { margin-top: 0.75rem; color: var(--muted); font-size: var(--text-small); text-wrap: balance; }
+  /* The one server: its four ways in open one after another, once, and then the agent answers. */
+  .server { grid-area: server; position: relative; border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); }
+  ul { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
+  li { position: relative; min-width: 0; padding: 1.25rem 1.25rem 1.375rem; }
+  li + li { border-left: 1px solid var(--line); }
+  li::before { content: ""; position: absolute; top: -1px; left: 1.25rem; width: 1.5rem; height: 2px; background: var(--accent); transform-origin: left; animation: open 0.4s ease-out backwards; }
+  li:nth-child(1)::before { animation-delay: 0.3s; }
+  li:nth-child(2)::before { animation-delay: 0.45s; }
+  li:nth-child(3)::before { animation-delay: 0.6s; }
+  li:nth-child(4)::before { animation-delay: 0.75s; }
+  @keyframes open { from { transform: scaleX(0); } }
+  .name { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 0.5rem; font-size: 1rem; font-weight: 600; line-height: 1.4; }
+  .name a { text-decoration: none; }
+  .name a:hover { text-decoration: underline; }
+  .name code { color: var(--muted); font-size: 0.8125rem; font-weight: 400; }
+  .who { color: var(--muted); font-size: var(--text-small); line-height: 1.45; }
+  pre, .talk { margin-top: 0.875rem; font-size: 0.8125rem; line-height: 1.65; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre code { font-size: inherit; }
+  .talk { display: grid; gap: 0.25rem; font-size: 0.875rem; line-height: 1.5; }
+  .tool { color: var(--muted); }
+  .talk p + p { animation: appear 0.4s ease-out 0.6s backwards; }
+  .talk p + p + p { animation-delay: 1s; }
+  @keyframes appear { from { opacity: 0; } }
+  .start { display: flex; flex-wrap: wrap; gap: 0.125rem 0.75rem; align-items: baseline; padding: 0.875rem 1.25rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  .start > span { color: var(--muted); }
+  .start code { font-size: 0.8125rem; }
+  .start code span { white-space: nowrap; } /* an option stays with its port */
 
-  @media (max-width: 56rem) {
-    .hero { grid-template-columns: minmax(0, 1fr); grid-template-areas: "symbol" "words" "doors"; padding-top: 1.5rem; }
-    h1 { font-size: min(3.75rem, 8.8vw); }
-    .symbol { justify-self: start; width: 8.5rem; margin: 0 0 1rem -0.375rem; left: 0; }
-    .buttons { margin-top: 1.5rem; }
-    .doors { margin-top: 1.5rem; max-width: 26rem; text-align: left; }
-    /* two by two, each on a short line of its own */
-    ul { grid-template-columns: 1fr 1fr; gap: 0.75rem 1rem; padding: 0; }
-    ul::before, li::before, li::after { display: none; }
-    li a { justify-items: start; gap: 0; padding-inline: 0.75rem 0; border-left: 1px solid var(--edge); }
+  @media (max-width: 68rem) {
+    ul { grid-template-columns: 1fr 1fr; }
+    li + li:nth-child(3) { border-left: 0; }
+    li:nth-child(n + 3) { border-top: 1px solid var(--line); }
+    li:nth-child(n + 3)::before { display: none; }
   }
-  /* a tap on the small link in the line needs room */
+  @media (max-width: 48rem) {
+    .hero { grid-template-columns: minmax(0, 1fr); grid-template-areas: "words" "symbol" "server"; padding-top: 1.75rem; }
+    h1 { font-size: min(3.5rem, 9.6vw); } /* and here "MongoDB and S3." */
+    .words { padding-bottom: 1.75rem; }
+    .symbol { width: 11rem; padding-bottom: 1.25rem; }
+  }
+  @media (max-width: 36rem) {
+    ul { grid-template-columns: minmax(0, 1fr); }
+    li { padding: 1rem 1rem 1.125rem; }
+    li + li { border-left: 0; border-top: 1px solid var(--line); }
+    li + li::before { display: none; }
+    li::before { left: 1rem; }
+    .start { padding-inline: 1rem; }
+  }
+  /* small links need room for a tap */
   @media (pointer: coarse) {
-    .beta a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
+    .speed a, .beta a, .name a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
   }
 </style>
