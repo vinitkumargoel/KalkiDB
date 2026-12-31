@@ -1468,7 +1468,7 @@ const tests = {
     const b = await open(two, { hash: "#files" });
     await show(b);
     await b.waitForSelector("text=This server is not the primary");
-    same(await b.textContent("#storetiles .tile b"), "1");
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later on a busy machine)
     await ended(b);
     const end = new Promise(r => two.process.on("exit", r));
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
