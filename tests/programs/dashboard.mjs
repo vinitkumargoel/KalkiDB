@@ -871,6 +871,72 @@ const tests = {
     await ended(p);
   },
 
+  async "documents come in from JSON and CSV files, and all of them go out again"() {
+    const server = await serve(), p = await open(server), dir = mkdtempSync(tmpdir() + "/transfer-");
+    await p.run('{ insert: "people", documents: [{ _id: 1, name: "Kept" }] }', "shop");
+    await p.screen("collections/shop/people");
+    const file = (name, text) => { writeFileSync(`${dir}/${name}`, text); return `${dir}/${name}` };
+    const choose = async path => {
+      const [picker] = await Promise.all([p.waitForEvent("filechooser"), (async () => { await p.click("[data-act=xmore]"); await p.click("[data-act=ximport]") })()]);
+      await picker.setFiles(path);
+      await p.waitForSelector("dialog[open] h2");
+    };
+    const count = async filter => Number(await p.evaluate(f => cmd("shop", { count: "people", query: parse(f) }).then(r => r.n), filter));
+    const submit = () => p.click("dialog .end button.main");
+
+    // a list in Extended JSON; one _id is taken, and what was there stays
+    await choose(file("a.json", '\ufeff[\n {"_id": 1, "name": "New"},\n {"_id": {"$oid": "0123456789abcdef01234567"}, "at": {"$date": "2026-01-02T03:04:05Z"}, "n": {"$numberLong": "9007199254740993"}, "d": 5.0, "i": 5, "s": "a ] } \\" b"}\n]\n'));
+    await p.shot("import-json");
+    await submit();
+    await p.waitForSelector("text=Not every document was added");
+    await p.click("dialog .end button.main");
+    same(await count("{}"), 2);
+    same(await count('{ _id: 1, name: "Kept" }'), 1);
+    same(await count('{ _id: ObjectId("0123456789abcdef01234567"), at: ISODate("2026-01-02T03:04:05Z"), n: Long("9007199254740993"), d: { $type: "double" }, i: { $type: "int" } }'), 1);
+
+    // one document on each line; a file that is broken further down changes nothing
+    await choose(file("broken.jsonl", '{"x": 1}\n'.repeat(1500) + '{"x": \n'));
+    await submit();
+    await p.waitForSelector("dialog .err:not([hidden])");
+    same(await count("{}"), 2);
+    await p.click("dialog [data-act=cancel]");
+    await choose(file("cut.json", '[{"x": 1}, {"x": 2}'));
+    await p.waitForSelector("dialog:has-text('before the list does')");
+    same(await count("{}"), 2);
+    await p.click("dialog [data-act=cancel]");
+
+    // CSV: what is not surely a number stays text, and a column can be said to be text
+    await choose(file("b.csv", 'name,code,age,joined,address.city,zip\r\n"Ada, the ""first""",007,36,2026-01-02,Pune,411001\r\nGrace,"two\nlines",,,,\r\n'));
+    await p.selectOption("dialog [data-column='5']", "string");
+    await p.shot("import-csv");
+    await submit();
+    await p.toast("2 documents imported");
+    same(await count('{ name: \'Ada, the "first"\', code: "007", age: 36, joined: ISODate("2026-01-02T00:00:00Z"), "address.city": "Pune", zip: "411001" }'), 1);
+    same(await count('{ name: "Grace", code: "two\\nlines", age: { $exists: false }, zip: { $exists: false } }'), 1);
+
+    // more than the 10,000 that export stopped at
+    await p.run('{ drop: "people" }', "shop");
+    await choose(file("many.jsonl", Array.from({ length: 23000 }, (_, i) => JSON.stringify(i < 22000 ? { _id: i, a: "x" } : { _id: i, a: "x", late: [i] })).join("\n")));
+    await submit();
+    await p.toast("23,000 documents imported");
+    const out = async how => {
+      await p.waitForSelector("dialog[open]", { state: "hidden" });
+      await p.click("[data-act=xmore]"); await p.click("[data-act=xexportmenu]");
+      const [got] = await Promise.all([p.waitForEvent("download", { timeout: 60000 }), p.click(`[data-act=xsaveas][data-arg="${how} all"]`)]);
+      return readFileSync(await got.path(), "utf8");
+    };
+    const json = JSON.parse(await out("json"));
+    same([json.length, json[22999]], [23000, { _id: 22999, a: "x", late: [22999] }]);
+    const csv = (await out("csv")).trimEnd().split("\n");
+    same([csv.length, csv[0], csv[1], csv[23000]], [23001, "_id,a,late", "0,x,", "22999,x,[22999]"]);
+
+    // and what went out comes in again
+    await choose(file("back.csv", csv.join("\n")));
+    await submit();
+    await p.waitForSelector("text=Not every document was added");
+    same(await count("{}"), 23000);
+    same(p.wrong, []);
+  },
   async "names and values can't become part of the page"() {
     const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
     const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });

@@ -1,0 +1,9 @@
+.t-progress p{margin-top:6px}
+.t-label{font-size:13px;color:var(--muted);margin-bottom:6px}
+.t-preview{margin:0;max-height:220px;overflow:auto;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);font:13px/1.5 var(--mono)}
+.t-columns{max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.t-columns label{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 132px;gap:12px;align-items:center;padding:6px 12px;font-weight:400}
+.t-columns label+label{border-top:1px solid var(--line)}
+.t-columns label>span:first-child{font-weight:500}
+.t-columns label>select{margin:0;width:100%}
+.t-errors{margin:0;padding-left:20px;font-size:13px;overflow-wrap:anywhere}

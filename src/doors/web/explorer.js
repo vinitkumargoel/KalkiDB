@@ -341,7 +341,7 @@ function results() {
   if (D.wrong) return !X.wrongIn ? `<div class="x-pad">${alert(esc(D.wrong))}</div>` : X.before?.place === ns() ? `<div class="x-grid x-dim" id="xgrid" inert>${grid(X.before.rows, columnsOf(X.before.rows, prefs()), false)}</div>` : "";
   if (!D.rows) return '<div class="x-pad help">Loading.</div>';
   if (!D.rows.length) {
-    const [t, help, b] = S.from.length ? ["No more documents", "This was the last page.", btn("page", "Back", "", -1)] : S.filter ? ["No document matches", "Change a condition, or remove the filter to see everything.", btn("xclear", "Remove the filter")] : ["No documents yet", canWrite() ? "Programs add documents through a driver. You can add the first one here." : "", canWrite() ? btn("insert", "Add document", "main") : ""];
+    const [t, help, b] = S.from.length ? ["No more documents", "This was the last page.", btn("page", "Back", "", -1)] : S.filter ? ["No document matches", "Change a condition, or remove the filter to see everything.", btn("xclear", "Remove the filter")] : ["No documents yet", canWrite() ? "Programs add documents through a driver. You can add the first one here." : "", canWrite() ? `<div class="row">${btn("insert", "Add document", "main")}${btn("ximport", "Import a file")}</div>` : ""];
     return `<div class="x-empty">${sign(S.filter ? "search" : "collections")}<h2>${t}</h2><p class="help">${help}</p>${b}</div>`;
   }
   X.columns = columnsOf(D.rows, prefs());
@@ -509,28 +509,6 @@ function markRow(i, on) {
 }
 const markedDocs = () => X.marked.size ? [...X.marked].sort((a, b) => a - b).map(i => D.rows[i]) : D.rows;
 
-// ---- files of documents ----
-const MOST_OUT = 10000;
-const csvOf = docs => { const cols = columnsOf(docs, { hide: [], split: [], wide: {}, first: [] }), q = s => /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s; return [cols.map(c => q(c.name)), ...docs.map(d => cols.map(c => { const v = d.get(c.path[0]); return v == null ? "" : q(textOf(v)) }))].map(r => r.join(",")).join("\n") + "\n" };
-/** Extended JSON, which other programs can read. */
-function strict(v) {
-  const k = kindOfValue(v);
-  return k === "object" ? `{${[...v].map(([n, x]) => `${JSON.stringify(n)}:${strict(x)}`).join(",")}}` : k === "array" ? `[${v.map(strict).join(",")}]` : k === "id" ? `{"$oid":"${v.hex}"}` : k === "date" ? `{"$date":"${v.toISOString()}"}` : k === "long" ? `{"$numberLong":"${v}"}` : k === "decimal" ? `{"$numberDecimal":"${v.text}"}` : k === "double" ? Number.isFinite(Number(v.valueOf())) && !Object.is(v.valueOf(), -0) ? Number.isInteger(v.valueOf()) ? `{"$numberDouble":"${v.valueOf()}.0"}` : String(v.valueOf()) : `{"$numberDouble":"${Object.is(v.valueOf(), -0) ? "-0.0" : v.valueOf()}"}` : k === "uuid" || k === "binary" ? `{"$binary":{"base64":"${base64(v.bytes.subarray(5))}","subType":"${v.bytes[4].toString(16).padStart(2, "0")}"}}` : k === "regex" ? (([p, f]) => `{"$regularExpression":{"pattern":${JSON.stringify(p)},"options":${JSON.stringify(f)}}}`)(text8.decode(v.bytes).split("\0")) : k === "time" ? (w => `{"$timestamp":{"t":${w.getUint32(4, true)},"i":${w.getUint32(0, true)}}}`)(new DataView(v.bytes.buffer, v.bytes.byteOffset)) : v instanceof Raw ? v.type === 255 ? '{"$minKey":1}' : v.type === 127 ? '{"$maxKey":1}' : JSON.stringify(show(v)) : JSON.stringify(v);
-}
-async function exportDocs(how) {
-  const [form, which] = how.split(" ");
-  let docs = markedDocs();
-  if (which === "all") {
-    say("Reading the documents.");
-    docs = [];
-    let r = (await cmd(S.db, { find: S.coll, filter: parseDoc(S.filter), sort: parseDoc(S.sort), limit: MOST_OUT, batchSize: 1000, maxTimeMS: 60000 })).cursor;
-    docs.push(...r.firstBatch);
-    while (Number(r.id)) { r = answered(await api("command", { getMore: r.id, collection: S.coll, batchSize: 1000, $db: S.db }, ["nextBatch"])).cursor; docs.push(...r.nextBatch) }
-  }
-  saveAs(new Blob([form === "csv" ? csvOf(docs) : `[\n${docs.map(strict).join(",\n")}\n]\n`], { type: form === "csv" ? "text/csv" : "application/json" }), `${ns().replace(/[^\w.-]/g, "_")}.${form}`);
-  say(`${many(docs.length, "document")} exported.`);
-}
-
 // ---- the tab Pipeline ----
 /** The stages in the text, each with where it ends, or null if it can't be read. */
 const stagesNow = () => { try { const p = parse(S.pipe); return Array.isArray(p) && p.every(s => s instanceof Map && s.size) ? p : null } catch { return null } };
@@ -686,7 +664,7 @@ async function loadPage() {
 const noteAddress = (add = false) => { if (X.missing && !S.coll) return void (X.address = location.hash); const to = S.coll ? hrefTo("collections", S.db, S.coll, ...S.tab === "documents" ? [] : [S.tab]) : "#collections"; if (where() === "collections" && location.hash !== to) history[add ? "pushState" : "replaceState"](null, "", to); X.address = location.hash };
 const turnTo = (db, coll) => { select(db, coll); settle() };
 /** The last three are for the tests, which ask them directly. */
-V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf, strict };
+V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf };
 Object.assign(LOAD, { documents: loadDocuments, fields: loadFields, pipeline: async () => {}, details: async () => { D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0] } });
 Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), pipeline: () => pipelineTab(), details: c => detailsTab(c) });
 /** What a view looks at. */
@@ -703,10 +681,11 @@ Object.assign(ACT, {
   xtab: a => leave(async () => { X.doc = null; S.tab = a; noteAddress(true); await part(); $("[role=tab][aria-selected=true]")?.focus() }),
   tab: a => ACT.xtab(a),
   xpane: () => { X.pane = !X.pane; try { localStorage.setItem("explorer.pane", X.pane ? "open" : "closed") } catch { } $(".x").classList.toggle("closed", !X.pane); hideTip(); $(X.pane ? ".tree [data-act=xpane]" : ".x-side").focus() },
-  xmore: (_, b) => float(b, (S.tab === "documents" ? item("xreload", "", "Refresh", "refresh") : "") + item("copy", ns(), "Copy the name", "copy") + item("xexportmenu", "", "Export documents", "download") + (kindOf() === "view" ? "" : item("newindex", "", "Create an index", "index")) + item("newcoll", "", "New collection", "plus") + RULE + item("dropcoll", "", kindOf() === "view" ? "Delete this view" : "Delete this collection", "trash", "danger")),
-  xexportmenu: async () => { if (S.tab !== "documents") await ACT.xtab("documents"); ACT.xexport("", $("[data-act=xmore]")) },
-  xexport: (_, b) => { const n = X.marked.size, all = S.filter ? X.total : Number(D.stats?.count ?? 0), most = all > MOST_OUT ? `the first ${num(MOST_OUT)}` : S.filter ? "all that match" : "all"; float(b, `<p class="x-label">${n ? many(n, "chosen document") : "This page"}</p>${item("xsaveas", "json", "As JSON", "object")}${item("xsaveas", "csv", "As CSV", "grid")}${n ? "" : `<p class="x-label">Everything: ${most}</p>${item("xsaveas", "json all", "As JSON", "object")}${item("xsaveas", "csv all", "As CSV", "grid")}`}`) },
-  xsaveas: exportDocs,
+  xmore: (_, b) => float(b, (S.tab === "documents" ? item("xreload", "", "Refresh", "refresh") : "") + item("copy", ns(), "Copy the name", "copy") + (canWrite() ? item("ximport", "", "Import documents", "upload") : "") + item("xexportmenu", "", "Export documents", "download") + (kindOf() === "view" ? "" : item("newindex", "", "Create an index", "index")) + item("newcoll", "", "New collection", "plus") + RULE + item("dropcoll", "", kindOf() === "view" ? "Delete this view" : "Delete this collection", "trash", "danger")),
+  xexportmenu: async () => { if (S.tab !== "documents") await ACT.xtab("documents"); setTimeout(() => ACT.xexport("", $("[data-act=xmore]"))) }, // after the menu that this was chosen from has closed
+  xexport: (_, b) => { const n = X.marked.size, all = S.filter ? X.total : Number(D.stats?.count ?? 0), most = S.filter ? "all that match" : "all"; float(b, `<p class="x-label">${n ? many(n, "chosen document") : "This page"}</p>${item("xsaveas", "json", "As JSON", "object")}${item("xsaveas", "csv", "As CSV", "grid")}${n ? "" : `<p class="x-label">Everything: ${most}</p>${item("xsaveas", "json all", "As JSON", "object")}${item("xsaveas", "csv all", "As CSV", "grid")}`}`) },
+  xsaveas: how => exportDocs(how, markedDocs()),
+  ximport: () => leave(async () => { if (S.tab !== "documents") await ACT.xtab("documents"); importDocs(refresh) }),
   xreload: () => refresh(),
   page: a => leave(() => { if (X.doc) { X.doc = null; showDoc() } if (+a < 0) S.from.pop(); else if (D.next) S.from.push(D.next); else return; D.next = 0; return refresh(true) }), // a second click before the answer does nothing
   xsize: n => { X.size = +n; S.from = []; return refresh(true) },
