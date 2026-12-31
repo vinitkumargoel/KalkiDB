@@ -303,6 +303,7 @@ def machines():
                 f.check(f"a start without {gone}")
             if turn < 2:
                 [others[g].start() for g in gone]
+            time.sleep(3)   # (until it has noticed that they were away, also if nobody read or wrote)
             settle(s, f"turn {turn}")
             f.check("all are there")
         # one goes for good, and its drive too: another machine takes its place

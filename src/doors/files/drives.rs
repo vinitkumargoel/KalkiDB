@@ -11,6 +11,7 @@ pub fn summary(s: &Shown) -> (&'static str, String) {
     let bad = s.drives.iter().filter(|d| !d.leaves && d.how != How::Good).count();
     let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     match s.left {
+        None if bad == 0 => ("lost", "Some files can't be read now, though all drives are there. What can be made anew of them is being made".into()),
         None => ("lost", format!("{} can't be used, and files that lie on too many of them can't be read. Nothing is deleted. Bring drives back", some(bad, "drive"))),
         Some(0) => ("last", format!("{}All files can be read, but no other drive may fail until the lost pieces are made anew", if bad > 0 { format!("{} can't be used. ", some(bad, "drive")) } else { String::new() })),
         Some(n) if bad > 0 || n < s.spare => ("less", format!("{}All files can be read, and {} may fail", if bad > 0 { format!("{} can't be used. ", some(bad, "drive")) } else { String::new() }, some(n, "more drive"))),

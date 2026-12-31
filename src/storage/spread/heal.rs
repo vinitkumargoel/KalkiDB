@@ -43,12 +43,12 @@ impl Spread {
         all
     }
     /// Does it have fewer whole parts than it should have?
-    pub(super) fn is_hurt(&self) -> bool {
+    pub(in crate::storage) fn is_hurt(&self) -> bool {
         let i = self.see();
         i.whole() < i.parts.len()
     }
     /// How many more drives may fail before something in it can't be read. None: that is so already.
-    pub(super) fn spare_left(&self) -> Option<usize> {
+    pub(in crate::storage) fn spare_left(&self) -> Option<usize> {
         self.see().parts.iter().flatten().filter(|h| h.whole && h.drive.reads()).count().checked_sub(self.code.d)
     }
     /// Can parts of it be made now?
@@ -219,8 +219,7 @@ impl Spread {
                 let b = r.get();
                 let right = b.as_ref().is_ok_and(|b| run.iter().zip(&mut tries).all(|(f, t)| self.intact(p, f, b, (f.phys as u64 - first) as usize).is_some_and(|(x, _)| *t.get_or_insert(x.try_) == x.try_)));
                 if !right {
-                    h.drive.misread(&b.err().unwrap_or_else(wrong));
-                    self.lacks(p, &h.file);
+                    self.misread(p, h, &b.err().unwrap_or_else(wrong));
                 }
             }
         }
@@ -239,8 +238,7 @@ impl Spread {
             });
             let r = right.get();
             if !matches!(r, Ok(true)) {
-                h.drive.misread(&r.err().unwrap_or_else(wrong));
-                self.lacks(p, &h.file);
+                self.misread(p, h, &r.err().unwrap_or_else(wrong));
             }
         }
     }

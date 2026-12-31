@@ -110,12 +110,19 @@ impl Spread {
                 })
             })
             .collect();
-        let mut found: Vec<(Found, u64)> = vec![];
+        let (mut found, mut unasked): (Vec<(Found, u64)>, bool) = (vec![], false);
         for (drive, r) in asked {
             match r.get() {
                 Ok(Some((file, front, index, len))) => found.push((Found { held: Held { drive: drive.clone(), file, whole: false }, front, index }, len)),
                 Ok(None) => {}
-                Err(e) => drive.misread(&e),
+                Err(e) => {
+                    // (its drive went away, or its machine was started anew: that says nothing of what it has)
+                    if matches!(e.kind(), io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock | io::ErrorKind::NotFound) || is_stale(&e) {
+                        unasked = true;
+                        all.look_again();
+                    }
+                    drive.misread(&e)
+                }
             }
         }
         // (all parts of a volume are of one kind; one that says otherwise is not believed)
@@ -132,7 +139,7 @@ impl Spread {
         let code = Code::new(d, p)?;
         let mut inner = Inner { parts: vec![None; d + p], ..Inner::default() };
         if !Self::by_index(vol, &found, &mut inner) {
-            Self::by_shards(vol, &code, &found, (all.incomplete(), all.quiet), &mut inner);
+            Self::by_shards(vol, &code, &found, (unasked || all.incomplete(), all.quiet), &mut inner);
         }
         for (f, _) in found {
             let whole = inner.parts[f.front.part].is_some();

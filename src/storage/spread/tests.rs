@@ -87,7 +87,13 @@ impl World {
                 Ok(b) => assert!(b == content(*seed, *n), "{when}: a file of {n} bytes is not what was stored"),
                 Err(e) => {
                     let hex = format!("{id:x?}");
-                    panic!("{hex} {} a file of {n} bytes can't be read: {e}. {when}\nNow: {}\nwhen it was stored: {}", id[11], self.b().told(), self.then[id])
+                    panic!(
+                        "{hex} {} a file of {n} bytes can't be read: {e}. {when}\nNow: {}\nparts with its name: {:?}\nwhen it was stored: {}",
+                        id[11],
+                        self.b().told(),
+                        (0..9).flat_map(|i| self.sim.find(&format!("d{i}"), id)).collect::<Vec<_>>(),
+                        self.then[id]
+                    )
                 }
             }
         }
@@ -120,6 +126,13 @@ impl World {
             if !more {
                 std::thread::sleep(Duration::from_millis(2));
             }
+        }
+    }
+    /// Until every drive has been asked again how it is.
+    fn look(&self) {
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(4));
+            self.tend();
         }
     }
     fn left(&self) -> Option<usize> {
@@ -282,6 +295,66 @@ fn a_drive_that_hangs_holds_up_nobody_for_long() {
     w.sim.slow("d0", false);
     w.settle("it answers again");
 }
+/// Machines with drives are started again, so soon that nobody sees that they were away. What was open there is not any more.
+#[test]
+fn machines_started_again_are_noticed() {
+    let mut w = World::on(4, 2);
+    for turn in 0..30 {
+        w.put([1000, 100_000][turn % 2]).unwrap();
+        // (nobody writes to it before the others are started too)
+        w.sim.anew(&format!("d{}", turn % 4));
+        w.look();
+        w.settle(&format!("one was started again, turn {turn}"));
+        w.put(1000).unwrap();
+        [1, 2].iter().for_each(|i| w.sim.anew(&format!("d{}", (turn + i) % 4)));
+        w.check(&format!("two were started again, turn {turn}"));
+        // even all of them: then files can be read again as soon as that is noticed
+        (0..4).for_each(|i| w.sim.anew(&format!("d{i}")));
+        w.look();
+        w.settle(&format!("all were started again, turn {turn}"));
+        w.check(&format!("all were started again, turn {turn}"));
+    }
+}
+/// The power goes while a volume is cleaned that is on one drive alone, as the other one was away. The copies may be on that other one alone then, and it goes again
+/// before all is made good.
+#[test]
+fn both_copies_stay_until_all_is_made_good() {
+    for fuse in 20..125 {
+        let mut w = World::on(2, 1);
+        w.away(&[0], true);
+        // (several volumes, so that some are cleaned before all are healed)
+        let mut dead = vec![];
+        for _ in 0..6 {
+            let ids: Vec<Id> = (0..4).map(|_| w.put(20_000).unwrap()).collect();
+            dead.extend_from_slice(&ids[1..]);
+            w.again();
+        }
+        w.b().remove(&dead);
+        dead.iter().for_each(|id| _ = w.files.remove(id));
+        w.away(&[0], false);
+        w.sim.fuse.store(fuse, Release);
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(1));
+            w.tend();
+        }
+        w.blobs = None;
+        let safe = w.sim.fuse.load(Acquire) > 0;
+        w.sim.crash();
+        w.start().unwrap();
+        // (this alone, and nothing is healed yet)
+        w.b().keep(&|id| w.files.contains_key(id), u32::MAX);
+        w.b().all_there();
+        _ = w.b().tidy();
+        if !safe {
+            w.sim.bad("d0", true);
+            w.again();
+            w.check(&format!("the power went after {fuse}"));
+            w.sim.bad("d0", false);
+        }
+        w.settle("made good");
+        w.check("made good");
+    }
+}
 /// The server ends, or the power goes, when it has just begun a volume.
 #[test]
 fn what_was_only_begun_goes() {
@@ -400,17 +473,18 @@ fn by_chance(rounds: usize) {
                     continue;
                 }
                 hurt.insert(d.clone());
-                let how = below(4);
+                let how = below(5);
                 match how {
                     0 => w.sim.there(&d, false),
                     1 => w.sim.bad(&d, true),
                     2 => (0..3).for_each(|_| w.sim.rot(&d)),
+                    3 => w.sim.anew(&d),
                     _ => {
                         w.sim.wipe(&d);
                         wiped.insert(d.clone());
                     }
                 }
-                say(format!("{d} {}", ["goes", "is bad", "rots", "is emptied"][how as usize]));
+                say(format!("{d} {}", ["goes", "is bad", "rots", "is started again", "is emptied"][how as usize]));
             }
             13 => {
                 for d in &hurt {

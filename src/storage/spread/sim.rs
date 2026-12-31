@@ -50,6 +50,8 @@ struct Disk {
     age: u64,
     /// The same for another disk that is put in its place.
     wipes: u64,
+    /// The same for the machine with it being started again, if it is another one than the server's.
+    starts: u64,
 }
 /// Drives by their names.
 #[derive(Default)]
@@ -82,11 +84,22 @@ impl Sim {
     pub fn wipe(&self, name: &str) {
         let d = self.disk(name);
         let mut d = lock(&d);
-        *d = Disk { there: true, age: d.age, wipes: d.wipes + 1, ..Disk::default() };
+        *d = Disk { there: true, age: d.age, wipes: d.wipes + 1, starts: d.starts, ..Disk::default() };
+    }
+    /// The machine with it is started again: nothing is lost, but no file is open there any more, and it has to be taken anew.
+    pub fn anew(&self, name: &str) {
+        lock(&self.disk(name)).starts += 1;
     }
     /// The names and bytes of all that is there.
     pub fn files(&self, name: &str) -> Vec<(String, usize)> {
         lock(&self.disk(name)).now.iter().map(|(n, f)| (n.clone(), lock(f).now.len())).collect()
+    }
+    /// Where on this drive these bytes are, to say with a failure.
+    pub fn find(&self, name: &str, what: &[u8]) -> Vec<String> {
+        let disk = self.disk(name);
+        let d = lock(&disk);
+        let at = |f: &File| lock(f).now.windows(what.len()).enumerate().filter(|w| w.1 == what).map(|w| w.0).collect::<Vec<_>>();
+        d.now.iter().map(|(n, f)| (n, at(f))).filter(|x| !x.1.is_empty()).map(|(n, x)| format!("{name}/{n} {x:?}")).collect()
     }
     /// Bits change in one of the parts there, also on disk.
     pub fn rot(&self, name: &str) {
@@ -143,13 +156,18 @@ struct At {
     age: u64,
     /// The disk that was taken.
     taken: AtomicU64,
+    /// In which start of its machine.
+    start: AtomicU64,
 }
 pub struct Drives(pub Arc<Sim>);
 impl Places for Drives {
     fn at(&self, name: &str) -> Arc<dyn Place> {
         let disk = self.0.disk(name);
-        let age = lock(&disk).age;
-        Arc::new(At { sim: self.0.clone(), disk, age, taken: AtomicU64::new(NONE) })
+        let (age, start) = {
+            let d = lock(&disk);
+            (d.age, d.starts)
+        };
+        Arc::new(At { sim: self.0.clone(), disk, age, taken: AtomicU64::new(NONE), start: AtomicU64::new(start) })
     }
 }
 /// No disk was taken yet.
@@ -175,7 +193,8 @@ impl At {
         if self.sim.fuse.load(Acquire) > 0 && self.sim.fuse.fetch_sub(1, AcqRel) == 1 {
             self.sim.off.store(true, Release);
         }
-        self.mine()
+        let d = self.mine()?;
+        if d.starts == self.start.load(Acquire) { Ok(d) } else { Err(ErrorKind::NotFound.into()) }
     }
     /// The disk that was taken must still be there.
     fn mine(&self) -> io::Result<MutexGuard<'_, Disk>> {
@@ -183,8 +202,17 @@ impl At {
         let t = self.taken.load(Acquire);
         if t == NONE || t == d.wipes { Ok(d) } else { Err(ErrorKind::NotFound.into()) }
     }
-    fn same(&self, wipes: u64) -> At {
-        At { sim: self.sim.clone(), disk: self.disk.clone(), age: self.age, taken: AtomicU64::new(wipes) }
+    /// The same for a file that was opened.
+    fn open(&self) -> io::Result<MutexGuard<'_, Disk>> {
+        let d = self.mine()?;
+        if d.starts == self.start.load(Acquire) { Ok(d) } else { Err(ErrorKind::StaleNetworkFileHandle.into()) }
+    }
+    fn writes(&self) -> io::Result<MutexGuard<'_, Disk>> {
+        drop(self.open()?);
+        self.change()
+    }
+    fn same(&self, d: &Disk) -> At {
+        At { sim: self.sim.clone(), disk: self.disk.clone(), age: self.age, taken: AtomicU64::new(d.wipes), start: AtomicU64::new(d.starts) }
     }
 }
 fn full() -> io::Error {
@@ -194,7 +222,11 @@ impl Place for At {
     fn take(&self) -> io::Result<bool> {
         let d = self.read()?;
         self.taken.store(d.wipes, Release);
+        self.start.store(d.starts, Release);
         Ok(true)
+    }
+    fn mine(&self) -> io::Result<bool> {
+        Ok(At::read(self)?.starts == self.start.load(Acquire))
     }
     fn read(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
         Ok(At::read(self)?.now.get(name).map(|f| lock(f).now.clone()))
@@ -211,7 +243,7 @@ impl Place for At {
     }
     fn open(&self, name: &str) -> io::Result<Option<Arc<dyn Shard>>> {
         let d = At::read(self)?;
-        Ok(d.now.get(name).cloned().map(|f| Arc::new(Opened { at: self.same(d.wipes), f }) as Arc<dyn Shard>))
+        Ok(d.now.get(name).cloned().map(|f| Arc::new(Opened { at: self.same(&d), f }) as Arc<dyn Shard>))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn Shard>> {
         let mut d = self.change()?;
@@ -222,7 +254,7 @@ impl Place for At {
         d.now.insert(name.into(), f.clone());
         let now = d.now.clone();
         d.since.push(now);
-        Ok(Arc::new(Opened { at: self.same(d.wipes), f }))
+        Ok(Arc::new(Opened { at: self.same(&d), f }))
     }
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let mut d = self.change()?;
@@ -256,13 +288,13 @@ struct Opened {
 }
 impl Shard for Opened {
     fn read(&self, off: u64, n: usize) -> io::Result<Vec<u8>> {
-        let _d = self.at.mine()?;
+        let _d = self.at.open()?;
         let f = lock(&self.f);
         let len = f.now.len();
         Ok(f.now[(off as usize).min(len)..(off as usize + n).min(len)].to_vec())
     }
     fn write(&self, off: u64, b: &[u8]) -> io::Result<()> {
-        let d = self.at.change()?;
+        let d = self.at.writes()?;
         // (a full disk takes some of it)
         let (b, r) = if d.full { (&b[..b.len() / 2], Err(full())) } else { (b, Ok(())) };
         let c = Change::Write(off, b.to_vec());
@@ -272,18 +304,18 @@ impl Shard for Opened {
         r
     }
     fn len(&self) -> io::Result<u64> {
-        let _d = self.at.mine()?;
+        let _d = self.at.open()?;
         Ok(lock(&self.f).now.len() as u64)
     }
     fn cut(&self, len: u64) -> io::Result<()> {
-        let _d = self.at.change()?;
+        let _d = self.at.writes()?;
         let mut f = lock(&self.f);
         Change::Cut(len).to(&mut f.now);
         f.since.push(Change::Cut(len));
         Ok(())
     }
     fn sync(&self) -> io::Result<()> {
-        let _d = self.at.change()?;
+        let _d = self.at.writes()?;
         let mut f = lock(&self.f);
         (f.safe, f.since) = (f.now.clone(), vec![]);
         Ok(())

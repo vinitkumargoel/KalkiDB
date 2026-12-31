@@ -56,7 +56,7 @@ kalkidb --dbpath /data --auth --keyFile member.key --s3 31017 --filesOn /mnt/dis
 ```
 
 A machine that is away counts as all its drives, so use no more of one than may fail: the server warns otherwise. The pieces go over the network as the other members' data does, encrypted if the servers have
-[TLS](security.md).
+[TLS](security.md). A machine that starts again is noticed within about 5 seconds. If more start again at once than may fail, the files on them give the error 503 until then.
 
 **What this does not do:** it doesn't make the server itself safe. The names of the files, and which piece is where, are in the data folder of the one server that has `--filesOn`, and only that server gives the files out. While it is
 away, no file can be reached, though all pieces are there. If its data folder is lost, the pieces on the drives are of no use without a backup of it. MinIO, where any machine of the group answers, is ahead there. For a service that goes on when a

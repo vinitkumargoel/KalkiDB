@@ -21,6 +21,7 @@ mod read;
 mod repair;
 mod shared;
 mod spots;
+mod twins;
 mod sound;
 mod volume;
 mod walk;
@@ -86,6 +87,8 @@ struct Known {
     needs: Needs,
     /// Pieces of blobs that are not whole here. The others may be on drives that are away (drives.rs).
     rest: HashMap<Id, open::Parts>,
+    /// Pieces that are there twice, and may still be needed.
+    twins: Vec<twins::Twin>,
 }
 /// The volume that is written to.
 #[derive(Default)]

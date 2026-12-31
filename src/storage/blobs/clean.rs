@@ -45,6 +45,8 @@ pub(super) struct Needs {
     pub(super) stuck: HashSet<u64>,
     /// Since when there are some (drives.rs).
     pub(super) stuck_at: Option<Instant>,
+    /// When volumes of which not all could be read were looked at once more (drives.rs).
+    pub(super) doubted_at: Option<Instant>,
     /// Volumes that would hardly get smaller by compressing what is in them.
     pub(super) dense: HashSet<u64>,
     /// The volume at the end, and where it ended when that was looked at last.
@@ -137,12 +139,12 @@ impl Known {
     /// The volumes that could be written anew, whether or not that wins anything, and how many bytes in each live.
     pub(super) fn movable(&mut self) -> Vec<(Arc<Volume>, u64)> {
         let tail = self.tail();
-        let all: Vec<_> = self.volumes.values().filter(|v| Some(v.id) != tail && !v.doubt && !v.unsure.load(Acquire) && !self.needs.stuck.contains(&v.id)).cloned().collect();
+        let all: Vec<_> = self.volumes.values().filter(|v| Some(v.id) != tail && !v.doubt && !v.unsure.load(Acquire) && !self.needs.stuck.contains(&v.id) && !self.has_twins(v.id)).cloned().collect();
         all.into_iter().filter_map(|v| self.uses().get(&v.id).copied().filter(|u| u.open == 0 && u.live > 0).map(|u| (v, u.live))).collect()
     }
     fn dead(&mut self, vol: u64) -> bool {
         let u = self.uses().get(&vol).copied().unwrap_or_default();
-        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt && !v.unsure.load(Acquire));
+        let dead = u.live == 0 && u.open == 0 && !self.has_twins(vol) && self.volumes.get(&vol).is_none_or(|v| !v.doubt && !v.unsure.load(Acquire));
         debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
         dead
     }
@@ -314,7 +316,7 @@ impl Blobs {
         let worth = |v: &Volume, u: Use| !v.doubt && !v.unsure.load(Acquire) && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
         self.known(|k| {
             let tail = k.tail();
-            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
+            let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id) && !k.has_twins(v.id)).cloned().collect();
             all.into_iter().map(|v| (k.uses().get(&v.id).copied().unwrap_or_default(), v)).filter(|(u, v)| worth(v, *u)).min_by_key(|(u, _)| u.live).map(|x| x.1)
         })
     }
@@ -335,7 +337,12 @@ impl Blobs {
         loop {
             let (next, tail) = self.known(|k| {
                 let tail = k.tail();
-                let all: Vec<_> = k.volumes.values().filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
+                let all: Vec<_> = k
+                    .volumes
+                    .values()
+                    .filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id) && !k.has_twins(v.id))
+                    .cloned()
+                    .collect();
                 let fits = |v: &Arc<Volume>| k.uses().get(&v.id).is_some_and(|u| u.open == 0 && u.live > 0 && u.live <= room);
                 (all.into_iter().filter(fits).min_by_key(|v| v.id), tail)
             });
