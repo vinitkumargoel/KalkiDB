@@ -15,7 +15,7 @@ export const summary = `${tagline} It is in beta.`;
 
 // The header and the menu of a phone. `about` shows in the menu only.
 export const nav = [
-  { href: "/ai-agents", label: "AI agents", about: "Claude Code, Codex and Grok Build, over MCP" },
+  { href: "/ai-agents", label: "AI agents", about: "Claude Code, Codex and Gemini CLI, over MCP" },
   { href: "/mongodb-compatibility", label: "MongoDB", about: "What is compatible, and how to move" },
   { href: "/s3-compatible-storage", label: "S3 storage", about: "Files in the same server" },
   { href: "/serverless", label: "Serverless", about: "HTTP for Cloudflare Workers, Vercel and Amplify" },

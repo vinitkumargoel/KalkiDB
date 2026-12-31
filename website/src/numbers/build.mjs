@@ -337,7 +337,7 @@ ${head("growth", "From 100,000 to 100 million documents", "2 cores and 4 GB. Kal
 <details class="n-rest"><summary>All five as a table</summary><div class="n-scroll" data-name="As the data grows"><table class="n-table"><caption class="n-sr">KalkiDB and MongoDB as the data grows</caption><thead><tr><th scope="col">Documents</th>${growth.sizes.map((s) => `<th scope="col">${num(s)}</th>`).join("")}</tr></thead><tbody>
 ${GROWTH.flatMap((m) => ["kalkidb", "mongodb"].map((who) => `<tr><th scope="row">${m.title}, ${nameOf(who)}</th>${m[who].map((v) => `<td>${value(v, m.unit)}</td>`).join("")}</tr>`)).join("\n")}
 </tbody></table></div></details></div>
-<p class="n-foot">Medians of three rounds on 29 December 2026, KalkiDB at 21a66c9. Its indexes must fit in memory. ${source("docs/scenarios/growth.md")}</p>
+<p class="n-foot">Medians of three rounds on 29 December 2026, KalkiDB at 21a66c9. A later build, 9625c25, read faster in one quick round with 1 and 10 million documents; those figures are under <a href="#all">every number</a>. Its indexes must fit in memory. ${source("docs/scenarios/growth.md")}</p>
 </section>`;
 
 const compatBlock = `<section class="n-block" id="compatibility" aria-labelledby="n-compat" data-compat>
@@ -361,6 +361,8 @@ ${g.rows.map((r) => {
 </tbody></table></div>`;
 };
 const allRows = groups.flatMap((g) => g.rows);
+// Rows without a rival, such as Mongoose beside MongoDB's driver, are measurements but no comparisons.
+const compared = allRows.filter((r) => leadOf(r)).length;
 const behind = allRows.filter((r) => leadOf(r)?.[1] < 0.995).length;
 // Every row where the other one is ahead, the furthest behind first. Picked by the figures, not by hand.
 const slower = groups.flatMap((g) => g.rows.map((r) => ({ g, r, lead: leadOf(r) }))).filter((x) => x.lead && x.lead[1] < 0.995).sort((a, b) => a.lead[1] - b.lead[1]);
@@ -375,7 +377,7 @@ const slowerTable = (list, name) => `<div class="n-scroll" data-name="${name}"><
 ${list.map((x) => `<tr><th scope="row">${code(esc(label(x.r)))}<small>${esc(x.g.title)}</small></th><td>${value(x.r.values[PAIRS.find(([u, t]) => x.r.values[u] !== undefined && x.r.values[t] !== undefined)[0]], x.r.unit)}</td><td>${value(x.r.values[PAIRS.find(([u, t]) => x.r.values[u] !== undefined && x.r.values[t] !== undefined)[1]], x.r.unit)}<small>${x.lead[0]}</small></td><td>${gap(x)}</td></tr>`).join("\n")}
 </tbody></table></div>`;
 const behindBlock = `<section class="n-block" id="behind" aria-labelledby="n-behind">
-${head("behind", "Where KalkiDB is behind", `In ${behind} of the ${allRows.length} measurements the other one is ahead: MongoDB or SQLite is faster, smaller or quicker to start. The furthest behind come first.`)}
+${head("behind", "Where KalkiDB is behind", `In ${behind} of ${compared} comparisons the other one is ahead: MongoDB or SQLite is faster, smaller or quicker to start. The furthest behind come first.`)}
 <div class="n-card">
 ${slowerTable(slower.slice(0, FIRST), "The furthest behind")}
 <details class="n-rest"><summary>Show the other ${slower.length - FIRST}</summary>${slowerTable(slower.slice(FIRST), "The others")}</details>
@@ -383,10 +385,10 @@ ${slowerTable(slower.slice(0, FIRST), "The furthest behind")}
 <p class="n-foot">Test conditions and notes on estimates are with each table under <a href="#all">every number</a>.</p>
 </section>`;
 
-const honest = `<p class="n-honest"><b>And where is it behind?</b> In ${behind} of ${allRows.length} measurements the other one is ahead. <a href="/numbers#behind">See all ${behind}, the furthest behind first</a>. <a href="/numbers">All numbers, and how they were measured</a>. <a href="/numbers#files">What S3-compatible file storage costs</a>.</p>`;
+const honest = `<p class="n-honest"><b>And where is it behind?</b> In ${behind} of ${compared} comparisons the other one is ahead. <a href="/numbers#behind">See all ${behind}, the furthest behind first</a>. <a href="/numbers">All numbers, and how they were measured</a>. <a href="/numbers#files">What S3-compatible file storage costs</a>.</p>`;
 
 const every = `<section class="n-block" id="all" aria-labelledby="n-every" data-every>
-${head("every", "Every number", `${allRows.length} measurements in ${groups.length} tables. A dot right of the line means that KalkiDB is ahead. In ${behind} it is not, and those are here too.`)}
+${head("every", "Every number", `${allRows.length} measurements in ${groups.length} tables, ${compared} of them beside MongoDB or SQLite. A dot right of the line means that KalkiDB is ahead. In ${behind} it is not, and those are here too.`)}
 <div class="n-bar"><p class="n-legend"><span><i class="n-key n-dot n-kalkidb"></i>KalkiDB ahead or level</span><span><i class="n-key n-dot n-ring"></i>The other one ahead</span></p><label class="n-check" hidden><input type="checkbox" data-behind> Only where KalkiDB is behind</label></div>
 <div class="n-card n-every" style="--one:${place(1).toFixed(2)}%">
 <div class="n-scale" aria-hidden="true"><span></span><div>${SCALE.map((x) => `<span style="left:${place(x).toFixed(2)}%">${num(x)}x</span>`).join("")}</div></div>
@@ -404,7 +406,7 @@ ${head("method", "How to read these", "Benchmarks are easy to bend. This is what
 <div><h3>You see the gain under load</h3><p>With one connection, reads and inserts are about twice as fast, not six or seven times. Behind one Node.js process with MongoDB's driver the difference is small, because the driver is the limit.</p></div>
 <div><h3>Compare inside a table</h3><p>The tables come from different machines, settings and days. The same work has different speeds in each.</p></div>
 <div><h3>The settings</h3><p>In the main tests all servers confirm a write the same way. KalkiDB ran with <code>--threads 2</code>, one for each core of the server, where its default is at least 4. The clients had cores of their own on the same machine, so no network is in these times.</p></div>
-<div><h3>Rounds differ</h3><p>These are medians. KalkiDB's rounds differ by up to 26%, and by 44% for writes confirmed on disk. MongoDB's differ by up to a third, and by half for full scans.</p></div>
+<div><h3>Rounds differ</h3><p>Most figures are medians of several rounds. Under "Twelve more situations", the rows that were measured again after a fix come mostly from one quick round, for both databases. In the main tests KalkiDB's rounds differ by up to 26%, and by 44% for writes confirmed on disk. MongoDB's differ by up to a third, and by half for full scans.</p></div>
 <div><h3>It is a beta</h3><p>Nobody has run KalkiDB in production yet. Try it beside MongoDB, with data that you have a copy of.</p></div>
 </div>
 </section>`;
@@ -441,4 +443,4 @@ for (const [name, content] of Object.entries(out)) {
   } else writeFileSync(path, content);
 }
 if (stale.length) { console.error(`Out of date: ${stale.join(", ")}. Run node website/src/numbers/build.mjs`); process.exit(1); }
-console.log(`${allRows.length} measurements in ${groups.length} tables, KalkiDB behind in ${behind}`);
+console.log(`${allRows.length} measurements in ${groups.length} tables, KalkiDB behind in ${behind} of ${compared}`);

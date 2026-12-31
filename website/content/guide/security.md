@@ -121,7 +121,7 @@ Without TLS, whoever is between an application and the server can read the data.
 
 A server with a `--tlsCAFile` asks every client for a certificate, unless you give `--tlsAllowConnectionsWithoutCertificates`. Don't use `--tlsAllowInvalidCertificates` outside tests: it gives up most of what TLS is for.
 
-**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, and sign in with the mechanism `MONGODB-X509`:
+**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, as `openssl x509 -in client.pem -noout -subject -nameopt RFC2253` prints it behind `subject=`, and sign in with the mechanism `MONGODB-X509`:
 
 ```bash
 kalkidb shell "mongodb://db.example.com/shop" --tls --tlsCAFile ca.pem \
