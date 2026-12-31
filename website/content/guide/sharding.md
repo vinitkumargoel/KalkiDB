@@ -25,6 +25,7 @@ This starts four servers: the config server, two shards of one member each, and 
 kalkidb --configsvr --replSet config --port 27019 --dbpath cluster/config &
 kalkidb --shardsvr --replSet a --port 27018 --dbpath cluster/a &
 kalkidb --shardsvr --replSet b --port 27020 --dbpath cluster/b &
+sleep 2     # until all three listen
 
 kalkidb shell --port 27019 --eval 'rs.initiate({ _id: "config", configsvr: true, members: [{ _id: 0, host: "localhost:27019" }] })'
 kalkidb shell --port 27018 --eval 'rs.initiate({ _id: "a", members: [{ _id: 0, host: "localhost:27018" }] })'

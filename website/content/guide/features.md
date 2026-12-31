@@ -41,7 +41,29 @@ Turn it on with `--auth --s3 31017`. It is new, from the end of December 2026, a
 
 Put, get, head and delete · Copy and rename · Parts of a file (Range) · Multipart uploads · Lists by prefix and delimiter · Signature version 4 · Signed links · HTML form uploads · Conditional requests (If-Match, If-None-Match) · Checksums: MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512 · Versions · Tags · CORS · Public files · Bucket quotas · Access keys for each bucket
 
-There, but only in part of what Amazon's S3 does: lifecycle rules, bucket policies, static websites, access lists and notifications of events to a web address.
+There, but only in part of what Amazon's S3 does: lifecycle rules, bucket policies, static websites, access lists (only `private`) and notifications of events to a web address.
+
+## AI agents over MCP
+
+Turn it on with `--auth --mcp 29017`. [Connect an agent](ai-agents.md) · [Permissions](agent-permissions.md) · [What each tool does](mcp-tools.md)
+
+The tools: `list_collections` `describe_collection` `find` `aggregate` `explain` `server_health` `slow_queries` `running_operations` `suggest_indexes` `read_log` `insert_documents` `update_documents` `delete_documents` `create_collection` `create_index` `drop` `check_approval`
+
+A key for each agent · Access to single collections · Hidden fields · Approval before a change · A record of every change, with the documents before and after · Limits for time, size and calls · Keys that end on a day · Limits to some addresses · Pause one agent or all
+
+## HTTP API
+
+Turn it on with `--auth --http 30017`. [HTTP API](http-api.md)
+
+Any command as JSON, at `/v1/command` · Up to 100 commands in one request, at `/v1/batch`, also as a transaction · A check that needs no key, at `/v1/health` · A key for each program, for single collections, to read, write or manage · Limits for each key · The nine actions of the former Atlas Data API · A package for JavaScript
+
+## Operations on the command line
+
+One command each, with JSON in and out. [Command line](command-line.md)
+
+`status` `databases` `collections` `describe` `indexes` `find` `count` `distinct` `aggregate` `explain` `watch` `insert` `update` `replace` `delete` `create` `create-index` `drop-index` `rename` `drop` `drop-database` `run` `batch`
+
+`kalkidb backup`, `kalkidb restore` and `kalkidb logs` need no running server, and `kalkidb shell` is a prompt.
 
 ## Reading and writing documents
 
@@ -53,7 +75,7 @@ The commands behind every driver's methods. [Work with documents](documents.md)
 
 For collections, indexes, the server and replica sets. Run them with `db.runCommand({ … })`, `db.adminCommand({ … })` or `kalkidb run`.
 
-`buildInfo` `hello` `isMaster` `ping` `whatsmyuri` `connectionStatus` `collMod` `collStats` `dbStats` `dataSize` `create` `drop` `dropDatabase` `createIndexes` `dropIndexes` `listCollections` `listIndexes` `listDatabases` `listCommands` `renameCollection` `validate` `compact` `reIndex` `convertToCapped` `cloneCollectionAsCapped` `dbHash` `currentOp` `killOp` `serverStatus` `top` `hostInfo` `getLog` `getCmdLineOpts` `connPoolStats` `dropConnections` `features` `lockInfo` `filemd5` `fsync` `fsyncUnlock` `profile` `getParameter` `setParameter` `logRotate` `setFeatureCompatibilityVersion` `planCacheClear` `planCacheSetFilter` `planCacheListFilters` `planCacheClearFilters` `setQuerySettings` `removeQuerySettings` `getDefaultRWConcern` `setDefaultRWConcern` `getClusterParameter` `setClusterParameter` `setUserWriteBlockMode` `autoCompact` `validateDBMetadata` `dbCheck` `rotateCertificates` `applyOps` `startSession` `endSessions` `refreshSessions` `killSessions` `killAllSessions` `killAllSessionsByPattern` `replSetGetStatus` `replSetGetConfig` `replSetFreeze` `replSetResizeOplog` `replSetInitiate` `replSetReconfig` `replSetStepDown` `replSetMaintenance` `replSetSyncFrom` `replSetAbortPrimaryCatchUp` `shutdown`
+`buildInfo` `hello` `isMaster` `ping` `whatsmyuri` `connectionStatus` `collMod` `collStats` `dbStats` `dataSize` `create` `drop` `dropDatabase` `createIndexes` `dropIndexes` `listCollections` `listIndexes` `listDatabases` `listCommands` `renameCollection` `validate` `compact` `reIndex` `convertToCapped` `cloneCollectionAsCapped` `dbHash` `currentOp` `killOp` `serverStatus` `top` `hostInfo` `getLog` `getCmdLineOpts` `connPoolStats` `dropConnections` `features` `lockInfo` `filemd5` `fsync` `fsyncUnlock` `profile` `getParameter` `setParameter` `logRotate` `setFeatureCompatibilityVersion` `planCacheClear` `planCacheSetFilter` `planCacheListFilters` `planCacheClearFilters` `setQuerySettings` `removeQuerySettings` `getDefaultRWConcern` `setDefaultRWConcern` `getClusterParameter` `setClusterParameter` `setUserWriteBlockMode` `autoCompact` `validateDBMetadata` `dbCheck` `rotateCertificates` `applyOps` `startSession` `endSessions` `refreshSessions` `killSessions` `killAllSessions` `killAllSessionsByPattern` `replSetGetStatus` `replSetGetConfig` `replSetFreeze` `replSetResizeOplog` `replSetInitiate` `replSetReconfig` `replSetStepDown` `replSetMaintenance` `replSetSyncFrom` `replSetAbortPrimaryCatchUp` `replSetStepUp` `appendOplogNote` `shutdown`
 
 ## KalkiDB's own commands
 
@@ -73,13 +95,17 @@ For collections, indexes, the server and replica sets. Run them with `db.runComm
 
 At a router. [Sharding](sharding.md)
 
-`addShard` `removeShard` `listShards` `getShardMap` `enableSharding` `shardCollection` `reshardCollection` `refineCollectionShardKey` `analyzeShardKey` `unshardCollection` `moveCollection` `movePrimary` `split` `mergeChunks` `mergeAllChunksOnShard` `moveChunk` `moveRange` `clearJumboFlag` `addShardToZone` `removeShardFromZone` `updateZoneKeyRange` `balancerStart` `balancerStop` `balancerStatus` `balancerCollectionStatus` `configureCollectionBalancing` `checkMetadataConsistency`
+`addShard` `removeShard` `listShards` `getShardMap` `enableSharding` `shardCollection` `reshardCollection` `refineCollectionShardKey` `analyzeShardKey` `unshardCollection` `moveCollection` `movePrimary` `split` `mergeChunks` `mergeAllChunksOnShard` `moveChunk` `moveRange` `clearJumboFlag` `addShardToZone` `removeShardFromZone` `updateZoneKeyRange` `balancerStart` `balancerStop` `balancerStatus` `balancerCollectionStatus` `configureCollectionBalancing` `checkMetadataConsistency` `flushRouterConfig` `getShardVersion`
+
+At a shard: `shardingState`
 
 ## Query and projection operators
 
 For filters in `find`, `update` and `$match`. [How to use them](documents.md#query-operators)
 
 `$eq` `$ne` `$gt` `$gte` `$lt` `$lte` `$in` `$nin` `$and` `$or` `$nor` `$not` `$exists` `$type` `$expr` `$jsonSchema` `$mod` `$regex` `$text` `$where` `$comment` `$all` `$elemMatch` `$size` `$bitsAllClear` `$bitsAllSet` `$bitsAnyClear` `$bitsAnySet` `$sampleRate` `$geoWithin` `$geoIntersects` `$near` `$nearSphere` `$ (projection)` `$elemMatch (projection)` `$slice (projection)` `$meta (projection)`
+
+Shapes and distances for places: `$geometry` `$box` `$polygon` `$center` `$centerSphere` `$minDistance` `$maxDistance`. Filters that fit every document or none: `$alwaysTrue` `$alwaysFalse`.
 
 ## Update operators
 
@@ -92,6 +118,8 @@ For filters in `find`, `update` and `$match`. [How to use them](documents.md#que
 [Aggregation](aggregation.md)
 
 `$addFields` `$set` `$unset` `$bucket` `$bucketAuto` `$count` `$facet` `$densify` `$fill` `$documents` `$geoNear` `$graphLookup` `$group` `$indexStats` `$collStats` `$planCacheStats` `$limit` `$skip` `$match` `$sort` `$sortByCount` `$lookup` `$out` `$merge` `$project` `$redact` `$replaceRoot` `$replaceWith` `$sample` `$setWindowFields` `$unionWith` `$unwind` `$currentOp` `$listLocalSessions` `$listSessions` `$listClusterCatalog` `$querySettings` `$queryStats` `$changeStream` `$changeStreamSplitLargeEvent` `$rankFusion` `$score` `$scoreFusion`
+
+Two more, for administrators: `$listCatalog`, and `$shardedDataDistribution` at a router.
 
 ## Accumulators
 

@@ -347,6 +347,8 @@ struct Coll {
     options: Vec<u8>,
     view: bool,
     indexes: Vec<Vec<u8>>,
+    /// As createSearchIndexes takes them.
+    search: Vec<Vec<u8>>,
 }
 fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
     match std::fs::remove_dir_all(stage) {
@@ -395,6 +397,7 @@ fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
                     options: opt_doc(c, "options").to_vec(),
                     view: opt_str(c, "type") == Some("view"),
                     indexes: get(c, b"indexes").iter().flat_map(|l| l.items()).map(|i| i.v.to_vec()).collect(),
+                    search: get(c, b"searchIndexes").iter().flat_map(|l| l.items()).map(|i| i.v.to_vec()).collect(),
                 });
             }
             b"planned" => make(to, &colls)?,
@@ -421,6 +424,13 @@ fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
                     to.ask(&doc(|o| {
                         o.str("createIndexes", &c.name);
                         o.raw(ARRAY, b"indexes", &V::array(c.indexes.iter().map(|i| V::own(DOC, i.clone()))).b);
+                        o.str("$db", &c.into);
+                    }))?;
+                }
+                if !c.search.is_empty() {
+                    to.ask(&doc(|o| {
+                        o.str("createSearchIndexes", &c.name);
+                        o.raw(ARRAY, b"indexes", &V::array(c.search.iter().map(|i| V::own(DOC, i.clone()))).b);
                         o.str("$db", &c.into);
                     }))?;
                 }
@@ -565,6 +575,7 @@ fn send(request: &[u8], out: &mut impl Output) -> Res<()> {
                     .map(|i| V::own(DOC, without_expiry(i.v, &mut timed)))
                     .collect()
             };
+            let search = if kind == "view" { vec![] } else { search_indexes(&mut from, d, name)? };
             let spec = doc(|o| {
                 let at = o.begin_el(DOC, b"coll");
                 o.str("db", d);
@@ -573,6 +584,7 @@ fn send(request: &[u8], out: &mut impl Output) -> Res<()> {
                 let options = without_expiry(opt_doc(c.v, "options"), &mut timed);
                 o.raw(DOC, b"options", &options);
                 o.raw(ARRAY, b"indexes", &V::array(indexes).b);
+                o.raw(ARRAY, b"searchIndexes", &V::array(search).b);
                 o.end(at);
             });
             out.write_all(&spec)?;
@@ -604,6 +616,26 @@ fn send(request: &[u8], out: &mut impl Output) -> Res<()> {
         o.raw(ARRAY, b"notes", &V::array(notes.iter().map(|n| V::str(n))).b);
     }))?;
     Ok(())
+}
+/// The search indexes of a collection, which are kept by its id and so have to be made anew for the copy.
+fn search_indexes(from: &mut Live, db: &str, name: &str) -> Res<Vec<V<'static>>> {
+    let list = from.ask(&doc(|o| {
+        o.str("listSearchIndexes", name);
+        o.str("$db", db);
+    }))?;
+    let batch = get(&list, b"cursor").and_then(|c| get(c.v, b"firstBatch"));
+    Ok(batch
+        .iter()
+        .flat_map(|b| b.items())
+        .map(|i| {
+            let index = doc(|o| {
+                o.str("name", opt_str(i.v, "name").unwrap_or(""));
+                o.str("type", opt_str(i.v, "type").unwrap_or("search"));
+                o.doc("definition", opt_doc(i.v, "latestDefinition"));
+            });
+            V::own(DOC, index)
+        })
+        .collect())
 }
 /// An index or the options of a collection without what makes documents end by age.
 fn without_expiry(d: &[u8], found: &mut bool) -> Vec<u8> {

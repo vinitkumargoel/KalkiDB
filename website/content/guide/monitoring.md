@@ -56,7 +56,7 @@ The port answers only the same machine unless you give an address, as in `--metr
 db.serverStatus().files
 ```
 
-`blobs` and `bytes` say what is stored, `damaged` should be 0, and `traffic` counts requests, with `refused` and `failed` among them. For each bucket, its limit and the last 200 requests with the reason for each refusal, run `db.adminCommand({ filesStatus: 1 })`, or look at **Buckets**, tab Overview, in the dashboard. Uploads are refused with the status 507 when about 384 MB of the disk are left.
+`blobs` and `bytes` say what is stored, `damaged` should be 0, and `traffic` counts requests, with `refused` and `failed` among them. For each bucket, its limit and the last 200 requests with the reason for each refusal, run `db.adminCommand({ filesStatus: 1 })`, or look at **Buckets**, tab **Monitoring**, in the dashboard. Uploads are refused with the status 507 when about 384 MB of the disk are left.
 
 ## The log
 

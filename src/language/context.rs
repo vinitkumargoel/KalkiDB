@@ -43,6 +43,8 @@ struct Reading {
     /// What was asked for and they lack.
     lacks: Cell<Option<&'static str>>,
     asked: Cell<u8>,
+    /// Is there a $search or a $vectorSearch among the stages read so far? Only then do documents have the score of one.
+    searched: Cell<bool>,
 }
 /// What of it has memory of its own. It is not in [`Reading`], because a thread must ask before each look at such a value whether it has been
 /// dropped already, and every operator on dates asks for `slots` when it runs: with both in one struct `$dateToString` took 5% longer.
@@ -70,6 +72,7 @@ thread_local! {
             joined: Cell::new(!0),
             lacks: Cell::new(None),
             asked: Cell::new(0),
+            searched: Cell::new(false),
         }
     };
     static AROUND: Around = const {
@@ -93,6 +96,18 @@ fn during<V: Copy + 'static, T>(place: fn(&Reading) -> &Cell<V>, v: V, f: impl F
     let was = READING.with(|r| place(r).replace(v));
     let _back = Finally(|| READING.with(|r| place(r).set(was)));
     (f(), READING.with(|r| place(r).get()))
+}
+
+/// Runs `f`, which reads a pipeline: no search has been read yet.
+pub fn unsearched<T>(f: impl FnOnce() -> T) -> T {
+    during(|r| &r.searched, false, f).0
+}
+/// Notes that the pipeline being read has a search.
+pub fn set_searched() {
+    READING.with(|r| r.searched.set(true));
+}
+pub fn searched() -> bool {
+    READING.with(|r| r.searched.get())
 }
 
 // ---- the command ----

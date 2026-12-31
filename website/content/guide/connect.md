@@ -152,7 +152,7 @@ fn main() -> mongodb::error::Result<()> {
 }
 ```
 
-Each prints the order that it stored, with the `_id` that the database gave it. Drivers for PHP, Ruby, Kotlin, Scala, Swift and C connect in the same way. Mongoose works too: only change the address in `mongoose.connect`.
+Each prints the order that it stored, with the `_id` that the database gave it. Drivers for PHP and Ruby connect in the same way, and we test them too. Those for other languages speak the same protocol, but we haven't tried them. Mongoose works too: only change the address in `mongoose.connect`.
 
 One Node.js process is busy with MongoDB's driver long before the database is. For a busy server, look at [the faster clients](node-clients.md).
 

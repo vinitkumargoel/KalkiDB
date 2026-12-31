@@ -77,11 +77,16 @@ const current = (href: string) => (here === href || here.startsWith(href + "/") 
   #menu { position: fixed; inset: var(--header) 0 auto; width: 100%; max-width: none; max-height: calc(100dvh - var(--header)); margin: 0; padding: 0; border: 0; border-top: 1px solid var(--line); color: var(--ink); overflow-y: auto; }
   #menu::backdrop { background: rgb(0 0 0 / 0.5); top: var(--header); }
   #menu .wrap { display: grid; padding-block: 0.5rem 1.25rem; }
-  #menu a:not(.button) { display: grid; align-content: center; min-height: 4rem; padding-block: 0.625rem; border-bottom: 1px solid var(--line); text-decoration: none; }
+  #menu a:not(.button) { display: grid; align-content: center; gap: 0.1875rem; min-height: 4rem; padding-block: 0.625rem; border-bottom: 1px solid var(--line); text-decoration: none; }
   #menu strong { font: 650 1.1875rem var(--display); letter-spacing: -0.015em; }
   #menu span { color: var(--muted); font-size: 0.9375rem; line-height: 1.4; }
   #menu a[aria-current] strong { text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
   #menu .narrow { display: none; margin-top: 1.25rem; }
+
+  /* a browser without popovers (before 2024) has the links of the footer instead */
+  @supports not selector(:popover-open) {
+    #menu, .toggle { display: none !important; }
+  }
 
   .sun { display: none; }
   @media (prefers-color-scheme: dark) {
