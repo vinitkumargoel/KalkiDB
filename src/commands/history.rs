@@ -21,7 +21,7 @@ const MOST: u64 = 8 << 20;
 /// Commands that change who may do what, what there is, or how the server runs. They are noted whoever sends them.
 const ALWAYS: &[&str] = &[
     "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
-    "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "collMod",
+    "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex", "collMod",
     "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
     "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
     "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",
@@ -164,7 +164,8 @@ fn what(cx: &Cx) -> String {
             Some(d) => opt_str(d.v, "told").unwrap_or("changed"),
         }),
         "renameCollection" => format!("to {}", opt_str(cx.body, "to").unwrap_or("")),
-        "createIndexes" => get(cx.body, b"indexes").iter().flat_map(|l| l.items()).filter_map(|i| opt_str(i.v, "name")).collect::<Vec<_>>().join(", "),
+        "createIndexes" | "createSearchIndexes" => get(cx.body, b"indexes").iter().flat_map(|l| l.items()).filter_map(|i| opt_str(i.v, "name")).collect::<Vec<_>>().join(", "),
+        "updateSearchIndex" | "dropSearchIndex" => opt_str(cx.body, "name").unwrap_or("").into(),
         "dropIndexes" => get(cx.body, b"index").and_then(|e| e.as_str()).unwrap_or("").into(),
         "setParameter" | "setClusterParameter" => iter(cx.body).skip(1).filter(|e| !e.key.starts_with(b"$") && !matches!(e.key, b"lsid" | b"writeConcern" | b"comment")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect::<Vec<_>>().join(", "),
         "manageAlerts" | "addShard" | "removeShard" | "addShardToZone" | "removeShardFromZone" | "updateZoneKeyRange" | "shardCollection" | "reshardCollection" | "movePrimary" | "moveChunk" | "split"
@@ -216,7 +217,7 @@ pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
     let arg = cx.arg.as_str().unwrap_or("");
     let on = match cx.name {
         "renameCollection" => arg.to_string(),
-        "create" | "drop" | "createIndexes" | "dropIndexes" | "collMod" | "insert" | "update" | "delete" | "findAndModify" | "compact" | "convertToCapped" => format!("{}.{arg}", cx.db),
+        "create" | "drop" | "createIndexes" | "dropIndexes" | "createSearchIndexes" | "updateSearchIndex" | "dropSearchIndex" | "collMod" | "insert" | "update" | "delete" | "findAndModify" | "compact" | "convertToCapped" => format!("{}.{arg}", cx.db),
         _ => cx.db.to_string(),
     };
     let by = cx.sess.users.iter().map(|u| format!("{}@{}", u.0, u.1)).collect::<Vec<_>>().join(", ");

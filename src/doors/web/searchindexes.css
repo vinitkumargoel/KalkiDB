@@ -1,0 +1,5 @@
+/* the search indexes below the other indexes of a collection */
+.si-card .si-title{display:grid;gap:1px;min-width:0}.si-title h2{font-size:15px}.si-title .help{font-size:13px}
+.si-card .si-list{margin:0;border:0;border-radius:0;box-shadow:none}
+.si-fields{display:flex;flex-wrap:wrap;gap:2px 14px;color:var(--muted);font-size:13px}.si-fields code{color:var(--ink)}
+main .si-card>.toolbar>.si-title{flex:1 1 220px}

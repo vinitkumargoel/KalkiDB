@@ -1,0 +1,86 @@
+//! The definitions of search indexes: one document for each collection in config.searchIndexes, by the collection's UUID. So they stay
+//! with a collection that is renamed, go with one that is dropped, and are replicated and backed up like other documents.
+use crate::base::err::*;
+use crate::base::hash::uuid_text;
+use crate::storage::options::Options;
+use crate::storage::store::{Coll, Db};
+use crate::types::bson::*;
+
+pub const KEPT: &str = "config.searchIndexes";
+
+pub struct Info {
+    pub id: String,
+    pub name: String,
+    pub vector: bool,
+    /// As it was given.
+    pub definition: Vec<u8>,
+}
+impl Info {
+    /// What `$listSearchIndexes` says of it.
+    pub fn shown(&self) -> Vec<u8> {
+        doc(|o| {
+            o.str("id", &self.id);
+            o.str("name", &self.name);
+            o.str("type", if self.vector { "vectorSearch" } else { "search" });
+            o.str("status", "READY");
+            o.bool("queryable", true);
+            o.doc("latestDefinition", &self.definition);
+        })
+    }
+}
+pub fn list(db: &Db, c: &Coll) -> Res<Vec<Info>> {
+    let Some(d) = one(db, &uuid_text(&c.uuid))? else { return Ok(vec![]) };
+    let Some(all) = get(&d, b"indexes") else { return Ok(vec![]) };
+    Ok(all
+        .items()
+        .map(|i| Info {
+            id: opt_str(i.v, "id").unwrap_or("").into(),
+            name: opt_str(i.v, "name").unwrap_or("").into(),
+            vector: opt_str(i.v, "type") == Some("vectorSearch"),
+            definition: opt_doc(i.v, "definition").to_vec(),
+        })
+        .collect())
+}
+pub fn save(db: &Db, c: &Coll, all: &[Info]) -> Res<()> {
+    let id = uuid_text(&c.uuid);
+    if all.is_empty() {
+        return keep(db, &id, None);
+    }
+    let d = doc(|o| {
+        o.str("_id", &id);
+        o.str("ns", &c.ns);
+        let a = o.begin_el(ARRAY, b"indexes");
+        for (n, i) in all.iter().enumerate() {
+            let x = o.begin_el(DOC, &idx(n));
+            o.str("id", &i.id);
+            o.str("name", &i.name);
+            o.str("type", if i.vector { "vectorSearch" } else { "search" });
+            o.doc("definition", &i.definition);
+            o.end(x);
+        }
+        o.end(a);
+    });
+    keep(db, &id, Some(&d))
+}
+
+fn one(db: &Db, id: &str) -> Res<Option<Vec<u8>>> {
+    let Some(c) = db.coll(KEPT)? else { return Ok(None) };
+    let d = c.look()?;
+    Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
+}
+/// Stores the document with this _id, or takes it away.
+fn keep(db: &Db, id: &str, doc: Option<&[u8]>) -> Res<()> {
+    let c = match db.coll(KEPT)? {
+        Some(c) => c,
+        None if doc.is_none() => return Ok(()),
+        None => db.create(KEPT, Options::default())?,
+    };
+    let mut d = c.change()?;
+    let old = d.find_id(&db.log, &V::str(id).el());
+    match (old, doc) {
+        (Some(rid), Some(doc)) => d.replace(&db.log, &c, rid, doc),
+        (Some(rid), None) => d.remove(&db.log, &c, rid),
+        (None, Some(doc)) => d.insert(&db.log, &c, doc).map(|_| ()),
+        (None, None) => Ok(()),
+    }
+}
