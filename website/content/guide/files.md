@@ -52,6 +52,8 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 
 A key can end on a day (`expires`) and be limited to addresses (`from: ["10.0.0.0/8"]`). In a container, add `--s3 0.0.0.0:31017` to the server's options and publish the port, for example with `-p 127.0.0.1:31017:31017`.
 
+A phone or a build job shouldn't hold a secret that lasts. Your server can trade its key for one that ends after minutes, with `AssumeRole` of Amazon's libraries, or you make one on the dashboard's page **Buckets**, tab **Keys**, under **Temporary keys**. It never does more than the key or user that it comes from.
+
 ## Upload your first file with the AWS CLI
 
 Every program needs the same four things: the address `http://localhost:31017`, the id, the secret and the region `us-east-1`. If it asks, choose **path style** addresses: the bucket is in the path, not in the name of the host.

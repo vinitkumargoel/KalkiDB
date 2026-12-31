@@ -138,7 +138,7 @@ impl S3Key {
         let tells = u.told.tells();
         drop(all);
         if tells {
-            report::say('W', "ACCESS", &format!("s3: refused {} ({}) from {}: {why}", self.id, self.key.label, from.client));
+            report::say('W', "ACCESS", &format!("s3: refused {}{} ({}) from {}: {why}", KIND.user, self.id, self.key.label, from.client));
         }
         Err(denied(why))
     }

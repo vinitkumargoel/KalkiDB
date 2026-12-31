@@ -4,12 +4,17 @@ import base64, datetime, http.client, http.server, json, os, subprocess, shutil,
 import boto3, pymongo
 from botocore.config import Config
 from botocore.exceptions import ClientError
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from lab import code_of, refused, until
 from pymongo.errors import NotPrimaryError, OperationFailure
 from server import Server
+
+try:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+except ImportError:
+    print("needs: pip install cryptography")
+    sys.exit(3)
 
 b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 num = lambda n: b64(n.to_bytes((n.bit_length() + 7) // 8, "big"))
