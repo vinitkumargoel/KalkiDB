@@ -3,6 +3,8 @@
 KalkiDB tells you by email, Slack or webhook when something is wrong. Set it up on the dashboard's page **Alerts**, or with the command
 `manageAlerts`. The server has to ask for a sign-in (`--auth`), so that nobody else can make it send messages.
 
+If you have Prometheus already, it can read [the server's numbers](metrics.md) instead.
+
 ## What is looked at
 
 | Rule | Is wrong when | Usual value |

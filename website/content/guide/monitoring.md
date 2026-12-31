@@ -30,6 +30,22 @@ db.adminCommand({ currentOp: 1, secs_running: { $gt: 5 } })
 
 The first counts operations since the start, the second the connections that are open and free, the third lists what has run for more than 5 seconds (`inprog` is empty when nothing has). `db.killOp(<opid>)` stops an operation. `mongostat` and `mongotop` work as well, and the dashboard's **Metrics** has charts of the last day.
 
+## Prometheus and health checks
+
+`--metrics 32017` opens a port with the server's numbers at `/metrics`, for Prometheus, and a health check for load balancers at `/health`, which answers 200 or 503. Prometheus signs in with a user of the role `clusterMonitor`:
+
+```yaml title="prometheus.yml"
+scrape_configs:
+  - job_name: kalkidb
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/kalkidb-password
+    static_configs:
+      - targets: ["localhost:32017"]
+```
+
+The port answers only the same machine unless you give an address, as in `--metrics 0.0.0.0:32017`. `/health` needs no sign-in.
+
 ## In the dashboard
 
 **Overview** has a health list: missing indexes, disk room, the backup, stored files, the replica set and sign-in. **Slow queries**, **Connections** (with a way to stop what runs), **Replication** and **Logs** show the rest. **Metrics** warns when, in the worst minutes of the time shown, over 5% of commands failed, the processor was over 85% busy, queries read over 100 documents for each result, or over 80% of the connections were taken; and when the disk is over 90% full. It keeps one day, in memory, and can download it as CSV.

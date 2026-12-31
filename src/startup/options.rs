@@ -46,6 +46,8 @@ The server:
                      The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
   --s3 <address:port>         let programs store files with S3's protocol (default: off); needs --auth.
                      The dashboard's page Buckets and the command manageS3Keys make their keys (docs/files.md)
+  --metrics <address:port>    let Prometheus read the server's numbers at /metrics, and load balancers ask at /health whether it can be
+                     used (default: off). With --auth, /metrics asks for a user with the role clusterMonitor (docs/metrics.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
@@ -154,6 +156,8 @@ pub struct Options {
     pub mcp: Option<String>,
     pub http: Option<String>,
     pub s3: Option<String>,
+    /// Where Prometheus reads the numbers.
+    pub metrics: Option<String>,
     /// The web servers in front of --s3 that are believed.
     pub s3_proxies: Option<Proxies>,
     /// Where buckets are in the name of the host.
@@ -207,6 +211,7 @@ impl Options {
             mcp: None,
             http: None,
             s3: None,
+            metrics: None,
             s3_proxies: None,
             s3_domains: None,
             events_to: None,
@@ -314,6 +319,7 @@ impl Options {
             "--mcp" => self.mcp = Some(val()),
             "--http" => self.http = Some(val()),
             "--s3" => self.s3 = Some(val()),
+            "--metrics" => self.metrics = Some(val()),
             "--s3Log" => self.s3_log = true,
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),

@@ -44,6 +44,7 @@ pub struct Others {
     pub agents: Option<SocketAddr>,
     pub apps: Option<(SocketAddr, Arc<http::Door>)>,
     pub s3: Option<SocketAddr>,
+    pub metrics: Option<SocketAddr>,
     /// What runs the lines of the page Console, where the program has it.
     pub console: Option<Box<dyn Console>>,
 }
@@ -277,6 +278,10 @@ impl Ask<'_> {
             if let Some(at) = &self.board.others.s3 {
                 o.str("s3At", &at.ip().to_string());
                 o.i32("s3Port", at.port() as i32);
+            }
+            if let Some(at) = &self.board.others.metrics {
+                o.str("metricsAt", &at.ip().to_string());
+                o.i32("metricsPort", at.port() as i32);
             }
             if let Some(r) = &srv.repl {
                 o.str("set", &r.name);

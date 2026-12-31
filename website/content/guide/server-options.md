@@ -44,6 +44,7 @@ These are the options of the server itself. Options go behind the program's name
 | `--s3 <address:port>` | [file storage](files.md), by convention on port 31017 |
 | `--s3Proxy <addresses>` | web servers in front of it that are believed |
 | `--s3Domain <names>` | domains below which each bucket has a name of its own |
+| `--metrics <address:port>` | numbers for [Prometheus](monitoring.md#prometheus-and-health-checks) and a health check, by convention on port 32017 |
 | `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files) |
 
 A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).
