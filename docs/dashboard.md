@@ -12,6 +12,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
 | Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
+| Alerts | who is told by email, Slack or webhook when something is wrong, what is looked at, and [what has happened](alerts.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |

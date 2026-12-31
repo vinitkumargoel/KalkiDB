@@ -1,6 +1,7 @@
 //! What people and programs use beside MongoDB's protocol: the dashboard, the HTTP API, the door for files and the one for agents. Each is a service of the
 //! same small web server and runs ordinary commands as the user who has signed in or whose key was shown.
 pub mod agents;
+pub(crate) mod alerts;
 pub mod dashboard;
 pub mod files;
 pub mod http;
@@ -13,10 +14,16 @@ pub mod web_server;
 
 use crate::commands::table::{ADMIN, Command, Need, row};
 
+/// Starts the thread that looks for what to alert about.
+pub fn watch_alerts(srv: &std::sync::Arc<crate::commands::cmd::Server>) {
+    alerts::start(srv);
+}
+
 /// The commands of this folder.
 pub const COMMANDS: &[Command] = &[
     row("manageApiKeys", http::apps::command, Need::Signed).pooled().with(ADMIN),
     row("filesStatus", files::status::command, Need::Signed).pooled().with(ADMIN),
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
+    row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN),
 ];
