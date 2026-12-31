@@ -27,7 +27,7 @@ export async function GET() {
     if (parts.length !== headings.length + 1) throw new Error(`${page.id}: ${headings.length} headings, but ${parts.length - 1} were found for the search`);
     parts.forEach((part, i) => {
       const heading = headings[i - 1];
-      sections.push({ page: page.data.title, heading: heading?.text ?? "", href: href(page) + (heading ? `#${heading.slug}` : ""), text: (i ? "" : page.data.description + " ") + words(part) });
+      sections.push({ group: page.data.group, page: page.data.title, heading: heading?.text ?? "", href: href(page) + (heading ? `#${heading.slug}` : ""), text: (i ? "" : page.data.description + " ") + words(part) });
     });
   }
   return Response.json(sections);

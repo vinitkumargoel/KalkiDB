@@ -79,6 +79,18 @@ const frames = {
     },
   ],
 };
+/** Room beside a heading for the link to it. The page's script gives it its address, which is known only later. */
+const headings = {
+  name: "guide-headings",
+  element: {
+    filter: ["h2", "h3", "h4"],
+    visit(node, ctx) {
+      const anchor = element("a", { className: ["anchor"], ariaLabel: `Link to the section “${ctx.textContent(node)}”` }, []);
+      ctx.replaceNode(node, element("div", { className: ["heading", `of-${node.tagName}`] }, [node, anchor]));
+    },
+  },
+};
+
 /** Keeps the title of a code block, which the highlighter would drop. */
 export const titles = {
   name: "guide-titles",
@@ -87,4 +99,4 @@ export const titles = {
     if (title) node.properties["data-title"] = title;
   },
 };
-export const plugins = [callouts, links, frames];
+export const plugins = [callouts, links, frames, headings];
