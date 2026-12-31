@@ -1576,7 +1576,7 @@ const tests = {
     await p.click(".links >> text=Databases"); await asked("a link");
     same(await p.evaluate(() => location.hash), "");
     await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
-    await p.waitForFunction(() => location.hash === "#databases" && document.querySelector("#side").hidden);
+    await p.waitForFunction(() => location.hash === "#databases" && D.shown === "databases" && document.querySelector("#side").hidden);
     // the browser's own way back asks too
     await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
