@@ -5,7 +5,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
-| Overview | operations, response times, network, memory and connections, live or for up to a day; the busiest collections; a warning when a query needs an index or the backup falls behind |
+| Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to a day (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
 | Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
 | Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, and whole databases deleted. The forms show the same as a command for the shell |
 | Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection or a database needs its name typed |
