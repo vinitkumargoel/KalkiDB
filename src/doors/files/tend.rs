@@ -21,9 +21,11 @@ use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::doors::run;
+use crate::replication::files as others;
 use crate::storage::blobs::{self, Id};
 use crate::storage::gate;
 use crate::types::bson::*;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -71,6 +73,14 @@ pub fn tend(srv: &Arc<Server>) {
         say('W', "STORAGE", &format!("the space of deleted files will not be freed before a restart: {e}"));
     }
 }
+/// A blob that a card names and that is not here.
+struct Lacking {
+    blob: Id,
+    /// Where the card is: its collection and {_id: ...}. And which file it is of.
+    coll: &'static str,
+    card: Vec<u8>,
+    file: (String, String),
+}
 struct Tending {
     srv: Arc<Server>,
     times: Times,
@@ -86,6 +96,8 @@ impl Tending {
         Tending { srv, times, start, next: start + times.first, told: String::new() }
     }
     fn run(&mut self) {
+        let r = self.srv.db.blobs.mend_headers().map_err(Err::from);
+        self.tell("mending volumes of files", r);
         // The first count has to read all cards: it is done before somebody asks.
         if self.srv.db.blobs.count() > 0 {
             let _ = numbers::counted(&self.srv);
@@ -106,6 +118,7 @@ impl Tending {
             if gate::shut() {
                 continue;
             }
+            others::drop_told(&self.srv);
             let r = hurt::look(&self.srv);
             self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();
@@ -122,11 +135,9 @@ impl Tending {
             }
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
-                if blobs.count() > 0 {
-                    blobs.look_again();
-                    let r = self.pass();
-                    self.tell("looking for files that nobody needs", r);
-                }
+                blobs.look_again();
+                let r = self.pass();
+                self.tell("looking for files that nobody needs", r);
                 // (that took its time, which is not the clock's fault)
                 clock = (Instant::now(), now_ms());
             }
@@ -144,11 +155,14 @@ impl Tending {
     }
     /// Lets all blobs go that no card names, and gives up old uploads.
     fn pass(&mut self) -> Res<()> {
-        let mut files = Files::new(&self.srv);
+        let mut files = Files::lasting(&self.srv);
         let (began, clock) = (Instant::now(), now_ms());
         let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(()) };
         let before = collections(&mut files)?;
         let there = |coll: &str| before.iter().any(|c| c.0 == coll);
+        if files.blobs().count() == 0 && !there(OBJECTS) {
+            return Ok(()); // (no file was ever stored)
+        }
         if !there(OBJECTS) || !there(PARTS) {
             return bad(format!("{DB} lacks its collections {OBJECTS} and {PARTS}, so nobody knows which files are needed, and none is deleted"));
         }
@@ -156,9 +170,9 @@ impl Tending {
             return bad(format!("{DB} lacks its collection {VERSIONS}, so nobody knows which files are needed, and none is deleted"));
         }
         let mut named = Named::new(files.blobs().count());
-        let mut marked = vec![];
+        let (mut marked, mut lacking) = (vec![], vec![]);
         for coll in [PARTS, OBJECTS, VERSIONS].into_iter().filter(|c| there(c)) {
-            self.collect(&mut files, coll, &mut named, &mut marked)?;
+            self.collect(&mut files, coll, &mut named, &mut marked, &mut lacking)?;
         }
         // Was it all one and the same, and is this member still in order?
         if collections(&mut files)? != before {
@@ -168,6 +182,7 @@ impl Tending {
         if set || self.srv.quit.load(Acquire) || gate::shut() || self.may_sweep(&mut files)?.is_none() {
             return Ok(());
         }
+        self.note_lost(&mut files, lacking)?;
         let kept = files.blobs().keep(&|id| named.has(id), second);
         if kept.dropped > 0 {
             say('I', "STORAGE", &format!("{} stored files or parts of them were left over, and their space is freed", kept.dropped));
@@ -180,6 +195,36 @@ impl Tending {
             }
         }
         self.told.clear();
+        Ok(())
+    }
+    /// Cards name these blobs, which are not here: the volumes that they were in are damaged or gone. Those who have files there should know,
+    /// before a backup is too old to help. In a replica set the other members have them, and they are fetched (replication/files.rs).
+    fn note_lost(&self, files: &mut Files, mut all: Vec<Lacking>) -> Res<()> {
+        // (a file may have been deleted meanwhile, with its content first)
+        let mut left = vec![];
+        for l in all.drain(..) {
+            let there = files.blobs().len(&l.blob).is_some() || {
+                let d = files.find_one(l.coll, &l.card)?;
+                d.and_then(|d| Card::pieces_of(&d)).is_none_or(|p| p.iter().all(|p| p.id != l.blob))
+            };
+            if !there {
+                left.push(l);
+            }
+        }
+        if left.is_empty() {
+            files.blobs().all_there();
+        }
+        if self.srv.repl.is_some() {
+            return Ok(());
+        }
+        left.retain(|l| l.coll != PARTS); // (an upload that lacks one can't end, and says so)
+        let mut by: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+        left.iter().for_each(|l| _ = by.entry(l.file.0.clone()).or_default().insert(l.file.1.clone()));
+        if files.blobs().are_lost(left.into_iter().map(|l| (l.blob, l.file)).collect()) > 0 {
+            for (bucket, keys) in by {
+                say('E', "STORAGE", &format!("the content of {} files in the bucket {bucket:?} is not here: volumes of files are damaged, cut short or gone. The dashboard and the command filesStatus name them. Take the directory \"files\" or these files from a backup", keys.len()));
+            }
+        }
         Ok(())
     }
     /// Is this member in a state to know which blobs are needed? Then whether it is the one that writes, and the second before which a blob
@@ -211,7 +256,7 @@ impl Tending {
     }
     /// Notes all blobs that the documents of a collection name. `marked`: the files among whose versions one is marked, as after a change
     /// that was cut off.
-    fn collect(&self, files: &mut Files, coll: &str, named: &mut Named, marked: &mut Vec<(String, String)>) -> Res<()> {
+    fn collect(&self, files: &mut Files, coll: &'static str, named: &mut Named, marked: &mut Vec<(String, String)>, lacking: &mut Vec<Lacking>) -> Res<()> {
         let mut last: Option<Vec<u8>> = None;
         loop {
             let start = Instant::now();
@@ -224,7 +269,7 @@ impl Tending {
                     o.doc("min", id);
                 }
                 o.doc("hint", &doc(|o| o.i32("_id", 1)));
-                let fields = if coll == VERSIONS { &["c", "x", "b", "k"][..] } else { &["c"] };
+                let fields = if coll == VERSIONS { &["c", "x", "b", "k"][..] } else { &["c", "b", "k"] };
                 o.doc("projection", &doc(|o| fields.iter().for_each(|k| o.i32(k, 1))));
                 o.i32("limit", BATCH);
                 o.i32("batchSize", BATCH);
@@ -237,6 +282,10 @@ impl Tending {
                 let id = get(d.v, b"_id").ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} has no _id")))?;
                 let pieces = Card::pieces_of(d.v).ok_or_else(|| fault(BAD_VALUE, format!("a document in {DB}.{coll} can't be read, so no file is deleted")))?;
                 pieces.iter().for_each(|p| named.add(&p.id));
+                for p in pieces.iter().filter(|p| files.blobs().len(&p.id).is_none()) {
+                    let text = |k| opt_str(d.v, k).unwrap_or("").to_string();
+                    lacking.push(Lacking { blob: p.id, coll, card: doc(|o| o.raw(id.t, b"_id", id.v)), file: (text("b"), text("k")) });
+                }
                 if get(d.v, b"x").is_some() {
                     marked.extend(opt_str(d.v, "b").zip(opt_str(d.v, "k")).map(|(b, k)| (b.into(), k.into())));
                 }
@@ -274,8 +323,11 @@ fn collections(files: &mut Files) -> Res<Vec<(String, Vec<u8>)>> {
     all.sort();
     Ok(all)
 }
-/// Ends uploads that began long ago. What blobs that leaves go with the next pass.
+/// Ends uploads that began long ago, and those whose bucket is not there any more. What blobs that leaves go with the next pass.
 fn give_up(files: &mut Files) -> Res<()> {
+    for (bucket, key, id) in files.uploads_of_none()? {
+        files.drop_upload(&bucket, &key, &id)?;
+    }
     let mut last: Id = [0; 12];
     loop {
         let r = files.ask(|o| {

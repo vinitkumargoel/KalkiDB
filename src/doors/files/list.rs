@@ -1,5 +1,6 @@
 //! Lists of buckets and of files, for the S3 door and the dashboard, and deleting a bucket, which has to know that no file is in it.
 use super::uploads::From;
+use super::which::Which;
 use super::{BUCKETS, Card, Files, Keep, OBJECTS, VERSIONS};
 use crate::base::err::*;
 use crate::types::bson::*;
@@ -182,8 +183,10 @@ impl Files {
             let (how, v) = to.map_or(("$unset", V::i32(1)), |v| ("$set", v));
             o.doc(how, &doc(|o| o.raw(v.t, setting.as_bytes(), &v.b)));
         });
+        self.may_go_on()?;
+        let Some(b) = self.bucket(name)? else { return Ok(false) };
         let one = doc(|o| {
-            o.doc("q", &doc(|o| o.str("_id", name)));
+            o.doc("q", &Which::of(&b).filter(name));
             o.doc("u", &change);
         });
         let r = self.write(|o| {
@@ -195,17 +198,19 @@ impl Files {
     /// Deletes a bucket, and what was begun to be uploaded into it. False: there are files in it, or versions of files, and it stays.
     pub fn remove_bucket(&mut self, name: &str) -> Res<bool> {
         let alone = gate(name).write().unwrap_or_else(|e| e.into_inner());
+        self.may_go_on()?;
+        let Some(b) = self.bucket(name)? else { return Ok(true) };
         let in_it = doc(|o| o.str("b", name));
         self.settle_bucket(name)?;
         if self.find_one(OBJECTS, &in_it)?.is_some() || self.find_one(VERSIONS, &in_it)?.is_some() {
             return Ok(false);
         }
         let begun = self.uploads(name, &From::Key(String::new()), usize::MAX >> 33)?;
-        self.delete(BUCKETS, &doc(|o| o.str("_id", name)), 1)?;
+        self.delete(BUCKETS, &Which::of(&b).filter(name), 1)?;
         // (not before: whoever ends an upload holds it, and waits for the gate. What is left if this fails is given up in time)
         drop(alone);
         for u in begun {
-            self.abort_upload(name, &u.card.key, &u.id)?;
+            self.drop_upload(name, &u.card.key, &u.id)?;
         }
         Ok(true)
     }
@@ -225,27 +230,22 @@ impl Files {
     pub(super) fn hold_bucket(&mut self, name: &str) -> Res<RwLockReadGuard<'static, ()>> {
         self.enter_bucket(name).map(|b| b.0)
     }
-    /// The same for whoever deletes files. It costs nothing as long as no bucket has ever kept versions: then the collection for them, which
-    /// is made before the first bucket is said to keep them, is not there, and whether the bucket is there is not looked at.
-    pub(super) fn enter_to_remove(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
-        let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
-        if self.versions_there().is_err() {
-            return Ok((held, Keep::Never));
-        }
-        drop(held);
-        self.enter_bucket(name)
-    }
     /// The same, and whether the bucket keeps versions, which nobody changes meanwhile either.
     pub(super) fn enter_bucket(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Keep)> {
+        let (held, b) = self.enter(name)?;
+        let keep = Keep::of(&b);
+        if keep != Keep::Never {
+            self.versions_there()?;
+        }
+        Ok((held, keep))
+    }
+    /// The same, and gives the document of the bucket. All that changes something in a bucket comes through here: whether it is still the one
+    /// that was meant at first, and whether who asks may still do that, is known when this returns (which.rs).
+    pub(super) fn enter(&mut self, name: &str) -> Res<(RwLockReadGuard<'static, ()>, Vec<u8>)> {
         let held = gate(name).read().unwrap_or_else(|e| e.into_inner());
+        self.may_go_on()?;
         match self.bucket(name)? {
-            Some(b) => {
-                let keep = Keep::of(&b);
-                if keep != Keep::Never {
-                    self.versions_there()?;
-                }
-                Ok((held, keep))
-            }
+            Some(b) => Ok((held, b)),
             None => err(NS_NOT_FOUND, "there is no bucket with this name"),
         }
     }

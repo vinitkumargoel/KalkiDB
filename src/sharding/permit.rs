@@ -64,6 +64,7 @@ pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
     });
     o.raw(ARRAY, b"users", &V::array(all).b);
     o.bool("local", cx.sess.local);
+    o.bool("makesKeys", cx.sess.makes_keys);
     o.end(d);
 }
 /// Checks what the command's own code would check at a server that has the data.

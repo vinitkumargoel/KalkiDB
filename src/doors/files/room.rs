@@ -131,12 +131,27 @@ impl Room {
         fault(FULL, format!("The bucket {bucket} may have {} {what}, and with this it would have more. Delete something there, or raise its limit.", n.unwrap_or(0)))
     }
 }
-impl Files {
-    /// Is there room in the bucket for so many bytes? An error with the code FULL: no. For asking before the content comes: it takes none.
-    pub fn has_room(&mut self, bucket: &str, what: What, bytes: u64) -> Res<()> {
-        self.take_room(bucket, what, bytes, None).map(|h| h.into_iter().for_each(Held::give_back))
+/// Room for a file while it comes. When this is dropped nobody has it any more: the write of the card takes its own.
+#[derive(Default)]
+pub struct Coming(Option<Held>);
+impl Drop for Coming {
+    fn drop(&mut self) {
+        self.0.take().into_iter().for_each(Held::give_back);
     }
-    /// The same, and takes the room until the answer is dropped. `card`: the one that will be written, if it is a file whose content is
+}
+impl Files {
+    /// Takes room for so many bytes that come now, so that others who store something at the same time know of them. An error with the code
+    /// FULL: there is none. `bytes`: 0 if nobody knows how many it will be. Then `came` has to be told.
+    pub fn coming(&mut self, bucket: &str, what: What, bytes: u64) -> Res<Coming> {
+        self.take_room(bucket, what, bytes, None).map(Coming)
+    }
+    /// More has come than there was room taken for: so many bytes in all.
+    pub fn came(&mut self, room: &mut Coming, bucket: &str, what: What, bytes: u64) -> Res<()> {
+        *room = Coming::default();
+        *room = self.coming(bucket, what, bytes)?;
+        Ok(())
+    }
+    /// Takes room in the bucket for so many bytes until the answer is dropped. An error with the code FULL: there is none. `card`: the one that will be written, if it is a file whose content is
     /// here. None: the bucket has no limit.
     pub(super) fn take_room(&mut self, bucket: &str, what: What, size: u64, card: Option<&Card>) -> Res<Option<Held>> {
         // (one more read for each file would be felt. A limit that was set since this request began holds from the next one on)

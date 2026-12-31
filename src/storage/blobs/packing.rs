@@ -151,7 +151,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_piece_comes_back() {
-        let text: Vec<u8> = (0..300_000u32).flat_map(|i| format!("{} ", i * i % 977).into_bytes()).take(1 << 20).collect();
+        let text: Vec<u8> = (0..300_000u32).flat_map(|i| format!("{} ", i.wrapping_mul(i) % 977).into_bytes()).take(1 << 20).collect();
         for n in [LEAST, 1000, SAMPLE, LONG, 1 << 20] {
             for level in [FAST, WELL] {
                 let z = pack(&text[..n], level, true).unwrap();

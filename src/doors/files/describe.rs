@@ -7,7 +7,7 @@ use crate::types::bson::*;
 /// Headers that are kept with a file and go back as they came.
 pub const HEADERS: [&str; 5] = ["cache-control", "content-disposition", "content-encoding", "content-language", "expires"];
 /// The most that a file's own words can have, names and values together, as in S3.
-const WORDS: usize = 2 << 10;
+pub const WORDS: usize = 2 << 10;
 /// The same for its type and its headers, so that every program can read the head of an answer.
 const HEAD: usize = 4 << 10;
 

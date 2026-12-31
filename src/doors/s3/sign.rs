@@ -14,6 +14,8 @@ use aws_lc_rs::{constant_time, digest, hmac};
 
 /// How far the clocks may be apart.
 const APART: i64 = 15 * 60_000;
+/// So many headers can be signed.
+const MOST_SIGNED: usize = 100;
 
 /// What the signature says of the body.
 #[derive(Clone, Debug, PartialEq)]
@@ -97,7 +99,15 @@ fn in_scope(c: Claim) -> Result<Claim, No> {
     if s.len() != 4 || s[0].len() != 8 || !c.time.starts_with(s[0]) || s[2] != "s3" || s[3] != "aws4_request" {
         return Err(no("400 Bad Request", malformed(c.holds.is_some()), "The credential of the signature has to be <key>/<day>/<region>/s3/aws4_request, with the day of the request."));
     }
+    // (all programs for S3 send them so)
+    if c.headers.len() > MOST_SIGNED || c.headers.windows(2).any(|w| w[0] >= w[1]) || !c.headers.iter().all(|h| is_name(h)) {
+        return Err(no("400 Bad Request", malformed(c.holds.is_some()), "SignedHeaders has to name up to 100 headers in small letters, sorted, each once."));
+    }
     Ok(c)
+}
+/// Can a header have this name? In small letters, as signatures want it.
+fn is_name(h: &str) -> bool {
+    !h.is_empty() && h.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&c))
 }
 fn malformed(link: bool) -> &'static str {
     if link { "AuthorizationQueryParametersError" } else { "AuthorizationHeaderMalformed" }

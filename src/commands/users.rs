@@ -73,7 +73,12 @@ fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     let old = (cat.users.clone(), cat.roles.clone());
     let list = |users: &[User], roles: &[Role]| (users.iter().map(User::entry).collect::<Vec<_>>(), roles.iter().map(Role::entry).collect::<Vec<_>>());
     // a role granted to someone who has it already is nothing to write down
-    let r = f(&mut cat).and_then(|_| own_ids(&old.0, &mut cat.users)).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
+    let r = f(&mut cat);
+    if !cx.sess.makes_keys {
+        // (whichever command it was)
+        cat.users.iter_mut().filter(|u| u.settings_field().is_some()).for_each(|u| u.keep_settings(old.0.iter().find(|o| (&o.db, &o.name) == (&u.db, &u.name))));
+    }
+    let r = r.and_then(|_| own_ids(&old.0, &mut cat.users)).and_then(|_| if cx.srv.db.up_to_date() && list(&cat.users, &cat.roles) == list(&old.0, &old.1) { Ok(()) } else { cx.srv.db.save(&cat) });
     if r.is_err() {
         (cat.users, cat.roles) = old.clone();
     }

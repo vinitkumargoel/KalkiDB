@@ -91,6 +91,7 @@ impl<'a> Follower<'a> {
         let (mut told, mut wait) = (Told::default(), Duration::ZERO);
         // from the first moment on, no volume goes that has not been saved (volumes/send.rs)
         if self.srv.repl.is_some() {
+            self.srv.db.blobs.make_heir();
             self.srv.db.blobs.hold(Some(HashMap::new()));
         }
         loop {

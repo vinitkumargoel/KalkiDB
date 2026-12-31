@@ -62,7 +62,7 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], 
             Ok(())
         }
         "bringBack" => files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(())),
-        _ => files.remove_version(bucket, key, version)?.map_or_else(gone, |_| Ok(())),
+        _ => files.remove_version(bucket, key, version, &|_| true)?.map_or_else(gone, |_| Ok(())),
     }
 }
 /// Files whose newest version says that they were deleted.
@@ -100,7 +100,7 @@ fn undelete(files: &mut Files, bucket: &str, key: &str) -> Res<bool> {
         if files.card(bucket, key)?.is_some() {
             return Ok(false);
         }
-        files.remove_version(bucket, key, mark.version_id())?;
+        files.remove_version(bucket, key, mark.version_id(), &|_| true)?;
         if files.card(bucket, key)?.is_some() {
             return Ok(true);
         }

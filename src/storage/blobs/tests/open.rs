@@ -5,6 +5,7 @@ use super::*;
 use crate::base::sys::FileExt;
 use std::fs::File;
 use std::ops::Range;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Ends the volume that is written to, as when it is full.
 fn close(b: &Blobs) {
@@ -59,7 +60,8 @@ fn cut_anywhere() {
                             assert_eq!(all(b, id), *content, "cut at {cut}");
                         } else if now.get(at.start..need) != Some(&whole[at.start..need]) {
                             // (what is cut off may happen to be what has come in its place)
-                            assert!(b.len(id).is_none(), "cut at {cut}, but there is {at:?}");
+                            // (with its head there, it is known to be damaged: a file may have needed it)
+                            assert!(b.len(id).is_none() || b.hurt().iter().any(|h| h.id == *id), "cut at {cut}, but there is {at:?}");
                         }
                     }
                 };
@@ -94,11 +96,12 @@ fn damage_hides_nothing_else() {
                 for (id, content, rec) in &blobs {
                     let hit = (rec.start..rec.start + HEAD + content.len()).contains(&at);
                     let hurt = b.hurt().iter().any(|h| h.id == *id);
-                    // without a list a damaged piece can't be told from one that a crash left
-                    assert_eq!((b.len(id).is_some(), hurt), (full || !hit, full && hit), "byte {at}, {rec:?}");
+                    // (without a list nobody knows what a damaged head was about)
+                    let known = full || at >= rec.start + HEAD;
+                    assert_eq!((b.len(id).is_some(), hurt), (known || !hit, known && hit), "byte {at}, {rec:?}");
                     if !hit {
                         assert_eq!(all(&b, id), *content);
-                    } else if full && !content.is_empty() {
+                    } else if known && !content.is_empty() {
                         assert_eq!(b.read(id, 0, 1).unwrap().read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
                     }
                 }
@@ -108,6 +111,71 @@ fn damage_hides_nothing_else() {
             });
         }
     }
+}
+/// What is damaged stays on the disk until somebody has said that no file needs it, whatever is stored and cleaned meanwhile.
+#[test]
+fn damage_is_kept() {
+    for (in_head, last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = Dir::new("kept");
+        let b = Blobs::open(&d.0).unwrap();
+        let blobs = some(&b);
+        drop(b);
+        let path = only(&d);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let hit = &blobs[if last { 4 } else { 2 }];
+        bytes[hit.2.start + if in_head { 9 } else { HEAD }] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let b = Blobs::open(&d.0).unwrap();
+        // all others are deleted, and there is no reason to keep the volume but this one
+        b.remove(&blobs.iter().filter(|x| x.0 != hit.0).map(|x| x.0).collect::<Vec<_>>());
+        while b.tidy().unwrap() {}
+        let new = put(&b, b"new");
+        close(&b);
+        put(&b, b"newer");
+        b.write_lists().unwrap();
+        while b.tidy().unwrap() {}
+        assert!(std::fs::read(&path).unwrap()[hit.2.clone()] == bytes[hit.2.clone()], "{in_head} {last}");
+        drop(b);
+        let b = Blobs::open(&d.0).unwrap();
+        b.check_some(u64::MAX).unwrap();
+        assert_eq!((all(&b, &new), b.usage().damaged), (b"new".to_vec(), !in_head as u64));
+        // nobody needs it
+        b.all_there();
+        b.remove(&blobs.iter().map(|x| x.0).chain([new]).collect::<Vec<_>>());
+        while b.tidy().unwrap() {}
+        assert!(!path.exists() && b.usage().damaged == 0);
+    }
+}
+/// A damaged beginning takes nothing away, and is put right.
+#[test]
+fn a_damaged_header() {
+    let d = Dir::new("header");
+    let b = Blobs::open(&d.0).unwrap();
+    let blobs = some(&b);
+    drop(b);
+    let (path, whole) = (only(&d), std::fs::read(only(&d)).unwrap());
+    let there = |b: &Arc<Blobs>| assert!(blobs.iter().all(|(id, content, _)| all(b, id) == *content));
+    for at in (0..HEADER as usize).filter(|a| *a != 8) {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 0x10;
+        std::fs::write(&path, &bytes).unwrap();
+        there(&Blobs::open(&d.0).unwrap());
+    }
+    std::fs::write(&path, [&[0; HEADER as usize][..], &whole[HEADER as usize..]].concat()).unwrap();
+    let b = Blobs::open(&d.0).unwrap();
+    there(&b);
+    b.mend_headers().unwrap();
+    drop(b);
+    let mut now = std::fs::read(&path).unwrap();
+    assert!(super::super::Volume::open(&path).unwrap().is_some_and(|v| !v.headless.load(Relaxed)));
+    // (when it was begun is not known any more)
+    now[24..32].copy_from_slice(&whole[24..32]);
+    assert!(now[..56] == whole[..56] && now[64..] == whole[64..]);
+    // nothing in it can be read: it stays, and the server starts
+    std::fs::write(&path, vec![5; 3000]).unwrap();
+    let b = Blobs::open(&d.0).unwrap();
+    let new = put(&b, b"new");
+    assert!(all(&b, &new) == b"new" && b.usage().blobs == 1 && std::fs::read(&path).unwrap() == vec![5; 3000]);
 }
 #[test]
 fn wrong_lists() {

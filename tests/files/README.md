@@ -26,18 +26,21 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
 | `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
+| `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
 | `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |
 | `backup.py`, `backup_members.py` | `--backupTo` sends each byte once, also when killed, with a set and without. The part with S3 needs versitygw |
 | `backup_takeover.py` | another member goes on with a backup: little is sent twice, changes are saved within seconds, nothing needed is deleted. `KALKIDB_BEFORE` names an older version to mix it with |
 | `restore.py` | files come back as they were at any moment, from damaged backups too, and from copies by `createBackup` |
+| `apart.py` | members that don't have the newest: replaced content goes on all of them, and one without a primary gives nothing out |
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
 | `rules.py` | old files, versions and unfinished uploads go by the rules of their buckets, and nothing else does: with files that are replaced, rules that change, a clock that jumps, a new primary. `--many 1000000` measures |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
 | `versions.py` | versions: every request, lists in pages, many writers of one file, and changes at random against a model, with kills and with a server that dies between any two writes |
 | `versions_members.py` | the same on three members whose primary dies again and again, and after restores to earlier moments |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |
+| `damage.py` | a single server whose volumes are damaged, cut short or gone: it starts, keeps the rest, and names what is lost |
 | `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
 | `powercut.py` | power cuts in the middle of all kinds of changes, once and in a row: what the disk was never told to keep is gone, and every confirmed file is whole. Linux |
 | `failing.py` | system calls that fail one after another, while files come, while volumes are written anew, and at the start: refused is fine, lost is not. Needs strace |

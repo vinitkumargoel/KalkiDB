@@ -54,7 +54,8 @@ The page works with or without `--s3`. Only links need that option, and programs
 
 - **Who may do what.** The page Users gives a user the right to see files, or to change them too, with the button "Files". These are the roles
   `read` and `readWrite` on the database `kalkidb_files`, and hold for all buckets. Whoever may read or write every database, as `root`, needs
-  neither. Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
+  neither. Opening a bucket for everyone, or more of it, takes the right to manage that database, as `dbAdmin` on `kalkidb_files` or `root` has it.
+  Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The tab Overview** shows how much there is in each bucket, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Is all well?" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
@@ -80,7 +81,8 @@ The page works with or without `--s3`. Only links need that option, and programs
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
 - **Bucket settings** has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
-  delete old files, a limit, tags, and addresses that are told of changes. Making a bucket public asks for its name.
+  delete old files, a limit, tags, and addresses that are told of changes. Making a bucket public asks for its name, and
+  takes a user who may manage `kalkidb_files`.
 - **Uploads that have not ended** are listed there with the key that began them, and can be given up. The server does that by itself after 7 days if
   no rule says otherwise.
 

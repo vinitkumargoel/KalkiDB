@@ -33,6 +33,10 @@ impl Kind {
             Some(_) => return Err(not_here(&format!("the checksum {header}. It has crc32, crc32c, crc64nvme, sha1, sha256, sha512 and md5"))),
         }))
     }
+    /// The one that this name stands for in small letters, among those that a program can ask for.
+    pub fn named(name: &str) -> Option<Kind> {
+        Kind::of(&format!("x-amz-checksum-{name}")).ok().flatten()
+    }
     /// As cards call it.
     fn name(self) -> &'static str {
         match self {
@@ -73,6 +77,16 @@ enum Hash {
     Crc(u64, &'static Tables),
     Sha(digest::Context),
     Md5(Md5),
+}
+impl Hash {
+    fn done(self, k: Kind) -> Vec<u8> {
+        match self {
+            Hash::Crc(c, _) if k == Kind::Crc64 => (!c).to_be_bytes().to_vec(),
+            Hash::Crc(c, _) => (!c as u32).to_be_bytes().to_vec(),
+            Hash::Sha(c) => c.finish().as_ref().to_vec(),
+            Hash::Md5(m) => m.done().to_vec(),
+        }
+    }
 }
 /// What a sender says of the content, to be compared once all of it has come.
 #[derive(Default)]
@@ -122,6 +136,16 @@ impl Sums {
             }
         }
     }
+    /// One of this kind for content that comes from here, where nobody says what it has to be.
+    pub fn of_own(k: Kind) -> Sums {
+        let mut s = Sums::default();
+        s.begin(k);
+        s
+    }
+    /// What the content has come to, with nothing to compare.
+    pub fn done(self) -> Vec<(String, String)> {
+        self.hashes.into_iter().map(|(k, h)| (k.name().to_string(), base64(&h.done(k)))).collect()
+    }
     /// Compares them, and gives those that a card keeps: its name and its value in base64.
     pub fn check(self) -> Result<Vec<(String, String)>, No> {
         if self.signed.is_some_and(|(s, c)| hex(c.finish().as_ref()) != s) {
@@ -129,12 +153,7 @@ impl Sums {
         }
         let mut o = vec![];
         for (k, h) in self.hashes {
-            let is = match h {
-                Hash::Crc(c, _) if k == Kind::Crc64 => (!c).to_be_bytes().to_vec(),
-                Hash::Crc(c, _) => (!c as u32).to_be_bytes().to_vec(),
-                Hash::Sha(c) => c.finish().as_ref().to_vec(),
-                Hash::Md5(m) => m.done().to_vec(),
-            };
+            let is = h.done(k);
             let mut said = self.said.iter().filter(|s| s.0 == k).peekable();
             if said.peek().is_none() || said.any(|s| s.1 != is) {
                 return Err(no("400 Bad Request", "BadDigest", format!("The content does not have the {} that was sent with it.", k.name())));
@@ -226,6 +245,14 @@ mod tests {
         let o = s.check().unwrap();
         assert_eq!(o.iter().map(|x| &x.1).collect::<Vec<_>>(), said[..7].iter().collect::<Vec<_>>());
         assert_eq!(o[2].0, "crc64nvme");
+    }
+    /// Without anything to compare, the value is the same.
+    #[test]
+    fn of_our_own() {
+        let mut s = Sums::of_own(Kind::named("crc32").unwrap());
+        s.add(b"123456789");
+        assert_eq!(s.done(), [("crc32".to_string(), base64(&0xCBF4_3926u32.to_be_bytes()))]);
+        assert!(Kind::named("type").is_none() && Kind::named("crc16").is_none());
     }
     /// The same whether it comes in one go or byte by byte.
     #[test]

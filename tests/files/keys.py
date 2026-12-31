@@ -7,6 +7,16 @@ from pymongo.errors import OperationFailure
 from server import EXE, Server, free_port
 
 
+def barred(f):
+    """The database refuses it, for lack of a right."""
+    try:
+        f()
+    except pymongo.errors.OperationFailure as e:
+        assert e.code == 13, e
+    else:
+        raise AssertionError("not refused")
+
+
 def refused(f, code="AccessDenied"):
     try:
         f()
@@ -191,10 +201,25 @@ def hidden(s):
     refused(works, "403")
     s.client(id, manage(db, "renew", id=id)["secret"]).head_bucket(Bucket="photos")
     assert "renew" not in shown(db, id)
-    # a user that someone makes by hand, without the right to give roles, is no key
-    db["$external"].command("createUser", "s3.KALKIBYHAND", roles=[], customData={"s3": {"secret": "s" * 40, "stopped": False, "access": [{"bucket": None, "level": "manage"}]}})
-    refused(lambda: s.client("KALKIBYHAND", "s" * 40).head_bucket(Bucket="photos"), "403")
-    db["$external"].command("dropUser", "s3.KALKIBYHAND")
+    # what a key may do is set by the commands for keys alone, however a user is written, and whatever else is changed on it stays
+    mine = {"secret": "s" * 40, "stopped": False, "access": [{"bucket": None, "level": "manage"}]}
+    ext, users = db["$external"], db.admin["system.users"]
+    for name, field in ("s3.KALKIBYHAND", "s3"), ("app.0123456789abcdef", "app"), ("agent.0123456789abcdef", "agent"):
+        barred(lambda: ext.command("createUser", name, roles=[], customData={field: mine}))
+    new = manage(db, "create", label="mine", access=[{"bucket": "photos", "level": "read"}])
+    id, who = new["id"], {"user": "s3." + new["id"], "db": "$external"}
+    before = ext.command("usersInfo", who)["users"][0]["customData"]
+    barred(lambda: ext.command("updateUser", who["user"], customData={"s3": mine}))
+    ext.command("updateUser", who["user"], customData={"a": 1})
+    users.update_one(who, {"$set": {"customData.s3": mine}})
+    users.replace_one(who, {**users.find_one(who), "customData": {"s3": mine, "b": 1}})
+    now = ext.command("usersInfo", who)["users"][0]["customData"]
+    assert now["s3"] == before["s3"], now
+    works = s.client(id, new["secret"])
+    works.head_bucket(Bucket="photos")
+    refused(lambda: works.put_object(Bucket="photos", Key="x", Body=b""), "AccessDenied")
+    refused(lambda: s.client(id, "s" * 40).head_bucket(Bucket="photos"), "403")
+    manage(db, "delete", id=id)
     db.command("profile", 0)
 
 

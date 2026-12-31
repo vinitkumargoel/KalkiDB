@@ -1,6 +1,7 @@
 //! Writing blobs.
 use super::clean::{unsafe_volume, volumes_of};
 use super::hands::Help;
+use super::read::{buffer, spare as spare_buffer};
 use super::shared::{Dict, Shared};
 use super::volume::{FORMAT, HEAD, HEADER, Head, PIECE, PLAIN, SIZE, Volume, sum};
 use super::{Blob, Blobs, Id, Spot, Tail, packing};
@@ -25,6 +26,8 @@ pub(super) fn spare(disk: u64) -> u64 {
 }
 /// So much stays free even then, for deletes.
 const LEAST: u64 = log::SEG / 4;
+/// Files of so many bytes find room for longer: whoever wants to make room with a backup program, say, has to write a few small ones first.
+const SMALL: usize = 64 << 10;
 /// Below this the database refuses new documents.
 fn spare_of_log(disk: u64) -> u64 {
     log::SPARE.min(disk / 4)
@@ -108,7 +111,7 @@ impl Blobs {
         let since = Instant::now();
         let (mut t, vol) = loop {
             let mut t = self.tail.lock().unwrap();
-            let r = self.room(&mut t, size, cleaning, head.raw > 0, with);
+            let r = self.room(&mut t, &head, cleaning, with);
             let e = match r {
                 Ok(v) => break (t, v),
                 Err(e) => e,
@@ -160,10 +163,16 @@ impl Blobs {
         vol.end.store(t.pos, Release);
         Ok((first as u32, (first + size) as u32))
     }
-    /// The volume that takes so many bytes more. `packed`: of a compressed piece, which not every volume may have.
-    fn room(&self, t: &mut Tail, size: u64, cleaning: bool, packed: bool, with: Option<&Shared>) -> io::Result<Arc<Volume>> {
+    /// The volume that takes this record too. (Not every one may have a compressed piece.)
+    fn room(&self, t: &mut Tail, head: &Head, cleaning: bool, with: Option<&Shared>) -> io::Result<Arc<Volume>> {
+        let (size, packed) = (head.size(), head.raw > 0);
+        let small = head.n == 0 && head.last && head.content() as usize <= SMALL;
         // (the free space is only looked at: two writers at once may both pass, which SPARE has room for)
-        let least = |all| if cleaning { LEAST } else { spare(all) };
+        let least = |all| match (cleaning, small) {
+            (true, _) => LEAST,
+            (_, true) => (spare_of_log(all) + SIZE / 8).min(spare(all)),
+            _ => spare(all),
+        };
         if sys::disk(self.dir.parent().unwrap()).is_some_and(|(all, _, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -210,7 +219,7 @@ impl Blobs {
             v
         });
         if let Some(v) = newest {
-            // what a crash has left behind the last whole record
+            // (zeros that a crash has left behind the last record. Anything else there stays: see open.rs)
             v.file.set_len(v.end()).inspect_err(|_| self.known(|k| k.needs.tail = Some(None)))?;
             (t.pos, t.vol) = (v.end(), Some(v));
         }
@@ -230,7 +239,7 @@ impl Blobs {
     }
     /// Puts on disk what has been written. (Volumes that are full are there already.)
     pub fn flush(&self) -> io::Result<()> {
-        let end = |t: &Tail| t.vol.as_ref().map(|v| (v.clone(), t.pos));
+        let end = |t: &Tail| t.vol.as_ref().map(|v| (v.clone(), v.end()));
         let Some((vol, pos)) = end(&self.tail.lock().unwrap()) else { return Ok(()) };
         let _one = self.sync.lock().unwrap();
         if vol.synced() >= pos {
@@ -282,10 +291,18 @@ impl Writer {
         if !last {
             let piece = Arc::new(Mutex::new(std::mem::take(&mut self.buf)));
             let (blobs, id, its) = (self.blobs.clone(), self.id, piece.clone());
-            if let Some(h) = Help::ask(move || blobs.append_buf(id, n, false, &mut its.lock().unwrap())) {
+            let work = move || {
+                let mut b = std::mem::take(&mut *its.lock().unwrap());
+                let r = blobs.append_buf(id, n, false, &mut b);
+                spare_buffer(b);
+                r
+            };
+            if let Some(h) = Help::ask(work) {
                 self.going.push_back(Going::On(h));
                 self.len += PIECE as u64;
-                self.buf = Vec::with_capacity(HEAD + PIECE + 8);
+                self.buf = buffer(PIECE);
+                self.buf.clear();
+                self.buf.reserve_exact(HEAD + PIECE + 8);
                 self.buf.resize(HEAD, 0);
                 return Ok(());
             }

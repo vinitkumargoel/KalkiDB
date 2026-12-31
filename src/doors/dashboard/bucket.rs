@@ -4,15 +4,23 @@ use super::stored::{may_read, may_write, tell};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
-use crate::doors::files::{Files, public, room, rules, tags};
+use crate::commands::rights::On;
+use crate::doors::files::{BUCKETS, DB, Files, public, room, rules, tags};
+use crate::doors::run;
 use crate::doors::files::uploads::{From, Upload};
 use crate::doors::s3;
 use crate::types::bson::*;
 use std::sync::Arc;
 
-/// Checks a setting and stores it, in the form that it is kept in. None takes it away. The last text is who does it, for the log. False: there is
-/// no such bucket.
-type Set = fn(&mut Files, &str, Option<El>, &str) -> Res<bool>;
+/// Who changes a setting.
+struct By<'a> {
+    /// For the log.
+    name: &'a str,
+    /// May he open a bucket for everyone?
+    opens: bool,
+}
+/// Checks a setting and stores it, in the form that it is kept in. None takes it away. False: there is no such bucket.
+type Set = fn(&mut Files, &str, Option<El>, &By) -> Res<bool>;
 /// The settings that this server knows, by their fields in the document of a bucket. The page has a part for each of cors, versions, rules,
 /// tags, public and most, and shows those that are here. (Addresses that are told of changes have a command of their own.)
 const SETTINGS: &[(&str, Set)] = &[
@@ -41,10 +49,11 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     match what {
         "settings" => {
             let writes = may_write(srv, sess, body).is_ok();
+            o.bool("opens", writes && may_open(srv, sess, body));
             settings(files, bucket, writes, o)
         }
         "set" => {
-            set(files, bucket, body, by)?;
+            set(files, bucket, body, &By { name: by, opens: may_open(srv, sess, body) })?;
             let gone = get(body, b"to").is_none_or(|e| e.is_nullish());
             tell(bucket, &format!("{} {}", if gone { "lost the setting" } else { "got another setting for" }, text("setting")), by);
             Ok(())
@@ -62,6 +71,10 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
 
 // ---- settings ----
 
+/// Whoever works with the data can store and delete files, but what strangers may see is for those who manage the database.
+fn may_open(srv: &Server, sess: &mut Session, body: &[u8]) -> bool {
+    run::with_rights(srv, sess, body, DB, |cx| if cx.granted(&On::Ns(DB, BUCKETS), "collMod") { Ok(()) } else { err(UNAUTHORIZED, "") }).is_ok()
+}
 fn document(files: &mut Files, bucket: &str) -> Res<Vec<u8>> {
     files.bucket(bucket)?.ok_or_else(|| fault(BAD_VALUE, "This bucket is not there any more."))
 }
@@ -88,7 +101,7 @@ fn settings(files: &mut Files, bucket: &str, writes: bool, o: &mut Vec<u8>) -> R
     Ok(())
 }
 /// `body.to`: the setting as it is kept, or nothing. `body.stamp`: that of the one that the person has seen.
-fn set(files: &mut Files, bucket: &str, body: &[u8], by: &str) -> Res<()> {
+fn set(files: &mut Files, bucket: &str, body: &[u8], by: &By) -> Res<()> {
     let name = opt_str(body, "setting").unwrap_or("");
     let Some((name, set)) = SETTINGS.iter().find(|s| s.0 == name) else { return bad("This server doesn't know this setting.") };
     let d = document(files, bucket)?;
@@ -122,12 +135,12 @@ fn set_tags(files: &mut Files, bucket: &str, to: Option<El>) -> Res<bool> {
     tags::set(files, bucket, all.as_deref())
 }
 /// None closes it, and what bars it from being opened stays. What is sent without `bars` takes that away too.
-fn set_public(files: &mut Files, bucket: &str, to: Option<El>, by: &str) -> Res<bool> {
+fn set_public(files: &mut Files, bucket: &str, to: Option<El>, by: &By) -> Res<bool> {
     if to.is_some_and(|t| t.t != DOC) {
         return bad("What is public can't be read.");
     }
     let new = to.map(|t| public::Public::of(&doc(|o| o.doc("public", t.v))));
-    public::change(files, bucket, by, |p| *p = new.unwrap_or_else(|| public::Public { bars: p.bars, ..Default::default() }))
+    public::change(files, bucket, by.name, by.opens, |p| *p = new.unwrap_or_else(|| public::Public { bars: p.bars, ..Default::default() }))
 }
 fn set_most(files: &mut Files, bucket: &str, to: Option<El>) -> Res<bool> {
     let new = to.map(|m| room::Most::of(&doc(|o| o.raw(m.t, b"most", m.v))));

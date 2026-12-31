@@ -175,6 +175,14 @@ fn message(id: i64, to: &Address, bucket: &str, key: &str, what: &str, now: Opti
         }
     })
 }
+/// The message that this version was deleted for good.
+fn last_message(id: i64, to: &Address, gone: &Card) -> Vec<u8> {
+    let d = message(id, to, &gone.bucket, &gone.key, name_of(None, false), None);
+    doc(|o| {
+        iter(&d).for_each(|e| o.el(&e));
+        o.str("v", gone.version_id());
+    })
+}
 /// What S3 calls it. `versions`: the bucket keeps old ones, so a file that is deleted only gets a marker.
 fn name_of(now: Option<&Card>, versions: bool) -> &'static str {
     match now {
@@ -194,13 +202,14 @@ fn addresses(files: &mut Files, bucket: &str) -> Res<(Vec<Address>, bool)> {
 /// Has to be called right before the write that changes the cards of these files, and what it returns kept until after `changed`. A card:
 /// it is stored. None: the file is deleted. An error here is no reason not to store a file: then `changed` does what can still be done.
 pub(super) fn before(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)]) -> Telling {
-    announce(files, bucket, all, false)
+    announce(files, bucket, all, None)
 }
-/// The same where the newest version of a file is deleted for good. `now`: the one before it, which is there again then.
-pub(super) fn before_end(files: &mut Files, bucket: &str, key: &str, now: Option<&Card>) -> Telling {
-    announce(files, bucket, &[(key, now)], true)
+/// The same where a version of a file is deleted for good. `now`: if it was the newest, the one before it, which is there again then.
+/// (Nobody calls `changed` for an older one: the keeper sees whether it is gone.)
+pub(super) fn before_end(files: &mut Files, gone: &Card, now: Option<&Card>) -> Telling {
+    announce(files, &gone.bucket, &[(&gone.key, now)], Some(gone))
 }
-fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], for_good: bool) -> Telling {
+fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], gone: Option<&Card>) -> Telling {
     // (made only where it is returned, as its end has a meaning)
     let none = || Telling(vec![]);
     let Ok((to, versions)) = addresses(files, bucket) else { return none() };
@@ -212,6 +221,7 @@ fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], for_
     let mut all: Vec<_> = all.iter().filter(|(k, now)| wanted(k, *now)).collect();
     // to delete what is not there is no news (of many, all are there)
     if let [(key, None)] = all[..]
+        && gone.is_none()
         && matches!(files.card(bucket, key), Ok(None))
     {
         all.clear();
@@ -232,7 +242,11 @@ fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], for_
     for (key, now) in &all {
         for a in to.iter().filter(|a| a.wants(key, now.is_some())) {
             let id = s.number();
-            notes.push(Note { id, to: a.id.clone(), doc: message(id, a, bucket, key, name_of(*now, versions && !for_good), *now), kept: true });
+            let doc = match gone.filter(|_| now.is_none()) {
+                Some(g) => last_message(id, a, g),
+                None => message(id, a, bucket, key, name_of(*now, versions), *now),
+            };
+            notes.push(Note { id, to: a.id.clone(), doc, kept: true });
         }
     }
     keys.iter().for_each(|k| _ = s.held.insert(k.clone(), (vec![], End::Unclear)));

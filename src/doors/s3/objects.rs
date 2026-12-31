@@ -1,15 +1,18 @@
 //! Storing, reading and deleting a file.
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
-use super::no::{No, invalid, no, no_bucket, no_key, not_here};
+use super::keys::Level;
+use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, lifecycle, plain, tags, xml};
+use super::{Call, dates, lifecycle, names_fit, plain, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
+use crate::doors::files::public::Public;
 use crate::doors::files::room::What;
 use crate::doors::files::{Card, Piece};
 use crate::doors::web_server::{Answer, Method, MAX_WASTE};
+use crate::storage::blobs::Id;
 use std::io::Read;
 
 /// The largest file that comes in one request. A larger one comes in parts.
@@ -18,6 +21,10 @@ pub const MOST: u64 = 5 << 30;
 const KEPT: [&str; 5] = crate::doors::files::HEADERS;
 /// A file is read from its sender in parts of this size.
 const PART: usize = 256 << 10;
+/// When so much more has come than was said, it is asked whether the bucket has room for it.
+const MORE: u64 = 8 << 20;
+/// Names and values of what a sender says of a file can have so many bytes together, as in S3.
+const MOST_META: usize = crate::doors::files::WORDS;
 /// One request can delete so many files.
 const MOST_KEYS: usize = 1000;
 
@@ -27,13 +34,18 @@ pub struct Stored {
     pub md5: [u8; 16],
     pub sums: Vec<(String, String)>,
 }
-/// Takes the body of the request into the blob store.
-pub fn store(c: &mut Call) -> Result<Stored, No> {
-    if Incoming::len(c.r).is_some_and(|n| n > MOST) {
-        return Err(no("400 Bad Request", "EntityTooLarge", "One request can have 5 GB. Send larger files in parts."));
+/// Takes the body of the request into the blob store. `part`: the upload and the number, if it is a part of one. The bucket has room for it.
+pub fn store(c: &mut Call, part: Option<(&Id, i32)>) -> Result<Stored, No> {
+    let large = || no("400 Bad Request", "EntityTooLarge", "One request can have 5 GB. Send larger files in parts.");
+    let said = Incoming::len(c.r, &c.signed);
+    if said.is_some_and(|n| n > MOST) {
+        return Err(large());
     }
+    let what = part.map_or(What::File(&c.key), |(id, n)| What::Part(id, n));
+    let mut taken = said.unwrap_or(0);
+    let mut room = c.files.coming(&c.bucket, what, taken)?;
     let blobs = c.files.blobs().clone();
-    let (mut blob, mut md5, mut b) = (blobs.begin(), Md5::new(), vec![0; Incoming::len(c.r).map_or(PART, |n| n.clamp(1, PART as u64) as usize)]);
+    let (mut blob, mut md5, mut b) = (blobs.begin(), Md5::new(), vec![0; said.map_or(PART, |n| n.clamp(4 << 10, PART as u64) as usize)]);
     let mut from = Incoming::new(c.v, c.r, &c.signed)?;
     loop {
         let n = from.read(&mut b)?;
@@ -43,7 +55,12 @@ pub fn store(c: &mut Call) -> Result<Stored, No> {
         md5.add(&b[..n]);
         blob.add(&b[..n])?;
         if blob.len() > MOST {
-            return Err(no("400 Bad Request", "EntityTooLarge", "One request can have 5 GB. Send larger files in parts."));
+            return Err(large());
+        }
+        // (the sender doesn't always say how much it will be)
+        if blob.len() > taken.max(MORE) {
+            taken = blob.len() + MORE;
+            c.files.came(&mut room, &c.bucket, what, blob.len())?;
         }
     }
     let sums = from.check()?;
@@ -64,6 +81,9 @@ pub fn card_of(c: &Call) -> Result<Card, No> {
             Some(m) => m.1 = format!("{},{v}", m.1),
             None => meta.push((k.into(), v.clone())),
         }
+    }
+    if meta.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MOST_META {
+        return Err(no("400 Bad Request", "MetadataTooLarge", "The names and values in x-amz-meta-... can have 2 KB together."));
     }
     Ok(Card {
         bucket: c.bucket.clone(),
@@ -117,11 +137,8 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 pub fn put(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
-    // (the length of a form is that of all its fields: only its end tells how long the file is)
-    let coming = if c.r.method == Method::Post { 0 } else { Incoming::len(c.r).unwrap_or(0) };
-    c.files.has_room(&c.bucket, What::File(&c.key), coming)?;
     let mut card = card_of(c)?;
-    let s = store(c)?;
+    let s = store(c, None)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
     card.pieces = s.piece.into_iter().collect();
@@ -203,8 +220,59 @@ fn as_wanted(c: &Call, card: &mut Card) -> Result<(), No> {
     }
     Ok(())
 }
+/// What keeps a file from doing more in a browser than being shown. A file may come from anyone who can upload into the bucket, and all buckets
+/// have one address. So only the pages of a bucket that was made a website may run scripts: any other is no part of this address, however it
+/// was opened. That changes nothing for files that other pages use. (Browsers don't show a PDF then, and it can do nothing.)
+fn guard(c: &Call, card: &Card, site: bool) -> String {
+    let mut o = String::new();
+    if !site && card.kind != "application/pdf" {
+        line(&mut o, "Content-Security-Policy", "sandbox");
+    }
+    // (what is opened by a link looks to a cache like any page, and would still be there when the link has ended)
+    let link = c.r.header("authorization").is_none() && !c.signed.key.id.is_empty();
+    if link && !card.headers.iter().any(|h| h.0 == "cache-control") {
+        line(&mut o, "Cache-Control", "private");
+    }
+    o
+}
+/// Content of which the first bytes have been read already.
+struct Begun {
+    first: Vec<u8>,
+    at: usize,
+    rest: Box<dyn Read + Send>,
+}
+impl Begun {
+    fn new(mut from: Box<dyn Read + Send>, len: u64) -> std::io::Result<Begun> {
+        let mut first = vec![0; len.min(PART as u64) as usize];
+        from.read_exact(&mut first)?;
+        Ok(Begun { first, at: 0, rest: from })
+    }
+}
+impl Read for Begun {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if self.first.is_empty() {
+            return self.rest.read(b);
+        }
+        let n = (&self.first[self.at..]).read(b)?;
+        self.at += n;
+        if self.at == self.first.len() {
+            self.first = vec![]; // (whoever reads slowly should not hold it)
+        }
+        Ok(n)
+    }
+}
+/// (The log and the command filesStatus tell the one whose server it is.)
+fn hurt() -> No {
+    no("500 Internal Server Error", "InternalError", "The content of this file is damaged on the server's disk.")
+}
 /// GET and HEAD /bucket/key
 pub fn get(c: &mut Call) -> Result<Answer, No> {
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let site = Public::of(&bucket).index.is_some();
+    // (only websites have scripts)
+    if !site && c.r.header("service-worker").is_some() {
+        return Err(denied("A service worker can only come from a bucket that is a website."));
+    }
     for _ in 0..5 {
         let mut card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;
         as_wanted(c, &mut card)?;
@@ -213,14 +281,14 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
             Verdict::Other => return Err(conditions::other()),
             Verdict::Known => {
                 c.v.stay(!c.r.closes);
-                return Ok(plain("304 Not Modified", same(&card)));
+                return Ok(plain("304 Not Modified", same(&card) + &guard(c, &card, site)));
             }
         }
         let number = c.q.get("partNumber");
-        let (mut code, mut more) = ("200 OK", about(&card));
+        let (mut code, mut more) = ("200 OK", about(&card) + &guard(c, &card, site));
         match versions::wanted(c.q.get("versionId")) {
             // (rules on files are for the one that is there now)
-            None => more.push_str(&lifecycle::expiration(&mut c.files, &card)),
+            None => more.push_str(&lifecycle::expires(&bucket, &card)),
             Some(_) if card.order == 0 => line(&mut more, "x-amz-version-id", card.version_id()),
             Some(_) => {}
         }
@@ -239,13 +307,23 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
         if let Some(n) = card.parts().filter(|_| number.is_some()) {
             line(&mut more, "x-amz-mp-parts-count", &n.to_string());
         }
-        // (programs compare them with what they get, so they go with the whole file only)
-        if code == "200 OK" && c.r.header("x-amz-checksum-mode").is_some_and(|m| m.eq_ignore_ascii_case("enabled")) {
-            more.push_str(&sums(&card));
+        // (programs compare them with what they get, so they go with the whole file, or one of its parts gets its own)
+        if c.r.header("x-amz-checksum-mode").is_some_and(|m| m.eq_ignore_ascii_case("enabled")) {
+            let part = number.and_then(|n| n.parse::<usize>().ok()).filter(|_| card.parts().is_some());
+            match part.map(|n| card.part_sum(n - 1)) {
+                Some(Some((name, sum))) => {
+                    line(&mut more, &format!("x-amz-checksum-{name}"), &base64(sum));
+                    line(&mut more, "x-amz-checksum-type", card.sums.first().map_or("", |s| kind_of_sum(&s.1)));
+                }
+                None if code == "200 OK" || number.is_some() => more.push_str(&sums(&card)),
+                _ => {}
+            }
         }
         let content = if c.r.method == Method::Head { Some(Box::new(std::io::empty()) as _) } else { c.files.read(&card, from, to) };
         // (without its content if it has been replaced meanwhile: then there is a new card)
         let Some(content) = content else { continue };
+        // (so that damage right at the beginning still gets an answer that says so)
+        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|_| hurt())?) };
         c.v.stream(to - from, content);
         c.v.stay(!c.r.closes);
         return Ok(plain(code, more));
@@ -289,22 +367,25 @@ pub fn remove(c: &mut Call) -> Result<Answer, No> {
 }
 /// POST /bucket?delete
 pub fn remove_many(c: &mut Call) -> Result<Answer, No> {
-    let x = xml::body(c)?;
+    // (before the list has come, so that it can't be for another bucket that gets this name meanwhile)
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let x = xml::body(c)?;
     let whole = *xml::all(&x, "Delete").first().ok_or_else(xml::malformed)?;
     let files = xml::all(whole, "Object");
     if files.is_empty() || files.len() > MOST_KEYS {
         return Err(xml::malformed());
     }
     let keys = files.iter().map(|f| xml::text(f, "Key").filter(|k| !k.is_empty())).collect::<Option<Vec<_>>>().ok_or_else(xml::malformed)?;
-    let mut done: Vec<Result<Removed, No>> = files.iter().map(|_| Ok(Removed::default())).collect();
+    let mut done: Vec<Result<Removed, No>> = keys.iter().map(|k| names_fit("", k).map(|()| Removed::default())).collect();
     let mut together = vec![];
-    for (i, f) in files.iter().enumerate() {
+    for (i, f) in files.iter().enumerate().filter(|(i, _)| done[*i].is_ok()).collect::<Vec<_>>() {
         let text = |name: &str| xml::text(f, name);
         let (tag, time, size, version) = (text("ETag"), text("LastModifiedTime"), text("Size"), text("VersionId"));
         if tag.is_some() || time.is_some() || size.is_some() || versions::wanted(version.as_deref()).is_some() {
             let only = Only { tag: tag.as_deref(), time: time.as_deref(), size: size.as_deref() };
-            done[i] = remove_one(c, &keys[i], &only, version.as_deref());
+            // (see `work` in mod.rs: one version of a file goes for good)
+            let may = versions::wanted(version.as_deref()).is_none() || c.signed.key.may(Some(&c.bucket), Level::Manage);
+            done[i] = if may { remove_one(c, &keys[i], &only, version.as_deref()) } else { Err(denied("This key may not delete versions of files in this bucket: that needs one that may manage it.")) };
         } else {
             together.push(i);
         }

@@ -1,10 +1,10 @@
 //! Large files come in parts, so that a line that breaks costs one part and not all of them. They are uploads as those of S3
 //! (doors/files/uploads.rs): what is never ended is given up after some days, and other members of a replica set know them too.
-use super::content::{blob, is_key, kind_of};
+use super::content::{blob, is_key, kind_of, still_may};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::{Md5, hex};
-use crate::commands::cmd::Server;
+use crate::commands::cmd::{Server, Session};
 use crate::doors::files::room::What;
 use crate::doors::files::uploads::{MOST_PARTS, Part, hold};
 use crate::doors::files::{Card, Files, Piece};
@@ -59,14 +59,16 @@ pub(super) fn manage(files: &mut Files, what: &str, body: &[u8], o: &mut Vec<u8>
     }
 }
 /// POST /file?bucket=..&key=..&upload=..&part=1
-pub(super) fn take(v: &mut Visit, r: &Request, srv: &Arc<Server>, bucket: &str, key: &str, id: &str, n: &str) -> Res<()> {
+pub(super) fn take(v: &mut Visit, r: &Request, srv: &Arc<Server>, sess: &mut Session, bucket: &str, key: &str, id: &str, n: &str) -> Res<()> {
     let (mut files, id) = (Files::new(srv), id_of(id)?);
     let Some(n) = n.parse::<i32>().ok().filter(|n| (1..=MOST_PARTS as i32).contains(n)) else { return bad("A part has a number from 1 to 10000.") };
     if files.upload(bucket, key, &id)?.is_none() {
         return gone();
     }
-    files.has_room(bucket, What::Part(&id, n), r.len as u64)?;
+    let room = files.coming(bucket, What::Part(&id, n), r.len as u64)?;
     let (pieces, md5) = blob(v, r, &files)?;
+    drop(room);
+    still_may(srv, sess, &files, &pieces)?;
     let part = Part { n, size: pieces.iter().map(|p| p.len).sum(), etag: hex(&md5), sums: vec![], at: now_ms(), pieces };
     if files.put_part(bucket, key, &id, &part)? { Ok(()) } else { gone() }
 }

@@ -86,6 +86,13 @@ impl Public {
     pub fn lists(&self) -> bool {
         !self.bars.reading && self.list
     }
+    /// May people without a key do anything after this that they may not before, now or once someone lifts what bars it?
+    fn is_wider(&self, was: &Public) -> bool {
+        let reads = self.read.iter().any(|new| !was.read.iter().any(|old| new.starts_with(&old[..])));
+        let lifted = was.bars.reading && !self.bars.reading || was.bars.opening && !self.bars.opening;
+        // (the pages of a website may run scripts, and no other files)
+        reads || lifted || self.list && !was.list || self.index.is_some() && was.index.is_none()
+    }
     fn check(&self) -> Res<()> {
         if self.read.len() > MOST {
             return bad(format!("There can be {MOST} beginnings of names that anyone may read."));
@@ -123,7 +130,7 @@ static ONE: Mutex<()> = Mutex::new(());
 
 /// Changes what anyone may do in a bucket: `f` gets what is set now. `by`: who does it, for the log. False: there is no such bucket.
 /// An error with BAD_VALUE: it can't be so; with UNAUTHORIZED: the bucket is barred from being opened. It holds from the next request on.
-pub fn change(files: &mut Files, bucket: &str, by: &str, f: impl FnOnce(&mut Public)) -> Res<bool> {
+pub fn change(files: &mut Files, bucket: &str, by: &str, opens: bool, f: impl FnOnce(&mut Public)) -> Res<bool> {
     let _one = lock(&ONE);
     let Some(d) = files.bucket(bucket)? else { return Ok(false) };
     let was = Public::of(&d);
@@ -132,6 +139,9 @@ pub fn change(files: &mut Files, bucket: &str, by: &str, f: impl FnOnce(&mut Pub
     new.read.sort();
     new.read.dedup();
     new.check()?;
+    if !opens && new.is_wider(&was) {
+        return err(UNAUTHORIZED, "To open a bucket for everyone takes a user who also manages the database kalkidb_files, such as one with the role dbAdmin there or root.");
+    }
     let other = (&new.read, new.list) != (&was.read, was.list);
     if other && new.opens() && new.bars.opening {
         return err(UNAUTHORIZED, "This bucket is barred from being opened for everyone. Take its public access block away first.");

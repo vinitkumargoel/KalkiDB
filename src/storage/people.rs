@@ -16,6 +16,8 @@ pub struct Keeps {
     pub secret: &'static str,
 }
 pub const KEEPS: Keeps = Keeps { user: "s3.", field: "s3", secret: "secret" };
+/// The users of keys, of the database $external: how their names begin, and where the settings of the key are in customData (doors/keys.rs).
+const KEYS: [(&str, &str); 3] = [(KEEPS.user, KEEPS.field), ("agent.", "agent"), ("app.", "app")];
 /// Ids that no user has: they stand for other members, and for someone whose certificate gives the rights.
 pub const MEMBER_ID: [u8; 16] = [0xFF; 16];
 pub const BY_CERT: [u8; 16] = [0; 16];
@@ -71,27 +73,47 @@ impl User {
     /// customData as others may see it.
     fn shown(&self) -> Cow<'_, [u8]> {
         match self.keeping() {
-            Some(d) if get(d, KEEPS.secret.as_bytes()).is_some() => Cow::Owned(self.with_secret(d, None)),
+            Some(d) if get(d, KEEPS.secret.as_bytes()).is_some() => Cow::Owned(self.without_secret(d)),
             _ => Cow::Borrowed(&self.custom),
         }
     }
-    /// customData with this secret, or without any.
-    fn with_secret(&self, d: &[u8], secret: Option<&El>) -> Vec<u8> {
-        let new = doc(|o| {
-            iter(d).filter(|e| e.key != KEEPS.secret.as_bytes()).for_each(|e| o.el(&e));
-            secret.iter().for_each(|s| o.el(s));
-        });
+    /// customData without the secret.
+    fn without_secret(&self, d: &[u8]) -> Vec<u8> {
+        let new = doc(|o| iter(d).filter(|e| e.key != KEEPS.secret.as_bytes()).for_each(|e| o.el(&e)));
         doc(|o| iter(&self.custom).for_each(|e| if e.key == KEEPS.field.as_bytes() { o.doc(KEEPS.field, &new) } else { o.el(&e) }))
     }
-    /// Takes over the secret that this user had. Whoever changes what they are shown of a user can't know that there is one.
-    pub fn keep_secret(&mut self, old: &User) {
-        let same = (self.id, &self.db, &self.name) == (old.id, &old.db, &old.name);
-        let secret = old.keeping().and_then(|d| get(d, KEEPS.secret.as_bytes()));
-        if let (true, Some(s), Some(d)) = (same, secret, self.keeping())
-            && get(d, KEEPS.secret.as_bytes()).is_none()
-        {
-            self.custom = self.with_secret(d, Some(&s));
+    /// The field in customData that has the settings of a key, if this is the user of one.
+    pub fn settings_field(&self) -> Option<&'static str> {
+        KEYS.iter().find(|k| self.db == "$external" && self.name.starts_with(k.0)).map(|k| k.1)
+    }
+    /// What a key may do, and by what it is known, only the commands for keys change. So after any other change it is as it was before in
+    /// `old`, the user of the same name. A new user, as one that comes from a dump, gets no secret: such a key has to be renewed.
+    pub fn keep_settings(&mut self, old: Option<&User>) {
+        let Some(field) = self.settings_field() else { return };
+        let Some(old) = old else {
+            if let Some(d) = self.keeping().filter(|d| get(d, KEEPS.secret.as_bytes()).is_some()) {
+                self.custom = self.without_secret(d);
+            }
+            return;
+        };
+        let (was, now) = (get(&old.custom, field.as_bytes()), get(&self.custom, field.as_bytes()));
+        if was.is_none() && now.is_none() {
+            return;
         }
+        let new = doc(|o| {
+            iter(&self.custom).for_each(|e| if e.key == field.as_bytes() { was.iter().for_each(|w| o.el(w)) } else { o.el(&e) });
+            if now.is_none() {
+                was.iter().for_each(|w| o.el(w));
+            }
+        });
+        self.custom = new;
+    }
+    /// Would this customData change the settings of a key, by what others are shown of them? To leave them out is no change.
+    pub fn changes_settings(&self, custom: &[u8]) -> bool {
+        let Some(field) = self.settings_field() else { return false };
+        let shown = self.shown();
+        let of = |d: &[u8]| get(d, field.as_bytes()).map(|e| (e.t, e.v.to_vec()));
+        of(custom).is_some_and(|new| of(&shown) != Some(new))
     }
     /// The document of system.users.
     pub fn to_doc(&self) -> Vec<u8> {
@@ -278,12 +300,25 @@ mod tests {
         assert!(seen.custom == custom(None));
         let kept = |new: User| {
             let mut new = new;
-            new.keep_secret(&u);
+            new.keep_settings(Some(&u));
             new.custom
         };
-        assert!(kept(seen.clone()) == u.custom && kept(User { custom: custom(Some("new")), ..seen.clone() }) == custom(Some("new")));
+        assert!(kept(seen.clone()) == u.custom && kept(User { custom: custom(Some("new")), ..seen.clone() }) == u.custom);
+        let other = doc(|o| o.i32("a", 2));
+        let k = kept(User { custom: other.clone(), ..seen.clone() });
+        assert!(opt_int(&k, "a", 0) == 2 && has(&k, b"hush"));
+        assert!(!u.changes_settings(&other) && !u.changes_settings(&custom(None)) && u.changes_settings(&custom(Some("new"))));
+        // a new one has none
+        let mut new = User { custom: custom(Some("new")), ..seen.clone() };
+        new.keep_settings(None);
+        assert!(new.custom == custom(None));
         // nobody gets it under another name, where it would be shown
-        assert!(!has(&kept(User { name: "me".into(), ..seen.clone() }), b"hush") && !has(&kept(User { id: [2; 16], ..seen }), b"hush"));
+        assert!(!has(&kept(User { name: "me".into(), ..seen }), b"hush"));
+        // what agents and programs may do is kept in the same way
+        let of = |label: &str| User { name: "agent.1".into(), custom: doc(|o| o.doc("agent", &doc(|o| o.str("label", label)))), ..u.clone() };
+        let mut new = of("new");
+        new.keep_settings(Some(&of("old")));
+        assert!(new.custom == of("old").custom && of("old").changes_settings(&of("new").custom));
         // what ordinary users have there is theirs
         assert!(has(&User { name: "me".into(), ..u.clone() }.to_doc(), b"hush"));
     }

@@ -7,9 +7,10 @@
 //! blob, 16 bytes unused, and a u64 checksum. All checksums go over the id that the volume was begun with too.
 //!
 //! A volume without a list, or with a damaged one, is as good as any other: it only takes longer to open.
-use super::volume::{HEADER, PLAIN, Volume};
+use super::volume::{HEADER, PLAIN, Volume, front};
 use super::walk::Found;
 use super::{Blobs, Id, Spot};
+use crate::base::report::say;
 use crate::base::sys::{self, FileExt};
 use crate::types::bson::{hash_bytes, rd32, rd64};
 use std::io;
@@ -56,6 +57,10 @@ impl Volume {
         self.sync()?;
         let at = self.end();
         self.synced.store(at, Release);
+        // (a start believes a list, and would not know that there is more to look at)
+        if self.unsure.load(Acquire) {
+            return Ok(());
+        }
         match self.write_list(at) {
             Ok(Some(end)) => {
                 self.file.sync_all()?;
@@ -161,6 +166,22 @@ impl Volume {
     }
 }
 impl Blobs {
+    /// Writes damaged headers anew, now that it is known what was in them: else the next start has to search for that again, and a backup of
+    /// this volume could not be read.
+    pub fn mend_headers(&self) -> io::Result<()> {
+        let all: Vec<Arc<Volume>> = self.known(|k| k.volumes.values().filter(|v| v.headless.load(Relaxed)).cloned().collect());
+        for v in all {
+            // (see write_list_of)
+            if sys::names(&v.file)? == 1 {
+                let was = front(v.born, v.format);
+                v.file.write_all_at(&if v.born == v.id { was } else { super::renamed(&was, v.id) }, 0)?;
+                v.file.sync_data()?;
+                v.headless.store(false, Relaxed);
+                say('I', "STORAGE", &format!("{}: its beginning is whole again", v.path.display()));
+            }
+        }
+        Ok(())
+    }
     /// Writes the lists of all volumes that should have one and don't, as after a restore: a backup leaves them out.
     pub fn write_lists(&self) -> io::Result<()> {
         let all: Vec<Arc<Volume>> = self.known(|k| k.volumes.values().cloned().collect());
@@ -170,7 +191,7 @@ impl Blobs {
     pub(super) fn write_list_of(&self, v: &Volume) -> io::Result<()> {
         // a backup in this file system has the same file under a second name, and must stay as it is
         // (and one that could not be flushed to its end can't be trusted to be on disk)
-        if v.full() || v.synced() < v.end() || sys::names(&v.file)? > 1 {
+        if v.full() || v.unsure.load(Acquire) || v.synced() < v.end() || sys::names(&v.file)? > 1 {
             return Ok(());
         }
         // (nobody may choose it for writing meanwhile)

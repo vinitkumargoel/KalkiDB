@@ -6,12 +6,17 @@
 //! - What a member lacks all the same (it was away, copied everything, went back, or was slower than the majority) it notices when the
 //!   card comes along with the log, or when it looks through all cards after a start. `fill` fetches it, the newest first.
 //!
+//! What the primary lets go of, the others do too (drops.rs).
+//!
 //! Until it has a blob, a member reads it from another one (`read`). The same helps where its own is damaged, until that is mended (mend.rs).
 //!
 //! No lock of this file is held while another member is asked, nor while the state of the member is looked at.
+mod drops;
 mod lacking;
 mod mend;
 
+pub use drops::{drop_told, dropped};
+pub(super) use drops::told;
 pub use lacking::{Member, lacking};
 pub use mend::mend;
 
@@ -94,6 +99,9 @@ pub(super) struct Shared {
     /// Blobs that `spread` waits for, and when another member has fetched a part of one last.
     going: Mutex<HashMap<Id, Option<Instant>>>,
     mends: Mutex<mend::Mends>,
+    drops: Mutex<drops::Drops>,
+    /// There is something to tell in `drops`.
+    dropped: Condvar,
 }
 /// The uploads that one member is to be told of.
 #[derive(Default)]
@@ -606,6 +614,10 @@ pub fn missing(srv: &Server) -> Option<usize> {
     let r = srv.repl.as_ref().filter(|r| r.several())?;
     let l = r.files.lacks.lock().unwrap();
     l.looked.then_some(l.now.len() + l.later.len() + l.going)
+}
+/// Can what this member has be so old that it must not be given out? It hasn't had all that the primary has for a while.
+pub fn too_old(srv: &Server) -> bool {
+    srv.repl.as_ref().is_some_and(|r| r.lock().too_old())
 }
 /// The member that takes writes, if this one doesn't. An empty name: nobody knows of one.
 pub fn elsewhere(srv: &Server) -> Option<String> {

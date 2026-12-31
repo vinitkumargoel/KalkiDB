@@ -15,7 +15,8 @@ def tell(text):
 
 
 def crowd(s):
-    """600 clients at once, and then 300 that stop in the middle of an upload, for 256 places. Whoever is refused is told so and can try again."""
+    """600 clients at once, and then 300 links that stop in the middle of an upload, for 256 places. Whoever is refused is told so and
+    can try again, and those with a key of their own still get their places."""
     s.s3.create_bucket(Bucket="crowd")
     s.s3.put_object(Bucket="crowd", Key="shared", Body=(shared := os.urandom(400_000)))
     before, start, gate = memory(s.process.pid), time.monotonic(), threading.Barrier(600)
@@ -38,7 +39,8 @@ def crowd(s):
         c = socket.create_connection(("127.0.0.1", s.s3_port), 20)
         c.sendall(f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1:{s.s3_port}\r\nContent-Length: {len(b)}\r\n\r\n".encode() + b[:50_000])
         held.append((n, c))
-    refused(lambda: s.client().get_object(Bucket="crowd", Key="shared"), "SlowDown")
+    time.sleep(.5)
+    assert s.client().get_object(Bucket="crowd", Key="shared")["Body"].read() == shared
     grown = memory(s.process.pid) - before
     done = []
     for n, c in held:
@@ -50,7 +52,7 @@ def crowd(s):
             pass
         c.close()
     until(lambda: not code_of(lambda: s.client().get_object(Bucket="crowd", Key="shared")), 10, "a place is free again")
-    assert 200 <= len(done) <= 256, len(done)
+    assert 100 <= len(done) <= 128, len(done)
     assert set(keys_of(s.s3, "crowd", Prefix="half ")) >= {f"half {n}" for n in done}
     assert all(s.s3.get_object(Bucket="crowd", Key=f"half {n}")["Body"].read() == b for n in done)
     assert grown < 400, f"{grown:.0f} MB more memory"
@@ -83,7 +85,11 @@ def names(s):
     r = s.s3.delete_objects(Bucket="names", Delete={"Objects": [{"Key": k} for k in many]})
     assert len(r["Deleted"]) == 1000 and not r.get("Errors")
     assert sorted(keys_of(s.s3, "names")) == sorted(long)
-    s.s3.delete_objects(Bucket="names", Delete={"Objects": [{"Key": k} for k in long]})
+    # (a list of names is XML too, so one that it can't have is deleted by itself, as with S3. Nothing of such a list is done)
+    fit = [k for k in long if "\x01" not in k]
+    refused(lambda: s.s3.delete_objects(Bucket="names", Delete={"Objects": [{"Key": k} for k in long]}), "MalformedXML")
+    [s.s3.delete_object(Bucket="names", Key=k) for k in long if k not in fit]
+    assert len(s.s3.delete_objects(Bucket="names", Delete={"Objects": [{"Key": k} for k in fit]})["Deleted"]) == len(fit)
     s.s3.delete_bucket(Bucket="names")
     tell("names of 1,024 bytes of every kind, and 1,000 of them deleted at once")
 

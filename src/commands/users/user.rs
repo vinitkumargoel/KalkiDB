@@ -74,10 +74,15 @@ pub(super) fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if cat.users.iter().any(|u| u.db == cx.db && u.name == name) {
             return err(51003, format!("User \"{name}@{}\" already exists", cx.db));
         }
-        cat.users.push(User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false });
+        let new = User { id: new_uuid(), db: cx.db.into(), name, sha1, sha256, roles, custom, limits: limits.unwrap_or_default(), late: false };
+        if !cx.sess.makes_keys && new.settings_field().is_some_and(|f| get(&new.custom, f.as_bytes()).is_some()) {
+            return err(UNAUTHORIZED, KEY);
+        }
+        cat.users.push(new);
         Ok(())
     })
 }
+const KEY: &str = "What a key may do can't be set in customData. The commands for keys do that, as manageS3Keys, and the dashboard.";
 fn no_user<T>(name: &str, db: &str) -> Res<T> {
     err(USER_NOT_FOUND, format!("User {name}@{db} not found"))
 }
@@ -143,9 +148,10 @@ pub(super) fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             u.roles = r;
         }
         if let Some(d) = custom {
-            let old = u.clone();
+            if !cx.sess.makes_keys && u.changes_settings(d.v) {
+                return err(UNAUTHORIZED, KEY);
+            }
             u.custom = d.v.to_vec();
-            u.keep_secret(&old);
         }
         if let Some(l) = limits {
             u.late = u.limits.is_empty() || u.late;

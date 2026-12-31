@@ -39,7 +39,13 @@ def plain(s):
     refused(lambda: s3.head_object(**BOX, Key="a"), "404")
     refused(lambda: rename(s3, "a", "c"), "NoSuchKey")
     refused(lambda: rename(s3, "b/ü &+%41.txt", "b/ü &+%41.txt"), "InvalidArgument")
-    refused(lambda: s3.rename_object(**BOX, Key="c", RenameSource="/other/a"), "InvalidArgument")
+    refused(lambda: s3.rename_object(**BOX, Key="c", RenameSource="/other/a"), "NoSuchKey")
+    # (with the bucket before it, or the key alone, as S3's own examples have it)
+    for i, source in enumerate(("from", "/from", "box/from", "/box/from")):
+        s3.put_object(**BOX, Key="from", Body=b"%d" % i)
+        s3.rename_object(**BOX, Key="to", RenameSource=source)
+        assert body(s3, "to") == b"%d" % i, source
+    s3.delete_object(**BOX, Key="to")
     s3.put_object(**BOX, Key="old", Body=b"old" * 100_000)
     rename(s3, "b/ü &+%41.txt", "old")
     assert body(s3, "old") == b"one" and keys_of(s3, "box") == ["old"]

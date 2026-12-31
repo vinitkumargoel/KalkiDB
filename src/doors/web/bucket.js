@@ -4,7 +4,7 @@
 // told of changes have a command of their own, manageFileEvents.
 
 /** What the tab shows. `from` holds after which upload each page begins; `now` is the server's time when it looked for uploads. */
-const BS = { bucket: "", settings: {}, writes: false, tells: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0 };
+const BS = { bucket: "", settings: {}, writes: false, opens: false, tells: null, has: null, wrong: "", ups: [], more: false, now: null, from: [], turn: 0 };
 const askBucket = (what, more = {}) => own("bucket", { do: what, bucket: F.bucket, ...more }).catch(e => { throw e.code === 13 ? new Refused("Your user may not do this with buckets. " + WHO_GIVES, 0) : e });
 const askTells = (what, more = {}) => cmd("admin", { manageFileEvents: what, bucket: F.bucket, ...more });
 const bsKnows = k => k in BS.settings, bsIs = k => BS.settings[k]?.is;
@@ -32,6 +32,8 @@ async function bsSet(setting, to, done, more = {}) {
 const bsPart = (title, help, right, body) => `<section><div class="head"><h2>${title}</h2><div class="row">${right}</div></div>${help ? `<p class="help">${help}</p>` : ""}${body}</section>`;
 /** Buttons only for whoever may use them. */
 const bsBtn = (...a) => BS.writes ? btn(...a) : "";
+/** The same for what opens the bucket to everyone, which takes more than the right to change files. */
+const bsOpenBtn = (...a) => BS.opens ? btn(...a) : "";
 function bucketTab() {
   if (!F.bucket) return `<p>There are no buckets yet. ${F.writes ? 'Make the first one in the tab "Files".' : "Your user may not make one."}</p>`;
   const pick = `<label class="pick">Bucket<select data-change="bsbucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
@@ -59,10 +61,10 @@ function bsPublic() {
   if (!bsKnows("public")) return "";
   const p = bsIs("public"), all = p?.read?.includes(""), bars = p?.bars || {}, open = !!(p?.read?.length || p?.list);
   // (what S3 calls the public access block: a program has set it, so that nobody opens the bucket by mistake)
-  const barred = bars.reading || bars.opening ? alert(`<b>A program has barred this bucket from being public.</b> ${bars.reading ? `Nobody can read it without a key${open ? ", whatever is set here" : ""}.` : "Nobody can open it further."}`, "info") + (BS.writes ? `<div>${btn("bsunbar", "Lift the bar")}</div>` : "") : "";
-  if (!open || bars.reading) return bsPart("Public reading", "", bars.reading || bars.opening ? "" : bsBtn("bspublic", "Make public"), `<div>${state("ok", "Private")}</div><p class="help">Only keys can read files here, and whoever has a link that was signed with one.</p>${barred}`);
+  const barred = bars.reading || bars.opening ? alert(`<b>A program has barred this bucket from being public.</b> ${bars.reading ? `Nobody can read it without a key${open ? ", whatever is set here" : ""}.` : "Nobody can open it further."}`, "info") + (BS.opens ? `<div>${btn("bsunbar", "Lift the bar")}</div>` : "") : "";
+  if (!open || bars.reading) return bsPart("Public reading", "", bars.reading || bars.opening ? "" : bsOpenBtn("bspublic", "Make public"), `<div>${state("ok", "Private")}</div><p class="help">Only keys can read files here, and whoever has a link that was signed with one.${BS.writes && !BS.opens ? " To make it public takes a user who also manages the database kalkidb_files." : ""}</p>${barred}`);
   const what = all ? "every file in this bucket" : `files whose names begin with ${p.read.map(r => `<b>${bsText(r)}</b>`).join(" or ")}`;
-  return bsPart("Public reading", "", bsBtn("bsprivate", "Make private") + (bars.opening ? "" : bsBtn("bspublic", "Change")), barred + (p.read?.length ? alert(`<b>Anyone can read ${what}.</b> It takes no key and no sign-in, only the address.`, "warn") : "")
+  return bsPart("Public reading", "", bsBtn("bsprivate", "Make private") + (bars.opening ? "" : bsOpenBtn("bspublic", "Change")), barred + (p.read?.length ? alert(`<b>Anyone can read ${what}.</b> It takes no key and no sign-in, only the address.`, "warn") : "")
     + (p.read || []).map(r => copy(bsUrl(r))).join("") + (ME.s3Port ? "" : '<p class="help">The address works once the server is started with --s3.</p>')
     + facts([["List of names", p.list ? state("warn", "Anyone can see it") : "Nobody can see it without a key"], p.index && ["First page", bsText(p.index)], p.error && ["Page for errors", bsText(p.error)]]));
 }

@@ -5,7 +5,10 @@
 //! blob. So a blob of a part goes only if the card of its key doesn't name it, nor a version of it (versions.rs), and one of a card only if
 //! no part does (`in_parts`).
 use super::room::{self, What};
+use super::which::Which;
+use super::list::gate;
 use super::{Card, Files, PARTS, Piece, UPLOADS, place};
+use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::sha256;
 use crate::replication::files as others;
@@ -79,7 +82,7 @@ impl Upload {
     fn read(d: &[u8]) -> Option<Upload> {
         // (what a card has and an upload doesn't)
         let card = doc(|o| {
-            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full" | b"by")).for_each(|e| o.el(&e));
+            iter(d).filter(|e| !matches!(e.key, b"_id" | b"x" | b"full" | b"by" | b"of")).for_each(|e| o.el(&e));
             o.i64("n", 0);
             o.str("e", "");
             o.raw(ARRAY, b"c", &V::array([]).b);
@@ -115,6 +118,15 @@ pub struct Held(Id);
 fn busy() -> MutexGuard<'static, Option<HashMap<Id, i32>>> {
     BUSY.lock().unwrap_or_else(PoisonError::into_inner)
 }
+/// The same alone, but only if nobody holds it now.
+fn hold_if_free(id: &Id) -> Option<Held> {
+    let mut b = busy();
+    let n = b.get_or_insert_default().entry(*id).or_insert(0);
+    (*n == 0).then(|| {
+        *n = -1;
+        Held(*id)
+    })
+}
 pub fn hold(id: &Id, alone: bool) -> Held {
     let mut b = busy();
     loop {
@@ -149,6 +161,15 @@ impl Drop for Held {
 
 // ---- their documents ----
 
+/// The id of a new upload. It begins with the time, so that those of one key are in the order in which they began, and tells nothing else of
+/// the server, as it goes to whoever began it.
+fn new_id() -> Id {
+    let (now, mut id) = (now_ms(), random_bytes::<12>());
+    id[..4].copy_from_slice(&((now / 1000) as u32).to_be_bytes());
+    id[4..6].copy_from_slice(&((now % 1000) as u16).to_be_bytes());
+    id
+}
+
 fn of(upload: &Id) -> Vec<u8> {
     doc(|o| o.raw(OID, b"u", upload))
 }
@@ -166,7 +187,9 @@ impl Files {
     }
     /// Begins an upload of the file that this card says, and gives its id. `sum` and `by`: see [Upload].
     pub fn begin_upload(&mut self, card: &Card, sum: Option<(&str, bool)>, by: &str) -> Res<Id> {
-        let id = new_oid();
+        // (while the bucket is held it can't go, and whoever deletes it finds this upload)
+        let (_bucket, b) = self.enter(&card.bucket)?;
+        let id = new_id();
         let card = card.write();
         let new = doc(|o| {
             o.raw(OID, b"_id", &id);
@@ -176,6 +199,7 @@ impl Files {
                 o.bool("full", full);
             }
             o.str("by", by);
+            Which::of(&b).put(o);
         });
         self.write(|o| {
             o.str("insert", UPLOADS);
@@ -183,23 +207,29 @@ impl Files {
         })?;
         Ok(id)
     }
-    /// The upload with this id, if it is one of this key and has not ended.
+    /// The upload with this id, if it is one of this key and has not ended. One of an earlier bucket of this name is none.
     pub fn upload(&mut self, bucket: &str, key: &str, id: &Id) -> Res<Option<Upload>> {
-        let d = self.find_one(
-            UPLOADS,
-            &doc(|o| {
-                o.raw(OID, b"_id", id);
-                o.str("b", bucket);
-                o.str("k", key);
-            }),
-        )?;
+        let Some(b) = self.bucket(bucket)? else { return Ok(None) };
+        self.upload_if(bucket, key, id, &Which::of(&b).owns())
+    }
+    fn upload_if(&mut self, bucket: &str, key: &str, id: &Id, more: &[u8]) -> Res<Option<Upload>> {
+        let one = doc(|o| {
+            o.raw(OID, b"_id", id);
+            o.str("b", bucket);
+            o.str("k", key);
+            iter(more).for_each(|e| o.el(&e));
+        });
+        let d = self.find_one(UPLOADS, &one)?;
         d.map(|d| Upload::read(&d).ok_or_else(|| fault(BAD_VALUE, "the document of this upload can't be read"))).transpose()
     }
     /// Uploads of a bucket that have not ended.
     pub fn uploads(&mut self, bucket: &str, from: &From, most: usize) -> Res<Vec<Upload>> {
+        let Some(b) = self.bucket(bucket)? else { return Ok(vec![]) };
+        let mine = Which::of(&b).owns();
         let than = |o: &mut Vec<u8>, k: &str, how: &str| o.doc("k", &doc(|o| o.str(how, k)));
         let filter = doc(|o| {
             o.str("b", bucket);
+            o.raw(ARRAY, b"$and", &V::array([V::own(DOC, mine)]).b);
             match from {
                 From::Key(k) => than(o, k, "$gte"),
                 From::Behind(k) => than(o, k, "$gt"),
@@ -213,6 +243,28 @@ impl Files {
             }
         });
         Ok(self.find(UPLOADS, &filter, &["k", "_id"], most)?.iter().filter_map(|d| Upload::read(d)).collect())
+    }
+    /// Uploads whose bucket is not there any more, as when deleting it was cut off: bucket, key and id, not more than a thousand of each name.
+    pub(super) fn uploads_of_none(&mut self) -> Res<Vec<(String, String, Id)>> {
+        let r = self.ask(|o| {
+            o.str("distinct", UPLOADS);
+            o.str("key", "b");
+        })?;
+        let mut all = vec![];
+        for name in get(&r, b"values").iter().flat_map(|v| v.items()).filter_map(|b| b.as_str()) {
+            // (while this is held nobody begins one, so none of a bucket that has just been made is among them)
+            let _alone = gate(name).write().unwrap_or_else(PoisonError::into_inner);
+            let b = self.bucket(name)?;
+            let filter = doc(|o| {
+                o.str("b", name);
+                if let Some(b) = &b {
+                    o.raw(ARRAY, b"$nor", &V::array([V::own(DOC, Which::of(b).owns())]).b);
+                }
+            });
+            let left = self.find(UPLOADS, &filter, &["k", "_id"], 1000)?;
+            all.extend(left.iter().filter_map(|d| Some((name.to_string(), opt_str(d, "k")?.to_string(), get(d, b"_id")?.v.try_into().ok()?))));
+        }
+        Ok(all)
     }
     /// Parts of an upload with higher numbers than `after`, by number.
     pub fn parts(&mut self, upload: &Id, after: i32, most: usize) -> Res<Vec<Part>> {
@@ -251,7 +303,7 @@ impl Files {
         let _room = self.take_room(bucket, What::Part(upload, part.n), part.size, None).inspect_err(|_| self.blobs().remove(&ids))?;
         others::spread(&self.srv, &ids)?;
         let _held = hold(upload, false);
-        if self.upload(bucket, key, upload)?.is_none() {
+        if self.may_go_on().and_then(|_| self.upload(bucket, key, upload)).inspect_err(|_| self.blobs().remove(&ids))?.is_none() {
             self.drop_blobs(&ids);
             return Ok(false);
         }
@@ -300,8 +352,17 @@ impl Files {
     }
     /// Gives an upload up. False: there is none.
     pub fn abort_upload(&mut self, bucket: &str, key: &str, upload: &Id) -> Res<bool> {
-        let _held = hold(upload, true);
+        self.may_go_on()?;
+        // (which bucket it is of doesn't change, so this needs no hold)
         if self.upload(bucket, key, upload)?.is_none() {
+            return Ok(false);
+        }
+        self.drop_upload(bucket, key, upload)
+    }
+    /// The same, whether or not its bucket is still there.
+    pub(super) fn drop_upload(&mut self, bucket: &str, key: &str, upload: &Id) -> Res<bool> {
+        let _held = hold(upload, true);
+        if self.upload_if(bucket, key, upload, EMPTY)?.is_none() {
             return Ok(false);
         }
         let parts = self.parts(upload, 0, MOST_PARTS)?;
@@ -322,22 +383,35 @@ impl Files {
         ids.retain(|i| !named.contains(i));
         self.drop_blobs(&ids);
     }
-    /// May parts of an upload still name blobs of this card, which has just gone? Then they have to stay: the upload could end once more.
+    /// This card has just gone, and nothing else names its blobs any more. Can they go? If the upload that made it is still there, because
+    /// what ended it was cut off, it goes first. Else whoever didn't get the answer would end it once more, and have the old content back in
+    /// the place of what has come since. They stay (for the sweep to find) if somebody ends it right now, or if it can't go.
+    pub(super) fn end_with(&mut self, card: &Card) -> bool {
+        let Ok(all) = self.made_of(card) else { return false };
+        all.iter().all(|id| {
+            // (who holds an upload may wait for the bucket or the key, which are held here: so nobody is waited for)
+            let Some(_alone) = hold_if_free(id) else { return false };
+            self.delete(PARTS, &of(id), 0).and_then(|_| self.delete(UPLOADS, &doc(|o| o.raw(OID, b"_id", id)), 1)).is_ok()
+        })
+    }
+    /// Do parts of an upload name blobs of this card?
     pub(super) fn in_parts(&mut self, card: &Card) -> bool {
+        self.made_of(card).map_or(true, |all| !all.is_empty())
+    }
+    /// The uploads of its key whose parts name blobs of this card.
+    fn made_of(&mut self, card: &Card) -> Res<Vec<Id>> {
         if !card.etag.contains('-') {
-            return false; // it has not come in parts
+            return Ok(vec![]); // it has not come in parts
         }
         let ids: HashSet<Id> = card.pieces.iter().map(|p| p.id).collect();
-        let mut look = || -> Res<bool> {
-            for u in self.find(UPLOADS, &place(&card.bucket, &card.key), &["_id"], 1000)? {
-                let Some(id) = get(&u, b"_id").and_then(|i| i.v.try_into().ok()) else { return Ok(true) };
-                if self.parts(&id, 0, MOST_PARTS)?.iter().flat_map(|p| &p.pieces).any(|p| ids.contains(&p.id)) {
-                    return Ok(true);
-                }
+        let mut all = vec![];
+        for u in self.find(UPLOADS, &place(&card.bucket, &card.key), &["_id"], 1000)? {
+            let Some(id) = get(&u, b"_id").and_then(|i| i.v.try_into().ok()) else { return bad("the id of an upload can't be read") };
+            if self.parts(&id, 0, MOST_PARTS)?.iter().flat_map(|p| &p.pieces).any(|p| ids.contains(&p.id)) {
+                all.push(id);
             }
-            Ok(false)
-        };
-        look().unwrap_or(true)
+        }
+        Ok(all)
     }
 }
 

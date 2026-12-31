@@ -208,7 +208,8 @@ class Load(threading.Thread):
             self.change(lambda p: p.s3.delete_object(Bucket="bucket", Key=k))
             del self.files[k]
         # which optime is after all of this and before what comes next
-        d = self.change(lambda p: p.db.x.marks.with_options(write_concern=pymongo.WriteConcern("majority")).insert_one({"i": i}) and p.db.admin.command("hello"))
+        # (one that a kill left without an answer may be there all the same, and must not count twice)
+        d = self.change(lambda p: p.db.x.marks.with_options(write_concern=pymongo.WriteConcern("majority")).replace_one({"_id": i}, {"i": i}, upsert=True) and p.db.admin.command("hello"))
         t = d["lastWrite"]["majorityOpTime"]["ts"] if "majorityOpTime" in d["lastWrite"] else d["lastWrite"]["opTime"]["ts"]
         self.moments.append((f"{t.time}:{t.inc + 1}", i, dict(self.files)))
 

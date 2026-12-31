@@ -47,8 +47,8 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 | `level` | What the key may do in that bucket |
 | --- | --- |
 | `read` | get files and list them |
-| `write` | store, replace, copy, rename, tag and delete them too, also their older versions |
-| `manage` | make and delete the bucket too, and change its settings: versions, rules, tags, CORS, who may read it without a key |
+| `write` | store, replace, copy, rename, tag and delete them too |
+| `manage` | make and delete the bucket too, see and change its settings (versions, rules, tags, CORS, who may read it without a key), and delete older versions for good |
 
 `bucket: null` stands for all buckets, also later ones. `expires` (a date) ends a key, and `from: ["10.0.0.0/8"]` says which addresses it may come from. Whatever changes about a key counts from the next request on, also for
 links that were made with it:
@@ -139,14 +139,15 @@ A bucket can keep every file that is replaced or deleted. It is a setting of the
 aws s3api put-bucket-versioning --bucket photos --versioning-configuration Status=Enabled
 aws s3api list-object-versions --bucket photos --prefix cat.jpg
 aws s3api copy-object --bucket photos --key cat.jpg --copy-source "photos/cat.jpg?versionId=…"     # an old one is the current one again
-aws s3api delete-object --bucket photos --key cat.jpg --version-id …                               # this one is gone for good
+aws s3api delete-object --bucket photos --key cat.jpg --version-id …                               # this one is gone for good (level manage)
 ```
 
 - **Deleting a file** only puts a mark there: programs find it no more, but its versions stay. Delete the mark by its id, and the file is back.
 - **Every version takes its whole room**, until it is deleted by its id.
 - `Status=Suspended` keeps what is there, and from then on replaces and deletes as in a bucket without versions. A bucket that has ever kept versions can't be deleted before all of them are.
 - **There is no way back to an older KalkiDB** once a bucket keeps versions: an older program doesn't know them and would delete their content, also as a member of the replica set.
-- This helps against mistakes, not against someone with the key: a key with the level `write` may delete versions too.
+- **Only a key with the level `manage` deletes a version by its id.** One with `write` can replace and delete files, and what they were stays. Give programs `write`, and keep the other one elsewhere. A bucket that is paused, or a rule
+  for old versions, takes them all the same.
 
 ### Deleting old files by themselves
 
@@ -195,9 +196,9 @@ aws s3api delete-bucket-policy --bucket photos      # private again, from the ne
 - That is all that a policy can do here. One that says more is refused as a whole.
 - `aws s3api put-public-access-block` with `BlockPublicPolicy=true` keeps a bucket from being opened, and `RestrictPublicBuckets=true` closes one whatever its policy says.
 - `acl public-read` is refused: use a policy.
-- The key needs the level `manage`. The log names who has opened a bucket.
+- The key needs the level `manage`. On the dashboard it takes the right to manage the database `kalkidb_files`, as `dbAdmin` there or `root` has it, not only the right to write files. The log names who has opened a bucket.
 - Downloads that are running go on when a bucket is closed, and copies in browsers and proxies stay as long as `Cache-Control` says.
-- Of the 256 connections at a time, people without a key get 128 at most, and one address 64.
+- People without a key can't take all connections: [how many they get](#who-gets-a-connection).
 
 ### A website
 
@@ -209,8 +210,8 @@ aws s3 website s3://www --index-document index.html --error-document 404.html
 
 It needs a policy that opens the files, too. `http://host:31017/www/` shows `index.html`, and so does each folder. Links in the pages have to be relative, since the address begins with the name of the bucket.
 
-Pages run scripts only in a bucket that is a website: elsewhere a browser shows them without. All websites of a server have the same address, so scripts of one can reach what another keeps in the browser. Don't put pages of people
-you don't trust there, and give the port another host name than the dashboard has.
+Pages run scripts only in a bucket that is a website, and only at its plain address: elsewhere, and through a link or with a key, a browser shows them without. All websites of a server have the same address, so scripts of one can reach
+what another keeps in the browser. Don't put pages of people you don't trust there, and **give the port a host name of its own**, one that neither the dashboard nor your other websites have.
 
 ### Tell a program of new files
 
@@ -229,7 +230,7 @@ db.adminCommand({ manageFileEvents: "create", bucket: "photos", url: "https://sh
 ```
 
 As with S3, the key is escaped as in a form (`urllib.parse.unquote_plus` in Python). The other names are `ObjectCreated:CompleteMultipartUpload`, `ObjectRemoved:Delete` and `ObjectRemoved:DeleteMarkerCreated`. A copy counts as
-`Put`; new tags alone are not told.
+`Put`; new tags alone are not told. When someone deletes a version by its id, that is an `ObjectRemoved:Delete` with the `versionId` of what is gone: the file itself may still be there. Old versions that a rule deletes are not told.
 
 **Check who sends it.** The header `X-KalkiDB-Signature: t=<seconds>,v1=<hex>` has the HMAC-SHA256 of `<seconds>.<body>` with the secret:
 
@@ -273,7 +274,7 @@ Keep `change["_id"]` and pass it as `resume_after`, and nothing is missed while 
 ### Behind a proxy or a tunnel
 
 The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone. It must not add headers that begin with `x-amz-`. Start the server with
-`--s3Proxy 127.0.0.1`, the proxy's address. Without that all requests seem to come from the proxy, and keys that are bound to addresses don't work.
+`--s3Proxy 127.0.0.1`, the proxy's address. Without that all requests seem to come from the proxy: keys that are bound to addresses don't work, and behind a proxy on another machine all people without a key share the few connections of one address.
 
 nginx:
 
@@ -331,10 +332,10 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | --- | --- |
 | **Files** | put, get, head, delete, up to 1,000 deletes in one request, copy, parts of a file (`Range`), own headers (`x-amz-meta-…`), `Cache-Control` and its kind, also set by a link (`response-content-disposition`) |
 | **Conditions** | `If-None-Match: *` stores a file only if there is none of that name, `If-Match` only if it is still the one you know. Of many who try at once, one wins. Reading has all four. Deleting has `If-Match`, and time and size |
-| **Rename** | another name in the same bucket, in one step and without copying (`aws s3api rename-object`). Not in a bucket that keeps versions |
+| **Rename** | another name in the same bucket, in one step and without copying (`aws s3api rename-object`). The old name is given as the key or as `/bucket/key`. Not in a bucket that keeps versions |
 | **Large files** | uploads in parts, side by side, up to 10,000 parts of 5 MB to 5 GB, also copied from other files |
 | **Lists** | by page, prefix and delimiter, both versions |
-| **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back |
+| **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back, also for a copy and for each part |
 | **Signatures** | version 4, in headers, links and pieces |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
 | **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
@@ -358,10 +359,23 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | One upload or copy in a single request | 5 GB |
 | Parts of an upload | 10,000, each but the last at least 5 MB. An upload that isn't finished is given up after 7 days |
 | Slow lines | An upload or a download may take as long as it likes, at 4 KB a second or more on average. One that is silent for a minute ends |
-| Connections at a time | 256. Past that the answer is 503, and programs try again |
+| Requests at a time | 256. Past that the answer is 503, and programs try again. [Who gets them](#who-gets-a-connection) |
+| Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
 | Everything together | what the disk holds |
+
+### Who gets a connection
+
+The server answers up to 256 requests at a time, and nobody alone can take them all:
+
+| Who | At a time |
+| --- | --- |
+| People without a key | 128 together, 16 from one address |
+| People with links and forms | 128 together, 32 from one address with links of the same key |
+| Everything of one key, its links included | 192 |
+
+An address is the first 64 bits of one with IPv6, and the server's own machine is not counted as one. Where a limit is reached, or all 256 are in use, one that has moved less than 64 KB a second for 10 seconds may be ended for the next one. So a slow line is fine as long as there is room.
 
 ## How files are kept
 
@@ -380,11 +394,15 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
   the file meanwhile gets it whole. `db.serverStatus().files` says how much is damaged now (`damaged`), how many files there are and how much room they take.
 - **If no member has a file whole**, the log names it with its bucket, and a read breaks off at the damage. Store it again, or take it from a backup: `kalkidb restore` to another folder, start a server there, and copy the
   file with `aws s3 cp`. `kalkidb --repairTo` [saves files too](repair.md), and names those whose content is lost.
+- **Damage takes only what it hits.** A volume that is cut short, or whose first bytes are damaged, keeps all files that can still be read, and the server starts with it. A volume that can't be read at all stays where it is, and one that
+  is gone is told: the log says how many files of which bucket lack their content, and the dashboard and `filesStatus` name them. Put the volume back from a copy of the directory `files`, and start again.
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
-  So the volumes take up to twice what the files in them have. With `--backupTo`, a volume stays until the backup has it.
+  So the volumes take up to twice what the files in them have, and the one that is written to now keeps what is dead in it until it is full (256 MB) or nothing in it is needed. With `--backupTo`, a volume stays until the backup has it, and the
+  members of a replica set that don't save the backup keep deleted files for an hour or two, as one of them may have to go on with it.
+  After a restart, what was deleted shortly before counts as stored again, for an hour or two, and then goes.
 - **When the disk or the system fails** in the middle of something, that upload or delete is refused or the server ends with a reason in the log. What was confirmed before stays whole.
-- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left. Delete files, and uploads work again: one that comes meanwhile waits up
+- **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left, and for files of up to 64 KB later. Delete files, and uploads work again: one that comes meanwhile waits up
   to 10 s for the room.
 
 ## How much there is, and limits
@@ -412,6 +430,8 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 Start every member with `--s3`. An upload is answered when a majority has the file on disk, so nothing that was confirmed is lost with one machine of three. The others get it a moment later.
 
 - **Send uploads to the primary.** The others refuse them with the status 503 and name it. They answer reads, perhaps with a state that is a little old.
+- **A member that is cut off stops answering.** It can't know which files were closed and which keys deleted since. So when it hasn't had all that the primary has for about half a minute, it refuses everything with the status 503 until
+  it has: also where no primary is left, and always with `secondaryDelaySecs`. Programs should then ask another member.
 - **A new member**, or one that was away, copies the database first and then the files. Until it has all, `rs.status().files` says how many it lacks, and it reads those from the others.
 - **An upload takes longer** by the time the network needs to bring the file to the next member. With 100 Mbit/s and 20 ms there and back between three members, a small file takes 71 ms and one of 100 MB 18 s; with 10 Mbit/s and
   80 ms, a small one takes 0.25 s and one of 10 MB 17 s.

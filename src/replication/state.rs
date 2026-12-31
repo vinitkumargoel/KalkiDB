@@ -24,10 +24,13 @@ pub struct State {
     pub(super) election: Election,
     pub(super) copies: Copies,
     pub(super) health: Health,
+    pub(super) news: News,
     pub(super) beats: Beats,
     /// Changes when there is progress to report to the member this one copies from.
     pub(super) tell: u64,
 }
+/// Older than this must not be what a member gives to those who can't know how old it is (doors/s3).
+const OLDEST: Duration = Duration::from_secs(30);
 /// More elections than this cannot have passed since a member last heard of the others.
 const LEAP: i64 = 1 << 24;
 fn unlikely(term: i64) {
@@ -55,6 +58,32 @@ pub(super) struct Health {
     /// It has said that there is no room to copy everything.
     pub(super) no_room_told: bool,
 }
+/// How old what this member has can be.
+#[derive(Default)]
+pub(super) struct News {
+    /// It had all that the primary had at this moment.
+    all: Option<Instant>,
+    /// How far the primary was, and when: this member doesn't have all of that yet.
+    next: Option<((u32, u64), Instant)>,
+}
+impl News {
+    /// The primary is so far now, and this member so far.
+    pub(super) fn note(&mut self, primary: (u32, u64), own: (u32, u64)) {
+        let now = Instant::now();
+        let (far, at) = *self.next.get_or_insert((primary, now));
+        if own >= far {
+            self.all = Some(at);
+            self.next = (own < primary).then_some((primary, now));
+        }
+        if own >= primary {
+            self.all = Some(now);
+        }
+    }
+    /// This member was the primary until now.
+    pub(super) fn was_primary(&mut self) {
+        *self = News { all: Some(Instant::now()), next: None };
+    }
+}
 #[derive(Default)]
 pub(super) struct Beats {
     /// Members that have a thread for heartbeats.
@@ -65,7 +94,7 @@ pub(super) struct Beats {
 impl State {
     /// What a member knows that has just started.
     pub(super) fn new(kept: Kept) -> State {
-        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), copies: Copies::default(), health: Health::default(), beats: Beats::default(), tell: 0 }
+        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), copies: Copies::default(), health: Health::default(), news: News::default(), beats: Beats::default(), tell: 0 }
     }
     /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
     /// its documents wants them whole.
@@ -96,6 +125,12 @@ impl State {
     /// Is the primary this member knows of still there?
     pub(super) fn primary_up(&self) -> bool {
         self.role == Role::Primary || self.primary.is_some() && self.election.heard.elapsed() < self.timeout()
+    }
+    /// Can what this member has be older than its readers may be told? It may not have heard of keys that were deleted and files that were
+    /// closed: because it can't reach the primary, there is none, or it is behind, perhaps on purpose.
+    pub(super) fn too_old(&self) -> bool {
+        let pause = Duration::from_millis(self.kept.config.as_ref().map_or(0, |c| c.heartbeat).max(0) as u64);
+        self.role != Role::Primary && self.news.all.is_none_or(|t| t.elapsed() > OLDEST + pause * 2)
     }
     /// Another member is in a later term.
     pub(super) fn see_term(&mut self, r: &Repl, srv: &Server, term: i64) {

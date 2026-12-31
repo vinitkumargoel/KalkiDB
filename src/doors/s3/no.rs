@@ -2,8 +2,11 @@
 use super::xml::escaped;
 use crate::base::err::*;
 use crate::doors::files::room;
-use crate::doors::web_server::Answer;
+use crate::base::report;
+use crate::doors::limits::Meter;
+use crate::doors::web_server::{Answer, lock};
 use std::io;
+use std::sync::{LazyLock, Mutex};
 
 /// Why a request was not carried out.
 #[derive(Debug)]
@@ -37,6 +40,14 @@ pub fn not_here(what: &str) -> No {
 pub fn busy() -> No {
     No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "SlowDown", "The server has too many requests at a time. Try again.") }
 }
+/// Something is wrong here that no other request would change. What it is goes to the log alone: it can name folders of this machine.
+fn broken(why: &str) -> No {
+    static TOLD: LazyLock<Mutex<Meter>> = LazyLock::new(Mutex::default);
+    if lock(&TOLD).tells() {
+        report::say('W', "STORAGE", &format!("s3: a request failed: {why}. Others that fail soon after it are not told of"));
+    }
+    no("500 Internal Server Error", "InternalError", "The server could not do this. Its log says why.")
+}
 /// The database could not do it.
 impl From<Err> for No {
     fn from(e: Err) -> No {
@@ -47,7 +58,9 @@ impl From<Err> for No {
             NS_NOT_FOUND => no_bucket(),
             WRITE_CONFLICT => no("409 Conflict", "OperationAborted", e.msg),
             NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT | INTERRUPTED_AT_SHUTDOWN => no("503 Service Unavailable", "ServiceUnavailable", e.msg),
-            _ => no("500 Internal Server Error", "InternalError", e.msg),
+            // (who began this has lost his right to it meanwhile: files/which.rs)
+            UNAUTHORIZED => denied(e.msg),
+            _ => broken(&e.msg),
         }
     }
 }
@@ -62,8 +75,9 @@ impl From<io::Error> for No {
     }
 }
 impl No {
-    pub fn answer(self, resource: &str) -> Answer {
-        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource></Error>", self.code, escaped(&self.why), escaped(resource));
+    /// `id`: of the request, as in the header.
+    pub fn answer(self, resource: &str, id: &str) -> Answer {
+        let body = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{}</Code><Message>{}</Message><Resource>{}</Resource><RequestId>{id}</RequestId></Error>", self.code, escaped(&self.why), escaped(resource));
         Answer { code: self.status, kind: "application/xml", more: self.more, body: body.into() }
     }
 }

@@ -1,5 +1,5 @@
 //! Reading what is stored, slowly and in the background, to find damage before somebody needs the file.
-use super::volume::{HEADER, Volume};
+use super::volume::{HEADER, PLAIN, Volume};
 use super::walk::Found;
 use super::{Blobs, Id, Known, Spot};
 use crate::base::lock::Mutex;
@@ -40,7 +40,18 @@ pub(super) struct Checks {
     at: Mutex<(u64, u64)>,
     /// Damaged blobs. (Taken before `known`, never after it.)
     hurt: Mutex<HashMap<Id, Seen>>,
+    /// Blobs that files need and that are not here at all, with the bucket and the key of the file. Not all are named, if there are many.
+    lost: Mutex<HashMap<Id, Option<(String, String)>>>,
 }
+impl Checks {
+    /// With what a start has found damaged: the blobs, where, and in which files.
+    pub(super) fn of(all: impl Iterator<Item = (Id, Spot, String)>) -> Checks {
+        let hurt = all.map(|(id, spot, file)| (id, Seen { spot, why: format!("{file} is damaged at byte {}", spot.off), owner: Owner::Unknown })).collect();
+        Checks { hurt: Mutex::new(hurt), ..Checks::default() }
+    }
+}
+/// So many files that lack their content are known by name.
+const NAMED: usize = 1000;
 impl Blobs {
     /// Checks up to so many bytes more, or a record more than that. Goes on where the last call ended, and begins anew after the last
     /// volume. Holds up nobody but another check.
@@ -89,7 +100,7 @@ impl Blobs {
         let hit = |s: &&Spot| s.vol == v.id && within(s.off);
         let mut found: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().filter_map(|(id, b)| Some((*id, *b.spots.iter().find(hit)?))).collect());
         // a dictionary (shared.rs) hurts all that need it, if neither of its records is whole
-        if v.shared.lock().unwrap().values().any(|(a, b)| within(*a) || within(*b)) {
+        if v.format > PLAIN {
             let all: Vec<(Id, Spot)> = self.known(|k| k.blobs.iter().flat_map(|(id, b)| b.spots.iter().filter(|s| s.vol == v.id && s.stored < s.len).map(|s| (*id, *s))).collect());
             let needs = |s: &Spot| v.needs_shared(s.off as u64).is_some_and(|(a, b)| within(a) || within(b));
             found.extend(all.into_iter().filter(|(id, s)| needs(s) && v.piece(s.off as u64, id).is_err()));
@@ -130,7 +141,25 @@ impl Blobs {
         self.each_hurt(|all| all.iter().filter(|(_, s)| s.owner != Owner::Nobody).map(|(id, s)| Hurt { id: *id, why: s.why.clone(), owner: s.owner.clone() }).collect())
     }
     pub(super) fn damaged(&self) -> u64 {
-        self.each_hurt(|all| all.values().filter(|s| s.owner != Owner::Nobody).count() as u64)
+        self.each_hurt(|all| all.values().filter(|s| s.owner != Owner::Nobody).count() as u64) + self.checks.lost.lock().unwrap().len() as u64
+    }
+    /// Whoever knows the cards has looked for all blobs that they name: these are not here. How many of them were not known to be lost.
+    pub fn are_lost(&self, all: Vec<(Id, (String, String))>) -> usize {
+        let mut lost = self.checks.lost.lock().unwrap();
+        let new = all.iter().filter(|x| !lost.contains_key(&x.0)).count();
+        *lost = all.into_iter().enumerate().map(|(i, (id, name))| (id, Some(name).filter(|_| i < NAMED))).collect();
+        new
+    }
+    /// The files that lack their content, as bucket and key.
+    pub fn lost(&self) -> Vec<(String, String)> {
+        self.checks.lost.lock().unwrap().values().flatten().cloned().collect()
+    }
+    /// Nobody needs these any more.
+    pub(super) fn not_lost(&self, ids: &[Id]) {
+        let mut lost = self.checks.lost.lock().unwrap();
+        if !lost.is_empty() {
+            ids.iter().for_each(|i| _ = lost.remove(i));
+        }
     }
     fn each_hurt<T>(&self, f: impl FnOnce(&HashMap<Id, Seen>) -> T) -> T {
         let mut hurt = self.checks.hurt.lock().unwrap();

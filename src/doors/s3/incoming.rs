@@ -7,6 +7,10 @@ use super::sums::{Kind, Sums};
 use crate::doors::web_server::{Body, Method, Request, Visit};
 use std::io::{self, ErrorKind, Read};
 
+const DECODED: &str = "x-amz-decoded-content-length";
+fn too_short() -> No {
+    no("400 Bad Request", "IncompleteBody", "The body is not as long as its headers say.")
+}
 /// The body as it comes. A sender who hangs up has sent too little: that is no fault of the server.
 pub struct Sent<'a>(pub Body<'a>);
 impl Read for Sent<'_> {
@@ -31,7 +35,14 @@ pub struct Incoming<'a> {
 }
 impl<'a> Incoming<'a> {
     pub fn new(v: &'a mut Visit, r: &Request, signed: &Signed) -> Result<Incoming<'a>, No> {
-        let mut len = Self::len(r);
+        let len = Self::len(r, signed);
+        // (a plain body has the length that it was sent with)
+        if !r.chunked && len != Some(r.len as u64) && matches!(signed.payload, Payload::Unsigned | Payload::Sum(_)) {
+            return Err(too_short());
+        }
+        if r.header(DECODED).is_some_and(|n| n.parse::<u64>().is_err()) {
+            return Err(invalid("The header x-amz-decoded-content-length has to be a number."));
+        }
         let mut sums = Sums::default();
         let mut expect = |k: Kind, value: Vec<u8>| {
             sums.begin(k);
@@ -48,11 +59,11 @@ impl<'a> Incoming<'a> {
         match &signed.payload {
             Payload::Unsigned => {}
             // (only its end tells how long the file is)
-            Payload::Form(f) => (form, len) = (Some(f.clone()), None),
+            Payload::Form(f) => form = Some(f.clone()),
             Payload::Sum(s) => sums.signed(s),
             Payload::Pieces { signed: s, trailer } => {
-                let len =
-                    r.header("x-amz-decoded-content-length").and(len).ok_or_else(|| no("411 Length Required", "MissingContentLength", "The header x-amz-decoded-content-length has to say how long the content is."))?;
+                let len: u64 =
+                    r.header(DECODED).and(len).ok_or_else(|| no("411 Length Required", "MissingContentLength", "The header x-amz-decoded-content-length has to say how long the content is."))?;
                 pieces = Some(Pieces::new(s.then(|| Chain::new(signed.made, &signed.time, &signed.scope, &signed.first)), *trailer, len));
                 let names = r.headers.iter().filter(|h| *trailer && h.0 == "x-amz-trailer").flat_map(|h| h.1.split(','));
                 for h in names.map(|h| h.trim().to_ascii_lowercase()) {
@@ -65,11 +76,15 @@ impl<'a> Incoming<'a> {
         Ok(Incoming { body: Sent(v.body_of(r)), pieces, form, sums, promised, len, seen: 0, wrong: None })
     }
     /// How long the content is, if the sender has said so.
-    pub fn len(r: &Request) -> Option<u64> {
-        // (the length of the whole body is larger when it comes in pieces)
-        match r.header("x-amz-decoded-content-length") {
-            Some(n) => n.parse().ok(),
-            None => (!r.chunked).then_some(r.len as u64),
+    pub fn len(r: &Request, signed: &Signed) -> Option<u64> {
+        let said = r.header(DECODED).map(|n| n.parse().ok());
+        match &signed.payload {
+            // (only its end tells how long the file is)
+            Payload::Form(_) => None,
+            // (the length of the whole body is larger when it comes in pieces)
+            Payload::Pieces { .. } => said.flatten(),
+            _ if r.chunked => said.flatten(),
+            _ => said.unwrap_or(Some(r.len as u64)),
         }
     }
     /// Is the content what the sender says? Gives the checksums that were compared, for the card.
@@ -78,7 +93,7 @@ impl<'a> Incoming<'a> {
             return Err(no);
         }
         if !self.body.0.is_over() || self.len.is_some_and(|n| n != self.seen) {
-            return Err(no("400 Bad Request", "IncompleteBody", "The body is not as long as its headers say."));
+            return Err(too_short());
         }
         let malformed = |why: &str| no("400 Bad Request", "MalformedTrailerError", why);
         for (h, v) in self.pieces.map_or(vec![], |p| p.trailers) {

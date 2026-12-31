@@ -3,12 +3,14 @@ use super::conditions::{self, Conditions, Verdict};
 use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket};
 use super::objects::{self, MOST};
+use super::sums::{Kind, Sums};
 use super::{Call, dates, lifecycle, tags, unescape, versions, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::room::What;
 use crate::doors::files::{Card, Keep};
 use crate::doors::web_server::Answer;
+use std::io::Read;
 
 /// The bucket, the key and the version in x-amz-copy-source.
 fn names(c: &Call) -> Result<(String, String, Option<String>), No> {
@@ -20,6 +22,10 @@ fn names(c: &Call) -> Result<(String, String, Option<String>), No> {
     let path = String::from_utf8(unescape(path)).map_err(|_| wrong())?;
     let (bucket, key) = path.strip_prefix('/').unwrap_or(&path).split_once('/').ok_or_else(wrong)?;
     if bucket.is_empty() || key.is_empty() || path.contains('\0') { Err(wrong()) } else { Ok((bucket.into(), key.into(), version.filter(|v| !v.is_empty()))) }
+}
+/// The bucket that a copy comes from, if the request is one.
+pub fn from(c: &Call) -> Option<String> {
+    names(c).ok().map(|n| n.0)
 }
 /// The file that x-amz-copy-source names, if the key may read it and it is as the headers x-amz-copy-source-if-... want it.
 pub fn source(c: &mut Call) -> Result<Card, No> {
@@ -52,6 +58,28 @@ fn is_itself(c: &mut Call, old: &Card, new: &Card, anew: bool) -> Result<bool, N
     }
     Ok(keep == Keep::Never || keep == Keep::Paused && old.version.is_empty() && c.files.card(&old.bucket, &old.key)?.as_ref() == Some(old))
 }
+/// The checksum that the copy is to get beside those of the old file, if that has to be reckoned: the one that the request asks for. Without a
+/// word, a file that came in parts has one of its parts only, and its copy, which is in one part, gets one of the same kind for the whole.
+fn new_sum(c: &Call, old: &Card) -> Result<Option<Kind>, No> {
+    let whole = |s: &&(String, String)| !s.1.contains('-');
+    let name = match c.r.header("x-amz-checksum-algorithm") {
+        Some(n) => n.to_ascii_lowercase(),
+        None => match old.sums.iter().find(|s| !whole(s)) {
+            Some(s) => s.0.clone(),
+            None => return Ok(None),
+        },
+    };
+    let kind = Kind::named(&name).ok_or_else(|| no("400 Bad Request", "InvalidRequest", "This server doesn't know the checksum that x-amz-checksum-algorithm names."))?;
+    Ok(Some(kind).filter(|_| !old.sums.iter().filter(whole).any(|s| s.0 == name)))
+}
+/// The checksums of a copy: the new one alone, or those of the old file that are of the whole of it, or the one of them that was asked for.
+fn sums_of(c: &Call, old: &Card, new: Option<Sums>) -> Vec<(String, String)> {
+    if let Some(s) = new {
+        return s.done();
+    }
+    let asked = c.r.header("x-amz-checksum-algorithm");
+    old.sums.iter().filter(|s| !s.1.contains('-') && asked.is_none_or(|a| a.eq_ignore_ascii_case(&s.0))).cloned().collect()
+}
 /// PUT with x-amz-copy-source
 pub fn copy(c: &mut Call) -> Result<Answer, No> {
     c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
@@ -61,8 +89,13 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
         Some(_) => return Err(invalid("x-amz-metadata-directive is COPY or REPLACE.")),
     };
     let tags_anew = tags::anew(c)?;
+    let mut last = None;
     for _ in 0..5 {
         let old = source(c)?;
+        // (nobody has replaced it, and still it can't be read)
+        if last.replace(old.clone()).is_some_and(|l| l == old) {
+            return Err(not_there());
+        }
         let mut new = objects::card_of(c)?;
         if !anew {
             (new.kind, new.headers, new.meta) = (old.kind.clone(), old.headers.clone(), old.meta.clone());
@@ -85,19 +118,24 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
     }
     Err(no("409 Conflict", "OperationAborted", "The file was replaced again and again while it was copied. Try again."))
 }
+/// The card of the file to copy is there, and its content is not.
+pub fn not_there() -> No {
+    no("500 Internal Server Error", "InternalError", "The content of the file to copy is not here.")
+}
 /// Copies the content too. False: the file was replaced meanwhile.
 fn with_content(c: &mut Call, old: &Card, new: &mut Card) -> Result<bool, No> {
     if old.size > MOST {
         return Err(no("400 Bad Request", "InvalidRequest", "A file of more than 5 GB is copied in parts."));
     }
-    c.files.has_room(&new.bucket, What::File(&new.key), old.size)?;
-    let (pieces, md5) = match c.files.copy_content(old, 0, old.size) {
+    let room = c.files.coming(&new.bucket, What::File(&new.key), old.size)?;
+    let mut sum = new_sum(c, old)?.map(Sums::of_own);
+    let (pieces, md5) = match c.files.copy_content(old, 0, old.size, |b| sum.iter_mut().for_each(|s| s.add(b))) {
         Err(e) if e.code == NO_MATCHING_DOCUMENT => return Ok(false),
         r => r?,
     };
     (new.pieces, new.size, new.etag) = (pieces, old.size, hex(&md5));
-    // (one of the parts' checksums says nothing of a file in one part)
-    new.sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
+    new.sums = sums_of(c, old, sum);
+    drop(room);
     objects::replace_or_drop(c, new)?;
     Ok(true)
 }
@@ -110,13 +148,27 @@ fn changes(c: &Call, anew: bool) -> Result<(), No> {
 }
 /// Gives a file new headers. Its content stays where it is. False: the file was replaced meanwhile.
 fn onto_itself(c: &mut Call, old: &Card, new: &mut Card, anew: bool) -> Result<bool, No> {
-    changes(c, anew)?;
+    let sum = if c.r.header("x-amz-checksum-algorithm").is_some() { new_sum(c, old)? } else { None };
+    changes(c, anew || sum.is_some())?;
     match conditions::Before::of(c.r)? {
         conditions::Before::Nothing => return Err(conditions::other()),
         conditions::Before::One(_) if Conditions::of(c.r, "if-").look(old) == Verdict::Other => return Err(conditions::other()),
         _ => {}
     }
-    (new.pieces, new.size, new.etag, new.sums) = (old.pieces.clone(), old.size, old.etag.clone(), old.sums.clone());
+    (new.pieces, new.size, new.etag, new.sums, new.part_sums) = (old.pieces.clone(), old.size, old.etag.clone(), old.sums.clone(), old.part_sums.clone());
+    if let Some(kind) = sum {
+        let mut sum = Sums::of_own(kind);
+        let Some(mut content) = c.files.read(old, 0, old.size) else { return Ok(false) };
+        let mut b = vec![0; (old.size as usize).clamp(1, 1 << 20)];
+        loop {
+            match content.read(&mut b)? {
+                0 => break,
+                n => sum.add(&b[..n]),
+            }
+        }
+        // (those of the parts would be of another kind)
+        (new.sums, new.part_sums) = (sum.done(), vec![]);
+    }
     // the content is only still there if it is the same card, and nobody has changed its tags meanwhile
     Ok(c.files.put_if(new, &old.same())?)
 }

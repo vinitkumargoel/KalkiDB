@@ -39,12 +39,14 @@ pub use links::link;
 pub use sign::escape;
 pub use sums::crc32;
 
+use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
 use crate::doors::proxies::Proxies;
-use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit};
+use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::replication::files;
+use crate::types::bson::random_bytes;
 use host::Place;
 use keys::Level;
 pub use keys::command;
@@ -148,6 +150,8 @@ fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
         Get if c.bucket.is_empty() => read(buckets::all),
         Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
+        // (what these say is for whoever sets them: for whom the bucket is open, what goes when, and whose pages may use it)
+        Get | Head if !of_key && matches!(c.about, "policy" | "policyStatus" | "publicAccessBlock" | "website" | "cors" | "lifecycle" | "tagging") => (buckets::settings, Level::Manage, None),
         Get | Head if !c.about.is_empty() => read(buckets::settings),
         _ if !c.about.is_empty() && of_key => write(buckets::settings, asked::SETTING),
         _ if !c.about.is_empty() => manage(buckets::settings, asked::SETTING),
@@ -161,6 +165,8 @@ fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
         Post if of_key && has("uploads") => write(uploads::begin, asked::BEGIN),
         Post if of_key && has("uploadId") => write(uploads::finish, asked::FINISH),
         Delete if of_key && has("uploadId") => write(uploads::abort, asked::ABORT),
+        // (what is deleted by its version is gone for good, also from a bucket that keeps them: a key that only stores files can't do that)
+        Delete if of_key && versions::wanted(c.q.get("versionId")).is_some() => manage(objects::remove, asked::REMOVE),
         Delete if of_key => write(objects::remove, asked::REMOVE),
         Get if has("uploads") => read(uploads::list),
         Get => read(list::files),
@@ -187,6 +193,8 @@ impl Service for Door {
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         let (mut trace, used) = (Trace::begin(v.peer().client), v.used());
+        // (programs write it to their logs)
+        let id = hex(&random_bytes::<8>()).to_ascii_uppercase();
         let place = Place::of(r, &self.domains);
         let bucket = place.as_ref().filter(|p| !p.bucket.contains('\0')).map_or(String::new(), |p| p.bucket.clone());
         let done = place.ok_or_else(|| invalid("This name is not UTF-8.")).and_then(|p| self.enter(v, r, p, &mut trace));
@@ -196,8 +204,9 @@ impl Service for Door {
                 v.stay(!r.closes);
             }
             trace.refused(no.code);
-            no.answer(&r.path)
+            no.answer(&r.path, &id)
         });
+        a.more.push_str(&format!("x-amz-request-id: {id}\r\n"));
         a.more.push_str(&cors::headers(v.server(), r, &bucket));
         trace.answered(a.code, v.used().saturating_sub(used));
         v.when_sent(move |bytes, how| trace.sent(bytes, how));
@@ -211,6 +220,10 @@ fn names_fit(bucket: &str, key: &str) -> Result<(), No> {
     if key.contains('\0') || bucket.contains('\0') {
         return Err(invalid("A name can't have a NUL byte."));
     }
+    // (however it was written)
+    if bucket.contains('/') {
+        return Err(no("400 Bad Request", "InvalidBucketName", "The name of a bucket can't have a slash."));
+    }
     Ok(())
 }
 impl Door {
@@ -222,6 +235,11 @@ impl Door {
         trace.about(r, &q, &bucket, &key, about);
         if r.method == Method::Options {
             return cors::asked(&mut cors::Unsigned { files: Files::new(&srv), bucket, r });
+        }
+        // (a key may have been deleted, or a file closed or replaced, and this member doesn't know of it)
+        if files::too_old(&srv) {
+            let who = "This member of the replica set has not had the newest files and keys for a while. Ask another one.";
+            return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
         let from = v.peer().clone();
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
@@ -242,7 +260,10 @@ impl Door {
         };
         trace.key(&signed.key);
         signed.key.enter(&srv, &peer)?;
-        if !v.known()? {
+        // (a form is signed by a key and sent by anyone, as a link is)
+        let id = signed.key.id.clone();
+        let who = if r.header("authorization").is_some() { Who::Key(id) } else { Who::Link(id, peer.client) };
+        if !v.known_as(who)? {
             return Err(busy());
         }
         let own = asked::unfolded(r, &q)?;
@@ -254,13 +275,21 @@ impl Door {
             return Err(denied("This key may not do that in this bucket."));
         }
         // (before its body is read, which would be in vain)
-        if level != Level::Read
+        if asks.is_some()
             && let Some(host) = files::elsewhere(&srv)
         {
             let who = if host.is_empty() { "No member of the replica set is primary now.".into() } else { format!("This member of the replica set only reads. The primary is {host}.") };
             return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
         asked::check(&c, asks.as_ref())?;
+        if asks.is_some() {
+            // Its body can take hours, and the key can be stopped meanwhile. A copy has to be allowed to read all the while, too.
+            // (which files a list deletes for good is known only when it has come)
+            let list = c.r.method == Method::Post && c.key.is_empty() && c.signed.key.may(Some(&c.bucket), Level::Manage);
+            let mut needs = vec![(c.bucket.clone(), if list { Level::Manage } else { level })];
+            needs.extend(copy::from(&c).map(|b| (b, Level::Read)));
+            c.files.only_while(c.signed.key.still(&srv, &peer, needs));
+        }
         work(&mut c)
     }
 }

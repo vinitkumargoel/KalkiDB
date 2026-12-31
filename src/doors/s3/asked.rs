@@ -81,7 +81,8 @@ const SIGNATURE: [&str; 8] = ["x-amz-algorithm", "x-amz-credential", "x-amz-date
 
 /// Headers (behind `x-amz-`) that any request can have. They say how it is sent, or nothing that could be otherwise here: there is one owner of
 /// all buckets, and nobody pays.
-const ALWAYS: [&str; 14] = [
+const ALWAYS: [&str; 15] = [
+    "api-version",
     "cf-id",
     "content-sha256",
     "date",

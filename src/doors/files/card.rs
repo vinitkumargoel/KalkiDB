@@ -29,6 +29,8 @@ pub struct Card {
     pub meta: Vec<(String, String)>,
     /// s: a checksum that the sender has given and we have checked, as ("crc32", base64).
     pub sums: Vec<(String, String)>,
+    /// cs: that of each of its pieces, one after the other as plain bytes, if it came in parts that had one of the same kind.
+    pub part_sums: Vec<u8>,
     /// g: its tags, by their names.
     pub tags: Vec<(String, String)>,
     /// v: which version of the file this is. Empty, and then not in the document: the one that S3 calls "null".
@@ -54,6 +56,12 @@ impl Card {
     /// How many parts it was uploaded in. None: it came in one.
     pub fn parts(&self) -> Option<usize> {
         self.etag.contains('-').then_some(self.pieces.len())
+    }
+    /// The checksum of one of its parts, counted from 0, by its name and its bytes.
+    pub fn part_sum(&self, i: usize) -> Option<(&str, &[u8])> {
+        let (name, _) = self.sums.first()?;
+        let len = self.part_sums.len().checked_div(self.pieces.len()).filter(|n| *n > 0)?;
+        self.part_sums.chunks_exact(len).nth(i).map(|s| (&name[..], s))
     }
     /// The fields by which a write finds this card and no later one of the same key: not if the file was replaced, nor if anything that
     /// is known of it was changed.
@@ -89,6 +97,9 @@ impl Card {
             pairs(o, "h", &self.headers);
             pairs(o, "m", &self.meta);
             pairs(o, "s", &self.sums);
+            if !self.part_sums.is_empty() {
+                o.raw(BIN, b"cs", &binary(0, &self.part_sums));
+            }
             pairs(o, "g", &self.tags);
             if !self.version.is_empty() {
                 o.str("v", &self.version);
@@ -131,6 +142,7 @@ impl Card {
             headers: pairs(b"h"),
             meta: pairs(b"m"),
             sums: pairs(b"s"),
+            part_sums: get(d, b"cs").filter(|e| e.t == BIN).map_or(vec![], |e| e.v[5..].to_vec()),
             tags: pairs(b"g"),
             version: text("v").unwrap_or_default(),
             order: opt_int(d, "o", 0),
@@ -160,6 +172,7 @@ mod tests {
             headers: pair("cache-control", "no-store"),
             meta: pair("$a.b", ""),
             sums: vec![],
+            part_sums: vec![1, 2, 3, 4],
             tags: pair("a", "b"),
             version: "7".into(),
             order: 1 << 40,

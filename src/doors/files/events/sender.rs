@@ -102,7 +102,7 @@ pub(super) fn begin(srv: &Arc<Server>, to: String, term: i64, l: &mut Lane) {
     let run = move || {
         // (whatever happens, the lane is free again)
         let mut left = Left { to: to.clone(), sending: Some(sending), next: Next::Later(Duration::from_secs(5)) };
-        let sender = Sender { files: Files::new(&srv), srv, to, term };
+        let sender = Sender { files: Files::lasting(&srv), srv, to, term };
         left.next = sender.run(left.sending.as_mut().unwrap());
     };
     if std::thread::Builder::new().name("file sender".into()).stack_size(4 << 20).spawn(run).is_err() {

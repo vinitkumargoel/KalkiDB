@@ -55,6 +55,7 @@ pub const COMMANDS: &[Command] = &[
     row("replSetUpdatePosition", progress::update_position, Need::Cluster("internal")).with(QUIET),
     row("_pullRecords", serve::pull, Need::Cluster("internal")).with(QUIET),
     row("_filesTake", files::take, Need::Cluster("internal")).pooled().with(QUIET),
+    row("_filesDrop", files::told, Need::Cluster("internal")).with(QUIET),
     row("_filesRead", files::give, Need::Cluster("internal")).pooled().with(QUIET),
     row("_commonRecord", serve::common, Need::Cluster("internal")).pooled(),
     row("_copyData", serve::copy, Need::Cluster("internal")).pooled().with(QUIET),

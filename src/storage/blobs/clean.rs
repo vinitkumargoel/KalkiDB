@@ -17,6 +17,7 @@ use crate::storage::gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
 
 /// What keep() has done.
@@ -134,7 +135,7 @@ impl Known {
     }
     fn dead(&mut self, vol: u64) -> bool {
         let u = self.uses().get(&vol).copied().unwrap_or_default();
-        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt);
+        let dead = u.live == 0 && u.open == 0 && self.volumes.get(&vol).is_none_or(|v| !v.doubt && !v.unsure.load(Acquire));
         debug_assert!(!dead || !self.blobs.values().any(|b| b.spots.iter().any(|s| s.vol == vol)), "a volume counts as dead, but a blob lies in it");
         dead
     }
@@ -189,6 +190,7 @@ impl Blobs {
     }
     /// Forgets blobs. Who reads one of them now may go on.
     pub fn remove(&self, ids: &[Id]) {
+        self.not_lost(ids);
         self.forget(ids, |_, _| true);
     }
     /// Forgets those of these blobs that `f` allows, and deletes volumes in which nothing is left. How many blobs went.
@@ -218,6 +220,10 @@ impl Blobs {
             }
         }
         n
+    }
+    /// Whoever knows the cards says that every blob that one of them names is here. So what can't be made out in the volumes was nobody's.
+    pub fn all_there(&self) {
+        self.known(|k| k.volumes.values().for_each(|v| v.unsure.store(false, Release)));
     }
     /// Forgets all blobs begun before `second` (since 1970), and done before it, that nobody needs. Those being written stay.
     pub fn keep(&self, needed: &dyn Fn(&Id) -> bool, second: u32) -> Kept {
@@ -294,7 +300,7 @@ impl Blobs {
     /// with.) On a full disk even a little is worth the work.
     fn easiest(&self, tight: bool) -> Option<Arc<Volume>> {
         let room = self.room_to_clean();
-        let worth = |v: &Volume, u: Use| !v.doubt && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
+        let worth = |v: &Volume, u: Use| !v.doubt && !v.unsure.load(Acquire) && u.open == 0 && u.live > 0 && u.live <= room && u.dead(v) > if tight { u.live / 8 } else { u.live };
         self.known(|k| {
             let tail = k.tail();
             let all: Vec<_> = k.volumes.values().filter(|v| Some(v.id) != tail && !k.needs.stuck.contains(&v.id)).cloned().collect();
@@ -318,7 +324,7 @@ impl Blobs {
         loop {
             let (next, tail) = self.known(|k| {
                 let tail = k.tail();
-                let all: Vec<_> = k.volumes.values().filter(|v| !v.doubt && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
+                let all: Vec<_> = k.volumes.values().filter(|v| !v.doubt && !v.unsure.load(Acquire) && (quiet || Some(v.id) != tail) && !k.needs.stuck.contains(&v.id) && !k.needs.dense.contains(&v.id)).cloned().collect();
                 let fits = |v: &Arc<Volume>| k.uses().get(&v.id).is_some_and(|u| u.open == 0 && u.live > 0 && u.live <= room);
                 (all.into_iter().filter(fits).min_by_key(|v| v.id), tail)
             });

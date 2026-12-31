@@ -12,9 +12,9 @@ use crate::storage::people::User;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use aws_lc_rs::{constant_time, digest};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 /// Keys that are being changed. Each change reads the key and writes all of it, so two at once could undo each other: a key that was
@@ -40,6 +40,9 @@ impl Drop for Changing {
         CHANGED.notify_all();
     }
 }
+/// Where in the list of users those of keys were, by their names.
+static FOUND_AT: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+const MOST_FOUND: usize = 100_000;
 /// What keys are for. There is one of these for agents, one for programs and one for files.
 pub struct Kind {
     /// The names of their users and roles begin with this.
@@ -82,8 +85,21 @@ impl Kind {
     }
     /// The user with this id.
     pub fn user<'c>(&self, cat: &'c Catalog, id: &str) -> Res<&'c User> {
-        let u = cat.users.iter().find(|u| self.id(u) == Some(id) && self.settings(u).is_some());
-        u.map_or_else(|| err(USER_NOT_FOUND, self.gone), Ok)
+        let is = |u: &User| self.id(u) == Some(id) && self.settings(u).is_some();
+        // Each request asks this, and there can be thousands of users. So it is noted where the last look has found this one, and looked there
+        // first: a note that is wrong costs a walk through all of them, and nothing else.
+        let name = format!("{}{id}", self.user);
+        let at = lock(&FOUND_AT).get(&name).copied();
+        if let Some(u) = at.and_then(|i| cat.users.get(i)).filter(|u| is(u)) {
+            return Ok(u);
+        }
+        let Some(i) = cat.users.iter().position(is) else { return err(USER_NOT_FOUND, self.gone) };
+        let mut all = lock(&FOUND_AT);
+        if all.len() >= MOST_FOUND {
+            all.clear();
+        }
+        all.insert(name, i);
+        Ok(&cat.users[i])
     }
     fn id<'u>(&self, u: &'u User) -> Option<&'u str> {
         u.name.strip_prefix(self.user).filter(|_| u.db == "$external")
@@ -174,7 +190,7 @@ impl Key {
         match () {
             _ if self.stopped => Some(Barred::Stopped),
             _ if self.expired() => Some(Barred::Expired),
-            _ if !cat.users.iter().any(|u| u.id == self.user && auth::admits(cat, u, client, server)) => Some(Barred::Address),
+            _ if !self.kind.user(cat, &self.id).is_ok_and(|u| u.id == self.user && auth::admits(cat, u, client, server)) => Some(Barred::Address),
             _ => None,
         }
     }
@@ -204,7 +220,7 @@ impl Key {
             }
             o.str("$db", "$external");
         });
-        let r = ask(srv, sess, &user);
+        let r = ask_for_key(srv, sess, &user);
         if r.is_err() && new {
             let _ = self.drop_role(srv, sess);
         }
@@ -226,6 +242,13 @@ impl Key {
         ask(srv, sess, &body)?;
         self.drop_role(srv, sess)
     }
+}
+/// Has the settings of a key written into its user, which no other command may do. It runs with the rights of `sess`.
+pub fn ask_for_key(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
+    sess.makes_keys = true;
+    let r = ask(srv, sess, body);
+    sess.makes_keys = false;
+    r
 }
 fn sum(key: &str) -> Vec<u8> {
     digest::digest(&digest::SHA256, key.as_bytes()).as_ref().to_vec()

@@ -13,8 +13,10 @@
 //! At the end of a full volume stands a list of its records (footer.rs).
 //! A program refuses a format it does not know before it changes anything. Format 1 has no compressed pieces, so that versions which don't
 //! know them can open it: format 2 is only begun for them.
+use super::walk::Found;
 use super::{Id, Spot, packing, shared};
 use crate::base::clock::now_ms;
+use crate::base::report::say;
 use crate::base::sys::{self, FileExt, private};
 use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
 use std::collections::HashMap;
@@ -22,7 +24,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 /// The most bytes that a volume has. Small in crash tests.
 pub const SIZE: u64 = if cfg!(feature = "tiny-segments") { 4 << 20 } else { 256 << 20 };
@@ -54,6 +56,12 @@ pub(super) struct Volume {
     pub(super) unread: AtomicU64,
     /// That happened when it was opened. It may hold more than is known, so nothing is written to it, and it is not deleted.
     pub(super) doubt: bool,
+    /// There are places in it where nothing can be made out, or pieces of blobs that are not whole here. A crash leaves such things, but so does
+    /// damage, and then a file may need them. Until somebody who knows the cards has said that no file lacks anything (`all_there`), it is
+    /// not deleted, not written anew and gets no list.
+    pub(super) unsure: AtomicBool,
+    /// Its first bytes are damaged. What they said is known all the same.
+    pub(super) headless: AtomicBool,
     /// The dictionaries in it, by their hash: where both records of each begin. (0: there is no second one.)
     pub(super) shared: Mutex<HashMap<u64, (u32, u32)>>,
     /// A flush has failed. The lock is held during each.
@@ -148,7 +156,7 @@ pub(super) fn front(id: u64, format: u8) -> [u8; HEADER as usize] {
 }
 impl Volume {
     pub(super) fn of(id: u64, born: u64, format: u8, path: PathBuf, file: File) -> Volume {
-        Volume { id, born, format, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, shared: Mutex::default(), failed: Mutex::new(false) }
+        Volume { id, born, format, path, file, end: AtomicU64::new(HEADER), synced: AtomicU64::new(HEADER), list: AtomicU64::new(0), torn: vec![], unread: AtomicU64::new(0), doubt: false, unsure: AtomicBool::new(false), headless: AtomicBool::new(false), shared: Mutex::default(), failed: Mutex::new(false) }
     }
     /// Puts it on disk. Not after this has failed once: the system tells of what it could not write a single time, so another flush would
     /// say that all is well.
@@ -175,24 +183,77 @@ impl Volume {
         sys::sync_dir(dir)?;
         Ok(Volume::of(id, id, format, path, file))
     }
-    /// Opens one that is there. None: a crash left it before it had a header.
+    /// Opens one that is there. None: a crash left it before it had a header, or nothing in it can be read. Such a file stays where it is.
+    /// (One bad place must not keep the server, with the database and all other files, from starting.)
     pub(super) fn open(path: &Path) -> io::Result<Option<Volume>> {
         let file = File::options().read(true).write(true).open(path)?;
         let len = file.metadata()?.len();
         let mut h = [0; HEADER as usize];
-        if len < HEADER {
+        // (the header is on disk before the first record comes, so one with records had one)
+        if len < HEADER || len == HEADER && file.read_exact_at(&mut h, 0).is_ok() && h.iter().all(|&b| b == 0) {
             return Ok(None);
         }
-        file.read_exact_at(&mut h, 0)?;
-        if h.iter().all(|&b| b == 0) {
-            return Ok(None);
+        // (what the disk can't read is as good as zeros)
+        if file.read_exact_at(&mut h, 0).is_err() {
+            h.fill(0);
         }
-        let wrong = |m: &str| Err(io::Error::other(format!("{}: {m}", path.display())));
         readable(path, &h)?;
-        if h[..8] != *MAGIC || hash_bytes(2, &h[..56]) != rd64(&h[56..]) || Some(rd64(&h[16..])) != id_of(path) {
-            return wrong("this is no volume of files, or its beginning is damaged");
+        let id = id_of(path).unwrap_or(0);
+        let mut v = Volume::of(id, born_of(&h), h[8], path.into(), file);
+        if h[..8] == *MAGIC && hash_bytes(2, &h[..56]) == rd64(&h[56..]) && rd64(&h[16..]) == id {
+            return Ok(Some(v));
         }
-        Ok(Some(Volume::of(rd64(&h[16..]), born_of(&h), h[8], path.into(), file)))
+        if !v.find_born(&h, len) {
+            say('E', "STORAGE", &format!("{}: this is no volume of files, or all of it is damaged. It is left as it is. Files that were in it can't be read: take them from a backup", path.display()));
+            return Ok(None);
+        }
+        say('W', "STORAGE", &format!("{}: its beginning is damaged, but what is in it can be read", path.display()));
+        v.headless.store(true, Relaxed);
+        Ok(Some(v))
+    }
+    /// Finds out with which id it was begun, whatever its header is like: the checksums of the records tell. And whether it has compressed
+    /// pieces. False: there is no record that fits.
+    pub(super) fn find_born(&mut self, header: &[u8], len: u64) -> bool {
+        let mut all = vec![born_of(header), rd64(&header[16..]), self.id];
+        all.dedup();
+        let found = all.into_iter().any(|born| {
+            self.born = born;
+            self.has_records(len)
+        });
+        let mut packed = false;
+        self.walk(HEADER, len, false, &mut |f| {
+            packed |= matches!(f, Found::Good(_, h) if h.raw > 0);
+            !packed
+        });
+        self.format = if packed { FORMAT } else { PLAIN };
+        found
+    }
+    /// Is there a head in it whose checksum is right?
+    fn has_records(&self, len: u64) -> bool {
+        let mut any = false;
+        self.walk(HEADER, len, false, &mut |f| {
+            any = !matches!(f, Found::Hole(..));
+            !any
+        });
+        any
+    }
+    /// The last record of a file that ends at `to`, if that is before the record does. It is behind `from`.
+    pub(super) fn cut_short(&self, from: u64, to: u64) -> Option<(u64, Head)> {
+        let first = from.max(to.saturating_sub(record_size(PIECE_MOST)).next_multiple_of(8));
+        // (all others that are whole have been found, so any head there is one of a longer record)
+        (first..to).step_by(8).find_map(|off| Some((off, self.head(off).ok()??)))
+    }
+    /// Is there anything but zeros between these places? (Yes, if the disk can't read it.)
+    pub(super) fn has_bytes(&self, mut from: u64, to: u64) -> bool {
+        let mut b = vec![0; 64 << 10];
+        while from < to {
+            let n = (to - from).min(b.len() as u64) as usize;
+            if self.file.read_exact_at(&mut b[..n], from).is_err() || b[..n].iter().any(|&x| x != 0) {
+                return true;
+            }
+            from += n as u64;
+        }
+        false
     }
     /// Nothing will be added to it any more.
     pub(super) fn full(&self) -> bool {

@@ -46,8 +46,11 @@ pub fn of_bucket(c: &mut Call) -> Result<Answer, No> {
 /// The header that says when a file goes, if a rule of its bucket says so.
 pub fn expiration(files: &mut Files, card: &Card) -> String {
     // (an answer without it is no worse than one that could not be given)
-    let Ok(Some(bucket)) = files.bucket(&card.bucket) else { return String::new() };
-    let all = rules::of(&bucket).unwrap_or_default();
+    files.bucket(&card.bucket).ok().flatten().map_or(String::new(), |b| expires(&b, card))
+}
+/// The same with the document of the bucket.
+pub fn expires(bucket: &[u8], card: &Card) -> String {
+    let all = rules::of(bucket).unwrap_or_default();
     rules::end_of(&all, card).map_or(String::new(), |(at, id)| format!("x-amz-expiration: expiry-date=\"{}\", rule-id=\"{}\"\r\n", dates::http(at), escape(id.as_bytes(), true)))
 }
 fn refused(why: impl Into<String>) -> No {
@@ -111,9 +114,12 @@ fn write(r: &Rule) -> String {
 
 // ---- reading ----
 
+/// An element has at most so many others in it.
+const MOST_INSIDE: usize = 20;
+
 /// The elements in this one, by their names without prefixes, and what is in each. An error: there is something else, too.
 fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
-    let (mut all, mut left) = (vec![], xml.trim_start());
+    let (mut all, mut left, mut others) = (vec![], xml.trim_start(), 0);
     while !left.is_empty() {
         if let Some(r) = left.strip_prefix("<!--") {
             left = r.split_once("-->").ok_or_else(malformed)?.1.trim_start();
@@ -123,6 +129,11 @@ fn inside(xml: &str) -> Result<Vec<(&str, &str)>, No> {
         let (open, empty) = tag.strip_suffix('/').map_or((tag, false), |t| (t, true));
         let name = open.split_ascii_whitespace().next().filter(|n| !n.starts_with(['/', '!', '?'])).ok_or_else(malformed)?;
         let short = name.rsplit(':').next().unwrap_or(name);
+        // (rules and tags are counted where they are checked, and of all else no element has nearly so many)
+        others += !matches!(short, "Rule" | "Tag") as usize;
+        if others > MOST_INSIDE {
+            return Err(unknown(short));
+        }
         if empty {
             all.push((short, ""));
             left = rest.trim_start();

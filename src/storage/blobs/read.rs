@@ -2,10 +2,11 @@
 use super::hands::Help;
 use super::spots::Spots;
 use super::volume::Volume;
+use super::volume::PIECE;
 use super::{Blobs, Id};
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Some bytes of a blob, in order.
@@ -18,11 +19,33 @@ pub struct Reader {
     next: usize,
     skip: usize,
     left: u64,
+    /// What was read last is in buf[at..].
     buf: Vec<u8>,
     at: usize,
     /// The piece behind that, which a helper reads already, and when the last one was begun with.
     ahead: Option<(usize, Help<Vec<u8>>)>,
     since: Option<Instant>,
+}
+/// Buffers for pieces, for the next who reads or writes. To get a fresh one from the system and give it back costs more than to read a piece into it.
+static SPARE: Mutex<Vec<Vec<u8>>> = Mutex::new(vec![]);
+const MOST_SPARE: usize = 16;
+/// One of them for a piece of so many bytes, with anything in it. Small ones are not worth it.
+pub(super) fn buffer(len: usize) -> Vec<u8> {
+    if len * 4 > PIECE { SPARE.lock().unwrap().pop().unwrap_or_default() } else { vec![] }
+}
+/// Gives one back.
+pub(super) fn spare(b: Vec<u8>) {
+    if b.capacity() * 4 > PIECE {
+        let mut all = SPARE.lock().unwrap();
+        if all.len() < MOST_SPARE {
+            all.push(b);
+        }
+    }
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        spare(std::mem::take(&mut self.buf));
+    }
 }
 /// Whoever takes a piece in less time gets the next one read ahead. Others would only keep it in memory.
 const QUICK: Duration = Duration::from_millis(100);
@@ -56,6 +79,10 @@ impl Read for Reader {
             let gone = || io::Error::new(io::ErrorKind::InvalidData, "a part of this file is missing");
             let s = self.spots.get(self.next).ok_or_else(gone)?;
             let vol = self.vols.get(&{ s.vol }).ok_or_else(gone)?;
+            if self.buf.capacity() == 0 {
+                (self.buf, self.at) = (buffer(s.stored as usize), 0);
+                self.buf.clear();
+            }
             let piece = match self.ahead.take_if(|a| a.0 == self.next) {
                 Some((_, h)) => h.get().map(|b| {
                     self.buf = b;

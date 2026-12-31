@@ -488,7 +488,9 @@ impl Files {
         Ok(all)
     }
     /// Deletes one version for good, a file or a mark. Was it the newest, then the one before it is there again. None: there is no such version.
-    pub fn remove_version(&mut self, bucket: &str, key: &str, v: &str) -> Res<Option<Card>> {
+    /// `fits`: is it as whoever deletes it wants it? If not, nothing is done, and that is None too. It is asked when nobody else can change the
+    /// file any more.
+    pub fn remove_version(&mut self, bucket: &str, key: &str, v: &str, fits: &dyn Fn(&Card) -> bool) -> Res<Option<Card>> {
         self.made = None;
         let _bucket = self.hold_bucket(bucket)?;
         let _key = hold_keys(bucket, &[key]);
@@ -496,12 +498,15 @@ impl Files {
             let now = self.card(bucket, key)?;
             self.settle(bucket, key, now.as_ref())?;
             if let Some(n) = now.filter(|n| n.version == own(v)) {
+                if !fits(&n) {
+                    return Ok(None);
+                }
                 if self.end_newest(&n)? {
                     return Ok(Some(n));
                 }
                 continue;
             }
-            return self.end_kept(bucket, key, v, EMPTY);
+            return self.end_kept(bucket, key, v, EMPTY, fits, true);
         }
         err(WRITE_CONFLICT, "The file was changed again and again meanwhile. Try again")
     }
@@ -515,7 +520,7 @@ impl Files {
         if now.is_some_and(|n| n.version == own(v)) {
             return Ok(false);
         }
-        Ok(self.end_kept(bucket, key, v, old)?.is_some())
+        Ok(self.end_kept(bucket, key, v, old, &|_| true, false)?.is_some())
     }
     /// Deletes the file that is there now for good. False: it has changed meanwhile.
     fn end_newest(&mut self, now: &Card) -> Res<bool> {
@@ -525,7 +530,7 @@ impl Files {
         if double {
             self.mark(now, ENDING)?;
         }
-        let _told = events::before_end(self, &now.bucket, &now.key, next.as_ref());
+        let _told = events::before_end(self, now, next.as_ref());
         // this decides
         let done = match &next {
             Some(n) => self.replace(n, Some(now))?,
@@ -549,8 +554,9 @@ impl Files {
         }
         Ok(done)
     }
-    /// Deletes an old version for good. The key is settled.
-    fn end_kept(&mut self, bucket: &str, key: &str, v: &str, old: &[u8]) -> Res<Option<Card>> {
+    /// Deletes an old version for good. The key is settled. `tell`: those that are told of deleted files hear of it (not for each that a rule
+    /// deletes, as with S3: the file that is there now stays as it is).
+    fn end_kept(&mut self, bucket: &str, key: &str, v: &str, old: &[u8], good: &dyn Fn(&Card) -> bool, tell: bool) -> Res<Option<Card>> {
         let mut fits = with_id(v);
         fits.pop();
         fits.extend_from_slice(&old[4..]);
@@ -558,6 +564,9 @@ impl Files {
         fits[..4].copy_from_slice(&n.to_le_bytes());
         let Some(d) = self.kept(bucket, key, &fits, 1)?.pop() else { return Ok(None) };
         let c = read(&d)?;
+        if !good(&c) {
+            return Ok(None);
+        }
         // was it the mark that hides the file before it? Then that one comes back, and this decides
         if c.gone
             && self.card(bucket, key)?.is_none()
@@ -573,6 +582,7 @@ impl Files {
             _ = self.discard(&c, None); // (it doesn't count beside a card)
             return Ok(Some(c));
         }
+        let _told = tell.then(|| events::before_end(self, &c, None));
         self.discard(&c, None)?;
         Ok(Some(c))
     }
@@ -604,13 +614,13 @@ impl Files {
     pub fn bring_back(&mut self, bucket: &str, key: &str, v: &str) -> Res<Option<Card>> {
         for _ in 0..5 {
             let Some(old) = self.version(bucket, key, v)?.filter(|c| !c.gone) else { return Ok(None) };
-            let (pieces, md5) = match self.copy_content(&old, 0, old.size) {
+            let (pieces, md5) = match self.copy_content(&old, 0, old.size, |_| {}) {
                 Err(e) if e.code == NO_MATCHING_DOCUMENT => continue, // it has just been deleted
                 r => r?,
             };
             // (one of the parts' checksums says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { at: now_ms(), etag: hex(&md5), sums, pieces, ..old };
+            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, ..old };
             return match self.put(&new) {
                 Ok(()) => Ok(Some(Card { version: self.made.clone().map_or(String::new(), |v| own(&v).into()), ..new })),
                 Err(e) => {
@@ -668,6 +678,12 @@ impl Files {
             if let Some((key, below)) = inside.take() {
                 let now = self.card(bucket, &key)?;
                 let some = self.find_versions(&place_if(bucket, &key, &less_than(below)), true, MANY)?;
+                // (the last one of the page before may have gone since, and the one before it is the file that is there now)
+                if let Some(c) = now.as_ref().filter(|c| c.order < below)
+                    && !o.push(Version { card: c.clone(), latest: true }, w.most)
+                {
+                    return Ok(o);
+                }
                 for c in some.iter().filter(|d| !ends(d)).map(|d| light(d)) {
                     let c = c?;
                     if counts(&c, now.as_ref()) && !o.push(Version { card: c, latest: false }, w.most) {

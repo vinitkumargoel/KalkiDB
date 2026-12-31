@@ -6,6 +6,7 @@
 //! changed and a clock that was set meanwhile delete nothing.
 use super::super::tend::Times;
 use super::super::uploads::From;
+use super::super::which::Which;
 use super::super::{BUCKETS, Card, DB, Files, Keep, OBJECTS};
 use super::{RULES, Rule, after, end_of, of, tags_of};
 use crate::base::clock::now_ms;
@@ -23,7 +24,8 @@ use std::time::{Duration, Instant};
 
 /// So many cards are read at a time.
 const BATCH: usize = 1000;
-/// A step ends after this time, if it is not reading.
+/// A step ends when it has judged and deleted for so long. Reading doesn't count: where that alone takes longer, as with large cards on a slow
+/// server, a step would judge one of a thousand, forget the others and read them again, and never come to an end.
 const STEP: Duration = Duration::from_millis(100);
 /// If the clock and the time that has passed differ by more milliseconds, the clock was set.
 const SET: i64 = 2000;
@@ -113,6 +115,8 @@ fn prefixes(rules: &[Rule], what: What) -> Vec<String> {
 /// A bucket that a run is at.
 struct Job {
     bucket: String,
+    /// (a new one with the same name has other rules, or none)
+    which: Which,
     /// Its rules as they stand in its document, to see whether they are still the same.
     text: Vec<u8>,
     rules: Vec<Rule>,
@@ -132,7 +136,7 @@ impl Job {
         let versions = Keep::of(d) != Keep::Never;
         let walks = [What::Files, What::Versions, What::Uploads].into_iter().filter(|w| versions || *w != What::Versions);
         let left: VecDeque<_> = walks.flat_map(|w| prefixes(&rules, w).into_iter().map(move |p| (w, p))).collect();
-        Ok((!left.is_empty()).then(|| Job { bucket: bucket.into(), text: text_of(d), rules, left, last: None, held: vec![], done: BTreeMap::new() }))
+        Ok((!left.is_empty()).then(|| Job { bucket: bucket.into(), which: Which::of(d), text: text_of(d), rules, left, last: None, held: vec![], done: BTreeMap::new() }))
     }
     fn count(&mut self, rule: &str, what: What) {
         *self.done.entry(rule.into()).or_default().entry(what).or_default() += 1;
@@ -280,6 +284,7 @@ impl Runs {
                 self.job = None;
                 continue;
             };
+            files.mean(&job.bucket, &job.which);
             let good = match what {
                 What::Files => job.files(files, &prefix, &watch),
                 What::Versions => job.versions(files, &prefix, &watch),
@@ -350,6 +355,7 @@ impl Job {
             o.doc("sort", &doc(|o| ["b", "k"].iter().for_each(|k| o.i32(k, 1))));
             o.doc("projection", &doc(|o| ["k", "n", "g", "at"].iter().for_each(|k| o.i32(k, 1))));
         })?;
+        let start = Instant::now();
         for d in &all {
             let key = opt_str(d, "k").unwrap_or("");
             if !key.starts_with(prefix) {
@@ -365,7 +371,7 @@ impl Job {
             }
             self.last = Some((key.into(), String::new()));
             // (many deletes take longer than a step should: the rest is read once more)
-            if watch.0.elapsed() > STEP {
+            if start.elapsed() > STEP {
                 return Ok(true);
             }
         }
@@ -394,6 +400,7 @@ impl Job {
     fn versions(&mut self, files: &mut Files, prefix: &str, watch: &Watch) -> Res<bool> {
         let from = self.last.take();
         let r = files.versions(&self.bucket, prefix, from.as_ref().map(|(k, v)| (&k[..], &v[..])), BATCH)?;
+        let start = Instant::now();
         // (all versions of a key have to be known before one is judged, and there may be more than are read at a time)
         for v in r.all {
             let last = self.held.last().map(|h| h.key.clone()).filter(|k| *k != v.card.key);
@@ -401,7 +408,7 @@ impl Job {
                 if !self.key(files, watch)? {
                     return Ok(false);
                 }
-                if watch.0.elapsed() > STEP {
+                if start.elapsed() > STEP {
                     self.last = Some((last, String::new()));
                     return Ok(true);
                 }
@@ -463,6 +470,7 @@ impl Job {
             None => From::Key(prefix.into()),
         };
         let all = files.uploads(&self.bucket, &from, BATCH)?;
+        let start = Instant::now();
         for u in &all {
             let key = &u.card.key;
             if !key.starts_with(prefix) {
@@ -480,7 +488,7 @@ impl Job {
                 }
             }
             self.last = Some((key.clone(), hex(&u.id)));
-            if watch.0.elapsed() > STEP {
+            if start.elapsed() > STEP {
                 return Ok(true);
             }
         }

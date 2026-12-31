@@ -246,3 +246,45 @@ fn a_damaged_dictionary_has_a_double() {
     super::super::shared::forget();
     assert!(b.usage().damaged == 0 && files.iter().all(|(id, c)| all(&b, id) == *c));
 }
+/// The same where the volume has no list, so that a start finds the damage, and with its first bytes gone.
+#[test]
+fn a_start_finds_damaged_dictionaries() {
+    let d = Dir::new("sharedstart");
+    let b = Blobs::open(&d.0).unwrap();
+    b.compress();
+    let files: Vec<(Id, Vec<u8>)> = letters(60).into_iter().map(|c| (put(&b, &c), c)).collect();
+    tidy(&b);
+    tidy(&b);
+    let (path, at) = b.known(|k| k.volumes.values().find_map(|v| Some((v.path.clone(), *v.shared.lock().unwrap().values().next()?))).unwrap());
+    assert!(b.known(|k| k.volumes.values().all(|v| !v.full())));
+    drop(b);
+    let write = |bytes: &[u8], off: u64| std::fs::File::options().write(true).open(&path).unwrap().write_all_at(bytes, off).unwrap();
+    write(&[0; 64], 0);
+    write(&[0xEE; 50], at.0 as u64 + 300);
+    let b = Blobs::open(&d.0).unwrap();
+    super::super::shared::forget();
+    assert!(files.iter().all(|(id, c)| all(&b, id) == *c));
+    b.mend_headers().unwrap();
+    assert_eq!(formats(&b), [FORMAT]);
+    drop(b);
+    // the head of the other one
+    write(&[0xEE; 5], at.1 as u64 + 9);
+    let b = Blobs::open(&d.0).unwrap();
+    super::super::shared::forget();
+    b.compress();
+    // (nothing is written anew before it is known whether a file needs what is there)
+    tidy(&b);
+    assert!(path.exists() && b.count() == 60);
+    b.check_some(u64::MAX).unwrap();
+    b.check_some(u64::MAX).unwrap();
+    assert_eq!(b.usage().damaged, 60);
+    for (id, c) in &files {
+        assert_eq!(b.mend(id, false, &mut |from, to| Some(c[from as usize..to as usize].to_vec())).unwrap(), Mended::Whole);
+    }
+    b.all_there();
+    tidy(&b);
+    super::super::shared::forget();
+    for b in [&b, &Blobs::open(&d.0).unwrap()] {
+        assert!(b.usage().damaged == 0 && files.iter().all(|(id, c)| all(b, id) == *c));
+    }
+}
