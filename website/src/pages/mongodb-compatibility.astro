@@ -2,23 +2,239 @@
 import Page from "../layouts/Page.astro";
 import Band from "../ui/Band.astro";
 import Closing from "../ui/Closing.astro";
+import Code from "../ui/Code.astro";
+import Head from "../ui/Head.astro";
+import Mark from "../ui/Mark.astro";
 import Opening from "../ui/Opening.astro";
-import OneLine from "../home/OneLine.astro";
-import Compatibility from "../home/Compatibility.astro";
+import Questions from "../compat/Questions.astro";
+import Text from "../compat/Text.astro";
+import { faq } from "../compat/questions";
+import { areas, count, day, differences, features, missing, tested, total } from "../compat/mongodb";
+import "../compat/compat.css";
+
+const questions = [
+  { q: "Do I have to change my code?", a: "Usually only the address. MongoDB's own drivers and Mongoose connect to KalkiDB as they do to MongoDB. Look through what differs before you rely on it.", href: "/guide/connect", link: "Connect your application" },
+  { q: "Which version of MongoDB is it compatible with?", a: `It speaks the protocol of MongoDB 9.0, and is compared with a real MongoDB ${tested}.` },
+  { q: "Does it have transactions and change streams?", a: "Yes. As in MongoDB they need a replica set, and a set of one server is enough.", href: "/guide/transactions", link: "Turn them on" },
+  { q: "Can I add KalkiDB to my MongoDB replica set?", a: "No. A set or a cluster can't mix the two. Copy the data with mongodump and mongorestore." },
+  { q: "Can I go back to MongoDB?", a: "Yes, with the same two tools the other way round. The content of files stored over S3 is not in a mongodump, so copy those with aws s3 sync." },
+  { q: "Is KalkiDB made by MongoDB?", a: "No. It is a separate program, written in Rust, and has no relation to MongoDB, Inc." },
+];
+// for the filter: small letters, without the marks of code
+const words = (...all: string[]) => all.join(" ").toLowerCase().replaceAll("`", "");
 ---
 
 <Page
-  title="MongoDB-compatible database in Rust: what works in KalkiDB"
-  description="Which MongoDB features work in KalkiDB, compared answer by answer with a real MongoDB 9.0.9, what differs, and how to move your data over and back."
+  title="MongoDB compatibility, feature by feature | KalkiDB"
+  description={`${total.works} of ${features} MongoDB features give the same answer in every test. Search them all, see what differs, and which drivers and tools work with KalkiDB.`}
+  data={[faq(questions)]}
 >
   <Opening
-    title="Speaks MongoDB, so your drivers stay"
-    lead="Your drivers, mongosh and Mongoose connect as they are. We compare each answer with a real MongoDB 9.0.9 and list what differs."
+    title="MongoDB-compatible, tested feature by feature"
+    lead="KalkiDB is one server written in Rust that speaks MongoDB's protocol. Your driver, your queries and your tools stay. Usually only the address changes."
   >
     <a class="button main" href="/guide/move-from-mongodb">Move from MongoDB</a>
-    <a class="button" href="/guide/limits">See the limits</a>
+    <a class="button" href="#features">Look up a feature</a>
+    <Code slot="picture" label="Python, with MongoDB's own driver" lang="python" mark={[4]} code={`from pymongo import MongoClient
+
+# the address of KalkiDB; the rest is as before
+db = MongoClient("mongodb://localhost:27017").shop
+
+db.orders.insert_one({"customer": "Asha", "total": 42})
+db.orders.aggregate([
+    {"$group": {"_id": "$customer",
+                "sum": {"$sum": "$total"}}},
+])`} />
   </Opening>
-  <Band><OneLine /></Band>
-  <Band tone="canvas"><Compatibility /></Band>
-  <Closing main={{ href: "/guide/move-from-mongodb", label: "Move from MongoDB" }} />
+
+  <Band>
+    <section class="wrap compat" aria-labelledby="result">
+      <Head id="result" title={`${total.works} of ${features} features match in every case`}
+        lead={`We run each feature on KalkiDB and on a real MongoDB ${tested}, and compare the full answers and what is stored afterwards.`} />
+      <dl class="facts three">
+        <div><dt>cases give the same answer, of {count(total.cases)}</dt><dd>{count(total.passed)}</dd></div>
+        <div><dt>features differ in some cases</dt><dd>{total.partly}</dd></div>
+        <div><dt>of those can change which documents a query finds, and only when <code>hint</code> forces an index</dt><dd>3</dd></div>
+      </dl>
+      <p class="source">Full run of {day}. What is left out on purpose is not among the {features}. It stands right below.</p>
+    </section>
+  </Band>
+
+  <Band joined>
+    <section class="wrap compat" aria-labelledby="missing">
+      <Head id="missing" title="What is not there" lead="If your application needs one of these, stay with MongoDB." />
+      <ul class="rows">
+        {missing.map((m) => <li><span class="name"><Text text={m.name} /></span><span class="state"><Mark is="no" /></span><span class="note"><Text text={m.text} /></span></li>)}
+      </ul>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap compat" aria-labelledby="features">
+      <Head id="features" title="Look up a feature" lead="All commands, operators, stages, index types and tools that are compared." />
+      <form class="find" role="search" hidden>
+        <label for="find">Name of a command, operator or feature</label>
+        <input id="find" type="search" placeholder="$lookup, createIndexes, TTL" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <p role="status"></p>
+      </form>
+      <ul class="found" hidden>
+        {missing.map((m) => <li data-words={words(m.name, m.also)} hidden><Mark is="no" /><span><strong><Text text={m.name} />.</strong> <Text text={m.text} /></span></li>)}
+      </ul>
+      <div class="areas">
+        {areas.map((area) => (
+          <details>
+            <summary>
+              <h3>{area.title}</h3>
+              <span class="state">{area.partly ? `${area.works} match, ${area.partly} ${area.partly === 1 ? "differs" : "differ"} in part` : `All ${area.works} match`}</span>
+            </summary>
+            <ul class="names">
+              {area.features.map((f) => (
+                <li data-words={words(f.name, area.area === "Index types and options" ? "index" : "")} class:list={{ partly: f.differs }}>
+                  {f.differs ? <a href={`#differs-${differences.findIndex((d) => d.name === f.name)}`}>{f.name}<span>partly</span></a> : f.name}
+                </li>
+              ))}
+            </ul>
+          </details>
+        ))}
+      </div>
+      <p class="source">Three more checks run whole applications, to see what breaks in practice. All of their cases match.</p>
+    </section>
+  </Band>
+
+  <Band>
+    <section class="wrap compat" aria-labelledby="differs">
+      <Head id="differs" title={`The ${total.partly} features that differ in part`} lead="Most of these are details in replies about the server." link={{ href: "/guide/limits", label: "All limits and differences" }} />
+      <dl class="differs">
+        {differences.map((d, i) => <div id={`differs-${i}`}><dt>{d.name}</dt><dd><Text text={d.text} /></dd></div>)}
+      </dl>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap compat" aria-labelledby="tools">
+      <Head id="tools" title="Drivers and tools we test" />
+      <div class="two">
+        <div>
+          <h3>Drivers</h3>
+          <ul>
+            <li><strong>Node.js:</strong> the current driver, and versions 3 to 6</li>
+            <li><strong>Mongoose:</strong> the current one, and versions 5 to 8</li>
+            <li><strong>Python:</strong> PyMongo, plain and with asyncio, also 3.13, 4.0 and 4.6</li>
+            <li><strong>Go, Java, C#, Rust, Ruby and PHP:</strong> the current drivers</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Tools</h3>
+          <ul>
+            <li><strong>Backup and copy:</strong> <code>mongodump</code>, <code>mongorestore</code></li>
+            <li><strong>Import and export:</strong> <code>mongoimport</code>, <code>mongoexport</code>, <code>mongofiles</code></li>
+            <li><strong>Shell:</strong> <code>mongosh</code>, apart from its sharding helpers</li>
+            <li><strong>Watching:</strong> <code>mongotop</code>, and <code>mongostat</code> without its two columns about the cache</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </Band>
+
+  <Band>
+    <section class="wrap compat try" aria-labelledby="move">
+      <Head id="move" title="Try it on a copy of your data" lead="Nothing here changes your MongoDB server. The guide goes on from the copy to the switch, and back." link={{ href: "/guide/move-from-mongodb", label: "All steps" }} />
+      <Code label="Terminal" code={`# 1. KalkiDB beside MongoDB, on another port
+kalkidb --dbpath ./kalkidb-data --port 27018
+
+# 2. in another terminal: copy one database
+mongodump --uri mongodb://localhost:27017 --db shop --archive |
+  mongorestore --uri mongodb://localhost:27018 --archive`} />
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap compat" aria-labelledby="questions">
+      <Head id="questions" title="Questions about compatibility" />
+      <Questions all={questions} />
+    </section>
+  </Band>
+  <Closing title="Try it beside MongoDB" text="Copy a database over, run your tests, and go back whenever you like." main={{ href: "/guide/move-from-mongodb", label: "Move from MongoDB" }} />
 </Page>
+
+<script>
+  const form = document.querySelector<HTMLFormElement>(".find")!;
+  const input = form.querySelector("input")!;
+  const status = form.querySelector("[role=status]")!;
+  const found = document.querySelector<HTMLElement>(".found")!;
+  const areas = [...document.querySelectorAll<HTMLDetailsElement>(".areas details")];
+  const all = [...document.querySelectorAll<HTMLElement>("[data-words]")];
+  form.hidden = false; // without a script there is nothing to type into
+  form.addEventListener("submit", (e) => e.preventDefault());
+  function filter() {
+    let wanted = input.value.trim().toLowerCase();
+    // "$wildcard" finds what is written without the dollar sign, too
+    if (!all.some((one) => one.dataset.words!.includes(wanted))) wanted = wanted.replace(/^\$/, "");
+    let there = 0, missing = 0;
+    for (const one of all) {
+      const absent = found.contains(one);
+      const fits = wanted ? one.dataset.words!.includes(wanted) : !absent;
+      one.hidden = !fits;
+      if (wanted && fits) absent ? missing++ : there++;
+    }
+    found.hidden = !missing;
+    for (const area of areas) {
+      const some = !!area.querySelector("li:not([hidden])");
+      area.hidden = !some;
+      area.open = !!wanted && some;
+    }
+    const says = [there && `${there} compared`, missing && `${missing} not there`].filter(Boolean).join(", ");
+    status.textContent = !wanted ? "" : says || "Nothing of this name was compared, so we can't say whether it works.";
+  }
+  input.addEventListener("input", filter);
+  if (input.value) filter(); // a browser that goes back fills it in again
+</script>
+
+<style>
+  .rows { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--edge); }
+  .rows li { display: grid; grid-template-columns: minmax(0, 17rem) 6.5rem minmax(0, 1fr); gap: 0.25rem 1.5rem; align-items: baseline; padding-block: 0.875rem; border-bottom: 1px solid var(--line); }
+  .name { font-weight: 500; }
+  .note { color: var(--muted); }
+
+  .find { max-width: 34rem; }
+  .find label { display: block; margin-bottom: 0.375rem; font-size: var(--text-small); font-weight: 500; }
+  .find input { width: 100%; min-height: 3rem; padding: 0 1rem; border: 1px solid var(--muted); border-radius: var(--round-small); background: var(--card); color: var(--ink); font: 400 1rem var(--mono); }
+  .find p { min-height: 1.5rem; margin-top: 0.5rem; color: var(--muted); font-size: var(--text-small); }
+  .found { margin: 0.5rem 0 1rem; padding: 0; list-style: none; }
+  .found li { display: flex; flex-wrap: wrap; gap: 0.25rem 1.25rem; padding: 0.75rem 1rem; border: 1px solid var(--edge); border-radius: var(--round-small); background: var(--card); }
+  .found li > span:last-child { flex: 1; min-width: 15rem; }
+  .found li + li { margin-top: 0.5rem; }
+
+  .areas { margin-top: 0.75rem; border-top: 1px solid var(--edge); }
+  details { border-bottom: 1px solid var(--line); }
+  summary { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0.125rem 1rem; min-height: 3.5rem; padding-block: 0.625rem; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::after { content: "+" / ""; width: 1.5rem; border: 1px solid var(--edge); border-radius: 6px; text-align: center; line-height: 1.375rem; }
+  details[open] summary::after { content: "\2212" / ""; }
+  summary:hover::after { background: var(--panel); border-color: var(--muted); }
+  summary h3 { font-size: 1.0625rem; }
+  .state { color: var(--muted); font-size: var(--text-small); font-variant-numeric: tabular-nums; }
+  .names { display: flex; flex-wrap: wrap; gap: 0.375rem; margin: 0; padding: 0.25rem 0 1.25rem; list-style: none; font: 400 0.8125rem/1.5 var(--mono); }
+  .names li { padding: 0.1875rem 0.5rem; border: 1px solid var(--line); border-radius: 5px; background: var(--card); overflow-wrap: anywhere; }
+  .names .partly { padding: 0; border-color: var(--warn); }
+  .names a { display: block; padding: 0.1875rem 0.5rem; text-decoration: none; }
+  .names a:hover { text-decoration: underline; }
+  .names a span { margin-left: 0.5rem; color: var(--warn); font-family: var(--sans); font-weight: 500; }
+  [hidden] { display: none !important; }
+
+  .differs { border-top: 1px solid var(--edge); }
+  .differs div { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 1fr); gap: 0.125rem 1.5rem; padding: 0.75rem 0; border-bottom: 1px solid var(--line); }
+  .differs div:target { background: var(--panel); box-shadow: -0.75rem 0 var(--panel), 0.75rem 0 var(--panel); }
+  .differs dt { font-weight: 500; }
+  .differs dd { color: var(--muted); }
+
+  @media (min-width: 60rem) { .try { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 0 clamp(2rem, 5vw, 5rem); align-items: center; } }
+  @media (max-width: 44rem) {
+    .rows li { grid-template-columns: minmax(0, 1fr) auto; }
+    .note { grid-column: 1 / -1; }
+    .differs div { grid-template-columns: minmax(0, 1fr); }
+    summary { grid-template-columns: minmax(0, 1fr) auto; }
+    summary .state { grid-row: 2; }
+    summary::after { grid-area: 1 / 2 / span 2; }
+  }
+</style>
