@@ -120,6 +120,15 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
   no rule says otherwise.
 
+## Roles of your own
+
+The page Users has a tab **Roles**. A role is a set of permissions on databases and collections: read, insert, update, delete, manage indexes,
+and drop collections, each for a whole database or a single collection. A role can also include other roles. Give it to a user when you add
+them, or with "Edit access". A user with a role on one collection sees that database and that collection, and no other.
+
+These are the roles of MongoDB, so `db.getRoles()` in mongosh lists them, and roles that were made there show up here. What the form doesn't
+edit, such as permissions on the server as a whole, is kept and can only be removed.
+
 ## What it costs
 
 It adds 1% to the program and at most 400 KB of memory while in use. No library was added for it.

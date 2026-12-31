@@ -1559,6 +1559,71 @@ const tests = {
     p.wrong = p.wrong.filter(w => !/404/.test(w));
     await ended(p);
   },
+  async "roles of one's own, for one collection"() {
+    const server = await serve("--auth"), p = await begin(server), click = t => p.click(t);
+    for (const c of ['{ insert: "orders", documents: [{ n: 1 }] }', '{ insert: "secrets", documents: [{ n: 2 }] }']) await p.run(c, "shop");
+    await p.screen("users");
+    await click("[role=tab]:text-is('Roles')");
+    await p.waitForSelector("h2:text('No roles of your own yet')");
+    await click("main .empty button");
+    await p.fill("dialog [name=role]", "ordersReader");
+    await click("dialog button.main");   // the line was left empty
+    await p.waitForSelector("dialog .err:text('Add a permission')");
+    await p.fill("dialog [name=pdb]", "shop");
+    await p.fill("dialog [name=pcoll]", "orders");
+    await p.shot("roles-new");
+    await click("dialog button.main");
+    await p.toast("created");
+    const stored = () => p.evaluate(async () => (await look("admin", { rolesInfo: "ordersReader", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, [...x.actions].sort().join()]));
+    same(await stored(), [["shop", "orders", "changeStream,collStats,find,killCursors,listIndexes"]]);
+    // given to a new user, who then sees that collection and no other
+    await p.screen("users");
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "clerk");
+    await p.fill("dialog [name=pwd]", "another password");
+    await p.check("dialog [name=custom]");
+    await click("dialog button.main");
+    await p.toast("added");
+    const clerk = await openAs(server, "clerk", "another password");
+    await clerk.screen("collections");
+    await clerk.waitForSelector("main >> text=orders");
+    same(await clerk.locator("text=secrets").count(), 0);
+    same(await clerk.evaluate(() => look("shop", { find: "secrets" }).then(() => "read", e => e.code)), 13);
+    await clerk.shot("roles-clerk");
+    // more is allowed: what mongosh added is kept, and a second place is added
+    await p.run('{ grantPrivilegesToRole: "ordersReader", privileges: [{ resource: { db: "shop", collection: "orders" }, actions: ["compact"] }, { resource: { cluster: true }, actions: ["serverStatus"] }] }');
+    await p.screen("roles");
+    await click("tr:has-text('ordersReader')");
+    await p.waitForSelector("#side >> text=clerk");
+    await p.shot("roles-side");
+    await click("#side >> text=Edit");
+    await p.check("dialog [name=can-insert]");
+    await click("dialog >> text=Add permission");
+    await p.fill("dialog [name=pdb] >> nth=1", "All databases");
+    await p.shot("roles-edit");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same((await stored()).sort(), [[undefined, undefined, "serverStatus"], ["", "", "changeStream,collStats,dbStats,find,killCursors,listCollections,listIndexes"], ["shop", "orders", "changeStream,collStats,compact,find,insert,killCursors,listIndexes"]].sort());
+    // the form of the user keeps it, and taking it away works
+    await p.screen("users");
+    await click("tr:has-text('clerk')");
+    await click("#side >> text=Edit access");
+    same(await p.isChecked("dialog [name=custom]"), true);
+    same(await p.locator("dialog [name=other]").count(), 0);
+    await p.shot("roles-user");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles.map(r => r.role)), ["ordersReader"]);
+    await p.screen("roles");
+    await p.shot("roles-list");
+    await click("tr:has-text('ordersReader')");
+    await click("#side >> text=Delete");
+    await p.fill("dialog input", "ordersReader");
+    await click("dialog button.danger");
+    await p.toast("deleted");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles), []);
+    await ended(p);
+  },
   async "rights for files are given on the page Users"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), boss = await begin(server, "users"), pwd = "a long password";
     await boss.click("[data-act=adduser]");

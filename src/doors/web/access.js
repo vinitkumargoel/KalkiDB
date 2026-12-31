@@ -111,7 +111,7 @@ const filesOf = s => s.full || s.files === "readWrite" || s.grants.some(g => g.d
 const FILES_TOLD = { "": '<span class="help">None</span>', read: "View", readWrite: "View and edit" };
 const USER_KINDS = [["", "All", () => true], ["full", "Full access", u => u.has.full], ["some", "Limited", u => !u.has.full]];
 async function loadUsers() {
-  const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null]);
+  const [r] = await Promise.all([look("admin", { usersInfo: { forAllDBs: true } }), !D.dbs.length || D.stale ? may(loadNames()) : null, loadRoles()]);
   D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app|s3)\./.test(u.user))).map(u => ({ ...u, has: rolesIn(u.roles) }));
 }
 function userRows() {
@@ -122,17 +122,19 @@ function userRows() {
 function usersPage() {
   const all = D.users || [];
   return head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
+    + roleTabs("users")
     + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with <code>--auth</code>.", "warn"))
     + (!all.length ? blank("users", "No users yet", "Begin with one who may do everything, for yourself. Then give each program a user of its own, with no more than it needs.", btn("adduser", "Add the first user"))
       : `<section><div class="a-tools"><label class="with">${sign("search")}<input id="userq" placeholder="Find a user, role or database" aria-label="Find a user, role or database" value="${esc(S.userq || "")}" autocomplete="off"></label><div class="seg" role="group" aria-label="Which users">${USER_KINDS.map(([k, t, fits]) => `<button type="button" data-act="userkind" data-arg="${k}" aria-pressed="${(S.userkind || "") === k}">${t} <span class="n">${num(all.filter(fits).length)}</span></button>`).join("")}</div></div><div id="users">${userRows()}</div></section>`);
 }
 const EVERY = "All databases";
 const grantRow = (g = {}) => `<div class="a-grant"><label>Database<input name="grantdb" list="dbs" value="${esc(g.db === "*" ? EVERY : g.db || "")}" placeholder="Name" autocomplete="off" spellcheck="false"></label><label>Permission<select name="grantrole">${Object.entries(GRANTS).map(([k, t]) => `<option value="${k}" ${k === (g.role || "read") ? "selected" : ""}>${t}</option>`).join("")}</select></label><button type="button" class="only" data-act="dropgrant" aria-label="Remove this database">${sign("close")}</button></div>`;
-const rightsForm = s => `${formPart("Access", "", `<div class="choices">${choice("preset", "some", "Specific databases", "For programs, and most people", !s.full)}${choice("preset", "full", "Full access", "Everything, including users and settings", s.full)}</div>`)}
+const rightsForm = s => { const { html, other } = customRoles(s); return `${formPart("Access", "", `<div class="choices">${choice("preset", "some", "Specific databases", "For programs, and most people", !s.full)}${choice("preset", "full", "Full access", "Everything, including users and settings", s.full)}</div>`)}
 <div class="a-some">${formPart("Databases", "You can name a database that doesn't exist yet. Permissions on the same database add up.", `<div class="a-grants">${(s.grants.length ? s.grants : [{}]).map(grantRow).join("")}</div><div>${btn("addgrant", "Add database", "small")}</div><datalist id="dbs"><option>${EVERY}</option>${D.dbs.filter(d => !HIDDEN.has(d)).map(d => `<option>${esc(d)}</option>`).join("")}</datalist>`)}
 ${formPart("Bucket access", "To the files in all buckets, on this dashboard. Programs need an S3 key instead.", oneOf("files", [["", "None"], ["read", "View"], ["readWrite", "View and edit"]], s.files))}
+${html}
 ${formPart("Server", "", tick("monitor", s.monitor, "Can view monitoring", "Metrics, connections, slow queries and the log. These can include values from other users' queries."))}
-${s.other.length ? formPart("Other roles", "Granted with mongosh or by another program. Untick one to remove it.", s.other.map((r, i) => `<label class="check"><input type="checkbox" name="other" value="${i}" checked><span><span class="mono">${esc(r.role)}</span> on ${esc(r.db)}</span></label>`).join("")) : ""}</div>`;
+${other.length ? formPart("Other roles", "Granted with mongosh or by another program. Untick one to remove it.", other.map(r => `<label class="check"><input type="checkbox" name="other" value="${s.other.indexOf(r)}" checked><span><span class="mono">${esc(r.role)}</span> on ${esc(r.db)}</span></label>`).join("")) : ""}</div>` };
 function rightsFrom(f, s) {
   if (f.get("preset") === "full") return [{ role: "root", db: "admin" }];
   const role = f.getAll("grantrole"), o = [], add = (role, db) => { if (!o.some(r => r.role === role && r.db === db)) o.push({ role, db }) };
@@ -145,6 +147,7 @@ function rightsFrom(f, s) {
   if (f.get("files")) add(f.get("files"), "kalkidb_files");
   if (f.get("monitor")) add("clusterMonitor", "admin");
   for (const i of f.getAll("other")) add(s.other[i].role, s.other[i].db);
+  for (const r of pickedRoles(f)) add(r.role, r.db);
   return o;
 }
 /** What the server really lets a user do, in each database. */
