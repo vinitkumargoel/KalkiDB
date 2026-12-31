@@ -121,7 +121,7 @@ Without TLS, whoever is between an application and the server can read the data.
 
 A server with a `--tlsCAFile` asks every client for a certificate, unless you give `--tlsAllowConnectionsWithoutCertificates`. Don't use `--tlsAllowInvalidCertificates` outside tests: it gives up most of what TLS is for.
 
-**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, and sign in with the mechanism `MONGODB-X509`:
+**Certificates instead of passwords:** make a user in the database `$external` whose name is the certificate's subject, as `openssl x509 -in client.pem -noout -subject -nameopt RFC2253` prints it behind `subject=`, and sign in with the mechanism `MONGODB-X509`:
 
 ```bash
 kalkidb shell "mongodb://db.example.com/shop" --tls --tlsCAFile ca.pem \
@@ -145,6 +145,23 @@ db.adminCommand({ manageS3Keys: "list" })
 ```
 
 The first prints the `id` and the `secret`, this once. The second never shows a secret. If one has leaked, `db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })` gives the key a new secret and ends the old one at once.
+
+### Limit a key to a folder
+
+`folder` and `can` say where a key works and what it may do there: any of `read`, `upload` and `delete`.
+
+```js title="shell auth"
+db.adminCommand({ manageS3Keys: "create", label: "scanner", access: [{ bucket: "photos", folder: "scans/", can: ["read", "upload"] }] })
+```
+
+For conditions, or to refuse something, make a policy in the form of S3's. A refusal (`Deny`) always wins over a permission. This one refuses every deletion, and gives that to a group:
+
+```js title="shell auth"
+db.adminCommand({ manageS3Access: "setPolicy", name: "never-delete", policy: { Version: "2012-10-17", Statement: [{ Effect: "Deny", Action: "s3:Delete*", Resource: "*" }] } })
+db.adminCommand({ manageS3Access: "setGroup", name: "photo-team", access: [{ bucket: "photos", level: "write" }], policies: ["never-delete"] })
+```
+
+Put a key into the group with `groups: ["photo-team"]`, or a database user with `manageS3Access: "setUser"`. The server refuses to save a policy with anything in it that it doesn't understand. The [dashboard](dashboard.md) has all of this under Buckets, in the tab Access, with a check of who may do what.
 
 ## Replica sets and clusters
 

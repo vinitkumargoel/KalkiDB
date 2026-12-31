@@ -57,6 +57,8 @@ def state(client, db):
             continue
         indexes = [] if c["type"] == "view" else sorted((i["name"], dict(i["key"]), i.get("unique", False)) for i in d[name].list_indexes())
         docs = sorted((repr(x) for x in d[name].find({}, {"_id": 0} if c["type"] == "timeseries" else None)))
+        if c["type"] == "collection" and "timeseries" not in c.get("options", {}):
+            indexes = (indexes, [(i["name"], i["type"], i["latestDefinition"]) for i in d[name].list_search_indexes()])
         out[name] = (c["type"], {k: v for k, v in c.get("options", {}).items() if k != "expireAfterSeconds"}, indexes, docs)
     return out
 
@@ -74,6 +76,8 @@ def fill(client):
     shop.temps.insert_many([{"at": datetime.datetime(2026, 1, 1, i), "room": "a", "c": i} for i in range(20)])
     shop.command("create", "big", viewOn="orders", pipeline=[{"$match": {"total": {"$gt": 4000}}}])
     client.crm.people.insert_one({"name": "Ana"})
+    client.crm.people.create_search_index({"definition": {"mappings": {"dynamic": True}}})
+    shop.orders.create_search_index({"name": "near", "type": "vectorSearch", "definition": {"fields": [{"type": "vector", "path": "v", "numDimensions": 3, "similarity": "cosine"}]}})
 
 
 try:
@@ -97,9 +101,10 @@ try:
     c.drop_database("crm")
     c.shop.after.insert_one({"x": 1})
     now = state(c, "shop")
+    changed = datetime.datetime.now(datetime.timezone.utc)
     while True:
         b = c.admin.command("serverStatus")["kalkidb"]["backup"]
-        if b.get("savedUpTo") and b["savedUpTo"].replace(tzinfo=datetime.timezone.utc) > moment + datetime.timedelta(seconds=2):
+        if b.get("savedUpTo") and b["savedUpTo"].replace(tzinfo=datetime.timezone.utc) > changed + datetime.timedelta(seconds=1):
             break
         time.sleep(0.5)
 

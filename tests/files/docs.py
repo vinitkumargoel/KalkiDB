@@ -1,7 +1,8 @@
 """Every command and every piece of code in docs/files.md, run as it stands there, with only the keys and the port of this server put in.
 A new one that has no check here fails the test. Run: python3 tests/files/docs.py. Those for aws need its program, those for JavaScript npm."""
-import hashlib, hmac, html.parser, http.server, os, re, shutil, subprocess, tempfile, threading, time, urllib.error, urllib.request
-import pymongo
+import hashlib, hmac, html.parser, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, types, urllib.error, urllib.request
+import boto3, pymongo
+from botocore.config import Config
 from lab import EXE, kit, refused, sign, until
 from server import Server, free_port
 
@@ -115,7 +116,7 @@ def start(text, s):
     running(text, lambda door, port: None)
 
 
-@check("js", 'manageS3Keys: "create"')
+@check("js", 'label: "photo upload"')
 def make_key(text, s):
     assert re.search(r"id: 'KALKI\w+', secret: '[^']+', ok: 1", " ".join(shell(text, s).split()))
 
@@ -125,6 +126,67 @@ def keys(text, s):
     id, secret = s.new_key()
     out = shell(text.replace("KALKI…", id), s)
     assert secret not in out and id not in [k["id"] for k in s.db.admin.command("manageS3Keys", "list")["keys"]]
+
+
+@check("js", 'label: "scanner"')
+def one_folder(text, s):
+    id, secret = re.search(r"id: '(KALKI\w+)', secret: '([^']+)'", " ".join(shell(text, s).split())).groups()
+    fresh(s, "a.jpg", "scans/a.jpg")
+    c = s.client(id, secret)
+    c.put_object(Bucket="photos", Key="scans/b.jpg", Body=CAT)
+    assert c.get_object(Bucket="photos", Key="scans/b.jpg")["Body"].read() == CAT
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+    refused(lambda: c.delete_object(Bucket="photos", Key="scans/b.jpg"), "AccessDenied")
+
+
+@check("js", 'manageS3Access: "setPolicy"')
+def own_folder(text, s):
+    fresh(s, "a.jpg")
+    id, secret = re.search(r"id: '(KALKI\w+)', secret: '([^']+)'", " ".join(shell(text, s).split())).groups()
+    c = s.client(id, secret)
+    c.put_object(Bucket="photos", Key=f"{id}/a.jpg", Body=CAT)
+    assert [o["Key"] for o in c.list_objects_v2(Bucket="photos", Prefix=f"{id}/")["Contents"]] == [f"{id}/a.jpg"]
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+
+
+@check("js", 'manageS3Access: "setUser"')
+def team(text, s):
+    s.db.admin.command("createUser", "ann", pwd="ann", roles=[])
+    out = shell(text, s)
+    assert "photo-team" in out and "ann" in out, out
+    may = lambda file, action: s.db.admin.command("manageS3Access", "check", user="ann", action=action, bucket="photos", file=file)["allowed"]
+    assert may("a.jpg", "s3:DeleteObject") and not may("a.jpg", "s3:DeleteObjectVersion")
+
+
+@check("python", "sts.assume_role(")
+def temporary(text, s):
+    fresh(s, "cat.jpg")
+    names = {"boto3": boto3, "Config": Config}
+    exec(fill(text, s), names)
+    assert s.s3.get_object(Bucket="photos", Key="phone-7/cat.jpg")["Body"].read() == b"..."
+    try:
+        names["phone"].get_object(Bucket="photos", Key="phone-7/cat.jpg")
+    except names["phone"].exceptions.ClientError:
+        return
+    raise AssertionError("it reads, too")
+
+
+@check("bash", "aws sts assume-role-with-web-identity", "aws")
+def temporary_of_sign_in(text, s):
+    # (temporary.py plays the provider; here the server has none, and says so)
+    try:
+        bash("export AWS_DEFAULT_REGION=us-east-1 ID_TOKEN=a.b.c; " + fill(text, s), s)
+    except (AssertionError, subprocess.CalledProcessError) as e:
+        assert "InvalidIdentityToken" in str(e) + str(getattr(e, "stderr", "")), e
+
+
+@check("js", 'temporaryS3Keys: "create"')
+def temporary_by_hand(text, s):
+    make, see, end = text.strip().split("\n")
+    id = re.search(r"KALKT\w{15}", shell(make, s)).group()
+    assert id in shell(see, s)
+    shell(end.replace("KALKT…", id), s)
+    assert id not in str(s.db.admin.command("temporaryS3Keys", "list")["keys"])
 
 
 @check("bash", "aws s3 sync ./pictures", "aws")
@@ -206,14 +268,28 @@ def versions(text, s):
     bash(gone.replace("…", new), s)
     left = s.s3.list_object_versions(Bucket="photos")
     assert new not in [v["VersionId"] for v in left["Versions"]]
-    # a mark is what a delete leaves, a key that writes may take versions away, and a bucket with versions stays
+    # a mark is what a delete leaves, only a key that manages takes versions away, and a bucket with versions stays
     mark = s.s3.delete_object(Bucket="photos", Key="cat.jpg")["VersionId"]
     refused(lambda: s.s3.get_object(Bucket="photos", Key="cat.jpg"), "NoSuchKey")
     writes = s.client(*s.new_key([{"bucket": "photos", "level": "write"}]))
-    writes.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark)
+    refused(lambda: writes.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark), "AccessDenied")
+    s.s3.delete_object(Bucket="photos", Key="cat.jpg", VersionId=mark)
     assert s.s3.get_object(Bucket="photos", Key="cat.jpg")["Body"].read() == CAT
     s.s3.delete_object(Bucket="photos", Key="cat.jpg")
     refused(lambda: s.s3.delete_bucket(Bucket="photos"), "BucketNotEmpty")
+
+
+@check("bash", "put-object-lock-configuration", "aws")
+def locks(text, s):
+    # (its bucket could never be emptied, so it is on a server of its own)
+    with Server() as own:
+        assert "COMPLIANCE" in bash(text, own)
+        v = own.s3.head_object(Bucket="records", Key="2026.pdf")
+        assert v["ObjectLockLegalHoldStatus"] == "ON"
+        refused(lambda: own.s3.delete_object(Bucket="records", Key="2026.pdf", VersionId=v["VersionId"], BypassGovernanceRetention=True), "AccessDenied")
+        v = own.s3.put_object(Bucket="records", Key="x", Body=b"")["VersionId"]
+        refused(lambda: own.s3.delete_object(Bucket="records", Key="x", VersionId=v), "AccessDenied")
+        own.s3.delete_object(Bucket="records", Key="x", VersionId=v, BypassGovernanceRetention=True)
 
 
 @check("bash", "put-object-tagging", "aws")
@@ -239,7 +315,20 @@ def by_tag(text, s):
     """See `tags`."""
 
 
-@check("bash", "put-bucket-policy", "aws")
+@check("bash", "user/KALKI…", "aws")
+def policy_for_some(text, s):
+    fresh(s, "a.jpg", "private/a.jpg")
+    id, secret = s.new_key([{"bucket": "elsewhere", "level": "read"}])
+    c = s.client(id, secret)
+    refused(lambda: c.get_object(Bucket="photos", Key="a.jpg"), "AccessDenied")
+    bash(text.replace("KALKI…", id), s)
+    assert c.get_object(Bucket="photos", Key="a.jpg")["Body"].read() == CAT
+    for who in c, s.s3:
+        refused(lambda: who.get_object(Bucket="photos", Key="private/a.jpg"), "AccessDenied")
+    s.s3.delete_bucket_policy(Bucket="photos")
+
+
+@check("bash", "aws s3api delete-bucket-policy", "aws")
 def policy(text, s):
     fresh(s, "public/cat.jpg", "cat.jpg")
     begin, end = text.split("aws s3api delete-bucket-policy")
@@ -258,7 +347,7 @@ def website(text, s):
     for k in ["index.html", "404.html", "a/index.html"]:
         s.s3.put_object(Bucket="www", Key=k, Body=k.encode(), ContentType="text/html")
     bash(text, s)
-    bash(next(t for lang, t in BLOCKS if "put-bucket-policy" in t).split("aws s3api delete")[0].replace("photos/public", "www").replace("photos", "www"), s)
+    bash(next(t for lang, t in BLOCKS if "delete-bucket-policy" in t).split("aws s3api delete")[0].replace("photos/public", "www").replace("photos", "www"), s)
     at = f"http://127.0.0.1:{s.s3_port}/www/"
     assert get(at) == (200, b"index.html") and get(at + "a/") == (200, b"a/index.html") and get(at + "none") == (404, b"404.html")
 
@@ -294,6 +383,65 @@ def events(text, s):
         shell(line, s)
     assert not s.db.admin.command("manageFileEvents", "list", bucket="photos")["addresses"]
     h.shutdown()
+
+
+@check("bash", "select-object-content", "aws")
+def ask_with_sql(text, s):
+    fresh(s, "x")
+    bash(text, s)
+    with open(f"{work}/found.json") as f:
+        assert f.read() == '{"name":"Ann"}\n'
+
+
+@check("js", 'manageFileFunctions: "create"')
+def functions(text, s):
+    """All blocks about functions: the service there runs with stand-ins for its packages, and the link leads through it."""
+    fresh(s, "x")
+    s.s3.put_object(Bucket="photos", Key="note.txt", Body=b"hello")
+    assert re.search(r"secret: '([^']+)'", shell(text, s))
+
+    class Hear(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            r = self.rfile.read(int(self.headers["Content-Length"]))
+            said, code = [], next(t for lang, t in BLOCKS if lang == "python" and "outputToken" in t)
+            app = types.SimpleNamespace(post=lambda path: said.append)
+            flask = types.SimpleNamespace(Flask=lambda _: app, request=types.SimpleNamespace(json=json.loads(r)), make_response=lambda t: types.SimpleNamespace(text=t, headers={}))
+            web = types.SimpleNamespace(get=lambda url: types.SimpleNamespace(text=urllib.request.urlopen(url).read().decode()))
+            before = {n: sys.modules.get(n) for n in ("flask", "requests")}
+            sys.modules.update(flask=flask, requests=web)
+            try:
+                exec(code, {"__name__": "docs"})
+            finally:
+                for n, m in before.items():
+                    sys.modules.pop(n) if m is None else sys.modules.update({n: m})
+            a = said[0]()
+            self.send_response(200)
+            for k, v in a.headers.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(a.text.encode())
+
+        def log_message(self, *_):
+            pass
+    h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hear)
+    threading.Thread(target=h.serve_forever, daemon=True).start()
+    s.db.admin.command("manageFileFunctions", "update", name="upper", url=f"http://127.0.0.1:{h.server_port}/upper")
+    try:
+        import minio  # noqa: F401
+    except ImportError:
+        MISSING.append("minio")
+        return
+    said = []
+    reads = next(t for lang, t in BLOCKS if lang == "python" and "from minio" in t)
+    exec(fill(reads.replace('"…"', f'"{s.secret}"'), s), {"print": said.append})
+    assert urllib.request.urlopen(said[0]).read() == b"HELLO"
+    h.shutdown()
+
+
+@check("python", "outputToken")
+@check("python", "from minio import")
+def with_functions(text, s):
+    """See `functions`."""
 
 
 @check("json", '"Records"')

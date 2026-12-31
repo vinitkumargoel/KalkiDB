@@ -101,7 +101,7 @@ function putRequests() {
 }
 /** Why a request is refused, and what helps, by the word in the answer. */
 const REFUSALS = {
-  AccessDenied: "The key may not do this here, comes from an address that it is not allowed to use, or has ended. The request may also have no signature, or its link has expired. Look at the key in the tab Keys: which buckets it may use, and whether it may only read.",
+  AccessDenied: "The key may not do this here, comes from an address that it is not allowed to use, or has ended. The request may also have no signature, or its link has expired. Look at the key in the tab Keys: which buckets it may use, and whether it may only read. If the program deletes a version, that may be locked: the panel of the file says until when.",
   InvalidAccessKeyId: "There is no key with this id. Compare the id in the program with those in the tab Keys.",
   SignatureDoesNotMatch: "The secret in the program is not the one of this key, or a proxy changes the request on its way, most often the header Host. If the secret is lost, make a new one in the tab Keys.",
   RequestTimeTooSkewed: "The clocks of the program's machine and the server are more than 15 minutes apart. Set the wrong one right.",

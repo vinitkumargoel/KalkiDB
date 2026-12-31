@@ -17,6 +17,7 @@ pub mod people;
 pub mod rebuild;
 pub mod runs;
 pub mod saved;
+pub mod search_defs;
 pub mod shred;
 pub mod sorted;
 pub mod spec;

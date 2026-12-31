@@ -15,8 +15,9 @@
 //!
 //! The double of a version that has become the current file again stays: tend.rs needs it.
 use super::describe::changed;
+use super::locks::Lock;
 use super::list::{FEW, MANY, Start, card as light, gate, range};
-use super::{BUCKETS, Card, DB, Files, OBJECTS, Piece, VERSIONS, Wanted, events, place_if, removed};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, Piece, VERSIONS, Wanted, events, locks, place_if, removed};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -322,8 +323,8 @@ impl Files {
         }
     }
 
-    /// Has a bucket keep the files that are replaced and deleted from now on, or keep no more of them. False: there is no such bucket.
-    pub fn set_versions(&mut self, bucket: &str, on: bool) -> Res<bool> {
+    /// Sees to it that there is a place for versions, before the first bucket says that it keeps them.
+    pub(super) fn prepare_versions(&mut self) -> Res<()> {
         let index = |name: &str, last: &str, way: i32, unique: bool| {
             let keys = |o: &mut Vec<u8>| {
                 o.i32("b", 1);
@@ -345,8 +346,17 @@ impl Files {
             o.str("createIndexes", VERSIONS);
             o.raw(ARRAY, b"indexes", &V::array([index("place", "v", 1, true), index("newest", "o", -1, false)]).b);
         })?;
+        Ok(())
+    }
+    /// Has a bucket keep the files that are replaced and deleted from now on, or keep no more of them. False: there is no such bucket. An error
+    /// with NEEDS_VERSIONS: it has locked files, and what they were would be lost.
+    pub fn set_versions(&mut self, bucket: &str, on: bool) -> Res<bool> {
+        self.prepare_versions()?;
         // whoever stores or deletes a file has the bucket until he is done, so nobody goes on as if nothing had changed
         let _alone = gate(bucket).write().unwrap_or_else(PoisonError::into_inner);
+        if !on && self.bucket(bucket)?.is_some_and(|b| locks::has(&b)) {
+            return err(locks::NEEDS_VERSIONS, "A bucket with locked files has to keep versions: they can't be paused.");
+        }
         self.set_bucket(bucket, SETTING, Some(V::str(if on { "on" } else { "paused" })))
     }
 
@@ -369,6 +379,10 @@ impl Files {
             }
             self.put_kept(stays.map(std::slice::from_ref).unwrap_or_default(), false)?;
             let null = if new.version.is_empty() { self.kept(bucket, key, &with_id(""), 1)?.pop().map(|d| read(&d)).transpose()? } else { None };
+            // (a bucket with locks gives each file an id of its own, so neither of these can be locked. If it is, it stays)
+            for c in null.iter().chain(now.iter().filter(|n| new.version.is_empty() && n.version.is_empty())) {
+                locks::check(c, false)?;
+            }
             if let Some(n) = &null {
                 self.mark(n, LEAVING)?;
             }
@@ -446,6 +460,7 @@ impl Files {
                 && let Some(d) = self.kept(bucket, key, &with_id(""), 1)?.pop()
             {
                 let null = read(&d)?;
+                locks::check(&null, false)?;
                 // The mark takes its place. But the double of the card has to be there for as long as that is (tend.rs)
                 double = now.as_ref().is_some_and(|n| n.version.is_empty());
                 if double {
@@ -454,6 +469,9 @@ impl Files {
                 go.push(null);
             }
             if let Some(n) = &now {
+                if mark.version.is_empty() && n.version.is_empty() {
+                    locks::check(n, false)?;
+                }
                 going.push(place_if(bucket, key, &same(n)));
                 if mark.version.is_empty() && n.version.is_empty() { &mut go } else { &mut put }.push(n.clone());
             }
@@ -489,8 +507,12 @@ impl Files {
     }
     /// Deletes one version for good, a file or a mark. Was it the newest, then the one before it is there again. None: there is no such version.
     /// `fits`: is it as whoever deletes it wants it? If not, nothing is done, and that is None too. It is asked when nobody else can change the
-    /// file any more.
+    /// file any more. An error with LOCKED: it is locked, and stays (locks.rs).
     pub fn remove_version(&mut self, bucket: &str, key: &str, v: &str, fits: &dyn Fn(&Card) -> bool) -> Res<Option<Card>> {
+        self.remove_version_past(bucket, key, v, fits, false)
+    }
+    /// The same. `past`: also one with a lock of the mode governance. Only for who may do that, and has said that he means to.
+    pub fn remove_version_past(&mut self, bucket: &str, key: &str, v: &str, fits: &dyn Fn(&Card) -> bool, past: bool) -> Res<Option<Card>> {
         self.made = None;
         let _bucket = self.hold_bucket(bucket)?;
         let _key = hold_keys(bucket, &[key]);
@@ -501,16 +523,19 @@ impl Files {
                 if !fits(&n) {
                     return Ok(None);
                 }
+                // (whoever locks it has the key, too: so it is still as it was read)
+                locks::check(&n, past)?;
                 if self.end_newest(&n)? {
                     return Ok(Some(n));
                 }
                 continue;
             }
-            return self.end_kept(bucket, key, v, EMPTY, fits, true);
+            return self.end_kept(bucket, key, v, EMPTY, fits, past, true);
         }
         err(WRITE_CONFLICT, "The file was changed again and again meanwhile. Try again")
     }
-    /// The same, but only for an old version, or a mark, whose document has these fields too. False: there is none, and nothing was done.
+    /// The same, but only for an old version, or a mark, whose document has these fields too. False: there is none, or it is locked, and nothing
+    /// was done.
     pub fn remove_old(&mut self, bucket: &str, key: &str, v: &str, old: &[u8]) -> Res<bool> {
         self.made = None;
         let _bucket = self.hold_bucket(bucket)?;
@@ -520,7 +545,10 @@ impl Files {
         if now.is_some_and(|n| n.version == own(v)) {
             return Ok(false);
         }
-        Ok(self.end_kept(bucket, key, v, old, &|_| true, false)?.is_some())
+        match self.end_kept(bucket, key, v, old, &|_| true, false, false) {
+            Err(e) if e.code == locks::LOCKED => Ok(false),
+            r => Ok(r?.is_some()),
+        }
     }
     /// Deletes the file that is there now for good. False: it has changed meanwhile.
     fn end_newest(&mut self, now: &Card) -> Res<bool> {
@@ -555,8 +583,9 @@ impl Files {
         Ok(done)
     }
     /// Deletes an old version for good. The key is settled. `tell`: those that are told of deleted files hear of it (not for each that a rule
-    /// deletes, as with S3: the file that is there now stays as it is).
-    fn end_kept(&mut self, bucket: &str, key: &str, v: &str, old: &[u8], good: &dyn Fn(&Card) -> bool, tell: bool) -> Res<Option<Card>> {
+    /// deletes, as with S3: the file that is there now stays as it is). `past`: see `remove_version_past`.
+    #[allow(clippy::too_many_arguments)]
+    fn end_kept(&mut self, bucket: &str, key: &str, v: &str, old: &[u8], good: &dyn Fn(&Card) -> bool, past: bool, tell: bool) -> Res<Option<Card>> {
         let mut fits = with_id(v);
         fits.pop();
         fits.extend_from_slice(&old[4..]);
@@ -567,6 +596,7 @@ impl Files {
         if !good(&c) {
             return Ok(None);
         }
+        locks::check(&c, past)?;
         // was it the mark that hides the file before it? Then that one comes back, and this decides
         if c.gone
             && self.card(bucket, key)?.is_none()
@@ -589,6 +619,10 @@ impl Files {
     /// Changes what is known of a version, or without `v` of the file that is there now, but not its content nor its place: see `describe`.
     /// Gives the card as it is then. None: there is none, or it is a mark. The time of an older one stays.
     pub fn change_version(&mut self, bucket: &str, key: &str, v: Option<&str>, mut f: impl FnMut(&mut Card)) -> Res<Option<Card>> {
+        self.change_card(bucket, key, v, &mut |c| changed(c, &mut f))
+    }
+    /// The same for anything that is known of it. `to` gives the card that it is to be, which has to have the same place and content.
+    pub(super) fn change_card(&mut self, bucket: &str, key: &str, v: Option<&str>, to: &mut dyn FnMut(&Card) -> Res<Card>) -> Res<Option<Card>> {
         let _bucket = self.hold_bucket(bucket)?;
         let _key = hold_keys(bucket, &[key]);
         // (only in a bucket that keeps no versions can anyone come between)
@@ -596,7 +630,7 @@ impl Files {
             let now = self.card(bucket, key)?;
             self.settle(bucket, key, now.as_ref())?;
             if let Some(n) = now.filter(|n| v.is_none_or(|v| n.version == own(v))) {
-                let new = changed(&n, &mut f)?;
+                let new = to(&n)?;
                 if self.write_difference(&n, &new)? {
                     return Ok(Some(new));
                 }
@@ -604,7 +638,7 @@ impl Files {
             }
             let Some(v) = v else { return Ok(None) };
             let Some(old) = self.kept(bucket, key, &with_id(v), 1)?.pop().map(|d| read(&d)).transpose()?.filter(|c| !c.gone) else { return Ok(None) };
-            let new = Card { at: old.at, ..changed(&old, &mut f)? };
+            let new = Card { at: old.at, ..to(&old)? };
             self.put_kept(std::slice::from_ref(&new), true)?;
             return Ok(Some(new));
         }
@@ -620,7 +654,7 @@ impl Files {
             };
             // (one of the parts' checksums says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, ..old };
+            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, lock: Lock::default(), ..old };
             return match self.put(&new) {
                 Ok(()) => Ok(Some(Card { version: self.made.clone().map_or(String::new(), |v| own(&v).into()), ..new })),
                 Err(e) => {
@@ -794,6 +828,10 @@ impl Versions {
         }
         Some(self.len() - before)
     }
+}
+/// The field of a new bucket that keeps versions from the beginning.
+pub(super) fn put_new(o: &mut Vec<u8>) {
+    o.str(SETTING, "on");
 }
 /// A mark that says that this file is deleted now.
 fn mark_for(bucket: &str, key: &str) -> Card {

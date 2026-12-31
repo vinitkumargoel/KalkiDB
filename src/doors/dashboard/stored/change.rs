@@ -1,9 +1,11 @@
 //! Changing files that are there: what is said of them, and where they are.
 use super::content::{is_key, is_kind};
+use super::who::May;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::doors::files::{Card, Files, HEADERS, Keep, Renamed, Wanted, tags};
+use crate::doors::s3::allow::Act;
 use crate::types::bson::*;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -68,7 +70,7 @@ fn check_words(all: &Pairs) -> Res<()> {
     if all.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MOST_WORDS { bad("All own words of a file have 2 KB together at the most.") } else { Ok(()) }
 }
 /// Changes the type, the headers, the own words and the tags of a file, those that the page sends. Its content stays where it is.
-pub(super) fn describe(files: &mut Files, body: &[u8]) -> Res<()> {
+pub(super) fn describe(files: &mut Files, may: &May, body: &[u8]) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (kind, headers, meta, all) = (opt_str(body, "type").map(str::trim), pairs(body, "headers")?, pairs(body, "meta")?, pairs(body, "tags")?);
     if kind.is_some_and(|k| !is_kind(k)) {
@@ -77,6 +79,8 @@ pub(super) fn describe(files: &mut Files, body: &[u8]) -> Res<()> {
     headers.as_ref().map_or(Ok(()), check_headers)?;
     meta.as_ref().map_or(Ok(()), check_words)?;
     all.as_ref().map_or(Ok(()), |t| tags::check(t, tags::OF_FILE))?;
+    // (with S3 this is a copy of the file onto itself)
+    [Act::GetObject, Act::PutObject].iter().chain(all.is_some().then_some(&Act::PutObjectTagging)).try_for_each(|a| may.need(*a, text("bucket"), text("key")))?;
     let Some(old) = files.card(text("bucket"), text("key"))? else { return bad("This file is not there any more.") };
     // (the person has seen this one)
     if opt_str(body, "etag").is_some_and(|e| e != old.etag) {
@@ -99,6 +103,7 @@ pub(super) fn describe(files: &mut Files, body: &[u8]) -> Res<()> {
 // ---- where it is ----
 
 struct Way<'a> {
+    may: &'a May,
     bucket: &'a str,
     /// What the names have in common that does not go along, and what they get in place of it.
     base: &'a str,
@@ -125,6 +130,16 @@ impl Way<'_> {
         let to = self.target(key)?;
         if self.bucket == self.to_bucket && key == to {
             return bad("This is where it is already.");
+        }
+        self.may.need(Act::GetObject, self.bucket, key)?;
+        self.may.need(Act::PutObject, self.to_bucket, &to)?;
+        if self.moves {
+            self.may.need(Act::DeleteObject, self.bucket, key)?;
+        }
+        // (its tags go along, for whoever may do that)
+        if !(self.may.does(Act::GetObjectTagging, self.bucket, key) && self.may.does(Act::PutObjectTagging, self.to_bucket, &to)) && files.card(self.bucket, key)?.is_some_and(|c| !c.tags.is_empty()) {
+            self.may.need(Act::GetObjectTagging, self.bucket, key)?;
+            self.may.need(Act::PutObjectTagging, self.to_bucket, &to)?;
         }
         // (in the same bucket only its card changes, however large it is. Where versions are kept the old name keeps its own)
         if self.moves && self.bucket == self.to_bucket && files.keeps(self.bucket)? == Keep::Never {
@@ -153,7 +168,7 @@ impl Way<'_> {
             };
             // (a checksum of the parts says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, ..old.clone() };
+            let new = Card { bucket: self.to_bucket.into(), key: to.clone(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, lock: Default::default(), ..old.clone() };
             let put = if self.over { files.put(&new).map(|_| true) } else { files.put_new(&new) };
             if !matches!(put, Ok(true)) {
                 files.let_go_unless_unclear(&new);
@@ -173,10 +188,10 @@ impl Way<'_> {
     }
 }
 /// Copies or moves files: those in `keys`, or all whose names begin with `prefix`. `n`, or `next`, in the answer say where to go on.
-pub(super) fn carry(files: &mut Files, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+pub(super) fn carry(files: &mut Files, may: &May, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (prefix, begun) = (text("prefix"), Instant::now());
-    let way = Way { bucket: text("bucket"), base: text("base"), to_bucket: text("toBucket"), to: text("to"), moves: opt_bool(body, "moves", false), over: opt_bool(body, "over", false) };
+    let way = Way { may, bucket: text("bucket"), base: text("base"), to_bucket: text("toBucket"), to: text("to"), moves: opt_bool(body, "moves", false), over: opt_bool(body, "over", false) };
     if [way.bucket, way.to_bucket].iter().any(|b| !matches!(files.bucket(b), Ok(Some(_)))) {
         return bad("This bucket is not there any more.");
     }
@@ -189,6 +204,7 @@ pub(super) fn carry(files: &mut Files, keys: &[&str], body: &[u8], o: &mut Vec<u
         if prefix.is_empty() {
             return bad("Choose what to copy.");
         }
+        may.need_list(Act::ListBucket, way.bucket, prefix)?;
         // (files that come to a place which is still to be gone through would be taken once more, and again)
         let target = way.target(prefix)?;
         if way.bucket == way.to_bucket && (target.starts_with(prefix) || prefix.starts_with(&target)) {

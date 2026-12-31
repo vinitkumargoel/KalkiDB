@@ -12,7 +12,7 @@ pub mod run;
 pub mod s3;
 pub mod web_server;
 
-use crate::commands::table::{ADMIN, Command, Need, QUIET, row};
+use crate::commands::table::{ADMIN, Command, Need, QUIET, SECRET, row};
 
 /// Starts the thread that looks for what to alert about.
 pub fn watch_alerts(srv: &std::sync::Arc<crate::commands::cmd::Server>) {
@@ -26,6 +26,10 @@ pub const COMMANDS: &[Command] = &[
     row("_fileDrive", files::lend::serve, Need::Cluster("internal")).pooled().with(QUIET),
     row("manageFileDrives", files::drives::command, Need::Signed).pooled().with(ADMIN),
     row("manageS3Keys", s3::command, Need::Signed).pooled().with(ADMIN),
+    row("temporaryS3Keys", s3::temporary, Need::Signed).pooled().with(ADMIN),
+    row("manageS3Access", s3::access, Need::Signed).pooled().with(ADMIN),
     row("manageFileEvents", files::events::command, Need::Signed).pooled().with(ADMIN),
-    row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN),
+    row("manageFileFunctions", files::functions::command, Need::Signed).pooled().with(ADMIN),
+    row("manageFileTargets", files::events::targets::command, Need::Signed).pooled().with(ADMIN | SECRET),
+    row("manageAlerts", alerts::command, Need::Signed).pooled().with(ADMIN | SECRET),
 ];

@@ -55,8 +55,9 @@ The server:
   --filesSpare <n>            so many of them may fail (default: 1 of 2 or 3, 2 of 4 to 7, 3 of 8 to 11, 4 of 12 to 16)
   --filesLend <directories>   lets other servers with the same --keyFile spread their files over these directories of this machine. There they are
                      named <this host>:<port>/<directory>
-  --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, as 127.0.0.1,10.0.0.0/8;
-                     without this only public ones may (docs/files.md)
+  --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, by web or as
+                     Kafka, Redis, PostgreSQL and RabbitMQ, or change files as they are read, as 127.0.0.1,10.0.0.0/8;
+                     without this only public ones may (docs/files.md, docs/event-targets.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);

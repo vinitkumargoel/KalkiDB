@@ -65,7 +65,8 @@ const frames = {
       // options such as --s3 are not torn apart at the end of a line
       filter: ["code"],
       visit(node, ctx) {
-        if (ctx.parent(node).tagName !== "pre" && ctx.textContent(node).length <= 28) ctx.setProperty(node, "className", ["short"]);
+        const length = ctx.textContent(node).length;
+        if (ctx.parent(node).tagName !== "pre" && length <= 28) ctx.setProperty(node, "className", length <= 12 ? ["short", "tiny"] : ["short"]);
       },
     },
     {

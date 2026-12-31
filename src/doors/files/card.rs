@@ -1,4 +1,5 @@
 //! What is known of a file beside its content.
+use super::locks::{self, Lock};
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
 
@@ -38,6 +39,8 @@ pub struct Card {
     /// o: which of the versions of its key is newer: the one with the higher number. 0, and then not in the document: it was stored when
     /// its bucket kept no versions. See versions.rs.
     pub order: i64,
+    /// lock: what keeps this version from being deleted, if anything does. See locks.rs.
+    pub lock: Lock,
     /// gone: this is no file, but says that there is none since then. Only among the versions.
     pub gone: bool,
     /// at: when it was stored, in milliseconds.
@@ -68,7 +71,7 @@ impl Card {
     pub fn same(&self) -> Vec<u8> {
         let d = self.write();
         doc(|o| {
-            for k in ["e", "t", "h", "m", "g", "v", "o", "at"] {
+            for k in ["e", "t", "h", "m", "g", "v", "o", locks::FIELD, "at"] {
                 match get(&d, k.as_bytes()) {
                     Some(e) => o.el(&e),
                     None => o.doc(k, &doc(|o| o.bool("$exists", false))),
@@ -106,6 +109,9 @@ impl Card {
             }
             if self.order != 0 {
                 o.i64("o", self.order);
+            }
+            if !self.lock.is_none() {
+                o.doc(locks::FIELD, &self.lock.write());
             }
             if self.gone {
                 o.bool("gone", true);
@@ -146,6 +152,7 @@ impl Card {
             tags: pairs(b"g"),
             version: text("v").unwrap_or_default(),
             order: opt_int(d, "o", 0),
+            lock: Lock::of(d)?,
             gone: opt_bool(d, "gone", false),
             at: get(d, b"at").filter(|e| e.t == DATE)?.millis(),
             pieces: Card::pieces_of(d)?,
@@ -176,6 +183,7 @@ mod tests {
             tags: pair("a", "b"),
             version: "7".into(),
             order: 1 << 40,
+            lock: Lock { until: Some((locks::Mode::Governance, 7)), held: true },
             gone: true,
             at: 5,
             pieces: vec![Piece { id: [7; 12], len: 1 << 40 }, Piece { id: [8; 12], len: 0 }],

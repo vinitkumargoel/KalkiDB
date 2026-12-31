@@ -12,6 +12,7 @@ use super::sign::{self, Payload, Signed, escape};
 use super::xml::{all, malformed, put as element, text};
 use super::{Call, Query, host, objects, plain};
 use crate::base::clock::now_ms;
+use crate::doors::files::events;
 use crate::doors::web_server::{Answer, Method, Request, Visit};
 use parts::{Parts, one_file};
 use policy::Fields;
@@ -117,7 +118,7 @@ fn headers(fields: &Fields) -> Result<Vec<(String, String)>, No> {
             "acl" | "x-amz-acl" if matches!(&value[..], "" | "private" | "bucket-owner-full-control" | "bucket-owner-read") => continue,
             "acl" | "x-amz-acl" => return Err(not_here("access for others than the keys")),
             "tagging" => ("x-amz-tagging", tags(value)?),
-            "x-amz-storage-class" => (&name[..], value.clone()),
+            "x-amz-storage-class" | "x-amz-object-lock-mode" | "x-amz-object-lock-retain-until-date" | "x-amz-object-lock-legal-hold" => (&name[..], value.clone()),
             "x-amz-server-side-encryption" if value == "AES256" => (&name[..], value.clone()),
             n if n.starts_with("x-amz-meta-") || n.starts_with("x-amz-checksum-") => (n, value.clone()),
             n if n.starts_with("x-amz-") => return Err(not_here(&format!("the field {n} of a form"))),
@@ -139,7 +140,9 @@ fn tags(xml: &str) -> Result<String, No> {
 }
 /// Stores the file, and answers in the way that the form asks for.
 pub fn store(c: &mut Call) -> Result<Answer, No> {
+    let how = events::made_by(events::POST);
     let mut a = objects::put(c)?;
+    drop(how);
     let etag = a.more.lines().find_map(|l| l.strip_prefix("ETag: ")).unwrap_or("").to_string();
     let field = |name| c.r.header(name);
     if let Some(to) = field("success_action_redirect").or(field("redirect")).and_then(|u| forward(u, &c.bucket, &c.key, &etag)) {
@@ -194,7 +197,7 @@ mod tests {
         assert_eq!(of("x-amz-meta-a", "ü").unwrap(), is("x-amz-meta-a", "ü"));
         assert_eq!(of("tagging", "<Tagging><TagSet><Tag><Key>a b</Key><Value>&amp;</Value></Tag><Tag><Key>c</Key><Value></Value></Tag></TagSet></Tagging>").unwrap(), is("x-amz-tagging", "a%20b=%26&c="));
         // what would change the way in which the request is read
-        for name in ["x-amz-copy-source", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-content-sha256", "x-amz-server-side-encryption-customer-key", "x-amz-object-lock-mode"] {
+        for name in ["x-amz-copy-source", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-content-sha256", "x-amz-server-side-encryption-customer-key", "x-amz-bypass-governance-retention"] {
             assert_eq!(of(name, "1").unwrap_err().code, "NotImplemented", "{name}");
         }
         assert_eq!(of("acl", "public-read").unwrap_err().code, "NotImplemented");

@@ -14,7 +14,7 @@
 //! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
 //!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, numbers, rules};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, locks, numbers, rules};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -68,6 +68,7 @@ impl Times {
 }
 /// Begins with it, in a thread of its own. Costs nothing on a server that has no files.
 pub fn tend(srv: &Arc<Server>) {
+    locks::now(); // (a jump of the clock is one from here on)
     let srv = srv.clone();
     if let Err(e) = std::thread::Builder::new().name("files".into()).stack_size(4 << 20).spawn(move || Tending::new(srv).run()) {
         say('W', "STORAGE", &format!("the space of deleted files will not be freed before a restart: {e}"));
@@ -114,6 +115,7 @@ impl Tending {
                 rules.clock_was_set(by);
             }
             clock = (Instant::now(), now_ms());
+            locks::now();
             // while somebody copies the data directory, it rests
             if gate::shut() {
                 continue;

@@ -24,7 +24,7 @@ Three words of S3 come up below. A **bucket** holds files, much as a top folder 
    The database listens on port 27017, the dashboard on 28017 and S3 on 31017. All of them answer only the same machine.
 
 2. Open <http://localhost:28017> on that machine. It asks you to make the first user, who may do everything.
-3. Go to **Buckets**, tab **Keys**, and press **New key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
+3. Go to **Buckets**, tab **Keys**, and press **Create key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
 4. Copy the **id** and the **secret**. The secret is shown only this once.
 
 Without a browser, make the user and the key in [the shell](shell.md):
@@ -50,7 +50,11 @@ db.adminCommand({ manageS3Keys: "create", label: "photo upload", access: [{ buck
 | `write` | also store, replace, copy, rename, tag and delete them |
 | `manage` | also make and delete the bucket, change its settings, and delete older versions for good |
 
+For one folder, single actions or conditions, use [finer access rights](security.md#limit-a-key-to-a-folder).
+
 A key can end on a day (`expires`) and be limited to addresses (`from: ["10.0.0.0/8"]`). In a container, add `--s3 0.0.0.0:31017` to the server's options and publish the port, for example with `-p 127.0.0.1:31017:31017`.
+
+A phone or a build job shouldn't hold a secret that lasts. Your server can trade its key for one that ends after minutes, with `AssumeRole` of Amazon's libraries, or you make one on the dashboard's page **Buckets**, tab **Keys**, under **Temporary keys**. It never does more than the key or user that it comes from.
 
 ## Upload your first file with the AWS CLI
 
@@ -215,9 +219,9 @@ db.adminCommand({ filesStatus: 1 })
 
 ## What works with S3's protocol, and what doesn't
 
-Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
+Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
 
-**Not there:** object lock, access lists, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
+**Not there:** access lists beyond `private`, replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 
 A request to change something the server can't do is refused with the code `NotImplemented`, and nothing is changed. [Every S3 action by name, and the limits](s3-compatibility.md)
 
@@ -251,7 +255,7 @@ For addresses such as `photos.files.example.com`, start with `--s3Domain files.e
 - **Your files must survive the loss of a building or an account.** Amazon S3 keeps them in several data centres. Here they are on one disk, or on those of your replica set, and a backup elsewhere is up to you.
 - **They don't fit on one machine.** Files can't be spread over several here.
 - **Many people far away download them.** A service with a network of its own, or a cache in front of this server, is faster.
-- **You need** object lock, policies for many different users, or another part that is missing above.
+- **You need** another part that is missing above.
 
 The protocol is the same, so moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.
 

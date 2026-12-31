@@ -15,7 +15,7 @@ import GuideLink from "./GuideLink.astro";
   <ul>
     <li>
       <h3>File storage is new, and not all of S3</h3>
-      <p>It came at the end of December 2026 and lacks object lock, access lists and encryption, among others. Keep a copy of what you can't lose. <a href="/s3-compatible-storage">What works</a></p>
+      <p>It came at the end of December 2026 and lacks access lists and encryption, among others. Keep a copy of what you can't lose. <a href="/s3-compatible-storage">What works</a></p>
     </li>
     <li>
       <h3>Files are on your own disks</h3>
@@ -23,7 +23,7 @@ import GuideLink from "./GuideLink.astro";
     </li>
     <li>
       <h3>Indexes must fit in memory</h3>
-      <p>A million documents with one extra index take 23 MB. When indexes fill the memory, new documents are refused.</p>
+      <p>The indexes of a million documents, with one extra, take 23 MB. When indexes fill the memory, new documents are refused.</p>
     </li>
     <li>
       <h3>Sharding is new</h3>
@@ -34,8 +34,8 @@ import GuideLink from "./GuideLink.astro";
       <p>As with MongoDB's defaults. Write with <code>j: true</code> what must not be lost. A crash of the database alone loses no answered write.</p>
     </li>
     <li>
-      <h3>No vector search, Atlas Search or OAuth</h3>
-      <p>There is text search and geo search. Agents need a key, so programs that can only sign in with OAuth can't connect yet.</p>
+      <h3>No vector index, Atlas Search or OAuth</h3>
+      <p>There is text search and geo search, and vectors are compared document by document. Agents need a key, so programs that can only sign in with OAuth can't connect yet.</p>
     </li>
   </ul>
 </section>

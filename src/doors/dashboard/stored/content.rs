@@ -1,14 +1,15 @@
 //! The content of files, both ways, at /file?bucket=..&key=..
-use super::{may_read, may_write, parts, zip};
+use super::who::May;
+use super::{parts, zip};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::{Md5, hex};
 use crate::commands::cmd::{Server, Session};
 use crate::doors::files::room::What;
 use crate::doors::files::{Card, Files, Piece};
+use crate::doors::s3::allow::Act;
 use crate::doors::s3::{self, Part, Query};
 use crate::doors::web_server::{Answer, Request, Visit, refuse};
-use crate::types::bson::*;
 use std::io::{self, Read};
 use std::sync::Arc;
 
@@ -98,13 +99,14 @@ type Content = Box<dyn Read + Send>;
 pub fn send(v: &mut Visit, r: &Request, sess: &mut Session) -> Answer {
     let srv = v.server().clone();
     if let Some(q) = Query::read(&r.query).filter(|q| q.has("zip")) {
-        return match may_read(&srv, sess, EMPTY) {
-            Ok(()) => zip::send(v, &srv, q.get("zip").unwrap_or("")),
+        return match May::of(&srv, sess) {
+            Ok(may) => zip::send(v, &srv, may, sess.users.first().map_or("", |u| &u.0), q.get("zip").unwrap_or("")),
             Err(e) => refused(&e),
         };
     }
     let Some((bucket, key, q)) = place(r) else { return refuse("400 Bad Request", "The name of this file can't be read.") };
-    let done = may_read(&srv, sess, EMPTY).and_then(|_| {
+    let done = May::of(&srv, sess).and_then(|may| {
+        may.need(if q.get("version").is_some_and(|v| !v.is_empty()) { Act::GetObjectVersion } else { Act::GetObject }, &bucket, &key)?;
         let mut files = Files::new(&srv);
         for _ in 0..5 {
             let card = match q.get("version") {
@@ -217,7 +219,7 @@ pub fn take(v: &mut Visit, r: &Request, sess: &mut Session) -> io::Result<Answer
     let done = match place(r) {
         None => bad("A file's name is UTF-8, with at most 1024 bytes and no NUL."),
         Some(_) if r.len as u64 > LARGEST => bad("One request can have 5 GB. Larger files come in parts."),
-        Some((bucket, key, q)) => may_write(&srv, sess, EMPTY).and_then(|_| match q.get("upload") {
+        Some((bucket, key, q)) => May::of(&srv, sess).and_then(|may| may.need(Act::PutObject, &bucket, &key)).and_then(|_| match q.get("upload") {
             Some(id) => parts::take(v, r, &srv, sess, &bucket, &key, id, q.get("part").unwrap_or("")),
             None => store(v, r, &srv, sess, bucket, key, q.get("type").unwrap_or("")),
         }),
@@ -267,15 +269,15 @@ fn store(v: &mut Visit, r: &Request, srv: &Arc<Server>, sess: &mut Session, buck
     let room = files.coming(&bucket, What::File(&key), r.len as u64)?;
     let (pieces, md5) = blob(v, r, &files)?;
     drop(room);
-    still_may(srv, sess, &files, &pieces)?;
+    still_may(srv, sess, &bucket, &key, &files, &pieces)?;
     let size = pieces.iter().map(|p| p.len).sum();
     // (if this fails, the card may be there all the same, only not confirmed by other members)
     let card = Card { bucket, key, size, etag: hex(&md5), kind: kind_of(kind).into(), at: now_ms(), pieces, ..Card::default() };
     files.put(&card).inspect_err(|_| files.let_go_unless_unclear(&card))
 }
 /// The content of a file took its time to come: may whoever sends it still store it? If not, it goes.
-pub(super) fn still_may(srv: &Server, sess: &mut Session, files: &Files, pieces: &[Piece]) -> Res<()> {
-    may_write(srv, sess, EMPTY).inspect_err(|_| files.drop_blobs(&pieces.iter().map(|p| p.id).collect::<Vec<_>>()))
+pub(super) fn still_may(srv: &Server, sess: &mut Session, bucket: &str, key: &str, files: &Files, pieces: &[Piece]) -> Res<()> {
+    May::of(srv, sess).and_then(|m| m.need(Act::PutObject, bucket, key)).inspect_err(|_| files.drop_blobs(&pieces.iter().map(|p| p.id).collect::<Vec<_>>()))
 }
 /// The type of a file as a browser says it. It goes into a header later: anything but plain letters could end that.
 pub(super) fn kind_of(kind: &str) -> &str {

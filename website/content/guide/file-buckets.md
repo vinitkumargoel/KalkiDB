@@ -62,6 +62,15 @@ aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", 
 
 `http://host:31017/photos/public/cat.jpg` then works without a key. `aws s3api delete-bucket-policy --bucket photos` closes it again.
 
+A bucket policy can also name access keys and users, and refuse something to all. This one closes a folder, whatever else a key may do:
+
+```bash title="aws"
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::photos/private/*"}]}'
+```
+
+To name a key or a user, write `"Principal": {"AWS": "arn:aws:iam:::user/KALKI…"}` with the id of the key or the name of the user. [More about access rights](security.md#limit-a-key-to-a-folder)
+
 ## Host a static website from a bucket
 
 ```bash title="aws"
@@ -101,5 +110,25 @@ ok = hmac.compare_digest(mine, v1) and abs(time.time() - int(t)) < 300
 - Addresses in private networks are refused unless `--fileEventsTo` names them, as `--fileEventsTo 127.0.0.1,10.0.0.0/8`.
 
 `{ manageFileEvents: "test", … }` sends a test message, and `"renew"` makes a new secret.
+
+## Send events to Kafka, Redis, PostgreSQL or RabbitMQ
+
+Make a target once for the server, on the dashboard's page **Event targets** or with a command. Then name it in a bucket's settings, or in S3's own notification setting:
+
+```js title="shell auth"
+db.adminCommand({ manageFileTargets: "create", target: { name: "stream", kind: "kafka", host: "kafka.example.com:9092", topic: "files" } })
+db.adminCommand({ manageFileTargets: "list" })
+```
+
+```python
+s3.put_bucket_notification_configuration(Bucket="photos", NotificationConfiguration={"QueueConfigurations": [
+    {"QueueArn": "arn:kalkidb:sqs::stream:kafka", "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]}]})
+```
+
+- The kinds are `kafka`, `redis`, `postgresql`, `amqp` (RabbitMQ) and `webhook`. MySQL, NATS, MQTT, NSQ and Elasticsearch are not among them.
+- Redis and PostgreSQL can also hold a mirror: one entry for each file that is there.
+- Messages wait for up to a day while a target is away, and uploads never wait for it.
+
+[All settings of targets](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/event-targets.md) are in the source's documentation.
 
 **Next:** [keep small images in the database](small-files.md), or [back up the files](backups.md).
