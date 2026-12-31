@@ -158,6 +158,6 @@ fn indexes(c: &Coll, (host, shard): (&str, Option<&str>), start: i64, o: &mut Ve
         one("_id_", &crate::storage::store::id_key(), d.by_id.as_ref().map_or(0, |i| i.uses.load(Relaxed)), start, &crate::storage::store::id_spec(c.rule));
     }
     for i in d.ready() {
-        one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since, &i.def.to_doc());
+        one(&i.def.name, &i.def.key_doc, i.uses.load(Relaxed), i.since.max(start), &i.def.to_doc()); // (the counts begin anew with the server)
     }
 }

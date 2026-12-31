@@ -33,7 +33,7 @@ const isNumber = t => /^\s*[-+]?[\d.,]*\d%?\s*$/.test(t);
 /** So much of a text gets colours, and so many rows of a table are shown. */
 const PAINTED = 65536, CSV_ROWS = 200;
 function textHtml(key, text, cut) {
-  const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0), code = (t, n) => `<div class="code"><div class="nums" aria-hidden="true">${Array.from({ length: Math.max(1, n) }, (_, i) => i + 1).join("\n")}</div><pre class="text" tabindex="0">${t}</pre></div>`;
+  const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0), code = (t, n) => `<div class="f-code"><div class="nums" aria-hidden="true">${Array.from({ length: Math.max(1, n) }, (_, i) => i + 1).join("\n")}</div><pre class="text" tabindex="0">${t}</pre></div>`;
   if (/\.(csv|tsv)$/i.test(key) && text.trim()) {
     const [heads, ...all] = csvRows(text, Infinity), rows = all.slice(0, CSV_ROWS), right = heads.map((_, i) => rows.some(r => r[i]) && rows.every(r => !r[i] || isNumber(r[i])));
     return `<div class="seg two-ways" role="group" aria-label="Show as"><button type="button" data-act="lookas" data-arg="csv" aria-pressed="true">Table</button><button type="button" data-act="lookas" data-arg="code" aria-pressed="false">Text</button></div><div class="csv" tabindex="0"><table><thead><tr>${heads.map((h, i) => `<th class="${right[i] ? "n" : ""}">${esc(plain(h))}</th>`).join("")}</tr></thead><tbody>${rows.map(r => `<tr>${heads.map((_, i) => `<td class="${right[i] ? "n" : ""}">${esc(plain(r[i] ?? ""))}</td>`).join("")}</tr>`).join("")}</tbody></table>${all.length > CSV_ROWS ? `<p class="help">The first ${CSV_ROWS}${cut ? "" : ` of ${num(all.length)}`} rows.</p>` : ""}</div><div hidden>${code(esc(plain(text)), lines)}</div>`;
@@ -85,17 +85,17 @@ ${[["Tags", f.tags], ["Own words", f.meta], ["Headers", f.headers]].map(([t, all
 }
 /** A file as large as the window allows, with the arrow keys leading to the next. */
 async function openLarge(key) {
-  const { file: f } = await askFiles("card", { bucket: F.bucket, key }), [i, n, before, after] = besides(key), was = dlg.open && dlg.className === "large";
+  const { file: f } = await askFiles("card", { bucket: F.bucket, key }), [i, n, before, after] = besides(key), was = dlg.open && dlg.className === "f-large";
   if (dlg.open && !was) return;
   const arrow = (to, k, t) => to ? signBtn("bigfile", k, t, to, `go ${k}`) : "";
-  dlg.className = "large";
-  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("info")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
+  dlg.className = "f-large";
+  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("info")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="f-stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
   if (!was) dlg.showModal();
   dlg.focus();
   if (f.view === "text") loadText(key, "", Number(f.size), "biglook");
 }
 document.addEventListener("keydown", e => {
-  if (!dlg.open || dlg.className !== "large") return;
+  if (!dlg.open || dlg.className !== "f-large") return;
   if (e.key === " " && !e.target.matches("button,a,video,audio")) { e.preventDefault(); return dlg.close() }
   if (/^Arrow(Left|Right)$/.test(e.key) && !e.target.matches("video,audio,.text,.csv")) { e.preventDefault(); $(`.go.${e.key === "ArrowLeft" ? "back" : "next"}`, dlg)?.click() }
 });
@@ -107,7 +107,7 @@ async function loadOlds(key, now, after) {
   if (!box?.isConnected) return;
   const row = v => {
     const here = now === "now" ? v.latest && !v.gone : v.version === now, id = JSON.stringify([key, v.version]);
-    return `<div class="did ${here ? "here" : ""}"><div class="row"><b>${exactly(v.at)}</b><span class="help">${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
+    return `<div class="f-did ${here ? "here" : ""}"><div class="row"><b>${exactly(v.at)}</b><span class="help">${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
   };
   $(".more", box)?.remove();
   if (!after) box.innerHTML = "<section><h3>Versions</h3></section>";

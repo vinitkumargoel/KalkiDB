@@ -101,7 +101,7 @@ function addIndex(place, key, more = {}) {
   const [db, coll] = refs(place), name = nameOf(key), id = `${place} ${name}`;
   D.building.add(id);
   say(`Building index ${name}.`);
-  cmd(db, { createIndexes: coll, indexes: [{ key, name, ...more }] }).then(() => say(`Index ${name} is ready.`), e => ask("The index was not created", `<p>${esc(e.message)}</p>`, "Close", () => {})).finally(() => { D.building.delete(id); if (!dlg.open && side.hidden && ["collections", "slow-queries"].includes(where())) again() });
+  cmd(db, { createIndexes: coll, indexes: [{ key, name, ...more }] }).then(() => say(`Index ${name} is ready.`), e => ask("The index was not created", `<p>${esc(e.message)}</p>`, "Close", () => {})).finally(() => { D.building.delete(id); if (!dlg.open && side.hidden && ["collections", "databases", "slow-queries"].includes(where())) again() });
 }
 
 // ---- what buttons do ----
