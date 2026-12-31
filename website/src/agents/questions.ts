@@ -2,7 +2,7 @@
 export const questions: { question: string; answer: string }[] = [
   {
     question: "Is KalkiDB a vector database?",
-    answer: "No. AI-first means that agents connect to the database itself and work with your documents, under permissions that you set. It can compare vectors document by document, but has no vector index and no $vectorSearch.",
+    answer: "No. AI-first means that agents connect to the database itself and work with your documents, under permissions that you set. It has $vectorSearch, but no vector index: each search compares the vectors document by document.",
   },
   {
     question: "Do I need a separate MCP server?",

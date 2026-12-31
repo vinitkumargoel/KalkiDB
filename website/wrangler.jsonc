@@ -3,10 +3,9 @@
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
   "name": "kalkidb-website",
   "compatibility_date": "2026-12-31",
-  // Without a domain the site is at kalkidb-website.<account>.workers.dev, which public/_headers keeps out of search engines.
-  // With one, name it here. Cloudflare then makes the DNS record and the certificate, and the workers.dev address closes:
-  // "workers_dev": false,
-  // "routes": [{ "pattern": "example.com", "custom_domain": true }],
+  // Cloudflare makes the DNS record and the certificate of the domain. The workers.dev address stays closed.
+  "workers_dev": false,
+  "routes": [{ "pattern": "kalkidb.com", "custom_domain": true }],
   "assets": {
     "directory": "./dist",
     // The site links to /guide, not /guide/, so that is the address of the page and the other one leads there.

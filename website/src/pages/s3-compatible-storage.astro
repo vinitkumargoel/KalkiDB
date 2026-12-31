@@ -20,7 +20,7 @@ const questions = [
   { q: "Are the files encrypted?", a: "Not on the disk: encrypt the disk if you need that. Connections can use TLS, from the server itself or from a proxy in front of it, and backups can be encrypted with a key." },
   { q: "Can visitors of my website upload files directly?", a: "Yes, with a presigned link or a signed HTML form that your server makes for one upload. The access key stays on your server.", href: "/guide/files#let-a-browser-download-or-upload", link: "How to do it" },
   { q: "How do I move files from another S3?", a: "Give rclone both addresses and run rclone sync. The same command takes you back.", href: "/guide/files#copy-files-with-rclone", link: "Set up rclone" },
-  { q: "Can I use it in production?", a: "Not yet. KalkiDB is in beta, and the file storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk, but nobody has used it for real. Keep a copy of what you can't lose." },
+  { q: "Can I use it in production?", a: "Not yet. The file storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk, but nobody has used it for real. Keep a copy of what you can't lose." },
 ];
 ---
 

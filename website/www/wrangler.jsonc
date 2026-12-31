@@ -1,0 +1,9 @@
+// A Worker of its own: the one of the site serves files without a program, so under www it would show every page a second time.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "kalkidb-www-redirect",
+  "main": "index.js",
+  "compatibility_date": "2026-12-31",
+  "workers_dev": false,
+  "routes": [{ "pattern": "www.kalkidb.com", "custom_domain": true }]
+}

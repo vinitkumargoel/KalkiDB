@@ -1,6 +1,6 @@
 # The website
 
-The public site of KalkiDB: the homepage, the numbers and the guide. It is built with [Astro](https://astro.build) into plain files, which any host can serve. It needs Node.js 22.23 or later.
+The public site of KalkiDB, at <https://kalkidb.com>: the homepage, the numbers and the guide. It is built with [Astro](https://astro.build) into plain files, which any host can serve. It needs Node.js 22.23 or later.
 
 ```bash
 cd website
@@ -33,7 +33,7 @@ node tools/check_search.mjs   # after a build: exits with 1 if the guide's searc
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
 - **Nothing loads from other sites:** fonts and scripts are part of the build.
-- **`published` in `src/site.ts`** is off while the repository is private. Turn it on in the change that makes it public: the links to GitHub and the commands to install then appear.
+- **`imagePublished` in `src/site.ts`** is off while the Docker image is not in the registry: the site then says how to load it from the file of a release, whose version is `release`. Turn it on in the change that pushes the image.
 - **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines. Without it there is no canonical address, share picture or `sitemap.xml`, and no address is made up. Run the check with the same `SITE_URL`.
 
 ## Build a page
@@ -48,7 +48,7 @@ A page is a stack of full-width bands, as the database in the logo is a stack of
 | `Code` | code with its file's name, a copy button and marked lines. Always on steel |
 | `Tabs` | a few views of one thing, with the arrow keys. `frame="code"` around `<Code bare>` |
 | `Mark` | works, partly or not there, with a sign and a word |
-| `Closing` | the last band, with what to do now and the word on the beta |
+| `Closing` | the last band, with what to do now |
 
 - Colours are names of `tokens.css`. A `data-tone` changes what the names stand for, so a part looks right on every ground without rules of its own. Only pictures have to choose: on steel, take the one for the dark theme.
 - `.button` and `.button.main`, `.more-link`, `.lead`, `.muted`, `.sr` and `.wrap` are in `base.css`.
@@ -87,5 +87,9 @@ The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/
 3. In the domain's settings at Cloudflare, open **Security > Settings > AI Crawler and Agent access policies**. Search, Agents and Training should each say *Allow (do not block)*, the default for a new domain: a block there would keep out assistants that our `robots.txt` lets in, and with *Bot Preference Sync* on Cloudflare would also write it on top of our `robots.txt`.
 4. Open `https://<domain>/robots.txt` and see that it begins with `User-agent: *` and names the sitemap.
 5. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
+
+To put it online by hand: `SITE_URL=https://kalkidb.com npm run build && npx wrangler deploy`.
+
+`www.kalkidb.com` leads to `kalkidb.com` by a Worker of its own, in `www/`. After a change there: `npx wrangler deploy --config www/wrangler.jsonc`.
 
 To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.

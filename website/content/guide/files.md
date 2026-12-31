@@ -7,7 +7,7 @@ description: "Self-hosted S3-compatible storage in a MongoDB-compatible database
 KalkiDB is one server, written in Rust, with a MongoDB-compatible database and S3-compatible file storage. You run it on your own machine, and your program keeps its documents and its images, films or backups there. It uses MongoDB's drivers for the documents, and the programs and libraries for Amazon's S3 for the files.
 
 > [!NOTE]
-> KalkiDB is in beta, and nobody has run it in production. File storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk. Keep a copy of what you can't lose.
+> Nobody has run KalkiDB in production yet. File storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk. Keep a copy of what you can't lose.
 
 **It fits** when your files fit on the disk of your server and you want one thing to run and back up instead of two. **It doesn't fit** when files must survive the loss of a data centre, or need the disks of several machines: see [when a real S3 is better](#when-a-real-s3-is-better).
 

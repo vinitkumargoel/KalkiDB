@@ -8,7 +8,7 @@ This page is what to know before you rely on KalkiDB. Of the 561 features that a
 
 ## Know this before you rely on it
 
-- **It is in beta.** Nobody has run it in production yet. Sharding and file storage are the newest parts.
+- **It is new.** Nobody has run it in production yet. Sharding and file storage are the newest parts.
 - **Indexes must fit in memory.** Past three quarters of it, new documents are refused.
 - **Some big queries must fit in memory too.** Sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Other stages may hold 512 MB.
 - **After a crash, a start reads and checks all data.** That takes under a second for a gigabyte in the cache, and about 10 seconds for each on a hard disk. After a normal stop it takes milliseconds.
@@ -33,7 +33,7 @@ Free space on the disk: data files can be up to half as large again as the data,
 ## What is missing from the database
 
 - Queryable Encryption (`createEncryptedCollection`). Client-side field level encryption works.
-- Atlas Search and `$vectorSearch`. There is no index for vectors. There are [text indexes and operators for vectors](search.md).
+- An index behind `$search` and `$vectorSearch`. Both [work](search.md#search-with-atlass-commands), but each query reads the whole collection. They don't work in a sharded cluster.
 - FIPS mode.
 - The parts of `serverStatus` about MongoDB's own storage engine.
 - `Proxy`, typed arrays and `with` in server-side JavaScript.

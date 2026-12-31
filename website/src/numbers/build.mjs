@@ -407,7 +407,7 @@ ${head("method", "How to read these", "Benchmarks are easy to bend. This is what
 <div><h3>Compare inside a table</h3><p>The tables come from different machines, settings and days. The same work has different speeds in each.</p></div>
 <div><h3>The settings</h3><p>In the main tests all servers confirm a write the same way. KalkiDB ran with <code>--threads 2</code>, one for each core of the server, where its default is at least 4. The clients had cores of their own on the same machine, so no network is in these times.</p></div>
 <div><h3>Rounds differ</h3><p>Most figures are medians of several rounds. Under "Twelve more situations", the rows that were measured again after a fix come mostly from one quick round, for both databases. In the main tests KalkiDB's rounds differ by up to 26%, and by 44% for writes confirmed on disk. MongoDB's differ by up to a third, and by half for full scans.</p></div>
-<div><h3>It is a beta</h3><p>Nobody has run KalkiDB in production yet. Try it beside MongoDB, with data that you have a copy of.</p></div>
+<div><h3>It is new</h3><p>Nobody has run KalkiDB in production yet. Try it beside MongoDB, with data that you have a copy of.</p></div>
 </div>
 </section>`;
 

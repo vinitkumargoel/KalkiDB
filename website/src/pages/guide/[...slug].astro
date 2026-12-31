@@ -4,9 +4,9 @@ import Page from "../../layouts/Page.astro";
 import Contents from "../../guide/Contents.astro";
 import Search from "../../guide/Search.astro";
 import { allPages, groupId, groupOf, href } from "../../guide/pages";
-import { published } from "../../site";
-import { needsRepository, notPublic } from "../../guide/markdown-copy";
+import { notice } from "../../guide/markdown-copy";
 import { address } from "../../seo";
+import Code from "../../ui/Code.astro";
 import "../../ui/code.css";
 import "../../guide/prose.css";
 
@@ -16,6 +16,7 @@ export async function getStaticPaths() {
 }
 const { page, before, after } = Astro.props;
 const { Content, headings } = await render(page);
+const says = notice(page.id);
 const parts = headings.filter((h) => h.depth === 2);
 const at = (path: string) => address(path, Astro.site);
 const name = groupOf(page);
@@ -77,10 +78,11 @@ const data = [
         </div>
       </header>
       <div class="prose">
-        {!published && needsRepository.includes(page.id) && (
+        {says && (
           <aside class="callout">
-            <p class="kind">Not public yet</p>
-            <p>{notPublic}</p>
+            <p class="kind">{says.kind}</p>
+            <p>{says.text}</p>
+            {says.code && <Code label="Terminal" code={says.code} />}
           </aside>
         )}
         <Content />

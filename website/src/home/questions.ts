@@ -6,13 +6,13 @@ import { published } from "../site";
 export const questions: { question: string; answer: string; page?: string; link?: string }[] = [
   {
     question: "What is KalkiDB?",
-    answer: "KalkiDB is an AI-first database that is MongoDB-compatible and S3-compatible, with MCP and HTTP built in, in one server written in Rust. It speaks the protocols of MongoDB 9.0 and Amazon's S3, so drivers and libraries made for those talk to it. It is in beta.",
+    answer: "KalkiDB is an AI-first database that is MongoDB-compatible and S3-compatible, with MCP and HTTP built in, in one server written in Rust. It speaks the protocols of MongoDB 9.0 and Amazon's S3, so drivers and libraries made for those talk to it.",
     page: "introduction",
     link: "What KalkiDB is",
   },
   {
     question: "Is KalkiDB a MongoDB alternative that works with my driver and Mongoose?",
-    answer: "Yes, MongoDB's drivers, mongosh and Mongoose work with it, and an application usually only needs another address. In our tests 14,369 of 14,423 cases give the same answer as a real MongoDB 9.0.9. Atlas Search, Queryable Encryption and FIPS mode are not there.",
+    answer: "Yes, MongoDB's drivers, mongosh and Mongoose work with it, and an application usually only needs another address. In our tests 14,369 of 14,423 cases give the same answer as a real MongoDB 9.0.9. Queryable Encryption and FIPS mode are not there.",
     page: "connect",
     link: "Connect your application",
   },
@@ -48,7 +48,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Can I use KalkiDB in production?",
-    answer: "Not yet: it is in beta, and nobody has run it in production. A single server is ready for a trial beside MongoDB, on data that you have a copy of.",
+    answer: "Not yet: nobody has run it in production. A single server is ready for a trial beside MongoDB, on data that you have a copy of.",
     page: "limits",
     link: "Limits and differences",
   },
