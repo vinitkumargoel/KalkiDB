@@ -772,6 +772,26 @@ const tests = {
     await p.waitForSelector("text=No document matches");
     await menu("Delete all");
     await p.toast("No document matches this filter");
+    // on a phone the toolbar fits, also with a filter, a long name in the order, and a hidden column
+    for (const width of [360, 390, 540]) {
+      const q = await open(server, { width, hash: "#collections/shop/orders" });
+      await q.waitForSelector("#xgrid");
+      await q.evaluate(() => { localStorage.setItem("explorer.cols", JSON.stringify({ "shop.orders": { hide: ['["total"]'], split: [], wide: {}, first: [] } })) });
+      await q.reload();
+      await q.waitForSelector("#xgrid");
+      await q.click("[data-act=xraw]");
+      await q.fill("#xbar [name=filter]", '{ status: "paid" }');
+      await q.fill("#xbar [name=sort]", "{ a_rather_long_name_of_a_field: -1, total: 1 }");
+      await q.click("#xbar form button.main");
+      await q.waitForSelector(".bulk-open");
+      await q.click("#xbar [data-act=xraw]");
+      await q.waitForSelector("[data-act=xsorts]");
+      await q.waitForSelector(".bulk-open");
+      await q.shot("bulk-" + width);
+      same([width, await q.evaluate(() => [...document.querySelectorAll(".x-tools button")].filter(b => b.checkVisibility() && (b.scrollWidth > b.clientWidth + 1 || b.getBoundingClientRect().right > innerWidth)).map(b => b.textContent.trim()))], [width, []]);
+      same(await q.getByRole("button", { name: "Change all" }).count(), 1);
+      await ended(q);
+    }
     await ended(p);
   },
   async "documents are found, changed, chosen and deleted in the grid"() {

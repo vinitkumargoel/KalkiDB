@@ -4,3 +4,6 @@
 @media(pointer:coarse){.bulk-change{font-size:16px}}
 /* The filter written as text needs the whole line, or the button would squeeze it: the buttons go below. */
 @container left (max-width:1060px){#xbar:has(.bulk-open):has(>.raw){flex-wrap:wrap}#xbar:has(.bulk-open)>.raw{flex:1 0 100%}#xbar:has(.bulk-open)>.raw~.x-tools{width:100%}#xbar:has(.bulk-open)>.raw~.x-tools .seg{margin-left:auto}}
+/* On a narrow page the toolbar has signs only for two of its buttons, whose words are still read out; a long name in the order is cut off.
+   Hidden columns colour the border of their button, as their number has no room. */
+@container left (max-width:540px){.x-tools>*{flex:none}.x-tools>[data-act=xsorts]{flex:0 1 auto;min-width:0}.x-tools>[data-act=xsorts]>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.x-tools>.bulk-open>span,.x-tools>[data-act=xcolumns]>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.x-tools>[data-act=xcolumns]:has(.x-n){border-color:color-mix(in srgb,var(--c0) 45%,var(--card))}}
