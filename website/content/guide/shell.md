@@ -1,11 +1,16 @@
 ---
 title: The shell
-description: A prompt for the commands you know from mongosh, and scripts in JavaScript.
+seo: "KalkiDB shell: a built-in mongosh alternative | KalkiDB"
+description: "kalkidb shell is a built-in alternative to mongosh: a JavaScript prompt for your MongoDB-compatible server, and one-off scripts."
 group: Tools
 order: 20
 ---
 
 `kalkidb shell` is part of the program, so there is nothing to install. `mongosh` works with KalkiDB too.
+
+## Connect to a server
+
+With a [server running](first-steps.md) on this machine, `kalkidb shell` is all you type. A **database** holds **collections**, and a collection holds documents.
 
 ```bash
 kalkidb shell                                         # the database test on localhost:27017
@@ -13,7 +18,21 @@ kalkidb shell shop                                    # another database there
 kalkidb shell "mongodb://ann@db.example.com/shop?authSource=admin"     # another machine; asks for the password
 ```
 
-## At the prompt
+A first try, typed at the prompt:
+
+```text
+test> use shop
+switched to db shop
+shop> db.birds.insertOne({ name: "heron", legs: 2 })
+{
+  acknowledged: true,
+  insertedId: ObjectId('…')
+}
+shop> db.birds.find({ legs: 2 }, { _id: 0 })
+[ { name: 'heron', legs: 2 } ]
+```
+
+## Commands at the prompt
 
 | Type | To |
 | --- | --- |
@@ -31,12 +50,12 @@ Everything is JavaScript, so variables, functions and loops work:
 ```js title="shell"
 const names = ["heron", "crane", "stork"]
 names.forEach((name, i) => db.birds.insertOne({ _id: i, name }))
-db.birds.find().map((b) => b.name.toUpperCase())
+db.birds.find().map((b) => b.name.toUpperCase())    // [ 'HERON', 'CRANE', 'STORK' ]
 ```
 
 A command waits for its answer without `await`.
 
-## In scripts
+## Run scripts and one-off commands
 
 ```bash
 kalkidb shell shop --quiet --eval 'db.birds.countDocuments()'
@@ -57,9 +76,9 @@ echo 'db.birds.drop()' | kalkidb shell shop --quiet
 
 The shell ends with 0 when all went well and with 1 when something failed. `quit(3)` ends it with 3.
 
-If you want JSON in and out, the [command line](command-line.md) is made for that.
+`report.js` is any file of JavaScript that you wrote, with `print()` for what you want to see. If you want JSON in and out, the [command line](command-line.md) is made for that.
 
-## Sign in
+## Sign in with a user and password
 
 | Option | |
 | --- | --- |
@@ -69,9 +88,11 @@ If you want JSON in and out, the [command line](command-line.md) is made for tha
 | `--tls`, `--tlsCAFile <file>` | encrypt, and who signed the server's certificate |
 | `--tlsCertificateKeyFile <file>` | a certificate of your own |
 
+A server started with `--auth` needs a user; [make the first one](security.md#make-the-first-user).
+
 In the environment, `KALKIDB_PASSWORD` holds a password and `KALKIDB_URI` a whole address. Don't write passwords on the command line, where others on the machine can read them.
 
-## Make it yours
+## Change the prompt and settings
 
 `~/.kalkidbrc.js` runs before the prompt appears:
 
@@ -80,9 +101,11 @@ prompt = () => `${db}: `;
 config.set("displayBatchSize", 50);
 ```
 
-## What it doesn't do
+## What differs from mongosh
 
 - `require`, `import`, `fetch` and `setTimeout`. Use `load("file.js")` and `sleep(1000)`.
 - `mongodb+srv://` addresses. Name the hosts instead.
 - Field level encryption, and commands for Atlas.
 - Read from secondaries, unless you connect to one directly.
+
+**Next:** [the command line](command-line.md), [the dashboard](dashboard.md), or [everything you can do with documents](documents.md).

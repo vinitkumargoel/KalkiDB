@@ -1,13 +1,14 @@
 ---
 title: HTTP API
-description: Use the database from Cloudflare Workers and from any language that can send a web request.
+seo: "MongoDB-compatible HTTP API for Workers | KalkiDB"
+description: "An HTTP API for the database: use it from Cloudflare Workers or any language, with a key that opens only the collections you choose."
 group: Tools
 order: 26
 ---
 
-For programs that can't keep a connection to a database. Each program has a key, and each key opens only the collections that you choose. A program that can reach the database's port is better off with [a driver](connect.md).
+Send web requests with JSON to the database, instead of using a driver. It is for programs that can't keep a connection to a database, such as a Cloudflare Worker. Each program has a key, and each key opens only the collections that you choose. A program that can reach the database's port is better off with [a driver](connect.md).
 
-## Turn it on
+## Turn on the HTTP API and make a key
 
 1. Start the server with `--auth` and `--http`. The usual port is 3000 above the database's:
 
@@ -15,7 +16,7 @@ For programs that can't keep a connection to a database. Each program has a key,
    kalkidb --auth --http 30017
    ```
 
-2. In the dashboard, open **API keys** and press **New key**. Or make one in the shell:
+2. Open the dashboard at <http://localhost:28017>. The first time, [make the first user](dashboard.md#sign-in-and-make-the-first-user). Then open **API keys** and press **New key**. Or make one in the shell:
 
    ```js title="shell auth"
    db.adminCommand({
@@ -25,16 +26,19 @@ For programs that can't keep a connection to a database. Each program has a key,
    }).key
    ```
 
-3. Try it:
+3. Copy the key, which is shown once. Put it into `KEY`, and try it:
 
    ```bash
+   export KEY='paste the key here'
    curl http://localhost:30017/v1/command -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
      -d '{"find": "orders", "limit": 5, "$db": "shop"}'
    ```
 
-## Send a command
+   The answer is JSON, with the documents in `cursor.firstBatch` and `"ok": 1`. An empty list only means that nothing is stored yet.
 
-`POST /v1/command` takes any [command](features.md) that the key allows, with the database in `$db`, and gives its reply. The JSON is extended JSON, as on the [command line](command-line.md#json).
+## Send a command with JSON
+
+`POST /v1/command` takes any [command](features.md) that the key allows, with the database in `$db`, and gives its reply. The JSON is extended JSON, as on the [command line](command-line.md#send-and-read-json).
 
 ```python
 import os, requests
@@ -51,7 +55,7 @@ orders = run({"find": "orders", "filter": {"item": "tea"}, "$db": "shop"})["curs
 
 When a result doesn't fit into one answer, `cursor.id` isn't 0. Then send `{"getMore": <id>, "collection": "orders", "$db": "shop"}` until it is.
 
-## Several at once
+## Send several commands, or a transaction
 
 `POST /v1/batch` runs up to 100 commands. With `transaction`, all are done or none, which needs a [replica set](transactions.md#turn-them-on):
 
@@ -62,7 +66,7 @@ When a result doesn't fit into one answer, `cursor.id` isn't 0. Then send `{"get
 ] }
 ```
 
-## The JavaScript package
+## Use the JavaScript package in Cloudflare Workers
 
 `@kalkidb/http` has the methods of MongoDB's driver and works in Cloudflare Workers, Node.js, Deno and Bun:
 
@@ -76,7 +80,7 @@ const newest = await orders.find().sort({ _id: -1 }).limit(20).toArray();
 
 It isn't on npm yet: run `npm install && npm pack` in `packages/http` of the repository, and install the file that this makes.
 
-## Levels
+## What a key may do
 
 | Level | Allows |
 | --- | --- |
@@ -97,7 +101,7 @@ db.adminCommand({ manageApiKeys: "delete", id: key.id })
 > [!WARNING]
 > Never put a key into a page that a browser loads. Let the browser ask your own program, and that one the database. The server refuses requests from web pages.
 
-## On a domain
+## Put it on a domain with HTTPS
 
 `--http` listens on its own machine only, so put something with a certificate in front of it. With Caddy this is all:
 
@@ -122,10 +126,12 @@ With nginx, add `client_max_body_size 24m;`. With a Cloudflare Tunnel, no port o
 
 `GET /v1/health` needs no key and says that the server is on.
 
-## Programs for the Atlas Data API
+## Move from the Atlas Data API
 
 MongoDB ended that service in September 2025. Its requests work here: replace `https://data.mongodb-api.com` by your own address, and the API key by one of yours.
 
 ## Not there yet
 
 Change streams, sharded clusters and OAuth.
+
+**Next:** [the command line](command-line.md), or [secure the server](security.md).

@@ -1,13 +1,14 @@
 ---
 title: AI agents over MCP
-description: Let Claude Code, Cursor and others query your data, hide what they must not see, and approve each change.
+seo: "MCP server for your database, with approvals | KalkiDB"
+description: "The database is its own MCP server: let Claude Code or Cursor query data, hide fields, and approve each change before it happens."
 group: Tools
 order: 25
 ---
 
-The server speaks the Model Context Protocol itself, so there is nothing else to install. At first an agent can only read what you choose. It changes something only with your permission.
+MCP (Model Context Protocol) is how AI agents such as Claude Code and Cursor use outside tools. KalkiDB speaks it itself, so there is nothing else to install. At first an agent can only read what you choose. It changes something only with your permission.
 
-## Let one in
+## Connect Claude Code or another agent
 
 1. Start the server with `--auth` and `--mcp`:
 
@@ -15,7 +16,7 @@ The server speaks the Model Context Protocol itself, so there is nothing else to
    kalkidb --auth --mcp 29017
    ```
 
-2. In the dashboard, open **Agents** and press **New agent**. Choose which collections it may use, which fields stay hidden, and what it may change.
+2. Open the dashboard at <http://localhost:28017>. The first time, [make the first user](dashboard.md#sign-in-and-make-the-first-user). Then open **Agents** and press **New agent**. Choose which collections it may use, which fields stay hidden, and what it may change.
 3. Copy the key, which is shown once. For Claude Code:
 
    ```bash
@@ -24,12 +25,12 @@ The server speaks the Model Context Protocol itself, so there is nothing else to
 
    Other programs need the same two things: the address `http://localhost:29017/mcp`, and the header.
 
-Then ask, for example, "Why is the search for orders slow?"
+In Claude Code, `/mcp` then shows `kalkidb` as connected. Ask, for example, "Why is the search for orders slow?"
 
 > [!NOTE]
 > Programs that can only sign in through a browser (OAuth), such as ChatGPT and the connectors of claude.ai, can't connect yet.
 
-## What an agent can use
+## Tools an agent gets
 
 | You allow | It gets these tools |
 | --- | --- |
@@ -42,14 +43,14 @@ Then ask, for example, "Why is the search for orders slow?"
 
 An agent only hears of the tools that it may use. A role in the database limits it as well.
 
-## Hide fields
+## Hide fields from the agent
 
 Name the fields that an agent must not see, such as `email` or `card.number`. They are taken out before its query runs, so it can't search or sort by them either.
 
 - A collection with hidden fields can't be joined or changed by the agent.
 - A view can show a hidden field under another name. Look at your views before you give a whole database.
 
-## Approve changes
+## Approve changes before they happen
 
 Each of the five kinds of change (add, change and delete documents, create, drop) is **No**, **After approval** or **Yes**. New agents have No everywhere, and dropping always needs an approval.
 
@@ -59,13 +60,13 @@ With **After approval**, nothing happens until you say so. The page Agents and t
 - **It happens with your rights,** so you need the right to do the same yourself.
 - **After 24 hours** a request expires.
 
-## See what was changed
+## See what an agent changed
 
 **What agents changed** lists every change, with each document before and after. It is written down before the change is made, and nobody can edit it through the database. It is kept for a year; `--agentHistory 30` keeps 30 days.
 
 There is no button to undo a change, but the documents from before are there to put back.
 
-## Limits
+## Limits on each call
 
 | Limit | At first | Most |
 | --- | ---: | ---: |
@@ -80,7 +81,7 @@ A search that would read all of a collection with more than 100,000 documents is
 
 **Stop** ends an agent from its next call on, and **Stop all** ends all of them.
 
-## Stay safe
+## Keep it safe
 
 > [!WARNING]
 > Documents can hold text that tries to give orders to the AI. Let an agent that reads text from strangers ask before each change.
@@ -90,3 +91,5 @@ A search that would read all of a collection with more than 100,000 documents is
 - Sharded clusters can't be used by agents yet.
 
 An agent with a terminal can also use the [command line](command-line.md). That has every operation, but no approvals and no hidden fields.
+
+**Next:** [use the dashboard](dashboard.md), or [secure the server](security.md).
