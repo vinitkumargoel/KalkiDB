@@ -1,9 +1,12 @@
 //! The dashboard. Its pages ask for everything with the commands that drivers use too, so that the roles of whoever has signed in decide
 //! what they get. Commands and answers are BSON: no type gets lost on the way, and a form on another website can't send it.
 mod bucket;
+mod console;
 mod files;
 mod logins;
 mod logs;
+mod second;
+mod sso;
 mod storage;
 mod stored;
 
@@ -11,13 +14,17 @@ use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
-use crate::commands::{kept, params, recent, status};
+use crate::commands::{history, kept, params, recent, status};
 use crate::doors::http::apps;
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::doors::{agents, http};
+use crate::storage::people::User;
 use crate::types::bson::*;
+pub use console::{Console, Line};
 use logins::Logins;
+use second::{Checked, Second, TwoStep};
+use sso::Sso;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
@@ -37,16 +44,22 @@ pub struct Others {
     pub agents: Option<SocketAddr>,
     pub apps: Option<(SocketAddr, Arc<http::Door>)>,
     pub s3: Option<SocketAddr>,
+    /// What runs the lines of the page Console, where the program has it.
+    pub console: Option<Box<dyn Console>>,
 }
 struct Dashboard {
     others: Others,
     logins: Logins,
+    second: Second,
+    /// Single sign-on, if a provider is set.
+    sso: Option<Sso>,
 }
 /// Serves the dashboard from now on.
 pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, others: Others) -> io::Result<SocketAddr> {
     recent::start(srv);
-    let logins = Logins::new(all[0].local_addr()?.port());
-    web_server::start(srv, all, "dashboard", Dashboard { others, logins }, |_, url| crate::base::report::say('I', "CONTROL", &format!("dashboard on {url}")))
+    let port = all[0].local_addr()?.port();
+    let (logins, sso) = (Logins::new(port), Sso::from_environment(port).filter(|_| srv.auth));
+    web_server::start(srv, all, "dashboard", Dashboard { others, logins, second: Second::default(), sso }, |_, url| crate::base::report::say('I', "CONTROL", &format!("dashboard on {url}")))
 }
 fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
     answer(BSON, doc(f))
@@ -68,6 +81,9 @@ impl Service for Dashboard {
         }
         if r.path == "/file" {
             return self.file(v, r);
+        }
+        if r.method == Method::Get && matches!(&r.path[..], "/sso/start" | "/sso/callback") {
+            return Ok(self.single(v, r));
         }
         if r.method != Method::Post {
             v.stay(!r.last && r.len == 0);
@@ -106,7 +122,39 @@ impl Dashboard {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
         let mut sess = run::session(&srv, NAME, v.peer(), user.as_ref());
-        if comes { stored::take(v, r, &mut sess) } else { Ok(stored::send(v, r, &mut sess)) }
+        sess.person = true;
+        if !comes {
+            return Ok(stored::send(v, r, &mut sess));
+        }
+        let done = stored::take(v, r, &mut sess)?;
+        // (a part of a large file is noted when all of them are put together)
+        if done.code.starts_with("200") && sso::part(&r.query, "upload").is_none()
+            && let Some(h) = srv.history.get()
+        {
+            let on = ["bucket", "key"].iter().filter_map(|k| sso::part(&r.query, k)).collect::<Vec<_>>().join("/");
+            let by = user.as_ref().map_or(String::new(), |u| format!("{}@{}", u.0.0, u.0.1));
+            h.add(&history::Change { by: &by, from: &v.peer().client.to_string(), via: NAME, did: "files: upload", on: &on, ..Default::default() });
+        }
+        Ok(done)
+    }
+    /// The way to the provider of single sign-on, and back.
+    fn single(&self, v: &Visit, r: &Request) -> Answer {
+        let srv = v.server();
+        let Some(sso) = &self.sso else { return refuse("404 Not Found", "There is no single sign-on on this server.") };
+        let encrypted = v.encrypted();
+        if r.path == "/sso/start" {
+            return sso.start(r, encrypted);
+        }
+        let name = match sso.finish(r, encrypted) {
+            Ok(n) => n,
+            Err(a) => return a,
+        };
+        // a user that is made for this is of $external, which has no passwords; one that is there already may sign in too
+        let user = srv.db.catalog().ok().and_then(|c| {
+            ["$external", "admin"].iter().find_map(|db| c.users.iter().find(|u| u.db == *db && u.name == name && u.settings_field().is_none()).cloned())
+        });
+        let Some(u) = user else { return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one.")) };
+        sso::go("/", self.logins.open(&u, encrypted) + &sso.done(encrypted))
     }
 }
 
@@ -139,18 +187,21 @@ impl Ask<'_> {
             "/api/past" => self.own("serverStatus", recent::past),
             // what others ran shows the values they looked for, as the list of running operations does
             "/api/slow" => self.own("inprog", recent::slow),
-            "/api/limit" => self.own("setParameter", kept::set_slow),
+            "/api/limit" => self.setting(kept::set_slow),
             "/api/settings" => self.own("getParameter", kept::list),
-            "/api/setting" => self.own("setParameter", kept::change),
-            "/api/agents" => self.manage(|sess, by, o| agents::manage(self.srv, sess, by, self.body, o)),
+            "/api/setting" => self.setting(kept::change),
+            "/api/agents" => self.noted("agent", &["list", "writes", "write", "log"], |sess, by, o| agents::manage(self.srv, sess, by, self.body, o)),
             "/api/keys" => {
                 let door = self.board.others.apps.as_ref().map(|a| &*a.1);
-                self.manage(|sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
+                self.noted("API key", &["list"], |sess, by, o| apps::manage(self.srv, sess, door, by, self.body, o))
             }
-            "/api/files" => self.manage(|sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
-            "/api/bucket" => self.manage(|sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
-            "/api/storage" => self.manage(|sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
+            "/api/files" => self.noted("files", &["buckets", "list", "find", "card", "there", "zip", "versions", "deleted", "begin", "parts", "giveUp"], |sess, by, o| stored::manage(self.srv, sess, by, self.body, o)),
+            "/api/bucket" => self.noted("bucket", &["settings", "uploads"], |sess, by, o| bucket::manage(self.srv, sess, by, self.body, o)),
+            "/api/storage" => self.noted("storage", &["health", "usage", "requests"], |sess, by, o| storage::manage(self.srv, sess, by, self.body, o)),
             "/api/logs" => self.logs(),
+            "/api/console" => self.console(),
+            "/api/twostep" => self.two_step(),
+            "/api/changes" => self.changes(),
             "/api/signout" => {
                 let mut a = reply(|_| {});
                 a.more = self.board.logins.close(&self.r.cookie, self.visit.encrypted());
@@ -160,7 +211,41 @@ impl Ask<'_> {
         }
     }
     fn session(&self) -> Session {
-        run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref())
+        let mut s = run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref());
+        s.person = true;
+        s
+    }
+    /// Changes a setting of the server's, and notes that in the change log.
+    fn setting(&self, f: fn(&mut Cx, &mut Vec<u8>) -> Res<()>) -> Answer {
+        let a = self.own("setParameter", f);
+        if get(&a.body, b"ok").is_some_and(|x| x.truthy()) {
+            match opt_str(self.body, "reset") {
+                Some(name) => self.note("setting: reset", "", name),
+                None => {
+                    let set = iter(opt_doc(self.body, "set")).next().map(|e| String::from_utf8_lossy(e.key).into_owned());
+                    self.note("setParameter", "admin", set.as_deref().unwrap_or("slowms"));
+                }
+            }
+        }
+        a
+    }
+    /// Puts into the change log something that a person did here and that is no command.
+    fn note(&self, did: &str, on: &str, what: &str) {
+        let Some(h) = self.srv.history.get() else { return };
+        let by = self.user.as_ref().map_or(String::new(), |u| format!("{}@{}", u.0.0, u.0.1));
+        h.add(&history::Change { by: &by, from: &self.visit.peer().client.to_string(), via: NAME, did, on, what, n: None });
+    }
+    /// The same as manage(), and notes what changes something: all that `looks` doesn't name.
+    fn noted(&self, kind: &str, looks: &[&str], f: impl FnOnce(&mut Session, &str, &mut Vec<u8>) -> Res<()>) -> Answer {
+        let text = |k| opt_str(self.body, k).unwrap_or("");
+        let what = text("do");
+        let a = self.manage(f);
+        if !looks.contains(&what) && get(&a.body, b"ok").is_some_and(|x| x.truthy()) {
+            let on = [text("bucket"), text("key")].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("/");
+            let name = [text("label"), text("id"), text("setting")].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+            self.note(&format!("{kind}: {what}"), &on, name);
+        }
+        a
     }
     /// What the pages need to know before anything else.
     fn state(&self) -> Answer {
@@ -171,6 +256,9 @@ impl Ask<'_> {
             if let Some(((user, db), _)) = &self.user {
                 o.str("user", user);
                 o.str("db", db);
+            }
+            if let Some(sso) = &self.board.sso {
+                o.str("sso", &sso.name);
             }
             if srv.auth && self.user.is_none() {
                 return;
@@ -229,10 +317,138 @@ impl Ask<'_> {
         let Some(u) = cat.users.iter().find(|u| known && sess.ids == [u.id]).cloned() else { return wrong() };
         // (whoever looks up a cookie has the logins locked first, and then the catalog)
         drop(cat);
+        if let Some(a) = TwoStep::of(&u).and_then(|two| self.second_step(&u, &two)) {
+            return a;
+        }
         logins.forgive(peer.client);
         let mut a = reply(|_| {});
         a.more = logins.open(&u, self.visit.encrypted());
         a
+    }
+    /// What stands between a right password and the sign-in of a user with a second step. None: nothing any more.
+    fn second_step(&self, u: &User, two: &TwoStep) -> Option<Answer> {
+        let code = opt_str(self.body, "code").unwrap_or("").trim();
+        // (the address is not forgiven here: else who knows the password could try codes without end)
+        if code.is_empty() {
+            return Some(reply(|o| o.bool("code", true)));
+        }
+        let wrong = |why: &str| Some(refuse("403 Forbidden", why));
+        match self.board.second.check(u.id, two, code) {
+            Checked::Right => None,
+            Checked::Wrong => wrong("That code is wrong, or has been used."),
+            Checked::Wait(secs) => {
+                let mut a = refuse("429 Too Many Requests", &format!("Too many wrong codes. Try again in {secs} seconds."));
+                a.more = format!("Retry-After: {secs}\r\n");
+                Some(a)
+            }
+            // a spare code counts once, so it has to be crossed out before it lets anyone in
+            Checked::Spent(left) => {
+                let known = ((u.name.clone(), u.db.clone()), u.id);
+                match second::keep(self.srv, NAME, self.visit.peer(), &known, Some(&left)) {
+                    Ok(()) => None,
+                    Err(_) => wrong("A spare code can't be used on this member of the set. Sign in on the primary, or type a code from your app."),
+                }
+            }
+        }
+    }
+    /// The second step of who has signed in: turning it on and off, and for those who look after users, who else has it.
+    fn two_step(&self) -> Answer {
+        let text = |k| opt_str(self.body, k).unwrap_or("");
+        let Some(user) = self.user.as_ref().filter(|_| self.srv.auth) else { return refuse("400 Bad Request", "This server doesn't ask for a sign-in.") };
+        let ((name, db), id) = user;
+        let Some((_, two)) = second::of(self.srv, name, db) else { return refuse("400 Bad Request", "There is no such user any more.") };
+        let what = text("do");
+        match what {
+            "status" => {
+                return reply(|o| {
+                    o.bool("on", two.is_some());
+                    o.i32("spare", two.as_ref().map_or(0, |t| t.spare_left()) as i32);
+                    // who signs in through a provider only has no password, and has the second step there
+                    o.bool("password", db != "$external");
+                    o.f64("ok", 1.0);
+                });
+            }
+            "who" => {
+                let may = run::with_rights(self.srv, &mut self.session(), self.body, "admin", |cx| cx.need(On::Db("admin"), "viewUser"));
+                return reply(|o| {
+                    let all = if may.is_ok() { second::who(self.srv) } else { vec![] };
+                    o.raw(ARRAY, b"users", &V::array(all.iter().map(|u| V::str(u))).b);
+                    o.f64("ok", 1.0);
+                });
+            }
+            // for someone else who has lost their phone: with the rights of who asks, as the shell would
+            "reset" => {
+                let body = doc(|o| {
+                    o.str("twoStep", text("user"));
+                    o.bool("off", true);
+                    o.str("$db", text("db"));
+                });
+                let r = run::ask(self.srv, &mut self.session(), &body);
+                return r.map_or_else(|e| refuse("403 Forbidden", &e.msg), |_| reply(|o| o.f64("ok", 1.0)));
+            }
+            _ => {}
+        }
+        // all else takes the password again, so that whoever finds a browser signed in can't lock its owner out
+        let (logins, peer) = (&self.board.logins, self.visit.peer());
+        if what != "on" {
+            if let Err(secs) = logins.may_try(peer.client) {
+                return refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
+            }
+            if !second::password_holds(self.srv, name, db, text("pwd")) {
+                return refuse("403 Forbidden", "The password is wrong.");
+            }
+            logins.forgive(peer.client);
+        }
+        let keep = |new: Option<&[u8]>| second::keep(self.srv, NAME, peer, user, new).map_err(|e| refuse("400 Bad Request", &e.msg));
+        // turning it off, and new spare codes, take a code too
+        let proven = |two: &TwoStep| match self.board.second.check(*id, two, text("code")) {
+            Checked::Right | Checked::Spent(_) => Ok(()),
+            Checked::Wrong => Err(refuse("403 Forbidden", "That code is wrong, or has been used. Wait for the next one.")),
+            Checked::Wait(secs) => Err(refuse("429 Too Many Requests", &format!("Too many wrong codes. Try again in {secs} seconds."))),
+        };
+        let done = |spare: &[String]| {
+            reply(|o| {
+                o.raw(ARRAY, b"spare", &V::array(spare.iter().map(|c| V::str(c))).b);
+                o.f64("ok", 1.0);
+            })
+        };
+        let result = match (what, &two) {
+            ("begin", None) => {
+                let (secret, uri) = self.board.second.begin(*id, name);
+                return reply(|o| {
+                    o.str("secret", &secret);
+                    o.str("uri", &uri);
+                    o.f64("ok", 1.0);
+                });
+            }
+            ("on", None) => match self.board.second.confirm(*id, text("code")) {
+                Ok((new, spare)) => keep(Some(&new)).map(|()| done(&spare)),
+                Err(why) => Err(refuse("403 Forbidden", why)),
+            },
+            ("off", Some(two)) => proven(two).and_then(|()| keep(None)).map(|()| done(&[])),
+            ("spare", Some(two)) => proven(two).and_then(|()| {
+                let (new, spare) = Second::renew(two);
+                keep(Some(&new)).map(|()| done(&spare))
+            }),
+            _ => Err(refuse("400 Bad Request", "The second step has been turned on or off meanwhile. Open this again.")),
+        };
+        result.unwrap_or_else(|a| a)
+    }
+    /// A part of the change log.
+    fn changes(&self) -> Answer {
+        let r = run::with_rights(self.srv, &mut self.session(), self.body, "admin", |cx| cx.need(On::Cluster, "getLog"));
+        reply(|o| {
+            let at = o.len();
+            if r.is_ok() {
+                let skip = opt_int(self.body, "skip", 0).max(0) as usize;
+                let history = self.srv.history.get();
+                let (all, more) = history.map_or((vec![], false), |h| h.read(opt_str(self.body, "find").unwrap_or(""), skip, 200));
+                o.raw(ARRAY, b"changes", &V::array(all.iter().map(|d| V::new(DOC, d))).b);
+                o.bool("more", more);
+                o.bool("on", history.is_some());
+            }
+            run::end_reply(o, at, r);
+        })
     }
     /// Runs a command as the user. `counted`: among those that the server shows.
     fn command(&self, counted: bool) -> Answer {
@@ -259,6 +475,19 @@ impl Ask<'_> {
         reply(|o| {
             let at = o.len();
             let r = f(&mut self.session(), by, o);
+            run::end_reply(o, at, r);
+        })
+    }
+    /// A line of the page Console. Its commands run as whoever is signed in.
+    fn console(&self) -> Answer {
+        let gone = || self.visit.gone() || self.srv.quit.load(Acquire);
+        let line = Line { srv: self.srv, peer: self.visit.peer(), user: self.user.as_ref(), body: self.body, gone: &gone };
+        reply(|o| {
+            let at = o.len();
+            let r = match &self.board.others.console {
+                Some(c) => c.run(line, o),
+                None => bad("This build of the server has no console."),
+            };
             run::end_reply(o, at, r);
         })
     }

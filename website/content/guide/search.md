@@ -1,11 +1,12 @@
 ---
 title: Search text, places and vectors
-description: Find words in texts, things near a place, and the documents most like another one.
-group: Work with data
-order: 13
+description: "Full-text search with $text, nearby places with 2dsphere indexes and GeoJSON, and vector similarity for embeddings, with working examples."
+seo: "Full-text, geo and vector search | KalkiDB"
 ---
 
-## Words
+Three kinds of search go beyond exact values: words in text, places near a point, and lists of numbers that are alike.
+
+## Full-text search for words
 
 A text index finds words in one or several fields in 15 languages, whatever their ending is. A collection can have one.
 
@@ -20,6 +21,16 @@ db.pages.find({ $text: { $search: "garden bridge" } }, { title: 1, score: { $met
 ).limit(10)
 ```
 
+Both pages are found, Bridges of Kerala first. The `score` says how well a page fits, and `weights` makes a word in the title count five times as much as one in the text.
+
+The words are taken as English unless you say otherwise. The languages are Danish, Dutch, English, Finnish, French, German, Hungarian, Italian, Norwegian, Portuguese, Romanian, Russian, Spanish, Swedish and Turkish. Set one for the index with `default_language`, or `"none"` to match words as they are written:
+
+```js title="shell"
+db.artikel.createIndex({ text: "text" }, { default_language: "german" })
+db.artikel.insertOne({ text: "Die Gärten blühen" })
+db.artikel.find({ $text: { $search: "Garten" } })
+```
+
 | Search for | Finds |
 | --- | --- |
 | `garden bridge` | pages with one word or the other, best first |
@@ -31,6 +42,8 @@ Always give a limit: then only the pages that can be among the best are read. Th
 For parts of words, use a regular expression. One that is tied to the beginning (`/^bri/`) can use an ordinary index.
 
 ## Places
+
+Find what is near a point, or inside an area.
 
 Store places as GeoJSON, with the **longitude first**:
 
@@ -54,11 +67,11 @@ With the distance in the answer, in metres:
 db.shops.aggregate([{ $geoNear: { near: { type: "Point", coordinates: [73.86, 18.52] }, distanceField: "metres", key: "place" } }])
 ```
 
-`$geoWithin` finds what lies inside an area, and `$geoIntersects` what touches one. For points on a flat plan, such as a game's map, there is the `2d` index.
+Both queries give the tea house first, as it is nearer than the book corner. `$geoWithin` finds what lies inside an area, and `$geoIntersects` what touches one. For points on a flat plan, such as a game's map, there is the `2d` index.
 
-## Vectors
+## Vector similarity search
 
-Three operators compare lists of numbers, such as embeddings of texts or images. So a pipeline finds the documents most like another one:
+A vector is a list of numbers. An embedding is a vector that an AI model makes for a text or an image, so that things with alike meaning get alike numbers. Three operators compare vectors. So a pipeline finds the documents most like another one:
 
 ```js title="shell"
 db.notes.insertMany([
@@ -73,8 +86,24 @@ db.notes.aggregate([
 ])
 ```
 
+The nearer `likeness` is to 1, the more alike: `tea with milk` comes first. The vectors here have three numbers to be short; a model's have hundreds.
+
 This looks at every document, so put a `$match` before it that leaves thousands of documents rather than millions. There is no vector index, and `$vectorSearch` and Atlas Search are not available.
 
-## Several searches together
+## Combine searches with $rankFusion
 
-`$rankFusion` joins the results of several pipelines into one order, for example by words and by likeness.
+`$rankFusion` joins the results of several pipelines into one order: a document that stands high in more than one comes first. Here, the pages with the word `garden`, and the pages by title:
+
+```js title="shell"
+db.pages.aggregate([
+  { $rankFusion: { input: { pipelines: {
+    words: [{ $match: { $text: { $search: "garden" } } }, { $sort: { score: { $meta: "textScore" } } }],
+    byTitle: [{ $sort: { title: 1 } }],
+  } } } },
+  { $project: { _id: 0, title: 1 } },
+])
+```
+
+Bridges of Kerala comes first again, as it stands high in both.
+
+**Next:** [the kinds of collections](collections.md).

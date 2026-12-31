@@ -793,6 +793,8 @@ const HELP = {
   sh: ['Sharded clusters, sh', [['status()', 'shards, databases and chunks'], ['addShard(set), removeShard(name)', 'shards'], ['enableSharding(database)', ''], ['shardCollection("db.coll", key)', 'spreads a collection'], ['reshardCollection("db.coll", key)', 'by another key'], ['startBalancer(), stopBalancer(), isBalancerRunning()', 'the balancer'],
     ['addShardToZone(shard, zone), updateZoneKeyRange(ns, min, max, zone)', 'which data goes where'], ['moveChunk(ns, find, shard), splitAt(ns, middle)', 'by hand']]],
 };
+// (the console of the dashboard has no files, no Tab of this kind and nothing to leave)
+if (typeof __here != 'undefined') HELP.shell[1] = HELP.shell[1].filter(r => !/^(load|Tab|exit)/.test(r[0]));
 const help = what => {
   what = { db: 'database', coll: 'collection' }[what] ?? what;
   if (!has(HELP, what)) throw new MongoshInvalidInputError(`There is no help about ${what}. Try: help, db.help(), db.birds.help(), rs.help(), sh.help()`);

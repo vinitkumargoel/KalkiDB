@@ -1,0 +1,158 @@
+---
+import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Code from "../ui/Code.astro";
+import Head from "../ui/Head.astro";
+import Mark from "../ui/Mark.astro";
+import Opening from "../ui/Opening.astro";
+import Questions from "../compat/Questions.astro";
+import Text from "../compat/Text.astro";
+import { faq } from "../compat/questions";
+import { actions, costs, groups } from "../compat/s3";
+import "../compat/compat.css";
+
+const works = actions("Works"), partly = actions("Partly"), no = actions("Not there");
+const marks = { "Works": "yes", "Partly": "partly", "Not there": "no" } as const;
+const questions = [
+  { q: "Is KalkiDB a self-hosted alternative to Amazon S3 or MinIO?", a: "Yes, for an application whose files fit on the disk of one server. It speaks S3's protocol, so the same programs and libraries work. It is no alternative if files must survive the loss of a data centre, or need the disks of several machines." },
+  { q: "Do I need the database to use the file storage?", a: "Both are in the same program, so the database is there, but your application doesn't have to use it. You need it to make the first user and the first access key, and the dashboard does that with you." },
+  { q: "Are the files encrypted?", a: "Not on the disk: encrypt the disk if you need that. Connections can use TLS, from the server itself or from a proxy in front of it, and backups can be encrypted with a key." },
+  { q: "Can visitors of my website upload files directly?", a: "Yes, with a presigned link or a signed HTML form that your server makes for one upload. The access key stays on your server.", href: "/guide/files#let-a-browser-download-or-upload", link: "How to do it" },
+  { q: "How do I move files from another S3?", a: "Give rclone both addresses and run rclone sync. The same command takes you back.", href: "/guide/files#copy-files-with-rclone", link: "Set up rclone" },
+  { q: "Can I use it in production?", a: "Not yet. KalkiDB is in beta, and the file storage is new, from the end of December 2026. It passes tests that kill the server and fill its disk, but nobody has used it for real. Keep a copy of what you can't lose." },
+];
+---
+
+<Page
+  title="S3-compatible storage in one Rust server | KalkiDB"
+  description="Self-hosted, S3-compatible file storage inside a MongoDB-compatible database: one server written in Rust. See which S3 features work and which don't."
+  data={[faq(questions)]}
+>
+  <Opening
+    title="S3-compatible storage, inside your database server"
+    lead="KalkiDB is one server written in Rust. The program that holds your MongoDB documents stores your files too, for aws cli, boto3, rclone and the AWS SDKs."
+  >
+    <a class="button main" href="/guide/files">Store your first file</a>
+    <a class="button" href="#works">See what works</a>
+    <Code slot="picture" label="Terminal" code={`# start the server with file storage
+kalkidb --auth --s3 31017
+
+# in another terminal, with an access key from the dashboard
+export AWS_ENDPOINT_URL_S3=http://localhost:31017
+aws s3 mb s3://photos
+aws s3 cp cat.jpg s3://photos/2026/cat.jpg`} />
+  </Opening>
+
+  <Band>
+    <section class="wrap compat" aria-labelledby="works">
+      <Head id="works" title="What works, and what doesn't"
+        lead={`Of the ${works + partly + no} S3 actions that Amazon's Python library knows, ${works} work, ${partly} work in part and ${no} are not there.`}>
+        <p><strong>Nothing is skipped silently.</strong> A request to change something the server can't do is refused with <code>NotImplemented</code>, and nothing changes.</p>
+      </Head>
+      {groups.map((group) => (
+        <div class="group">
+          <h3>{group.title}</h3>
+          <ul>
+            {group.rows.map((row) => (
+              <li>
+                <span class="name">{row.name}</span>
+                <span class="state"><Mark is={marks[row.state]} /></span>
+                <span class="note">{row.note && <Text text={row.note} />}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      <p class="links"><a class="more-link" href="/guide/s3-compatibility">Every S3 action by its name</a><a class="more-link" href="/guide/file-buckets">Set up versions, rules and public files</a></p>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap compat" aria-labelledby="one">
+      <Head id="one" title="A file and its document, in one place" lead="Most applications keep a record for each file. Here both are in the same server." />
+      <div class="pair">
+        <Code label="Python, with boto3 and pymongo" lang="python" code={`s3.put_object(Bucket="photos", Key="mug.jpg", Body=image)
+db.products.insert_one({"name": "Cat mug", "photo": "mug.jpg"})
+
+# the server keeps a document about each file, too
+files = client.kalkidb_files.objects
+large = files.find({"b": "photos", "n": {"$gt": 100_000_000}})`} />
+        <ul>
+          <li><strong>One backup.</strong> <code>--backupTo</code> saves documents and files together. A restore brings both back to the same moment. <a href="/guide/backups">Backups</a></li>
+          <li><strong>Files you can query.</strong> The name, size, type and tags of each file are a document, for any MongoDB driver. Only the server changes it.</li>
+          <li><strong>Copies on other machines.</strong> In a replica set, an upload is answered once most members have the file on disk. <a href="/guide/replica-sets">Replica sets</a></li>
+          <li><strong>Two steps, not one transaction.</strong> Store the file first, then write its document.</li>
+        </ul>
+      </div>
+    </section>
+  </Band>
+
+  <Band>
+    <section class="wrap compat" aria-labelledby="costs">
+      <Head id="costs" title="Small files, little memory" />
+      <dl class="facts">
+        {costs.map((c) => <div><dt>{c.what}</dt><dd>{c.value}</dd></div>)}
+      </dl>
+      <p class="source">Measured on 30 December 2026 with a release build, on a virtual machine with 4 cores and a disk that makes a write safe in 0.1 ms, without TLS, with the clients on the same machine. A slower disk makes small uploads slower. No other product was measured. <a href="/numbers">All numbers</a></p>
+    </section>
+  </Band>
+
+  <Band joined>
+    <section class="wrap compat" aria-labelledby="choose">
+      <Head id="choose" title="When to choose it, and when not" />
+      <div class="two">
+        <div>
+          <h3>KalkiDB fits when</h3>
+          <ul>
+            <li>your files fit on the disk of your server</li>
+            <li>you want to run, watch and back up one thing instead of two</li>
+            <li>your data has to stay on your own machine</li>
+          </ul>
+        </div>
+        <div>
+          <h3>Amazon S3 fits better when</h3>
+          <ul>
+            <li>files must survive the loss of a building or an account</li>
+            <li>they don't fit on one machine: they can't be spread over several here, and sharded clusters have no file storage</li>
+            <li>many people far away download them</li>
+            <li>you need object lock, or policies for many different users</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </Band>
+
+  <Band tone="canvas">
+    <section class="wrap compat" aria-labelledby="questions">
+      <Head id="questions" title="Questions about the file storage" />
+      <Questions all={questions} />
+    </section>
+  </Band>
+  <Closing title="Store a file, then query it" text="The guide takes you from the first key to uploads from a browser." main={{ href: "/guide/files", label: "Store your first file" }} />
+</Page>
+
+<style>
+  .group { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 0.75rem 2rem; padding-top: 1.25rem; border-top: 1px solid var(--edge); }
+  .group + .group { margin-top: 2.5rem; }
+  .group ul { margin: 0; padding: 0; list-style: none; }
+  .group li { display: grid; grid-template-columns: minmax(0, 15rem) 6.5rem minmax(0, 1fr); gap: 0.25rem 1.5rem; align-items: baseline; padding-block: 0.75rem; border-top: 1px solid var(--line); }
+  .group li:first-child { padding-top: 0; border-top: 0; }
+  .name { font-weight: 500; }
+  .state { font-size: var(--text-small); }
+  .note { color: var(--muted); font-size: 0.9375rem; line-height: 1.5; }
+
+  .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem clamp(2rem, 5vw, 5rem); align-items: start; }
+  .pair ul { margin: 0; padding: 0; list-style: none; }
+  .pair li { padding-block: 0.875rem; border-top: 1px solid var(--line); }
+  .pair li:first-child { padding-top: 0; border-top: 0; }
+
+  @media (max-width: 58rem) {
+    .group, .pair { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 44rem) {
+    .group li { grid-template-columns: minmax(0, 1fr) auto; }
+    .note { grid-column: 1 / -1; }
+    .note:empty { display: none; }
+  }
+</style>

@@ -24,6 +24,8 @@ const LEVEL: i32 = 1;
 pub struct Key {
     objects: hkdf::Prk,
     names: hmac::Key,
+    /// The file it was read from, so that a process of our own can read it again (online.rs).
+    pub file: Option<String>,
 }
 impl Key {
     /// Shorter ones can be guessed.
@@ -31,7 +33,7 @@ impl Key {
     pub fn new(secret: &[u8]) -> Key {
         let objects = hkdf::Salt::new(hkdf::HKDF_SHA256, b"kalkidb backup 1").extract(secret);
         let names = objects.expand(&[b"names"], hmac::HMAC_SHA256).expect("a length that fits").into();
-        Key { objects, names }
+        Key { objects, names, file: None }
     }
     pub fn read(file: &str) -> Result<Key, String> {
         let b = std::fs::read(file).map_err(|e| format!("--backupKey {file}: {e}"))?;
@@ -40,7 +42,7 @@ impl Key {
         if b.len() < Key::LEAST {
             return Err(format!("--backupKey {file}: the secret must have at least {} characters. Make one with: openssl rand -base64 48", Key::LEAST));
         }
-        Ok(Key::new(b))
+        Ok(Key { file: Some(file.into()), ..Key::new(b) })
     }
     fn of(&self, salt: &[u8]) -> aead::LessSafeKey {
         let info = [&b"object"[..], salt];

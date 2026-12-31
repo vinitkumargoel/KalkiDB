@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 const LIB: &str = include_str!("lib.js");
 /// Most of a command's documents that are sent at once, and most bytes of them.
@@ -45,7 +46,7 @@ fn go_on() -> bool {
     !ended().load(Relaxed)
 }
 
-static NATIVES: &[Spec] = &[
+pub(super) static NATIVES: &[Spec] = &[
     f("__run", 3, run),
     f("__info", 1, info),
     f("__connect", 1, connect),
@@ -211,7 +212,7 @@ fn failed<T>(js: &mut Js, e: Err) -> R<T> {
     Err(Stop::Throw(x))
 }
 /// A value as BSON. What can't be that is an error that scripts can catch.
-fn to_doc_value(js: &mut Js, v: Val) -> R<V<'static>> {
+pub(super) fn to_doc_value(js: &mut Js, v: Val) -> R<V<'static>> {
     match to_bson(js, v) {
         Err(Stop::Fatal(e)) if e.msg.starts_with(BAD) => {
             let m = e.msg[BAD.len()..].split("', file :").next().unwrap_or("").to_string();
@@ -345,35 +346,41 @@ pub struct Engine {
     vm: Box<Vm>,
     /// Errors are shown as extended JSON too, relaxed or not.
     pub json: Option<bool>,
+    /// Once set, what is running ends.
+    pub stop: Arc<AtomicBool>,
+    /// How long each run may take.
+    limit: Option<Duration>,
 }
 impl Engine {
     pub fn new(c: Client, colors: bool) -> Engine {
         COLORS.set(colors);
-        let mut vm = Box::new(Vm::new());
-        (vm.shell, vm.most) = (true, 4 << 30);
-        let mut e = Engine { vm, json: None };
         let db = c.opts.db.clone().unwrap_or("test".into());
         let n = link(c);
-        let r = e.work(|js| {
+        let e = Engine::with(&mut NATIVES.iter(), &db, n, 4 << 30, ended().clone(), None);
+        e.unwrap_or_else(|e| crate::base::stop::quit(format!("shell: {e}")))
+    }
+    /// An engine that reaches the world through these functions only, and holds `most` bytes at most.
+    pub(super) fn with(natives: &mut dyn Iterator<Item = &'static Spec>, db: &str, n: usize, most: usize, stop: Arc<AtomicBool>, limit: Option<Duration>) -> Result<Engine, String> {
+        let mut vm = Box::new(Vm::new());
+        (vm.shell, vm.most) = (true, most);
+        let mut e = Engine { vm, json: None, stop, limit };
+        e.work(|js| {
             global::globals(js)?;
-            for s in NATIVES {
+            for s in natives {
                 let k = js.key_from(s.name);
                 let p = library::make(js, s, k, true)?;
                 js.define(js.vm.global, k, p.val, W | CF)?;
             }
             program::program(js, LIB, true)?;
-            let db = js.str(&db)?;
+            let db = js.str(db)?;
             js.global_call("__start", &[db, Num(n as f64)])
-        });
-        if let Err(e) = r {
-            crate::base::stop::quit(format!("shell: {e}"));
-        }
-        e
+        })?;
+        Ok(e)
     }
     /// Does something with the engine, and tidies up after it. An error is in words.
     fn work<T>(&mut self, f: impl FnOnce(&mut Js) -> R<T>) -> Result<T, String> {
-        ended().store(false, Relaxed);
-        work::begin(false, None, vec![ended().clone()]);
+        self.stop.store(false, Relaxed);
+        work::begin(false, self.limit.map(|t| Instant::now() + t), vec![self.stop.clone()]);
         let mut js = Js { vm: &mut self.vm, docs: vec![], emit: None };
         let json = self.json;
         let r = f(&mut js).map_err(|e| match e {
@@ -424,7 +431,7 @@ impl Engine {
             };
             if t == Undef { Ok(None) } else { js.display(t).map(Some) }
         });
-        if !go_on() {
+        if self.stop.load(Relaxed) {
             return Out::Ended;
         }
         match r {

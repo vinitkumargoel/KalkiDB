@@ -12,6 +12,7 @@ pub mod explain;
 pub mod failpoint;
 pub mod follow;
 pub mod guard;
+pub mod history;
 pub mod kept;
 pub mod mapreduce;
 pub mod owed;

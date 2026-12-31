@@ -1,30 +1,48 @@
 ---
-// The pictures are of a real server under a small load. Take both again, in the same minute, when the dashboard's design changes.
-import light from "./dashboard-light.png";
-import dark from "./dashboard-dark.png";
-import { Image } from "astro:assets";
-import GuideLink from "./GuideLink.astro";
-const alt = "The dashboard's overview: reads and writes per second, processor, memory and connections, with charts of operations and response times.";
-const sizes = { widths: [640, 1100, 1600, 2400], sizes: "(min-width: 80rem) 75rem, 94vw" };
+// The pictures are of a real server with made-up shop data under a small load, 1280 by 720 at twice the scale. Take all of them
+// again when the dashboard's design changes; they all have the same size, so that nothing moves when the screen is changed.
+import overview from "./dashboard-light.png";
+import overviewDark from "./dashboard-dark.png";
+import agents from "./dashboard-agents-light.png";
+import agentsDark from "./dashboard-agents-dark.png";
+import files from "./dashboard-files-light.png";
+import filesDark from "./dashboard-files-dark.png";
+import slow from "./dashboard-slow-light.png";
+import slowDark from "./dashboard-slow-dark.png";
+import Head from "../ui/Head.astro";
+import Tabs from "../ui/Tabs.astro";
+import Screen from "./Screen.astro";
+
+const screens = [
+  {
+    id: "overview", name: "Overview", light: overview, dark: overviewDark,
+    alt: "Dashboard overview with the database and S3 addresses, figures and charts for operations, response time, file requests and memory, and a health list.",
+    text: "Operations, response time, file requests, connections, processor and memory, each with its chart. The health list says what needs an index and how full the disk is.",
+  },
+  {
+    id: "agents", name: "Agents", light: agents, dark: agentsDark,
+    alt: "The page Agents: two changes that Claude Code asks for wait for a review, and two agents are listed with the collections they may read or change.",
+    text: "Make a key for each AI agent, choose what it may read or change, and approve or refuse what it asks for. Every change stays on record, with the documents before and after.",
+  },
+  {
+    id: "files", name: "Files", light: files, dark: filesDark,
+    alt: "The bucket product-images with its folders and pictures, and beside the list a preview of a teapot photo with buttons to download and share it.",
+    text: "Browse buckets and folders, upload, preview a file, make a link to share it and bring back older versions. Programs reach the same files with S3's protocol.",
+  },
+  {
+    id: "slow", name: "Slow queries", light: slow, dark: slowDark,
+    alt: "Slow queries with their number and times, a chart of when each ran, and the indexes that would help most, each with a button to create it.",
+    text: "The last 200 slow operations: when each ran, why it was slow and which index would save the most time, with a button that creates it.",
+  },
+];
 ---
 
 <section class="wrap" aria-labelledby="dashboard">
-  <header>
-    <h2 id="dashboard">See what it is doing</h2>
-    <p class="lead">The dashboard is part of the program. It charts the last day, says which query needs an index, and loads nothing from the internet. <GuideLink page="dashboard">Around the dashboard</GuideLink></p>
-  </header>
-  <Image class="light" src={light} alt={alt} {...sizes} />
-  <Image class="dark" src={dark} alt={alt} {...sizes} />
+  <Head id="dashboard" shape="side" title="See all of it in one dashboard" lead="Documents, files, AI agents and slow queries, on port 28017 as soon as the server runs. It is part of the program and loads nothing from the internet." link={{ href: "/guide/dashboard", label: "Tour the dashboard" }} />
+  <Tabs label="Screen of the dashboard" frame="plain" items={screens.map(({ id, name }) => ({ id, name }))}>
+    <Screen slot="overview" {...screens[0]} />
+    <Screen slot="agents" {...screens[1]} />
+    <Screen slot="files" {...screens[2]} />
+    <Screen slot="slow" {...screens[3]} />
+  </Tabs>
 </section>
-
-<style>
-  header { display: grid; gap: 1.25rem; margin-bottom: clamp(2rem, 5vw, 3.5rem); }
-  img { width: 100%; border: 1px solid var(--line); border-radius: var(--round); }
-  .dark { display: none; } /* and so it isn't loaded: pictures are lazy */
-  @media (prefers-color-scheme: dark) {
-    :global(:root:not([data-theme="light"])) .dark { display: block; }
-    :global(:root:not([data-theme="light"])) .light { display: none; }
-  }
-  :global(:root[data-theme="dark"]) .dark { display: block; }
-  :global(:root[data-theme="dark"]) .light { display: none; }
-</style>

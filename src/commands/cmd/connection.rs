@@ -31,6 +31,8 @@ pub struct Session {
     pub acts: bool,
     /// The server itself runs the command, to change what a key may do (doors/keys.rs). Nothing that a client sends sets this.
     pub makes_keys: bool,
+    /// A person runs the command by hand, on the dashboard: the change log notes what they change (commands/history.rs).
+    pub person: bool,
     pub scram: Option<Scram>,
     /// How many wrong passwords came here.
     pub wrong: u32,
@@ -53,7 +55,7 @@ impl Session {
     /// Of nobody yet. `local` lets in who has no user while there are none: say it for each kind of connection, never by default.
     pub fn new(who: Arc<Who>, local: bool, met: bool) -> Session {
         let here = IpAddr::from([127, 0, 0, 1]);
-        Session { id: 0, who, client: here, server: here, local, cert: None, line: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, makes_keys: false, scram: None, wrong: 0, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
+        Session { id: 0, who, client: here, server: here, local, cert: None, line: None, users: vec![], ids: vec![], privs: vec![], roles: None, ver: 0, acts: false, makes_keys: false, person: false, scram: None, wrong: 0, gone: Default::default(), apis: 0, met, packs: vec![], exhaust: false, next: None, last: Default::default() }
     }
 }
 pub(super) fn roles_of(cat: &Catalog, s: &Session) -> Vec<(String, String)> {

@@ -27,6 +27,10 @@ pub fn create(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 /// The directory to make, once it is clear that nothing is in its place.
 fn target(data: &Path, to: &Path) -> Res<PathBuf> {
+    // a name alone, which begins with "backup", is a directory inside the data directory: the dashboard need not know where that is
+    let inside = to.components().eq(to.file_name().map(std::path::Component::Normal)) && to.as_os_str().as_encoded_bytes().starts_with(b"backup");
+    let full = if inside { data.canonicalize()?.join(to) } else { to.to_path_buf() };
+    let to = full.as_path();
     let (Some(parent), Some(name), true) = (to.parent(), to.file_name(), to.is_absolute()) else {
         return bad("backupDir must be an absolute path to a new directory");
     };

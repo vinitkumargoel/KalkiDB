@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- The picture that is shown when a link is shared (public/share.png, 1200x630). Its words are the headline of src/site.ts. Remake: NODE_PATH=$(npm root -g) node tools/make_images.cjs -->
+<html lang="en" data-theme="light">
+<meta charset="utf-8">
+<link rel="stylesheet" href="../node_modules/@fontsource-variable/geist/index.css">
+<link rel="stylesheet" href="../src/styles/tokens.css">
+<style>
+  @font-face { font-family: "Archivo KalkiDB"; src: url("../src/fonts/archivo.woff2") format("woff2"); font-weight: 500 800; }
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; }
+  body { display: grid; grid-template-columns: minmax(0, 1fr) 340px; align-items: center; gap: 28px; box-sizing: border-box; padding: 56px 64px; font-family: "Geist Variable", sans-serif; }
+  .symbol { display: block; width: 100%; height: auto; }
+  .name { margin: 0 0 28px; font-family: var(--display); font-size: 40px; font-weight: 750; letter-spacing: -0.02em; color: var(--ink); }
+  h1 { margin: 0; font-family: var(--display); font-size: 61px; line-height: 1.04; letter-spacing: -0.035em; font-weight: 750; }
+  h1 span { display: block; white-space: nowrap; }
+  .about { margin: 30px 0 0; font-size: 28px; line-height: 1.4; color: var(--muted); }
+</style>
+<body data-tone="steel">
+<div>
+  <p class="name">KalkiDB</p>
+  <h1><span>The AI-first</span><span>database that speaks</span><span>MongoDB and S3.</span></h1>
+  <p class="about">One server written in Rust, with MCP for AI agents and HTTP for serverless.</p>
+</div>
+<img class="symbol" src="../../docs/brand/symbol-dark.svg" alt="">
+</body>
+</html>

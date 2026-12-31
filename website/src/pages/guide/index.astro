@@ -1,44 +1,118 @@
 ---
 import Page from "../../layouts/Page.astro";
 import Search from "../../guide/Search.astro";
-import { allPages, grouped, href } from "../../guide/pages";
-const groups = grouped(await allPages());
+import Opening from "../../ui/Opening.astro";
+import Code from "../../ui/Code.astro";
+import { allPages, grouped, groupId, href, pageOf } from "../../guide/pages";
+const pages = await allPages();
+const groups = grouped(pages);
+
+// Ways through the guide for five kinds of readers
+const routes = [
+  { name: "New to KalkiDB", about: "From nothing to a program that stores data.", stops: ["introduction", "install", "first-steps", "connect"] },
+  { name: "Coming from MongoDB", about: "See what differs, then try it on a copy.", stops: ["limits", "move-from-mongodb", "connect"] },
+  { name: "Building with AI agents or functions", about: "Turn on passwords, then let them in.", stops: ["security", "ai-agents", "http-api"] },
+  { name: "Storing files", about: "S3-compatible storage in the same server.", stops: ["files", "file-buckets", "small-files"] },
+  { name: "Running it for others", about: "Before other people depend on it.", stops: ["security", "backups", "replica-sets", "recovery", "monitoring"] },
+].map((route) => ({ ...route, stops: route.stops.map((id) => pageOf(pages, id)) }));
+const tries = ["backup", "$lookup", "presigned", "--tlsMode"];
+const first = pageOf(pages, "first-steps");
 ---
 
-<Page title="Guide: KalkiDB" description="How to do everything with KalkiDB: install it, work with data, store files, run it safely, and find every feature by name.">
-  <div class="wrap guide">
-    <header>
-      <h1>Guide</h1>
-      <p class="lead">How to do everything with KalkiDB, from the first document to a cluster. The examples can be copied as they are.</p>
-      <div class="find"><Search large /></div>
-      <p class="ways">New here? Take the <a href="/guide/first-steps">first steps</a>. Coming from MongoDB? See <a href="/guide/move-from-mongodb">how to move</a>. Looking for a name? <a href="/guide/features">Every feature</a> is in one list.</p>
-    </header>
-    {groups.map((group) => (
-      <section>
-        <h2>{group.name}</h2>
-        <ul>
-          {group.pages.map((page) => (
-            <li><a href={href(page)}><strong>{page.data.title}</strong><span>{page.data.description}</span></a></li>
-          ))}
-        </ul>
-      </section>
-    ))}
-  </div>
+<Page title="KalkiDB guide: MongoDB and S3, MCP and HTTP, in Rust" description="How to use KalkiDB, the AI-first database in one Rust server: MongoDB-compatible and S3-compatible, with MCP and HTTP built in.">
+  <Opening title="KalkiDB guide" lead="How to do everything, from the first document to several servers: the database, AI agents, serverless functions and file storage.">
+    <div class="find">
+      <Search large />
+      <p class="tries">
+        <span>Try</span>
+        {tries.map((word) => <button type="button" data-search={word}>{word}</button>)}
+      </p>
+    </div>
+    <div class="quick" slot="picture">
+      <Code label="1. Start the server" lang="bash" code="kalkidb --dbpath ./data" />
+      <Code label="2. Open the shell in another terminal" lang="bash" code="kalkidb shell shop" />
+      <Code label="3. Store something and find it again" lang="js" wrap code={`db.orders.insertOne({ item: "tea", amount: 2 })\ndb.orders.find({ item: "tea" })`} />
+      <a class="more-link" href={href(first)}>{first.data.title}, in five minutes</a>
+    </div>
+  </Opening>
+  <div class="band"><div class="wrap">
+    <section class="routes" aria-labelledby="routes">
+      <h2 id="routes">Where do you start?</h2>
+      {routes.map((route) => (
+        <section>
+          <div>
+            <h3>{route.name}</h3>
+            <p>{route.about}</p>
+          </div>
+          <ol>
+            {route.stops.map((p) => <li><a href={href(p)}>{p.data.title}</a></li>)}
+          </ol>
+        </section>
+      ))}
+    </section>
+
+    <section class="all" aria-labelledby="all">
+      <h2 id="all">All {pages.length} pages</h2>
+      {groups.map((group) => (
+        <section class="set" id={groupId(group.name)}>
+          <div>
+            <h3>{group.name}</h3>
+            <p>{group.about}</p>
+          </div>
+          <ul>
+            {group.pages.map((p) => (
+              <li><a href={href(p)}><strong>{p.data.title}</strong><span>{p.data.description}</span></a></li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </section>
+  </div></div>
 </Page>
 
 <style>
-  .guide { padding-block: clamp(3rem, 7vw, 5.5rem) var(--section); }
-  h1 { font-size: clamp(2.5rem, 2rem + 3vw, 4rem); }
-  .lead { margin-top: 1.25rem; }
-  .find { max-width: 40rem; margin-top: 2rem; }
-  .ways { max-width: 40rem; margin-top: 1.25rem; color: var(--muted); }
-  .ways a { color: var(--ink); text-decoration-color: var(--muted); }
-  section { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 1rem 2rem; margin-top: 3.5rem; padding-top: 1.5rem; border-top: 1px solid var(--line); }
-  h2 { font-size: 1.375rem; letter-spacing: -0.015em; }
-  ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr)); gap: 0.25rem 1.5rem; margin: -0.625rem 0 0 -0.75rem; padding: 0; list-style: none; }
-  li a { display: block; height: 100%; padding: 0.625rem 0.75rem; border-radius: var(--round-small); text-decoration: none; }
-  li a:hover { background: var(--panel); }
-  strong { display: block; font-weight: 600; }
-  li span { display: block; margin-top: 0.125rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
-  @media (max-width: 52rem) { section { grid-template-columns: 1fr; margin-top: 2.5rem; } ul { margin-top: 0; } }
+  .find { flex: 1; min-width: 0; max-width: 40rem; }
+  .tries { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; color: var(--muted); font-size: 0.875rem; }
+  .tries button { min-height: 2rem; padding: 0 0.625rem; border: 1px solid var(--line); border-radius: var(--round-small); background: none; color: var(--ink); font: 0.8125rem var(--mono); cursor: pointer; }
+  .tries button:hover { border-color: var(--edge); background: var(--panel); }
+  ol, ul { margin: 0; padding: 0; list-style: none; }
+
+  .quick { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.75rem; }
+
+  h2 { font-size: 1.75rem; }
+  .all { margin-top: var(--section); }
+  .routes h2, .all h2 { margin-bottom: 1.25rem; }
+  h3 { font-size: 1.125rem; }
+  .routes section, .set { display: grid; grid-template-columns: 18rem minmax(0, 1fr); gap: 0.75rem 2.5rem; border-top: 1px solid var(--line); }
+  section > div > p { margin-top: 0.25rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; text-wrap: balance; }
+
+  /* a route is a line with its stops in order */
+  .routes section { align-items: center; padding-block: 1rem; }
+  .routes ol { display: flex; flex-wrap: wrap; gap: 0.5rem 0; counter-reset: stop; }
+  .routes li { display: flex; align-items: center; counter-increment: stop; }
+  .routes li:not(:last-child)::after { content: ""; width: 1.25rem; border-top: 1px solid var(--edge); }
+  .routes li a { display: flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; padding: 0 0.875rem; border: 1px solid var(--line); border-radius: var(--round-small); background: var(--card); font-size: 0.9375rem; font-weight: 500; line-height: 1.3; text-decoration: none; }
+  .routes li a::before { content: counter(stop); color: var(--muted); font: 0.8125rem var(--mono); }
+  .routes li a:hover { border-color: var(--muted); background: var(--panel); }
+
+  .set { padding-block: 1.75rem; }
+  .set ul { display: grid; grid-template-columns: 1fr 1fr; gap: 0.25rem 1rem; margin: -0.75rem; }
+  .set a { display: block; height: 100%; padding: 0.75rem; border-radius: var(--round-small); text-decoration: none; }
+  .set a:hover { background: var(--panel); }
+  .set strong { display: block; font-weight: 600; line-height: 1.4; }
+  .set a:hover strong { text-decoration: underline; text-decoration-color: var(--muted); }
+  .set span { display: block; margin-top: 0.125rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
+
+  @media (max-width: 64rem) {
+    .routes section, .set { grid-template-columns: minmax(0, 1fr); }
+    .set ul { margin-top: 0; }
+  }
+  @media (max-width: 40rem) {
+    .set ul { grid-template-columns: minmax(0, 1fr); }
+    .tries button { min-height: 2.75rem; }
+    .routes section { padding-block: 1.25rem; }
+    .routes ol { display: grid; gap: 0.5rem; }
+    .routes li:not(:last-child)::after { display: none; }
+    .routes li a { flex: 1; }
+  }
 </style>

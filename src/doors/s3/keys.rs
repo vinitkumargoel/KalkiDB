@@ -11,7 +11,7 @@ use crate::base::report;
 use crate::base::threads::STACK;
 use crate::commands::auth;
 use crate::commands::cmd::{Cx, Server, Session};
-use crate::doors::files;
+use crate::doors::{alerts, files};
 use crate::doors::keys::{Barred, Changing, Key, Kind, put_sources, sources};
 use crate::doors::limits::{Meter, Unknown};
 use crate::doors::run;
@@ -59,8 +59,8 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(u: &User) -> Option<S3Key> {
-        // (one of them is no key: it has what events are signed with)
-        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER)?;
+        // (two of them are no keys: they keep what events are signed with, and the settings of alerts)
+        let d = KIND.settings(u).filter(|_| u.name != files::events::KEEPER && u.name != alerts::KEEPER)?;
         let key = Key::of(&KIND, u, d)?;
         Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, places: places(d).unwrap_or_default() })
     }
