@@ -71,24 +71,24 @@ A page is a stack of full-width bands, as the database in the logo is a stack of
 
 The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/static-assets/) as plain files. `wrangler.jsonc` says how they are served, and `public/_headers` which headers they get.
 
-1. In Cloudflare's dashboard, make a Worker from this repository. Name it `kalkidb-website`, as in `wrangler.jsonc`, and give it these settings:
+**A merge into `main` doesn't change the site.** Put it online by hand, from an up-to-date `main` and signed in with `npx wrangler login`:
 
-   | Setting | Value |
-   | --- | --- |
-   | Git branch | `main` |
-   | Root directory | `website` |
-   | Build command | `npm run build` |
-   | Deploy command | `npx wrangler deploy` |
-   | Build variable `SITE_URL` | `https://` and the domain, once there is one |
+```bash
+npm ci
+SITE_URL=https://kalkidb.com npm run build
+SITE_URL=https://kalkidb.com node tools/check_seo.mjs
+SITE_URL=https://kalkidb.com node tools/check_search.mjs
+npx wrangler deploy
+```
 
-   **The first build makes the site public,** at an address that ends in `workers.dev`. From then on, each change on `main` goes online by itself.
-2. Once the domain is in the same Cloudflare account, put it into `routes` in `wrangler.jsonc` and set `SITE_URL`.
-3. In the domain's settings at Cloudflare, open **Security > Settings > AI Crawler and Agent access policies**. Search, Agents and Training should each say *Allow (do not block)*, the default for a new domain: a block there would keep out assistants that our `robots.txt` lets in, and with *Bot Preference Sync* on Cloudflare would also write it on top of our `robots.txt`.
-4. Open `https://<domain>/robots.txt` and see that it begins with `User-agent: *` and names the sitemap.
-5. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
-
-To put it online by hand: `SITE_URL=https://kalkidb.com npm run build && npx wrangler deploy`.
+This updates the Worker `kalkidb-website`, which answers at `kalkidb.com`. `wrangler.jsonc` names the domain, and Cloudflare makes its DNS record and certificate.
 
 `www.kalkidb.com` leads to `kalkidb.com` by a Worker of its own, in `www/`. After a change there: `npx wrangler deploy --config www/wrangler.jsonc`.
+
+Once for a domain:
+
+1. In the domain's settings at Cloudflare, open **Security > Settings > AI Crawler and Agent access policies**. Search, Agents and Training should each say *Allow (do not block)*, the default for a new domain: a block there would keep out assistants that our `robots.txt` lets in, and with *Bot Preference Sync* on Cloudflare would also write it on top of our `robots.txt`.
+2. Open `https://<domain>/robots.txt` and see that it begins with `User-agent: *` and names the sitemap.
+3. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
 
 To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.

@@ -2,8 +2,8 @@
 
 A small, fast database that speaks MongoDB's protocol: your MongoDB drivers, `mongosh` and `mongodump` work with it.
 
-> **Experimental.** This has never run on a real Mac. The Intel build was tried in Darling, which imitates macOS, and the one for Apple silicon has only
-> been compiled. Don't keep data in it that you have no copy of. For more than a trial, use Docker.
+> **Experimental.** This has hardly been tried on a real Mac. The build for Apple silicon answered the guide's examples on one Mac, and the Intel build
+> was only tried in Darling, which imitates macOS. Don't keep data in it that you have no copy of. For more than a trial, use Docker.
 
 It needs macOS 14.4 or later. `macos-aarch64` is for Apple silicon (M1 and later), `macos-x86_64` for Intel. Nothing has to be installed. In this directory:
 

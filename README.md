@@ -25,6 +25,8 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 > **Before you start:** a single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
 
+**Website and guide:** [kalkidb.com](https://kalkidb.com)
+
 ## Get started
 
 **With Docker**, there is a ready-made image of 14 MB: `ghcr.io/vinitkumargoel/kalkidb`. [docker.md](docs/docker.md) says how to run it in production.
@@ -36,7 +38,7 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 | Linux, on x86-64 or 64-bit ARM | `linux-….tar.gz` with an installer, or a package: `.deb` for Debian and Ubuntu, `.rpm` for Red Hat, Fedora and openSUSE. [What they install, and where they run](installer/README.md) |
 | Alpine | `linux-x86_64-alpine.tar.gz` |
 | Windows, experimental | `windows-x86_64.zip`, or the `.exe` alone. [It has only run under Wine](docs/windows.md) |
-| macOS 14.4 or later, experimental | `macos-aarch64.tar.gz` for Apple silicon, `macos-x86_64.tar.gz` for Intel. [They have never run on a real Mac](docs/macos.md) |
+| macOS 14.4 or later, experimental | `macos-aarch64.tar.gz` for Apple silicon, `macos-x86_64.tar.gz` for Intel. [Hardly tried on a real Mac so far](docs/macos.md) |
 
 **From source**, you need Linux, [Rust](https://rustup.rs) and a C compiler. The build takes a few minutes.
 ([Windows](docs/windows.md) and [macOS](docs/macos.md) have pages of their own.)
