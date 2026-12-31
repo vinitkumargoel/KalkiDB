@@ -77,7 +77,8 @@ impl Pace {
     pub fn own() -> Pace {
         Pace(None)
     }
-    fn helper() -> Pace {
+    /// For a thread that nobody waits for.
+    pub fn helper() -> Pace {
         Pace(Some(crate::base::sys::pushed()))
     }
     /// Between two pieces of work, with nothing locked.

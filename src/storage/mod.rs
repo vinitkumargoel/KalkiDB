@@ -27,3 +27,4 @@ pub mod streams;
 pub mod store;
 pub mod tight;
 pub mod txn;
+pub mod vectors;

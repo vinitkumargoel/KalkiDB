@@ -3,7 +3,7 @@ use super::Worker;
 use crate::base::threads::{STACK, Vital};
 use crate::commands::cmd::Server;
 use crate::network::expire;
-use crate::storage::cols;
+use crate::storage::{cols, vectors};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -35,7 +35,7 @@ impl Job {
         })
     }
 }
-/// The jobs of every server: flushing the log, deleting what has expired, making columns and the files
+/// The jobs of every server: flushing the log, deleting what has expired, making columns, what searches for vectors use, and the files
 /// of single fields (strips.rs), and what is to be done once a second.
 pub(super) fn start_own(srv: &Arc<Server>, all: &[Arc<Worker>]) -> io::Result<()> {
     let loops = all.to_vec();
@@ -53,6 +53,7 @@ pub(super) fn start_own(srv: &Arc<Server>, all: &[Arc<Worker>]) -> io::Result<()
     sync.vital().stack(256 << 10).start(srv)?;
     let expiry = Job::new("expiry", |srv| expire::run(&srv.db, &srv.expired)).vital().stack(expire::STACK).start(srv)?;
     Job::new("columns", |srv| cols::Maker::run(&srv.db, &srv.expired)).vital().start(srv)?;
+    Job::new("vectors", |srv| vectors::Builder::run(&srv.db, &srv.expired)).vital().start(srv)?;
     Job::new("fields", |srv| srv.db.log.strip_loop()).start(srv)?;
     let loops = all.to_vec();
     Job::new("chores", move |srv| srv.chores(Some(expiry), || loops.iter().for_each(|w| w.ring()))).vital().start(srv)?;

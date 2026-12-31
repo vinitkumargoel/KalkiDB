@@ -9,9 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 /// Places of a collection that one thread looks at before it takes others. Tests cut everything finely, to have something to share.
-pub(super) const SLICE: usize = if cfg!(feature = "tiny-segments") { 2 } else { 2048 };
+pub(in crate::pipeline) const SLICE: usize = if cfg!(feature = "tiny-segments") { 2 } else { 2048 };
 /// Fewer are read faster by one thread than others are started.
-pub(super) const SHARED: usize = if cfg!(feature = "tiny-segments") { 4 } else { 8 * SLICE };
+pub(in crate::pipeline) const SHARED: usize = if cfg!(feature = "tiny-segments") { 4 } else { 8 * SLICE };
 /// Reads a slice of a collection for the $group or $count at the end of a pipeline.
 pub(super) struct Reader<'a> {
     db: &'a Db,

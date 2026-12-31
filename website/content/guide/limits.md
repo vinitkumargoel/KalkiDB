@@ -33,7 +33,7 @@ Free space on the disk: data files can be up to half as large again as the data,
 ## What is missing from the database
 
 - Queryable Encryption (`createEncryptedCollection`). Client-side field level encryption works.
-- An index behind `$search` and `$vectorSearch`. Both [work](search.md#search-with-atlass-commands), but each query reads the whole collection. They don't work in a sharded cluster.
+- An index behind `$search`. It [works](search.md#search-with-atlass-commands), but each query reads the whole collection. `$vectorSearch` has an index, but not for searches with a filter. They don't work in a sharded cluster.
 - FIPS mode.
 - The parts of `serverStatus` about MongoDB's own storage engine.
 - `Proxy`, typed arrays and `with` in server-side JavaScript.

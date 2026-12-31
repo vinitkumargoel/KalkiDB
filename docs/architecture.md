@@ -89,7 +89,7 @@ What `{$meta: ...}` can tell behind each stage (the score of a text search, a di
 | The log on its way in, when a server starts | `log/known.rs` if it was stopped in good order, else `log/recover.rs`; `log/salvage.rs` reads what is damaged |
 | Reading a record at its place | `log/map.rs`, `log/memory.rs` for what is not in memory, `log/packed.rs` and `log/signal.rs` for segments that are compressed |
 | Where a document is, and what an index holds | `ids.rs`; `index.rs` with `spec.rs` for the kinds and `btree.rs` for the keys |
-| What is made of the documents to spare work later | `cols.rs` for columns, `saved.rs` for indexes on disk |
+| What is made of the documents to spare work later | `cols.rs` for columns, `vectors.rs` for the bits that vector search looks at first, `saved.rs` for indexes on disk |
 | What documents were like when a sort found their places | `earlier.rs` |
 | Older versions, sessions and transactions | `mvcc.rs`, `txn.rs`; `oplog.rs` for what other members are told |
 

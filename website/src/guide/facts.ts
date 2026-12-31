@@ -25,8 +25,8 @@ ${published ? `- Source code: ${repository}\n- Downloads: ${repository}/releases
 
 - It is not MongoDB and not Amazon S3, and has no relation to either company.
 - Nobody has run it in production yet. The file storage is new, from the end of December 2026.
-- "AI-first" means that agents connect to the database itself over MCP. It is not a vector database: \`$vectorSearch\` compares vectors document by document, and there is no vector index.
-- \`$search\` and \`$vectorSearch\` work with Atlas's commands, in part, but each query reads the whole collection.
+- "AI-first" means that agents connect to the database itself over MCP. It is not a database only for vectors, but \`$vectorSearch\` has an index in memory.
+- \`$search\` and \`$vectorSearch\` work with Atlas's commands, in part. Each \`$search\` reads the whole collection, and so does a \`$vectorSearch\` with a filter that no index serves.
 - No Queryable Encryption or FIPS mode.
 - File storage has no access lists beyond \`private\`, own encryption keys or replication to elsewhere, and does not work in a sharded cluster.
 - Files are on the disk of the server or of its replica set, not in several data centres.

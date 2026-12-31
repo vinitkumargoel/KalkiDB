@@ -30,7 +30,7 @@ pub use filter::Told;
 pub use group::{Field, Moments, Table};
 pub use lists::in_list;
 pub use maker::{Maker, SEEDED};
-pub use marks::Marks;
+pub use marks::{Marks, Touched};
 #[cfg(not(feature = "embed"))]
 pub use memory::limit;
 pub use memory::{READS, held, used};

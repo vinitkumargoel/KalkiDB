@@ -79,6 +79,7 @@ pub(super) struct Engine {
     chores: Option<JoinHandle<()>>,
     expiry: Option<JoinHandle<()>>,
     maker: Option<JoinHandle<()>>,
+    builder: Option<JoinHandle<()>>,
     path: PathBuf,
     forks: usize,
 }
@@ -335,11 +336,12 @@ impl Engine {
             Some(r) => r.alone(&srv)?,
             None => out::sweep(&srv.db),
         }
-        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, path: path.clone(), forks: fork::count() };
+        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, builder: None, path: path.clone(), forks: fork::count() };
         e.sync = Some(e.thread("kalkidb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
         e.chores = Some(e.thread("kalkidb-tidy", STACK, |srv| srv.chores(None, || {}))?);
         e.expiry = Some(e.thread("kalkidb-ttl", crate::network::expire::STACK, |srv| crate::network::expire::run(&srv.db, &srv.expired))?);
         e.maker = Some(e.thread("kalkidb-columns", STACK, |srv| crate::storage::cols::Maker::run(&srv.db, &srv.expired))?);
+        e.builder = Some(e.thread("kalkidb-vectors", STACK, |srv| crate::storage::vectors::Builder::run(&srv.db, &srv.expired))?);
         Ok(e)
     }
     /// A thread of the database's own. The application's signals are none of its business.
@@ -491,7 +493,8 @@ impl Drop for Engine {
         let log = &self.srv.db.log;
         self.srv.expired.store(true, SeqCst);
         self.srv.db.maker.stop();
-        if let Some(t) = self.maker.take() {
+        self.srv.db.builder.stop();
+        for t in [self.maker.take(), self.builder.take()].into_iter().flatten() {
             _ = t.join();
         }
         if let Some(t) = self.expiry.take() {

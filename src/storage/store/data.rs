@@ -58,6 +58,8 @@ pub struct Parts {
     pub(in crate::storage) earlier: std::sync::Arc<crate::storage::earlier::Earlier>,
     /// Values of fields that queries go through again and again.
     pub cols: crate::storage::cols::Columns,
+    /// What searches for near vectors look at first.
+    pub vectors: crate::storage::vectors::Vectors,
     /// Set while records and indexes disagree.
     pub(super) busy: bool,
 }
