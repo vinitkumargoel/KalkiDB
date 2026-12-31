@@ -276,6 +276,7 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     }
     files::tend(srv);
     files::events::start(srv, o.events_to.take().unwrap_or_default());
+    crate::doors::watch_alerts(srv);
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };
