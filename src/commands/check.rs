@@ -452,6 +452,8 @@ mod tests {
         };
         assert!(once("find", &doc(&["find", "filter", "limit", "skip", "sort", "lsid", "$db"])).is_ok());
         assert!(once("ping", &doc(&["ping", "ping", "$db"])).is_ok()); // as in MongoDB
+        let e = statement("delete", &doc(&["multi", "multi"])).unwrap_err();
+        assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'delete.deletes.multi' is a duplicate field"));
         let e = once("find", &doc(&["find", "filter", "limit", "filter", "$db"])).unwrap_err();
         assert_eq!((e.code, &e.msg[..]), (40413, "BSON field 'find.filter' is a duplicate field"));
     }
