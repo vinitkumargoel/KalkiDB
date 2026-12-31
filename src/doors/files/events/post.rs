@@ -1,7 +1,7 @@
 //! Sends one message to one address, as somebody else's choice of where: the server must not become a way into the network that it stands
 //! in. So the name is resolved here, each address that comes out is looked at, and the connection goes to that very address. Nothing leads
 //! further from there, and of the answer nobody learns more than whether it was a yes.
-use crate::backups::vault::s3::{Conn, Host, ask};
+use crate::backups::vault::s3::{Answer, Conn, Host, ask};
 use crate::base::hash::hex;
 use crate::doors::proxies::Proxies;
 use aws_lc_rs::hmac;
@@ -35,7 +35,7 @@ const AWAY: &str = "It can't be reached, or doesn't answer in time.";
 const NO_TLS: &str = "No encrypted connection comes about: its certificate may not hold.";
 
 /// Checks an address that someone wants to have told. An error says what is wrong with it.
-pub(super) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
+pub(in crate::doors::files) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
     if url.len() > LONGEST || !url.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(format!("An address has at most {LONGEST} letters, digits and signs of ASCII. Others are written as %XX."));
     }
@@ -137,12 +137,14 @@ impl Write for Timed {
     }
 }
 /// A connection to an address that is kept for the next message.
-pub(super) struct Line {
+pub(in crate::doors::files) struct Line {
     url: String,
     conn: Conn,
     until: Arc<AtomicU64>,
     from: Instant,
     used: Instant,
+    /// Our end of it.
+    here: Option<IpAddr>,
 }
 fn connect(url: &str, host: &Host, allowed: &Proxies) -> Result<Line, &'static str> {
     let name = host.name.trim_matches(['[', ']']);
@@ -159,9 +161,10 @@ fn connect(url: &str, host: &Host, allowed: &Proxies) -> Result<Line, &'static s
         }
         if let Ok(s) = TcpStream::connect_timeout(a, left) {
             let _ = s.set_nodelay(true);
+            let here = s.local_addr().ok().map(|a| a.ip().to_canonical());
             let until = Arc::new(AtomicU64::new(PATIENCE.as_millis() as u64));
             let conn = host.over(Timed { s, until: until.clone(), from }).map_err(|_| NO_TLS)?;
-            return Ok(Line { url: url.into(), conn, until, from, used: Instant::now() });
+            return Ok(Line { url: url.into(), conn, until, from, used: Instant::now(), here });
         }
     }
     Err(AWAY)
@@ -204,7 +207,7 @@ pub(super) fn post(url: &str, secret: &str, id: &str, body: &[u8], allowed: &Pro
                 if io::copy(&mut a.by_ref().take(ANSWER), &mut io::sink()).is_ok()
                     && let Some(conn) = a.spare()
                 {
-                    *line = Some(Line { url: url.into(), conn, until, from, used: Instant::now() });
+                    *line = Some(Line { url: url.into(), conn, until, from, used: Instant::now(), here: None });
                 }
                 return fate;
             }
@@ -212,6 +215,64 @@ pub(super) fn post(url: &str, secret: &str, id: &str, body: &[u8], allowed: &Pro
             Err(_) if old => continue,
             Err(e) => return Fate::Down(if e.kind() == ErrorKind::InvalidData { NO_TLS } else { AWAY }),
         }
+    }
+}
+
+// ---- a program whose answer is wanted (doors/files/functions.rs) ----
+
+/// A connection to a program that is about to be asked something.
+pub(in crate::doors::files) fn call(url: &str, allowed: &Proxies) -> Result<Line, &'static str> {
+    let (host, _) = Host::read(url).map_err(|_| NO_NAME)?;
+    connect(url, &host, allowed)
+}
+/// Its answer, as it comes. It may be silent for so long, and take so long in all.
+pub struct Reply {
+    answer: Answer,
+    until: Arc<AtomicU64>,
+    from: Instant,
+    silence: Duration,
+    end: Duration,
+}
+impl Line {
+    /// The address of this machine that the other end sees, if nothing between them changes it.
+    pub(in crate::doors::files) fn here(&self) -> Option<IpAddr> {
+        self.here
+    }
+    /// Sends the question, and waits for the beginning of the answer.
+    pub(in crate::doors::files) fn ask(self, secret: &str, body: &[u8], silence: Duration, all: Duration) -> Result<Reply, &'static str> {
+        let (host, path) = Host::read(&self.url).map_err(|_| NO_NAME)?;
+        let path = if path.starts_with('/') { path } else { "/" };
+        let seconds = crate::base::clock::now_ms() / 1000;
+        let headers = [("host", host.header()), ("user-agent", "KalkiDB".into()), ("content-type", "application/json".into()), ("x-kalkidb-signature", signature(secret, seconds, body))].map(|(k, v)| (k.to_string(), v));
+        let (until, from) = (self.until, self.from);
+        let end = from.elapsed() + all;
+        until.store((from.elapsed() + silence).as_millis() as u64, Relaxed);
+        match ask(self.conn, "POST", path, &headers, body) {
+            Ok(answer) => Ok(Reply { answer, until, from, silence, end }),
+            Err(e) => Err(if e.kind() == ErrorKind::InvalidData { NO_TLS } else { AWAY }),
+        }
+    }
+}
+impl Reply {
+    pub(in crate::doors) fn code(&self) -> u16 {
+        self.answer.code
+    }
+    pub(in crate::doors) fn headers(&self) -> &[(String, String)] {
+        &self.answer.headers
+    }
+    pub(in crate::doors) fn header(&self, name: &str) -> Option<&str> {
+        self.answer.header(name)
+    }
+    /// How long it is. None: its end will show.
+    pub(in crate::doors) fn len(&self) -> Option<u64> {
+        self.answer.len()
+    }
+}
+impl Read for Reply {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let until = (self.from.elapsed() + self.silence).min(self.end);
+        self.until.store(until.as_millis() as u64, Relaxed);
+        self.answer.read(b)
     }
 }
 

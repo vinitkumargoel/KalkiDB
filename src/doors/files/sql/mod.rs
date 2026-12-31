@@ -103,10 +103,6 @@ pub struct Run {
     over: bool,
     _place: Place,
 }
-/// Is this SQL right?
-pub fn check(sql: &str) -> Result<(), Bad> {
-    parse::read(sql).map(|_| ())
-}
 /// The byte from which a file has to be read for this range: a little before it, so that it shows whether a record begins just there.
 pub fn start(input: &Input, range: Option<Range>) -> u64 {
     range.map_or(0, |r| r.from.saturating_sub(mark(input).len() as u64))
@@ -199,7 +195,6 @@ impl Run {
     /// Looks at one record. False: there is none.
     fn step(&mut self, o: &mut Vec<u8>) -> Done<bool> {
         let (fields, row);
-        let mut names: &[String] = &[];
         match &mut self.source {
             Source::Csv(c, line, head) => {
                 // (lines that are passed over in there begin before the one that is found)
@@ -210,8 +205,7 @@ impl Run {
                     return Ok(false);
                 }
                 fields = line.fields()?;
-                names = head;
-                row = Row::Csv(&fields, names);
+                row = Row::Csv(&fields, head);
             }
             Source::Json(w) => {
                 if w.between() && (!w.ready(&mut self.from)? || self.from.place() > self.last) {
@@ -236,7 +230,6 @@ impl Run {
             }
             return Ok(true);
         }
-        let _ = names;
         write(&self.query, &e, &self.output, o)?;
         self.given += 1;
         Ok(true)

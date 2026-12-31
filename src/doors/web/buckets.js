@@ -36,17 +36,17 @@ const bkTiles = all => `<div class="tiles strip bk-tiles">${all.filter(Boolean).
 
 // ---- all buckets ----
 /** What follows #buckets in the address, for each tab. The settings of a bucket are at #buckets/its-name/settings, its files at #files/its-name/. */
-const BUCKETS_AT = { buckets: "", overview: "monitoring", keys: "keys", use: "connect" };
+const BUCKETS_AT = { buckets: "", overview: "monitoring", keys: "keys", functions: "functions", use: "connect" };
 const atSettings = () => rest()[1] === "settings";
 V.buckets = {
   load: async () => {
     const [name] = rest();
     if (atSettings()) { F.tab = "settings"; await loadBuckets(); openNamed(name); return loadBucketTab() }
     F.all = Object.keys(BUCKETS_AT).find(k => name && BUCKETS_AT[k] === name) || "buckets";
-    await Promise.all([loadBuckets(), F.all === "keys" ? loadS3Keys() : F.all === "use" ? null : loadStorage()]);
+    await Promise.all([loadBuckets(), F.all === "keys" ? loadS3Keys() : F.all === "functions" ? fnLoad() : F.all === "use" ? null : loadStorage()]);
   },
-  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.writes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
-    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: s3KeysPage, use: usePage }[F.all](),
+  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.all === "functions" ? fnRight() : F.writes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
+    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: s3KeysPage, functions: fnPage, use: usePage }[F.all](),
   crumbs: () => atSettings() ? F.bucket ? [[F.bucket, placeUrl(F.bucket, F.folder)], "Settings"] : [F.lost] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
   get tick() { return F.all === "overview" && !atSettings() ? storageTick : undefined },
   show: storageShow,

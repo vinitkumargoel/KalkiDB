@@ -16,9 +16,9 @@
 //! A full disk takes no messages, but it still deletes files. Those messages wait in memory, and only they are lost if the server ends
 //! before there is room again.
 mod keeper;
-mod post;
+pub(super) mod post;
 mod sender;
-mod settings;
+pub(super) mod settings;
 
 pub use settings::{KEEPER, command};
 

@@ -14,6 +14,7 @@ pub mod public;
 mod rename;
 pub mod room;
 pub mod rules;
+pub mod functions;
 pub mod sql;
 pub mod status;
 pub mod tags;
