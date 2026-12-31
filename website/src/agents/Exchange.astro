@@ -1,0 +1,117 @@
+---
+// A talk between a person, an agent and the database, in which one can approve or refuse. It works without a script.
+// The answers of the server are its own words, from src/doors/agents, shortened at the end of a sentence. The data is made up.
+interface Props {
+  story: "index" | "update";
+}
+const { story } = Astro.props;
+
+interface Call {
+  tool: string;
+  asks?: string;
+  answer: string;
+}
+interface Story {
+  said: string;
+  before: Call[];
+  wants: string;
+  what: [string, string][];
+  yes: Call[];
+}
+const waits = "Nothing has been changed yet: a person has to approve this in the dashboard, on the page Agents.";
+const stories: Record<Props["story"], Story> = {
+  index: {
+    said: "Show me the 20 newest open orders.",
+    before: [
+      { tool: "find", asks: '{ status: "open" }', answer: "This would read all 2000000 documents of shop.orders, because no index fits, and you may not do that." },
+      { tool: "create_index", asks: "{ status: 1, createdAt: -1 }", answer: waits },
+    ],
+    wants: "create an index",
+    what: [["Index", "{ status: 1, createdAt: -1 }"]],
+    yes: [
+      { tool: "check_approval", answer: "Approved. Done: create index." },
+      { tool: "find", asks: '{ status: "open" }', answer: "20 documents." },
+    ],
+  },
+  update: {
+    said: "Order 7 has been paid. Please mark it.",
+    before: [{ tool: "update_documents", asks: "{ _id: 7 }", answer: waits }],
+    wants: "change documents",
+    what: [["Filter", "{ _id: 7 }"], ["Update", '{ $set: { status: "paid" } }'], ["Finds", "1 document"]],
+    yes: [{ tool: "check_approval", answer: "Approved. 1 document was changed." }],
+  },
+};
+const { said, before, wants, what, yes } = stories[story];
+const no: Call[] = [{ tool: "check_approval", answer: "Refused by a person. Nothing was changed. Don't ask for the same again." }];
+---
+
+<figure class="exchange">
+  <ol>
+    <li class="person"><span class="by">You</span><p class="said">{said}</p></li>
+    {before.map(({ tool, asks, answer }) => (
+      <li><span class="by">Agent</span><div><p class="call"><code>{tool}</code>{asks && <code class="asks">{asks}</code>}</p><p class="answer"><span class="sr">KalkiDB answers: </span>{answer}</p></div></li>
+    ))}
+    <li class="person">
+      <span class="by">You</span>
+      <fieldset>
+        <legend><b>Claude Code</b> wants to {wants} in <code>shop.orders</code></legend>
+        <dl>{what.map(([name, value]) => <div><dt>{name}</dt><dd><code>{value}</code></dd></div>)}</dl>
+        <div class="choice">
+          <label><input type="radio" name={`decide-${story}`} value="yes" checked /><span>Approve</span></label>
+          <label><input type="radio" name={`decide-${story}`} value="no" /><span>Refuse</span></label>
+        </div>
+      </fieldset>
+    </li>
+    <li>
+      <span class="by">Agent</span>
+      <div class="ends">
+        {[["yes", yes], ["no", no]].map(([when, calls]) => (
+          <div class={`after-${when}`}>
+            {(calls as Call[]).map(({ tool, asks, answer }) => (
+              <div><p class="call"><code>{tool}</code>{asks && <code class="asks">{asks}</code>}</p><p class="answer"><span class="sr">KalkiDB answers: </span>{answer}</p></div>
+            ))}
+          </div>
+        ))}
+      </div>
+    </li>
+  </ol>
+  <figcaption>An example with made-up data. Try both buttons: the answers are the server's own words, shortened.</figcaption>
+</figure>
+
+<style>
+  .exchange { display: grid; gap: 0.875rem; min-width: 0; }
+  ol { margin: 0; padding: 0.375rem clamp(1rem, 2.5vw, 1.5rem); list-style: none; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); }
+  li { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr); gap: 0.75rem; align-items: start; padding-block: 1rem; font-size: 0.9375rem; line-height: 1.5; }
+  li + li { border-top: 1px solid var(--line); }
+  .by { color: var(--muted); font-size: var(--text-small); line-height: 1.6; }
+  .person .by { color: var(--ink); font-weight: 600; }
+  .said { font-size: var(--text); font-weight: 500; }
+  .call { display: flex; flex-wrap: wrap; gap: 0 0.75rem; }
+  .call code:first-child { font-weight: 600; }
+  .asks, .answer { color: var(--muted); }
+  code { overflow-wrap: anywhere; }
+
+  fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+  legend { padding: 0; }
+  dl { display: grid; gap: 0.125rem; margin-top: 0.5rem; }
+  dl div { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: 0.5rem; }
+  dt { color: var(--muted); font-size: var(--text-small); line-height: 1.7; }
+  dd { margin: 0; }
+  .choice { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.875rem; }
+  label { position: relative; }
+  input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  label span { display: grid; place-items: center; min-width: 6rem; min-height: 2.75rem; padding: 0 1rem; border: 1px solid var(--edge); border-radius: var(--round-small); font-weight: 500; }
+  input:hover + span { border-color: var(--muted); }
+  input:checked + span { background: var(--ink); border-color: var(--ink); color: var(--page); }
+  input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* both ends lie in one place, so nothing moves when one decides otherwise */
+  .ends { display: grid; min-width: 0; }
+  .ends > div { grid-area: 1 / 1; display: grid; align-content: start; gap: 0.75rem; min-width: 0; }
+  .exchange:has([value="yes"]:checked) .after-no, .exchange:has([value="no"]:checked) .after-yes { visibility: hidden; }
+
+  figcaption { color: var(--muted); font-size: var(--text-small); line-height: 1.5; }
+  @media (max-width: 30rem) {
+    li { grid-template-columns: minmax(0, 1fr); gap: 0.25rem; }
+  }
+</style>
