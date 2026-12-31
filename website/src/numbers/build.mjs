@@ -184,7 +184,7 @@ ${head("replay", "Fifteen questions about a million documents", "Counts, totals,
 <div class="n-clocks">
 ${["kalkidb", "mongodb"].map((who) => `<div class="n-clock" data-who="${who}"><span class="n-who">${swatch(who)}${nameOf(who)}</span><strong><span data-clock>${num(Math.round(sum("plain", who)))}</span> <small>ms</small></strong><div class="n-track"><i class="n-fill n-${who}" data-fill style="transform:scaleX(${(sum("plain", who) / sum("plain", "mongodb")).toFixed(4)})"></i></div></div>`).join("\n")}
 </div>
-<div class="n-scroll"><table class="n-table" data-queries><caption class="n-sr">Milliseconds for each query</caption><thead><tr><th scope="col">Query</th><th scope="col">KalkiDB, ms</th><th scope="col">MongoDB, ms</th><th scope="col">Faster</th></tr></thead><tbody>
+<div class="n-scroll" data-name="Milliseconds for each query"><table class="n-table" data-queries><caption class="n-sr">Milliseconds for each query</caption><thead><tr><th scope="col">Query</th><th scope="col">KalkiDB, ms</th><th scope="col">MongoDB, ms</th><th scope="col">Faster</th></tr></thead><tbody>
 ${whole.map((q) => `<tr><th scope="row">${esc(q.label)}</th><td data-k>${num(q.plain.kalkidb)}</td><td data-m>${num(q.plain.mongodb)}</td><td data-x>${times(q.plain.mongodb / q.plain.kalkidb)}</td></tr>`).join("\n")}
 </tbody></table></div>
 </div>
@@ -231,7 +231,7 @@ const SCALE = [0.01, 0.1, 1, 10, 100, 1000];
 const table = (g) => {
   const keys = [...new Set(g.rows.flatMap((r) => Object.keys(r.values)))];
   const against = leadOf(g.rows[0])?.[0];
-  return `<div class="n-scroll"><table class="n-table"><thead><tr><th scope="col">${g.id === "small-p99" ? "Clients" : "Work"}</th>${keys.map((k) => `<th scope="col">${esc(nameOf(k))}</th>`).join("")}${against ? `<th scope="col">Against ${against}</th>` : ""}</tr></thead><tbody>
+  return `<div class="n-scroll" data-name="${esc(g.title)}"><table class="n-table"><thead><tr><th scope="col">${g.id === "small-p99" ? "Clients" : "Work"}</th>${keys.map((k) => `<th scope="col">${esc(nameOf(k))}</th>`).join("")}${against ? `<th scope="col">Against ${against}</th>` : ""}</tr></thead><tbody>
 ${g.rows.map((r) => {
   const lead = leadOf(r);
   return `<tr${lead && lead[1] < 0.995 ? ' class="n-behind"' : ""}><th scope="row">${code(esc(label(r)))}</th>${keys.map((k) => `<td>${value(r.values[k], r.unit)}</td>`).join("")}${lead ? `<td>${times(lead[1])}</td>` : ""}</tr>`;

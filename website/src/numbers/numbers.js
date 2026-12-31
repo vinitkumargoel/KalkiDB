@@ -306,9 +306,20 @@ function growth(block, data, redraw) {
   redraw.push(build);
 }
 
+/** A table that is wider than its box can be scrolled with the keyboard too. One that fits is no stop for the Tab key. */
+function scrollers(root) {
+  const watch = new ResizeObserver((entries) => entries.forEach(({ target: box }) => {
+    const wide = box.scrollWidth > box.clientWidth;
+    for (const [name, value] of [["tabindex", "0"], ["role", "region"], ["aria-label", box.dataset.name]])
+      if (wide) box.setAttribute(name, value); else box.removeAttribute(name);
+  }));
+  root.querySelectorAll(".n-scroll").forEach((box) => watch.observe(box));
+}
+
 for (const root of document.querySelectorAll(".numbers")) {
   root.dataset.live = "";
   counters(root);
+  scrollers(root);
   const source = root.querySelector("[data-numbers]");
   if (!source) continue;
   const data = JSON.parse(source.textContent), redraw = [];
