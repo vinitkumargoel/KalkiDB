@@ -1,0 +1,16 @@
+---
+import Page from "../layouts/Page.astro";
+---
+
+<Page title="Page not found: KalkiDB" description="There is no page at this address.">
+  <meta slot="head" name="robots" content="noindex" />
+  <div class="wrap">
+    <h1>There is no page here</h1>
+    <p class="lead">The address may be mistyped, or the page has moved. The guide has a search that finds it by its words.</p>
+    <p><a class="button main" href="/guide">Open the guide</a></p>
+  </div>
+</Page>
+
+<style>
+  .wrap { display: grid; gap: 1.5rem; padding-block: var(--section); }
+</style>
