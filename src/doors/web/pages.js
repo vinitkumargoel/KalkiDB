@@ -128,49 +128,11 @@ function fieldsTab() {
 /** A document as text, its names, words and numbers in colours. */
 const paint = text => text.replace(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(\s*:)?|([\w$]+)(\s*:)|(-?\b\d[\w.+-]*)|\b(true|false|null)\b|([^"'\w$-]+|[\w$]+|.)/gs, (_, s, sc, k, kc, n, w, rest) => s != null ? (sc ? `<span class="k">${esc(s)}</span>${sc}` : `<span class="t">${esc(s)}</span>`) : k != null ? `<span class="k">${esc(k)}</span>${kc}` : n != null ? `<span class="d">${esc(n)}</span>` : w != null ? `<span class="d">${w}</span>` : esc(rest));
 
-// ---- the search over everything ----
-/** Where it can lead: name, what that is, its sign, and what a choice of it does, as the name and argument of an action. */
-function places() {
-  const pages = Object.entries(NAV).filter(([k]) => k !== "files").map(([k, t]) => [t, "Page", k, "goto", k]);
-  const colls = Object.entries(D.colls).flatMap(([db, all]) => HIDDEN.has(db) ? [] : all.map(c => [`${db}.${c.name}`, c.type === "view" ? "View" : "Collection", "collections", "open", `${db}.${c.name}`]));
-  return [...pages, ...colls, ...(F.buckets || []).map(b => [b.name, "Bucket", "buckets", "gobucket", b.name])];
-}
-function found(q) {
-  const parts = q.toLowerCase().split(/\s+/).filter(Boolean), all = places().filter(p => parts.every(w => p[0].toLowerCase().includes(w))).slice(0, 12);
-  return all.map(([t, kind, s, act, arg], i) => `<button type="button" role="option" class="hit" data-act="${act}" data-arg="${esc(arg)}" aria-selected="${!i}">${sign(s)}<span class="cut">${esc(plain(t))}</span><span class="help">${kind}</span></button>`).join("") || '<p class="help none">Nothing has that name.</p>';
-}
-async function openSearch() {
-  if (!inside() || dlg.open) return;
-  dlg.innerHTML = `<div class="search-all"><label class="with">${sign("search")}<input id="q" placeholder="Go to a page, a collection or a bucket" aria-label="Search" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="hits"></label><div id="hits" role="listbox" aria-label="Found">${found("")}</div><p class="help keys"><kbd>↑</kbd> <kbd>↓</kbd> to choose, <kbd>Enter</kbd> to open, <kbd>Esc</kbd> to close</p></div>`;
-  dlg.className = "find-all"; dlg.showModal(); $("#q").focus();
-  // names that no page has asked for yet
-  await Promise.all([formNames().catch(() => {}), F.buckets ? null : may(askFiles("buckets").catch(() => null)).then(r => { if (r) { F.buckets = r.buckets; F.writes = r.writes } })]);
-  if ($("#q")) $("#hits").innerHTML = found($("#q").value);
-}
-function searchKey(e) {
-  const all = $$(".hit", dlg), now = all.findIndex(h => h.getAttribute("aria-selected") === "true"), step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
-  if (step && all.length) { e.preventDefault(); all[now]?.setAttribute("aria-selected", false); const to = all[(now + step + all.length) % all.length]; to.setAttribute("aria-selected", true); to.scrollIntoView({ block: "nearest" }) }
-  if (e.key === "Enter") { e.preventDefault(); all[now]?.click() }
-}
-
-// ---- how a program connects ----
-function openConnect() {
-  const u = uri("<password>"), part = (t, help, text) => `<section><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}${copy(text)}</section>`;
-  ask("Connect", `${part("Address", ME.auth ? "For any MongoDB driver, and for Compass. Put the password of the user in place of &lt;password&gt;." : "For any MongoDB driver, and for Compass.", u)}
-${part("Shell", "", ME.auth ? `mongosh "${uri()}"` : `mongosh "${u}"`)}
-${part("Node.js", "", `import { MongoClient } from "mongodb";\n\nconst client = await MongoClient.connect("${u}");\nconst db = client.db("${S.db || "shop"}");`)}
-${part("Python", "", `from pymongo import MongoClient\n\ndb = MongoClient("${u}")["${S.db || "shop"}"]`)}
-<p class="help">Files have the protocol of S3: ${btn("s3use", "how programs use it", "link")}. Over HTTP it takes an ${btn("goto", "API key", "link", "api-keys")}.</p>`, "Done", () => {});
-  $(".end [data-act=cancel]", dlg).remove();
-}
-
 // ---- light and dark ----
 const themeNow = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t } catch { }
 
 const PAGE_ACTS = {
-  search: openSearch,
-  connect: openConnect,
   goto: a => { dlg.close(); location.hash = a },
   gobucket: a => { dlg.close(); openBucket(a); return toBucket() },
   s3use: () => { dlg.close(); return toBuckets("use") },

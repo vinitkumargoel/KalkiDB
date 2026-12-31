@@ -825,7 +825,7 @@ document.addEventListener("submit", async e => {
   else FORMS[form.dataset.form](f);
 });
 document.addEventListener("change", e => { if (e.target.matches("[data-pick]")) act("open", e.target.value); if (e.target.matches("[data-change]")) act(e.target.dataset.change, e.target.value); if (e.target.matches("[data-write]")) $(".acts", e.target.closest(".place")).hidden = e.target.value !== "own" });
-document.addEventListener("input", e => { if (e.target.id === "q") $("#hits").innerHTML = found(e.target.value); if (e.target.id === "treeq") sift(e.target); if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
+document.addEventListener("input", e => { if (e.target.id === "treeq") sift(e.target); if (e.target.id === "logq") { S.log = e.target.value; put("log", logRows()) } });
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
 document.addEventListener("click", e => { if (e.target.matches(".shell.open")) ACT.menu(0, $("#menu")); if (e.target === dlg && dlg.className) dlg.close() });
 addEventListener("hashchange", go);
