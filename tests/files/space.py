@@ -1,12 +1,12 @@
 """Whether the space of deleted files comes back, and nothing else goes. Run: python3 tests/files/space.py [seconds] [seed]
 Needs a debug build with --features tiny-segments: volumes of 4 MB, and an hour between two sweeps lasts seconds. The part with a full disk
 needs root, for a small disk in memory, and is left out without."""
-import hashlib, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+import glob, hashlib, os, random, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from datetime import datetime, timedelta, timezone
 from botocore.exceptions import BotoCoreError, ClientError
 from bson import ObjectId
 import pymongo
-from server import Server
+from server import DRIVES, Server
 
 SECONDS, SEED = float(sys.argv[1]) if len(sys.argv) > 1 else 60, int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 HURRY = {"KALKIDB_FILES_HURRY": "1"}
@@ -38,8 +38,7 @@ class Member(Server):
 
 
 def used(s):
-    d = os.path.join(s.dir, "files")
-    return sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d)) if os.path.isdir(d) else 0
+    return sum(os.path.getsize(f) for f in glob.glob(s.dir + ("/drive*/*.part" if DRIVES else "/files/*"))) // (2 if DRIVES else 1)   # (of four drives, two are to spare)
 
 
 def configure(member, version, hosts):

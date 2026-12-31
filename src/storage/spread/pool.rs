@@ -247,12 +247,18 @@ impl Drives {
     /// How much content fits on the drives in all, and how much more. None: too few of them can be used.
     pub(in crate::storage) fn room(&self) -> Option<(u64, u64)> {
         let (used, spare) = (self.used(), lock(&self.conf).spare);
-        let rooms: Vec<Room> = used.iter().filter_map(|d| d.room()).collect();
+        let mut rooms: Vec<Room> = used.iter().filter_map(|d| d.room()).collect();
         let d = used.len() - spare.min(used.len());
         if rooms.len() < d || d == 0 {
             return None;
         }
-        // (several on one disk share what it has)
+        // (several on one disk share what it has, and each knows only what itself has written in the last moment)
+        for r in rooms.iter_mut() {
+            let (all, wrote) = used.iter().filter(|d| d.st().room.as_ref().is_some_and(|(_, x)| x.disk == r.disk)).fold((0, 0), |(n, w), d| (n + 1, w + d.wrote_lately()));
+            if all > 1 {
+                r.free = r.free.saturating_sub(wrote);
+            }
+        }
         let on = |r: &Room| rooms.iter().filter(|x| x.disk == r.disk).count() as u64;
         let least = |f: fn(&Room) -> u64| rooms.iter().map(|r| f(r) / on(r)).min().unwrap_or(0) * d as u64;
         Some((least(|r| r.all), least(|r| r.free)))

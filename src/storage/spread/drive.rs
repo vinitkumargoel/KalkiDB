@@ -61,7 +61,9 @@ pub(super) struct St {
     /// Errors since the start, and those while reading in this minute.
     pub(super) errors: u64,
     reads: (Instant, u32),
-    room: Option<(Instant, Room)>,
+    pub(super) room: Option<(Instant, Room)>,
+    /// Bytes written since that was found out.
+    wrote: u64,
 }
 pub struct Drive {
     pub(super) id: u64,
@@ -77,7 +79,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Drive {
     pub(super) fn new(id: u64, name: String, place: Arc<dyn Place>) -> Arc<Drive> {
         let now = Instant::now();
-        let st = St { how: How::Gone, why: "nobody has looked yet".into(), until: now, rest: REST.0, last: None, errors: 0, reads: (now, 0), room: None };
+        let st = St { how: How::Gone, why: "nobody has looked yet".into(), until: now, rest: REST.0, last: None, errors: 0, reads: (now, 0), room: None, wrote: 0 };
         Arc::new(Drive { id, name, place, st: Mutex::new(st), crew: Default::default() })
     }
     pub(super) fn st(&self) -> MutexGuard<'_, St> {
@@ -168,14 +170,21 @@ impl Drive {
             return Some(r.clone());
         }
         let r = self.ask(|p| p.room()).get().inspect_err(|e| self.failed(e)).ok()?;
-        self.st().room = Some((Instant::now(), r.clone()));
+        let mut st = self.st();
+        (st.room, st.wrote) = (Some((Instant::now(), r.clone())), 0);
         Some(r)
     }
     /// So many bytes have been written since somebody looked at the free space.
     pub(super) fn wrote(&self, n: u64) {
-        if let Some((_, r)) = &mut self.st().room {
+        let mut st = self.st();
+        st.wrote += n;
+        if let Some((_, r)) = &mut st.room {
             r.free = r.free.saturating_sub(n);
         }
+    }
+    /// How many that are, for others on the same disk.
+    pub(super) fn wrote_lately(&self) -> u64 {
+        self.st().wrote
     }
 }
 /// Something that a drive does.

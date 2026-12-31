@@ -233,8 +233,11 @@ impl Spread {
     /// The volume at the end should not get more: a drive has missed something of it and is well again, or there are other drives now, so that the next one is
     /// safer.
     pub(in crate::storage) fn wants_end(&self) -> bool {
+        if !self.is_in_place() {
+            return true;
+        }
         let i = self.see();
-        !self.all.fits(i.parts.len(), self.code.p) || i.whole() < i.parts.len() && (i.whole() < self.code.d || self.all.good() > i.parts.iter().flatten().filter(|h| h.whole && h.drive.writes()).count())
+        i.whole() < i.parts.len() && (i.whole() < self.code.d || self.all.good() > i.parts.iter().flatten().filter(|h| h.whole && h.drive.writes()).count())
     }
     /// Is it on the drives that new ones go to, and in as many parts?
     pub(in crate::storage) fn is_in_place(&self) -> bool {
@@ -246,15 +249,33 @@ impl Spread {
         let n = i.frames.partition_point(|f| f.at as u64 <= off);
         (off < i.len).then(|| i.frames.get(n).map_or(i.len, |f| f.at as u64))
     }
-    /// How many drives could fail and the frame with this place could still be read, as it was found when this was opened. A copy that was being written when the server
-    /// stopped may have less of that than what it was made from. And how much there is of it at best.
-    pub(in crate::storage) fn margin(&self, off: u32) -> (usize, usize) {
-        let i = self.see();
-        let count = match &i.had {
-            Some((all, fewer)) => i.frames.partition_point(|f| f.at <= off).checked_sub(1).and_then(|n| fewer.get(&i.frames[n].at)).copied().unwrap_or(*all),
-            None => i.whole(),
+    /// How many drives could fail and these bytes could still be read, less than 0 if they can't be now, and how many at best. All that there is of them is read for
+    /// this, as a part may have been made anew when some of the others were wrong already. And what was not whole when this was opened doesn't count: a copy that was
+    /// being written when the server stopped may be on fewer drives than what it was made from.
+    pub(in crate::storage) fn margin(&self, off: u32, n: u32) -> (i32, i32) {
+        let (frames, had, parts) = {
+            let i = self.see();
+            let first = i.frames.partition_point(|f| f.at <= off).saturating_sub(1);
+            let last = i.frames.partition_point(|f| f.at < off.saturating_add(n)).max(first);
+            let frames: Vec<Got> = (first..last).map(|k| i.frame(k)).collect();
+            let had = i.had.as_ref().map(|(all, fewer)| frames.iter().map(|f| fewer.get(&f.at).copied().unwrap_or(*all)).min().unwrap_or(0));
+            (frames, had, i.parts.clone())
         };
-        (count.saturating_sub(self.code.d), self.code.p)
+        let count = frames.iter().map(|f| if f.dead { 0 } else { self.right_shards(&parts, f) }).min().unwrap_or(0);
+        (count.min(had.unwrap_or(count)) as i32 - self.code.d as i32, self.code.p as i32)
+    }
+    /// How many whole parts have the same right attempt at this frame.
+    fn right_shards(&self, parts: &[Option<Held>], f: &Got) -> usize {
+        let (phys, n) = (f.phys as u64, HEAD + self.code.shard(f.len as usize));
+        let whole = parts.iter().enumerate().filter_map(|(p, h)| Some((p, h.as_ref().filter(|h| h.whole && h.drive.reads())?)));
+        let asked: Vec<_> = whole.map(|(p, h)| { let file = h.file.clone(); (p, h.drive.ask(move |_| file.read(phys, n))) }).collect();
+        let mut tries: BTreeMap<u64, usize> = BTreeMap::new();
+        for (p, r) in asked {
+            if let Some((h, _)) = r.get().ok().as_deref().and_then(|b| self.intact(p, f, b, 0)) {
+                *tries.entry(h.try_).or_default() += 1;
+            }
+        }
+        tries.into_values().max().unwrap_or(0)
     }
     pub(in crate::storage) fn doom(&self) {
         self.doomed.store(true, Release);

@@ -42,7 +42,7 @@ impl Gather {
     /// Of a piece that is there twice the later one counts: it was written when the volume of the first was cleaned. But if the server was stopped in the middle of that, it may be
     /// on fewer drives than the first, which is still what it was.
     fn is_better(&self, new: &Spot, old: &Spot) -> bool {
-        let margin = |s: &Spot| self.spread.get(&{ s.vol }).map(|v| v.margin(s.off));
+        let margin = |s: &Spot| self.spread.get(&{ s.vol }).map(|v| v.margin(s.off, s.stored));
         match (margin(new), margin(old)) {
             (Some(n), Some(o)) => n.0 >= o.0,
             (Some((n, most)), None) => n == most,

@@ -3,7 +3,7 @@
 // the pieces that all pages are made of, and app.js what asks the server.
 
 /** Only these are for other scripts; all else has its names for itself, so that no other script can take one of them. */
-const { agentsUrl, askAgents, askKeys, door, here, plain, pollWaiting, pretty, urlOf, words } = (() => {
+const { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words } = (() => {
 Object.assign(SIGNS, {
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
   disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
@@ -421,7 +421,7 @@ function replication() {
 }
 
 // ---- the server ----
-const SERVER_TABS = [["general", "General"], ["security", "Security"], ["settings", "Settings"], ["backup", "Backup"]];
+const SERVER_TABS = [["general", "General"], ["security", "Security"], ["settings", "Settings"], ["drives", "Drives"], ["backup", "Backup"]];
 /** What can be set while the server runs: name, title, help, unit. */
 const TUNE = [
   ["Documents that expire", [["ttlMonitorEnabled", "Delete expired documents", "Off keeps them, for example while you look into a wrong clock."], ["ttlMonitorSleepSecs", "Check for expired documents every", "A shorter time deletes them closer to the moment.", "seconds"]]],
@@ -477,9 +477,9 @@ function settingsTab() {
 }
 const SERVER_PAGE = {
   load: loadServer,
-  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, backup: backupPage }[tab]() },
-  tick: () => S.servertab === "backup" ? backupTick() : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
-  show: () => S.servertab === "backup" ? backupShow() : put("res", resources()),
+  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, drives: DRIVES.tab, backup: backupPage }[tab]() },
+  tick: n => S.servertab === "backup" ? backupTick() : S.servertab === "drives" ? DRIVES.tick(n) : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
+  show: () => S.servertab === "backup" ? backupShow() : S.servertab === "drives" ? DRIVES.show() : put("res", resources()),
 };
 const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v % 60 ? `${num(v)} ${unit}` : v % 3600 ? many(v / 60, "minute") : many(v / 3600, "hour");
 const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);
@@ -578,5 +578,5 @@ const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => 
 document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
 
-return { agentsUrl, askAgents, askKeys, door, here, plain, pollWaiting, pretty, urlOf, words };
+return { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words };
 })();

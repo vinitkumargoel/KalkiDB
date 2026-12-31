@@ -6,7 +6,7 @@ import { createContext, runInContext } from "node:vm";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -329,6 +329,54 @@ const tests = {
     same(rows.split("Changed the alerts").length, 2);   // looking at them is no change
     await p.shot("changes");
     await ended(p);
+  },
+  async "drives with stored files: off, on, two lost, one replaced, too many lost"() {
+    const none = await serve(), a = await open(none);
+    await a.screen("server"); await a.click("[role=tab]:text('Drives')");
+    await a.waitForSelector("h2:text('Files are on one disk')");
+    same(await a.locator(".a-steps .copy").textContent().then(t => t.includes("--filesOn /mnt/disk1/files,")), true);
+    await a.shot("drives-off");
+    await ended(a);
+    const home = mkdtempSync(tmpdir() + "/drives-"), at = [1, 2, 3, 4, 5, 6].map(i => `${home}/disk${i}`), gone = n => renameSync(at[n - 1], at[n - 1] + "-away"), back = n => renameSync(at[n - 1] + "-away", at[n - 1]);
+    at.forEach(d => mkdirSync(d));
+    const server = await serve("--filesOn", at.join(",")), p = await open(server), said = t => p.waitForFunction(t => document.querySelector("#drives .say")?.textContent.includes(t), t, { timeout: 20000 });
+    await p.screen("server"); await p.click("[role=tab]:text('Drives')");
+    await said("All files are safe.");
+    same(await p.locator("#drives h2").textContent(), "6 drives, 2 may fail");
+    same(await p.locator(".dr-one .ok").count(), 6);
+    same((await p.locator("#drives .a-strip").textContent()).includes("150 GB"), true);
+    await p.shot("drives-well");
+    gone(2); gone(5);
+    await said("2 drives failed. Every file is still readable, but if one more fails, files are lost.");
+    same(await p.locator(".dr-one.ill").count(), 2);
+    await p.shot("drives-two-lost");
+    // an empty disk where the old one was
+    mkdirSync(at[1]);
+    await p.waitForFunction(() => [...document.querySelectorAll(".dr-one")][1].textContent.includes("Is empty"), null, { timeout: 20000 });
+    await p.click(".dr-one:nth-child(2) button:text('Replace')");
+    same(await p.locator("dialog [name=place]").inputValue(), at[1]);
+    await p.shot("drives-replace");
+    await p.click("dialog button:text-is('Replace')");
+    await p.toast("Replaced");
+    await said("1 drive failed. Every file is still readable, and one more may fail.");
+    // and the other one comes back by itself
+    back(5);
+    await said("All files are safe.");
+    [1, 3, 4].forEach(gone);
+    await said("Some files can't be read until enough drives come back.");
+    await p.setViewportSize({ width: 390, height: 860 });
+    same(await p.evaluate(() => document.documentElement.scrollWidth), 390);
+    await p.shot("drives-phone");
+    [1, 3, 4].forEach(back);
+    await said("All files are safe.");
+    await ended(p);
+    const dark = await open(server, { theme: "dark" });
+    await dark.screen("files"); await dark.click("[role=tab]:text('Monitoring')");
+    await dark.click("button:text('Show drives')");
+    await dark.waitForSelector("#drives .dr-one");
+    await dark.shot("drives-dark");
+    await ended(dark);
+    rmSync(home, { recursive: true, force: true });
   },
   async "a backup needs the right to make one"() {
     const server = await serve("--auth"), boss = await begin(server), say = "a long password";

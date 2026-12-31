@@ -29,7 +29,8 @@ impl Blobs {
     #[cfg(test)]
     pub(in crate::storage) fn told(&self) -> String {
         let mine: Vec<String> = self.known(|k| k.volumes.values().map(|v| format!("{:x}{}{}", v.id, if v.unsure.load(Acquire) { " unsure" } else { "" }, if v.doubt { " doubt" } else { "" })).collect());
-        format!("{}\nvolumes {}", self.drives().map_or(String::new(), |d| d.told()), mine.join(", "))
+        let state = self.known(|k| format!("tail {:x?} {:x?} stuck {:x?}", k.tail(), k.needs.tail, k.needs.stuck));
+        format!("{}\nvolumes {}\n{state}", self.drives().map_or(String::new(), |d| d.told()), mine.join(", "))
     }
     /// None: files are not spread.
     pub fn shown_drives(&self) -> Option<Shown> {

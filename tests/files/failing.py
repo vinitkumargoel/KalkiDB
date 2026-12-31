@@ -3,10 +3,10 @@ Each failure is tried twice: once with that call alone, and once with all later 
 there and whole, also after a kill or a power cut, and what was refused has changed nothing. After a single failure uploads work again.
 tests/disk/sweep.py does the same for the database. Linux, and a debug build with tiny-segments, so that volumes fill up and are cleaned.
 Run: python3 tests/files/failing.py       (env ONLY: one failure as it is printed, such as "fdatasync volume:3:5:1")"""
-import collections, concurrent.futures as cf, errno, os, random, shutil, sys, tempfile, threading, time
+import collections, concurrent.futures as cf, errno, glob, os, random, shutil, sys, tempfile, threading, time
 from botocore.exceptions import BotoCoreError, ClientError
 from lab import LONG, code_of, keys_of, sha, skip
-from server import Server
+from server import DRIVES, Server
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from common.power import cut, shadowed
@@ -164,10 +164,10 @@ with Server(env=ENV) as s:
         s.s3.put_object(Bucket="box", Key=k, Body=b)
         first[k] = {sha(b)}
     s.stop(kill=True)
-    if len(all := sorted(os.listdir(s.dir + "/files"))) < 2:
+    if len(all := sorted(glob.glob(s.dir + ("/drive0/*.part" if DRIVES else "/files/*")))) < 2:
         s.start()
         skip("it needs a build with tiny-segments")
-    with open(f"{s.dir}/files/{all[-1]}", "ab") as f:
+    with open(all[-1], "ab") as f:
         f.write(b"\x99" * 1000)
     base = HOME + "/base"
     shutil.copytree(s.dir, base)

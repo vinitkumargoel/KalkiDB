@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+// The real rename(): the one below takes the lock.
+static int move(const char *from, const char *to) { return ((int (*)(const char *, const char *))dlsym(RTLD_NEXT, "rename"))(from, to); }
 static const char *shadow(void) { return getenv("SHADOW"); }
 
 // Where the shadow of a path is. Below $SHADOWED, the data directory, it has the same place; without that it lies in the shadow itself.
@@ -40,7 +42,7 @@ static void names(const char *dir) { // the directory was flushed: files gone fr
         snprintf(from, sizeof from, "%s/%s", in, e->d_name);
         snprintf(to, sizeof to, "%s/%s", in, name);
         if (access(p, F_OK)) unlink(from);
-        else if (name != e->d_name) rename(from, to);
+        else if (name != e->d_name) move(from, to);
     }
     if (d) closedir(d);
     d = top ? opendir(dir) : NULL;
@@ -81,18 +83,40 @@ static void keep(int fd) {
     if (renamed) { strcpy(whole, to); snprintf(to, sizeof to, "%s.new", shadow()); }
     int o = open(to, O_RDWR | O_CREAT, 0600);
     if (o < 0) return; // its directory was never flushed
-    for (off_t at = 0; (n = pread(fd, a, sizeof a, at)) > 0; at += n)
+    int in = open(path, O_RDONLY); // (fd may be for writing alone)
+    for (off_t at = 0; (n = pread(in < 0 ? fd : in, a, sizeof a, at)) > 0; at += n)
         if (pread(o, b, n, at) != n || memcmp(a, b, n)) pwrite(o, a, n, at);
     fstat(fd, &s);
     ftruncate(o, s.st_size);
+    if (in >= 0) close(in);
     close(o);
-    if (renamed) rename(to, whole);
+    if (renamed) move(to, whole);
 }
 static int flush(const char *name, int fd) {
     if (getenv("SLOWFLUSH")) usleep(atoi(getenv("SLOWFLUSH")));
     int r = ((int (*)(int))dlsym(RTLD_NEXT, name))(fd);
     pthread_mutex_lock(&lock);
     keep(fd);
+    pthread_mutex_unlock(&lock);
+    return r;
+}
+// What takes another file's place beside it, as the parts of volumes on several drives and the list of the drives do ("x.new" becomes "x"), is there under the new name
+// with what was flushed of it, once the directory is flushed too. Until then it is as with new files: `.new-` stands before its name.
+int rename(const char *was, const char *is) {
+    int r = move(was, is);
+    size_t n = strlen(was);
+    if (r || !shadow() || !getenv("SHADOWED") || n < 4 || strcmp(was + n - 4, ".new")) return r;
+    char from[600], to[600], old[600];
+    pthread_mutex_lock(&lock);
+    // (the shadow of "/list" and "/catalog" is kept when their directory is flushed)
+    if (place(was, from, sizeof from) && place(is, to, sizeof to) && !strstr(is, "/list") && !strstr(is, "/catalog") && (strstr(is, "/files/") || strstr(is, "/drive"))) {
+        char *f = strrchr(from, '/') + 1, *t = strrchr(to, '/') + 1, name[300];
+        snprintf(name, sizeof name, "%s", t);
+        snprintf(t, to + sizeof to - t, ".new-%s", name);
+        snprintf(name, sizeof name, "%s", f);
+        snprintf(old, sizeof old, "%.*s.new-%s", (int)(f - from), from, name);
+        if (move(old, to)) move(from, to);
+    }
     pthread_mutex_unlock(&lock);
     return r;
 }
