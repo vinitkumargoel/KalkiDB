@@ -104,7 +104,7 @@ main .x section{border:0;box-shadow:none;border-radius:0;background:none;padding
 @container pipe (max-width:400px){.x-bar>kbd{display:none}}
 .x .empty{border:0}
 @container list (min-width:391px) and (max-width:560px){.x-ft{min-width:0}.x-ft :is(th,td):nth-child(3){display:none}.x-ft th:nth-child(1){width:36%}.x-ft th:nth-child(2){width:28%}.x-ft [class*=d]:not(.d0) .x-fname .help{display:none}}
-.x-shares .more1{display:none}@container list (max-width:760px){.x-shares .more1{display:inline}.x-shares :is(.more3,.x-tag~.x-tag){display:none}.x-sketch .help{display:none}}
+.x-shares .help{flex:none}.x-shares .more1{display:none}@container list (max-width:760px){.x-shares{flex-wrap:nowrap}.x-shares .x-tag{flex:0 1 auto}.x-shares .more1{display:inline}.x-shares :is(.more3,.x-tag~.x-tag){display:none}.x-sketch .help{display:none}}
 /* the list of collections makes room for a document, where there isn't enough for both */
 @media(max-width:1560px){.x:has(#xdoc:not([hidden])){grid-template-columns:minmax(0,1fr)}.x:has(#xdoc:not([hidden]))>.tree{display:none}}
 /* and where that is not enough either, the document lies over the rows */
