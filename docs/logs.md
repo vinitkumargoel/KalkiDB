@@ -14,7 +14,7 @@ kalkidb logs --dbpath /data --from 2026-12-29T19:30:00+05:30 --to 2026-12-29T21:
 
 This makes one file, `kalkidb-logs-….log`, and shows what is in it. Without a browser or a terminal on that machine:
 
-- **In the [dashboard](dashboard.md):** Server, Log, Download. It takes the time in your own time zone, and asks for the right `getLog`, which `clusterMonitor` has.
+- **In the [dashboard](dashboard.md):** Logs, Download. It takes the time in your own time zone, and asks for the right `getLog`, which `clusterMonitor` has.
 - **With Docker:** `docker exec kalkidb kalkidb logs --dbpath /data --last 2h --out - > kalkidb.log`
 
 Send it soon after it happened: the oldest files are deleted when all of them take more than 200 MB.

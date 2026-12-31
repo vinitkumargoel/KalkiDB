@@ -35,7 +35,7 @@ const bkCopy = (text, what) => `<span class="bk-copy"><code title="${esc(text)}"
 const bkTiles = all => `<div class="tiles strip bk-tiles">${all.filter(Boolean).map(t => tile(...t)).join("")}</div>`;
 
 // ---- all buckets ----
-/** What follows #buckets in the address, for each tab. The settings of a bucket are at #buckets/its-name/settings, its files at #files/its-name. */
+/** What follows #buckets in the address, for each tab. The settings of a bucket are at #buckets/its-name/settings, its files at #files/its-name/. */
 const BUCKETS_AT = { buckets: "", overview: "monitoring", keys: "keys", use: "connect" };
 const atSettings = () => rest()[1] === "settings";
 V.buckets = {
@@ -47,7 +47,7 @@ V.buckets = {
   },
   html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.writes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
     + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: s3KeysPage, use: usePage }[F.all](),
-  crumbs: () => atSettings() ? F.bucket ? [[F.bucket, hrefTo("files", F.bucket)], "Settings"] : [rest()[0]] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
+  crumbs: () => atSettings() ? F.bucket ? [[F.bucket, placeUrl(F.bucket, F.folder)], "Settings"] : [F.lost] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
   get tick() { return F.all === "overview" && !atSettings() ? storageTick : undefined },
   show: storageShow,
 };
@@ -77,7 +77,7 @@ function bkLimit(s) {
 }
 function bkRows() {
   const has = s => [s?.versions === "on" && bkBadge("", "history", "Versioning"), s?.rules && bkBadge("", "trash", many(s.rules, "lifecycle rule"))].filter(Boolean).join("");
-  const rows = bkShown().map(b => { const s = F.stats.get(b.name), n = esc(b.name); return `<tr data-act="storebucket" data-arg="${n}"><td class="bk-name" title="${n}"><span class="named"><span class="bk-tile">${sign("buckets")}</span>${bkLink(hrefTo("files", b.name), n)}</span></td><td>${bkAccess(s)}</td><td class="n">${!s ? "" : s.files == null ? '<span class="help">Counting</span>' : `${num(s.files)}<span class="bk-unit"> ${Number(s.files) === 1 ? "file" : "files"}</span>`}</td><td class="n">${s?.bytes == null ? "" : size(bkRoom(s))}</td><td class="wide ${s && storeLimit(s) == null ? "bk-less" : ""}">${bkLimit(s)}</td><td class="bk-has">${has(s)}</td><td class="nowrap bk-less">${b.at ? day(b.at) : ""}</td><td class="n">${menuBtn([{ text: "Open files", act: "storebucket", arg: b.name, sign: "files" }, { text: "Settings", act: "bksettings", arg: b.name, sign: "settings" }, { text: "Copy S3 address", act: "copy", arg: bkUrl(b.name), sign: "copy" }, ...F.writes ? ["-", { text: "Delete", act: "dropbucket", arg: b.name, sign: "trash", danger: true }] : []], { name: `More for ${n}` })}</td></tr>` });
+  const rows = bkShown().map(b => { const s = F.stats.get(b.name), n = esc(b.name); return `<tr data-act="storebucket" data-arg="${n}"><td class="bk-name" title="${n}"><span class="named"><span class="bk-tile">${sign("buckets")}</span>${bkLink(placeUrl(b.name, ""), n)}</span></td><td>${bkAccess(s)}</td><td class="n">${!s ? "" : s.files == null ? '<span class="help">Counting</span>' : `${num(s.files)}<span class="bk-unit"> ${Number(s.files) === 1 ? "file" : "files"}</span>`}</td><td class="n">${s?.bytes == null ? "" : size(bkRoom(s))}</td><td class="wide ${s && storeLimit(s) == null ? "bk-less" : ""}">${bkLimit(s)}</td><td class="bk-has">${has(s)}</td><td class="nowrap bk-less">${b.at ? day(b.at) : ""}</td><td class="n">${menuBtn([{ text: "Open files", act: "storebucket", arg: b.name, sign: "files" }, { text: "Settings", act: "bksettings", arg: b.name, sign: "settings" }, { text: "Copy S3 address", act: "copy", arg: bkUrl(b.name), sign: "copy" }, ...F.writes ? ["-", { text: "Delete", act: "dropbucket", arg: b.name, sign: "trash", danger: true }] : []], { name: `More for ${n}` })}</td></tr>` });
   const by = (k, text, n) => sortHead(text, "bksort", k, B.sort === k ? B.down ? -1 : 1 : 0, n);
   return table([by("name", "Name"), "Access", by("files", "Files", true), by("size", "Size", true), "Limit", "Features", by("at", "Created"), ""], rows, B.q || B.see !== "all" ? "No bucket matches." : "", "bk-list");
 }
@@ -89,9 +89,9 @@ document.addEventListener("input", e => { if (e.target.id === "bkq") { B.q = e.t
 
 // ---- the page of one bucket ----
 /** What both of its tabs are in. */
-const bucketFrame = (tab, body, right = "") => F.lost ? head("Buckets") + empty("buckets", `There is no bucket ${esc(F.lost)}`, "It may have been deleted, or its name is written in another way.", btn("storageall", "Show all buckets", "main"))
+const bucketFrame = (tab, body, right = "") => F.lost ? head(esc(plain(F.lost))) + empty("buckets", "There is no such bucket", "It was deleted, or your user may not see it.", '<a class="btn main" href="#buckets">Show all buckets</a>')
   : !F.bucket ? head("Buckets", "Object storage beside your database, for any program that speaks S3.") + noBuckets() : bucketHead(right) + tabsOf(FILE_TABS, tab) + body();
-const filesPage = () => bucketFrame("files", bucketPage, typeof filesRight === "function" ? filesRight() : F.writes ? btn("upload", "Upload files", "main") : "");
+const filesPage = () => bucketFrame("files", bucketPage, filesRight());
 /** The same above both tabs. The name is a button that goes to another bucket. */
 function bucketHead(right = "") {
   const s = F.stats.get(F.bucket), n = esc(F.bucket);

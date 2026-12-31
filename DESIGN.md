@@ -147,8 +147,12 @@ Series colours, in this order. Use no more than five; put the rest in "Other".
 People who see colours differently can tell neighbours apart, in both themes. Check that again when one changes. None of them is a red, so that a line never looks like an error or like the accent.
 
 - A measure keeps its colour on every screen: reads are series 1 and writes are series 2.
-- The legend above a chart has the present value of each line; the page Metrics adds the mean and the highest. Always show the unit and the time range.
-- Pointing at one chart marks the same moment in all of them.
+- The legend above a chart has the present value of each line, or its mean when the time is over. Large charts add a table with the lowest and the highest, and when they were. Always show the unit and the time range.
+- Failures are drawn in `error`, as the only measure with a colour of the status list.
+- Lines have a wash of their colour that fades to the bottom. Parts of a whole are stacked. Where a point stands for several, a pale band goes from their lowest to their highest.
+- What is compared to is dotted, in the colour of its measure, and the legend names it.
+- The axis of time has round moments, and always all of the range that was chosen, also where nothing is known.
+- Pointing at one chart marks the same moment in all of them. The arrow keys do the same, and a screen reader hears the values.
 - One axis for a chart. Two measures of different kinds are two charts.
 - Start bars and filled areas at zero. Show missing data as a gap, not as zero.
 

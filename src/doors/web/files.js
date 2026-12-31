@@ -1,12 +1,12 @@
 "use strict";
-// The page "Files": buckets, the files in them, and the keys for programs. What is done with files is in file.js and upload.js. All of it is
+// The page "Files": buckets, the files in them, and the keys for programs. The files of one bucket are drawn by browser.js, and what is done with them is in file.js and upload.js. All of it is
 // loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
 
 /** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
- *  that are not; `find` what is looked for, null: the folder is shown as it is;
- *  `stats`: what filesStatus says of each bucket; `lost`: the bucket that the address names and that isn't there;
+ *  that are not; `stats`: what filesStatus says of each bucket; `lost`: a bucket that the address names and that is not there;
+ *  `find` what is looked for, null: the folder is shown as it is; `deep`: files in folders are listed too, without their folders;
  *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
-const F = { tab: "files", all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
+const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -18,12 +18,15 @@ const loadStats = async () => F.stats = new Map((await look("admin", { filesStat
 async function loadBuckets() {
   const [r] = await Promise.all([askFiles("buckets"), may(loadStats())]);
   F.buckets = r.buckets; F.writes = r.writes; F.opens = r.opens;
-  if (!F.buckets.some(b => b.name === F.bucket)) openBucket(F.buckets[0]?.name || "");
+  const asked = F.bucket || F.lost, there = F.buckets.some(b => b.name === asked);
+  if (there && !F.bucket) openBucket(asked);
+  // (never another bucket than the address names: files could be stored or deleted in the wrong one)
+  if (!there) { const here = where() === "files" && asked; openBucket(here ? "" : F.buckets[0]?.name || ""); F.lost = here || "" }
 }
-function openBucket(name) { F.bucket = name; openFolder("") }
-function openFolder(name) { Object.assign(F, { folder: name, find: null, sort: "name", down: false, gone: false, from: [], list: null, wrong: "" }); F.picked.clear() }
-/** The page shows files from many folders: some that are looked for, or all in another order. */
-const finding = () => F.gone || !!F.find || F.sort !== "name" || F.down;
+function openBucket(name) { Object.assign(F, { bucket: name, lost: "", sort: "name", down: false }); openFolder("") }
+function openFolder(name) { Object.assign(F, { folder: name, find: null, deep: false, gone: false, from: [], list: null, wrong: "" }); F.picked.clear() }
+/** The page shows files from many folders: some that are looked for, or all. */
+const finding = () => F.gone || !!F.find || F.deep;
 /** What the names of all that is listed begin with, and is not shown. */
 const listBase = () => F.find && !F.find.here ? "" : F.folder;
 /** A search as the server wants it. */
@@ -38,12 +41,20 @@ function wanted() {
   if (F.from.length) o.after = F.from.at(-1);
   return o;
 }
+/** The server gives a folder in the order of names. Any other is made here, of what is on the page. */
+function inOrder(r) {
+  const by = { name: f => f.key, size: f => Number(f.size), time: f => +f.at }[F.sort], turn = F.down ? -1 : 1;
+  r.files.sort((a, b) => { const x = by(a), y = by(b); return x < y ? -turn : x > y ? turn : 0 });
+  if (F.sort === "name" && F.down) r.folders.reverse();
+}
 async function loadFolder() {
+  notePlace();
   const mine = ++F.turn; // a late answer to an earlier question changes nothing
   if (!F.bucket) return;
   try {
     const r = F.gone ? await askFiles("deleted", { bucket: F.bucket, prefix: F.folder, ...F.from.length && { after: F.from.at(-1) } }).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: F.keeps })) : finding() ? await askFiles("find", wanted()).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: r.versions })) : await askFiles("list", { bucket: F.bucket, prefix: F.folder, after: F.from.at(-1) || "" });
     if (mine !== F.turn) return;
+    if (!finding() && (F.sort !== "name" || F.down)) inOrder(r);
     F.list = r; F.keeps = r.versions || ""; F.wrong = "";
     const there = new Set([...r.folders, ...r.files.map(f => f.key)]);
     F.picked.forEach(k => there.has(k) || F.picked.delete(k));
@@ -53,19 +64,11 @@ async function loadS3Keys() {
   F.keys = null; F.noKeys = "";
   if (ME.auth) try { F.keys = (await askS3Keys("list")).keys } catch (e) { if (e.code === "gone" || e.code === 401) throw e; F.noKeys = explained(e) }
 }
-/** Opens the bucket that the address names. `lost`: there is none of this name. */
+/** Opens the bucket that the address of its settings names. (That of its files is read in browser.js.) */
 function openNamed(name) {
-  F.lost = name && !F.buckets.some(b => b.name === name) ? name : "";
-  if (F.lost) openBucket(""); else if (name && name !== F.bucket) openBucket(name);
+  if (!F.buckets.some(b => b.name === name)) { openBucket(""); F.lost = name } else if (name !== F.bucket) openBucket(name);
 }
-async function loadFiles() {
-  const [name] = rest();
-  F.tab = "files";
-  await loadBuckets(); openNamed(name);
-  if (!name && F.bucket && location.hash === "#files") history.replaceState(null, "", hrefTo("files", F.bucket));
-  await loadFolder();
-}
-const newFolder = () => load(true, loadFolder);
+const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.lost) await loadFolder() };
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
@@ -73,33 +76,7 @@ const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buc
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
 /** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
 const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
-const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : hrefTo("files", F.bucket)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "buckets");
-function bucketPage() {
-  const pick = `<label class="pick">Bucket<select data-change="bucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
-  const tree = `<nav class="tree" aria-label="Buckets">${F.buckets.length > 8 ? sifter() : ""}<div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;
-  const parts = F.folder.split("/").slice(0, -1), path = [F.bucket, ...parts].map((p, i, all) => i === all.length - 1 ? `<b>${esc(plain(p) || "/")}</b>` : btn("folder", esc(plain(p) || "/"), "link", parts.slice(0, i).map(p => p + "/").join(""))).join('<span class="help">/</span>');
-  return `<div id="ups">${uploads()}</div><div id="work">${workBar()}</div>${pick}<div class="browse">${tree}<div class="col"><div class="head"><nav class="row path" aria-label="Folder">${F.folder ? path : ""}</nav><div class="row">${F.keeps ? btn("goners", F.gone ? "Back to the files" : "Deleted files") : ""}${F.writes && !F.gone ? btn("newfolder", "New folder") + (ME.s3Port && ME.auth ? btn("uplink", "Link for uploading") : "") : ""}</div></div>
-${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}${F.gone ? `<p class="help">Files that were deleted ${F.folder ? "from this folder and those in it" : "from this bucket"}, of which older versions are kept.</p>` : findForm()}
-${F.wrong ? alert(esc(F.wrong)) : F.list ? fileTable() : '<p class="help">Loading.</p>'}</div></div>`;
-}
-const FILE_KINDS = { image: "Images", film: "Films", sound: "Sound", pdf: "PDF", text: "Text and data", office: "Office documents", archive: "Archives" };
-function findForm() {
-  const w = F.find || {}, field = (name, t, more) => `<label>${t}<input name="${name}" value="${esc(w[name] || "")}" autocomplete="off" ${more}></label>`;
-  return `<form class="find files" data-form="filefind">${field("text", "Part of the name", 'spellcheck="false"')}<label>Kind<select name="kind"><option value="">Any</option>${Object.entries(FILE_KINDS).map(([k, t]) => `<option value="${k}" ${w.kind === k ? "selected" : ""}>${t}</option>`).join("")}</select></label><div class="row"><button>Find</button>${finding() ? btn("allfiles", "Clear") : ""}</div>
-<details ${w.least || w.most || w.since || w.until || w.here ? "open" : ""}><summary>Size, time and place</summary><div class="more">${field("least", "At least, in MB", 'inputmode="decimal"')}${field("most", "At most, in MB", 'inputmode="decimal"')}${field("since", "Stored since", 'type="date"')}${field("until", "Stored until", 'type="date"')}${F.folder ? `<label>Where<select name="here"><option value="">In the whole bucket</option><option value="1" ${w.here ? "selected" : ""}>In this folder and those in it</option></select></label>` : ""}</div></details><p class="err" role="alert" hidden></p></form>`;
-}
-/** The head of a column that files can be sorted by. */
-const sorter = (by, t) => btn("sortfiles", `${t}${F.sort === by ? F.down ? " ↓" : " ↑" : ""}`, "link", by);
-function fileTable() {
-  const { files, folders, next, early } = F.list, n = files.length + folders.length, base = listBase();
-  const box = (key, name) => `<td class="box"><input type="checkbox" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></td>`;
-  const rows = folders.map(f => { const name = f.slice(base.length); return `<tr data-act="folder" data-arg="${esc(f)}" tabindex="0">${box(f, name)}<td class="cut" title="${esc(plain(f))}">${sign("files")}<b>${esc(plain(name))}</b></td><td class="help">Folder</td><td></td><td></td></tr>` })
-    // (a file with the name of the folder itself: some programs make one, so that an empty folder can be seen)
-    .concat(files.map(f => { const name = f.key.slice(base.length) || "(the folder itself)"; return `<tr data-act="${F.gone ? "gonefile" : "file"}" data-arg="${esc(f.key)}" tabindex="0">${box(f.key, name)}<td class="cut" title="${esc(plain(f.key))}">${sign(/^image\//.test(f.type) ? "image" : "file")}${esc(plain(name))}</td>${F.gone ? "" : `<td class="cut">${esc(f.type)}</td><td class="n">${size(f.size)}</td>`}<td class="nowrap">${f.at.toLocaleString("en-GB", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}</td></tr>` }));
-  return `${early ? alert("There are very many files here, and not all have been looked at yet. Search on for the rest.", "info") : ""}${finding() && !F.find && !F.gone ? `<p class="help">All files ${F.folder ? "in this folder and those in it" : "of the bucket"}, in this order.</p>` : ""}<div id="picked">${pickedBar()}</div>${table(['<span class="hidden">Select</span>', ...F.gone ? ["Name", "Deleted"] : [sorter("name", "Name"), "Type", ">" + sorter("size", "Size"), sorter("time", "Stored")]], rows, F.gone && !early ? "No deleted files." : early ? "Nothing found yet." : F.find ? "No file is like that." : F.from.length ? "There are no more files." : "Nothing here yet.")}
-<div class="head"><span class="help">${n ? `${n === 1 ? "1 entry" : `${num(n)} entries`}${next || F.from.length ? ` on page ${F.from.length + 1}` : ""}. ` : ""}${F.writes && !finding() ? "Drop files or folders on this page to upload them here." : ""}</span>${next || F.from.length ? `<div class="row"><button type="button" data-act="filepage" data-arg="-1" ${F.from.length ? "" : "disabled"}>Previous</button><button type="button" data-act="filepage" data-arg="1" ${next ? "" : "disabled"}>${early ? "Search on" : "Next"}</button></div>` : ""}</div>`;
-}
-const pickedBar = () => F.picked.size ? `<div class="row"><span>${num(F.picked.size)} selected</span>${F.gone ? F.writes ? btn("undeletes", "Bring back", "small") : "" : btn("zipfiles", "Download", "small")}${F.writes && !F.gone ? btn("movefiles", F.picked.size === 1 ? "Move or rename" : "Move", "small") + btn("copyfiles", "Copy", "small") + btn("delfiles", "Delete", "small danger") : ""}${btn("unpick", "Clear selection", "small")}</div>` : "";
+const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : placeUrl(F.bucket, F.folder)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "buckets");
 
 // ---- keys ----
 const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };
@@ -154,19 +131,6 @@ function usePage() {
 const FILE_ACTS = {
   ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
   ftab: async a => { if (a in FILE_TABS) await toBucket(a); else await toBuckets(a); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
-  bucket: a => { openBucket(a); return toBucket() },
-  folder: a => { openFolder(a); newFolder() },
-  allfiles: () => { openFolder(F.folder); newFolder() },
-  filepage: a => { if (+a < 0) F.from.pop(); else if (F.list?.next) F.from.push(F.list.next); else return; F.picked.clear(); F.list = { ...F.list, next: null }; newFolder() }, // a second click before the answer does nothing
-  // small names and large sizes and new files first, and the other way round with a second click
-  sortfiles: by => { F.down = F.sort === by ? !F.down : by !== "name"; F.sort = by; F.from = []; F.picked.clear(); newFolder() },
-  pickfile: (a, box) => { if (box.checked) F.picked.add(a); else F.picked.delete(a); put("picked", pickedBar()) },
-  unpick: () => { F.picked.clear(); draw() },
-  newfolder: () => ask("New folder", `<label>Name<input name="folder" autocomplete="off" required></label><p class="help">It opens empty. It stays once you have uploaded a file to it.</p>`, "Open folder", async f => {
-    const name = f.get("folder").trim().replace(/^\/+|\/+$/g, "");
-    if (!name) throw Error("Give the folder a name.");
-    openFolder(`${F.folder}${name}/`); await newFolder();
-  }),
   news3key: () => ask("New key", s3Form({}), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
   adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
   s3key: (i, tr) => {
@@ -179,12 +143,5 @@ const FILE_ACTS = {
   renews3key: i => { const k = F.keys[i]; ask("Make a new secret?", `<p>The secret that ${esc(plain(k.label || k.id))} has now stops working at once, and so do links signed with it. The id and what it may do stay as they are.</p>`, "Make a new secret", async () => { const r = await askS3Keys("renew", { id: k.id }); await again(); showS3Key("The new secret", r.id || k.id, r.secret) }) },
   dels3key: i => { const k = F.keys[i], name = k.label || k.id; sure(`Delete key ${esc(plain(name))}?`, "Programs that use it are refused at once, and links signed with it end.", name, "Delete key", async () => { await askS3Keys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
 };
-const FILE_FORMS = {
-  filefind: async f => {
-    const w = Object.fromEntries(["text", "kind", "least", "most", "since", "until", "here"].map(k => [k, (f.get(k) || "").trim()]));
-    for (const k of ["least", "most"]) if (w[k] && !/^\d{1,9}([.,]\d{1,6})?$/.test(w[k])) throw Error("A size is a number of megabytes, such as 2.5.");
-    Object.assign(F, { find: Object.values(w).some(Boolean) ? w : null, from: [] }); F.picked.clear();
-    await newFolder(); $("[name=text]")?.focus({ preventScroll: true });
-  },
-};
+const FILE_FORMS = {};
 V.files = { under: "buckets", load: loadFiles, html: () => filesPage(), crumbs: () => [F.lost || F.bucket].filter(Boolean) };

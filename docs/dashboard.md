@@ -6,21 +6,35 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Screen | What it shows and does |
 | --- | --- |
 | Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to a day (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
-| Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
+| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak and how it changed; the one you select is drawn large. Below it are charts of all that the server counts, and the disk. [How to use it](#metrics) |
 | Databases | how large each database and collection is |
 | Collections | documents to find, add, change and delete, as a table or as JSON; pipelines; which fields 500 documents taken at random have, and what is in them; indexes; sizes. Deleting a collection needs its name typed |
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
-| Slow queries | the last 200 operations over 100 ms, or another limit, with how to make them faster and [what they waited for](slow.md) |
+| Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
+| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | users, roles and passwords, and who may see or change stored files |
 | Agents | AI agents: what each may see and change, its key, its limits, what waits for your approval, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, and when it was last used |
 | Replication | the members of a replica set and how far behind they are |
-| Server | settings, disk, certificate, the log and [a file with that of a time frame](logs.md), whether [the backup](backups.md) gets everything, and the commands for one |
+| Server | settings, disk, certificate, whether [the backup](backups.md) gets everything, and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name. **Connect** shows the address for programs, with examples for
 the shell, Node.js and Python. The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
 the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
+
+## Metrics
+
+- **Choose a time:** live, the last 15 minutes, hour, 6 hours or day. Or drag over any chart, or on the strip with the last day: all charts then show that
+  time. `Esc` or a double click goes back. On the strip, the arrow keys move the time and change its length.
+- **Compare** draws the same length of time before as a dotted line. The arrows in the numbers on top compare the averages of the two.
+- **Point at a chart** to read it, and the same moment in all others. With the keyboard, the arrow keys do that. A name in a legend shows its line alone,
+  and the button at the right of a chart enlarges it and lists all its values.
+- **Short spikes stay visible.** In a long time each point is the mean of several, and a pale band goes from the lowest to the highest of them.
+- **A warning** appears when, in the worst minutes of the time that is shown, over 5% of the commands failed, the processor was over 85% busy, queries looked at over
+  100 documents for each result, or over 80% of the connections were taken; and when the disk is over 90% full.
+- The last hour is kept in steps of 5 seconds, and the day in steps of a minute, in memory only: a restart begins anew. "Download CSV" gives the numbers of the
+  time that is shown.
 
 ## Signing in
 
@@ -65,7 +79,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   users.
 - **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
   opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning and a limit at once.
-  Each bucket and tab has an address of its own, as `#files/photos` and `#buckets/photos/settings`, so a link to it can be sent to a colleague.
+  The settings of a bucket have an address too, as `#buckets/photos/settings`, and so has each tab.
 - **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
   that are nearly reached, each with what to do. The pages Overview and Server show the worst of it too.
@@ -73,12 +87,17 @@ The pages work with or without `--s3`. Only links need that option, and programs
   only" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
-- **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. In the order of
+- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list, or press
+  `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
+  The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
+- **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include
+  subfolders" lists all files below a folder; without it, a folder with many pages is sorted by size or time one page at a time. In the order of
   names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
   looked at for every page, and after 10 seconds it says so and ends.
-- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket. Files that are there already stay, unless you say
-  otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
+- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there
+  already stay, unless you say otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
   type, the headers, your own words and tags.
+- **New folder** stores an empty file whose name ends with a slash, as the console of S3 does. The page doesn't list it, but programs see it.
 - **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
   while you look at other pages, but ends when the tab is closed. Files over 32 MB are sent in parts: when the line breaks, the page tries again,
   and later choosing the same file again goes on where it stopped. So a file can be much larger than 5 GB.
@@ -86,7 +105,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
   deleted. "Deleted files" shows what was deleted and brings it back.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
-  PDFs open in a tab of their own. Of text, the first 256 KB are shown, as they are: web pages and SVG are only text here too.
+  PDFs open in a tab of their own. Of text, the first 256 KB are shown: JSON in
+  colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
