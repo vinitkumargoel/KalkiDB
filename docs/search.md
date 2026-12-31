@@ -53,4 +53,5 @@ search.
 - **Not supported:** sharded clusters, custom analyzers, synonyms, `embeddedDocuments`, `moreLikeThis`, `queryString`, `geoShape` and `geoWithin`
   in `$search`, function scores, `scoreDetails`, stored source, `searchSequenceToken` paging, `$$SEARCH_META`, and search indexes on views and
   time series. `$lookup` with `localField` can't have a search in its pipeline; use `let`.
-- `mongodump` doesn't take search indexes along, as with Atlas. They are kept in `config.searchIndexes`, so backups of the server have them.
+- `mongodump` doesn't take search indexes along, as with Atlas. They are kept in `config.searchIndexes`, so backups of the server have them, and
+  `restoreBackup` makes them anew for the collections it restores.

@@ -10,7 +10,7 @@ seconds of data, and any moment of the last 7 days can be brought back.
 | What you get | any moment of the last days | a copy of the data directory at one moment | the documents and index definitions, for KalkiDB or MongoDB |
 | [Files](files.md) stored over S3's protocol | saved | saved | **not saved**, only their names. Use `aws s3 sync` or one of the others |
 | Where it goes | another disk or machine, or S3, encrypted if you like | the same disk first, then anywhere | anywhere |
-| Restoring | `kalkidb restore --from` | start a server on it | `mongorestore` into a running server |
+| Restoring | `restoreBackup`, `kalkidb restore --from` | start a server on it | `mongorestore` into a running server |
 
 ## Saving all the time
 
@@ -167,7 +167,10 @@ The difference is no larger than between two runs of the same kind. With 1.8 mil
 db.adminCommand({ createBackup: 1, backupDir: "/data/backup-monday" })
 ```
 
-`backupDir` is an absolute path on the server's machine to a directory that does not exist yet, or is empty. The answer says how many `bytes` the
+In the dashboard, this is **Back up now** on the page Server, under Backup.
+
+`backupDir` is an absolute path on the server's machine to a directory that does not exist yet, or is empty, or just a name that begins with
+`backup`, for a directory inside the data directory. The answer says how many `bytes` the
 backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB has a command of the same name.
 
 - **Writes go on meanwhile.** The backup holds every write that was confirmed before the command, and may hold some that came during it.
@@ -184,6 +187,35 @@ backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB h
   user, and nobody else can read them.
 - A backup in the making is called `<backupDir>.partial`. If the server dies meanwhile, that directory stays: delete it.
 - In a sharded cluster, back up each shard and the config servers. Their backups are not of the same moment. [`--backupTo`](#a-sharded-cluster) brings them all to one.
+
+## Restoring into a running server
+
+The dashboard does this under "Restore" on the page of the backups, and so does a command:
+
+```js
+db.adminCommand({ restoreBackup: 1, before: ISODate("2026-12-26T14:05:00+05:30"), database: "shop", suffix: "_before" })
+db.adminCommand({ restoreBackup: 1, backupDir: "backup-monday" })     // a copy that createBackup made
+db.adminCommand({ restoreStatus: 1, moments: true })                  // how far it is, and which moments there are
+```
+
+The databases of the backup come back **under new names**, as `shop_before`, and nothing that is there is written over: if one of
+those names is taken, the restore stops before it writes. Look at the copy, and take from it what was lost.
+
+| Field | |
+| --- | --- |
+| `backupDir` | a copy that `createBackup` made: an absolute path, or the name of one inside the data directory. Without it, the backup of `--backupTo` |
+| `before` | changes from this moment on are left out. Only with `--backupTo`, and without it you get the newest data |
+| `database`, `collection` | only this database, or this collection of it |
+| `suffix` | what is added to each database's name (default: `_restored`) |
+
+- **Left out:** the databases `admin`, `local` and `config`, so users and settings, and the content of [stored files](files.md).
+  For these, and when the server is lost, use `kalkidb restore`, [below](#restoring).
+- **Indexes and time series come without `expireAfterSeconds`,** or the server would delete the old documents of the copy right away.
+- **It takes room and memory:** a process of its own reads the backup into `restore-stage` inside the data directory, which it deletes
+  at the end, and holds it in memory as a server would.
+- A restore that fails takes away what it had made. One that the server is stopped in the middle of leaves the new databases half
+  full: delete them.
+- With `--auth` it takes a user who may read and write every database and has the cluster right `applyOps`, such as `root`.
 
 ## Restoring
 

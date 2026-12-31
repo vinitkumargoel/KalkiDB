@@ -322,7 +322,7 @@ pub mod tests {
         Key { kind, id: "a".into(), user: [3; 16], label: "A".into(), owner: "o".into(), sum: vec![7; 32], created: 5, expires: Some(6), stopped: false }
     }
     pub fn user_of(k: &Key, settings: &[u8]) -> User {
-        User { db: "$external".into(), name: k.name(), id: k.user, sha1: None, sha256: None, roles: vec![], custom: doc(|o| o.doc(k.kind.field, settings)), limits: vec![], late: false }
+        User { db: "$external".into(), name: k.name(), id: k.user, sha1: None, sha256: None, roles: vec![], custom: doc(|o| o.doc(k.kind.field, settings)), limits: vec![], late: false, two_step: vec![] }
     }
     #[test]
     fn limits_have_ends() {

@@ -1,8 +1,9 @@
 //! `--backupTo`: two threads that save to an archive while the server runs, and what they have in common. One saves the changes
 //! (changes.rs) and says how far it has got. The other makes full backups (full.rs), which count once the changes have passed them.
-use crate::backups::archive::Archive;
+use crate::backups::archive::{Archive, spans};
 use crate::backups::changes::Follower;
 use crate::backups::full;
+use crate::backups::moment::second_of;
 use crate::backups::vault::Key;
 use crate::base::clock::now_ms;
 use crate::base::lock::Mutex;
@@ -125,6 +126,24 @@ impl Saving for Keeper {
     }
     fn make_now(&self) {
         self.ask_full();
+    }
+    fn place(&self) -> (String, Option<String>) {
+        (self.plan.to.clone(), self.plan.key.as_ref().and_then(|k| k.file.clone()))
+    }
+    fn moments(&self) -> io::Result<Vec<(i64, i64)>> {
+        let Some(a) = Archive::open(&self.plan.to, self.plan.key.clone())? else { return Ok(vec![]) };
+        let mut all = vec![];
+        for l in a.lines()? {
+            let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
+            let spans = spans(&fulls, &parts);
+            let told = a.told(&l.id);
+            for (n, s) in spans.iter().enumerate() {
+                // nothing has changed since the last change that was saved
+                let last = n + 1 == spans.len() && parts.last().is_none_or(|p| p.to.ts <= s.to.ts);
+                all.push((second_of(&s.from), if last { told.max(second_of(&s.to)) } else { second_of(&s.to) }));
+            }
+        }
+        Ok(all)
     }
 }
 impl Keeper {

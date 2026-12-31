@@ -201,6 +201,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Keeping going when a server fails](docs/high-availability.md): replica sets, what each failure does, and what is left for you
 - [On Windows](docs/windows.md): how to build it, what is different, and what nobody has tried yet
 - [On macOS](docs/macos.md): how to build it, what is different, and what nobody has tried yet
+- [Alerts](docs/alerts.md): being told by email, Slack or webhook when the disk fills up, a backup fails or a member goes down
 - [Backups](docs/backups.md): saving every change on another machine, copying the data while it is in use, restoring it, and undoing a mistake
 - [After a disaster](docs/recovery.md): damaged files, lost members, lost passwords and a wrong clock
 - [Images and websites](docs/images-and-websites.md): keeping files, or a whole site, in the database

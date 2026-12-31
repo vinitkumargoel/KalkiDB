@@ -3,6 +3,7 @@ mod jobs;
 mod options;
 mod signals;
 
+use crate::commands::history;
 use crate::commands::table;
 use crate::types::show;
 use crate::base::cluster_part;
@@ -35,6 +36,11 @@ pub fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("restore") => restore::command(args),
+        // (what restoreBackup starts, to read a backup in a process of its own)
+        Some("restore-stream") => {
+            bring_commands();
+            backups::online::stream()
+        }
         Some("backup") => tool::command(args),
         Some("logs") => diary::export::command(args),
         Some("shell") => shell::command(args),
@@ -80,7 +86,7 @@ fn serve() {
         repair(&o.dir, to)
     }
     apply(&o);
-    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
+    bring_commands();
     if o.part == Part::Router {
         // a new one, or none: what is there already is somebody else's
         sys::new_private_dir(std::path::Path::new(&o.dir)).unwrap_or_else(|e| quit(format!("{}: {e}", o.dir)));
@@ -114,6 +120,10 @@ fn serve() {
         mesh::meet(&srv);
     }
     afar::meet(&srv);
+    match history::History::open(&Path::new(&o.dir).join(history::DIR)) {
+        Ok(h) => _ = srv.history.set(h),
+        Err(e) => say('W', "CONTROL", &format!("there will be no change log: {e}")),
+    }
     if o.part == Part::Shard {
         srv.repl.iter().for_each(|r| r.take_up_with(prepare::reopen));
     }
@@ -148,6 +158,9 @@ fn serve() {
         quit(format!("{}:{}: {e}", o.bind, o.port));
     }
     say('I', "CONTROL", "stopped cleanly");
+}
+fn bring_commands() {
+    table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
 }
 /// Something is wrong with the data directory.
 fn bad(o: &Options, e: impl std::fmt::Display) -> ! {
@@ -250,7 +263,7 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
 /// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
 fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     let listen = |at: &str| web_server::listen(at, o.auth);
-    let mut others = dashboard::Others::default();
+    let mut others = dashboard::Others { console: Some(Box::new(crate::terminal::shell::console::Consoles::default())), ..Default::default() };
     if let Some(at) = &o.mcp {
         let first = listen(at).and_then(|l| agents::open(srv, l));
         others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
@@ -268,6 +281,7 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     }
     files::tend(srv);
     files::events::start(srv, o.events_to.take().unwrap_or_default());
+    crate::doors::watch_alerts(srv);
     // (a server in a sharded cluster has none unless it is asked for)
     let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };

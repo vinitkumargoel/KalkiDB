@@ -62,6 +62,10 @@ pub struct Request {
     pub mcp_name: Option<String>,
 }
 impl Request {
+    /// The name and port that it was sent to.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
     /// Browsers say which page sends a request: it has to be one of ours.
     pub fn from_own_page(&self) -> bool {
         self.origin.as_ref().is_none_or(|o| o.split_once("://").is_some_and(|(_, h)| h.eq_ignore_ascii_case(&self.host))) && matches!(&self.site[..], "" | "same-origin")

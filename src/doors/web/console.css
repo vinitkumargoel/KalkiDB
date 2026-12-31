@@ -1,0 +1,12 @@
+/* the page Console. Its classes begin with con */
+main section.con{display:grid;gap:10px}
+.con-said{height:max(240px,calc(100vh - 290px));overflow:auto;overscroll-behavior:contain;margin:-16px -20px 0;padding:16px 20px;border-bottom:1px solid var(--line);display:grid;gap:14px;align-content:start}.con-said:focus-visible{outline-offset:-2px}
+.con-entry{display:grid;gap:6px}
+.con-said pre{background:none;box-shadow:none;border-radius:0;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;overflow:visible}
+.con-line{display:flex;gap:8px}.con-line b{font:600 13px/1.6 var(--mono);color:var(--muted);flex:none;max-width:45%;overflow-wrap:anywhere}
+.con-note{color:var(--muted);font-size:13px;white-space:pre-wrap}
+.con-nothing{display:grid;gap:12px;color:var(--muted)}.con-nothing .row{flex-wrap:wrap}.con-nothing code{color:var(--ink)}
+.con-type{display:flex;gap:10px;align-items:flex-end}.con-type label{font:600 13px/34px var(--mono);color:var(--muted);max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none;margin:0}
+.con-type textarea{flex:1;resize:none;min-height:34px;padding:6px 12px}
+@media(pointer:coarse){.con-type textarea{min-height:44px;padding:11px 12px;font-size:16px}.con-type label{line-height:44px}.con-keys{display:none}}
+@media(max-width:860px){.con-said{height:max(200px,calc(100dvh - 380px));margin:-14px -16px 0;padding:14px 16px}}
