@@ -163,6 +163,11 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
   that are nearly reached, each with what to do. The pages Overview and Server show the worst of it too.
+- **The tab Cheaper storage** has the services that old files can move to: Amazon S3 and what speaks its protocol, Google and Azure. Each is tried before
+  it is kept. Which files move, and when, is a rule in the settings of a bucket. The list of files marks those that are there. It takes a user with
+  the role `root` or `clusterAdmin`. [More about it](files.md#moving-old-files-to-cheaper-storage)
+- **The tab Jobs** copies or deletes many files at once. It says how many files and bytes that is before it begins, goes on when the page is closed, and
+  names each file that failed.
 - **When a program can't upload,** look at "Recent requests" there: the last 200 with key, address, file and answer. Choose "Errors
   only" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
@@ -190,7 +195,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
-  delete old files, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
+  delete old files or move them, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
   no rule says otherwise.

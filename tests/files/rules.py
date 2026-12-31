@@ -61,7 +61,7 @@ def forms(s):
     [r] = s3.get_bucket_lifecycle_configuration(Bucket=b)["Rules"]
     assert r["Filter"] == {"Prefix": "old/"} and r["ID"] and r["Expiration"] == {"Days": 9}, r
     kept = s3.get_bucket_lifecycle_configuration(Bucket=b)["Rules"]
-    refused(lambda: give(s, b, rule(Transitions=[{"Days": 1, "StorageClass": "GLACIER"}])), "NotImplemented")
+    refused(lambda: give(s, b, rule(Transitions=[{"Days": 1, "StorageClass": "GLACIER"}])), "InvalidStorageClass")   # see tiers.py
     for bad in [
         [rule(), rule()],
         [rule(Expiration={"Days": 0})],

@@ -161,8 +161,75 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 - Rules go by prefix, tags and size. Days are counted to the midnight (UTC) that follows, as in S3, and the server looks once an hour, so a file goes up to an hour after its time.
 - Answers say when a file will go (`x-amz-expiration`), and the log says what each rule has deleted.
 - In a bucket that keeps versions, a rule on files leaves the old version, which goes by `NoncurrentVersionExpiration`.
-- There is one kind of storage, so rules that move files to another are refused.
+- A rule can also [move files to cheaper storage](#moving-old-files-to-cheaper-storage) in place of deleting them.
 - If the server's clock is set forward by more than a day while it runs, rules wait for a day.
+
+### Moving old files to cheaper storage
+
+Old files can leave your disk for a service that costs less, and programs read them here as before. First say where that is, with a user that has the role `root` or `clusterAdmin`, or on the dashboard's page Buckets, tab "Cheaper storage":
+
+```js
+db.adminCommand({ manageFileTiers: "create", name: "COLD", kind: "s3", endpoint: "https://s3.eu-central-1.example.com", region: "eu-central-1", bucket: "old-files", id: "AKIA…", secret: "…" })
+```
+
+Then a rule of a bucket names it as its storage class. Any program for S3's rules can set it:
+
+```python
+s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"Rules": [
+    {"ID": "old", "Status": "Enabled", "Filter": {"Prefix": "2024/"}, "Transitions": [{"Days": 90, "StorageClass": "COLD"}],
+     "NoncurrentVersionTransitions": [{"NoncurrentDays": 7, "StorageClass": "COLD"}]}]})
+```
+
+| `kind` | What it needs |
+| --- | --- |
+| `s3` | Amazon S3 and all that speaks its protocol, another KalkiDB too: `bucket`, `id`, `secret`, and `endpoint` unless it is Amazon's own, `region` if it is not `us-east-1` |
+| `google` | Google Cloud Storage: `bucket`, and as `secret` the text of the JSON key file of a service account that may write there |
+| `azure` | Azure Blob Storage: the container as `bucket`, the name of the storage account as `id`, and its key as `secret` |
+
+`prefix` is a folder there, `class` the storage class that files get there, such as `STANDARD_IA`, `NEARLINE` or `Cool`. Classes from which a file can't be read at once, such as Glacier's Deep Archive, are refused.
+
+- **The copy here goes last.** The file is copied, and the service compares its checksum. Then the server asks how long it is there, and reads its beginning and end back. Only when that is right and written down does the content here go.
+  Whatever breaks in between, the file is still here.
+- **Name, tags, `ETag` and versions stay here**, so lists are as fast as before, and lists and answers name the storage class. Reading a moved file takes the way to the other service, and what that costs. Each read goes through this server.
+- **When the other service is away**, reading a moved file is refused with 503, and all else goes on. The dashboard and `manageFileTiers: "list"` say since when, and why.
+- **Files under 128 KB stay here**, as with Amazon, because each costs more there than it saves. A rule with a size of its own (`ObjectSizeGreaterThan`) moves them too.
+- **To bring a file back**, copy it onto itself: `aws s3 cp s3://photos/a.jpg s3://photos/a.jpg --storage-class STANDARD`. A rule that still fits moves it again. Every other copy, and each new file, begins here, whatever class it asks for.
+- **Give it a bucket of its own there**, and change nothing in it by hand: the content is nowhere else. Files lie there under names of the server's own, as they are, without KalkiDB's compression, so encryption is a setting of that bucket.
+- **Only public addresses**, unless `--fileEventsTo` names others, as with [events](#tell-a-program-of-new-files). The secret is kept [like those of keys](#keys-from-a-script), and nobody is shown it.
+- **Moved files don't come back to an older KalkiDB.** Once files have moved, an older program can't read them.
+
+```js
+db.adminCommand({ manageFileTiers: "list" })                                    // files, bytes, failing: {since, why}, never a secret
+db.adminCommand({ manageFileTiers: "test", name: "COLD" })                      // stores a small file there, reads and deletes it: { works: true }
+db.adminCommand({ manageFileTiers: "update", name: "COLD", keepDays: 14 })      // or another secret, address, class
+db.adminCommand({ manageFileTiers: "delete", name: "COLD" })                    // only when no file is there and no rule names it
+```
+
+**With backups:** a backup has the documents of moved files, not their content, which stays where it is. So set `keepDays` to at least as long as you keep backups: that is how long the content of a deleted file stays there. A server that comes
+from `kalkidb restore` or `createBackup` reads moved files, but moves and deletes none there, since the server that the backup is of may still need them. When that one is gone for good, say `manageFileTiers: "takeOver"`, or select "Take
+over" on the dashboard. **A data directory that you copied by hand doesn't know that it is a copy:** don't run both with the same cheaper storage.
+
+### Copying or deleting many files at once
+
+A job does one thing with many files, on the server: it goes on when your program ends, and after a restart. Make one on the dashboard's page Buckets, tab Jobs, or with a command:
+
+```js
+db.adminCommand({ manageFileJobs: "count", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive" })       // { files, bytes }: for how many it would be
+db.adminCommand({ manageFileJobs: "create", kind: "copy", bucket: "photos", prefix: "2024/", toBucket: "archive", toPrefix: "photos/2024/" })
+db.adminCommand({ manageFileJobs: "create", kind: "expire", bucket: "photos", prefix: "tmp/", days: 30, tags: [["state", "done"]] })
+db.adminCommand({ manageFileJobs: "list" })                                     // each with its id, state, files, done, passed and failed
+```
+
+`kind` is `copy` or `expire`. `prefix`, `tags`, `over` and `under` (bytes) and `days` (since a file was stored) say which files. For a copy, `toPrefix` takes the place of `prefix`, and files that are there already stay, unless you say `replace: true`.
+`manageFileJobs: "get"` with the `id` names each file that failed, and why, up to 10,000. `"stop"` ends a job, and `"delete"` takes one that has ended off the list, from which it goes by itself after 90 days.
+
+- **A job is for the files that are there when it is made.** Those that come later stay as they are, so it never meets its own copies.
+- **`expire` deletes as a program would:** in a bucket that keeps versions, each file stays as an older version.
+- **A job has the rights of whoever makes it**, and asks for them again before each file. When they are gone, it ends.
+- Three jobs run at a time, those with a higher `priority` first.
+
+Programs for **S3 Batch Operations** can make copies too (`create_job` of boto3's `s3control`, with this server as `endpoint_url`): `S3PutObjectCopy` for the files of a CSV manifest or below one prefix, with `ConfirmationRequired`, priority,
+`describe_job`, `list_jobs` and `update_job_status`. Such a copy replaces what is there, as with Amazon. Other operations are refused, and so is a report as a file: send `"Report": {"Enabled": false}`. Account and role can be anything.
 
 ### Tags
 
@@ -338,7 +405,8 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back, also for a copy and for each part |
 | **Signatures** | version 4, in headers, links and pieces |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
-| **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
+| **Rules** | delete old files, old versions and unfinished uploads, or [move them to cheaper storage](#moving-old-files-to-cheaper-storage). [More about them](#deleting-old-files-by-themselves) |
+| **Jobs** | copy or delete many files at once, also as S3 Batch Operations has it. [More about them](#copying-or-deleting-many-files-at-once) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
@@ -350,7 +418,7 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
 key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
 
-Accepted without effect: the storage class (there is only one), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
+Accepted without effect: the storage class of a new file (it begins here, and [a rule](#moving-old-files-to-cheaper-storage) moves it later), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
 
 | Limit | |
 | --- | --- |
@@ -363,7 +431,9 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
-| Everything together | what the disk holds |
+| Cheaper storage | 50 services or buckets |
+| Jobs that have not ended | 100 |
+| Everything together | what the disk holds, and what has moved to cheaper storage |
 
 ### Who gets a connection
 
@@ -423,6 +493,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **While many files are on their way**, as the first time, the database's changes are saved all the same. `db.serverStatus().kalkidb.backup` has `fileBytesToSend` then, and `savedUpTo` says up to when everything is there
   with its files. A restore to a later moment names the files that had not come yet.
 - **`createBackup`** makes a copy that has them. It shares full volumes with the server and copies up to 256 MB of the newest.
+- **Files in cheaper storage stay there**, and a backup only knows where. [What that takes](#moving-old-files-to-cheaper-storage)
 - **`mongodump` does not have the content.** It writes the documents of `kalkidb_files` alone, and a `mongorestore` of them is refused: leave them out with `--nsExclude 'kalkidb_files.*'`. To take files elsewhere, use `aws s3 sync`.
 
 ## Replica sets
@@ -476,7 +547,7 @@ The database beside it, one client that reads and updates single documents in tu
 ## When a real S3 is better
 
 - **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
-- **They don't fit on one machine.** Files can't be spread over several here.
+- **They don't fit on one machine.** Files can't be spread over several here. Old ones can [move elsewhere](#moving-old-files-to-cheaper-storage).
 - **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
 - **You need** object lock, policies for many different users, or one of the other parts that are missing above.
 

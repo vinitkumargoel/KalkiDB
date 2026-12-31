@@ -226,13 +226,46 @@ def tags(text, s):
     assert "cat.jpg" in (out := shell(find, s)) and "'x'" not in out, out
 
 
-@check("python", "put_bucket_lifecycle_configuration(")
+@check("python", '"ID": "logs"')
 def rules(text, s):
     fresh(s, "logs/a", "x")
     exec(text, {"s3": s.s3})
     assert [r["ID"] for r in s.s3.get_bucket_lifecycle_configuration(Bucket="photos")["Rules"]] == ["logs", "tidy"]
     goes = lambda k: s.s3.head_object(Bucket="photos", Key=k).get("Expiration", "")
     assert 'rule-id="logs"' in goes("logs/a") and not goes("x")
+
+
+@check("js", 'manageFileTiers: "create"')
+def tiers(text, s):
+    """All blocks about cheaper storage. The other end is a KalkiDB, too."""
+    with Server() as there:
+        there.s3.create_bucket(Bucket="old-files")
+        fresh(s, "2024/a.jpg")
+        for a, b in {"https://s3.eu-central-1.example.com": f"http://127.0.0.1:{there.s3_port}", "AKIA…": there.key, 'secret: "…"': f'secret: "{there.secret}"'}.items():
+            text = text.replace(a, b)
+        shell(text, s)
+        exec(next(t for lang, t in BLOCKS if lang == "python" and '"StorageClass": "COLD"' in t), {"s3": s.s3})
+        assert s.s3.get_bucket_lifecycle_configuration(Bucket="photos")["Rules"][0]["Transitions"] == [{"Days": 90, "StorageClass": "COLD"}]
+        s.s3.delete_bucket_lifecycle(Bucket="photos")
+        out = shell(next(t for lang, t in BLOCKS if lang == "js" and 'manageFileTiers: "list"' in t), s)
+        assert not s.db.admin.command("manageFileTiers", "list")["tiers"], out
+
+
+@check("python", '"StorageClass": "COLD"')
+@check("js", 'manageFileTiers: "list"')
+def with_tiers(text, s):
+    """See `tiers`."""
+
+
+@check("js", 'manageFileJobs: "create"')
+def jobs(text, s):
+    fresh(s, "2024/a.jpg", "2024/b.jpg", "tmp/x", "tmp/new")
+    s.s3.create_bucket(Bucket="archive")
+    shell(text, s)
+    all = lambda: s.db.admin.command("manageFileJobs", "list")["jobs"]
+    until(lambda: all() and {j["state"] for j in all()} == {"done"}, 60, "the jobs end")
+    assert [o["Key"] for o in s.s3.list_objects_v2(Bucket="archive")["Contents"]] == ["photos/2024/a.jpg", "photos/2024/b.jpg"]
+    assert s.s3.list_objects_v2(Bucket="photos")["KeyCount"] == 4   # (no file is 30 days old)
 
 
 @check("js", 'g: ["project", "zoo"]')

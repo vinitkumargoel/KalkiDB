@@ -51,6 +51,8 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `clocks.py` | the clock of the machine jumps, back and ahead: files stay whole, nothing is swept too early. Linux |
 | `odd.py` | 600 clients at once, thousands of buckets, very many files in one folder, the longest names. `odd.py 10000 1000000` measures |
 | `together.py` | versions, tags, rules, forms, public files, websites, events, renames and domains in one bucket: the seams between them |
+| `tiers.py` | old files move to cheaper storage and are read from there: to another KalkiDB, MinIO, Azurite and a stand-in for Google (`clouds.py`), with versions, a service that is away, kills between any two writes, backups and three members. Needs a debug build. `MINIO` and `AZURITE` name those programs |
+| `jobs.py` | jobs that copy and delete many files: filters, rights that go meanwhile, folders, stops, kills, and as boto3 asks for them in S3 Batch Operations. Needs a debug build |
 | `docs.py` | every command and every piece of code in files.md, as it stands there. One without a check here fails the test |
 | `large.py` | 5 GB in one request and 6 GB in parts with `--long`: read from any place, copied, whole after a kill |
 | `space.py` | the space of deleted files comes back and nothing else goes, with kills, on a full disk and on members. Needs a debug build with `tiny-segments` |

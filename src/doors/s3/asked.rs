@@ -100,7 +100,7 @@ const ALWAYS: [&str; 15] = [
 ];
 /// The checksums themselves are compared in incoming.rs, which refuses those that it doesn't know.
 const SUMS: [&str; 7] = ["checksum-crc32", "checksum-crc32c", "checksum-crc64nvme", "checksum-md5", "checksum-sha1", "checksum-sha256", "checksum-sha512"];
-/// What a new file can have. There is one class of storage, so its name changes nothing.
+/// What a new file can have. It begins here, whatever class of storage it asks for: rules move it later.
 const FILE: [&str; 4] = ["acl", "server-side-encryption", "server-side-encryption-bucket-key-enabled", "storage-class"];
 /// The tags that a new file has from the beginning.
 const TAGS: [&str; 1] = ["tagging"];
