@@ -133,6 +133,12 @@ const starts = ["first-steps", "connect", "ai-agents", "http-api", "files", "fea
   input.addEventListener("input", look);
   input.addEventListener("keydown", (e) => {
     if (e.isComposing) return;
+    // Safari keeps Escape for emptying a search field, and the dialog would never hear of it
+    if (e.key === "Escape") {
+      e.preventDefault();
+      dialog.close();
+      return;
+    }
     if (e.key === "Enter") {
       e.preventDefault();
       list.querySelectorAll("a")[chosen]?.click();

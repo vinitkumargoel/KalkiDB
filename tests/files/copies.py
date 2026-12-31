@@ -512,7 +512,8 @@ def members():
     all = [Member("--replSet", "rs", "--keyFile", name, *OPEN) for _ in range(3)]
     try:
         bare = pymongo.MongoClient("127.0.0.1", all[0].port, directConnection=True, serverSelectionTimeoutMS=20000)
-        bare.admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": i, "host": f"127.0.0.1:{m.port}"} for i, m in enumerate(all)], "settings": {"electionTimeoutMillis": 2500}})
+        # (the others may still be starting)
+        until("the set begins", lambda: bare.admin.command("replSetInitiate", {"_id": "rs", "members": [{"_id": i, "host": f"127.0.0.1:{m.port}"} for i, m in enumerate(all)], "settings": {"electionTimeoutMillis": 2500}}))
         until("the first user", lambda: bare.admin.command("createUser", "root", pwd="root", roles=["root"]))
         p = first()
         key = p.new_key()

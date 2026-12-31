@@ -1,5 +1,4 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
-use super::keys::Level;
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
@@ -68,7 +67,7 @@ pub fn all(c: &mut Call) -> Result<Answer, No> {
     let (most, prefix) = (if c.q.has("max-buckets") { most(c, "max-buckets")? } else { usize::MAX }, c.q.get("prefix").unwrap_or(""));
     let after = c.q.get("continuation-token").map_or(Ok(String::new()), |t| untoken("", t))?;
     let here = c.q.get("bucket-region").is_none_or(|r| matches!(r, "" | REGION));
-    let seen = |b: &(String, i64)| here && b.0.starts_with(prefix) && b.0 > after && c.signed.key.may(Some(&b.0), Level::Read);
+    let seen = |b: &(String, i64)| here && b.0.starts_with(prefix) && b.0 > after && c.signed.key.rights.reaches(&b.0, "", &c.facts);
     let mut all: Vec<_> = c.files.buckets()?.into_iter().filter(seen).collect();
     let more = all.len() > most;
     all.truncate(most);

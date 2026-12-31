@@ -195,7 +195,7 @@ impl Keeper {
             let id = to.id.clone();
             lanes.insert(id, Arc::new(Lane { term: now, bucket, there, to, over: AtomicBool::new(false), known: Mutex::new(known) }));
         }
-        gone.iter().for_each(|id| if let Some(l) = lanes.remove(id) { l.over.store(true, Release) });
+        gone.iter().filter_map(|id| lanes.remove(id)).for_each(|l| l.over.store(true, Release));
         drop(lanes);
         if first || !gone.is_empty() {
             self.clear()?;

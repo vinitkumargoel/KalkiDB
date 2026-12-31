@@ -1,7 +1,7 @@
 //! Storing, reading and deleting a file.
+use super::allow::{Act, need};
 use super::conditions::{self, Before, Conditions, Part, Verdict};
 use super::incoming::Incoming;
-use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
 use super::{Call, dates, lifecycle, names_fit, plain, replication, tags, xml};
@@ -377,15 +377,29 @@ pub fn remove_many(c: &mut Call) -> Result<Answer, No> {
     }
     let keys = files.iter().map(|f| xml::text(f, "Key").filter(|k| !k.is_empty())).collect::<Option<Vec<_>>>().ok_or_else(xml::malformed)?;
     let mut done: Vec<Result<Removed, No>> = keys.iter().map(|k| names_fit("", k).map(|()| Removed::default())).collect();
+    // (each file is asked for alone, and only those that may go are asked for again while others are deleted)
+    let mut goes = vec![];
+    for (i, f) in files.iter().enumerate() {
+        let act = if versions::wanted(xml::text(f, "VersionId").as_deref()).is_some() { Act::DeleteObjectVersion } else { Act::DeleteObject };
+        if done[i].is_err() {
+            continue;
+        }
+        if c.allow(act, &c.bucket, &keys[i]).is_ok() {
+            goes.push(need(act, &c.bucket, &keys[i]));
+        } else if act == Act::DeleteObjectVersion {
+            done[i] = Err(denied("This key may not delete versions of files in this bucket: that needs one that may manage it, or s3:DeleteObjectVersion in a policy."));
+        } else {
+            done[i] = Err(denied("This key may not delete this file."));
+        }
+    }
+    c.only_while(goes);
     let mut together = vec![];
     for (i, f) in files.iter().enumerate().filter(|(i, _)| done[*i].is_ok()).collect::<Vec<_>>() {
         let text = |name: &str| xml::text(f, name);
         let (tag, time, size, version) = (text("ETag"), text("LastModifiedTime"), text("Size"), text("VersionId"));
         if tag.is_some() || time.is_some() || size.is_some() || versions::wanted(version.as_deref()).is_some() {
             let only = Only { tag: tag.as_deref(), time: time.as_deref(), size: size.as_deref() };
-            // (see `work` in mod.rs: one version of a file goes for good)
-            let may = versions::wanted(version.as_deref()).is_none() || c.signed.key.may(Some(&c.bucket), Level::Manage);
-            done[i] = if may { remove_one(c, &keys[i], &only, version.as_deref()) } else { Err(denied("This key may not delete versions of files in this bucket: that needs one that may manage it.")) };
+            done[i] = remove_one(c, &keys[i], &only, version.as_deref());
         } else {
             together.push(i);
         }
