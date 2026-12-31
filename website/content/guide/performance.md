@@ -1,13 +1,14 @@
 ---
 title: Performance
-description: Find out why something is slow, speed up reports, save disk space and plan memory.
+description: "Find slow queries and add the right index, speed up reports, plan memory and save disk space for documents and files."
+seo: "Fix slow queries and plan memory | KalkiDB"
 group: Run it
 order: 45
 ---
 
 ## Why was it slow?
 
-The server keeps the last 200 operations that took 100 ms or longer, and says what each one waited for. The dashboard shows them under **Slow queries**, with a proposal for an index. In the shell:
+The server keeps the last 200 operations that took 100 ms or longer, and says what each one waited for. The dashboard shows them under **Slow queries**, with a proposal for an index. In the shell (with `--auth`, sign in as a user with the role `clusterMonitor` or `root`):
 
 ```js title="shell"
 db.adminCommand({ serverStatus: 1, slowOperations: 1 }).slowOperations     // the newest first
@@ -15,6 +16,17 @@ db.adminCommand({ serverStatus: 1 }).kalkidb.waits                         // al
 db.adminCommand({ currentOp: 1, waitingFor: { $exists: true } })           // who waits right now
 db.setProfilingLevel(0, { slowms: 20 })                                    // keep those from 20 ms on
 ```
+
+To see how one query runs, add `.explain("executionStats")`. `COLLSCAN` means that every document was read, `IXSCAN` that an index was used:
+
+```js title="shell"
+db.orders.insertOne({ city: "Pune" })
+db.orders.find({ city: "Pune" }).explain("executionStats").queryPlanner.winningPlan     // stage: 'COLLSCAN'
+db.orders.createIndex({ city: 1 })                                                     // city_1
+db.orders.find({ city: "Pune" }).explain("executionStats").queryPlanner.winningPlan     // FETCH, fed by an IXSCAN
+```
+
+Then read what the slow operation waited for:
 
 | It waited for | Look at |
 | --- | --- |
@@ -27,7 +39,7 @@ db.setProfilingLevel(0, { slowms: 20 })                                    // ke
 | `freeThread` | too many long commands at once |
 | `catalogLock`, `fsyncLock`, `chunkMigration` | collections being changed, `fsyncUnlock`, data that moves between shards |
 
-## Make it fast
+## Speed up slow queries
 
 1. **Give queries an index** that has the fields of the filter and of the sort.
 2. **Ask for less:** a projection, and always a `limit`.
@@ -57,6 +69,7 @@ db.serverStatus().kalkidb.columnReads
 | Each index on it | 13 bytes more, or 25 for text such as a name |
 | Columns | up to an eighth of the memory |
 | Documents | none that must be there. The system keeps the ones in use in its cache |
+| Each [stored file](files.md) | about 140 bytes, however large it is |
 
 Indexes may take three quarters of the machine's or container's memory. `--memoryLimit <megabytes>` sets another limit. Give a container 512 MB or more.
 
@@ -76,6 +89,6 @@ Ordinary documents then take a ninth to a third of the space. The server compres
 db.serverStatus().kalkidb.bytesCompressed
 ```
 
-## On a small server
+## Run it on a small server
 
 1 core and 1 GB are enough for millions of documents. Leave `--threads` alone, count your indexes, and set a memory limit if your application runs beside it.

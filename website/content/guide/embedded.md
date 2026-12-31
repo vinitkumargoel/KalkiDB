@@ -1,6 +1,7 @@
 ---
 title: Embedded, without a server
-description: Open a directory from Python, Node.js, Rust or C, as you would open a SQLite file.
+seo: "Embedded MongoDB-compatible database library | KalkiDB"
+description: "An embedded document database for Python, Node.js, Rust and C: MongoDB-compatible queries on a local directory, with no server."
 group: Tools
 order: 24
 ---
@@ -17,7 +18,7 @@ print(birds.find_one({"name": "heron"}))
 client.close()
 ```
 
-## Library or server?
+## Choose the library or the server
 
 | Take the library when | Take the server when |
 | --- | --- |
@@ -26,9 +27,9 @@ client.close()
 
 You can change your mind: close the one, and start the other on the same directory.
 
-## Build and install
+## Build and install the library
 
-There are no ready-made packages yet. All of them need Linux, Rust and a C compiler, and a copy of the repository.
+There are no ready-made packages yet. All of them need Linux, [Rust](https://rustup.rs) and a C compiler, and a copy of the repository. Run these commands in it.
 
 | Language | Build | Looks like |
 | --- | --- | --- |
@@ -36,6 +37,8 @@ There are no ready-made packages yet. All of them need Linux, Rust and a C compi
 | Node.js 20.19 or later | `cd packages/node && npm install && npm run build` | MongoDB's Node.js driver |
 | Rust | add `packages/rust` as a path dependency | MongoDB's Rust driver, without async |
 | C | `cargo build --release -p kalkidb-library` | ten functions, with commands as BSON or JSON |
+
+The Python example at the top prints `{'_id': ObjectId('…'), 'name': 'heron', 'legs': 2}`. The directory `./data` is made if it isn't there.
 
 ### Node.js
 
@@ -50,8 +53,17 @@ await client.close();
 
 ### Rust
 
+Your program needs `serde` with the feature `derive`.
+
 ```rust
 use kalkidb_embedded::{Client, bson::doc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Bird {
+    name: String,
+    legs: i32,
+}
 
 let client = Client::open("./data")?;
 let birds = client.database("shore").collection::<Bird>("birds");
@@ -60,6 +72,8 @@ birds.insert_one(&Bird { name: "heron".into(), legs: 2 })?;
 ```
 
 ### C
+
+`cargo build` makes `target/release/libkalkidb.so` and `libkalkidb.a`. The header is in `library/include`.
 
 ```c
 #include "kalkidb.h"
@@ -74,7 +88,7 @@ kalkidb_reply_free(&reply);
 kalkidb_free(db);
 ```
 
-## Transactions and change streams
+## Turn on transactions and change streams
 
 They are an option when you open the directory, as they need a log of all changes. The data keeps the option once it is on.
 
@@ -82,10 +96,13 @@ They are an option when you open the directory, as they need a log of all change
 client = kalkidb.Client("./data", transactions=True)
 ```
 
-## What to know
+## Safety and limits of a directory
 
 - **One process at a time** can have a directory open. A second one gets an error at once. Threads share it freely.
 - **When your program crashes,** everything it wrote is still there. A power cut can take the last tenth of a second. `client.flush()` waits for the disk.
 - **After a fork,** open the directory anew in the child, once the parent has closed it.
 - **Back up while it is open** with `client.admin.command("createBackup", backupDir="/data/backup-monday")`.
 - **There are no users.** Whoever can read the directory can read the data.
+- **Not there:** users, replication to other machines, sharding and the dashboard. S3 file storage is part of the server, not of the library.
+
+**Next:** [work with documents](documents.md), or [install the server](install.md).

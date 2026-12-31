@@ -1,0 +1,144 @@
+---
+// The HTTP endpoint, for functions that can't keep a connection to a database. Sources: docs/http.md and packages/http/README.md.
+// The lines that reach the database are in ink, the platform's own around them in grey.
+import GuideLink from "./GuideLink.astro";
+
+const use = `import { connect } from "@kalkidb/http";`;
+const at = `connect("https://db.example.com", `;
+const find = `  const orders = await db.collection("orders").find().limit(20).toArray();`;
+
+// [text, is it KalkiDB's]
+type Line = [string, boolean?];
+const examples: { id: string; name: string; lines: Line[] }[] = [
+  {
+    id: "workers", name: "Cloudflare Workers",
+    lines: [
+      [`// src/index.js`], [use, true], [``],
+      [`export default {`], [`  async fetch(request, env) {`],
+      [`    const db = ${at}env.KALKIDB_KEY).db("shop");`, true],
+      [`  ${find}`, true],
+      [`    return Response.json(orders);`], [`  },`], [`};`],
+    ],
+  },
+  {
+    id: "vercel", name: "Vercel",
+    lines: [
+      [`// app/orders/route.js`], [use, true], [``],
+      [`export async function GET() {`],
+      [`  const db = ${at}process.env.KALKIDB_KEY).db("shop");`, true],
+      [find, true],
+      [`  return Response.json(orders);`], [`}`],
+    ],
+  },
+  {
+    id: "amplify", name: "AWS Amplify",
+    lines: [
+      [`// amplify/functions/orders/handler.ts`], [use, true], [``],
+      [`export const handler = async () => {`],
+      [`  // set in defineFunction: KALKIDB_KEY: secret("KALKIDB_KEY")`],
+      [`  const db = ${at}process.env.KALKIDB_KEY!).db("shop");`, true],
+      [find, true],
+      [`  return { statusCode: 200, body: JSON.stringify(orders) };`], [`};`],
+    ],
+  },
+  {
+    id: "curl", name: "curl",
+    lines: [
+      [`# any language that can send a web request`],
+      [`curl https://db.example.com/v1/command \\`, true],
+      [`  -H "Authorization: Bearer $KALKIDB_KEY" \\`, true],
+      [`  -H "Content-Type: application/json" \\`],
+      [`  -d '{"find": "orders", "limit": 20, "$db": "shop"}'`, true],
+    ],
+  },
+];
+---
+
+<section class="wrap" aria-labelledby="serverless">
+  <header>
+    <h2 id="serverless">Query it from Cloudflare Workers, Vercel and AWS Amplify over HTTP</h2>
+    <p class="lead">Many serverless functions can't keep a database connection open, so KalkiDB has an HTTP endpoint built into the database: each program gets a key that opens only the collections you choose.</p>
+  </header>
+  <div class="body">
+    <div class="code" id="serverless-code">
+      <div class="tabs" role="tablist" aria-label="Where your code runs">
+        {examples.map((example, i) => (
+          <button type="button" role="tab" id={`http-tab-${example.id}`} aria-controls={`http-${example.id}`} aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1}>{example.name}</button>
+        ))}
+      </div>
+      <div class="panels">
+        {examples.map((example, i) => (
+          <pre class:list={{ off: i !== 0 }} role="tabpanel" id={`http-${example.id}`} aria-labelledby={`http-tab-${example.id}`} tabindex="0"><code>{example.lines.map(([text, ours]) => <span class:list={{ ours }}>{text}</span>)}</code></pre>
+        ))}
+      </div>
+    </div>
+    <div class="facts">
+      <dl>
+        <div><dt>On your own domain</dt><dd>Start with <code>--auth --http 30017</code>. A Cloudflare Tunnel then reaches it with no port of your server open; a web server with a certificate works too.</dd></div>
+        <div><dt>Several operations, one request</dt><dd><code>batch</code> sends them together, also as a transaction, which needs a replica set of one member or more.</dd></div>
+        <div><dt>Keys stay on your server side</dt><dd>Requests from browsers are refused. For files, hand the browser a presigned S3 link instead.</dd></div>
+      </dl>
+      <p class="note muted">The package is tested in Node.js, Deno, Bun and Cloudflare's runtime, not on Vercel or Amplify themselves, where it needs only <code>fetch</code>. It isn't on npm yet.</p>
+      <p><GuideLink page="http-api">Set up the HTTP API, keys and a domain</GuideLink></p>
+    </div>
+  </div>
+</section>
+
+<script>
+  const box = document.getElementById("serverless-code")!;
+  const tabs = [...box.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const choose = (tab: HTMLButtonElement) => {
+    for (const other of tabs) {
+      const on = other === tab;
+      other.setAttribute("aria-selected", String(on));
+      other.tabIndex = on ? 0 : -1;
+      document.getElementById(other.getAttribute("aria-controls")!)!.classList.toggle("off", !on);
+    }
+  };
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => choose(tab));
+    tab.addEventListener("keydown", (event) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: -1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      const next = tabs.at(to % tabs.length)!;
+      choose(next);
+      next.focus();
+    });
+  });
+</script>
+
+<style>
+  header { display: grid; gap: 1rem; }
+  h2 { max-width: 28ch; }
+  .lead { max-width: 46rem; }
+  .body { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 2rem clamp(2rem, 4vw, 4rem); margin-top: 2rem; align-items: start; }
+  .code { background: var(--card); border: 1px solid var(--line); border-radius: var(--round); overflow: hidden; }
+  .tabs { display: flex; flex-wrap: wrap; padding-inline: 0.5rem; border-bottom: 1px solid var(--line); }
+  .tabs button { min-height: 2.875rem; min-width: 2.75rem; padding: 0 0.75rem; border: 0; background: none; color: var(--muted); font: 500 0.9375rem var(--sans); cursor: pointer; white-space: nowrap; }
+  .tabs button:hover { color: var(--ink); }
+  .tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); }
+  .tabs button:focus-visible, pre:focus-visible { outline-offset: -3px; }
+  /* All examples lie in one place, so that nothing below moves. */
+  .panels { display: grid; grid-template-columns: minmax(0, 1fr); }
+  pre { grid-area: 1 / 1; padding-block: 1.25rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.875rem; line-height: 1.85; }
+  pre.off { visibility: hidden; }
+  pre code { font-size: inherit; }
+  /* a line that doesn't fit goes on further in, so that it is seen to be one line */
+  pre span { display: block; min-height: 1lh; padding-inline: 3.5rem 1.5rem; text-indent: -2rem; color: var(--muted); }
+  pre .ours { color: var(--ink); }
+  dl { margin: 0; }
+  dl > div { padding-block: 0 1rem; }
+  dl > div + div { padding-top: 1rem; border-top: 1px solid var(--line); }
+  dt { font-weight: 600; }
+  dd { margin-top: 0.25rem; color: var(--muted); font-size: 0.9375rem; }
+  dd code, .note code { color: var(--ink); white-space: nowrap; }
+  .note { padding-block: 1rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  .facts a { display: inline-block; }
+  @media (max-width: 64rem) { .body { grid-template-columns: minmax(0, 1fr); } }
+  @media (max-width: 40rem) {
+    pre { font-size: 0.75rem; }
+    pre span { padding-inline: 2rem 0.75rem; text-indent: -1.25rem; }
+  }
+  @media (pointer: coarse) { .facts a { padding-block: 0.625rem; } }
+</style>

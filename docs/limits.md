@@ -151,7 +151,7 @@ Setups that rely on these have to say so. [security.md](security.md) has the who
 - **The dashboard** shows one server. It sends no alerts, no restore button and no view across a cluster, and forgets its history when the server
   restarts. [dashboard.md](dashboard.md) says what it keeps.
 - **HTTP** has no change streams, and can't be used with sharded clusters. [http.md](http.md#not-yet) has the rest.
-- **Files** ([files.md](files.md)) have no versions, lifecycle rules or public buckets, can't be used with sharded clusters, and `mongodump` doesn't have their content.
+- **Files** ([files.md](files.md)) can't be used with sharded clusters, and `mongodump` doesn't have their content.
 - **AI agents** need a key in a header (no OAuth yet), and can't use sharded clusters. [mcp.md](mcp.md) has the rest.
 - **JavaScript** (`$where`, `$function`, `$accumulator`) runs on a small engine of our own. It has no `Proxy`, typed arrays,
   `with` or async generators, and `eval` sees global variables only. One call may take 60 seconds and 100 MB.

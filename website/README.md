@@ -7,6 +7,7 @@ cd website
 npm ci
 npm run dev        # http://localhost:4321, and changes show at once
 npm run build      # writes dist/
+node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault that search engines would see
 ```
 
 | Where | What |
@@ -17,14 +18,22 @@ npm run build      # writes dist/
 | `src/site.ts` | the links in the header, and whether the repository and the downloads are public |
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
 | `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
-| `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group` and `order` on top. It becomes `/guide/<slug>` |
+| `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group`, `order` and `seo` (its `<title>`, at most 60 characters) on top. It becomes `/guide/<slug>` |
 | `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
+| `tools/check_seo.mjs` | checks all built pages: headings, titles, descriptions, canonical addresses, structured data, links, images, sitemap |
+| `tools/share.html`, `tools/make_images.cjs` | the picture of a shared link and the phone's icon, in `public/`. Remake: `NODE_PATH=$(npm root -g) node tools/make_images.cjs`, with Playwright installed globally |
 | `tools/check_guide.py` | runs the guide's examples for the shell on a server: `python3 website/tools/check_guide.py target/release/kalkidb` |
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
 - **Nothing loads from other sites:** fonts and scripts are part of the build.
 - **`published` in `src/site.ts`** is off while the repository is private. Turn it on in the change that makes it public: the links to GitHub and the commands to install then appear.
-- **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines.
+- **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines. Without it there is no canonical address, share picture or `sitemap.xml`, and no address is made up. Run the check with the same `SITE_URL`.
+
+## Search engines and AI assistants
+
+- `src/layouts/Page.astro` writes the head: title, description, canonical address, Open Graph, Twitter card and structured data (JSON-LD). Structured data says only what the page shows. Page addresses have no slash at the end.
+- `/robots.txt` allows everyone and names the crawlers of AI search and assistants. `/sitemap.xml` lists every page that may be indexed.
+- For language models: `/llms.txt` ([llmstxt.org](https://llmstxt.org)), `/llms-full.txt` with the whole guide, and each guide page as Markdown at `/guide/<slug>.md`. All are made from the same files as the pages. The Markdown copies are `noindex`, so that they don't compete with the pages.
 
 ## Put it online
 
@@ -42,5 +51,7 @@ The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/
 
    **The first build makes the site public,** at an address that ends in `workers.dev`. From then on, each change on `main` goes online by itself.
 2. Once the domain is in the same Cloudflare account, put it into `routes` in `wrangler.jsonc` and set `SITE_URL`.
+3. In the domain's settings at Cloudflare, check that bots for search, agents and training are allowed and that the managed `robots.txt` is off: either would keep out the assistants that our `robots.txt` lets in.
+4. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
 
 To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.

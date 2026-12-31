@@ -1,0 +1,21 @@
+<!doctype html>
+<!-- The picture that is shown when a link is shared (public/share.png, 1200x630). Remake: NODE_PATH=$(npm root -g) node tools/make_images.cjs -->
+<html lang="en" data-theme="light">
+<meta charset="utf-8">
+<link rel="stylesheet" href="../node_modules/@fontsource-variable/geist/index.css">
+<link rel="stylesheet" href="../node_modules/@fontsource-variable/geist-mono/index.css">
+<link rel="stylesheet" href="../src/styles/tokens.css">
+<style>
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; background: var(--page); color: var(--ink); font-family: "Geist Variable", sans-serif; }
+  body { display: grid; align-content: space-between; box-sizing: border-box; padding: 64px 72px; }
+  img { display: block; width: 440px; height: auto; margin-left: -12px; }
+  h1 { margin: 0; font-size: 62px; line-height: 1.12; letter-spacing: -0.03em; font-weight: 650; }
+  h1 span { display: block; white-space: nowrap; }
+  p { margin: 18px 0 0; font-size: 30px; color: var(--muted); }
+</style>
+<img src="../../docs/brand/logo-light.svg" alt="">
+<div>
+  <h1><span>AI-first database.</span><span>MongoDB-compatible. S3-compatible.</span></h1>
+  <p>One server, written in Rust, with MCP and HTTP built in.</p>
+</div>
+</html>

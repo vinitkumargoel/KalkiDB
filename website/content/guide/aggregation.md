@@ -1,11 +1,16 @@
 ---
 title: Aggregation
-description: Group, join, calculate and rank with pipelines of 43 stages.
+description: "MongoDB-style aggregation pipelines with examples: $match, $group, $lookup joins, window functions, $facet and $merge, in 43 stages."
+seo: "MongoDB aggregation pipeline guide | KalkiDB"
 group: Work with data
 order: 11
 ---
 
-A pipeline sends documents through stages, one after another. Put `$match` first, so that the rest has less to do.
+Aggregation answers questions about many documents at once: totals, averages, joins, ranks. You write a pipeline, a list of stages. Documents go into the first stage, and each stage hands its result to the next. Put `$match`, which filters, first, so that the rest has less to do.
+
+## Group and sum with $group
+
+Four sales, then the total and the number of orders for each month:
 
 ```js title="shell"
 db.sales.insertMany([
@@ -21,7 +26,16 @@ db.sales.aggregate([
 ])
 ```
 
-## The stages
+The `_id` of `$group` is what to group by, and `$dateTrunc` cuts a date to its month. A `$` before a name, as in `"$price"`, means the value of that field. The answer:
+
+```text
+[
+  { _id: ISODate('2026-01-01T00:00:00.000Z'), total: 25, orders: 2 },
+  { _id: ISODate('2026-02-01T00:00:00.000Z'), total: 8, orders: 2 }
+]
+```
+
+## All aggregation stages by task
 
 | To | Stages |
 | --- | --- |
@@ -37,7 +51,9 @@ db.sales.aggregate([
 | Store the result | `$out` `$merge` |
 | Look into the server | `$indexStats` `$collStats` `$currentOp` `$planCacheStats` `$queryStats` `$listSessions` |
 
-## Join another collection
+## Join collections with $lookup
+
+`$lookup` adds to each document the documents of another collection that match it. Here each sale learns where its item comes from:
 
 ```js title="shell"
 db.items.insertMany([{ _id: "tea", from: "Assam" }, { _id: "milk", from: "Anand" }])
@@ -48,7 +64,7 @@ db.sales.aggregate([
 ])
 ```
 
-Give the `foreignField` an index if the other collection is large or changes all the time. `$graphLookup` follows links over several steps, as from an employee to all bosses.
+Give the `foreignField` an [index](indexes.md) if the other collection is large or changes all the time. `$graphLookup` follows links over several steps, as from an employee to all bosses.
 
 ## Running totals and ranks
 
@@ -67,7 +83,7 @@ db.sales.aggregate([
 
 There are 36 window functions, such as `$rank`, `$shift`, `$expMovingAvg`, `$derivative` and `$linearFill`.
 
-## Several answers in one go
+## Several results from one query with $facet
 
 ```js title="shell"
 db.sales.aggregate([
@@ -79,7 +95,7 @@ db.sales.aggregate([
 ])
 ```
 
-## Store a report
+## Save the result with $merge or $out
 
 `$merge` updates a collection with the result, and `$out` replaces one:
 
@@ -110,7 +126,7 @@ Inside a stage, 170 operators calculate with fields.
 
 [All of them by name](features.md#expression-operators)
 
-## JavaScript in the server
+## Run JavaScript in a pipeline
 
 `$function`, `$accumulator`, `$where` and `mapReduce` run JavaScript. Use them only when no operator does the job, since they are much slower. One call may take 60 seconds and 100 MB. `--noscripting` turns all of them off.
 
@@ -118,9 +134,11 @@ Inside a stage, 170 operators calculate with fields.
 db.sales.aggregate([{ $project: { word: { $function: { body: "function (s) { return s.split('').reverse().join('') }", args: ["$item"], lang: "js" } } } }])
 ```
 
-## Large results
+## Memory and time limits for large results
 
 - Big sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk when they outgrow their share of memory.
 - Every other stage may hold 512 MB. Past that the query fails, even with `allowDiskUse`.
 - Set `maxTimeMS` for queries that users can start: `db.sales.aggregate([...], { maxTimeMS: 5000 })`.
 - Queries over whole collections use [columns](performance.md#queries-over-a-whole-collection) without any setup.
+
+Next: [make the first stage fast with an index](indexes.md).
