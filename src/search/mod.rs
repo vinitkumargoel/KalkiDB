@@ -1,8 +1,7 @@
-//! Atlas-style search and vector search: the definitions of search indexes, the commands that manage them, and the stages `$search`,
-//! `$searchMeta`, `$vectorSearch` and `$listSearchIndexes`. See docs/search.md.
+//! Atlas-style search and vector search: what a definition of a search index says, how text is cut into words, and what the operators
+//! of `$search` and `$vectorSearch` find and score. The stages are in pipeline/stages/search.rs, the commands in
+//! commands/search_indexes.rs. See docs/search.md.
 pub mod analyze;
-pub mod commands;
 pub mod def;
-pub mod stage;
 pub mod text;
 pub mod vector;

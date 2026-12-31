@@ -33,10 +33,10 @@ pub const COMMANDS: &[Command] = &[
         .with(WRITES)
         .secondary(OnSecondary::Refuses),
     row("shutdown", shutdown, Need::Cluster("shutdown")).pooled().options(&["force", "timeoutSecs"]).with(URGENT).router(AtRouter::Runs),
-    row("createSearchIndexes", crate::search::commands::run, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
-    row("updateSearchIndex", crate::search::commands::run, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
-    row("dropSearchIndex", crate::search::commands::run, Need::Ns("dropSearchIndex")).options(&["id", "name"]).with(WRITES).secondary(OnSecondary::Refuses),
-    row("listSearchIndexes", crate::search::commands::run, Need::Ns("listSearchIndexes")).options(&["id", "name", "cursor"]).secondary(OnSecondary::Refuses),
+    row("createSearchIndexes", crate::commands::search_indexes::run, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("updateSearchIndex", crate::commands::search_indexes::run, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("dropSearchIndex", crate::commands::search_indexes::run, Need::Ns("dropSearchIndex")).options(&["id", "name"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("listSearchIndexes", crate::commands::search_indexes::run, Need::Ns("listSearchIndexes")).options(&["id", "name", "cursor"]).secondary(OnSecondary::Refuses),
 ];
 /// What stands where MongoDB has the commit it was built from.
 pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));

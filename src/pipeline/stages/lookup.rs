@@ -356,7 +356,7 @@ pub(in crate::pipeline) fn lookup(e: &El, at: &At) -> Res<Stage> {
     if local.is_some() && pipe.first().is_some_and(|s| s.step::<GeoNear>().is_some()) {
         return err(40603, geonear::LATE); // the match on foreignField goes before it
     }
-    if local.is_some() && pipe.first().is_some_and(|s| s.step::<crate::search::stage::Search>().is_some()) {
+    if local.is_some() && pipe.first().is_some_and(|s| s.step::<crate::pipeline::stages::search::Search>().is_some()) {
         return bad("$lookup can't have localField and foreignField with a search in its pipeline: match with let and $expr behind the search");
     }
     told::place(&mut pipe, asked);

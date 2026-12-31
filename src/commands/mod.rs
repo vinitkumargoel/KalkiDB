@@ -19,6 +19,7 @@ pub mod proof;
 pub mod recent;
 pub mod rights;
 pub mod saving;
+pub mod search_indexes;
 pub mod seen;
 pub mod server;
 pub mod session;

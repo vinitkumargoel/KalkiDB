@@ -90,7 +90,7 @@ pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
     }
     mark(p, &mut v)?;
     optimize(&mut v);
-    crate::search::stage::bound(&mut v);
+    crate::pipeline::stages::search::bound(&mut v);
     told::place(&mut v, asked);
     Ok(v)
 }
@@ -337,7 +337,7 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$setWindowFields" => crate::pipeline::stages::window_parse::stage(e)?,
         "$sample" => sample(e)?,
         "$geoNear" => Stage::of(GeoNear::parse(e)?),
-        "$search" | "$searchMeta" | "$vectorSearch" | "$listSearchIndexes" => crate::search::stage::parse(name, e)?,
+        "$search" | "$searchMeta" | "$vectorSearch" | "$listSearchIndexes" => crate::pipeline::stages::search::parse(name, e)?,
         "$unionWith" => union(e, at)?,
         "$documents" => {
             let mut d = vec![];

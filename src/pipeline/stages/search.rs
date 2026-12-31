@@ -4,11 +4,20 @@ use crate::base::err::*;
 use crate::base::work::{self, Mem};
 use crate::language::{meta, query};
 use crate::pipeline::{agg::Agg, env::Env, parse::At, stage::{Need, Sink, Stage, Step}};
-use crate::search::{commands, def::{self, Info, SearchDef, VectorDef}, text::{self, Marks, Node, Stats}, vector};
+use crate::base::cluster_part::{self, Part};
+use crate::search::{def::{SearchDef, VectorDef}, text::{self, Marks, Node, Stats}, vector};
+use crate::storage::search_defs::{self as defs, Info};
 use crate::types::bson::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
+/// A router has no collections, and a shard has only a part of one, so neither could rank the results of a whole.
+pub fn here() -> bool {
+    cluster_part::part() == Part::None
+}
+pub fn elsewhere<T>() -> Res<T> {
+    err(crate::pipeline::parse::NEEDS_ATLAS, "Search indexes, $search and $vectorSearch are not supported in a sharded cluster")
+}
 /// The most results of a `$vectorSearch`, and candidates.
 const MOST_CANDIDATES: i64 = 10_000;
 
@@ -28,8 +37,8 @@ pub struct Search {
     pub top: usize,
 }
 pub fn parse(name: &str, e: &El) -> Res<Stage> {
-    if !commands::here() {
-        return commands::elsewhere();
+    if !here() {
+        return elsewhere();
     }
     if e.t != DOC {
         return err(TYPE, format!("the {name} stage specification must be an object"));
@@ -95,7 +104,7 @@ impl Step for Search {
         let coll = self.ns.split_once('.').map_or("", |x| x.1).to_string();
         let found = e.db.any(&self.ns)?;
         let indexes = match &found {
-            Some(c) => def::list(e.db, c)?,
+            Some(c) => defs::list(e.db, c)?,
             None => vec![],
         };
         match &self.kind {
