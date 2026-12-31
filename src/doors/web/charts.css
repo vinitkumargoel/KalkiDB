@@ -1,0 +1,11 @@
+/* Charts, on whatever page. The colours, sizes and shared pieces are in app.css. */
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:16px}.charts>section{height:100%}
+.spark{display:block;width:calc(100% + 32px);height:34px;margin:10px -16px -14px}
+.charts{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,420px),1fr));gap:16px}.charts>section{height:100%}
+.chart .draw{position:relative}.chart svg{display:block;width:100%;height:200px;overflow:visible;touch-action:pan-y}
+.chart text{font-size:13px;fill:var(--muted);font-variant-numeric:tabular-nums}
+.legend{display:flex;flex-wrap:wrap;gap:2px 16px;color:var(--muted);margin:-6px 0 10px;min-height:21px}.legend b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.legend i,.tip i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px}
+.legend[data-full]{margin:10px 0 -6px;display:block}.legend[data-full] table{font-size:13px}.legend[data-full] :is(th,td){padding:0;height:26px;border:0;background:none}.legend[data-full] tbody tr{border-top:1px solid var(--line)}.legend[data-full] td:first-child{color:var(--ink)}
+.tip{position:absolute;top:0;z-index:2;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;box-shadow:var(--high);font-size:13px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.tip b{display:block;font-weight:600;margin-bottom:2px}.tip div{display:flex;justify-content:space-between;gap:18px}.tip div span:first-child{color:var(--muted)}

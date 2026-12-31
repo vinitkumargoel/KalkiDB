@@ -1,6 +1,6 @@
 "use strict";
 // The page Overview, the first one after signing in: how programs reach this server, what it does right now, whether all is well, and what
-// is stored in it. Loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has.
+// is stored in it.
 
 /** `chart`: the one that is open. `dbs`: the largest databases with their sizes. `set`: the members of the replica set. `top`: when each
  *  collection was used, at the last look; `hot`: the busiest since the one before, `secs` ago. `stopped`: when the charts were paused. */
@@ -18,6 +18,16 @@ const OV_NUMBERS = {
 };
 /** Requests for files are there only when programs can make them, and when the user may see them. */
 const ovNumbers = () => Object.keys(OV_NUMBERS).filter(k => k !== "requests" || ME.s3Port && O.d?.traffic);
+
+// ---- pieces that other pages show too ----
+const opsTable = brief => table(["Operation", ...(brief ? [] : ["Collection", "Program"]), ">Running for", ""], D.ops.map(o => { const what = opText(o); return `<tr><td class="cut mono" title="${esc(what)}">${brief ? esc(o.ns) + " " : ""}${esc(what)}</td>${brief ? "" : `<td>${esc(o.ns)}</td><td>${esc(o.appName || "")}</td>`}<td class="n">${num(Number(o.microsecs_running) / 1e6, 1)} s</td><td class="n">${btn("stop", "Stop", "small", o.opid)}</td></tr>` }), "No operation has been running for longer than a second.");
+const opText = o => { const { lsid, $db, $clusterTime, cursor, ...c } = o.command || {}, [name, , ...rest] = Object.entries(c).flatMap(([k, v], i) => i ? [[k, v]] : [k, v]); return `${name || o.op} ${rest.length ? show(Object.fromEntries(rest)) : ""}` };
+const up = () => state("ok", `Running for ${span(Number(D.now.up) / 1000)}`);
+const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(ME.set)}` : ` · member of ${esc(ME.set)}` : "";
+// what the server says of --backupTo
+const loadSaved = async () => { D.saved = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb?.backup };
+const late = () => D.saved && (D.saved.state === "failing" || D.saved.state === "ok" && !D.saved.message && Number(D.saved.secondsBehind) > 300);
+const savedFact = () => { const b = D.saved; return !b ? state("info", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
 
 // ---- what it needs ----
 async function loadOverview() {
@@ -97,24 +107,23 @@ const ovHealth = () => `<div class="head"><h2>Health</h2>${ovState()}</div><div 
 // ---- what is stored ----
 const ovSize = (bytes, sum) => `<div class="ov-size" title="${num(100 * bytes / sum)}% of all"><span class="ov-track">${bytes ? bar(100 * bytes / sum) : ""}</span><span>${size(bytes)}</span></div>`;
 const ovRow = (act, name, kind, cells) => `<tr data-act="${act}" data-arg="${esc(name)}" tabindex="0"><td class="cut"><span class="named">${sign(kind)}<b class="cut">${esc(name)}</b></span></td>${cells.map(c => `<td class="n">${c}</td>`).join("")}</tr>`;
-const ovEmpty = (kind, title, help, button) => `<div class="ov-empty">${sign(kind)}<h3>${title}</h3><p class="help">${help}</p>${button}</div>`;
 function ovDatabases() {
   const all = ownDbs(), sum = all.reduce((n, d) => n + Number(d.sizeOnDisk), 0) || 1;
-  return `<section><div class="head"><div><h2>Databases</h2>${all.length ? `<p><a class="more" href="#databases">${many(all.length, "database")}, ${size(sum)}</a></p>` : ""}</div>${all.length ? btn("newcoll", "New collection") : ""}</div>${D.sizes === null ? '<p class="help">Your user may not see the sizes of the databases. <a href="#collections">Collections</a></p>'
+  return `<section><div class="head"><div><h2>Databases</h2>${all.length ? `<p><a class="more" href="#databases">${many(all.length, "database")}, ${size(sum)}</a></p>` : ""}</div>${all.length ? btn("newcoll", sign("plus") + "New collection") : ""}</div>${D.sizes === null ? '<p class="help">Your user may not see the sizes of the databases. <a href="#collections">Collections</a></p>'
     : all.length ? table(["Name", ">Collections", ">Documents", ">Size"], OV.dbs.map(d => ovRow("ovdb", d.name, "databases", [d.stats ? num(d.stats.collections) : "", d.stats ? num(d.stats.objects) : "", ovSize(Number(d.sizeOnDisk), sum)])), "", "wideonly ov-table")
-    : ovEmpty("databases", "No databases yet", "A database appears with its first collection of documents. Make one here, or let a program do it.", btn("newcoll", "New collection", "main"))}</section>`;
+    : empty("databases", "No databases yet", "A database appears with its first collection of documents. Make one here, or let a program do it.", btn("newcoll", sign("plus") + "New collection", "main"))}</section>`;
 }
 function ovBuckets() {
   const all = [...O.d?.buckets || []].sort((a, b) => Number(b.bytes || 0) - Number(a.bytes || 0)), sum = all.reduce((n, b) => n + Number(b.bytes || 0), 0) || 1;
-  return `<section id="stored"><div class="head"><div><h2>Buckets</h2>${all.length ? `<p><a class="more" href="#buckets">${many(all.length, "bucket")}, ${storeCounts() ? size(storedBytes()) : "counting"}</a></p>` : ""}</div>${all.length && F.writes ? btn("newbucket", "New bucket") : ""}</div>${!O.d ? '<p class="help">Your user may not see stored files.</p>'
+  return `<section id="stored"><div class="head"><div><h2>Buckets</h2>${all.length ? `<p><a class="more" href="#buckets">${many(all.length, "bucket")}, ${storeCounts() ? size(storedBytes()) : "counting"}</a></p>` : ""}</div>${all.length && F.writes ? btn("newbucket", sign("plus") + "New bucket") : ""}</div>${!O.d ? '<p class="help">Your user may not see stored files.</p>'
     : all.length ? table(["Name", ">Files", ">Size"], all.slice(0, OV_MOST).map(b => ovRow("storebucket", b.name, "buckets", [b.files == null ? "Counting" : num(b.files), ovSize(Number(b.bytes || 0), sum)])), "", "wideonly ov-table")
-    : ovEmpty("buckets", "No buckets yet", `A bucket holds files, such as images, videos and backups. ${ME.s3Port ? "Programs store them with S3's protocol." : "You can store them here now, and programs can once S3 is on."}`, F.writes ? btn("newbucket", "New bucket") : "")}</section>`;
+    : empty("buckets", "No buckets yet", `A bucket holds files, such as images, videos and backups. ${ME.s3Port ? "Programs store them with S3's protocol." : "You can store them here now, and programs can once S3 is on."}`, F.writes ? btn("newbucket", sign("plus") + "New bucket") : "")}</section>`;
 }
 
 // ---- what is busy ----
 const ovSecs = () => `By the time the server spent on them${OV.hot ? ` in the last ${span(OV.secs)}` : ""}`;
 const ovHot = () => !OV.hot ? '<p class="help">Measuring for a few seconds.</p>' : !OV.hot.length ? '<p class="help">No collection was used in the last seconds.</p>'
-  : table(["Collection", "Share of time", ">Average time", ">Reads", ">Writes"], OV.hot.map(h => `<tr data-act="open" data-arg="${esc(h.name)}" tabindex="0"><td class="cut"><span class="named">${sign("collections")}<b class="cut" title="${esc(h.name)}"><span>${esc(refs(h.name)[0])}.</span>${esc(refs(h.name)[1])}</b></span></td><td><div class="share"><span>${num(h.share, 1)}%</span><span class="ov-track">${bar(h.share)}</span></div></td><td class="n">${num(h.each / 1000, h.each < 10000 ? 2 : 0)} ms</td><td class="n">${per(h.r)}/s</td><td class="n">${per(h.w)}/s</td></tr>`), "", "wideonly ov-table ov-hot");
+  : table(["Collection", "Share of time", ">Average time", ">Reads", ">Writes"], OV.hot.map(h => `<tr data-act="open" data-arg="${esc(h.name)}" tabindex="0"><td class="cut"><span class="named">${sign("collections")}<b class="cut" title="${esc(h.name)}"><span>${esc(refs(h.name)[0])}.</span>${esc(refs(h.name)[1])}</b></span></td><td><div class="share"><span>${num(h.share, 1)}%</span><span class="ov-track">${bar(h.share)}</span></div></td><td class="n">${h.each < 10 ? "under 0.01" : num(h.each / 1000, h.each < 10000 ? 2 : 0)} ms</td><td class="n">${per(h.r)}/s</td><td class="n">${per(h.w)}/s</td></tr>`), "", "wideonly ov-table ov-hot");
 /** What has run for longer than a second, only while there is such a thing. */
 const ovRunning = () => D.ops.length ? `<section><div class="head"><h2>Running now</h2><a class="more" href="#connections">Connections</a></div>${opsTable(true)}</section>` : "";
 
@@ -126,20 +135,19 @@ function ovPut(id, html) {
   if (had && !at.isConnected) $(had, e)?.focus({ preventScroll: true });
 }
 const ovFresh = () => D.sizes && !ownDbs().length && O.d && !O.d.buckets.length;
-const OVERVIEW_PAGE = {
+V.overview = {
   load: loadOverview,
   html: () => {
     const now = `<section class="ov-now${ovIlls().length ? " ill" : ""}">${ovStrip()}<div class="ov-chart" id="ovchart">${ovChart()}</div><div class="ov-health" id="health">${ovHealth()}</div></section>`, stored = `<div class="ov-half">${ovDatabases()}${ovBuckets()}</div>`;
     return `<div class="ov-head">${head("Overview", `KalkiDB ${esc(ME.version)}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ranges())}${ovAddresses()}</div>` + (ovFresh() ? stored + now : now + stored)
       + `<div id="ops">${ovRunning()}</div><section><div class="head"><div><h2>Busiest collections</h2><p id="ovsecs">${ovSecs()}</p></div></div><div id="hot">${ovHot()}</div></section>`;
   },
-  wait: () => `${head("Overview", "Loading.")}<div class="ov-wait" aria-hidden="true"><i></i><i></i><i></i><i></i></div>`,
   tick: n => {
     const p = S.paused ? [] : [pollNow()];
     if (n % 2 === 0) p.push(pollOps());
     if (n % 5 === 2) p.push(pollTop());
     if (n % 5 === 4 && ME.auth) p.push(pollWaiting());
-    if (n % 5 === 1 && ME.s3Port && O.d && !S.paused) p.push(may(pollStored()));
+    if ((n % 5 === 1 || O.live.length < 4) && ME.s3Port && O.d && !S.paused) p.push(may(pollStored()));
     if (n % 30 === 9) p.push(may(loadSaved()), loadStoredLine(), loadMembers());
     return [...p, ...pastDue(n)];
   },
@@ -151,7 +159,11 @@ const OVERVIEW_PAGE = {
     drawCharts();
   },
 };
-const OVERVIEW_ACTS = {
+Object.assign(ACT, {
   ovchart: k => { OV.chart = k; $$(".ov-numbers button").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === k)); $("#ovchart").innerHTML = ovChart(); $$("#ovchart .chart").forEach(chart) },
   ovdb: name => { D.view = name; return turnTo("databases") },
-};
+  stop: a => {
+    const o = D.ops.find(o => o.opid == a);
+    if (o) ask("Stop this operation?", `<pre>${esc(opText(o).slice(0, 2000))}</pre><p>${esc(o.appName || "The program")} gets an error for it. Nothing it has already written is undone.</p>`, "Stop operation", async () => { await cmd("admin", { killOp: 1, op: o.opid }); await pollOps(); draw(); say("Operation stopped.") });
+  },
+});
