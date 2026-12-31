@@ -479,7 +479,7 @@ Object.assign(V, {
 });
 Object.assign(FORMS, { signin: f => enter("signin", f), first: f => enter("first", f) });
 Object.assign(ACT, {
-  signout: async () => { await api("signout"); const all = ["theme", "nav"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); location.reload() },
+  signout: async () => { await api("signout"); const all = ["theme", "nav", "explorer.saved.filter", "explorer.saved.pipe"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); location.reload() },
   peek: (_, b) => { const e = $("input", b.parentNode), on = e.type === "password"; e.type = on ? "text" : "password"; b.setAttribute("aria-pressed", on) },
   makepwd: (_, b) => { const form = b.closest("form"), e = $("[name=pwd]", form), p = randomPassword(); e.value = p; e.type = "text"; $("[data-act=peek]", form).setAttribute("aria-pressed", true); showStrength(e); navigator.clipboard?.writeText(p).then(() => say("Copied. Keep it in a safe place."), () => {}); e.focus(); e.select() },
   way: (i, b) => { $$("[role=tab]", b.parentNode).forEach(t => t.setAttribute("aria-selected", t === b)); $$(".a-way", dlg).forEach((w, n) => w.hidden = n !== +i) },

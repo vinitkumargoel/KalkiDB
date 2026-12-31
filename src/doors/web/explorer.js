@@ -45,7 +45,7 @@ const X_SIGNS = {
 for (const [k, v] of Object.entries(X_SIGNS)) SIGNS[k] ??= v;
 
 /** What this section remembers. `cols` and `known` hold, for each collection, the choice of columns and the fields seen so far. */
-const X = { pane: true, size: 50, raw: false, marked: new Set(), at: null, doc: null, cols: {}, known: {}, recent: {}, total: null, ms: 0, cond: null, tags: {}, last: null, shift: false, before: null, wrongIn: "", viewOn: "", field: "", stage: null, undo: null, place: "", drafts: {}, missing: "", going: false };
+const X = { pane: true, size: 50, raw: false, marked: new Set(), at: null, doc: null, cols: {}, known: {}, total: null, ms: 0, cond: null, tags: {}, last: null, shift: false, before: null, wrongIn: "", viewOn: "", field: "", stage: null, undo: null, place: "", drafts: {}, missing: "", going: false };
 try { X.pane = localStorage.getItem("explorer.pane") !== "closed"; X.cols = JSON.parse(localStorage.getItem("explorer.cols")) || {} } catch { }
 
 // ---- values ----
@@ -209,7 +209,7 @@ const addCondition = c => { const all = nowConditions(); if (!all) { X.raw = tru
 /** Finds with another filter or order, from the first page on. */
 function find(filter, sort) {
   Object.assign(S, { filter, sort, from: [] });
-  if (filter || sort) { const all = X.recent[ns()] ||= []; X.recent[ns()] = [{ filter, sort }, ...all.filter(r => r.filter !== filter || r.sort !== sort)].slice(0, 12) }
+  if (filter || sort) noteRecent(filter, sort); // in saved.js
   return refresh(true);
 }
 
@@ -301,7 +301,7 @@ function queryBar() {
   const tools = `<div class="x-tools">${raw ? "" : `<button type="button" class="x-with ${sorts.length ? "set" : ""}" data-act="xsorts" aria-haspopup="menu">${sign("sort")}<span>${sorts.length ? `${esc(plain(sorts[0][0]))}${sorts.length > 1 ? ` and ${sorts.length - 1} more` : ""}` : "Sort"}</span>${sorts.length ? sign(sorts[0][1] > 0 ? "asc" : "desc") : ""}</button>`}
 ${S.shape === "table" ? `<button type="button" class="x-with" data-act="xcolumns" aria-haspopup="dialog">${sign("columns")}<span>Columns</span>${hiddenCount() ? `<span class="x-n">${hiddenCount()} hidden</span>` : ""}</button>` : ""}
 <div class="seg" role="group" aria-label="Show documents as">${[["table", "Table", "grid"], ["json", "JSON", "object"]].map(([k, t, s]) => `<button type="button" class="x-with" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}">${sign(s)}${t}</button>`).join("")}</div>${iconBtn("xreload", "refresh", "Refresh", "", "x-line x-again")}</div>`;
-  const ends = `${X.recent[ns()]?.length ? iconBtn("xrecent", "past", "Recent filters") : ""}<button type="button" class="x-icon ${raw ? "on" : ""}" data-act="xraw" aria-pressed="${raw}" aria-label="Write the filter as text" data-tip="Write the filter as text">${sign("code")}</button>`;
+  const ends = `${recentOf().length ? iconBtn("xrecent", "past", "Recent filters") : ""}${savedButton("filter")}<button type="button" class="x-icon ${raw ? "on" : ""}" data-act="xraw" aria-pressed="${raw}" aria-label="Write the filter as text" data-tip="Write the filter as text">${sign("code")}</button>`;
   if (raw) return `<form class="x-query raw ${X.wrongIn ? "bad1" : ""}" data-form="find"><div class="x-line1"><span class="x-word">Filter</span>${editor("filter", S.filter, { hint: '{ status: "paid", total: { $gt: 100 } }', label: "Filter" })}</div><div class="x-line1 x-order"><span class="x-word">Sort</span>${editor("sort", S.sort, { hint: "{ at: -1 }", label: "Sort" })}</div><div class="x-ends"><button class="main small">Find</button>${S.filter || S.sort ? btn("clear", "Clear", "small") : ""}${ends}</div></form>${tools}${wrong}`;
   return `<div class="x-query"><div class="x-chips">${all.map((c, i) => `<span class="x-chip"><button type="button" data-act="xchip" data-arg="${i}" aria-haspopup="dialog"><b>${esc(plain(c.field))}</b> ${opWord(c.op, c.value instanceof Date ? "date" : "")} <span class="v">${esc(plain(chipValue(c)))}</span></button><button type="button" data-act="xunchip" data-arg="${i}" aria-label="Remove this condition">${sign("close")}</button></span>`).join("")}<button type="button" class="x-add" data-act="xaddfilter" aria-haspopup="dialog">${sign(all.length ? "plus" : "filter")}${all.length ? "Add" : "Filter documents"}</button></div><div class="x-ends">${all.length ? btn("xclear", "Clear", "link small") : ""}${ends}</div></div>${tools}${wrong}`;
 }
@@ -535,7 +535,7 @@ async function exportDocs(how) {
 /** The stages in the text, each with where it ends, or null if it can't be read. */
 const stagesNow = () => { try { const p = parse(S.pipe); return Array.isArray(p) && p.every(s => s instanceof Map && s.size) ? p : null } catch { return null } };
 const stageStrip = () => { const all = stagesNow(); return !all ? '<span class="help">Not a list of stages yet</span>' : `<button type="button" class="x-step" data-act="xstage" data-arg="0" aria-pressed="${X.stage === 0}">${esc(S.coll)}</button>${all.map((s, i) => `${sign("next")}<button type="button" class="x-step" data-act="xstage" data-arg="${i + 1}" aria-pressed="${(X.stage ?? all.length) === i + 1}" ${D.piped?.err?.includes(`${[...s.keys()][0]}'`) || D.piped?.err?.includes(`${[...s.keys()][0]} `) ? 'aria-invalid="true"' : ""} title="Show the documents after this stage">${esc([...s.keys()][0])}</button>`).join("")}` };
-const pipelineTab = () => `<div class="x-pipe"><form data-form="pipe"><div class="x-bar"><button type="button" class="small x-with" data-act="xaddstage" aria-haspopup="menu">${sign("plus")}Add stage</button><button type="button" class="small" data-act="xformat">Format</button><span class="x-gap"></span><kbd>${/Mac|iP/.test(navigator.platform) ? "Cmd" : "Ctrl"} Enter</kbd><button class="main small x-with">${sign("run")}Run</button></div>${editor("pipe", S.pipe, { lines: true, label: "Stages" })}</form><div class="x-out"><div class="x-bar"><div class="x-steps" id="xsteps">${stageStrip()}</div><div class="seg" role="group" aria-label="Show results as">${[["table", "Table"], ["json", "JSON"]].map(([k, t]) => `<button type="button" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}">${t}</button>`).join("")}</div></div><div id="piped">${piped()}</div></div></div>`;
+const pipelineTab = () => `<div class="x-pipe"><form data-form="pipe"><div class="x-bar"><button type="button" class="small x-with" data-act="xaddstage" aria-haspopup="menu">${sign("plus")}Add stage</button><button type="button" class="small" data-act="xformat">Format</button>${savedButton("pipe")}<span class="x-gap"></span><kbd>${/Mac|iP/.test(navigator.platform) ? "Cmd" : "Ctrl"} Enter</kbd><button class="main small x-with">${sign("run")}Run</button></div>${editor("pipe", S.pipe, { lines: true, label: "Stages" })}</form><div class="x-out"><div class="x-bar"><div class="x-steps" id="xsteps">${stageStrip()}</div><div class="seg" role="group" aria-label="Show results as">${[["table", "Table"], ["json", "JSON"]].map(([k, t]) => `<button type="button" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}">${t}</button>`).join("")}</div></div><div id="piped">${piped()}</div></div></div>`;
 function piped() {
   const p = D.piped;
   return !p ? `<div class="x-empty">${sign("run")}<h2>Run the pipeline to see what comes out</h2><p class="help">The first 20 documents are shown. It stops after ${READ_TIME / 1000} seconds. Select a stage above to see what it hands on.</p></div>` : p.err ? `<div class="x-pad">${alert(esc(p.err))}</div>` : !p.docs.length ? `<div class="x-empty">${sign("search")}<h2>No results</h2><p class="help">${p.after ? `Nothing comes out of ${esc(p.after)}.` : "The pipeline gives no documents."}</p></div>`
@@ -723,8 +723,15 @@ Object.assign(ACT, {
     X.raw = false;
     return filter === S.filter && sort === S.sort ? redraw() : find(filter, sort);
   },
-  xrecent: (_, b) => float(b, `<p class="x-label">Recent filters</p>${X.recent[ns()].map((r, i) => `<button type="button" role="menuitem" data-act="xagain" data-arg="${i}"><span class="mono cut">${paint(plain([r.filter, r.sort && `sort ${r.sort}`].filter(Boolean).join(" ").slice(0, 200)))}</span></button>`).join("")}`, "x-menu wide"),
-  xagain: i => { const r = X.recent[ns()][i]; return find(r.filter, r.sort) },
+  xrecent: (_, b) => float(b, `<p class="x-label">Recent filters</p>${recentOf().map((r, i) => `<button type="button" role="menuitem" data-act="xagain" data-arg="${i}"><span class="mono cut">${paint(plain([r.filter, r.sort && `sort ${r.sort}`].filter(Boolean).join(" ").slice(0, 200)))}</span></button>`).join("")}`, "x-menu wide"),
+  xagain: i => { const r = recentOf()[i]; return find(r.filter, r.sort) },
+  // for saved.js: a saved filter is applied at once; a saved pipeline waits for Run, as it may write
+  xquery: (filter, sort) => find(filter, sort),
+  xpipeline: text => {
+    const was = S.pipe, put1 = t => { S.pipe = t; X.stage = null; D.piped = null; if (S.tab === "pipeline") { draw(); showStage() } };
+    put1(text);
+    if (was !== text) sayUndo("Pipeline replaced.", () => put1(was));
+  },
   xaddfilter: (_, b) => float(b, fieldPicker("xpick"), "x-form"),
   xpick: a => { const k = knownFields().get(a)?.kind; X.cond = { field: a, op: k === "date" ? "gte" : k === "object" || k === "array" ? "yes" : "eq" }; conditionForm(popFrom) },
   xchip: (i, b) => { X.cond = { ...nowConditions()[i], at: +i }; conditionForm(b) },

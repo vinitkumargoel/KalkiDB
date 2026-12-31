@@ -669,6 +669,67 @@ const tests = {
     await ended(p);
   },
 
+  async "saved filters and pipelines are still there after a reload"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 9 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}" }`)}] }`, "shop");
+    await p.run(`{ insert: "people", documents: [{ _id: 1 }] }`, "shop");
+    await p.screen("collections/shop/orders");
+    await p.waitForSelector("tr[data-row]");
+    const saved = "[data-act=xsaved][data-arg=filter]", named = async (name, button = "Save") => { await p.fill("dialog [name=name]", name); await p.click(`dialog .end button:text-is('${button}')`); await p.toast(`Saved ${name}.`) };
+    // with no filter there is nothing to save yet
+    await p.click(saved);
+    same(await p.locator("#pop [data-act=xsavednew]").count(), 0);
+    await p.keyboard.press("Escape");
+    // the filter as typed, also before Find
+    await p.click("[data-act=xraw]");
+    await p.fill("#xbar [name=filter]", '{ status: "paid" }');
+    await p.fill("#xbar [name=sort]", "{ _id: -1 }");
+    await p.click(saved);
+    await p.click("#pop [data-act=xsavednew]");
+    await named("Paid <b>orders</b>");
+    await p.reload();
+    await p.waitForSelector("tr[data-row]");
+    same(await p.evaluate(() => S.filter), "");
+    await p.click(saved);
+    await p.shot("saved-filters");
+    await p.click("#pop .sv-use");
+    await p.waitForSelector("#xfoot :text('of 3')");
+    same(await p.evaluate(() => [S.filter, S.sort]), ['{ status: "paid" }', "{ _id: -1 }"]);
+    // what was found lately is kept too
+    await p.reload();
+    await p.waitForSelector("[data-act=xrecent]");
+    // another collection has its own
+    await p.screen("collections/shop/people");
+    await p.waitForSelector("tr[data-row]");
+    await p.click(saved);
+    same(await p.locator("#pop .sv-use").count(), 0);
+    await p.keyboard.press("Escape");
+    // a pipeline: loading it doesn't run it, and there is a way back
+    await p.screen("collections/shop/orders/pipeline");
+    await p.fill("[name=pipe]", '[\n  { $group: { _id: "$status" } }\n]');
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.click("#pop [data-act=xsavednew]");
+    await named("By status");
+    await p.reload();
+    await p.waitForSelector("[name=pipe]");
+    const before = await p.inputValue("[name=pipe]");
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.shot("saved-pipelines");
+    await p.click("#pop .sv-use");
+    same(await p.inputValue("[name=pipe]"), '[\n  { $group: { _id: "$status" } }\n]');
+    same(await p.evaluate(() => D.piped), null);
+    await p.click("#toast [data-act=xundo]");
+    same(await p.inputValue("[name=pipe]"), before);
+    // deleted only after asking
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    await p.click("#pop [data-act=xsaveddrop]");
+    await p.click("dialog .end button:text-is('Delete')");
+    await p.click("[data-arg=pipe][data-act=xsaved]");
+    same(await p.locator("#pop .sv-use").count(), 0);
+    await ended(p);
+  },
+
   async "documents are found, changed, chosen and deleted in the grid"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
