@@ -42,6 +42,7 @@ const FILES: &[File] = &[
     ("/connect.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/connect.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),
+    ("/down.svg", "image/svg+xml", include_bytes!("../web/packed/down.svg.z")),
     ("/icon.svg", "image/svg+xml", include_bytes!("../web/packed/icon.svg.z")),
     // fonts of this kind are packed already
     ("/geist.woff2", "font/woff2", include_bytes!("../web/geist.woff2")),

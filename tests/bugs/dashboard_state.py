@@ -1,17 +1,19 @@
 """In the dashboard nothing of one collection is shown for another, and a history answer is filed under the range it was asked for.
 
-Runs parts of src/doors/web/app.js with node and stands in for the page. The argument (the server program) is not used."""
-import os, shutil, subprocess, sys
+Runs parts of the scripts in src/doors/web with node, whichever file they are in, and stands in for the page. The argument (the server program) is not used."""
+import glob, os, shutil, subprocess, sys
 
 if not shutil.which("node"):
     sys.exit(3)
-app = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/doors/web/app.js")
+scripts = sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../src/doors/web/*.js")))
 JS = r"""
-const src = require("fs").readFileSync(process.argv[1], "utf8").split("\n");
+const src = process.argv.slice(1).map(f => require("fs").readFileSync(f, "utf8")).join("\n").split("\n");
 const from = start => src.findIndex(l => l.startsWith(start));
 /** The lines of a function or an entry of ACT, up to the line that begins as `end`. */
 const part = (start, end) => src.slice(from(start), src.findIndex((l, i) => i > from(start) && l.startsWith(end)) + 1).join("\n");
-const acts = src.slice(from("  newcoll:"), from("  newindex:")).join("\n");
+/** An entry of ACT: up to the next one, or to the end of the object. */
+const entry = name => { const at = from(`  ${name}:`); return src.slice(at, src.findIndex((l, i) => i > at && /^(  [\w"/]|\})/.test(l))).join("\n") };
+const acts = entry("newcoll") + "\n" + entry("dropcoll");
 const select = from("const select = ") < 0 ? "" : part("const select = ", "};");
 const pollPast = part("async function pollPast", "}");
 const run = new Function("S", "D", `
@@ -39,4 +41,4 @@ const fresh = () => [{ db: "d", coll: "old", tab: "pipeline", filter: "{a:1}", s
   process.exit(bad.length ? 1 : 0);
 })().catch(e => { console.log(e); process.exit(2) });
 """
-sys.exit(subprocess.run(["node", "-e", JS, app]).returncode)
+sys.exit(subprocess.run(["node", "-e", JS, *scripts]).returncode)
