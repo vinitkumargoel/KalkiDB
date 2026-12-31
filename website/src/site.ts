@@ -7,5 +7,10 @@ export const image = "ghcr.io/vinitkumargoel/kalkidb";
 
 export const nav = [
   { href: "/guide", label: "Guide" },
+  { href: "/guide/files", label: "File storage" },
+  { href: "/#compatible", label: "Compatibility" },
   { href: "/numbers", label: "Numbers" },
 ];
+
+// The one button of the header: the way into the guide for someone who has just arrived.
+export const start = { href: "/guide/first-steps", label: "First steps" };
