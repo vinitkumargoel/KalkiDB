@@ -7,6 +7,7 @@
 /** A button with only a sign, with more attributes. */
 const signBtnWith = (more, ...of) => signBtn(...of).replace("<button", `<button ${more}`);
 Object.assign(SIGNS, {
+  info: '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8v.01"/>',
   film: '<rect x="3" y="5" width="13" height="14" rx="2"/><path d="M16 10l5-3v10l-5-3z"/>',
   sound: '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>',
   text: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5M9 13h6M9 17h4"/>',
@@ -111,7 +112,7 @@ ${chip("Stored", `<div class="quick">${quick("Today", { since: ago(0), until: ""
 const sorter = (by, t) => btn("sortfiles", `${t}${F.sort === by ? F.down ? " ↓" : " ↑" : ""}`, "link", by);
 const sorted = by => F.sort === by ? `aria-sort="${F.down ? "descending" : "ascending"}"` : "";
 // (one entry of the list is in the order of the key Tab, and the arrow keys lead to the others: X chooses, Shift F10 opens the menu)
-const pickBox = (key, name) => `<label class="hit"><input type="checkbox" tabindex="-1" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></label>`;
+const pickBox = (key, name) => `<label class="pickbox"><input type="checkbox" tabindex="-1" data-act="pickfile" data-arg="${esc(key)}" aria-label="Select ${esc(plain(name))}" ${F.picked.has(key) ? "checked" : ""}></label>`;
 const moreBtn = (key, name) => signBtnWith(`tabindex="-1" aria-haspopup="menu"`, "filemenu", "more", "More", key, "ghost").replace('aria-label="More"', `aria-label="More for ${esc(plain(name))}"`);
 /** All that is shown, folders first: [key, name, file, or null for a folder]. */
 const entries = () => { const base = listBase(); return [...F.list.folders.map(f => [f, f.slice(base.length), null]), ...listed().map(f => [f.key, f.key.slice(base.length) || "(the folder itself)", f])] };
@@ -130,7 +131,7 @@ function fileList() {
   const foot = n && !F.gone || pages ? `<div class="fbfoot"><span class="help keyhints">${n ? "<kbd>Space</kbd> preview <kbd>X</kbd> select <kbd>F2</kbd> rename <kbd>/</kbd> find" : ""}</span>${pages}</div>` : "";
   return notes + (!n || F.gone ? "" : orderBar(all)) + (!n ? noFiles() : FB.view === "tiles" && !F.gone ? fileTiles(all) : fileTable(all)) + foot;
 }
-const pickAll = all => `<label class="hit"><input type="checkbox" data-act="pickall" aria-label="Select all" ${all.every(([k]) => F.picked.has(k)) ? "checked" : ""}></label>`;
+const pickAll = all => `<label class="pickbox"><input type="checkbox" data-act="pickall" aria-label="Select all" ${all.every(([k]) => F.picked.has(k)) ? "checked" : ""}></label>`;
 /** The order, and choosing all, where no head of a table has them: above tiles, and on a phone. */
 const orderBar = all => `<div class="fborder ${FB.view === "tiles" ? "" : "narrow"}">${pickAll(all)}<span class="help">Sorted by</span>${[["name", "Name"], ["size", "Size"], ["time", "Stored"]].map(([k, t]) => sorter(k, t).replace("<button", `<button aria-pressed="${F.sort === k}"`)).join("")}</div>`;
 function fileTable(all) {
@@ -228,13 +229,15 @@ addEventListener("hashchange", e => {
 // ---- menus ----
 /** A menu at a button, or at the pointer. Each entry: [sign, words, action, argument, { danger, keys }], or null for a line between. */
 const fileMenu = (all, at) => openMenu(at, all.map(e => e ? { sign: e[0], text: e[1], act: e[2], arg: e[3], ...e[4] } : "-"), { right: at instanceof Element });
+// what is chosen in a menu leaves the keyboard at the entry of the list, or at the button, that it was opened from
+document.addEventListener("click", e => { if (e.target.closest?.("#pop.menu [role^=menuitem]") && popFrom && ($("#fb")?.contains(popFrom) || side.contains(popFrom))) (popFrom.closest("[data-key]") || popFrom).focus({ preventScroll: true }) }, true);
 function entryMenu(key, at) {
   if (F.gone) return fileMenu([["eye", "See versions", "gonefile", key], ...F.writes ? [["restore", "Bring back", "undelete", key]] : []], at);
   const many = F.picked.size > 1 && F.picked.has(key), f = fileOf(key), dir = key.endsWith("/") && !f;
   if (many) return fileMenu([["download", "Download as zip", "zipfiles"], ...F.writes ? [["move", "Move", "movefiles"], ["copy", "Copy", "copyfiles"], null, ["trash", `Delete ${num(F.picked.size)} entries`, "delfiles", "", { danger: true }]] : []], at);
   const uri = ["link", "Copy S3 address", "copy", `s3://${F.bucket}/${key}`];
   fileMenu(dir ? [["files", "Open", "folder", key, { keys: "Enter" }], ["download", "Download as zip", "zipfolder", key], null, uri, ...F.writes ? [null, ["edit", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefolder", key], ["copy", "Copy", "copyfolder", key], null, ["trash", "Delete", "delfolder", key, { danger: true }]] : []]
-    : [["eye", "Preview", "bigfile", key, { keys: "Space" }], ["settings", "Details", "file", key, { keys: "Enter" }], ["download", "Download", "getfile", key], null, ...ME.s3Port ? [["out", "Share with a link", "filelink", key]] : [], uri, ...F.writes ? [null, ["edit", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editkey", key], null, ["trash", "Delete", "delfile", key, { danger: true, keys: "Del" }]] : []], at);
+    : [["eye", "Preview", "bigfile", key, { keys: "Space" }], ["info", "Details", "file", key, { keys: "Enter" }], ["download", "Download", "getfile", key], null, ...ME.s3Port ? [["out", "Share with a link", "filelink", key]] : [], uri, ...F.writes ? [null, ["edit", "Rename", "renameone", key, { keys: "F2" }], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editkey", key], null, ["trash", "Delete", "delfile", key, { danger: true, keys: "Del" }]] : []], at);
 }
 document.addEventListener("contextmenu", e => { const r = e.target.closest("#fblist [data-key]"); if (r && !(e.shiftKey && e.button === 2)) { e.preventDefault(); r.focus({ preventScroll: true }); entryMenu(r.dataset.key, e.button === 2 ? { x: e.clientX, y: e.clientY } : $("[data-act=filemenu]", r) || r) } });
 
@@ -251,7 +254,7 @@ document.addEventListener("click", e => {
   goTo(row);
   const key = row.dataset.key;
   if (e.target.matches("[data-act=pickfile]")) { e.stopImmediatePropagation(); return pick(key, e.target.checked, e.shiftKey) }
-  if (e.target.closest(".hit")) return e.stopImmediatePropagation(); // (its box gets a click of its own)
+  if (e.target.closest(".pickbox")) return e.stopImmediatePropagation(); // (its box gets a click of its own)
   if (!e.target.closest("button") && (e.ctrlKey || e.metaKey || e.shiftKey)) { stopHere(e); getSelection()?.removeAllRanges(); pick(key, e.shiftKey || !F.picked.has(key), e.shiftKey) }
 }, true);
 document.addEventListener("dblclick", e => { const r = e.target.closest?.("#fblist [data-act=file]"); if (r && !e.target.closest("button,input")) act("bigfile", r.dataset.key, r) });

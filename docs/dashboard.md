@@ -70,12 +70,17 @@ The pages work with or without `--s3`. Only links need that option, and programs
   not work" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
-- **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. In the order of
+- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list, or press
+  `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
+  The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
+- **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include
+  subfolders" lists all files below a folder; without it, a folder with many pages is sorted by size or time one page at a time. In the order of
   names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
   looked at for every page, and after 10 seconds it says so and ends.
-- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket. Files that are there already stay, unless you say
+- **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there already stay, unless you say
   otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
   type, the headers, your own words and tags.
+- **New folder** stores an empty file whose name ends with a slash, as the console of S3 does. The page doesn't list it, but programs see it.
 - **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
   while you look at other pages, but ends when the tab is closed. Files over 32 MB are sent in parts: when the line breaks, the page tries again,
   and later choosing the same file again goes on where it stopped. So a file can be much larger than 5 GB.
@@ -83,7 +88,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
   deleted. "Deleted files" shows what was deleted and brings it back.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
-  PDFs open in a tab of their own. Of text, the first 256 KB are shown, as they are: web pages and SVG are only text here too.
+  PDFs open in a tab of their own. Of text, the first 256 KB are shown: JSON in
+  colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that

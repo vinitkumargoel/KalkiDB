@@ -88,7 +88,11 @@ async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent(
 const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
 const names = p => p.locator("#fblist tbody td.cut").allTextContents();
 /** Something in the menu of the panel of a file. */
-const more = async (p, t) => { await p.click("#side [data-act=sidemenu]"); await p.click(`#pop button:has-text('${t}')`) };
+const more = async (p, t) => {
+  // (a menu closes when what is behind it scrolls, so the panel is scrolled first)
+  await p.locator("#side [data-act=sidemenu]").evaluate(e => new Promise(r => { e.scrollIntoView({ block: "center" }); requestAnimationFrame(() => requestAnimationFrame(r)) }));
+  await p.click("#side [data-act=sidemenu]"); await p.click(`#pop button:has-text('${t}')`);
+};
 /** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
  *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
 const pretend = (p, change) => p.evaluate(change => {
@@ -857,18 +861,25 @@ const tests = {
     await p.goto(server.base + "/#files/gone/a/"); await p.reload();
     await p.waitForSelector("text=There is no such bucket");
     same([new URL(p.url()).hash, await p.locator("[data-act=upload]").count()], ["#files/gone/a/", 0]);
-    await p.goto(server.base + "/#files/box/");
-    await p.waitForSelector("tr:has-text('film.webm')");
+    await p.goto(server.base + "/#files/box/n/");
+    await p.waitForSelector("tr:has-text('000.dat')");
     // the keyboard stays in the list while a file is open, or on the arrow that leads to the next, and comes back to its row
     const held = () => p.evaluate(() => document.activeElement.dataset.key || document.activeElement.getAttribute("aria-label"));
-    await p.focus("tr[data-key='film.webm']"); await p.keyboard.press("Enter");
-    await p.waitForSelector("#side h2:text('film.webm')");
-    same(await held(), "film.webm");
+    await p.focus("tr[data-key='n/000.dat']"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#side h2:text('000.dat')");
+    same(await held(), "n/000.dat");
     await p.click("#side [aria-label='The next file']");
-    await p.waitForSelector("#side h2:text('odd.jpg')");
+    await p.waitForSelector("#side h2:text('001.dat')");
     await p.waitForFunction(() => document.activeElement.getAttribute("aria-label") === "The next file");
     await p.keyboard.press("Escape");
-    await p.waitForFunction(() => document.activeElement.dataset.key === "odd.jpg");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    // so it does after a menu whose dialog is cancelled
+    await p.click("tr[data-key='n/001.dat'] [data-act=filemenu]");
+    await p.click("#pop button:has-text('Rename')");
+    await p.click("dialog .end [data-act=cancel]");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    await p.goto(server.base + "/#files/box/");
+    await p.waitForSelector("tr:has-text('film.webm')");
     await p.click("[data-act=deep]");
     await p.click("th button:text('Size')");
     await p.waitForSelector("text=on page 1");
