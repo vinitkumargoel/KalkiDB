@@ -2,8 +2,6 @@
 title: Images inside documents
 seo: "Store images in the database or GridFS | KalkiDB"
 description: "When to keep images in a document or in GridFS instead of S3 file storage, with Python examples and a layout that keeps lists fast."
-group: Files
-order: 32
 ---
 
 You don't need [file storage](files.md) for a few small images: they can go into the database itself, with any MongoDB driver. This is how the choices compare:

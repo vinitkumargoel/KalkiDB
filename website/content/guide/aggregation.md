@@ -2,8 +2,6 @@
 title: Aggregation
 description: "MongoDB-style aggregation pipelines with examples: $match, $group, $lookup joins, window functions, $facet and $merge, in 43 stages."
 seo: "MongoDB aggregation pipeline guide | KalkiDB"
-group: Work with data
-order: 11
 ---
 
 Aggregation answers questions about many documents at once: totals, averages, joins, ranks. You write a pipeline, a list of stages. Documents go into the first stage, and each stage hands its result to the next. Put `$match`, which filters, first, so that the rest has less to do.

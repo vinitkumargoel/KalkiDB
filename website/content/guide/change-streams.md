@@ -2,8 +2,6 @@
 title: Change streams
 description: "Watch inserts, updates and deletes as they happen with change streams, from the terminal, Node.js or Python, and resume after a restart."
 seo: "Change streams: watch data changes | KalkiDB"
-group: Work with data
-order: 16
 ---
 
 A change stream tells a program what changed, in order. Use it to refresh a cache, feed a search engine, or show changes live. It needs a replica set, as [transactions](transactions.md#turn-them-on) do; one member is enough, so [turn that on](transactions.md#turn-them-on) first.

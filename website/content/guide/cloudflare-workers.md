@@ -2,8 +2,6 @@
 title: Cloudflare Workers
 seo: "MongoDB-compatible database for Cloudflare Workers | KalkiDB"
 description: "Read and write a MongoDB-compatible database from a Cloudflare Worker over HTTPS, with a key that opens only the collections you choose."
-group: Tools
-order: 27
 ---
 
 A Cloudflare Worker can query KalkiDB with the methods of MongoDB's driver. The package `@kalkidb/http` sends each query as an HTTPS request, so there is no connection to open, keep or close.

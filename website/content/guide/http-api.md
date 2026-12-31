@@ -2,8 +2,6 @@
 title: HTTP API
 seo: "HTTP API for a MongoDB-compatible database | KalkiDB"
 description: "Send MongoDB's queries as HTTPS requests from Cloudflare Workers, Vercel, AWS Amplify or any language. The HTTP API is part of the database."
-group: Tools
-order: 26
 ---
 
 KalkiDB, a MongoDB-compatible database, answers HTTP requests itself: a program sends one of MongoDB's commands as JSON and gets the reply as JSON. It is for serverless functions, which often can't keep a database connection open, and for anything else that sends web requests. Each program has a key, and each key opens only the collections that you choose.

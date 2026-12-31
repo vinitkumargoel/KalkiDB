@@ -2,8 +2,6 @@
 title: Move from MongoDB
 description: "Migrate from MongoDB to KalkiDB with mongodump and mongorestore: copy the data, compare both, test your application, and go back if needed."
 seo: "Migrate from MongoDB with mongodump | KalkiDB"
-group: Start here
-order: 5
 ---
 
 Try KalkiDB beside MongoDB first, on a copy of your data. Nothing in steps 1 to 5 changes your MongoDB server. You need [KalkiDB](install.md), and `mongodump` and `mongorestore` from MongoDB's Database Tools.

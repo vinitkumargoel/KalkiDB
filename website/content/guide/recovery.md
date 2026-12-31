@@ -2,8 +2,6 @@
 title: When something breaks
 description: "Server down? What to do first after a crash, damaged files, a full disk, lost replica set members or a forgotten password."
 seo: "Recover a broken database server | KalkiDB"
-group: Run it
-order: 42
 ---
 
 Don't delete or move the data directory, and don't delete anything in the backup. To see why a server stopped or won't start, collect its log (this works while it is down):

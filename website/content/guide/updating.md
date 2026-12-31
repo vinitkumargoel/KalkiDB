@@ -2,8 +2,6 @@
 title: Update KalkiDB
 description: "Update KalkiDB to a new version: back up first, change the program, update replica sets one member at a time, or go back."
 seo: "Update or downgrade the server | KalkiDB"
-group: Run it
-order: 47
 ---
 
 1. Read what is new in the version.

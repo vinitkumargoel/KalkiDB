@@ -2,8 +2,6 @@
 title: Performance
 description: "Find slow queries and add the right index, speed up reports, plan memory and save disk space for documents and files."
 seo: "Fix slow queries and plan memory | KalkiDB"
-group: Run it
-order: 45
 ---
 
 ## What to expect

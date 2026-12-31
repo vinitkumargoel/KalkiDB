@@ -2,8 +2,6 @@
 title: Backups
 description: "Back up KalkiDB, its documents and S3 files, to a disk or to S3 within seconds, restore to any moment and undo a mistake."
 seo: "Back up and restore, point in time | KalkiDB"
-group: Run it
-order: 41
 ---
 
 | | `--backupTo` | `createBackup` | `mongodump` |

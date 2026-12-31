@@ -2,8 +2,6 @@
 title: Replica sets
 description: "Set up a replica set of three servers, so documents and S3 files are on several machines and another takes over in a failure."
 seo: "Set up a replica set with failover | KalkiDB"
-group: Run it
-order: 43
 ---
 
 A replica set is several servers, called members, that hold the same data: documents and stored files. One member is the primary and takes the writes. The others (secondaries) copy it, and elect a new primary when it is gone. A set goes on as long as more than half of its members do, so take three on three machines. Two are no safer than one for writes.

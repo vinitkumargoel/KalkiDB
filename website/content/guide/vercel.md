@@ -2,8 +2,6 @@
 title: Vercel and Next.js
 seo: "MongoDB-compatible database for Vercel and Next.js | KalkiDB"
 description: "Read and write a MongoDB-compatible database from Next.js on Vercel over HTTPS: route handlers, server components and environment variables."
-group: Tools
-order: 28
 ---
 
 A Next.js app on Vercel can query KalkiDB with the methods of MongoDB's driver. The package `@kalkidb/http` sends each query as an HTTPS request, so functions that start and stop leave no database connections behind.

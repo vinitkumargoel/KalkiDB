@@ -2,8 +2,6 @@
 title: Embedded, without a server
 seo: "Embedded MongoDB-compatible database library | KalkiDB"
 description: "An embedded document database for Python, Node.js, Rust and C: MongoDB-compatible queries on a local directory, with no server to run."
-group: Tools
-order: 24
 ---
 
 KalkiDB is also a library. Your program opens a directory, and there is no server to run. It has the same engine, the same data files and the same commands.

@@ -39,6 +39,9 @@ const links = {
 };
 
 const LANGUAGES = { bash: "Terminal", js: "JavaScript", python: "Python", ts: "TypeScript", toml: "TOML", ini: "Settings", jsonc: "JSON", go: "Go", java: "Java", csharp: "C#", rust: "Rust", c: "C", json: "JSON", yaml: "YAML", html: "HTML", nginx: "nginx", markdown: "Markdown" };
+const SIGN = /(?<=[a-zA-Z0-9)][_./|-])(?=[a-zA-Z0-9])/;
+/** Long names also between their words, as in tlsAllow|Connections|Without|Certificates. */
+const NAME = /(?<=[a-zA-Z0-9)][_./|-])(?=[a-zA-Z0-9])|(?<=[a-z0-9])(?=[A-Z][a-z])/;
 /** How many tables each page has had so far, so that no two of them have the same name. */
 const tables = new Map();
 /** Code says what it is and can be copied. What stands in the shell has the title "shell": tools/check_guide.py runs it. */
@@ -81,6 +84,20 @@ const frames = {
       },
     },
   ],
+};
+/** In the first column of a table, a name may go on below after _ . / | or -, and a long one between its words, but not in the middle of a word. */
+const names = {
+  name: "guide-names",
+  element: {
+    filter: ["code"],
+    visit(node, ctx) {
+      const cell = ctx.parent(node);
+      if (cell?.tagName !== "td" || ctx.parent(cell).children.find((c) => c.type === "element" && c.tagName === "td") !== cell) return;
+      const name = ctx.textContent(node);
+      const parts = name.split(name.length > 18 ? NAME : SIGN);
+      if (parts.length > 1) ctx.replaceNode(node, element("code", node.properties, parts.flatMap((part, i) => (i ? [element("wbr", {}, []), text(part)] : [text(part)]))));
+    },
+  },
 };
 /** Room beside a heading for the link to it. The page's script gives it its address, which is known only later. */
 const headings = {
@@ -125,4 +142,4 @@ export const titles = {
     for (const [, name, value] of (this.options.meta?.__raw ?? "").matchAll(/\b(title|tab)="([^"]+)"/g)) node.properties[`data-${name}`] = value;
   },
 };
-export const plugins = [callouts, links, frames, tabs, headings];
+export const plugins = [callouts, links, frames, names, tabs, headings];

@@ -2,8 +2,6 @@
 title: Server options
 description: "Every command line option and environment variable of the KalkiDB server, with defaults: network, memory, S3, backups, TLS."
 seo: "Server options and environment variables | KalkiDB"
-group: Reference
-order: 50
 ---
 
 These are the options of the server itself. Options go behind the program's name, as `--port 27018` or `--port=27018`. An option that comes twice, has an empty value or can't do anything is refused. `kalkidb --help` prints this list for your version.

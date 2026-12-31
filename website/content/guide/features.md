@@ -2,8 +2,6 @@
 title: Every feature
 description: "Every command, operator, aggregation stage and index type of this MongoDB-compatible database, and its S3 file features."
 seo: "All commands, operators and S3 features | KalkiDB"
-group: Reference
-order: 51
 ---
 
 KalkiDB is one server, written in Rust, with a MongoDB-compatible database and S3-compatible file storage. This lists what it can do, by name. Features that MongoDB has work as its [documentation](https://www.mongodb.com/docs/manual/) says, apart from [a few differences](limits.md#small-differences).
