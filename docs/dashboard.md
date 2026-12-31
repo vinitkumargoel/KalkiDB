@@ -5,7 +5,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
-| Overview | operations, response times, network, memory and connections, live or for up to a day; the busiest collections; a warning when a query needs an index or the backup falls behind |
+| Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to a day (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
 | Metrics | the same and more, each with its present, mean and highest value: operations by kind, documents returned, looked at and written, commands that failed, the processor, the disk. "Download CSV" gives the numbers of the time that is shown |
 | Databases | how large each database and collection is |
 | Collections | documents as a table or as JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; pipelines, with the documents after each stage; which fields 500 documents taken at random have, and how their values are spread; indexes; sizes. Each collection and tab has its own address. Deleting a collection needs its name typed |
