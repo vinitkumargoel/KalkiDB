@@ -118,6 +118,7 @@ const bkForm = () => `<label class="bk-new">Name<input name="bucket" autocomplet
 <fieldset><legend>Access</legend><div class="choices">${choice("access", "private", `${sign("lock")}Private`, "Only keys and signed links can read files.", true)}${choice("access", "public", `${sign("globe")}Public`, F.opens ? "Anyone with the address of a file can read it." : "Takes a user who also manages the database kalkidb_files.").replace("<input ", F.opens ? "<input " : "<input disabled ")}</div>
 <div class="bk-sure" hidden>${alert(`<label class="check"><input type="checkbox" name="sure" value="1" aria-describedby="bksure"><span>I understand that anyone can read every file in this bucket, without a key or a sign-in.</span></label><p class="bk-err" id="bksure" role="alert" hidden>Confirm this, or choose Private.</p>`, "warn")}</div></fieldset>
 <div class="settings-list bk-opts"><div class="setting">${toggle("versions", false, "Versioning", "Files that are replaced or deleted can be brought back. Takes more space.")}</div>
+${F.opens ? `<div class="setting">${toggle("locks", false, "Object lock", "Files can be locked, so that nobody deletes them before a date. Turns on versioning, and can't be turned off again.")}</div>` : ""}
 ${setting("Storage limit", "Uploads that would go over it are refused.", `<span class="bk-most"><input name="bytes" inputmode="decimal" placeholder="No limit" aria-label="At most" autocomplete="off"><select name="unit" aria-label="Unit">${BS_UNITS.map(([u]) => `<option ${u === "GB" ? "selected" : ""}>${u}</option>`).join("")}</select></span>`)}</div>`;
 document.addEventListener("input", e => {
   const form = e.target.closest?.("dialog form");
@@ -134,12 +135,12 @@ async function bkMake(f) {
   const bucket = f.get("bucket").trim(), wrong = bkWrong(bucket), open = f.get("access") === "public", bytes = bsBytes(f);
   if (wrong) throw Error(wrong);
   if (open && !f.get("sure")) { const box = $("[name=sure]", dlg); $("#bksure").hidden = false; box.setAttribute("aria-invalid", "true"); box.focus(); throw Error("") }
-  await askFiles("make", { bucket });
+  await askFiles("make", { bucket, ...f.get("locks") && { locks: true } });
   // it is there from here on: if one of the rest fails, the page of the bucket is where to go on
   const set = (setting, to, more = {}) => askBucket("set", { bucket, setting, to, stamp: 0, ...more }); // (a new bucket has no settings, and 0 is the stamp of none)
   let failed = "";
   try {
-    if (f.get("versions")) await set("versions", "on");
+    if (f.get("versions") && !f.get("locks")) await set("versions", "on");
     if (bytes) await set("most", { bytes });
     if (open) await set("public", { read: [""], list: false }, { sure: bucket });
   } catch (e) { failed = e.message }
@@ -150,7 +151,7 @@ async function bkMake(f) {
 
 // ---- what buttons do ----
 Object.assign(ACT, {
-  newbucket: () => ask("Create a bucket", bkForm(), "Create bucket", bkMake, "main", { help: "You can change everything but the name later." }),
+  newbucket: () => ask("Create a bucket", bkForm(), "Create bucket", bkMake, "main", { help: F.opens ? "You can change everything later but the name, and object lock once it is on." : "You can change everything but the name later." }),
   dropbucket: async name => {
     const bucket = name || F.bucket;
     await may(loadStats());

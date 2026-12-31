@@ -149,6 +149,27 @@ aws s3api delete-object --bucket photos --key cat.jpg --version-id …          
 - **Only a key with the level `manage` deletes a version by its id.** One with `write` can replace and delete files, and what they were stays. Give programs `write`, and keep the other one elsewhere. A bucket that is paused, or a rule
   for old versions, takes them all the same.
 
+### Locked files
+
+A version of a file can be locked until a date. Until then nobody deletes it: no key, no person on the dashboard, no rule. That is S3's Object Lock, for backups that a thief with your keys can't destroy, and for records that you have to keep.
+
+```bash
+aws s3api create-bucket --bucket records --object-lock-enabled-for-bucket
+aws s3api put-object-lock-configuration --bucket records --object-lock-configuration '{"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 30}}}'
+aws s3api put-object --bucket records --key 2026.pdf --body cat.jpg --object-lock-mode COMPLIANCE --object-lock-retain-until-date 2036-12-31T00:00:00Z
+aws s3api put-object-legal-hold --bucket records --key 2026.pdf --legal-hold Status=ON
+aws s3api get-object-retention --bucket records --key 2026.pdf
+```
+
+- **`COMPLIANCE` holds for everyone.** The date can only be moved further away. If you lock a large file for 100 years by mistake, it takes its room for 100 years.
+- **`GOVERNANCE` can be passed by** with `--bypass-governance-retention`, by a key with the level `manage` or a policy that has `s3:BypassGovernanceRetention`. Any key that writes can lock files and make a lock longer.
+- **A legal hold** has no date. It stays until a key with the level `manage` takes it off.
+- **The default of a bucket** is for new files that don't say themselves until when they are locked, however they come: also copies, uploads in parts, forms and those of the dashboard. Files that are there already stay as they are.
+- **Locks need versions.** A bucket that is there gets locks by the second command, once it keeps versions. From then on versions can't be paused, and locks can't be switched off.
+- **A file that is deleted or replaced** without the id of a version is locked all the same: it stays as an older version. What is said of a locked version can't be changed either, except its tags.
+- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. After a restart the server believes the clock, so keep that of the machine right, and out of the hands of others.
+- **Whoever has the machine can delete its files,** locked or not. Have a [replica set](replication.md) or a [backup](backups.md) that they can't reach. An older KalkiDB doesn't know locks, and would delete locked versions.
+
 ### Deleting old files by themselves
 
 ```python
@@ -161,6 +182,7 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 - Rules go by prefix, tags and size. Days are counted to the midnight (UTC) that follows, as in S3, and the server looks once an hour, so a file goes up to an hour after its time.
 - Answers say when a file will go (`x-amz-expiration`), and the log says what each rule has deleted.
 - In a bucket that keeps versions, a rule on files leaves the old version, which goes by `NoncurrentVersionExpiration`.
+- A rule passes by [locked](#locked-files) versions, and deletes them once their lock has ended.
 - There is one kind of storage, so rules that move files to another are refused.
 - If the server's clock is set forward by more than a day while it runs, rules wait for a day.
 
@@ -338,6 +360,7 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Checksums** | MD5, CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256 and SHA-512: compared when a file comes, and given back, also for a copy and for each part |
 | **Signatures** | version 4, in headers, links and pieces |
 | **Versions** | every old state of a file is kept and can be brought back. [More about them](#older-versions) |
+| **Locks** | versions that nobody can delete before a date (`GOVERNANCE`, `COMPLIANCE`), legal holds, and a default for each bucket. [More about them](#locked-files) |
 | **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
@@ -345,10 +368,10 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
-**Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+**Not there:** access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
 
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
-key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
+key of your own for encryption or `aws:kms` never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
 
 Accepted without effect: the storage class (there is only one), who pays, and `AES256`. For that one the answer doesn't say that the file is encrypted, because it isn't: encrypt the disk.
 
@@ -478,6 +501,6 @@ The database beside it, one client that reads and updates single documents in tu
 - **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
 - **They don't fit on one machine.** Files can't be spread over several here.
 - **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
-- **You need** object lock, policies for many different users, or one of the other parts that are missing above.
+- **You need** policies for many different users, or one of the other parts that are missing above.
 
 Since the protocol is the same, moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.

@@ -345,7 +345,7 @@ struct Only<'a> {
 fn remove_one(c: &mut Call, key: &str, only: &Only, version: Option<&str>) -> Result<Removed, No> {
     let fields = conditions::only(only.tag, only.time, only.size)?;
     if let Some(v) = versions::wanted(version) {
-        let past = locks::passes(c)?;
+        let past = locks::passes(c, key)?;
         return versions::remove(&mut c.files, &c.bucket, key, v, past, |card| conditions::is_only(card, only.tag, only.time, only.size));
     }
     let was = match &fields {

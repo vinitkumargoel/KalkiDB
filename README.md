@@ -156,7 +156,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
 | **[Security](docs/security.md)** | users, roles, passwords, certificates, TLS | no FIPS mode |
 | **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
-| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; no object lock, and not in a sharded cluster |
+| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; not in a sharded cluster |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
 Of the 561 features we test, 538 give MongoDB's answer in every case and 23 differ in part. None is missing.

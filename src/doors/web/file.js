@@ -65,7 +65,7 @@ const pairTable = all => `<table class="pairs"><tbody>${all.map(([k, v]) => `<tr
 const besides = key => { const all = listed().map(f => f.key), i = all.indexOf(key); return [i, all.length, all[i - 1], all[i + 1]] };
 /** Opens the panel of a file, or of an older version of it. */
 async function openFile(key, tr, version = "") {
-  const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key))), id = JSON.stringify([key, version]), dir = key.slice(0, key.lastIndexOf("/") + 1), [, , before, after] = besides(key), at = document.activeElement, inList = at?.closest?.("#fblist"), step = side.contains(at) && at.dataset.act === "file" && at.getAttribute("aria-label");
+  const r = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), { file: f, public: open, versions } = r, name = esc(plain(fileName(key))), id = JSON.stringify([key, version]), dir = key.slice(0, key.lastIndexOf("/") + 1), [, , before, after] = besides(key), at = document.activeElement, inList = at?.closest?.("#fblist"), step = side.contains(at) && at.dataset.act === "file" && at.getAttribute("aria-label");
   F.file = f;
   const more = !F.writes ? "" : version ? btn("bringback", `${sign("restore")}Bring back`, "signed", id) + btn("endversion", `${sign("trash")}Delete this version`, "danger signed", id) : `<button type="button" class="signed" data-act="sidemenu" data-arg="${esc(key)}" aria-haspopup="menu">More${sign("down")}</button>`;
   openSide(name, `<div class="pane">
@@ -73,6 +73,7 @@ ${version ? alert(`<b>An older version,</b> stored ${exactly(f.at)}.`, "info") :
 <div class="row doing"><a class="btn main signed" href="${esc(viewUrl(key, version))}" download>${sign("download")}Download</a>${ME.s3Port && !version ? btn("filelink", `${sign("link")}Share`, "signed", key) : ""}${more}</div>
 <section><h3>Details</h3>${facts([["Type", `${esc(plain(kindOfFile(f)[1]))}<br><span class="help">${esc(f.type)}</span>`], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` <span class="help">${num(f.size)} bytes</span>`}`], ["Stored", exactly(f.at)], ["Folder", `<a class="btn-link" data-act="folder" data-arg="${esc(dir)}" href="${esc(placeUrl(F.bucket, dir))}">${esc(plain(`${F.bucket}/${dir}`))}</a>`]])}<div class="tagline"><span class="help">ETag</span>${line(f.etag, "ETag")}</div></section>
 <section><h3>Address</h3>${line(s3Uri(key), "S3 address")}${open ? ME.s3Port ? `<div>${state("warn", "Public")}</div><p class="help">Anyone can read this file here, without a key or a link:</p>${line(publicUrl(key), "public address")}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>' : `<p class="help">Private: only keys${ME.s3Port ? " and links that you share" : ""} can read it.</p>`}${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Connect" on the page Buckets says how.</p>'}</section>
+${lkPart(r, key, version)}
 ${[["Tags", f.tags], ["Own words", f.meta], ["Headers", f.headers]].map(([t, all]) => all.length ? `<section><h3>${t}</h3>${pairTable(all)}</section>` : "").join("")}
 <div id="olds"></div></div>`, tr || rowOf(key), { right: (version ? "" : signBtnWith(before ? "" : "disabled", "file", "back", "The file before", before || "", "ghost") + signBtnWith(after ? "" : "disabled", "file", "next", "The next file", after || "", "ghost")) + signBtnWith(version ? "hidden" : "", "bigfile", "expand", "Large view", key, "ghost") });
   side.key = key; markOpen(key);
@@ -107,7 +108,7 @@ async function loadOlds(key, now, after) {
   if (!box?.isConnected) return;
   const row = v => {
     const here = now === "now" ? v.latest && !v.gone : v.version === now, id = JSON.stringify([key, v.version]);
-    return `<div class="f-did ${here ? "here" : ""}"><div class="row"><b>${exactly(v.at)}</b><span class="help">${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
+    return `<div class="f-did ${here ? "here" : ""}"><div class="row"><b>${exactly(v.at)}</b><span class="help">${v.gone ? "Deleted" : size(v.size)}</span>${v.latest && !v.gone ? state("ok", "The file now") : ""}${lkBadge(v)}${here ? '<span class="help">Shown above</span>' : ""}</div>${here ? "" : `<div class="row">${v.gone ? "" : v.latest ? btn("file", "Look", "small", key) : btn("oldfile", "Look", "small", id) + `<a class="btn small" href="${esc(viewUrl(key, v.version))}" download>Download</a>`}${F.writes && !v.latest && !v.gone ? btn("bringback", "Bring back", "small", id) : ""}${F.writes && !v.latest ? btn("endversion", "Delete", "small danger", id) : ""}</div>`}</div>`;
   };
   $(".more", box)?.remove();
   if (!after) box.innerHTML = "<section><h3>Versions</h3></section>";
@@ -269,7 +270,7 @@ const ONE_FILE_ACTS = {
   moreolds: a => loadOlds(...JSON.parse(a)),
   goners: () => { closeSide(); const gone = !F.gone; openFolder(F.folder); F.gone = gone; return newFolder() },
   bringback: async a => { const [key, version] = JSON.parse(a); await askFiles("bringBack", { bucket: F.bucket, key, version }); await newFolder(); say("It is the file now. What was there before is an older version."); await openFile(key) },
-  endversion: a => { const [key, version] = JSON.parse(a); ask("Delete this version?", `<pre>${esc(plain(key))}</pre><p>This version can't be brought back then. The others stay.</p>`, "Delete version", async () => { await askFiles("endVersion", { bucket: F.bucket, key, version }); await newFolder(); say("Version deleted.") }, "danger") },
+  endversion: a => { const [key, version] = JSON.parse(a); return lkEndVersion(key, version) },
   undelete: async key => { const r = await askFiles("undelete", { bucket: F.bucket, keys: [key] }); closeSide(); await newFolder(); say(r.n ? "The file is there again." : "There is nothing to bring back: it is there already, or no version of it is left.") },
   undeletes: () => {
     const bucket = F.bucket, keys = [...F.picked], w = { n: 0, text: () => `${many(w.n, "file")} brought back${w.over ? w.stop ? ". Stopped" : "" : " so far"}.` };

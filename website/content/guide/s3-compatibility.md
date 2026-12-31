@@ -59,7 +59,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 
 | S3 actions | What it would do |
 | --- | --- |
-| `GetObjectLockConfiguration` `PutObjectLockConfiguration` `GetObjectRetention` `PutObjectRetention` `GetObjectLegalHold` `PutObjectLegalHold` | **Not there.** Lock files against deletion. Use versions, and keys with the level `write`: they can't delete a version for good. |
+| `GetObjectLockConfiguration` `PutObjectLockConfiguration` `GetObjectRetention` `PutObjectRetention` `GetObjectLegalHold` `PutObjectLegalHold` | **Works.** Lock versions until a date in the modes `GOVERNANCE` and `COMPLIANCE`, legal holds, and a default for new files. The bucket has to keep versions, and can't stop that again. |
 | `GetBucketEncryption` `PutBucketEncryption` `DeleteBucketEncryption` `UpdateObjectEncryption` | **Not there.** Encrypt a bucket. Encrypt the disk. |
 | `GetBucketReplication` `PutBucketReplication` `DeleteBucketReplication` | **Not there.** Replicate to another place. Use a [replica set](replica-sets.md), and a [backup](backups.md) elsewhere. |
 | `GetBucketOwnershipControls` `PutBucketOwnershipControls` `DeleteBucketOwnershipControls` | **Not there.** Let other accounts own files. Everything belongs to the server. |

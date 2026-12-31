@@ -199,6 +199,7 @@ fn needs(c: &Call, act: Act) -> Vec<Need> {
     if act == Act::PutObject && c.r.header("x-amz-tagging").is_some_and(|t| !t.is_empty()) {
         all.push(need(Act::PutObjectTagging, &c.bucket, &c.key));
     }
+    all.extend(locks::needs(c, act).into_iter().map(|a| need(a, &c.bucket, &c.key)));
     all
 }
 impl Service for Door {

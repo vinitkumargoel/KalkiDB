@@ -229,9 +229,11 @@ def ways(s):
     refused(lambda: w.delete_object(Bucket=b, Key="rights", VersionId=k, **PAST), "AccessDenied")
     refused(lambda: retain(w, b, "rights", k, "GOVERNANCE", FAR - DAY, **PAST), "AccessDenied")
     retain(w, b, "rights", k, "GOVERNANCE", FAR + DAY)
-    hold(w, b, "rights", k, True)
-    refused(lambda: hold(w, b, "rights", k, False), "AccessDenied")
-    hold(s3, b, "rights", k, False)
+    for on in (True, False):
+        refused(lambda: hold(w, b, "rights", k, on), "AccessDenied")
+    put(w, b, "mine", "GOVERNANCE")
+    refused(lambda: put(w, b, "mine", held=True), "AccessDenied")
+    refused(lambda: w.create_bucket(Bucket="written", ObjectLockEnabledForBucket=True), "AccessDenied")
     there(s3, b, "rights", k)
     print("ok  no request ends a locked version")
 

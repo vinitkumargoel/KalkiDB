@@ -74,7 +74,7 @@ fn passes(opens: bool, body: &[u8]) -> Res<bool> {
     if past && !opens { may_not() } else { Ok(past) }
 }
 fn may_not<T>() -> Res<T> {
-    err(UNAUTHORIZED, "Your user may not end the lock of a file.")
+    err(UNAUTHORIZED, "Your user may not end the lock of a file, nor hold it.")
 }
 /// Locks a version until `body.until` in the way of `body.mode`, or without these ends its lock. `hold`: holds it, or lets it go.
 fn lock(files: &mut Files, hold: bool, opens: bool, body: &[u8]) -> Res<()> {
@@ -83,11 +83,11 @@ fn lock(files: &mut Files, hold: bool, opens: bool, body: &[u8]) -> Res<()> {
     // (the page always says which version it means: the file may be another one by now)
     let version = Some(version);
     let done: Option<Card> = if hold {
-        let held = opt_bool(body, "held", true);
-        if !held && !opens {
+        // (it takes the same right to place one, as at the S3 door)
+        if !opens {
             return may_not();
         }
-        files.hold_version(bucket, key, version, held)?
+        files.hold_version(bucket, key, version, opt_bool(body, "held", true))?
     } else {
         let to = match (get(body, b"until").filter(|e| !e.is_nullish()), Mode::named(text("mode"))) {
             (None, _) => None,

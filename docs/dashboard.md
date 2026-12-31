@@ -158,7 +158,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
-  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning and a limit at once.
+  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning, object lock and a limit at once.
   The settings of a bucket have an address too, as `#buckets/photos/settings`, and so has each tab.
 - **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
@@ -184,6 +184,9 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
 - **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
   deleted. "Deleted files" shows what was deleted and brings it back.
+- **[Locked files](files.md#locked-files).** In a bucket with object lock, the panel of a file and of each older version says until when it is locked and has
+  the buttons to lock it, change the date and place a legal hold. To end a governance lock early, to change a hold and to set up a bucket's
+  object lock takes a user who may manage `kalkidb_files`. Nobody can end a compliance lock early.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
   PDFs open in a tab of their own. Of text, the first 256 KB are shown: JSON in
   colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.

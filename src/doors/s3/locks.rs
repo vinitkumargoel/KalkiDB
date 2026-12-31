@@ -1,7 +1,7 @@
 //! Locked files as S3 has them: ?object-lock of a bucket, ?retention and ?legal-hold of a file, and the headers with which a file is stored
 //! locked. What a lock keeps is decided in doors/files/locks.rs.
-use super::keys::Level;
-use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
+use super::allow::Act;
+use super::no::{No, invalid, no, no_bucket, no_key, not_here};
 use super::xml::{all, body, malformed, page, put, text};
 use super::{Call, dates, plain, versions};
 use crate::doors::files::Card;
@@ -14,14 +14,27 @@ fn no_locks() -> No {
 fn mode_of(s: &str) -> Option<Mode> {
     [Mode::Governance, Mode::Compliance].into_iter().find(|m| m.name().to_ascii_uppercase() == s)
 }
-/// Does this request want to pass by locks of the mode governance? An error: its key may not. That takes the level that deletes versions.
-pub fn passes(c: &Call) -> Result<bool, No> {
+/// What a key has to be allowed beside `act`, for the locks that the headers ask for.
+pub fn needs(c: &Call, act: Act) -> Vec<Act> {
+    let has = |name: &str, v: &str| c.r.header(name).is_some_and(|h| h.trim().eq_ignore_ascii_case(v));
+    let mut all = vec![];
+    if act == Act::PutObject && c.r.header("x-amz-object-lock-mode").is_some_and(|m| !m.trim().is_empty()) {
+        all.push(Act::PutObjectRetention);
+    }
+    if act == Act::PutObject && has("x-amz-object-lock-legal-hold", "ON") {
+        all.push(Act::PutObjectLegalHold);
+    }
+    if act == Act::CreateBucket && has("x-amz-bucket-object-lock-enabled", "true") {
+        all.extend([Act::PutBucketObjectLockConfiguration, Act::PutBucketVersioning]);
+    }
+    all
+}
+/// Does this request want to pass by locks of the mode governance? An error: its key may not, for this file.
+pub fn passes(c: &Call, key: &str) -> Result<bool, No> {
     if !c.r.header("x-amz-bypass-governance-retention").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
         return Ok(false);
     }
-    if !c.signed.key.may(Some(&c.bucket), Level::Manage) {
-        return Err(denied("This key may not pass by locks in this bucket: that needs one that may manage it."));
-    }
+    c.allow(Act::BypassGovernanceRetention, &c.bucket, key)?;
     Ok(true)
 }
 
@@ -102,19 +115,14 @@ pub fn of_file(c: &mut Call) -> Result<Answer, No> {
             Ok(page("Retention", &o))
         }
         Method::Put => {
-            let past = passes(c)?;
+            let past = passes(c, &c.key)?;
             let sent = body(c)?;
             let v = c.q.get("versionId").map(String::from);
             // (this knows why there is none)
             versions::find(&mut c.files, &c.bucket, &c.key, v.as_deref())?;
             let v = versions::wanted(v.as_deref());
             let card = if hold {
-                let on = held(&sent)?;
-                // (whoever stores files may hold them, but not let them go)
-                if !on && !c.signed.key.may(Some(&c.bucket), Level::Manage) {
-                    return Err(denied("This key may not take a legal hold off in this bucket: that needs one that may manage it."));
-                }
-                c.files.hold_version(&c.bucket, &c.key, v, on)?
+                c.files.hold_version(&c.bucket, &c.key, v, held(&sent)?)?
             } else {
                 c.files.lock_until(&c.bucket, &c.key, v, until(&sent)?, past).map_err(refused)?
             }
@@ -187,16 +195,14 @@ pub fn of_request(c: &Call) -> Result<Lock, No> {
     };
     Ok(Lock { until, held })
 }
-/// The headers that say how a file is locked, for who has a key.
+/// The headers that say how a file is locked, for who may ask for that.
 pub fn headers(c: &Call, card: &Card) -> String {
     let mut o = String::new();
-    if c.signed.key.id.is_empty() {
-        return o;
-    }
-    if let Some((mode, t)) = card.lock.until {
+    let may = |act| !c.signed.key.id.is_empty() && c.signed.key.rights.allows(act, &c.bucket, &c.key, &c.facts);
+    if let Some((mode, t)) = card.lock.until.filter(|_| may(Act::GetObjectRetention)) {
         o.push_str(&format!("x-amz-object-lock-mode: {}\r\nx-amz-object-lock-retain-until-date: {}\r\n", mode.name().to_ascii_uppercase(), dates::iso(t)));
     }
-    if card.lock.held {
+    if card.lock.held && may(Act::GetObjectLegalHold) {
         o.push_str("x-amz-object-lock-legal-hold: ON\r\n");
     }
     o
