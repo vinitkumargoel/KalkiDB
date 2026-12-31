@@ -63,6 +63,7 @@ for (const [path, { html, body, meta, noindex }] of pages) {
   if (!noindex) {
     if (!title || title.length > 60) fault(path, `title of ${title.length} characters`);
     if (description.length < 110 || description.length > 155) fault(path, `description of ${description.length} characters`);
+    if (!title.includes("KalkiDB")) fault(path, "title does not name KalkiDB");
     if (/KalkiDB.*KalkiDB/.test(title)) fault(path, "title names KalkiDB twice");
     for (const [kind, value] of [["title", title], ["description", description]]) {
       if (seen[kind].has(value)) fault(path, `same ${kind} as ${seen[kind].get(value)}`);
@@ -107,6 +108,16 @@ for (const file of files.filter((f) => f.endsWith(".md") || /^llms.*\.txt$/.test
 }
 for (const path of pages.keys()) if (path.startsWith("/guide/") && !files.includes(path.slice(1) + ".md")) fault(path, "no copy in Markdown");
 for (const file of ["llms.txt", "llms-full.txt", "robots.txt"]) if (!files.includes(file)) fault("/" + file, "missing");
+
+// llmstxt.org: one heading of level 1, and those of level 2 only for lists of links
+if (files.includes("llms.txt")) {
+  const [top, ...sections] = read("llms.txt").split(/^## /m);
+  if ((top.match(/^# /gm) ?? []).length !== 1 || !/^> /m.test(top)) fault("/llms.txt", "does not begin with a title and a summary");
+  for (const section of sections) {
+    const [name, ...lines] = section.trim().split("\n");
+    if (lines.some((line) => line && !/^- \[[^\]]+\]\([^)]+\)/.test(line))) fault("/llms.txt", `"${name}" is not a list of links`);
+  }
+}
 
 const robots = files.includes("robots.txt") ? read("robots.txt") : "";
 if (site) {

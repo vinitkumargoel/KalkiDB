@@ -12,7 +12,7 @@ const count = (n: number) => n.toLocaleString("en-US");
 
 const ways = [
   {
-    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Grok Build",
+    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Gemini CLI",
     talk: { ask: "How many teas did we sell?", tool: "aggregate", on: "shop.orders", answer: "5 teas, in 2 orders." },
   },
   {
@@ -20,7 +20,7 @@ const ways = [
     code: `await orders.insertOne({\n  item: "tea",\n  amount: 2,\n});`,
   },
   {
-    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "AWS SDKs, aws cli, rclone",
+    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "aws cli, boto3, rclone",
     code: `aws s3 cp receipt.pdf \\\n  s3://shop/receipts/1.pdf`,
   },
   {
@@ -74,7 +74,7 @@ const options = ["--auth", "--mcp 29017", "--s3 31017", "--http 30017"];
     padding-block: clamp(2rem, 4vw, 3.25rem) clamp(2.5rem, 5vw, 4.5rem);
   }
   .words { grid-area: words; align-self: center; padding-bottom: 2.25rem; }
-  h1 { font-size: min(3.625rem, 4.4vw); } /* "The AI-first database" stays on one line */
+  h1 { font-size: min(3.5rem, 4.4vw); } /* "The AI-first database" stays on one line */
   .keep { white-space: nowrap; }
   .lead { margin-top: 1.25rem; max-width: 35rem; }
   .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.75rem; }

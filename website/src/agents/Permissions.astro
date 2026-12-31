@@ -19,12 +19,12 @@ const first = tools.filter((tool) => tool.needs === "data").length;
   <form aria-label="What the agent may do">
     <p class="start"><span>It may read <code>shop.orders</code></span> <span class="short" aria-hidden="true"><b data-count>{first}</b> of {tools.length} tools</span></p>
     {rows.map(({ id, name, choices }) => (
-      <fieldset>
-        <legend>{name}</legend>
+      <div class="permission" role="radiogroup" aria-labelledby={`${id}-name`}>
+        <span id={`${id}-name`}>{name}</span>
         <div class="choices">
           {choices.map((choice, i) => <label><input type="radio" name={id} value={choice} checked={i === 0} /><span>{choice}</span></label>)}
         </div>
-      </fieldset>
+      </div>
     ))}
   </form>
   <div class="tools">
@@ -61,9 +61,10 @@ const first = tools.filter((tool) => tool.needs === "data").length;
 <style>
   .permissions { display: grid; gap: 2rem clamp(2rem, 5vw, 4.5rem); align-items: start; }
   form { min-width: 0; border-top: 1px solid var(--line); }
-  .start, fieldset { display: grid; gap: 0.5rem 1rem; align-items: center; min-height: 3.75rem; margin: 0; padding: 0.5rem 0; border: 0; border-bottom: 1px solid var(--line); }
+  .start, .permission { display: grid; gap: 0.5rem 1rem; align-items: center; min-height: 3.75rem; margin: 0; padding: 0.5rem 0; border: 0; border-bottom: 1px solid var(--line); }
   .start { display: flex; justify-content: space-between; font-weight: 500; }
-  legend { float: left; padding: 0; font-weight: 500; } /* a floated legend takes part in the grid */
+  /* no fieldset: in Safari its legend takes no part in a grid */
+  .permission > span { font-weight: 500; }
   .choices { display: flex; flex-wrap: wrap; gap: 0.25rem; }
   label { position: relative; }
   input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -86,7 +87,7 @@ const first = tools.filter((tool) => tool.needs === "data").length;
   /* on a phone the list is far below, so the number stays in sight while one chooses */
   @media (max-width: 59.99rem) { .start { position: sticky; top: var(--header); z-index: 1; background: var(--page); } }
   @media (min-width: 60rem) { .short { display: none; } .permissions { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); } }
-  @media (min-width: 34rem) { fieldset { grid-template-columns: minmax(0, 1fr) auto; } }
+  @media (min-width: 34rem) { .permission { grid-template-columns: minmax(0, 1fr) auto; } }
   @media (max-width: 34rem) {
     li { grid-template-columns: minmax(0, 1fr) auto; }
     .title { display: none; }
