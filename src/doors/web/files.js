@@ -3,9 +3,10 @@
 // loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
 
 /** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
- *  that are not; `lost`: a bucket that the address names and that is not there; `find` what is looked for, null: the folder is shown as it is;
- *  `deep`: files in folders are listed too, without their folders; `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
-const F = { tab: "files", deep: false, all: "buckets", buckets: null, bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, ups: [], keys: null, turn: 0 };
+ *  that are not; `stats`: what filesStatus says of each bucket; `lost`: a bucket that the address names and that is not there;
+ *  `find` what is looked for, null: the folder is shown as it is; `deep`: files in folders are listed too, without their folders;
+ *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
+const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -13,9 +14,10 @@ const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
 const s3Url = () => urlOf(ME.s3At, ME.s3Port || ME.port + 4000, "");
 
+const loadStats = async () => F.stats = new Map((await look("admin", { filesStatus: 1 })).buckets.map(b => [b.name, b]));
 async function loadBuckets() {
-  const r = await askFiles("buckets");
-  F.buckets = r.buckets; F.writes = r.writes;
+  const [r] = await Promise.all([askFiles("buckets"), may(loadStats())]);
+  F.buckets = r.buckets; F.writes = r.writes; F.opens = r.opens;
   const asked = F.bucket || F.lost, there = F.buckets.some(b => b.name === asked);
   if (there && !F.bucket) openBucket(asked);
   // (never another bucket than the address names: files could be stored or deleted in the wrong one)
@@ -62,21 +64,19 @@ async function loadS3Keys() {
   F.keys = null; F.noKeys = "";
   if (ME.auth) try { F.keys = (await askS3Keys("list")).keys } catch (e) { if (e.code === "gone" || e.code === 401) throw e; F.noKeys = explained(e) }
 }
-const loadFiles = async () => { await loadBuckets(); if (!F.lost) await { files: loadFolder, settings: loadBucketTab }[F.tab]() };
+/** Opens the bucket that the address of its settings names. (That of its files is read in browser.js.) */
+function openNamed(name) {
+  if (!F.buckets.some(b => b.name === name)) { openBucket(""); F.lost = name } else if (name !== F.bucket) openBucket(name);
+}
+const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.lost) await loadFolder() };
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
-const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Overview", keys: "Keys", use: "Connect" };
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
-function filesPage() {
-  if (F.lost) return head(esc(plain(F.lost))) + `<div class="empty">${sign("buckets")}<h2>There is no such bucket</h2><p class="help">It was deleted, or your user may not see it.</p><a class="btn main" href="#buckets">See all buckets</a></div>`;
-  if (!F.bucket) return head("Buckets", "Files, stored beside the database. Programs use them with S3's protocol.") + noBuckets();
-  return head(esc(F.bucket), "", F.tab === "files" ? filesRight() : "") + tabsOf(FILE_TABS, F.tab) + { files: bucketPage, settings: bucketTab }[F.tab]();
-}
-const noBuckets = () => `<div class="empty">${sign("buckets")}<h2>There are no buckets yet</h2><p class="help">A bucket holds files, as a folder on a disk does. ${F.writes ? "Make the first one here, or let a program do it." : "Your user may not make one."}</p>${F.writes ? btn("newbucket", "New bucket", "main") : ""}</div>`;
-/** To one of the two pages, or drawn anew if it is the one that is there. */
-const turnTo = page => where() === page ? again() : void (location.hash = page);
-const toBucket = (tab = "files") => { F.tab = tab; return turnTo("files") }, toBuckets = tab => { F.all = tab; return turnTo("buckets") };
+/** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
+const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
+const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : placeUrl(F.bucket, F.folder)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "buckets");
 
 // ---- keys ----
 const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };
@@ -88,7 +88,9 @@ const s3NoAuth = () => alert("<b>This server doesn't ask for a sign-in,</b> so i
 function s3KeysPage() {
   if (!ME.auth) return s3NoAuth();
   if (!F.keys) return alert(F.noKeys);
-  return s3Off() + `<p class="help">A program signs its requests with a key. It may do only what you allow here.</p>` + table(["Key", "Id", "Permissions", "Buckets", ">Requests", "Last used", "Expires", "State"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}" tabindex="0"><td><b>${esc(plain(k.label || "Unnamed"))}</b></td><td class="mono">${esc(k.id)}</td><td>${[...new Set(k.access.map(a => S3_MAY[a.level]))].join("; ")}</td><td class="cut" title="${esc(k.access.map(s3Place).join("\n"))}">${esc(k.access.length > 2 ? many(k.access.length, "entry") : k.access.map(s3Place).join("; "))}</td><td class="n">${num(k.calls || 0)}</td><td>${k.last ? since(k.last) : "Not since the start"}</td><td>${k.expires ? day(k.expires) : "Never"}</td><td>${s3KeyState(k)}</td></tr>`), "There are no keys yet.");
+  if (!F.keys.length) return s3Off() + empty("api-keys", "No program has a key yet", "A program signs its requests with a key. You choose which buckets it may use, and whether it may change files.", btn("news3key", "Create key", "main"));
+  const places = k => `<ul class="bk-may">${k.access.slice(0, 3).map(a => `<li><span class="tag" title="${esc(s3Place(a))}">${esc(s3Place(a))}</span> <span class="help">${S3_MAY[a.level]}</span></li>`).join("")}${k.access.length > 3 ? `<li class="help">and ${num(k.access.length - 3)} more</li>` : ""}</ul>`;
+  return s3Off() + table(["Key", "State", "Access", ">Requests", "Last used", "Expires"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(esc(plain(k.label || "Unnamed")))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td>${places(k)}</td><td class="n">${num(k.calls || 0)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not yet</span>'}</td><td class="nowrap">${k.expires ? day(k.expires) : '<span class="help">Never</span>'}</td></tr>`), "There are no keys yet.", "bk-tall bk-keys") + '<p class="help">Each program signs its requests with its key. Requests are counted since the server started.</p>';
 }
 const s3Row = (a = {}) => {
   const now = "bucket" in a ? a.bucket ?? "*" : "", names = F.buckets.map(b => b.name), known = now && now !== "*" && !names.includes(now) ? [now, ...names] : names;
@@ -120,8 +122,6 @@ const awsSetup = (id, secret) => [["aws_access_key_id", id], ["aws_secret_access
 const FILE_ACTS = {
   ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
   ftab: async a => { if (a in FILE_TABS) await toBucket(a); else await toBuckets(a); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
-  newbucket: () => ask("New bucket", `<label>Name<input name="bucket" autocomplete="off" spellcheck="false" placeholder="photos" required></label><p class="help">3 to 63 small letters, digits, dots and dashes. It can't be renamed later.</p>`, "Create bucket", async f => { const bucket = f.get("bucket").trim(); await askFiles("make", { bucket }); openBucket(bucket); await toBucket(); say("Bucket created.") }),
-  dropbucket: () => sure(`Delete bucket ${esc(F.bucket)}?`, "Only an empty bucket can be deleted. Keys that name it stay as they are.", F.bucket, "Delete bucket", async () => { await askFiles("drop", { bucket: F.bucket }); await toBuckets("buckets"); say("Bucket deleted.") }),
   news3key: () => ask("New key", s3Form({}), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
   adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
   s3key: (i, tr) => {
@@ -135,4 +135,4 @@ const FILE_ACTS = {
   dels3key: i => { const k = F.keys[i], name = k.label || k.id; sure(`Delete key ${esc(plain(name))}?`, "Programs that use it are refused at once, and links signed with it end.", name, "Delete key", async () => { await askS3Keys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
 };
 const FILE_FORMS = {};
-V.files = { under: "buckets", load: loadFiles, html: filesPage, crumbs: () => F.bucket || F.lost ? [F.bucket || F.lost] : [] };
+V.files = { under: "buckets", load: loadFiles, html: () => filesPage(), crumbs: () => [F.lost || F.bucket].filter(Boolean) };

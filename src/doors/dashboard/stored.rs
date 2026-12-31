@@ -66,6 +66,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     match what {
         "buckets" => {
             let writes = may_write(srv, sess, body).is_ok();
+            o.bool("opens", writes && super::bucket::may_open(srv, sess, body));
             buckets(&mut files, writes, o)
         }
         "list" => list(&mut files, bucket, text("prefix"), text("after"), opt_bool(body, "flat", false), o),
