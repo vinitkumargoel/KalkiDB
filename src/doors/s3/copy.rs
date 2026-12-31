@@ -8,7 +8,7 @@ use super::{Call, dates, lifecycle, tags, unescape, versions, xml};
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::hex;
 use crate::doors::files::room::What;
-use crate::doors::files::{Card, Keep};
+use crate::doors::files::{Card, Keep, events};
 use crate::doors::web_server::Answer;
 use std::io::Read;
 
@@ -92,6 +92,7 @@ pub fn copy(c: &mut Call) -> Result<Answer, No> {
         Some(_) => return Err(invalid("x-amz-metadata-directive is COPY or REPLACE.")),
     };
     let tags_anew = tags::anew(c)?;
+    let _how = events::made_by(events::COPY);
     let mut last = None;
     for _ in 0..5 {
         let old = source(c)?;

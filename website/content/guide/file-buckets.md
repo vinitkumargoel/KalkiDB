@@ -111,4 +111,24 @@ ok = hmac.compare_digest(mine, v1) and abs(time.time() - int(t)) < 300
 
 `{ manageFileEvents: "test", … }` sends a test message, and `"renew"` makes a new secret.
 
+## Send events to Kafka, Redis, PostgreSQL or RabbitMQ
+
+Make a target once for the server, on the dashboard's page **Event targets** or with a command. Then name it in a bucket's settings, or in S3's own notification setting:
+
+```js title="shell auth"
+db.adminCommand({ manageFileTargets: "create", target: { name: "stream", kind: "kafka", host: "kafka.example.com:9092", topic: "files" } })
+db.adminCommand({ manageFileTargets: "list" })
+```
+
+```python
+s3.put_bucket_notification_configuration(Bucket="photos", NotificationConfiguration={"QueueConfigurations": [
+    {"QueueArn": "arn:kalkidb:sqs::stream:kafka", "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]}]})
+```
+
+- The kinds are `kafka`, `redis`, `postgresql`, `amqp` (RabbitMQ) and `webhook`. MySQL, NATS, MQTT, NSQ and Elasticsearch are not among them.
+- Redis and PostgreSQL can also hold a mirror: one entry for each file that is there.
+- Messages wait for up to a day while a target is away, and uploads never wait for it.
+
+[All settings of targets](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/event-targets.md) are in the source's documentation.
+
 **Next:** [keep small images in the database](small-files.md), or [back up the files](backups.md).

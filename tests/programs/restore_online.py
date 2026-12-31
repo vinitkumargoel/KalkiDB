@@ -101,9 +101,10 @@ try:
     c.drop_database("crm")
     c.shop.after.insert_one({"x": 1})
     now = state(c, "shop")
+    changed = datetime.datetime.now(datetime.timezone.utc)
     while True:
         b = c.admin.command("serverStatus")["kalkidb"]["backup"]
-        if b.get("savedUpTo") and b["savedUpTo"].replace(tzinfo=datetime.timezone.utc) > moment + datetime.timedelta(seconds=2):
+        if b.get("savedUpTo") and b["savedUpTo"].replace(tzinfo=datetime.timezone.utc) > changed + datetime.timedelta(seconds=1):
             break
         time.sleep(0.5)
 
