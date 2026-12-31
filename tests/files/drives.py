@@ -2,6 +2,7 @@
 file that a client was told is stored may be lost or wrong. Then the same with backups, repair, drives that come and go, and without the option."""
 import concurrent.futures, os, random, shutil, subprocess, sys, tempfile, threading, time
 import bson, pymongo
+from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError, EndpointConnectionError, ConnectionClosedError, ReadTimeoutError
 from restore import Member
 from server import EXE, Server
@@ -328,7 +329,54 @@ def machines():
     return "drives on other machines"
 
 
-TESTS = [lost_drives, killed, damaged, come_and_go, backups, machines]
+def locked():
+    """Locked versions outlive a lost, an emptied and a replaced drive, kills, and a change of the drives, and can't be deleted meanwhile."""
+    d, till = drives("locked", 5), datetime.now(timezone.utc) + timedelta(days=30)
+    with Server("--filesOn", ",".join(d[:4])) as s:
+        s.s3.create_bucket(Bucket="safe", ObjectLockEnabledForBucket=True)
+        kept = {}
+        def put(n):
+            for i in range(n):
+                k, seed, n_ = f"k{i % 4}", R.randrange(1 << 40), R.choice([10, 70_000, 900_000])
+                v = s.s3.put_object(Bucket="safe", Key=k, Body=body(n_, seed), ObjectLockMode="COMPLIANCE", ObjectLockRetainUntilDate=till)["VersionId"]
+                kept[k, v] = (n_, seed)
+        def check(when):
+            for (k, v), x in kept.items():
+                assert s.s3.get_object(Bucket="safe", Key=k, VersionId=v)["Body"].read() == body(*x), (when, k, v)
+            k, v = R.choice(sorted(kept))
+            try:
+                s.s3.delete_object(Bucket="safe", Key=k, VersionId=v, BypassGovernanceRetention=True)
+                sys.exit(f"{when}: a locked version was deleted")
+            except ClientError as e:
+                assert e.response["ResponseMetadata"]["HTTPStatusCode"] == 403, e
+        put(12)
+        [s.s3.delete_object(Bucket="safe", Key=f"k{i}") for i in range(4)]   # (only marks them)
+        shutil.rmtree(d[1])
+        os.rename(d[2], d[2] + ".off")
+        settle(s, "two lost", lambda x: x["mayFail"] == 0)
+        put(8)
+        check("two drives lost")
+        s.stop(kill=True)
+        s.start()
+        check("started with two lost")
+        os.mkdir(d[1])
+        settle(s, "empty", lambda x: x["list"][1]["state"] == "empty")
+        s.db.admin.command("manageFileDrives", "replace", id=of(s)["list"][1]["id"], place=d[1])
+        os.rename(d[2] + ".off", d[2])
+        settle(s, "replaced")
+        [os.rename(d[i], d[i] + ".off") for i in (0, 3)]
+        settle(s, "the others lost", lambda x: x["mayFail"] == 0)
+        check("what was made again serves")
+        [os.rename(d[i] + ".off", d[i]) for i in (0, 3)]
+        s.stop()
+        s.options = ("--filesOn", ",".join(d[1:]))
+        s.start()
+        settle(s, "other drives", lambda x: x["state"] == "ok" and not x["toMove"] and not x["toRepair"] and len(x["list"]) == 4)
+        check("moved to other drives")
+    return "locked versions"
+
+
+TESTS = [locked, lost_drives, killed, damaged, come_and_go, backups, machines]
 if __name__ == "__main__":
     only = sys.argv[1:]
     with concurrent.futures.ThreadPoolExecutor(3) as p:

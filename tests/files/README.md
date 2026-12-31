@@ -9,7 +9,7 @@ python3 tests/files/run.py target/debug/kalkidb            # all, several at a t
 python3 tests/files/run.py target/debug/kalkidb crash      # one of them
 KALKIDB=target/debug/kalkidb python3 tests/files/crash.py 600 17     # directly, here 600 seconds with the seed 17
 KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # all of them with an option for each server
-KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # the files of each server on four drives. backup, counts, damage, mend and open then fail, as they look into the volumes of the data folder
+KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # the files of each server on four drives. backup, counts, damage, mend and open then fail, as they look into the volumes of the data folder. With KALKIDB_LOST=1 too, one of the four is lost as soon as a server runs
 ```
 
 | Test | What it does |
@@ -54,7 +54,7 @@ KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # t
 | `mend.py` | damaged content is mended with that of other members while all is read and written, and the log names what nobody has whole |
 | `powercut.py` | power cuts in the middle of all kinds of changes, once and in a row: what the disk was never told to keep is gone, and every confirmed file is whole. Linux |
 | `failing.py` | system calls that fail one after another, while files come, while volumes are written anew, and at the start: refused is fine, lost is not. Needs strace |
-| `drives.py` | `--filesOn`: drives that go, come back, are damaged, emptied, replaced, added and taken away, kills in the middle of uploads, backups, and drives that other servers lend. `drives.py damaged` runs one of them |
+| `drives.py` | `--filesOn`: drives that go, come back, are damaged, emptied, replaced, added and taken away, kills in the middle of uploads, backups, and drives that other servers lend. Locked versions stay through all of it. `drives.py damaged` runs one of them |
 | `slowdisk.py` | a disk that takes 8 ms for each flush: many small uploads at once share them. Linux |
 | `network.py` | three members with cuts, and with lines of 100 and of 10 Mbit/s. Needs root and iptables |
 | `front.py` | behind nginx and Apache as files.md sets them up, with TLS of its own, and between members with TLS. Needs nginx and apache2 |

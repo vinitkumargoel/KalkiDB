@@ -6,6 +6,7 @@ from botocore.config import Config
 EXE = os.environ.get("KALKIDB", "target/debug/kalkidb")
 MORE = os.environ.get("KALKIDB_OPTIONS", "").split()   # for all servers, such as --compress
 DRIVES = int(os.environ.get("KALKIDB_DRIVES", 0))      # so many directories take the files of each server (--filesOn)
+LOST = bool(os.environ.get("KALKIDB_LOST"))            # and one of them goes as soon as the server runs, for good
 MEMBERS = "onlyForTheseTests" * 3   # what a key file holds
 
 
@@ -55,6 +56,8 @@ class Server:
             pass  # there is one already, or it is a member of a set that has yet to be made
         self.db = pymongo.MongoClient("127.0.0.1", self.port, username="root", password="root", directConnection=True)
         self.own = None
+        if LOST and DRIVES and os.path.exists(os.path.join(self.dir, "drive1", "kalkidb.drive")):
+            shutil.rmtree(os.path.join(self.dir, "drive1"), ignore_errors=True)
 
     @property
     def inside(self):
