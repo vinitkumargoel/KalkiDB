@@ -1,6 +1,6 @@
 //! The messages of SFTP, version 3 (draft-ietf-secsh-filexfer-02): what every program speaks, and OpenSSH's own server alone.
 use crate::base::err::*;
-use crate::doors::files::room;
+use crate::doors::files::{locks, room};
 use std::io;
 
 pub const INIT: u8 = 1;
@@ -73,7 +73,7 @@ impl From<Err> for No {
     fn from(e: Err) -> No {
         match e.code {
             14031 => No(Code::Failure, "The server's disk is full.".into()),
-            UNAUTHORIZED => No(Code::Denied, e.msg),
+            UNAUTHORIZED | locks::LOCKED => No(Code::Denied, e.msg),
             NS_NOT_FOUND => No(Code::NoSuchFile, "There is no such bucket.".into()),
             room::FULL | WRITE_CONFLICT | NOT_PRIMARY | NOT_READY | SHUTDOWN_IN_PROGRESS | STEPPED_DOWN | WRITE_CONCERN_TIMEOUT => No(Code::Failure, e.msg),
             // (what it is can name folders of this machine)

@@ -38,6 +38,8 @@ What a server needs before other machines may reach it, the most important first
 - **Prometheus:** the numbers at `--metrics` need a user with the role `clusterMonitor`. Its password comes with every request, so use TLS when Prometheus is on another machine. `/health` answers everyone, with nothing but yes or no.
   [More](metrics.md)
 - **Web addresses that are told of new files** can't lead to this machine or into a private network, unless `--fileEventsTo` names them. Name single addresses, not whole networks: who may set them could look around there.
+  The same holds for [event targets](event-targets.md), such as Kafka and PostgreSQL. A password goes to them over TLS, or without it only to addresses that are named there.
+- **Services that change files as they are read** get those files, so only an administrator can say where they are, and the same rule holds for their addresses. [More about them](files.md#change-a-file-as-it-is-read)
 
 ## Replica sets and clusters
 

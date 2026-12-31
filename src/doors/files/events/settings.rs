@@ -3,8 +3,9 @@
 //! What a message is signed with can't stand in the document of the bucket, as whoever may read the database of the cards would see it.
 //! The document has only `salt`, and the secret is made of that and of a key of the server. That key is kept as the secrets of S3 keys
 //! are: with a user of its own, whom nobody can sign in as, and nobody is shown it (storage/people.rs).
-use super::sender::{Lane, test};
-use super::{STATE, TELLS, post, write};
+use super::rules::{self, Rule};
+use super::sender::{About, Lane, test};
+use super::{STATE, TELLS, post, targets, write};
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::base::hash::hex;
@@ -24,7 +25,7 @@ use std::sync::{Arc, OnceLock, Weak};
 /// The user that keeps the key. S3 keys have names with this beginning too.
 pub const KEEPER: &str = "s3.events";
 /// The server, for the command, which has only a reference to it. Static, as a command has no other way to the doors.
-pub(super) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
+pub(in crate::doors::files) static SERVER: OnceLock<Weak<Server>> = OnceLock::new();
 /// Addresses that are not public and may be told all the same.
 pub(super) static ALLOWED: OnceLock<Proxies> = OnceLock::new();
 /// The field in the document of a bucket.
@@ -33,7 +34,7 @@ const FIELD: &str = "tells";
 const MOST: usize = 10;
 const KINDS: [&str; 2] = ["stored", "deleted"];
 
-pub(super) fn allowed() -> &'static Proxies {
+pub(in crate::doors::files) fn allowed() -> &'static Proxies {
     ALLOWED.get_or_init(Proxies::default)
 }
 /// A place that is told.
@@ -109,12 +110,12 @@ impl Address {
 
 // ---- the key of the server ----
 
-fn server_key(srv: &Server) -> Res<Option<Vec<u8>>> {
+pub(in crate::doors::files) fn server_key(srv: &Server) -> Res<Option<Vec<u8>>> {
     let cat = srv.db.catalog()?;
     let u = cat.users.iter().find(|u| u.name == KEEPER && u.db == "$external");
     Ok(u.and_then(|u| Some(opt_str(get(&u.custom, KEEPS.field.as_bytes())?.v, KEEPS.secret)?.as_bytes().to_vec())))
 }
-fn make_server_key(srv: &Arc<Server>) -> Res<()> {
+pub(in crate::doors::files) fn make_server_key(srv: &Arc<Server>) -> Res<()> {
     if server_key(srv)?.is_some() {
         return Ok(());
     }
@@ -165,6 +166,7 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
         let fits = match e.key {
             b"bucket" => e.t == STR,
             b"id" => !matches!(what, "create" | "list") && e.t == STR,
+            b"target" => what == "create" && e.t == STR,
             b"url" | b"prefix" | b"suffix" => made && e.t == STR,
             b"events" => made && e.t == ARRAY && iter(e.v).all(|x| x.t == STR),
             b"on" => what == "update" && e.t == BOOL,
@@ -173,7 +175,7 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
         };
         if !fits {
             return bad(format!(
-                "\"{}\" has no place in \"{what}\", or is wrong. An address takes bucket, url, events (\"stored\", \"deleted\"), prefix and suffix, and \"update\" on as well; all but \"create\" and \"list\" take its id.",
+                "\"{}\" has no place in \"{what}\", or is wrong. An address takes bucket, url or target, events (\"stored\", \"deleted\"), prefix and suffix, and \"update\" on as well; all but \"create\" and \"list\" take its id.",
                 String::from_utf8_lossy(e.key)
             ));
         }
@@ -191,6 +193,10 @@ fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, by: &str, body: &[u
         return list(&mut files, bucket, o);
     }
     let Some(bucket) = bucket else { return bad("\"bucket\" has to say which bucket.") };
+    if let Some(done) = manage_rule(&mut files, what, bucket, body, o)? {
+        report::say('I', "STORAGE", &format!("bucket {bucket}: a rule that tells a target of its files was {done}{}", if by.is_empty() { String::new() } else { format!(" by {by}") }));
+        return Ok(());
+    }
     // (each change reads all addresses of the bucket and writes them)
     let _alone = (what != "test").then(|| Changing::begin(&format!("events of {bucket}"))).transpose()?;
     let mut all = addresses(&of_bucket(&mut files, bucket)?);
@@ -203,7 +209,7 @@ fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, by: &str, body: &[u
                 return bad(format!("A bucket can have {MOST} addresses."));
             }
             if opt_str(body, "url").is_none() {
-                return bad("\"url\" has to say where the messages go.");
+                return bad("\"url\" or \"target\" has to say where the messages go.");
             }
             let mut a = Address { id: hex(&random_bytes::<6>()), salt: hex(&random_bytes::<8>()), stored: true, deleted: true, on: true, ..Address::default() };
             a.set(body)?;
@@ -250,7 +256,7 @@ fn of_bucket(files: &mut Files, bucket: &str) -> Res<Vec<u8>> {
     files.bucket(bucket)?.ok_or_else(|| fault(NS_NOT_FOUND, format!("There is no bucket {bucket}.")))
 }
 /// Senders look for the messages of their address.
-fn prepare(files: &mut Files) -> Res<()> {
+pub(super) fn prepare(files: &mut Files) -> Res<()> {
     let index = doc(|o| {
         o.doc(
             "key",
@@ -286,25 +292,81 @@ fn list(files: &mut Files, bucket: Option<&str>, o: &mut Vec<u8>) -> Res<()> {
                 doc(|o| {
                     o.str("bucket", &name);
                     a.write(o, false);
-                    o.i64("waiting", how.waiting);
-                    if let Some(t) = how.told {
-                        o.date("told", t);
-                    }
-                    if let Some((since, why)) = how.failing {
-                        o.doc(
-                            "failing",
-                            &doc(|o| {
-                                o.date("since", since);
-                                o.str("why", why);
-                            }),
-                        );
-                    }
+                    put_state(&how, o);
                 }),
             ));
         }
+        // (how they do is what their targets say)
+        all.extend(rules::of(&d).into_iter().map(|r| {
+            V::own(
+                DOC,
+                doc(|o| {
+                    o.str("bucket", &name);
+                    r.write(o);
+                }),
+            )
+        }));
     }
     o.raw(ARRAY, b"addresses", &V::array(all).b);
     Ok(())
+}
+/// How many messages wait, when the last one was taken, and what is wrong.
+pub(super) fn put_state(how: &About, o: &mut Vec<u8>) {
+    o.i64("waiting", how.waiting);
+    if let Some(t) = how.told {
+        o.date("told", t);
+    }
+    if let Some((since, why)) = &how.failing {
+        o.doc(
+            "failing",
+            &doc(|o| {
+                o.date("since", *since);
+                o.str("why", why);
+            }),
+        );
+    }
+}
+/// The same command for a rule that names a target (rules.rs). None: it is about an address.
+fn manage_rule(files: &mut Files, what: &str, bucket: &str, body: &[u8], o: &mut Vec<u8>) -> Res<Option<&'static str>> {
+    let (id, target) = (opt_str(body, "id").unwrap_or(""), opt_str(body, "target"));
+    let events = get(body, b"events");
+    let set = |r: &mut Rule| {
+        if let Some(e) = &events {
+            r.set_events(e.items().filter_map(|x| x.as_str()));
+        }
+        for (k, to) in [("prefix", &mut r.prefix), ("suffix", &mut r.suffix)] {
+            *to = opt_str(body, k).map_or(std::mem::take(to), str::to_string);
+        }
+    };
+    let done = match (what, target) {
+        ("create", Some(target)) => {
+            if opt_str(body, "url").is_some() {
+                return bad("Messages go to a \"url\" or to a \"target\", not to both.");
+            }
+            let Some(t) = targets::find(&files.srv, target)? else { return err(NO_SUCH_KEY, format!("There is no target \"{target}\".")) };
+            let mut r = Rule { id: rules::new_id(), target: target.into(), arn: targets::arn(target, t.kind().name), ..Rule::default() };
+            r.set_events(["stored", "deleted"].into_iter());
+            set(&mut r);
+            o.str("id", &r.id);
+            let there = rules::change(files, bucket, |all| {
+                all.push(r);
+                Ok(())
+            })?;
+            (there, "added")
+        }
+        ("create", None) => return Ok(None),
+        _ if !rules::of(&of_bucket(files, bucket)?).iter().any(|r| r.id == id) => return Ok(None),
+        ("update", None) if get(body, b"url").is_none() && get(body, b"on").is_none() => (rules::change(files, bucket, |all| all.iter_mut().find(|r| r.id == id).map(set).ok_or_else(|| fault(NO_SUCH_KEY, "This rule is gone.")))?, "changed"),
+        ("delete", None) => {
+            let there = rules::change(files, bucket, |all| {
+                all.retain(|r| r.id != id);
+                Ok(())
+            })?;
+            (there, "removed")
+        }
+        _ => return bad("This rule names a target. It can be deleted, and its events, prefix and suffix updated. All else is set at the target, with manageFileTargets."),
+    };
+    if done.0 { Ok(Some(done.1)) } else { err(NS_NOT_FOUND, format!("There is no bucket {bucket}.")) }
 }
 #[cfg(test)]
 mod tests {

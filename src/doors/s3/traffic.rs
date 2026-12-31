@@ -187,7 +187,9 @@ fn what(m: Method, q: &Query, bucket: &str, file: &str, about: &'static str, cop
     match m {
         Options => ("preflight", None),
         Get if about == "versions" => ("list versions", lists),
+        Post if about == "select" => ("select", reads),
         _ if !about.is_empty() => (about, None),
+        Post if bucket.is_empty() => ("temporary key", None),
         Get if bucket.is_empty() => ("list buckets", lists),
         Get if file.is_empty() => (if q.has("uploads") { "list uploads" } else { "list" }, lists),
         Get => {
@@ -252,6 +254,7 @@ mod tests {
         assert_eq!(of(Method::Post, "delete", "b", ""), ("delete many", Some(Sum::Deletes)));
         assert_eq!(of(Method::Delete, "uploadId=a", "b", "k"), ("give up upload", None));
         assert_eq!(what(Method::Put, &Query::default(), "b", "", "cors", false), ("cors", None));
+        assert_eq!(what(Method::Post, &Query::default(), "b", "k", "select", false), ("select", Some(Sum::Reads)));
         assert_eq!(what(Method::Get, &Query::default(), "b", "", "versions", false), ("list versions", Some(Sum::Lists)));
     }
     #[test]

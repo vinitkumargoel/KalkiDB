@@ -47,7 +47,7 @@ impl Talk {
                 if !s3::is_name(b) {
                     return failure("Folders at the top are buckets. The name of one has 3 to 63 small letters, digits, dots and dashes, and begins with a letter or a digit.");
                 }
-                if !me.guest.files(vec![need(Act::CreateBucket, b, "")]).make_bucket(b)? {
+                if !me.guest.files(vec![need(Act::CreateBucket, b, "")]).make_bucket_with(b, false)? {
                     return failure("There is a bucket of this name already.");
                 }
                 me.log(b, "made");

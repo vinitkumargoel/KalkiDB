@@ -10,6 +10,7 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, and whole databases deleted. The forms show the same as a command for the shell |
 | Collections | documents as a table or as JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; update or delete all that a filter finds, after it says how many; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines, with the documents after each stage; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes, also those for [search and vector search](search.md); the rules that documents have to follow (a validator or $jsonSchema), with what they apply to and a count of stored documents that break them; sizes. Each collection and tab has its own address. Deleting a collection or a database needs its name typed |
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
+| Event targets | [queues, databases and web addresses](event-targets.md) that are told when files change: how each is doing, a test, and a pause |
 | Console | a shell like mongosh in the browser: [what it can do](#console) |
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
 | Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
@@ -109,6 +110,7 @@ are set in the server's environment, and needs `--auth`:
 | `KALKIDB_SSO_CLIENT_SECRET`, or `…_FILE` | its secret, or a file that holds it |
 | `KALKIDB_SSO_NAME` | what the button says after "Sign in with". Default: single sign-on |
 | `KALKIDB_SSO_CLAIM` | which part of the provider's answer is the user's name. Default: `email`, which the provider has to say it has checked |
+| `KALKIDB_SSO_AUDIENCE` | ids of other applications at the provider, with commas between them, whose tokens also give [a temporary key for files](files.md#temporary-keys) |
 | `KALKIDB_SSO_REDIRECT` | the address to come back to, if it is not the one in the browser, as behind a proxy |
 
 Register `https://<the dashboard>/sso/callback` with the provider as the redirect address. Signing in makes no users: create one first,
@@ -126,7 +128,7 @@ has its own.
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
-  roles, collections, indexes, settings, alerts, shards and the replica set, and that restore a backup.
+  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, and that restore a backup.
 - **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
   which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
 - Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.
@@ -158,7 +160,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
-  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning and a limit at once.
+  opens the settings, copies the address and deletes the bucket. "Create bucket" sets access, versioning, object lock and a limit at once.
   The settings of a bucket have an address too, as `#buckets/photos/settings`, and so has each tab.
 - **The tab Monitoring** shows how much there is in all buckets, how much more the disk takes before uploads are refused, and what deleted files still
   hold. "Health" names damaged files, members of a replica set that lack content, a backup that is behind, uploads that never ended, and limits
@@ -184,13 +186,18 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
 - **Older versions.** In a bucket that keeps versions, the panel of a file shows them: each can be looked at, downloaded, brought back and
   deleted. "Deleted files" shows what was deleted and brings it back.
+- **[Locked files](files.md#locked-files).** In a bucket with object lock, the panel of a file and of each older version says until when it is locked and has
+  the buttons to lock it, change the date and place a legal hold. To end a governance lock early, to change a hold and to set up a bucket's
+  object lock takes a user who may manage `kalkidb_files`. Nobody can end a compliance lock early.
 - **A stored file can't run a script in the dashboard.** PNG, JPEG, GIF, WebP, AVIF, BMP and ICO images are shown, sound and films are played, and
   PDFs open in a tab of their own. Of text, the first 256 KB are shown: JSON in
   colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
+- **Query,** beside a CSV or JSON file, asks it with [SQL](files.md#ask-a-file-with-sql) and shows the first 200 rows. It ends after 20 seconds.
+- **The tab Functions** has the web services that [change files as they are read](files.md#change-a-file-as-it-is-read), for administrators. A link can go through one of them.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
-  delete old files, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
+  delete old files, a limit, tags, webhooks, queues and databases that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
   no rule says otherwise.

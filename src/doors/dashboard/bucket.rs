@@ -5,7 +5,7 @@ use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
 use crate::commands::rights::On;
-use crate::doors::files::{BUCKETS, DB, Files, public, room, rules, tags};
+use crate::doors::files::{BUCKETS, DB, Files, locks, public, room, rules, tags};
 use crate::doors::run;
 use crate::doors::files::uploads::{From, Upload};
 use crate::doors::s3;
@@ -22,7 +22,7 @@ struct By<'a> {
 /// Checks a setting and stores it, in the form that it is kept in. None takes it away. False: there is no such bucket.
 type Set = fn(&mut Files, &str, Option<El>, &By) -> Res<bool>;
 /// The settings that this server knows, by their fields in the document of a bucket. The page has a part for each of cors, versions, rules,
-/// tags, public and most, and shows those that are here. (Addresses that are told of changes have a command of their own.)
+/// tags, public, most and locks, and shows those that are here. (Addresses that are told of changes have a command of their own.)
 const SETTINGS: &[(&str, Set)] = &[
     ("cors", |files, bucket, to, _| s3::set_cors(files, bucket, to)),
     ("versions", |files, bucket, to, _| set_versions(files, bucket, to)),
@@ -30,6 +30,7 @@ const SETTINGS: &[(&str, Set)] = &[
     ("tags", |files, bucket, to, _| set_tags(files, bucket, to)),
     ("public", set_public),
     ("most", |files, bucket, to, _| set_most(files, bucket, to)),
+    ("locks", set_locks),
 ];
 
 /// Uploads on a page.
@@ -148,6 +149,14 @@ fn set_most(files: &mut Files, bucket: &str, to: Option<El>) -> Res<bool> {
         return bad("A limit is a number of bytes or of files.");
     }
     room::set(files, bucket, new.flatten())
+}
+/// How new files are locked. Nobody can take this away again, so it is for those who may open a bucket too.
+fn set_locks(files: &mut Files, bucket: &str, to: Option<El>, by: &By) -> Res<bool> {
+    if !by.opens {
+        return err(UNAUTHORIZED, "Your user may not change how files are locked.");
+    }
+    let Some(to) = to else { return bad("A bucket that can lock files can't lose that again.") };
+    files.set_locks(bucket, &locks::Locks::read(&to)?)
 }
 
 // ---- uploads that have not ended ----

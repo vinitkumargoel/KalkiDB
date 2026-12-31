@@ -1,0 +1,8 @@
+/* Temporary keys, on the tab "Keys" of the page Buckets. */
+.tk { margin-top: 24px }
+.tk-none { padding: 4px 0 }
+.tk-long code { max-height: 96px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap }
+@media (max-width:560px) {
+  main .tk .bk-tall.bk-tall td.bk-two:not(:first-child) { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 16px }
+  .tk td.bk-two:not(:first-child) .help { grid-column: 2 }
+}

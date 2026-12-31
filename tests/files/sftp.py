@@ -568,20 +568,44 @@ def keys_that_end(s):
 
 @test
 def locked_files(s):
-    """A file that nobody may change or delete yet is refused here too, where this server has such locks."""
-    try:
-        s.s3.create_bucket(Bucket="locked", ObjectLockEnabledForBucket=True)
-        s.s3.put_object(Bucket="locked", Key="f", Body=b"kept")
-        s.s3.put_object_legal_hold(Bucket="locked", Key="f", LegalHold={"Status": "ON"})
-    except s.s3.exceptions.ClientError:
-        return "no locks in this server"
+    """What nobody may change or delete yet stays as it is, whatever comes over SFTP."""
+    s.s3.create_bucket(Bucket="locked", ObjectLockEnabledForBucket=True)
+    s.s3.put_object(Bucket="locked", Key="held", Body=b"kept", ObjectLockLegalHoldStatus="ON")
+    s.s3.put_object_lock_configuration(Bucket="locked", ObjectLockConfiguration={"ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "COMPLIANCE", "Days": 1}}})
     c = s.sftp()
-    v = s.s3.head_object(Bucket="locked", Key="f")["VersionId"]
-    # (as over S3, a new version may hide it, and the locked one is still there)
-    put(c, "/locked/f", b"new")
+    with c.open("/locked/d/usual", "wb") as f:   # (it is locked as the bucket says, however it comes)
+        f.write(b"kept")
+        f.utime((1, 1_000_000_000))
+    h = s.s3.head_object(Bucket="locked", Key="d/usual")
+    same((h["ObjectLockMode"], h["Metadata"]), ("COMPLIANCE", {"mtime": "1000000000"}))
+    all = {k: s.s3.head_object(Bucket="locked", Key=k)["VersionId"] for k in ("held", "d/usual")}
+    for k in all:
+        refused(c.utime, f"/locked/{k}", (5, 5))
+    # as over S3, another version may hide it, and the locked one is still there
+    put(c, "/locked/held", b"new")
+    c.remove("/locked/held")
+    c.rename("/locked/d", "/locked/e")
+    c.posix_rename("/locked/e/usual", "/locked/f")
+    c.truncate("/locked/f", 1)
     c.remove("/locked/f")
-    same(s.s3.get_object(Bucket="locked", Key="f", VersionId=v)["Body"].read(), b"kept")
+    same(c.listdir("/locked"), [])
     refused(c.rmdir, "/locked", code="failure")
+    for k, v in all.items():
+        same(s.s3.get_object(Bucket="locked", Key=k, VersionId=v)["Body"].read(), b"kept")
+
+
+@test
+def temporary_keys(s):
+    """They need a session token, for which SFTP has no place, so they are no way in, with or without it."""
+    s.sftp().mkdir("/box")
+    import boto3
+    k = boto3.client("sts", endpoint_url=f"http://127.0.0.1:{s.s3_port}", aws_access_key_id=s.key, aws_secret_access_key=s.secret, region_name="us-east-1").assume_role(RoleArn="arn:aws:iam::000000000000:role/any", RoleSessionName="test")["Credentials"]
+    for pwd in (k["SecretAccessKey"], k["SessionToken"], k["SecretAccessKey"] + k["SessionToken"]):
+        try:
+            s.sftp(k["AccessKeyId"], pwd)
+        except paramiko.AuthenticationException:
+            continue
+        raise AssertionError("let in")
 
 
 # ---- the door itself ----

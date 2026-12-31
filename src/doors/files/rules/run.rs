@@ -42,6 +42,8 @@ struct Seen {
     at: i64,
     /// It is the mark of a deleted file.
     gone: bool,
+    /// It is locked now, so no rule deletes it (locks.rs, which has the last word).
+    locked: bool,
 }
 impl Seen {
     /// None: something of it can't be read, so nobody knows what the rules say of it.
@@ -53,6 +55,7 @@ impl Seen {
             tags: get(d, b"g").map_or(Some(vec![]), |g| tags_of(&g))?,
             at: get(d, b"at").filter(|a| a.t == DATE)?.millis(),
             gone: false,
+            locked: false,
         })
     }
     fn is_for(&self, r: &Rule) -> bool {
@@ -73,7 +76,7 @@ fn old_ones<'r>(rules: &'r [Rule], all: &[Seen], clock: i64) -> Vec<(usize, &'r 
     for (i, pair) in all.windows(2).enumerate() {
         // (it is old since the next one came. But the time of that can be earlier than its own, as uploads overlap)
         let (v, since) = (&pair[1], pair[0].at.max(pair[1].at));
-        let goes = |r: &&Rule| r.on && v.is_for(r) && r.old_days.is_some_and(|d| is_due(after(since, d))) && newer >= r.old_kept.unwrap_or(0);
+        let goes = |r: &&Rule| r.on && !v.locked && v.is_for(r) && r.old_days.is_some_and(|d| is_due(after(since, d))) && newer >= r.old_kept.unwrap_or(0);
         if let Some(r) = rules.iter().find(goes) {
             o.push((i + 1, &r.id[..]));
         }
@@ -416,7 +419,7 @@ impl Job {
             // (the first of a key is its newest, or some are missing)
             if v.latest || !self.held.is_empty() {
                 let c = v.card;
-                self.held.push(Seen { key: c.key, version: c.version, size: c.size as i64, tags: vec![], at: c.at, gone: c.gone });
+                self.held.push(Seen { key: c.key, version: c.version, size: c.size as i64, tags: vec![], at: c.at, gone: c.gone, locked: c.lock.is_on() });
             }
         }
         self.last = r.next;
@@ -530,6 +533,9 @@ mod tests {
         assert_eq!(go(&Rule { old_kept: Some(1), ..r.clone() }, &all, 99), [2, 3]);
         assert_eq!(go(&Rule { old_kept: Some(3), ..r.clone() }, &all, 99), [0; 0]);
         assert_eq!(go(&Rule { on: false, ..r.clone() }, &all, 99), [0; 0]);
+        // a locked one stays, and is one of those that are kept
+        let locked = [on(30, "4"), Seen { locked: true, ..on(20, "3") }, on(10, "2"), on(0, "1")];
+        assert_eq!((go(&r, &locked, 99), go(&Rule { old_kept: Some(2), ..r.clone() }, &locked, 99)), (vec![2, 3], vec![3]));
         assert_eq!(go(&Rule { days: Some(1), ..rule() }, &all, 99), [0; 0]);
         // a newer one whose upload began earlier
         assert_eq!((go(&r, &[on(0, "2"), on(10, "1")], 15), go(&r, &[on(0, "2"), on(10, "1")], 16)), (vec![], vec![1]));

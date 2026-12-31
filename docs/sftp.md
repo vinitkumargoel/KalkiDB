@@ -60,6 +60,7 @@ Wrong passwords are slowed down as at the other doors, and after a few on one co
 - **A folder** is only there with a file in it, or if it was made with `mkdir`.
 - **Permissions and owners** are taken without an error and not kept. Times are, as `mtime` in the file's own words, where rclone has them over S3 too.
 - **Older versions, the bin, links and settings of a bucket** are in the dashboard and over S3. In a bucket that keeps versions, a file that is replaced or deleted here stays as an older one.
+- **Locked files** stay, as over S3: a new file of the same name, a rename or a delete only hides them, and in the dashboard they are still there. Their time can't be set any more once they are stored, which `rclone` needs `--sftp-set-modtime=false` for.
 - **Names** that a path can't have, such as `a//b` or `a/../b`, are left out. S3 can reach them.
 
 ## Limits
