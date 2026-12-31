@@ -680,6 +680,10 @@ def floods(b):
     s, port = b.start("--auth")
     db, w = Wire(s.port, ("boss", PW)), Web(port)
     w.sign_in()
+    threads = lambda: int(re.search(r"Threads:\s+(\d+)", open(f"/proc/{s.proc.pid}/status").read())[1])
+    same(w.run({"ping": 1}), "ok")
+    time.sleep(.5)
+    before = threads()   # (each part of the server that works in the background has one)
     # connections that never say anything, or say it slowly: the database goes on, and they are gone after ten seconds
     idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(300)]
     for c in idle[:100]:
@@ -691,7 +695,6 @@ def floods(b):
     for _ in range(200):
         db.run({"ping": 1, "$db": "admin"})
     assert time.time() - t < 2
-    threads = lambda: int(re.search(r"Threads:\s+(\d+)", open(f"/proc/{s.proc.pid}/status").read())[1])
     assert threads() < 60, threads()
     time.sleep(11)
     same(w.run({"ping": 1}), "ok")
@@ -700,7 +703,7 @@ def floods(b):
     with concurrent.futures.ThreadPoolExecutor(16) as pool:
         same(set(pool.map(lambda _: w.run({"ping": 1}), range(2000))), {"ok"})
     time.sleep(.5)
-    assert threads() < 20, threads()
+    assert threads() <= before, (threads(), before)
 
 
 @test
