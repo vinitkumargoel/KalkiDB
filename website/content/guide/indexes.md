@@ -50,6 +50,8 @@ db.users.createIndex({ name: 1 }, { collation: { locale: "en", strength: 2 } })
 db.users.find({ name: "USER7" }).collation({ locale: "en", strength: 2 })
 ```
 
+One index can also answer a query alone, without reading the documents, when it has every field that the query asks about and shows (a covered query). Each part of an `$or` can use an index of its own.
+
 ## See whether it is used
 
 `explain` tells how the server worked out a query:
@@ -84,6 +86,14 @@ db.sessions.insertOne({ user: "ann", seen: new Date() })
 
 A document goes about an hour after the time in `seen`. With `expireAfterSeconds: 0` the field itself says when, so each document can have a time of its own.
 
+## Index a large collection
+
+`createIndex` on a collection that has documents builds the index from them, using the cores that have nothing else to do. From a terminal it is one command:
+
+```bash
+kalkidb create-index shop.orders '{"city": 1, "amount": -1}'
+```
+
 ## How much memory indexes need
 
 > [!WARNING]
@@ -96,4 +106,4 @@ Reckon with 10 bytes for each document, 13 more for each index on it, and 25 whe
 - **It can leave out the first field.** With an index on `{ status: 1, day: 1 }`, a query for `day` alone uses it too, if there are few different values of `status`.
 - **It can help a longer sort.** For the first documents by `{ ts: 1, _id: 1 }`, an index on `ts` is enough.
 
-Next: [search text, places and vectors](search.md).
+**Next:** [search text, places and vectors](search.md).

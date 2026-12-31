@@ -4,7 +4,7 @@ import { published } from "../site";
 import { href, type GuidePage } from "./pages";
 
 // These pages tell how to get something out of the repository.
-export const needsRepository = ["install", "embedded", "node-clients"];
+export const needsRepository = ["install", "first-steps", "embedded", "node-clients"];
 export const notPublic = "KalkiDB's source, downloads and Docker image can't be reached by everyone yet. This page describes how it works once they can.";
 
 /** The text of one page. `depth` is the level of its title: 1 alone, 2 within the whole guide. */

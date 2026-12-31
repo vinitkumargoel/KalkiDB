@@ -1,6 +1,6 @@
 ---
 title: Install
-description: "Install KalkiDB with Docker, as a Linux package or service, or build it from source with Rust. Also how to run it on Windows and macOS."
+description: "Install KalkiDB with Docker, a Linux package or installer, or build it from source with Rust. Also Windows, macOS, checking and removing it."
 seo: "Install with Docker, Linux or from source | KalkiDB"
 group: Start here
 order: 2
@@ -19,15 +19,16 @@ KalkiDB is a single program, a server, with nothing to install beside it. Choose
 
 ## Run it with Docker
 
-To try it, reachable from this machine only:
+To try it, with the database and the dashboard reachable from this machine only:
 
 ```bash
-docker run -d --name kalkidb -p 127.0.0.1:27017:27017 -v kalkidb-data:/data \
+docker run -d --name kalkidb -v kalkidb-data:/data \
+  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \
   -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD=change-me \
-  ghcr.io/vinitkumargoel/kalkidb:latest
+  ghcr.io/vinitkumargoel/kalkidb:latest --dashboard 0.0.0.0:28017
 ```
 
-The image always asks for a sign-in, so the command makes a first user, `admin`. Open a shell in the container, and type the password at the prompt:
+The image always asks for a sign-in, so the command makes a first user, `admin`, with the password `change-me`: choose your own. The [dashboard](dashboard.md) is at <http://localhost:28017>. Open a shell in the container, and type the password at the prompt:
 
 ```bash
 docker exec -it kalkidb kalkidb shell -u admin
@@ -81,6 +82,8 @@ Options of the server go after the image's name, or into `command:`. The image i
 > [!WARNING]
 > Docker opens published ports past the machine's firewall. Keep `127.0.0.1:` in front of them unless other machines need the database, and then [use TLS](security.md#encrypt-connections).
 
+To stop and start it again, use `docker stop kalkidb` and `docker start kalkidb`. The data stays in the volume `kalkidb-data`.
+
 ## Linux installer
 
 Download the `linux-….tar.gz` for your processor, or the one for Alpine, with `SHA256SUMS` beside it. In that folder:
@@ -113,13 +116,16 @@ Server options go into the settings file, on one line:
 KALKIDB_OPTIONS="--auth --compress"
 ```
 
-It needs glibc 2.27 or later (Debian 10, Ubuntu 18.04, Red Hat 8 and newer), on x86-64 or 64-bit ARM.
+It needs glibc 2.27 or later (Debian 10, Ubuntu 18.04, Red Hat 8 and newer), on x86-64 or 64-bit ARM. On Alpine, use `rc-service kalkidb status` and `rc-service kalkidb restart`, and read the log in `/var/log/kalkidb.log`.
+
+To remove it, and keep the data and the settings: `sudo sh /usr/local/share/kalkidb/uninstall.sh`. [Update KalkiDB](updating.md) says how to take a newer version.
 
 ## Linux package
 
 ```bash
 sudo apt install ./kalkidb-<version>-linux-x86_64.deb      # Debian, Ubuntu
 sudo dnf install ./kalkidb-<version>-linux-x86_64.rpm      # Red Hat, Fedora, Amazon Linux
+sudo zypper install --allow-unsigned-rpm ./kalkidb-<version>-linux-x86_64.rpm   # openSUSE
 sudo systemctl enable --now kalkidb
 ```
 
@@ -138,7 +144,7 @@ cargo build --release
 
 The last line starts the server. The program is `target/release/kalkidb`: copy it into a folder of your `PATH` to call it `kalkidb`, as the guide does.
 
-`tools/tuned.sh` makes the build that the downloads have, which writes about a tenth faster. It takes about three times as long.
+`tools/tuned.sh` makes the build that the downloads have, which writes about a tenth faster. It takes about three times as long, and needs `rustup component add llvm-tools` once.
 
 ## Run it on Windows
 
@@ -170,4 +176,6 @@ kalkidb status
 
 This answers with one line of JSON that begins with `{"ok":1`. With Docker, `docker ps` shows the container as `healthy`. If MongoDB has port 27017 already, start KalkiDB with `--port 27018`. The dashboard is then on 28018, always 1000 above.
 
-Next: [store and find your first documents](first-steps.md).
+If a sign-in is on, add `-u admin`, or give the address with the user in it: see [the shell](shell.md#sign-in-with-a-user-and-password).
+
+**Next:** [store and find your first documents](first-steps.md).

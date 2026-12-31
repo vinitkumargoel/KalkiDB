@@ -77,6 +77,23 @@ db.books.estimatedDocumentCount()                      // of the whole collectio
 db.books.distinct("tags")
 ```
 
+## Read many results
+
+A `find` gives its answer in batches. The shell shows 20 documents, and `it` shows the next. In a program, loop over the cursor and the driver fetches the rest as you go:
+
+```js tab="Node.js"
+for await (const book of books.find({ year: { $gte: 1930 } })) {
+  console.log(book.title);
+}
+```
+
+```python tab="Python"
+for book in books.find({"year": {"$gte": 1930}}):
+    print(book["title"])
+```
+
+To page through a long list, sort by an indexed field and ask for what comes after the last one you showed, as `{ _id: { $gt: lastId } }`. A large `skip` has to walk past all that it skips.
+
 ## Update documents
 
 ```js title="shell"
@@ -115,7 +132,7 @@ db.books.updateMany({}, [{ $set: { label: { $concat: ["$title", " (", { $toStrin
 db.books.findOneAndUpdate({ _id: 1, stock: { $gt: 0 } }, { $inc: { stock: -1 } }, { returnDocument: "after" })
 ```
 
-Nobody else can take the same item in between, which makes this right for counters, stocks and queues.
+Nobody else can take the same item in between, which makes this right for counters, stocks and queues. `findOneAndReplace` and `findOneAndDelete` work the same way.
 
 ## Delete documents
 
@@ -154,7 +171,7 @@ db.payments.insertOne({ order: 7, amount: 90 }, { writeConcern: { w: 1, j: true 
 
 ## Numbers, dates and other types
 
-All 25 BSON types work, `Decimal128` with exact arithmetic too. In the shell:
+All BSON types of MongoDB work, `Decimal128` with exact arithmetic too. In the shell:
 
 ```js title="shell"
 db.types.insertOne({
@@ -165,4 +182,6 @@ db.types.insertOne({
 
 Use `Decimal128` for money, and store images and other files as binary or in [file storage](files.md), not as base64 text.
 
-Next: [group and calculate with aggregation](aggregation.md), or [make your queries fast with indexes](indexes.md).
+Files larger than 16 MB go into [file storage](files.md), or into GridFS through your driver.
+
+**Next:** [group and calculate with aggregation](aggregation.md), or [make your queries fast with indexes](indexes.md).
