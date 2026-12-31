@@ -1,0 +1,24 @@
+---
+import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Opening from "../ui/Opening.astro";
+import OneLine from "../home/OneLine.astro";
+import Compatibility from "../home/Compatibility.astro";
+---
+
+<Page
+  title="MongoDB-compatible database in Rust: what works in KalkiDB"
+  description="Which MongoDB features work in KalkiDB, compared answer by answer with a real MongoDB 9.0.9, what differs, and how to move your data over and back."
+>
+  <Opening
+    title="Speaks MongoDB, so your drivers stay"
+    lead="Your drivers, mongosh and Mongoose connect as they are. We compare each answer with a real MongoDB 9.0.9 and list what differs."
+  >
+    <a class="button main" href="/guide/move-from-mongodb">Move from MongoDB</a>
+    <a class="button" href="/guide/limits">See the limits</a>
+  </Opening>
+  <Band><OneLine /></Band>
+  <Band tone="canvas"><Compatibility /></Band>
+  <Closing main={{ href: "/guide/move-from-mongodb", label: "Move from MongoDB" }} />
+</Page>

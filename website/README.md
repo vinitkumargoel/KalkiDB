@@ -14,9 +14,11 @@ node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault t
 | --- | --- |
 | `src/styles/tokens.css` | the colours of [DESIGN.md](../DESIGN.md) under the same names, and the site's sizes |
 | `src/styles/base.css` | type, links, buttons and the width of a page |
+| `src/ui/` | the parts that all pages share. See [Build a page](#build-a-page) |
 | `src/layouts/Page.astro` | what every page has: the head, the header and the footer |
-| `src/site.ts` | the links in the header, and whether the repository and the downloads are public |
+| `src/site.ts` | the headline, the one sentence that says what KalkiDB is, the links in the header, and whether the repository and the downloads are public |
 | `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
+| `src/pages/ai-agents.astro`, `mongodb-compatibility.astro`, `s3-compatible-storage.astro`, `serverless.astro` | one page for each reason to choose KalkiDB. They say why, and the guide says how |
 | `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
 | `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group`, `order` and `seo` (its `<title>`, at most 60 characters) on top. It becomes `/guide/<slug>` |
 | `src/pages/guide/`, `src/guide/` | how the guide looks, its search, and what its Markdown can do |
@@ -28,6 +30,23 @@ node tools/check_seo.mjs   # after a build: exits with 1 if a page has a fault t
 - **Nothing loads from other sites:** fonts and scripts are part of the build.
 - **`published` in `src/site.ts`** is off while the repository is private. Turn it on in the change that makes it public: the links to GitHub and the commands to install then appear.
 - **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines. Without it there is no canonical address, share picture or `sitemap.xml`, and no address is made up. Run the check with the same `SITE_URL`.
+
+## Build a page
+
+A page is a stack of full-width bands, as the database in the logo is a stack of layers: `<Opening>` on dark steel, bands on the page's colour and on `canvas`, at most one more on `steel`, then `<Closing>` in red and the footer. [DESIGN.md](../DESIGN.md#9-the-website) has the rules. Each part of `src/ui/` says on top how it is used:
+
+| Part | For |
+| --- | --- |
+| `Opening` | the one `h1` of a page, its sentence and buttons, with room for a picture beside or under them |
+| `Band` | a band: `tone`, and `lid` for the round lower edge. The section in it brings its own `class="wrap"` |
+| `Head` | the heading of a section: `id`, `title`, `lead`, `link` |
+| `Code` | code with its file's name, a copy button and marked lines. Always on steel |
+| `Tabs` | a few views of one thing, with the arrow keys. `frame="code"` around `<Code bare>` |
+| `Mark` | works, partly or not there, with a sign and a word |
+| `Closing` | the last band, with what to do now and the word on the beta |
+
+- Colours are names of `tokens.css`. A `data-tone` changes what the names stand for, so a part looks right on every ground without rules of its own. Only pictures have to choose: on steel, take the one for the dark theme.
+- `.button` and `.button.main`, `.more-link`, `.lead`, `.muted`, `.sr` and `.wrap` are in `base.css`.
 
 ## Search engines and AI assistants
 

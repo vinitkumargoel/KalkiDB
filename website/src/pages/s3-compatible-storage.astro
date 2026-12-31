@@ -1,0 +1,22 @@
+---
+import Page from "../layouts/Page.astro";
+import Band from "../ui/Band.astro";
+import Closing from "../ui/Closing.astro";
+import Opening from "../ui/Opening.astro";
+import Together from "../home/Together.astro";
+---
+
+<Page
+  title="Self-hosted S3-compatible storage with a database: KalkiDB"
+  description="S3-compatible file storage inside a MongoDB-compatible database server. Use aws cli, boto3 and the AWS SDKs, with one backup for documents and files."
+>
+  <Opening
+    title="S3-compatible storage, inside your database server"
+    lead="Keep files beside your documents. The aws command line, boto3 and the AWS SDKs work with it, and one backup holds both."
+  >
+    <a class="button main" href="/guide/files">Store your first file</a>
+    <a class="button" href="/guide">Read the guide</a>
+  </Opening>
+  <Band><Together /></Band>
+  <Closing main={{ href: "/guide/files", label: "Store your first file" }} />
+</Page>

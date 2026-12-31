@@ -1,5 +1,6 @@
 ---
 import Page from "../layouts/Page.astro";
+import Closing from "../ui/Closing.astro";
 import "../numbers/numbers.css";
 import html from "../numbers/numbers.html?raw"; // made by numbers/build.mjs from ../docs
 ---
@@ -8,6 +9,7 @@ import html from "../numbers/numbers.html?raw"; // made by numbers/build.mjs fro
   <div class="wrap" style="padding-block: clamp(2.5rem, 6vw, 5rem) var(--section)">
     <Fragment set:html={html} />
   </div>
+  <Closing />
 </Page>
 <script>
   import "../numbers/numbers.js";

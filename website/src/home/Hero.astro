@@ -1,4 +1,5 @@
 ---
+import { headline } from "../site";
 import Symbol from "./Symbol.astro";
 
 // The one server's four ports. All but the first are off until their option is given, with --auth.
@@ -13,10 +14,9 @@ const ports = [
 <section class="wrap hero">
   <div class="words">
     <h1>
-      <span class="term">AI-first database.</span> <span class="term">MongoDB-compatible.</span> <span class="term">S3-compatible.</span>
-      <span class="one">One server, written in Rust.</span>
+      {headline}
     </h1>
-    <p class="lead">MongoDB drivers and S3 libraries connect as they are. AI agents such as Claude Code and Cursor connect over MCP, and serverless functions over HTTP.</p>
+    <p class="lead">One server, written in Rust. MongoDB drivers and S3 libraries connect as they are. AI agents such as Claude Code and Cursor connect over MCP, and serverless functions over HTTP.</p>
     <div class="buttons">
       <a class="button main" href="/guide">Read the guide</a>
       <a class="button" href="/numbers">See the numbers</a>
