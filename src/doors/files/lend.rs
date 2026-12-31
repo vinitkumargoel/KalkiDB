@@ -135,7 +135,18 @@ pub(in crate::doors) fn serve(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let lent = LENT.get().is_some_and(|l| l.iter().any(|d| d == dir));
     let r = if lent { step(cx, dir, o) } else { Err(io::Error::new(ErrorKind::NotFound, "that server does not lend this directory (--filesLend)")) };
     if let Err(e) = r {
-        o.str("e", if sys::is_disk_full(&e) { "full" } else if e.kind() == ErrorKind::NotFound { "gone" } else if e.kind() == ErrorKind::StaleNetworkFileHandle { "stale" } else { "bad" });
+        o.str(
+            "e",
+            if sys::is_disk_full(&e) {
+                "full"
+            } else if e.kind() == ErrorKind::NotFound {
+                "gone"
+            } else if e.kind() == ErrorKind::StaleNetworkFileHandle {
+                "stale"
+            } else {
+                "bad"
+            },
+        );
         o.str("why", &e.to_string());
     }
     Ok(())

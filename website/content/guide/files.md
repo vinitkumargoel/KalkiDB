@@ -250,6 +250,19 @@ For addresses such as `photos.files.example.com`, start with `--s3Domain files.e
 - `--compress` makes PDFs and text smaller. Photos stay as they are.
 - When the disk is nearly full, uploads are refused with the status 507, and the database goes on.
 
+### Several drives
+
+With `--filesOn` stored files are spread over 2 to 16 drives, with spare pieces, and some of the drives may fail without a file being lost: 1 of 2 or 3, 2 of 4 to 7. It is off unless you give it.
+
+```bash
+kalkidb --dbpath ./data --auth --s3 31017 --filesOn /mnt/disk1/files,/mnt/disk2/files,/mnt/disk3/files,/mnt/disk4/files
+```
+
+- Files that are stored already move there in the background.
+- The dashboard's page Server, tab Drives, shows each drive and replaces one that has failed.
+- 100 GB of files take 200 GB on four drives, and 150 GB on six.
+- It protects from disks that fail, not from the loss of the machine: the list of the files stays in the data folder of that server. For that, use a [replica set](replica-sets.md) or [a backup](backups.md).
+
 ## When a real S3 is better
 
 - **Your files must survive the loss of a building or an account.** Amazon S3 keeps them in several data centres. Here they are on one disk, or on those of your replica set, and a backup elsewhere is up to you.

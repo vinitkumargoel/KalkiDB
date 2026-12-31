@@ -44,6 +44,9 @@ These are the options of the server itself. Options go behind the program's name
 | `--s3 <address:port>` | [file storage](files.md), by convention on port 31017 |
 | `--s3Proxy <addresses>` | web servers in front of it that are believed |
 | `--s3Domain <names>` | domains below which each bucket has a name of its own |
+| `--filesOn <folders>` | spreads stored files [over several drives](files.md#several-drives), of which some may fail |
+| `--filesSpare <n>` | how many of them may fail, 1 of 2 or 3 and 2 of 4 to 7 unless given |
+| `--filesLend <folders>` | lets other servers with the same `--keyFile` use these folders as drives |
 | `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files), as webhooks, queues or databases |
 
 A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).
@@ -123,6 +126,8 @@ TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setPar
 | `--configdb` | no `--dbpath`, `--replSet`, `--compress` or `--backupTo` |
 | `--backupKey`, `--backupEvery`, `--backupFull`, `--backupKeep` | only with `--backupTo` |
 | `--s3Proxy`, `--s3Log`, `--s3Domain` | only with `--s3` |
+| `--filesSpare` | only with `--filesOn` |
+| `--filesLend` | only with `--keyFile` |
 | `--httpProxy` | only with `--http` |
 | `--repairTo` | only with `--dbpath` |
 

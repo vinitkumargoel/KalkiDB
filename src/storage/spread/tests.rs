@@ -87,7 +87,8 @@ impl World {
                 Ok(b) => assert!(b == content(*seed, *n), "{when}: a file of {n} bytes is not what was stored"),
                 Err(e) => {
                     let hex = format!("{id:x?}");
-                    panic!("{hex} {} a file of {n} bytes can't be read: {e}. {when}\nNow: {}\nwhen it was stored: {}", id[11], self.b().told(), self.then[id])}
+                    panic!("{hex} {} a file of {n} bytes can't be read: {e}. {when}\nNow: {}\nwhen it was stored: {}", id[11], self.b().told(), self.then[id])
+                }
             }
         }
     }

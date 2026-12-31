@@ -12,8 +12,8 @@
 //! of these 64 bytes. It is the same in all parts, and says that this part has all shards and that all are on disk.
 use super::code::Code;
 use super::drive::Drive;
-use super::pool::Drives;
 use super::place::Shard;
+use super::pool::Drives;
 use crate::types::bson::{hash_bytes, random_bytes, rd32, rd64};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
@@ -268,7 +268,12 @@ impl Spread {
     fn right_shards(&self, parts: &[Option<Held>], f: &Got) -> usize {
         let (phys, n) = (f.phys as u64, HEAD + self.code.shard(f.len as usize));
         let whole = parts.iter().enumerate().filter_map(|(p, h)| Some((p, h.as_ref().filter(|h| h.whole && h.drive.reads())?)));
-        let asked: Vec<_> = whole.map(|(p, h)| { let file = h.file.clone(); (p, h.drive.ask(move |_| file.read(phys, n))) }).collect();
+        let asked: Vec<_> = whole
+            .map(|(p, h)| {
+                let file = h.file.clone();
+                (p, h.drive.ask(move |_| file.read(phys, n)))
+            })
+            .collect();
         let mut tries: BTreeMap<u64, usize> = BTreeMap::new();
         for (p, r) in asked {
             if let Some((h, _)) = r.get().ok().as_deref().and_then(|b| self.intact(p, f, b, 0)) {
@@ -574,7 +579,11 @@ impl Spread {
         for patient in [false, true] {
             let mut slow = vec![];
             for (p, h, r) in asked {
-                let got = if patient { r.get() } else if let Some(got) = r.get_within(SOON) { got } else {
+                let got = if patient {
+                    r.get()
+                } else if let Some(got) = r.get_within(SOON) {
+                    got
+                } else {
                     slow.push((p, h, r));
                     continue;
                 };
@@ -621,9 +630,7 @@ impl Drop for Spread {
         for (n, h) in i.parts.drain(..).enumerate() {
             if let Some(h) = h {
                 let all = self.all.clone();
-                drop(h.drive.ask_if(h.drive.reads(), move |p| {
-                    p.remove(&name(id, n)).inspect_err(|_| all.look_again())
-                }));
+                drop(h.drive.ask_if(h.drive.reads(), move |p| p.remove(&name(id, n)).inspect_err(|_| all.look_again())));
             }
         }
     }

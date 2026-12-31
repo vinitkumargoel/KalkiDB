@@ -22,7 +22,7 @@ const DRIVES = {
     if (d.state === "less") return ["warn", `<b>${failed}Every file is still readable, and ${d.mayFail === 1 ? "one more" : `${num(d.mayFail)} more`} may fail.</b> ${DRIVES.help(d, bad)}`];
     return ["ok", "All files are safe."];
   },
-  help: (d, bad) => bad ? "Bring them back or replace them, below." : "The pieces that are missing are being made again.",
+  help: (d, bad) => bad ? bad === 1 ? "Bring it back or replace it, below." : "Bring them back or replace them, below." : "The pieces that are missing are being made again.",
   /** A line for Health on the page Buckets. */
   check() {
     const d = DRIVES.now(), show = btn("drives", "Show drives", "link");

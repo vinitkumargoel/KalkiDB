@@ -94,7 +94,15 @@ fn walk(f: &dyn Shard, vol: u64, part: usize, len: u64) -> Walked {
 impl Spread {
     /// Opens a volume of which these parts were found. None: there are too few of them.
     pub(super) fn open(all: &Arc<Drives>, vol: u64, parts: &[(usize, Arc<Drive>)]) -> io::Result<Option<Arc<Spread>>> {
-        let asked: Vec<_> = parts.iter().map(|(n, d)| (d, { let n = *n; d.ask_if(d.reads(), move |p| look(p, vol, n)) })).collect();
+        let asked: Vec<_> = parts
+            .iter()
+            .map(|(n, d)| {
+                (d, {
+                    let n = *n;
+                    d.ask_if(d.reads(), move |p| look(p, vol, n))
+                })
+            })
+            .collect();
         let mut found: Vec<(Found, u64)> = vec![];
         for (drive, r) in asked {
             match r.get() {

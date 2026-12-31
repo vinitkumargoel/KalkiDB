@@ -40,7 +40,13 @@ impl How {
 /// seconds to turn again.)
 const ANSWER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 6 } else { 30 });
 /// How long nothing is written to a drive after an error: the first time, and at most.
-const REST: (Duration, Duration) = if cfg!(test) { (Duration::from_millis(5), Duration::from_millis(20)) } else if cfg!(debug_assertions) { (Duration::from_secs(1), Duration::from_secs(8)) } else { (Duration::from_secs(60), Duration::from_secs(3600)) };
+const REST: (Duration, Duration) = if cfg!(test) {
+    (Duration::from_millis(5), Duration::from_millis(20))
+} else if cfg!(debug_assertions) {
+    (Duration::from_secs(1), Duration::from_secs(8))
+} else {
+    (Duration::from_secs(60), Duration::from_secs(3600))
+};
 /// Who has gone so long without an error begins with a short rest again.
 const WELL: Duration = Duration::from_secs(4 * 3600);
 /// A few errors while reading are bad places of a disk. So many in a minute are more than that.

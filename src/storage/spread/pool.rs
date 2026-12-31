@@ -14,9 +14,21 @@ use std::time::{Duration, Instant};
 /// A second copy of a drive's card.
 const CARD2: &str = "kalkidb.drive.copy";
 /// So often each drive is asked whether it is still there.
-const PROBE: Duration = Duration::from_millis(if cfg!(test) { 2 } else if cfg!(debug_assertions) { 1000 } else { 5000 });
+const PROBE: Duration = Duration::from_millis(if cfg!(test) {
+    2
+} else if cfg!(debug_assertions) {
+    1000
+} else {
+    5000
+});
 /// How long a volume waits that could not be healed.
-const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 5 } else if cfg!(debug_assertions) { 2000 } else { 60_000 });
+const AGAIN: Duration = Duration::from_millis(if cfg!(test) {
+    5
+} else if cfg!(debug_assertions) {
+    2000
+} else {
+    60_000
+});
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -321,7 +333,11 @@ impl Drives {
         if same {
             return;
         }
-        if seen.how == How::Good { d.is_good() } else { d.is(seen.how, seen.why.clone()) }
+        if seen.how == How::Good {
+            d.is_good()
+        } else {
+            d.is(seen.how, seen.why.clone())
+        }
         // (where a drive was replaced, the old one is not told of any more)
         if self.quiet || seen.how == How::Other && self.leaves(d.id) {
             return;
@@ -686,11 +702,16 @@ impl Spread {
         if sealed.is_none() && had.as_ref().is_some_and(|h| h.whole) {
             return;
         }
-        let Ok(Some((file, sum))) = d.ask_if(d.reads(), move |p| {
-            let Some(f) = p.open(&name(vol, part))? else { return Ok(None) };
-            let sum = super::open::tail(&*f, vol)?.0.map(|x| x.sum);
-            Ok(Some((f, sum)))
-        }).get() else { return };
+        let Ok(Some((file, sum))) = d
+            .ask_if(d.reads(), move |p| {
+                let Some(f) = p.open(&name(vol, part))? else { return Ok(None) };
+                let sum = super::open::tail(&*f, vol)?.0.map(|x| x.sum);
+                Ok(Some((f, sum)))
+            })
+            .get()
+        else {
+            return;
+        };
         let whole = sealed.is_some() && sum == sealed;
         let mut i = self.change();
         if let Some(h) = i.parts.get_mut(part)

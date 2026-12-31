@@ -86,7 +86,13 @@ impl Conf {
         let d = &b[HEADER + 8..];
         let one = |e: El| One { id: opt_int(e.v, "id", 0) as u64, place: opt_str(e.v, "place").unwrap_or("").into(), fresh: opt_bool(e.v, "fresh", false), leaves: opt_bool(e.v, "leaves", false) };
         let drives = get(d, b"drives").iter().flat_map(|l| l.items()).map(one).collect();
-        Ok(Some(Conf { set: opt_int(d, "set", 0) as u64, runs: get(d, b"runs").iter().flat_map(|l| l.items()).filter_map(|e| e.as_i64()).map(|n| n as u64).collect(), spare: opt_int(d, "spare", 0) as usize, on: opt_bool(d, "on", false), drives }))
+        Ok(Some(Conf {
+            set: opt_int(d, "set", 0) as u64,
+            runs: get(d, b"runs").iter().flat_map(|l| l.items()).filter_map(|e| e.as_i64()).map(|n| n as u64).collect(),
+            spare: opt_int(d, "spare", 0) as usize,
+            on: opt_bool(d, "on", false),
+            drives,
+        }))
     }
     /// Is on disk when this returns.
     pub(super) fn store(&self, dir: &Path) -> io::Result<()> {

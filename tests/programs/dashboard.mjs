@@ -367,12 +367,13 @@ const tests = {
     await said("Some files can't be read until enough drives come back.");
     await p.setViewportSize({ width: 390, height: 860 });
     same(await p.evaluate(() => document.documentElement.scrollWidth), 390);
+    await wait(500);
     await p.shot("drives-phone");
     [1, 3, 4].forEach(back);
     await said("All files are safe.");
     await ended(p);
     const dark = await open(server, { theme: "dark" });
-    await dark.screen("files"); await dark.click("[role=tab]:text('Monitoring')");
+    await dark.screen("buckets"); await dark.click("[role=tab]:text('Monitoring')");
     await dark.click("button:text('Show drives')");
     await dark.waitForSelector("#drives .dr-one");
     await dark.shot("drives-dark");

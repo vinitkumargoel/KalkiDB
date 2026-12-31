@@ -67,7 +67,13 @@ impl Spread {
             }
             let front = Front { d: self.code.d, p: self.code.p, part, vol: self.id, set: self.all.set() }.write();
             let file = temp(self.id, part);
-            match drive.ask(move |p| { let f = p.create(&file)?; f.write(0, &front).map(|()| f) }).get() {
+            match drive
+                .ask(move |p| {
+                    let f = p.create(&file)?;
+                    f.write(0, &front).map(|()| f)
+                })
+                .get()
+            {
                 Ok(file) => new.push(New { part, drive, file }),
                 Err(e) => drive.failed(&e),
             }
@@ -126,7 +132,13 @@ impl Spread {
         end.map_or(Ok(()), |(phys, b)| self.put(new, phys, &mut |_| b.clone()))
     }
     fn put(&self, new: &mut Vec<New>, at: u64, what: &mut dyn FnMut(usize) -> Vec<u8>) -> io::Result<()> {
-        let asked: Vec<_> = new.iter().map(|n| { let (b, f) = (what(n.part), n.file.clone()); n.drive.ask_if(n.drive.writes(), move |_| f.write(at, &b)) }).collect();
+        let asked: Vec<_> = new
+            .iter()
+            .map(|n| {
+                let (b, f) = (what(n.part), n.file.clone());
+                n.drive.ask_if(n.drive.writes(), move |_| f.write(at, &b))
+            })
+            .collect();
         let done: Vec<io::Result<()>> = asked.into_iter().map(|r| r.get()).collect();
         Self::sift(new, done, self.id)
     }
@@ -193,7 +205,15 @@ impl Spread {
         for run in frames.chunk_by(|a, b| b.phys / RUN_OF == a.phys / RUN_OF) {
             let (first, last) = (run[0].phys as u64, run[run.len() - 1]);
             let n = (last.phys as u64 - first) as usize + HEAD + self.code.shard(last.len as usize);
-            let asked: Vec<_> = parts.iter().enumerate().filter_map(|(p, h)| Some((p, h.as_ref().filter(|h| h.whole && h.drive.reads())?))).map(|(p, h)| { let f = h.file.clone(); (p, h, h.drive.ask(move |_| f.read(first, n))) }).collect();
+            let asked: Vec<_> = parts
+                .iter()
+                .enumerate()
+                .filter_map(|(p, h)| Some((p, h.as_ref().filter(|h| h.whole && h.drive.reads())?)))
+                .map(|(p, h)| {
+                    let f = h.file.clone();
+                    (p, h, h.drive.ask(move |_| f.read(first, n)))
+                })
+                .collect();
             let mut tries: Vec<Option<u64>> = vec![None; run.len()];
             for (p, h, r) in asked {
                 let b = r.get();
