@@ -191,7 +191,7 @@ const tests = {
     same(Object.keys(declared).length > 100, true);
     same(Object.entries(declared).filter(([, f]) => f.length > 1), []);
     // what each script puts into the shared lists, looked at after each of them
-    await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); had[id] = [f, v] } } });
+    await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
     await p.route("**/*.js", async r => {
       const got = await r.fetch(), f = new URL(r.request().url()).pathname.slice(1);
       await r.fulfill({ response: got, body: `${await got.text()}\n;{ const l = {}; try { l.ACT = ACT } catch { } try { l.FORMS = FORMS } catch { } try { l.V = V } catch { } noted(${JSON.stringify(f)}, l) }` });
@@ -954,6 +954,14 @@ const tests = {
     await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
     await p.waitForSelector("tr:has-text('invoice.txt')");
     same(await p.locator(".path b").textContent(), "b");
+    // in this folder only, or in all of the bucket
+    await find({ text: "invoice" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
+    await p.click(".seg button:text-is('This folder')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 1 && document.querySelector('[data-act=lookhere][data-arg="1"]').ariaPressed === "true");
+    await p.click(".seg button:text-is('Whole bucket')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 2);
+    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
+    await p.waitForSelector("tr:has-text('invoice.txt')");
     await p.goBack();
     await p.waitForSelector("tr:has-text('film.webm')");
     // a bucket that is not there: no other one is opened in its place
