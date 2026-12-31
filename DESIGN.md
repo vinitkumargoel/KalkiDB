@@ -5,7 +5,7 @@ Change this file in the same commit as the design it describes.
 
 ## 1. Feel
 
-Plain, strong and fast. Steel does the work and one sharp red marks the thing that matters.
+Plain, strong and fast, and at home beside the consoles that people know from their cloud. Grey does the work and one sharp red marks the thing that matters.
 A screen with red in more than two or three places has too much of it.
 
 ## 2. Logo
@@ -35,23 +35,25 @@ Use the names, never the codes, in dashboard code. `Contrast` is against the pag
 
 | Name | Light | Contrast | Dark | Contrast | Use |
 | --- | --- | ---: | --- | ---: | --- |
-| `page` | `#ffffff` | | `#16191d` | | Page background |
-| `panel` | `#f4f5f6` | | `#20252b` | | Cards, table headers, inputs |
-| `line` | `#d9dde1` | | `#343b43` | | Borders and dividers, decoration only |
-| `ink` | `#16191d` | 17.6 | `#f2f3f5` | 15.9 | Text, main buttons |
-| `muted` | `#59616b` | 6.3 | `#a3abb5` | 7.6 | Labels, help text, input borders |
-| `accent` | `#cf1f35` | 5.4 | `#ff4d5e` | 5.4 | Selected item, focus ring, the key line of a chart |
+| `page` | `#fafafa` | | `#0c0c0f` | | Page background |
+| `card` | `#ffffff` | | `#131316` | | Sidebar, cards, tables, inputs, dialogs |
+| `panel` | `#f4f4f5` | | `#1e1e23` | | What is selected or under the pointer, table headers, code |
+| `line` | `#e4e4e7` | | `#2a2a30` | | Borders and dividers, decoration only |
+| `edge` | `#cfcfd6` | | `#42424b` | | Borders of buttons and inputs |
+| `ink` | `#18181b` | 17.0 | `#fafafa` | 18.7 | Text, main buttons |
+| `muted` | `#5d5d68` | 6.2 | `#a1a1ac` | 7.6 | Labels, help text, icons |
+| `accent` | `#cf1f35` | 5.2 | `#ff4d5e` | 6.0 | The icon of the page one is on, the selected tab, focus ring |
 
-The sidebar is steel `#16191d` in both themes, with white text and `#ff4d5e` for the selected item.
+The names are light and dark in one, with `light-dark()`. Only the panel beside the sign-in form is steel, `#16191d`, in both themes.
 
 ### Status
 
 | Name | Light | Contrast | Dark | Contrast | Icon |
 | --- | --- | ---: | --- | ---: | --- |
-| `ok` | `#1a7f4b` | 5.0 | `#4cc38a` | 8.0 | Tick |
-| `warn` | `#9a6200` | 5.1 | `#f0b849` | 9.8 | Triangle |
-| `error` | `#b42318` | 6.6 | `#ff8a75` | 7.7 | Circle with a cross |
-| `info` | `#2563a8` | 6.1 | `#6cb0f5` | 7.7 | Circle with an i |
+| `ok` | `#15703f` | 5.9 | `#4cc38a` | 8.8 | Tick |
+| `warn` | `#8a5700` | 5.8 | `#f0b849` | 10.8 | Triangle |
+| `error` | `#b42318` | 6.3 | `#ff8a75` | 8.5 | Circle with a cross |
+| `info` | `#1d5aa6` | 6.6 | `#6cb0f5` | 8.5 | Circle with an i |
 
 **Our red is not an error.** The accent and `error` are both reds, so colour alone can't tell them apart:
 
@@ -65,22 +67,27 @@ The sidebar is steel `#16191d` in both themes, with white text and `#ff4d5e` for
 - **Inter** for everything in the dashboard and on the website: titles, labels, tables and numbers. Weights 400, 500 and 600; page titles use 600. The bundled file has basic Latin letters, digits and a few signs, so other scripts show in the fallback: `system-ui, sans-serif`.
 - Both are under the SIL Open Font License, so they can be bundled with the server.
 - **The system's monospace** for documents, queries, ids and shell commands: `ui-monospace, Menlo, Consolas, monospace`.
-- Sizes: 28 page title, 20 section title, 16 body, 14 tables and labels. Nothing smaller than 13.
+- Sizes: 24 page title, 25 the number of a tile, 17 the title of a group of cards, 15 the title of a card, 14 all else, 13 labels, help text and code. Nothing smaller, except the key names in the search field.
 - Line height 1.5 for text and 1.2 for titles. Numbers in tables and tiles use `font-variant-numeric: tabular-nums`.
 - Sentence case everywhere: "New collection", not "New Collection".
 
 ## 5. Layout
 
 - Spacing in steps of 4 px: 4, 8, 12, 16, 24, 32, 48.
-- Sidebar 220 px. Under 800 px wide it becomes a menu, and the page works down to 360 px.
-- Corners 4 px. No shadows, except on menus and dialogs that float over the page.
-- Lines and space separate things. Don't put a card inside a card.
+- Sidebar 240 px, its pages in groups: Monitor, Database, Storage, Access, System. On a small screen it becomes a menu, and the page works down to 360 px.
+- The bar on top says where one is, and has what works everywhere: search, light or dark, and how to connect.
+- A page starts with its title, one line of help or numbers, and its buttons at the right. Tabs come under that.
+- What belongs together is a card: `card` background, a `line` border, corners of 10 px. Buttons and inputs have corners of 7 px.
+- Shadows are barely there, except under dialogs, the side panel and what else floats over the page. Don't put a card inside a card.
 
 ## 6. Components
 
-- **Buttons:** 36 px high, 44 px on touch screens. One main (`ink`) button per view; the others are outlined.
-- **Inputs:** `panel` background, 1 px `muted` border, label above. Errors go under the field, in words.
-- **Tables:** 36 px rows, numbers aligned right, headers that stay in view. Long documents open in a side panel.
+- **Buttons:** 34 px high, 44 px on touch screens. One main (`ink`) button per view; the others are outlined.
+- **Inputs:** `card` background, 1 px `edge` border, label above. Errors go under the field, in words.
+- **Tables:** 40 px rows, numbers aligned right. A row that opens something says so when the pointer is on it. Long documents open in a side panel.
+  On a phone each row becomes a small list with the names of its columns, except for documents, which scroll sideways.
+- **Tiles:** a label, one number and one line about it. A small line under it shows how the number went.
+- **Icons:** lines of 1.7 on a grid of 24, 16 px large, from the list in `pages.js`. They stand beside words, never in place of them; only the menu and light or dark have a name for screen readers alone.
 - **Focus:** a 2 px `accent` ring, 2 px away from the control. Never remove it.
 - **Empty states:** say what goes here and give the one action or command that fills it.
 - **Destroying data:** the person types the name of the collection or database to confirm.
@@ -92,14 +99,18 @@ Series colours, in this order. Use no more than five; put the rest in "Other".
 
 | Series | Light | Dark |
 | --- | --- | --- |
-| 1 | `#16191d` | `#f2f3f5` |
-| 2 | `#cf1f35` | `#ff4d5e` |
-| 3 | `#2f7f86` | `#56b3bb` |
-| 4 | `#a86a00` | `#e0a63a` |
-| 5 | `#6b7480` | `#8d97a3` |
+| 1 | `#2456c9` | `#2f6ae0` |
+| 2 | `#d6293e` | `#e0364c` |
+| 3 | `#14a094` | `#22ab9b` |
+| 4 | `#c8860f` | `#c98f1e` |
+| 5 | `#b065e8` | `#b57ff0` |
+
+People who see colours differently can tell any two of them apart, in both themes. Check that again when one changes.
 
 - A measure keeps its colour on every screen: reads are series 1 and writes are series 2.
-- Label lines directly when there is room. Always show the unit and the time range.
+- The legend above a chart has the present value of each line; the page Metrics adds the mean and the highest. Always show the unit and the time range.
+- Pointing at one chart marks the same moment in all of them.
+- One axis for a chart. Two measures of different kinds are two charts.
 - Start bars and filled areas at zero. Show missing data as a gap, not as zero.
 
 ## 8. The dashboard must stay light
@@ -109,7 +120,7 @@ KalkiDB is chosen for its small footprint, and its dashboard has to match.
 - Served by the database itself, with every font, script and image bundled: no requests to other sites, so it works offline.
 - Plain numbers refresh at most once a second, and a hidden tab stops refreshing.
 - The logo and icon in `src/doors/web/` are the ones of `docs/brand/` with coordinates rounded, which makes them a third of the size.
-- Both themes from the start, following the system's setting.
+- Both themes from the start, following the system's setting until the person chooses one.
 
 ## 9. Words
 

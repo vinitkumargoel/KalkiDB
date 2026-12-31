@@ -30,7 +30,7 @@ from common.wire import Wire
 
 PW = "correct horse battery"
 ROOT = {"createUser": "boss", "pwd": PW, "roles": ["root"], "$db": "admin"}
-FILES = ["/", "/app.css", "/bson.js", "/app.js", "/logo.svg", "/icon.svg", "/inter.woff2"]
+FILES = ["/", "/app.css", "/bson.js", "/charts.js", "/pages.js", "/app.js", "/logo.svg", "/icon.svg", "/inter.woff2"]
 TESTS = []
 
 
@@ -390,8 +390,8 @@ def counters(b):
     same([after[i] - before[i] for i in (0, 1, 8, 10)], [20, 20, 20, 20])
     time.sleep(6)
     past = w.ask("past")
-    same((past["step"], past["most"], len(past["v"]) % 64), (5, 720, 0))
-    assert 1 <= len(past["v"]) // 64 <= 3
+    same((past["step"], past["most"], len(past["v"]) % 80), (5, 720, 0))
+    assert 1 <= len(past["v"]) // 80 <= 3
 
 
 # ---- broken requests and floods ----

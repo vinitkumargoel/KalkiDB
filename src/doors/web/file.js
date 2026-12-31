@@ -26,13 +26,13 @@ const publicUrl = key => `${s3Url()}/${F.bucket}/${key.split("/").map(encodeURIC
 async function openFile(key, tr, version = "") {
   const { file: f, public: open, versions } = await askFiles("card", { bucket: F.bucket, key, ...version && { version } }), name = esc(plain(fileName(key)));
   F.file = f;
-  const change = !F.writes ? "" : version ? btn("bringback", "Bring back", "", JSON.stringify([key, version])) + btn("endversion", "Delete this version", "danger", JSON.stringify([key, version])) : btn("movefile", "Move or rename", "", key) + btn("copyfile", "Copy", "", key) + btn("editfile", "Change details") + btn("delfile", "Delete", "danger", key);
+  const change = !F.writes ? "" : version ? btn("bringback", "Bring back", "", JSON.stringify([key, version])) + btn("endversion", "Delete this version", "danger", JSON.stringify([key, version])) : `</div><div class="row lesser">${btn("movefile", "Move or rename", "small", key)}${btn("copyfile", "Copy", "small", key)}${btn("editfile", "Change details", "small")}${btn("delfile", "Delete", "small danger", key)}`;
   openSide(name, `${version ? `<p class="help">An older version, stored ${f.at.toLocaleString("en-GB")}.</p>` : ""}<div class="row"><a class="btn main" href="${esc(viewUrl(key, version))}" download>Download</a>${f.view === "pdf" ? `<a class="btn" href="${esc(viewUrl(key, version, 1))}" target="_blank" rel="noopener">Open</a>` : ""}${ME.s3Port && !version ? btn("filelink", "Copy link", "", key) : ""}${change}</div>
 ${preview(f, version)}
 ${facts([["Place", esc(plain(`${F.bucket}/${key}`))], ["Size", `${size(f.size)}${Number(f.size) < 1000 ? "" : ` (${num(f.size)} bytes)`}`], ["Type", esc(f.type)], ["Stored", f.at.toLocaleString("en-GB")], ["ETag", `<code>${esc(f.etag)}</code>`], f.headers.length && ["Headers", pairList(f.headers)], f.meta.length && ["Own words", pairList(f.meta)], f.tags.length && ["Tags", pairList(f.tags)]])}
 ${open ? `<section><h3>Public address</h3>${ME.s3Port ? `<p class="help">Anyone can read this file here, without a key or a link:</p>${copy(publicUrl(key))}` : '<p class="help">Anyone could read this file, but the server runs without --s3.</p>'}</section>` : ""}
 <div id="olds"></div>
-${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Use from programs" says how.</p>'}`, tr);
+${ME.s3Port || version ? "" : '<p class="help">Links for others need the option --s3. The tab "Connect" on the page Buckets says how.</p>'}`, tr);
   if (f.view === "text") loadText(key, version, Number(f.size));
   if (versions) await loadOlds(key, version || "now");
 }
@@ -146,7 +146,7 @@ async function askLink(key, stores) {
     const name = stores ? f.get("key").trim() : key;
     if (stores && (!name || name.endsWith("/"))) throw Error("Give the file a name.");
     const url = s3Url(), r = await askFiles("link", { bucket, key: name, id: f.get("id"), seconds: +f.get("seconds"), host: url.replace(/^https?:\/\//, ""), stores }), link = url + r.link;
-    ask("The link", `<p>It holds for ${LINK_TIMES.find(t => t[0] === +f.get("seconds"))[1]}.</p>${copy(link)}${stores ? `<section><h3>In a terminal</h3>${copy(`curl -T photo.jpg "${link}"`)}</section><p class="help">A web page sends the file with the method PUT. It needs a rule for its address first (CORS), under Bucket settings.</p>` : ""}`, "Close", () => {});
+    ask("The link", `<p>It holds for ${LINK_TIMES.find(t => t[0] === +f.get("seconds"))[1]}.</p>${copy(link)}${stores ? `<section><h3>In a terminal</h3>${copy(`curl -T photo.jpg "${link}"`)}</section><p class="help">A web page sends the file with the method PUT. It needs a rule for its address first (CORS), in the settings of the bucket.</p>` : ""}`, "Close", () => {});
     $(".end [data-act=cancel]", dlg).remove();
   });
 }

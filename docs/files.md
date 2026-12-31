@@ -29,7 +29,7 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 
    This listens on the same machine only. For others, write `--s3 0.0.0.0:31017`, and use a certificate: with
    `--tlsMode requireTLS --tlsCertificateKeyFile server.pem --tlsCAFile ca.pem --tlsAllowConnectionsWithoutCertificates`, this port takes `https`.
-2. Open the dashboard's page **Files** and make a key. Choose its buckets, and whether it may read, write, or also make and delete the buckets themselves.
+2. Open the dashboard's page **Buckets**, tab **Keys**, and make a key. Choose its buckets, and whether it may read, write, or also make and delete the buckets themselves.
 3. Copy the id and the secret. The secret is shown once.
 
 The same page finds, shows, uploads, moves and copies files, brings back older versions and deleted files, gives several as one zip, and has the settings of each bucket. It works without `--s3` too: only programs and links need
@@ -106,7 +106,7 @@ await fetch(uploadLink, { method: "PUT", body: file });
 ```
 
 A link holds for a week at most, for one file and one method. Whoever has it can use it, so keep its time short. It ends early when its key is stopped or renewed. The rule for CORS is no lock: it only tells browsers which pages may
-read, and whoever has a link needs no browser. The dashboard makes this rule too: Files, Bucket settings, "Let my website in".
+read, and whoever has a link needs no browser. The dashboard makes this rule too: the bucket's tab Settings, "Allow my website".
 
 ### A form in a page
 
@@ -411,7 +411,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
   files are damaged. It takes the right to read `kalkidb_files`. `db.serverStatus().files.traffic` has the sums, for monitoring.
 - **A bucket can have a limit** in bytes, in files, or both, set on the dashboard. The bytes are those of files, their older versions, and uploads in parts that have not ended. An upload that would go over it is refused with
   `QuotaExceeded` (403). A file that takes the place of another only needs room for the difference. A limit below what is there deletes nothing.
-- **Is it well, and why was my program refused?** The dashboard's page Files, tab Overview, shows room, damage, what members and the backup lack, and the last 200 requests with the reason for each refusal.
+- **Is it well, and why was my program refused?** The dashboard's page Buckets, tab Overview, shows room, damage, what members and the backup lack, and the last 200 requests with the reason for each refusal.
 - **A line for each request:** `--s3Log` writes one to the [log files](logs.md), with everything but the name of the file.
 - **When a key was used last** is kept over a restart, and may be an hour old then.
 

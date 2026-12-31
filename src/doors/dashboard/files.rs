@@ -14,6 +14,8 @@ const FILES: &[File] = &[
     ("/files.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/files.js.z")),
     ("/storage.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/storage.js.z")),
     ("/bucket.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/bucket.js.z")),
+    ("/charts.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/charts.js.z")),
+    ("/pages.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/pages.js.z")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/app.js.z")),
     ("/logo.svg", "image/svg+xml", include_bytes!("../web/packed/logo.svg.z")),
     ("/icon.svg", "image/svg+xml", include_bytes!("../web/packed/icon.svg.z")),

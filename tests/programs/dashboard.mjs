@@ -16,7 +16,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "collections", "files", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "connections", "users", "agents", "api-keys", "replication", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -160,7 +160,9 @@ function standIn() {
 }
 /** A setting as the page has it, whatever the order of its fields and the kind of its numbers. */
 const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
-const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Bucket settings')"); await p.waitForSelector("h2:text('Uploads that have not ended')") };
+/** The page of all buckets, at one of its tabs. */
+const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Unfinished uploads')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -734,11 +736,14 @@ const tests = {
     await p.click("#side >> text=Delete");
     await p.click("dialog button.danger");
     await p.toast("File deleted");
+    await p.click("[role=tab]:text('Settings')");
     await p.click("[data-act=dropbucket]");
     await p.fill("dialog input", "photos");
     await p.click("dialog button.danger");
     await p.waitForSelector("dialog .err:text('There are files in this bucket')");
     await p.click("dialog button:text('Cancel')");
+    await p.click("[role=tab]:text('Files')");
+    await p.waitForSelector("[data-act=pickfile]");
     for (const b of await p.locator("[data-act=pickfile]").all()) await b.check();
     await p.waitForSelector("text=6 selected");
     await p.shot("files-selected");
@@ -746,6 +751,7 @@ const tests = {
     await p.fill("dialog input", "photos");
     await p.click("dialog button.danger");
     await p.waitForSelector("#work >> text=7 files deleted");
+    await p.click("[role=tab]:text('Settings')");
     await p.click("[data-act=dropbucket]");
     await p.fill("dialog input", "photos");
     await p.click("dialog button.danger");
@@ -1215,7 +1221,7 @@ const tests = {
   async "keys for programs that store files, and links"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
     await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a b/ü+%.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }) });
-    await p.click("[role=tab]:text('Keys')");
+    await bucketsTab(p, "Keys");
     await p.waitForSelector("text=There are no keys yet");
     await p.click("[data-act=news3key]");
     await p.fill("dialog [name=label]", "Shop <img src=x>");
@@ -1234,11 +1240,11 @@ const tests = {
     await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
     same(await p.locator("main img[src=x]").count(), 0);
     await p.shot("files-keys");
-    await p.click("[role=tab]:text('Use from programs')");
+    await bucketsTab(p, "Connect");
     await p.waitForSelector(`text=http://localhost:${free}`);
     await p.shot("files-use");
     // a link works for whoever has it, for this file alone, until its key is stopped
-    await p.click("[role=tab]:text('Files')");
+    await p.screen("files");
     await p.click("tr[data-act=folder]");
     await p.click("tr[data-act=file]");
     await p.click("#side >> text=Copy link");
@@ -1249,7 +1255,7 @@ const tests = {
     const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
     same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
     await p.click("dialog button:text('Close')");
-    await p.click("[role=tab]:text('Keys')");
+    await bucketsTab(p, "Keys");
     await p.click("tr[data-act=s3key]");
     await p.click("#side >> text=Stop");
     await p.toast("Stopped");
@@ -1271,7 +1277,7 @@ const tests = {
 
   async "how file storage is doing, and why a request was refused"() {
     const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
-    const tab = t => p.click(`[role=tab]:text-is('${t}')`), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
+    const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
     await tab("Overview");
     await p.waitForSelector("text=There are no buckets yet");
     await p.evaluate(async () => { for (const b of ["invoices", "photos", "empty"]) await askFiles("make", { bucket: b }); F.bucket = "photos" });
@@ -1330,7 +1336,7 @@ const tests = {
     same(await names(p), ["heron.png"]);
     await tab("Overview");
     await p.click("tr[data-arg=invoices]");
-    await p.waitForSelector("nav.path:has-text('invoices')");
+    await p.waitForSelector("h1:has-text('invoices')");
     // it asks once a second at most, and not when nobody looks
     await tab("Overview");
     const asked = [];
@@ -1344,7 +1350,7 @@ const tests = {
   },
 
   async "file storage without a door, without rights, and in a replica set"() {
-    const [plain, own, one, two] = await Promise.all([serve(), serve("--auth"), serve("--replSet", "r"), serve("--replSet", "r")]), show = p => p.click("[role=tab]:text-is('Overview')");
+    const [plain, own, one, two] = await Promise.all([serve(), serve("--auth"), serve("--replSet", "r"), serve("--replSet", "r")]), show = p => bucketsTab(p, "Overview");
     const p = await open(plain, { hash: "#files" });
     await show(p);
     await p.waitForSelector("text=This server doesn't ask for a sign-in");
@@ -1386,8 +1392,48 @@ const tests = {
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
   },
+  async "metrics, databases, the search, the theme, and the way into a bucket"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, status: "paid", total: 5 }, { _id: 2, status: "paid", total: 9 }, { _id: 3, status: "open" }] }`, "shop");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    // the numbers of the metrics, and the file with them
+    await p.screen("metrics");
+    await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
+    const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
+    same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // a database, and from it a collection with its fields
+    await p.screen("databases");
+    await p.click("tr[data-act=viewdb]:has-text('shop')");
+    await p.click("tr:has-text('orders')");
+    await p.waitForSelector("h1:has-text('shop.orders')");
+    await p.waitForSelector("text=Select a row to see the whole document.");
+    await p.click("[data-act=shape][data-arg=json]");
+    await p.waitForSelector("text=Select a document to edit it.");
+    await p.click("[role=tab]:text('Fields')");
+    await p.waitForSelector("tr:has-text('status'):has-text('paid'):has-text('67%')");
+    await p.waitForSelector("tr:has-text('total'):has-text('5 to 9')");
+    // a bucket opens from the list of them
+    await p.screen("buckets");
+    await p.click("tr:has-text('photos')");
+    await p.waitForSelector("h1:has-text('photos')");
+    // the search finds a collection by a part of its name
+    await p.keyboard.press("Control+k");
+    await p.fill("#q", "orde");
+    await p.waitForSelector(".hit:has-text('orders')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h1:has-text('shop.orders')");
+    // the theme that was chosen stays
+    const dark = () => p.evaluate(() => getComputedStyle(document.body).backgroundColor), was = await dark();
+    await p.click("[data-act=theme]");
+    const is = await dark();
+    await p.reload();
+    await p.waitForSelector("main h1");
+    same([is !== was, await dark() === is], [true, true]);
+    await ended(p);
+  },
   async "settings of a bucket: websites, keys, and uploads that have not ended"() {
-    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "overview");
     await p.evaluate(async () => { for (const bucket of ["other", "photos"]) await askFiles("make", { bucket }) });
     await settingsTab(p);
     await p.click(".tree >> text=photos");
@@ -1474,7 +1520,7 @@ const tests = {
       await q.evaluate(user => api("signin", { user, db: "admin", pwd: "a long password" }), user);
       await q.reload();
       await q.waitForSelector(".who");
-      if (user === "looks") { await settingsTab(q); await q.click(".tree >> text=photos"); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload])").count(), 0) }
+      if (user === "looks") { await settingsTab(q); await q.click(".tree >> text=photos"); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload], [data-act=jump])").count(), 0) }
       may[user] = await q.evaluate(async () => { F.bucket = "photos"; const o = []; for (const a of [["settings"], ["uploads"], ["set", { setting: "cors", to: null, stamp: 0 }], ["giveupall", { until: new Date() }], ["giveup", { key: "later.bin" }], ["what"]]) o.push(await askBucket(...a).then(() => "yes", () => "no")); return o });
       await q.context().close();
     }
@@ -1616,8 +1662,7 @@ const tests = {
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
       }
-      await p.screen("files");
-      await p.click("[role=tab]:text-is('Overview')");
+      await bucketsTab(p, "Overview");
       await p.waitForSelector("#storetiles");
       await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) Object.assign(d, { damaged: 1, hurt: [{ bucket: "a-bucket-with-quite-a-long-name-for-one", key: "${"a long name ".repeat(12)}.txt" }] }) }`);
       await p.evaluate(() => { Object.assign(ME, { auth: true, user: "somebody", s3Port: 1 }); draw() });

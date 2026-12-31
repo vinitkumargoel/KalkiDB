@@ -1,4 +1,4 @@
-//! The settings of a bucket and its uploads that have not ended, for the page "Files". The functions that check a setting and store it are
+//! The settings of a bucket and its uploads that have not ended, for the page of one bucket. The functions that check a setting and store it are
 //! those that the S3 door uses too, so a setting is right or wrong for both.
 use super::stored::{may_read, may_write, tell};
 use crate::base::clock::now_ms;

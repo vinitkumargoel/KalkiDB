@@ -45,7 +45,7 @@ The server:
   --http <address:port>       let programs send commands over HTTP, at /v1/command (default: off); needs --auth.
                      The dashboard's page API keys and the command manageApiKeys make their keys (docs/http.md)
   --s3 <address:port>         let programs store files with S3's protocol (default: off); needs --auth.
-                     The dashboard's page Files and the command manageS3Keys make their keys (docs/files.md)
+                     The dashboard's page Buckets and the command manageS3Keys make their keys (docs/files.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,

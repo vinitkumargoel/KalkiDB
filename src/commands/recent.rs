@@ -6,7 +6,7 @@ use crate::commands::diary;
 use crate::base::err::*;
 use crate::base::sys;
 use crate::commands::waiting;
-use crate::commands::status::{self, BYTES_IN, OPS, TIME};
+use crate::commands::status::{self, BYTES_IN, DOCS, DOCS_SEEN, FAILED, OPS, TIME};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering::*};
@@ -15,9 +15,12 @@ use std::time::{Duration, Instant};
 // ---- the counters ----
 
 /// insert, query, update, delete, getmore, command, aggregate; microseconds and number of reads, then of writes; bytes in
-/// and out; microseconds of processor time. After these, what is no sum: connections, and kilobytes of own memory.
-const N: usize = 16;
-pub const SUMS: usize = 14;
+/// and out; microseconds of processor time; documents returned, looked at, and written; commands that failed. After these, what is no
+/// sum: connections, and kilobytes of own memory. src/doors/web/charts.js reads them in this order.
+const N: usize = 20;
+pub const SUMS: usize = 18;
+pub const CONNECTIONS: usize = SUMS;
+pub const MEMORY: usize = SUMS + 1;
 pub type Values = [f64; N];
 pub fn values(srv: &Server) -> Values {
     let n = |what| status::count(srv, what) as f64;
@@ -33,6 +36,10 @@ pub fn values(srv: &Server) -> Values {
         n(BYTES_IN),
         n(BYTES_IN + 1),
         cpu,
+        n(DOCS + 3),
+        n(DOCS_SEEN),
+        n(DOCS) + n(DOCS + 1) + n(DOCS + 2),
+        n(FAILED),
         srv.clients.now() as f64,
         sys::own_kb() as f64,
     ]);
