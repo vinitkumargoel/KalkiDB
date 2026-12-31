@@ -80,8 +80,10 @@ const s3 = [
     <div class="query">
       <h3>Your files are documents you can query</h3>
       <p>Name, size, type and tags of every file are in the database <code>kalkidb_files</code>. Ask for them with any MongoDB driver.</p>
-      <pre tabindex="0" aria-label="A query for photos larger than 100 MB"><code>db.getSiblingDB("kalkidb_files").objects
-  .find(&#123; b: "photos", n: &#123; $gt: 100e6 &#125; &#125;)
+      <pre tabindex="0" aria-label="A query for photos larger than 100 MB"><code>db.getSiblingDB("kalkidb_files")
+  .objects.find(&#123;
+    b: "photos", n: &#123; $gt: 100e6 &#125;
+  &#125;)
   <span class="muted">// photos larger than 100 MB</span></code></pre>
     </div>
   </div>
