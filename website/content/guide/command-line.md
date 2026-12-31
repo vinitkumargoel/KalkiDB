@@ -1,0 +1,118 @@
+---
+title: Command line
+description: Every operation as one command, with JSON in and JSON out, for scripts and coding agents.
+group: Tools
+order: 21
+---
+
+Each operation is one command. It takes JSON and answers with one line of JSON, so scripts and AI agents such as Claude Code or Codex can use it without a driver.
+
+```bash title="run"
+kalkidb insert shop.orders '[{"item": "tea", "total": 120}, {"item": "milk", "total": 30}]'
+kalkidb describe shop.orders
+kalkidb find shop.orders '{"total": {"$gt": 100}}' --sort '{"_id": -1}' --limit 5
+kalkidb update shop.orders '{"item": "tea"}' '{"$set": {"paid": true}}' --many
+```
+
+A collection is written `<database>.<collection>`.
+
+## All operations
+
+| Operation | |
+| --- | --- |
+| `status` | the server, who is signed in, and whether there are transactions |
+| `databases` | all databases |
+| `collections [database]` | collections and views, and how many documents they hold |
+| `describe <collection>` | the fields with their types, from a sample, and the indexes |
+| `indexes <collection>` | the indexes |
+| `find <collection> [filter]` | documents that fit |
+| `count <collection> [filter]` | how many fit |
+| `distinct <collection> <field> [filter]` | the different values of a field |
+| `aggregate <collection> <pipeline>` | the result of a pipeline |
+| `explain <collection> [filter or pipeline]` | how it is worked out, and with which index |
+| `watch [collection] [pipeline]` | changes as they happen, for some seconds |
+| `insert <collection> <documents>` | adds one, an array, or one on each line |
+| `update <collection> <filter> <update>` | changes the first that fits, or all with `--many` |
+| `replace <collection> <filter> <document>` | puts a new document in its place |
+| `delete <collection> <filter>` | deletes the first that fits, or all with `--many` |
+| `create <collection> [options]` | makes a collection or a view |
+| `create-index <collection> <key> [options]` | makes an index |
+| `drop-index <collection> <name>` | drops an index |
+| `rename <collection> <collection>` | gives a collection another name |
+| `drop <collection>` | drops a collection |
+| `drop-database <database>` | drops a database |
+| `run [database] <command>` | any other command of the server |
+| `batch <commands>` | several commands. With `--transaction` all happen or none |
+
+`kalkidb help` lists them, and `kalkidb find --help` tells the options of one.
+
+```bash title="run"
+kalkidb create-index shop.orders '{"item": 1}'
+kalkidb aggregate shop.orders '[{"$group": {"_id": "$item", "n": {"$sum": 1}}}]'
+kalkidb run shop '{"collMod": "orders", "validationLevel": "moderate"}'
+kalkidb run admin '{"currentOp": 1}'
+```
+
+## Options
+
+| Option | |
+| --- | --- |
+| `--projection`, `--sort`, `--skip`, `--limit` | shape the answer |
+| `--maxBytes <n>` | show at most so many bytes (default: 1,000,000; 0 for any amount) |
+| `--lines` | one document on each line, and nothing around them |
+| `--many`, `--upsert`, `--arrayFilters` | for changes |
+| `--unordered` | go on after an error |
+| `--hint`, `--collation` | which index, and how text is compared |
+| `--sample <n>` | how many documents `describe` looks at (default: 100) |
+| `--seconds`, `--after`, `--fullDocument` | for `watch` |
+| `--timeout <seconds>` | default: 60 for what only reads |
+
+At most 100 documents are shown. `"more": true` says that there are others, and `--limit 0` shows all.
+
+## JSON
+
+It is MongoDB's extended JSON: `{"$oid": "..."}` for an id, `{"$date": "2026-12-29T10:00:00Z"}` for a date. Put the whole into single quotes. In place of any JSON, `-` reads it from the standard input and `@orders.json` from a file.
+
+Copy a small collection to another server:
+
+```bash
+kalkidb find shop.orders --limit 0 --maxBytes 0 --lines | kalkidb insert shop.orders - mongodb://other:27017
+```
+
+## Let a coding agent in
+
+1. Make a user with the rights that it needs, and no more:
+
+   ```bash
+   kalkidb run shop '{"createUser": "agent", "pwd": "a long random one", "roles": ["read"]}'
+   ```
+
+2. Put the address into the environment of the agent, so that it stands in none of its commands:
+
+   ```bash
+   export KALKIDB_URI='mongodb://agent:...@localhost:27017/shop?authSource=shop'
+   export KALKIDB_READ_ONLY=1
+   ```
+
+3. Tell it, in `CLAUDE.md` or `AGENTS.md`:
+
+   ```markdown
+   The database is KalkiDB, which works like MongoDB. Use it through the command `kalkidb`: `kalkidb help` lists the operations.
+   Look at a collection with `kalkidb describe <database>.<collection>` before you query it.
+   ```
+
+> [!NOTE]
+> `KALKIDB_READ_ONLY` and `--readOnly` keep a careless agent from a mistake, but an agent can take them away. The user's role is the lock. If you want to approve each change, use [MCP](ai-agents.md).
+
+## Errors
+
+An error is one line of JSON on the standard error. The program ends with:
+
+| | |
+| --- | --- |
+| 0 | done |
+| 1 | the server refused it, or a part of it |
+| 2 | the command line is wrong. Nothing was sent |
+| 3 | no connection. If it broke during a change, look whether that happened |
+| 4 | the sign-in failed |
+| 5 | it would change something, and `--readOnly` forbids that |

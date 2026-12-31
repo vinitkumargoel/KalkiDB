@@ -1,0 +1,160 @@
+---
+title: Install
+description: Docker, a Linux service, a package or a build from source, and what to know on Windows and macOS.
+group: Start here
+order: 2
+---
+
+KalkiDB is a single file with nothing to install beside it. Choose one way:
+
+| You have | Take |
+| --- | --- |
+| Docker | [the image](#docker) |
+| Debian, Ubuntu, Red Hat, Fedora, openSUSE | [the package](#linux-package) or [the installer](#linux-installer) |
+| Alpine | [the installer](#linux-installer), from the Alpine download |
+| Windows | Docker, or [Linux inside WSL 2](#windows) |
+| macOS | Docker, or [the experimental build](#macos) |
+| Rust, and a few minutes | [the source](#from-source) |
+
+## Docker
+
+To try it, reachable from this machine only:
+
+```bash
+docker run -d --name kalkidb -p 127.0.0.1:27017:27017 -v kalkidb-data:/data \
+  -e KALKIDB_ROOT_USERNAME=admin -e KALKIDB_ROOT_PASSWORD=change-me \
+  ghcr.io/vinitkumargoel/kalkidb:latest
+```
+
+The image always asks for a sign-in, so give it a first user as above. For a server you keep, use Compose and a password file.
+
+1. Make the password file. The server runs as user 65532, who has to be able to read it:
+
+   ```bash
+   openssl rand -hex 24 > kalkidb-password
+   sudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password
+   ```
+
+2. Save this as `compose.yaml` beside it:
+
+   ```yaml
+   services:
+     kalkidb:
+       image: ghcr.io/vinitkumargoel/kalkidb:0.1.71
+       restart: unless-stopped
+       stop_grace_period: 60s
+       ports:
+         - "127.0.0.1:27017:27017"
+         - "127.0.0.1:28017:28017"
+       volumes:
+         - data:/data
+       environment:
+         KALKIDB_ROOT_USERNAME: admin
+         KALKIDB_ROOT_PASSWORD_FILE: /run/secrets/password
+       command: ["--dashboard", "0.0.0.0:28017"]
+       secrets: [password]
+   volumes:
+     data:
+   secrets:
+     password:
+       file: ./kalkidb-password
+   ```
+
+3. Start it, and open a shell in it:
+
+   ```bash
+   docker compose up -d --wait
+   docker compose exec kalkidb kalkidb shell -u admin
+   ```
+
+Options of the server go after the image's name, or into `command:`. The image itself sets `--dbpath /data`, `--bind_ip 0.0.0.0` and `--auth`, so leave those out: an option that comes twice is refused.
+
+> [!WARNING]
+> Docker opens published ports past the machine's firewall. Keep `127.0.0.1:` in front of them unless other machines need the database, and then [use TLS](security.md#encrypt-connections).
+
+## Linux installer
+
+Download the `linux-….tar.gz` for your processor, or the one for Alpine, with `SHA256SUMS` beside it.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS     # has to say OK
+tar xzf kalkidb-*-linux-x86_64.tar.gz
+cd kalkidb-*/
+sudo ./install.sh
+```
+
+It makes a service that starts with the machine, for systemd or OpenRC.
+
+| | |
+| --- | --- |
+| Program | `/usr/local/bin/kalkidb` |
+| Settings | `/etc/kalkidb/kalkidb.conf` |
+| Data | `/var/lib/kalkidb` |
+| Service | `kalkidb` |
+
+```bash
+systemctl status kalkidb             # does it run?
+journalctl -u kalkidb                # what does it say?
+sudo systemctl restart kalkidb       # after a change of the settings
+```
+
+Server options go into the settings file, on one line:
+
+```bash
+KALKIDB_OPTIONS="--auth --compress"
+```
+
+It needs glibc 2.27 or later (Debian 10, Ubuntu 18.04, Red Hat 8 and newer), on x86-64 or 64-bit ARM.
+
+## Linux package
+
+```bash
+sudo apt install ./kalkidb-<version>-linux-x86_64.deb      # Debian, Ubuntu
+sudo dnf install ./kalkidb-<version>-linux-x86_64.rpm      # Red Hat, Fedora, Amazon Linux
+sudo systemctl enable --now kalkidb
+```
+
+A package doesn't start the service by itself, because MongoDB may be using the port. The program is then `/usr/bin/kalkidb`; settings and data are where the installer puts them. Use the package or the installer, not both.
+
+## From source
+
+You need Linux, [Rust](https://rustup.rs) and a C compiler.
+
+```bash
+git clone https://github.com/vinitkumargoel/kalkidb
+cd kalkidb
+cargo build --release
+./target/release/kalkidb --dbpath ./data
+```
+
+`tools/tuned.sh` makes the build that the downloads have, which writes about a tenth faster. It takes about three times as long.
+
+## Windows
+
+Use Docker, or the Linux download inside WSL 2:
+
+1. In PowerShell, run `wsl --install`, and open Ubuntu.
+2. Unpack the `linux-x86_64` download in your Linux home directory, not under `/mnt/c`, and run `sudo ./install.sh`.
+3. Windows programs reach it at `mongodb://localhost:27017`. Keep a WSL window open while you need the database.
+
+> [!WARNING]
+> There is also a `kalkidb.exe`. It has only been tried under Wine, never on a real Windows. It has no `--compress`, and it doesn't run as a service.
+
+## macOS
+
+Use Docker, or the experimental build for macOS 14.4 or later. It has never run on a real Mac, and it isn't signed, so macOS has to be told once that you trust it:
+
+```bash
+xattr -d com.apple.quarantine kalkidb
+./kalkidb --dbpath ~/kalkidb
+```
+
+## Is it running?
+
+```bash
+kalkidb status
+```
+
+This answers with one line of JSON that begins with `"ok":1`. If MongoDB has port 27017 already, start KalkiDB with `--port 27018`. The dashboard is then on 28018, always 1000 above.
+
+Next: [your first documents](first-steps.md).
