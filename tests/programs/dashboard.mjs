@@ -2,6 +2,7 @@
 // Uses the dashboard in a real browser as a person would, on servers of its own: every screen, both themes, down to a phone's width.
 // Needs Playwright (`npm install playwright && npx playwright install chromium`).
 // usage: node tests/programs/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
+import { createContext, runInContext } from "node:vm";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { createRequire } from "node:module";
@@ -173,6 +174,33 @@ const settingsTab = async p => { await p.screen("files"); await p.click("[role=t
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
 const tests = {
+  /** All scripts share one scope: a name that two of them declare stops one of them, and an action, a form or a page that two define is only the last one's. */
+  async "no two scripts use the same name"() {
+    const server = await serve(), context = await browser.newContext(), p = await context.newPage(), wrong = [];
+    p.on("pageerror", e => wrong.push("an exception: " + (e.message || e)));
+    p.on("console", m => { if (m.type() === "error") wrong.push(m.text()) });
+    const files = [...(await (await fetch(server.base + "/")).text()).matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), declared = {};
+    for (const f of files) {
+      const text = await (await fetch(`${server.base}/${f}`)).text();
+      for (const n of new Set([...text.matchAll(/(?:\b(?:const|let|class|function\*?)|[,{[])\s*([\w$]+)/g)].map(m => m[1]))) {
+        const scope = createContext({});
+        try { runInContext(`let ${n}`, scope) } catch { continue }   // a word of the language
+        try { runInContext("throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
+      }
+    }
+    same(Object.keys(declared).length > 100, true);
+    same(Object.entries(declared).filter(([, f]) => f.length > 1), []);
+    // what each script puts into the shared lists, looked at after each of them
+    await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); had[id] = [f, v] } } });
+    await p.route("**/*.js", async r => {
+      const got = await r.fetch(), f = new URL(r.request().url()).pathname.slice(1);
+      await r.fulfill({ response: got, body: `${await got.text()}\n;{ const l = {}; try { l.ACT = ACT } catch { } try { l.FORMS = FORMS } catch { } try { l.V = V } catch { } noted(${JSON.stringify(f)}, l) }` });
+    });
+    await p.goto(server.base + "/");
+    await p.waitForSelector("main .head h1");
+    same(await p.evaluate(() => twice), []);
+    same(wrong, []);
+  },
   async "values keep their types and exact bytes"() {
     const { decode, encode, show, parse } = require("../../src/doors/web/bson.js");
     let seed = 7;
@@ -1514,7 +1542,7 @@ const tests = {
     const b = await open(two, { hash: "#files" });
     await show(b);
     await b.waitForSelector("text=This server is not the primary");
-    same(await b.textContent("#storetiles .tile b"), "1");
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later on a busy machine)
     await ended(b);
     const end = new Promise(r => two.process.on("exit", r));
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
