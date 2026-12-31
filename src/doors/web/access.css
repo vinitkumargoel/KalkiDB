@@ -1,0 +1,13 @@
+/* Sign-in, Users, Agents, API keys, Connections, Replication and Server. The colours, sizes and shared pieces are in app.css. */
+#waits:empty,#asks:empty,#saved:empty,#storedalert:empty,#stored:empty{display:none}
+.did{display:grid;gap:6px;padding-top:12px;border-top:1px solid var(--line)}.did code{overflow-wrap:anywhere}
+.diffs{display:grid;gap:16px}.diff{border:1px solid var(--line);border-radius:8px;overflow:hidden}.diff>.row{padding:8px 12px;background:var(--panel)}.diff .path{padding:8px 12px 2px;font-weight:500;font-size:14px}
+.was,.is{display:grid;grid-template-columns:14px minmax(0,1fr);gap:8px;padding:4px 12px}.was code,.is code{white-space:pre-wrap;overflow-wrap:anywhere}.was b,.is b{font-family:var(--mono)}
+.was{background:color-mix(in srgb,var(--error) 9%,var(--card))}.was b{color:var(--error)}.is{background:color-mix(in srgb,var(--ok) 9%,var(--card))}.is b{color:var(--ok)}
+.places{display:grid;gap:10px}.place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px 12px;align-items:end;padding-bottom:14px;border-bottom:1px solid var(--line)}.place button{height:34px;justify-self:start}.acts{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}
+.door{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:100vh}
+.door>div{display:grid;place-content:center;padding:32px;grid-template-columns:minmax(0,360px)}
+.door .logo{background:var(--steel);grid-template-columns:minmax(0,440px)}.logo img{width:100%}
+.door form{display:grid;gap:18px}.door form button{width:100%;height:40px}.door input{height:40px}
+@media(max-width:860px){.door{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}.door .logo{padding:28px;grid-template-columns:260px}.door>div:last-child{place-content:start center}}
+@media(max-width:560px){.place,.acts{grid-template-columns:minmax(0,1fr)}}

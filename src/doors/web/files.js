@@ -179,3 +179,4 @@ const FILE_FORMS = {
     await newFolder(); $("[name=text]")?.focus({ preventScroll: true });
   },
 };
+V.files = { under: "buckets", load: loadFiles, html: filesPage, crumbs: () => F.bucket ? [F.bucket] : [] };

@@ -293,7 +293,7 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
-    await click("text=Sign out");
+    await click(".who"); await click("#pop >> text=Sign out");
     await p.waitForSelector("form");
     await p.fill("[name=user]", "reader");
     await p.fill("[name=pwd]", "wrong");
@@ -493,9 +493,9 @@ const tests = {
     await p.waitForSelector("#waits >> text=Order helper", { timeout: 15000 });
     same(await p.textContent("#nwaits"), "1");
     await p.screen("overview");
-    await p.waitForSelector("#asks >> text=waits for your approval");
+    await p.waitForSelector("#health >> text=waits for your approval");
     await p.shot("agents-alert");
-    await p.click("#asks a");
+    await p.click("#health a:has-text('Agents')");
     await p.click("#waits tr[data-act=write]");
     await p.waitForSelector("#side >> text=as they are now");
     const seen = await p.innerText("#side");
@@ -1325,8 +1325,8 @@ const tests = {
     await p.shot("storage-wrong");
     // the other pages say so too, and lead here
     await p.evaluate(() => { location.hash = "overview" });
-    await p.waitForSelector("#storedalert:has-text('Disk: no room, uploads are refused')", { timeout: 15000 });
-    same(/3 files in 3 buckets/.test(await p.textContent("#stored")), true);
+    await p.waitForSelector("#health:has-text('Disk: no room, uploads are refused')", { timeout: 15000 });
+    same([/3 buckets, /.test(await p.textContent("#stored")), await p.locator("#stored tbody tr").count()], [true, 3]);
     await p.shot("storage-main-overview");
     await p.click("nav a[href='#server']");
     await p.click("dd:has-text('3 files in 3 buckets') [data-act=storage]");
@@ -1391,6 +1391,38 @@ const tests = {
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
+  },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
   },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);
@@ -1709,6 +1741,46 @@ const tests = {
     asked.length = 0;
     await wait(4000);
     same(asked, []);
+    await ended(p);
+  },
+
+  async "the overview: numbers that open charts, health, and what is stored"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector("#app h2:text('No databases yet')");
+    await p.waitForSelector("#app h2:text('No buckets yet')");
+    same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
+    await p.shot("overview-empty");
+    await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.screen("users"); await p.screen("overview");
+    same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
+    // each number opens its chart
+    for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
+      await p.click(`.ov-numbers [data-arg=${k}]`);
+      await p.waitForSelector(`#ovchart [data-chart=${k}] .legend:has-text('${line}')`);
+      same(await p.locator(".ov-numbers [aria-pressed=true]").getAttribute("data-arg"), k);
+    }
+    // a row keeps the focus while the table is written anew
+    for (let i = 0; i < 40 && !await p.locator("#hot tr[data-act=open]").count(); i++) { await p.run(`{ find: "birds" }`, "<b>zoo"); await wait(300) }
+    await p.focus("#hot tr[data-act=open]");
+    for (let i = 0; i < 7; i++) { await p.run(`{ find: "birds" }`, "<b>zoo"); await wait(900) }
+    same(await p.evaluate(() => document.activeElement.dataset.arg), "<b>zoo.birds");
+    await p.click("button:text('Pause')");
+    await p.waitForSelector("#ovnote:has-text('Paused at')");
+    await p.click("button:text('24 hours')");
+    await p.waitForSelector("#ovnote:has-text('Recording since')");
+    // no number is cut off, however long it is
+    for (const w of [1440, 1280, 1180, 1100, 768, 390]) {
+      await p.setViewportSize({ width: w, height: 900 });
+      same([w, ...await p.evaluate(() => {
+        for (const b of $$(".ov-numbers button")) { b.children[1].textContent = "38,618/s"; b.children[2].textContent = "Peak 38,618/s" }
+        return [$$(".ov-numbers span, .ov-numbers b").filter(e => e.scrollWidth > e.clientWidth).map(e => e.textContent), document.documentElement.scrollWidth > innerWidth];
+      })], [w, [], false]);
+    }
+    await p.setViewportSize({ width: 1360, height: 860 });
+    await p.screen("overview");
+    await p.click("tr[data-act=ovdb]");
+    await p.waitForSelector("h2:has-text('Collections in <b>zoo')");
     await ended(p);
   },
 
