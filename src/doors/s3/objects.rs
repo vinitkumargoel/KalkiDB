@@ -4,7 +4,7 @@ use super::incoming::Incoming;
 use super::keys::Level;
 use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
-use super::{Call, dates, lifecycle, names_fit, plain, tags, xml};
+use super::{Call, dates, lifecycle, locks, names_fit, plain, tags, xml};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
@@ -92,6 +92,7 @@ pub fn card_of(c: &Call) -> Result<Card, No> {
         headers: KEPT.iter().filter_map(|h| Some((h.to_string(), kept(h, c.r.header(h)?)))).filter(|h| !h.1.is_empty()).collect(),
         meta,
         tags: tags::of_request(c)?,
+        lock: locks::of_request(c)?,
         at: now_ms(),
         ..Card::default()
     })
@@ -135,9 +136,10 @@ fn refused_early(c: &mut Call) -> Result<(), No> {
 }
 /// PUT /bucket/key
 pub fn put(c: &mut Call) -> Result<Answer, No> {
-    c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
+    let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
     refused_early(c)?;
     let mut card = card_of(c)?;
+    crate::doors::files::locks::fits(&bucket, &card)?;
     let s = store(c, None)?;
     (card.etag, card.sums) = (hex(&s.md5), s.sums);
     card.size = s.piece.as_ref().map_or(0, |p| p.len);
@@ -285,7 +287,7 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
             }
         }
         let number = c.q.get("partNumber");
-        let (mut code, mut more) = ("200 OK", about(&card) + &guard(c, &card, site));
+        let (mut code, mut more) = ("200 OK", about(&card) + &locks::headers(c, &card) + &guard(c, &card, site));
         match versions::wanted(c.q.get("versionId")) {
             // (rules on files are for the one that is there now)
             None => more.push_str(&lifecycle::expires(&bucket, &card)),
@@ -343,7 +345,8 @@ struct Only<'a> {
 fn remove_one(c: &mut Call, key: &str, only: &Only, version: Option<&str>) -> Result<Removed, No> {
     let fields = conditions::only(only.tag, only.time, only.size)?;
     if let Some(v) = versions::wanted(version) {
-        return versions::remove(&mut c.files, &c.bucket, key, v, |card| conditions::is_only(card, only.tag, only.time, only.size));
+        let past = locks::passes(c)?;
+        return versions::remove(&mut c.files, &c.bucket, key, v, past, |card| conditions::is_only(card, only.tag, only.time, only.size));
     }
     let was = match &fields {
         Some(fields) => c.files.remove_if(&c.bucket, key, fields),

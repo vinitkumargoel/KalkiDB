@@ -1,7 +1,8 @@
 //! Files as they were: older versions, and files that were deleted, in buckets that keep them (doors/files/versions.rs).
 use super::{PAGE, shown};
 use crate::base::err::*;
-use crate::doors::files::{Files, Version};
+use crate::doors::files::locks::Mode;
+use crate::doors::files::{Card, Files, Version};
 use crate::types::bson::*;
 use std::time::{Duration, Instant};
 
@@ -38,7 +39,8 @@ fn put_all(o: &mut Vec<u8>, all: &[Version]) {
     };
     o.raw(ARRAY, b"files", &V::array(all.iter().map(|v| V::own(DOC, one(v)))).b);
 }
-pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+/// `opens`: he may also end locks that aren't firm, and holds.
+pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], opens: bool, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let text = |k| opt_str(body, k).unwrap_or("");
     let (bucket, key, version) = (text("bucket"), text("key"), text("version"));
     match what {
@@ -62,8 +64,39 @@ pub(super) fn manage(files: &mut Files, what: &str, keys: &[&str], body: &[u8], 
             Ok(())
         }
         "bringBack" => files.bring_back(bucket, key, version)?.map_or_else(gone, |_| Ok(())),
-        _ => files.remove_version(bucket, key, version, &|_| true)?.map_or_else(gone, |_| Ok(())),
+        "lock" | "hold" => lock(files, what == "hold", opens, body),
+        _ => files.remove_version_past(bucket, key, version, &|_| true, passes(opens, body)?)?.map_or_else(gone, |_| Ok(())),
     }
+}
+/// Does the page want to pass by a lock that isn't firm (`body.past`)? An error: this user may not.
+fn passes(opens: bool, body: &[u8]) -> Res<bool> {
+    let past = opt_bool(body, "past", false);
+    if past && !opens { may_not() } else { Ok(past) }
+}
+fn may_not<T>() -> Res<T> {
+    err(UNAUTHORIZED, "Your user may not end the lock of a file.")
+}
+/// Locks a version until `body.until` in the way of `body.mode`, or without these ends its lock. `hold`: holds it, or lets it go.
+fn lock(files: &mut Files, hold: bool, opens: bool, body: &[u8]) -> Res<()> {
+    let text = |k| opt_str(body, k).unwrap_or("");
+    let (bucket, key, version) = (text("bucket"), text("key"), text("version"));
+    // (the page always says which version it means: the file may be another one by now)
+    let version = Some(version);
+    let done: Option<Card> = if hold {
+        let held = opt_bool(body, "held", true);
+        if !held && !opens {
+            return may_not();
+        }
+        files.hold_version(bucket, key, version, held)?
+    } else {
+        let to = match (get(body, b"until").filter(|e| !e.is_nullish()), Mode::named(text("mode"))) {
+            (None, _) => None,
+            (Some(t), Some(mode)) if t.t == DATE => Some((mode, t.millis())),
+            _ => return bad("Until when it is to be locked can't be read."),
+        };
+        files.lock_until(bucket, key, version, to, passes(opens, body)?)?
+    };
+    done.map_or_else(gone, |_| Ok(()))
 }
 /// Files whose newest version says that they were deleted.
 fn deleted(files: &mut Files, bucket: &str, prefix: &str, after: Option<(&str, &str)>, o: &mut Vec<u8>) -> Res<()> {

@@ -15,6 +15,7 @@ mod keys;
 mod lifecycle;
 mod links;
 mod list;
+mod locks;
 mod no;
 mod objects;
 mod public;
