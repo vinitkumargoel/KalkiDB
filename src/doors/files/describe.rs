@@ -138,7 +138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let srv = Arc::new(Server::new(Db::open(dir.to_str().unwrap(), false, None).unwrap(), None, false, 0, None, 1, None));
         let mut files = Files::new(&srv);
-        files.make_bucket("box").unwrap();
+        files.make_bucket_with("box", false).unwrap();
         let mut blob = files.blobs().begin();
         blob.add(b"content").unwrap();
         let (id, len) = blob.finish().unwrap();
