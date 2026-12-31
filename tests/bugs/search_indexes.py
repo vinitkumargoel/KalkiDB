@@ -116,6 +116,11 @@ for limit in (1, 3, 40, 200):
     check(f"nearest {limit} of many", got, want[:limit])
 print(str(db.command("explain", {"aggregate": "products", "pipeline": [t("rain")], "cursor": {}}))[:300])
 
+error("a search score needs a search", lambda: list(c.aggregate([{"$project": {"s": {"$meta": "searchScore"}}}])), 40218)
+c.create_index([("title", "text")])
+error("also after $text", lambda: list(c.find({"$text": {"$search": "rain"}}, {"s": {"$meta": "searchScore"}})))
+error("also sorted by it", lambda: list(c.find({"$text": {"$search": "rain"}}).sort([("s", {"$meta": "searchScore"})])))
+c.drop_index("title_text")
 # updates, renames, drops and restarts
 c.update_search_index("default", {"mappings": {"dynamic": False, "fields": {"title": {"type": "string"}}}})
 check("updated", ids([t("rain")]), [])
