@@ -1,20 +1,17 @@
 ---
 // The first three steps: start everything, make a user, make keys. The guide has the walk that follows.
 // The start command was run against the server. With `published` on, the ways to get the program come first.
-import { image, imageFile, imagePublished, imageUrl, published, release, repository } from "../site";
+import { image, published, repository } from "../site";
 import Code from "../ui/Code.astro";
 import GuideLink from "./GuideLink.astro";
 
 const run = published ? "./kalkidb" : "kalkidb";
 const terminal = (code: string, label = "Terminal") => ({ label, code });
 
-const load = imagePublished ? "" : `curl -LO ${imageUrl}\ndocker load -i ${imageFile}\n`;
-const name = imagePublished ? `${image}:latest` : `kalkidb:${release}`;
-
 const get = [
   terminal(`git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release`, "Build from source: Linux, Rust, a C compiler"),
   terminal(
-    `${load}openssl rand -hex 24 > kalkidb-password\nsudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password\ndocker run -d --name kalkidb --stop-timeout 60 -v kalkidb-data:/data \\\n  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \\\n  -p 127.0.0.1:29017:29017 -p 127.0.0.1:30017:30017 \\\n  -p 127.0.0.1:31017:31017 \\\n  -e KALKIDB_ROOT_USERNAME=admin \\\n  -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \\\n  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \\\n  ${name} \\\n  --dashboard 0.0.0.0:28017 --s3 0.0.0.0:31017 \\\n  --mcp 0.0.0.0:29017 --http 0.0.0.0:30017`,
+    `openssl rand -hex 24 > kalkidb-password\nsudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password\ndocker run -d --name kalkidb --stop-timeout 60 -v kalkidb-data:/data \\\n  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \\\n  -p 127.0.0.1:29017:29017 -p 127.0.0.1:30017:30017 \\\n  -p 127.0.0.1:31017:31017 \\\n  -e KALKIDB_ROOT_USERNAME=admin \\\n  -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \\\n  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \\\n  ${image}:latest \\\n  --dashboard 0.0.0.0:28017 --s3 0.0.0.0:31017 \\\n  --mcp 0.0.0.0:29017 --http 0.0.0.0:30017`,
     "Or Docker, which does steps 1 and 2",
   ),
 ];

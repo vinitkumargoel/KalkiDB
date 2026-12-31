@@ -6,7 +6,6 @@ import Search from "../../guide/Search.astro";
 import { allPages, groupId, groupOf, href } from "../../guide/pages";
 import { notice } from "../../guide/markdown-copy";
 import { address } from "../../seo";
-import Code from "../../ui/Code.astro";
 import "../../ui/code.css";
 import "../../guide/prose.css";
 
@@ -82,7 +81,6 @@ const data = [
           <aside class="callout">
             <p class="kind">{says.kind}</p>
             <p>{says.text}</p>
-            {says.code && <Code label="Terminal" code={says.code} />}
           </aside>
         )}
         <Content />

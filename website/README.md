@@ -33,7 +33,6 @@ node tools/check_search.mjs   # after a build: exits with 1 if the guide's searc
 
 - **Figures** come from [docs/benchmarks.json](../docs/benchmarks.json) and the logo from `docs/brand/`, never from a copy here.
 - **Nothing loads from other sites:** fonts and scripts are part of the build.
-- **`imagePublished` in `src/site.ts`** is off while the Docker image is not in the registry: the site then says how to load it from the file of a release, whose version is `release`. Turn it on in the change that pushes the image.
 - **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines. Without it there is no canonical address, share picture or `sitemap.xml`, and no address is made up. Run the check with the same `SITE_URL`.
 
 ## Build a page
