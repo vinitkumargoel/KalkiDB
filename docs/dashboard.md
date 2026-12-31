@@ -189,6 +189,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
   colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
+- **Query,** beside a CSV or JSON file, asks it with [SQL](files.md#ask-a-file-with-sql) and shows the first 200 rows. It ends after 20 seconds.
+- **The tab Functions** has the web services that [change files as they are read](files.md#change-a-file-as-it-is-read), for administrators. A link can go through one of them.
 - **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
   delete old files, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.

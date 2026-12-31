@@ -69,7 +69,9 @@ impl Drop for Place {
 pub enum Input {
     Csv(Csv),
     /// `lines`: with a document on each line. They are read alike, but only of these a part can be looked at.
-    Json { lines: bool },
+    Json {
+        lines: bool,
+    },
 }
 /// How the answer is.
 #[derive(Clone, Debug)]
@@ -116,6 +118,7 @@ fn mark(input: &Input) -> &[u8] {
 impl Run {
     /// `from`: the content of the file from `start` on. `head`: its beginning, if the range begins later and the names of the columns are in
     /// its first line.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(sql: &str, input: Input, output: Output, range: Option<Range>, from: Box<dyn Read + Send>, head: Option<Box<dyn Read + Send>>, place: Place, longest: Duration) -> Done<Run> {
         let mut query = parse::read(sql)?;
         let until = Instant::now() + longest;
@@ -148,7 +151,7 @@ impl Run {
                     }
                 }
                 let all = query.filter.iter_mut().chain(query.items.iter_mut().flatten().map(|i| &mut i.what)).chain(query.sums.iter_mut().filter_map(|s| s.1.as_mut()));
-                all.map(|e| eval::resolve(e, &names)).collect::<Done<()>>()?;
+                { all }.try_for_each(|e| eval::resolve(e, &names))?;
                 Source::Csv(c, line, names)
             }
         };

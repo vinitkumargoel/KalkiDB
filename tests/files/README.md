@@ -25,6 +25,8 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
 | `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
 | `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
+| `select.py` | questions in SQL about CSV and JSON files, packed or not, against the same in Python; broken ones, limits, a reader who leaves |
+| `functions.py` | programs that change files as they are read: what they get, what the reader gets, that nobody gets the unchanged file that way |
 | `keys.py` | what keys may do, how they end, that nobody else changes `kalkidb_files`, and where a secret could show |
 | `rights.py` | what takes a key that manages the bucket, and what a user of the dashboard may open, also with two sign-ins at once |
 | `counts.py` | files and bytes of each bucket against a model, limits with 16 senders at once, the newest requests, named damage, when keys were used, also on a secondary |

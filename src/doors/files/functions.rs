@@ -4,9 +4,9 @@
 //! The server sends requests to an address that somebody has chosen, as it does for events. So the same rules hold: the address has to be
 //! a public one, or be named with --fileEventsTo, and each question is signed with a secret. That is not kept: it is made of `salt`, which
 //! is, and of a key of the server (events/settings.rs).
+use super::Files;
 use super::events::post::{self, Reply};
 use super::events::settings::{SERVER, allowed, make_server_key, server_key};
-use super::Files;
 use crate::backups::vault::s3::Host;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;

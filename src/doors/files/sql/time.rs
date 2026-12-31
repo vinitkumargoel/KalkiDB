@@ -200,7 +200,11 @@ impl Time {
             let c = all[i];
             if c == '\'' {
                 let Some(n) = all[i + 1..].iter().position(|c| *c == '\'') else { return bad("EvaluatorUnterminatedTimestampFormatPatternToken", "A ' in the pattern of a time has no other one to end it.") };
-                if n == 0 { o.push('\'') } else { o.extend(&all[i + 1..i + 1 + n]) }
+                if n == 0 {
+                    o.push('\'')
+                } else {
+                    o.extend(&all[i + 1..i + 1 + n])
+                }
                 i += n + 2;
                 continue;
             }

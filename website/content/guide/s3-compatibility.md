@@ -24,6 +24,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `ListObjectsV2` `ListObjects` | **Works.** List files. By page, prefix and delimiter. |
 | `ListObjectVersions` | **Works.** List and read old versions. Once the bucket keeps versions. |
 | `GetObjectTagging` `PutObjectTagging` `DeleteObjectTagging` | **Works.** Tag files. Up to 10 for a file. |
+| `SelectObjectContent` | **Partly.** Ask a file with SQL. CSV and JSON, as they are or packed with GZIP. Not Parquet or BZIP2. |
 | `GetObjectAttributes` | **Works.** Ask for size, checksums and parts. |
 
 ## Buckets
@@ -66,11 +67,10 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketLogging` `PutBucketLogging` | **Not there.** Write access logs to a bucket. `--s3Log` writes each request to the [log](monitoring.md). |
 | `RestoreObject` `GetBucketDefaultStorageClass` `PutBucketDefaultStorageClass` `GetBucketIntelligentTieringConfiguration` `PutBucketIntelligentTieringConfiguration` `DeleteBucketIntelligentTieringConfiguration` `ListBucketIntelligentTieringConfigurations` | **Not there.** Change storage classes, archive and restore. There is one kind of storage, on your disk. |
 | `GetBucketAccelerateConfiguration` `PutBucketAccelerateConfiguration` `GetBucketRequestPayment` `PutBucketRequestPayment` | **Not there.** Speed up transfers, or let the reader pay. |
-| `SelectObjectContent` | **Not there.** Query inside a file. Keep what you query as documents. |
 | `GetBucketAnalyticsConfiguration` `PutBucketAnalyticsConfiguration` `DeleteBucketAnalyticsConfiguration` `ListBucketAnalyticsConfigurations` `GetBucketInventoryConfiguration` `PutBucketInventoryConfiguration` `DeleteBucketInventoryConfiguration` `ListBucketInventoryConfigurations` `GetBucketMetricsConfiguration` `PutBucketMetricsConfiguration` `DeleteBucketMetricsConfiguration` `ListBucketMetricsConfigurations` | **Not there.** Reports: analytics, inventory, metrics. Use `filesStatus`, or a [query on the files](files.md#mongodb-and-s3-in-one-server-link-a-file-to-a-document). |
 | `CreateBucketMetadataConfiguration` `GetBucketMetadataConfiguration` `DeleteBucketMetadataConfiguration` `CreateBucketMetadataTableConfiguration` `GetBucketMetadataTableConfiguration` `DeleteBucketMetadataTableConfiguration` `UpdateBucketMetadataAnnotationTableConfiguration` `UpdateBucketMetadataInventoryTableConfiguration` `UpdateBucketMetadataJournalTableConfiguration` `GetObjectAnnotation` `PutObjectAnnotation` `DeleteObjectAnnotation` `ListObjectAnnotations` | **Not there.** Metadata tables and annotations. Use tags, or a document of your own. |
 | `ListDirectoryBuckets` `CreateSession` | **Not there.** Directory buckets and their sessions. |
-| `GetBucketAbac` `PutBucketAbac` `GetObjectTorrent` `WriteGetObjectResponse` `GetPart` | **Not there.** Access by attributes, torrents, Lambda answers, single parts. |
+| `GetBucketAbac` `PutBucketAbac` `GetObjectTorrent` `WriteGetObjectResponse` `GetPart` | **Not there.** Access by attributes, torrents, answers of Lambda (services that change files [answer directly](files.md), as with MinIO), single parts. |
 
 Nor can it add to the end of a file that is there (`WriteOffsetBytes`), or send whoever asks for a file to another address (`WebsiteRedirectLocation`). Files don't work in a [sharded cluster](sharding.md).
 

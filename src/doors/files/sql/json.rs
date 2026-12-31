@@ -14,8 +14,16 @@ fn wrong<T>(why: &str) -> Done<T> {
 /// Inside of what the way to the next record leads.
 enum In {
     /// A list, at this entry. The step may want only one of them.
-    List { step: usize, n: usize, found: bool },
-    Object { step: usize, n: usize, found: bool },
+    List {
+        step: usize,
+        n: usize,
+        found: bool,
+    },
+    Object {
+        step: usize,
+        n: usize,
+        found: bool,
+    },
 }
 pub struct Walk {
     path: Vec<Step>,
@@ -310,7 +318,8 @@ impl<'a> Reader<'a> {
     /// The text that begins at this quote.
     fn string(&mut self) -> Done<Cow<'a, str>> {
         let from = self.i + 1;
-        let end = |i: usize| self.s.as_bytes()[i..].iter().position(|c| matches!(c, b'"' | b'\\') || *c < 0x20).map(|n| i + n).ok_or_else(|| Bad::new("JSONParsingError", "The file is not right as JSON: a text has no end."));
+        let end =
+            |i: usize| self.s.as_bytes()[i..].iter().position(|c| matches!(c, b'"' | b'\\') || *c < 0x20).map(|n| i + n).ok_or_else(|| Bad::new("JSONParsingError", "The file is not right as JSON: a text has no end."));
         let mut i = end(from)?;
         if self.s.as_bytes()[i] == b'"' {
             self.i = i + 1;

@@ -193,8 +193,8 @@ pub fn read(sql: &str) -> Done<Query> {
     p.query()
 }
 const RESERVED: [&str; 34] = [
-    "select", "from", "where", "limit", "group", "order", "having", "join", "union", "and", "or", "not", "between", "in", "like", "escape", "is", "null", "missing", "as", "case", "when", "then", "else", "end", "true", "false", "cast",
-    "distinct", "on", "inner", "left", "right", "offset",
+    "select", "from", "where", "limit", "group", "order", "having", "join", "union", "and", "or", "not", "between", "in", "like", "escape", "is", "null", "missing", "as", "case", "when", "then", "else", "end", "true",
+    "false", "cast", "distinct", "on", "inner", "left", "right", "offset",
 ];
 impl Parser {
     fn peek(&self) -> &Token {

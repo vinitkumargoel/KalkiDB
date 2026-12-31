@@ -55,7 +55,11 @@ impl Feed {
         self.buf.truncate(was + *n.as_ref().unwrap_or(&0));
         let n = n.map_err(|e| {
             // (what unpacks the file says so with this kind)
-            if e.kind() == ErrorKind::InvalidData { Bad::new("TruncatedInput", "The file is not packed with GZIP, or it is cut short or damaged.") } else { Bad::new("InternalError", "The content of this file can't be read on the server.") }
+            if e.kind() == ErrorKind::InvalidData {
+                Bad::new("TruncatedInput", "The file is not packed with GZIP, or it is cut short or damaged.")
+            } else {
+                Bad::new("InternalError", "The content of this file can't be read on the server.")
+            }
         })?;
         self.over = n == 0;
         Ok(n > 0)
@@ -183,7 +187,15 @@ impl Csv {
         let windows = self.line == b"\n";
         let (l0, f0) = (self.line[0], self.field[0]);
         // Is this mark here? None: only more bytes tell.
-        let here = |i: usize, mark: &[u8]| if b[i..].starts_with(mark) { Some(true) } else if !over && mark.starts_with(&b[i..]) { None } else { Some(false) };
+        let here = |i: usize, mark: &[u8]| {
+            if b[i..].starts_with(mark) {
+                Some(true)
+            } else if !over && mark.starts_with(&b[i..]) {
+                None
+            } else {
+                Some(false)
+            }
+        };
         let mut i = 0;
         loop {
             let (mut quoted, begin) = (0, o.text.len());
