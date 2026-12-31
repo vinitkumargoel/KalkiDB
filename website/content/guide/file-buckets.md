@@ -62,6 +62,15 @@ aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", 
 
 `http://host:31017/photos/public/cat.jpg` then works without a key. `aws s3api delete-bucket-policy --bucket photos` closes it again.
 
+A bucket policy can also name access keys and users, and refuse something to all. This one closes a folder, whatever else a key may do:
+
+```bash title="aws"
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::photos/private/*"}]}'
+```
+
+To name a key or a user, write `"Principal": {"AWS": "arn:aws:iam:::user/KALKI…"}` with the id of the key or the name of the user. [More about access rights](security.md#limit-a-key-to-a-folder)
+
 ## Host a static website from a bucket
 
 ```bash title="aws"

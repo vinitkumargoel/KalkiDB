@@ -33,7 +33,7 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 3. Copy the id and the secret. The secret is shown once.
 
 The same page finds, shows, uploads, moves and copies files, brings back older versions and deleted files, gives several as one zip, and has the settings of each bucket. It works without `--s3` too: only programs and links need
-that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives under "Bucket access". [More about it](dashboard.md#files)
+that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives under "Bucket access", or [some buckets and folders](#folders-single-actions-and-conditions). [More about it](dashboard.md#buckets-and-files)
 
 ### Keys from a script
 
@@ -59,6 +59,46 @@ db.adminCommand({ manageS3Keys: "update", id: "KALKI…", stopped: true })
 db.adminCommand({ manageS3Keys: "renew", id: "KALKI…" })                        // a new secret; the old one ends at once
 db.adminCommand({ manageS3Keys: "delete", id: "KALKI…" })
 ```
+
+### Folders, single actions and conditions
+
+A key can get less than a whole bucket. `folder` names one folder, and `can` takes the place of `level` with any of `read`, `upload` and `delete`:
+
+```js
+db.adminCommand({ manageS3Keys: "create", label: "scanner", access: [{ bucket: "photos", folder: "scans/", can: ["read", "upload"] }] })
+```
+
+What a key gets in several entries adds up. For more than that there are **policies** in the form that S3 has, as documents or as JSON. A policy has a name and counts for whoever gets it:
+
+```js
+db.adminCommand({ manageS3Access: "setPolicy", name: "own-folder", about: "A folder for each", policy: { Version: "2012-10-17", Statement: [
+  { Effect: "Allow", Action: ["s3:GetObject", "s3:PutObject"], Resource: "arn:aws:s3:::photos/${aws:username}/*" },
+  { Effect: "Allow", Action: "s3:ListBucket", Resource: "arn:aws:s3:::photos", Condition: { StringLike: { "s3:prefix": "${aws:username}/*" } } },
+  { Effect: "Deny", Action: "s3:*", Resource: "arn:aws:s3:::photos/*", Condition: { NotIpAddress: { "aws:SourceIp": ["10.0.0.0/8", "127.0.0.1"] } } }] } })
+db.adminCommand({ manageS3Keys: "create", label: "phone", access: [], policies: ["own-folder"] })
+```
+
+**Groups** give the same to many keys, and to users of the database, who then see just that on the dashboard's page Buckets:
+
+```js
+db.adminCommand({ manageS3Access: "setGroup", name: "photo-team", access: [{ bucket: "photos", level: "write" }], policies: [] })
+db.adminCommand({ manageS3Access: "setUser", user: "ann", access: [{ bucket: "photos", folder: "scans/", level: "read" }], groups: ["photo-team"] })
+db.adminCommand({ manageS3Access: "check", user: "ann", action: "s3:DeleteObject", bucket: "photos", file: "a.jpg" })     // may Ann do this?
+db.adminCommand({ manageS3Access: "list" })
+```
+
+- **A refusal always wins.** `Deny` counts whatever else allows it, in a policy, in a group or in the policy of a bucket. What nothing allows is refused.
+- **What the server doesn't understand is not saved:** an unknown action, condition or word is an error that names it. Nothing is passed over, since a rule that is half read could allow too much.
+- **A change counts from the next request on,** also for links that were made with a key. A policy or a group that is in use can't be deleted.
+- `setPolicy`, `setGroup` and `setUser` replace what was there. They take the right to manage all users, as `userAdminAnyDatabase` or `root` has it.
+- **`${aws:username}`** is the id of the key, or the name of the user.
+- **Conditions** look at `aws:SourceIp`, `aws:CurrentTime`, `aws:EpochTime`, `aws:SecureTransport`, `aws:username`, `aws:Referer`, `aws:UserAgent` and `s3:authType`; for lists also at `s3:prefix`, `s3:delimiter` and `s3:max-keys`,
+  for versions at `s3:VersionId`, and for uploads at `s3:x-amz-acl`, `s3:x-amz-storage-class`, `s3:x-amz-metadata-directive` and `s3:x-amz-server-side-encryption`. There are none on tags, and no `ForAllValues` or `ForAnyValue`.
+- Roles count as before, and what is given here comes on top. Somebody with the role `read` on `kalkidb_files` can read the list of all files in mongosh, whatever a policy refuses.
+- There can be 500 policies and 500 groups, and 50 of each for one key or user.
+- `list` never shows a secret, and the dashboard's page Buckets has all of this in its tab **Access**.
+
+### Where the secrets are
 
 **Who can get at a secret:** S3's signatures need the secret itself, so the server keeps it, unencrypted, in its data directory. Whoever can read those files has it, and so has whoever gets a backup that was made without `--backupKey`.
 No command shows it, and `mongodump` leaves it out: keys that come back with `mongorestore` have to be renewed.
@@ -193,12 +233,26 @@ aws s3api delete-bucket-policy --bucket photos      # private again, from the ne
 ```
 
 - `photos/*` opens all files. A second statement with `s3:ListBucket` on `arn:aws:s3:::photos` lets anyone list the names of **all** files of the bucket, also of those they can't read.
-- That is all that a policy can do here. One that says more is refused as a whole.
+- For everyone, a policy can allow no more than that. For keys and users it can do [more](#a-policy-of-a-bucket-for-some).
 - `aws s3api put-public-access-block` with `BlockPublicPolicy=true` keeps a bucket from being opened, and `RestrictPublicBuckets=true` closes one whatever its policy says.
 - `acl public-read` is refused: use a policy.
 - The key needs the level `manage`. On the dashboard it takes the right to manage the database `kalkidb_files`, as `dbAdmin` there or `root` has it, not only the right to write files. The log names who has opened a bucket.
 - Downloads that are running go on when a bucket is closed, and copies in browsers and proxies stay as long as `Cache-Control` says.
 - People without a key can't take all connections: [how many they get](#who-gets-a-connection).
+
+### A policy of a bucket, for some
+
+The policy of a bucket can also name keys and users, allow them any action, and refuse something to all. This one lets another key read, and closes a folder to everybody, whatever else they may do:
+
+```bash
+aws s3api put-bucket-policy --bucket photos --policy '{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam:::user/KALKI…"}, "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"]},
+  {"Effect": "Deny", "Principal": "*", "Action": "s3:*", "Resource": "arn:aws:s3:::photos/private/*"}]}'
+```
+
+- After `user/` stands the id of a key or the name of a user. A user of another database than `admin` has it in front: `user/shop/ann`. Whoever is named has to be there when the policy is saved. A user who gets the same name later has the same rights.
+- [Actions and conditions](#folders-single-actions-and-conditions) are the same as in other policies. `NotPrincipal` and groups are refused, and so is a condition on what everyone may do.
+- A bucket can't lock out its owner: whoever may manage the bucket can always read, change and delete its policy.
 
 ### A website
 
@@ -341,11 +395,12 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Rules** | delete old files, old versions and unfinished uploads. [More about them](#deleting-old-files-by-themselves) |
 | **Tags** | up to 10 for a file and 50 for a bucket. [More about them](#tags) |
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
+| **Rights** | for keys, users and groups, down to a folder, an action or a condition. [More about them](#folders-single-actions-and-conditions) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
 | **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
-**Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+**Not there:** object lock, access lists, replication to elsewhere, encryption with keys of your own, signatures of version 2.
 
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
 key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
@@ -478,6 +533,6 @@ The database beside it, one client that reads and updates single documents in tu
 - **Your files must survive the loss of a building or an account.** S3 keeps each file in several data centres. Here it is on one disk, or on those of your replica set, and a [backup](backups.md) elsewhere is up to you.
 - **They don't fit on one machine.** Files can't be spread over several here.
 - **Many people far away download them.** Then a service with a network of its own is faster and cheaper, or at least a cache in front of this one.
-- **You need** object lock, policies for many different users, or one of the other parts that are missing above.
+- **You need** object lock, or one of the other parts that are missing above.
 
 Since the protocol is the same, moving later is `rclone sync` or `aws s3 sync`, a new address and a new key.

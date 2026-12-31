@@ -116,7 +116,7 @@ large = files.find({"b": "photos", "n": {"$gt": 100_000_000}})`} />
             <li>files must survive the loss of a building or an account</li>
             <li>they don't fit on one machine: they can't be spread over several here, and sharded clusters have no file storage</li>
             <li>many people far away download them</li>
-            <li>you need object lock, or policies for many different users</li>
+            <li>you need object lock, or replication to another region</li>
           </ul>
         </div>
       </div>

@@ -154,7 +154,9 @@ The pages work with or without `--s3`. Only links need that option, and programs
 
 - **Who may do what.** The page Users gives a user the right to see files, or to change them too, under "Bucket access". These are the roles
   `read` and `readWrite` on the database `kalkidb_files`, and hold for all buckets. Whoever may read or write every database, as `root`, needs
-  neither. Opening a bucket for everyone, or more of it, takes the right to manage that database, as `dbAdmin` on `kalkidb_files` or `root` has it.
+  neither. For less than that, the tab **Access** of the page Buckets gives users, keys and groups single buckets or folders, and says which of
+  reading, uploading and deleting they may do there. Policies in S3's own form refuse things or set conditions, and "Check access" says whether
+  a key or a user may do something. Someone with one folder sees only the way to it. Opening a bucket for everyone, or more of it, takes the right to manage that database, as `dbAdmin` on `kalkidb_files` or `root` has it.
   Files change only through this page and S3's protocol: nobody can write to `kalkidb_files` directly. Keys are for whoever may manage
   users.
 - **The list of buckets** shows for each whether it is public, its files, size and limit, and whether it keeps versions or has rules. Its menu
@@ -189,7 +191,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   colours, CSV as a table of up to 200 rows, and all else as it is, also web pages and SVG.
 - **A link** lets whoever has it get one file, for 15 minutes to 7 days, or store one file under a name that you choose. It is signed with a key
   that you choose, and ends at once when that key is stopped, renewed or deleted.
-- **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, which websites may use it, versions, rules that
+- **The tab Settings** of a bucket has all that holds for one bucket: its keys, whether anyone may read it, its policy, which websites may use it, versions, rules that
   delete old files, a limit, tags, webhooks that are told of changes, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
