@@ -88,4 +88,8 @@ The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/
 4. Open `https://<domain>/robots.txt` and see that it begins with `User-agent: *` and names the sitemap.
 5. Add the domain to [Google Search Console](https://search.google.com/search-console) and [Bing Webmaster Tools](https://www.bing.com/webmasters) and give both `https://<domain>/sitemap.xml`.
 
+To put it online by hand: `SITE_URL=https://kalkidb.com npm run build && npx wrangler deploy`.
+
+`www.kalkidb.com` leads to `kalkidb.com` by a Worker of its own, in `www/`. After a change there: `npx wrangler deploy --config www/wrangler.jsonc`.
+
 To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.
