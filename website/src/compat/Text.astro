@@ -1,0 +1,7 @@
+---
+// Text in which `this` is code.
+import { pieces } from "./mongodb";
+interface Props { text: string }
+---
+
+{pieces(Astro.props.text).map(({ text, code }) => (code ? <code>{text}</code> : text))}
