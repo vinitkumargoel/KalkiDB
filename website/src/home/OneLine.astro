@@ -16,12 +16,12 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     db: {
       top: [`import { MongoClient } from "mongodb";`, ``, `const client = new MongoClient(`],
       line: [`  "`, `",`],
-      end: [`);`, `const orders = client.db("shop").collection("orders");`, `await orders.insertOne({ item: "tea", amount: 2 });`],
+      end: [`);`, `const orders = client.db("shop").collection("orders");`],
     },
     s3: {
-      top: [`import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";`, ``, `const s3 = new S3Client({`],
+      top: [`import { S3Client } from "@aws-sdk/client-s3";`, ``, `const s3 = new S3Client({`],
       line: [`  endpoint: "`, `",`],
-      end: [`  region: "us-east-1",`, `  forcePathStyle: true,`, `}); // key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`, `await s3.send(new PutObjectCommand(`, `  { Bucket: "shop", Key: "tea.jpg", Body: bytes }));`],
+      end: [`  region: "us-east-1",`, `  forcePathStyle: true,`, `}); // key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`],
     },
   },
   {
@@ -29,12 +29,12 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     db: {
       top: [`from pymongo import MongoClient`, ``, ``, `client = MongoClient(`],
       line: [`    "`, `",`],
-      end: [`)`, `orders = client.shop.orders`, `orders.insert_one({"item": "tea", "amount": 2})`],
+      end: [`)`, `orders = client.shop.orders`],
     },
     s3: {
       top: [`import boto3`, `from botocore.config import Config`, ``, `s3 = boto3.client("s3",`],
       line: [`    endpoint_url="`, `",`],
-      end: [`    region_name="us-east-1",`, `    config=Config(signature_version="s3v4"),`, `)  # key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`, `s3.upload_file("tea.jpg", "shop", "tea.jpg")`],
+      end: [`    region_name="us-east-1",`, `    config=Config(signature_version="s3v4"),`, `)  # key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`],
     },
   },
   {
@@ -42,12 +42,12 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     db: {
       top: [`// go.mongodb.org/mongo-driver/v2`, ``, `client, err := mongo.Connect(options.Client().ApplyURI(`],
       line: [`    "`, `",`],
-      end: [`))`, `orders := client.Database("shop").Collection("orders")`, `_, err = orders.InsertOne(ctx, bson.M{"item": "tea"})`],
+      end: [`))`, `orders := client.Database("shop").Collection("orders")`],
     },
     s3: {
       top: [`// github.com/aws/aws-sdk-go-v2`, `cfg, err := config.LoadDefaultConfig(ctx) // reads the key`, `files := s3.NewFromConfig(cfg, func(o *s3.Options) {`],
       line: [`    o.BaseEndpoint = aws.String("`, `")`],
-      end: [`    o.Region = "us-east-1"`, `    o.UsePathStyle = true`, `})`, `_, err = files.PutObject(ctx, &s3.PutObjectInput{`, `    Bucket: aws.String("shop"), Key: aws.String("tea.jpg"),`, `    Body: photo})`],
+      end: [`    o.Region = "us-east-1"`, `    o.UsePathStyle = true`, `})`],
     },
   },
   {
@@ -55,12 +55,12 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
     db: {
       top: [`# mongosh`, ``],
       line: [`mongosh "`, `/shop"`],
-      end: [`shop> db.orders.insertOne({ item: "tea", amount: 2 })`, `shop> db.orders.find({ item: "tea" })`],
+      end: [`shop> db.orders.find({ item: "tea" })`],
     },
     s3: {
       top: [`# aws cli, with your key in AWS_ACCESS_KEY_ID`, `# and AWS_SECRET_ACCESS_KEY`],
       line: [`export AWS_ENDPOINT_URL_S3=`, ``],
-      end: [`export AWS_REGION=us-east-1`, `aws s3 cp tea.jpg s3://shop/`, `aws s3 ls s3://shop/`],
+      end: [`export AWS_REGION=us-east-1`, `aws s3 ls s3://shop/`],
     },
   },
 ];
@@ -68,8 +68,8 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
 
 <section class="wrap" aria-labelledby="one-line-title">
   <header>
-    <h2 id="one-line-title">Keep your MongoDB and S3 code. Change the address.</h2>
-    <p class="lead">One server answers both, so the drivers and libraries you already use connect to it for your data and for your files.</p>
+    <h2 id="one-line-title">Keep your drivers. Change the address.</h2>
+    <p class="lead">Your MongoDB driver and your S3 library stay as they are.</p>
   </header>
   <div class="card play" id="one-line">
     <div class="tabs" role="tablist" aria-label="Language">
@@ -93,7 +93,7 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
       ))}
     </div>
   </div>
-  <p class="note muted">S3 is off until you start the server with <code>--auth --s3 31017</code> and make a key. With <code>--auth</code>, the database asks for a user name and password too, written into its address. The file storage is new, and KalkiDB is in beta. <GuideLink page="files">Set up S3 file storage, step by step</GuideLink></p>
+  <p class="note muted">S3 is off until you start with <code>--auth --s3 31017</code> and make a key; the database then wants a user name and password in its address. <GuideLink page="files">Set up S3 file storage</GuideLink></p>
 </section>
 
 <script>
@@ -130,7 +130,7 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
 </script>
 
 <style>
-  section { display: grid; gap: 2rem; padding-block: clamp(1.5rem, 4vw, 3.5rem) 0; }
+  section { display: grid; gap: 2rem; }
   header { display: grid; gap: 1rem; }
   h2 { max-width: 24ch; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--round); overflow: hidden; }
@@ -143,7 +143,7 @@ const examples: { id: string; name: string; db: Half; s3: Half }[] = [
   .panels { display: grid; grid-template-columns: minmax(0, 1fr); }
   .panel { grid-area: 1 / 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; }
   .panel.off { visibility: hidden; }
-  .half { min-width: 0; padding-block: 1.25rem 1.5rem; }
+  .half { min-width: 0; padding-block: 1.25rem; }
   .half + .half { border-left: 1px solid var(--line); }
   .name { padding-inline: 1.5rem; margin-bottom: 1rem; font-size: var(--text-small); }
   .name strong { margin-right: 0.5rem; font-size: var(--text); font-weight: 600; }
