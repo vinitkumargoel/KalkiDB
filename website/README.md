@@ -15,8 +15,8 @@ npm run build      # writes dist/
 | `src/styles/base.css` | type, links, buttons and the width of a page |
 | `src/layouts/Page.astro` | what every page has: the head, the header and the footer |
 | `src/site.ts` | the links in the header, and whether the repository and the downloads are public |
-| `src/pages/index.astro` | the homepage. `src/components/HomeNumbers.astro` is the part of it with numbers |
-| `src/pages/numbers.astro` | the page of numbers |
+| `src/pages/index.astro` | the homepage. Its sections are in `src/home/`, and the one with numbers is `src/components/HomeNumbers.astro` |
+| `src/pages/numbers.astro` | the page of numbers, whose parts `src/numbers/build.mjs` makes. Run it with `node` after a benchmark changes; with `--check` it fails when they are out of date |
 | `content/guide/<slug>.md` | a page of the guide, with `title`, `description`, `group` and `order` on top. It becomes `/guide/<slug>` |
 | `src/pages/guide/` | how the guide looks |
 
