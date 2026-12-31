@@ -1,11 +1,16 @@
 ---
 title: Monitoring and logs
-description: What to watch, where the log is, and how to send it to someone without giving away data.
+description: "What to watch on a KalkiDB server, with its database and S3 storage, where the log is and how to send it without values."
+seo: "Monitor the server and read its log | KalkiDB"
 group: Run it
 order: 46
 ---
 
-The server sends no alerts itself. Let your monitoring ask it, with a user that has the role `clusterMonitor`.
+The server sends no alerts itself. Let your monitoring ask it, with a user that has the role `clusterMonitor`:
+
+```bash
+kalkidb shell -u monitor -p --eval 'db.adminCommand({ ping: 1 })'     # { ok: 1 }
+```
 
 ## What to watch
 
@@ -25,7 +30,15 @@ db.serverStatus().connections
 db.adminCommand({ currentOp: 1, secs_running: { $gt: 5 } })
 ```
 
-`db.killOp(<opid>)` stops an operation. `mongostat` and `mongotop` work as well, and the dashboard's **Metrics** has charts of the last day.
+The first counts operations since the start, the second the connections that are open and free, the third lists what has run for more than 5 seconds (`inprog` is empty when nothing has). `db.killOp(<opid>)` stops an operation. `mongostat` and `mongotop` work as well, and the dashboard's **Metrics** has charts of the last day.
+
+## Watch the S3 file storage
+
+```js title="shell"
+db.serverStatus().files
+```
+
+`blobs` and `bytes` say what is stored, `damaged` should be 0, and `traffic` counts requests, with `refused` and `failed` among them. For each bucket, its limit and the last 200 requests with the reason for each refusal, run `db.adminCommand({ filesStatus: 1 })`, or look at **Buckets**, tab Overview, in the dashboard. Uploads are refused with the status 507 when about 384 MB of the disk are left.
 
 ## The log
 
@@ -40,7 +53,7 @@ Errors, crashes and slow queries go to files in `logs`, inside the data director
 | `--slowms <n>` | from how many milliseconds on a query is slow (default: 100) |
 | `--s3Log` | a line for each request to the [file storage](files.md) |
 
-`db.adminCommand({ logRotate: 1 })` begins a new file.
+`db.adminCommand({ logRotate: 1 })` begins a new file. To follow the newest one: `tail -f` the files in `logs`, or open **Logs** in the dashboard.
 
 ## Send the log to someone
 
@@ -48,7 +61,7 @@ Errors, crashes and slow queries go to files in `logs`, inside the data director
 kalkidb logs --dbpath /data --last 2h
 ```
 
-This makes one file of a time frame, whether the server runs or not. `--from` and `--to` take times with their zone, such as `2026-12-29T19:30:00+05:30`. The dashboard has the same under **Server**, and with Docker it is:
+This makes one file of a time frame, `kalkidb-logs-….log`, and shows what is in it. It works whether the server runs or not. `--from` and `--to` take times with their zone, such as `2026-12-29T19:30:00+05:30`. The dashboard has the same under **Server**, and with Docker it is:
 
 ```bash
 docker exec kalkidb kalkidb logs --dbpath /data --last 2h --out - > kalkidb.log

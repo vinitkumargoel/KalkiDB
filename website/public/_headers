@@ -11,3 +11,16 @@
 # only the real address belongs in search engines
 https://:worker.:account.workers.dev/*
   X-Robots-Tag: noindex
+
+# The texts for language models. The copies in Markdown stay out of search results, so that they don't compete with the pages;
+# noindex does not keep anyone from fetching and reading them.
+/llms.txt
+  Content-Type: text/plain; charset=utf-8
+
+/llms-full.txt
+  Content-Type: text/plain; charset=utf-8
+  X-Robots-Tag: noindex
+
+/guide/*.md
+  Content-Type: text/markdown; charset=utf-8
+  X-Robots-Tag: noindex

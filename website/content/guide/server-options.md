@@ -1,11 +1,12 @@
 ---
 title: Server options
-description: Every option of the server, and the settings in the environment.
+description: "Every command line option and environment variable of the KalkiDB server, with defaults: network, memory, S3, backups, TLS."
+seo: "Server options and environment variables | KalkiDB"
 group: Reference
 order: 50
 ---
 
-Options go behind the program's name, as `--port 27018` or `--port=27018`. An option that comes twice, has an empty value or can't do anything is refused. `kalkidb --help` prints this list for your version.
+These are the options of the server itself. Options go behind the program's name, as `--port 27018` or `--port=27018`. An option that comes twice, has an empty value or can't do anything is refused. `kalkidb --help` prints this list for your version.
 
 ## Basics
 
@@ -26,14 +27,14 @@ Options go behind the program's name, as `--port 27018` or `--port=27018`. An op
 | --- | --- |
 | `--memoryLimit <n>` | megabytes for indexes, 0 for any amount (default: three quarters of the memory) |
 | `--columnMemory <n>` | megabytes for [columns](performance.md#queries-over-a-whole-collection), 0 for none (default: an eighth) |
-| `--replyMemory <n>` | megabytes of replies that wait for slow clients (default: a sixth) |
-| `--threads <n>` | event loops (default: one for each core, at least 4) |
-| `--maxConns <n>` | most clients at a time |
+| `--replyMemory <n>` | megabytes of replies that wait for slow clients, at least 64 (default: a sixth of the memory) |
+| `--threads <n>` | event loops, the threads that serve connections, 1 to 1024 (default: one for each core, at least 4) |
+| `--maxConns <n>` | most clients at a time (default: 80% of the open files allowed, up to 65536) |
 | `--compress` | [compress](performance.md#save-disk-space) data and stored files |
 | `--no-compress` | not even time series |
 | `--networkMessageCompressors <names>` | `snappy,zstd,zlib`, or `disabled` |
 
-## Doors
+## Dashboard, HTTP API, AI agents and S3
 
 | Option | |
 | --- | --- |
@@ -42,19 +43,19 @@ Options go behind the program's name, as `--port 27018` or `--port=27018`. An op
 | `--agentHistory <days>` | how long their changes are kept, 0 for ever (default: 365) |
 | `--http <address:port>` | the [HTTP API](http-api.md) |
 | `--httpProxy <addresses>` | web servers in front of it that are believed |
-| `--s3 <address:port>` | [file storage](files.md) |
+| `--s3 <address:port>` | [file storage](files.md), by convention on port 31017 |
 | `--s3Proxy <addresses>` | web servers in front of it that are believed |
 | `--s3Domain <names>` | domains below which each bucket has a name of its own |
 | `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files) |
 
-A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`.
+A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--http` and `--s3` need `--auth`, are off unless given, and don't work in a [sharded cluster](sharding.md).
 
 ## Log
 
 | Option | |
 | --- | --- |
 | `--logDir <dir>` | where the [log files](monitoring.md#the-log) go, or `off` |
-| `--logSize <n>` | megabytes for all of them (default: 200) |
+| `--logSize <n>` | megabytes for all of them, at least 10 (default: 200, less on a small disk) |
 | `--slowms <n>` | from when on an operation is slow (default: 100) |
 | `--s3Log` | a line for each request to the file storage |
 
@@ -91,8 +92,12 @@ A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--ht
 | `--tlsClusterFile`, `--tlsClusterPasswordFile`, `--tlsClusterCAFile` | the same for members of a set |
 | `--tlsAllowConnectionsWithoutCertificates` | clients need no certificate |
 | `--tlsAllowInvalidCertificates` | let in clients whose certificate doesn't hold |
+| `--tlsAllowInvalidHostnames` | accept other members' certificates made for another host name |
+| `--tlsCertificateKeyFilePassword <text>`, `--tlsClusterPassword <text>` | the password itself. Others on the machine can see it, so use the file |
 | `--tlsDisabledProtocols <list>` | `TLS1_2` or `TLS1_3` |
 | `--tlsLogVersions <list>` | note who uses these in the log |
+
+TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setParameter tlsUseSystemCA=true`). MongoDB's older `--ssl…` names work too.
 
 ## Environment
 
@@ -102,7 +107,7 @@ A port alone, as in `--http 30017`, listens on this machine only. `--mcp`, `--ht
 | `KALKIDB_ROOT_PASSWORD_FILE` | a file with the password instead |
 | `KALKIDB_URI`, `KALKIDB_PASSWORD` | for the [shell](shell.md) and the [command line](command-line.md) |
 | `KALKIDB_READ_ONLY` | the command line changes nothing |
-| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3` | for `--backupTo s3://…` |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL_S3` | for `--backupTo s3://…`. Not for the S3 storage that the server itself offers |
 
 ## The program's other commands
 
