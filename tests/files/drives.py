@@ -5,7 +5,10 @@ import bson, pymongo
 from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError, EndpointConnectionError, ConnectionClosedError, ReadTimeoutError
 from restore import Member
+import server
 from server import EXE, Server
+
+server.DRIVES = 0   # (it says itself which servers have some)
 
 SEED = int(os.environ.get("SEED", random.randrange(1 << 30)))
 R = random.Random(SEED)
