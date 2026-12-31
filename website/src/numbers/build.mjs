@@ -236,14 +236,6 @@ ${versus(tail.kalkidb, tail.mongodb, "ms")}
 <p class="n-foot">Compared with MongoDB 9.0.9 on 26 December 2026. <a href="/numbers#compatibility">Area by area</a></p></li>
 </ul>`;
 
-const homeFiles = `<div class="n-homefiles">
-<div class="n-homefiles-head"><h3>The same server stores files, over S3's protocol</h3><p>What S3-compatible file storage costs beside the database. <a href="/numbers#files">File storage measurements and their tests</a></p></div>
-<ul>
-${files.main.filter((f) => f.title !== "Upload" && f.title !== "Download").map((f) => `<li>${figure(f)}<span>${{ "Files stored": "stored, of 4 KB each", "To open one": "to open one of a million", "Own memory": "of its own memory with a million" }[f.title]}</span></li>`).join("\n")}
-</ul>
-<p class="n-foot">${esc(files.conditions)} New and in beta. No other product was measured. ${source("docs/files.md")}</p>
-</div>`;
-
 const filesBlock = `<section class="n-block" id="files" aria-labelledby="n-files">
 ${head("files", "File storage over S3's protocol", "The same server that runs the database also stores files for S3 clients. These are its own figures: no other product was measured, so nothing here is a comparison.")}
 <ul class="n-ledger">
@@ -391,7 +383,7 @@ ${slowerTable(slower.slice(0, FIRST), "The furthest behind")}
 <p class="n-foot">Test conditions and notes on estimates are with each table under <a href="#all">every number</a>.</p>
 </section>`;
 
-const honest = `<p class="n-honest"><b>And where is it behind?</b> In ${behind} of ${allRows.length} measurements the other one is ahead. <a href="/numbers#behind">See all ${behind}, the furthest behind first</a></p>`;
+const honest = `<p class="n-honest"><b>And where is it behind?</b> In ${behind} of ${allRows.length} measurements the other one is ahead. <a href="/numbers#behind">See all ${behind}, the furthest behind first</a>. <a href="/numbers">All numbers, and how they were measured</a>. <a href="/numbers#files">What S3-compatible file storage costs</a>.</p>`;
 
 const every = `<section class="n-block" id="all" aria-labelledby="n-every" data-every>
 ${head("every", "Every number", `${allRows.length} measurements in ${groups.length} tables. A dot right of the line means that KalkiDB is ahead. In ${behind} it is not, and those are here too.`)}
@@ -436,7 +428,7 @@ ${bands.map(([tone, block]) => `<!--band:${tone}-->\n${block}`).join("\n")}
 `;
 const out = {
   "numbers.html": html,
-  "strip.html": `<!-- Made by build.mjs from docs/. Don't edit. -->\n<div class="numbers">\n${bare}\n${second("")}\n${trio}\n${homeFiles}\n${honest}\n</div>\n`,
+  "strip.html": `<!-- Made by build.mjs from docs/. Don't edit. -->\n<div class="numbers">\n${bare}\n${second("")}\n${trio}\n${honest}\n</div>\n`,
   "numbers.json": JSON.stringify({ about: "The headline figures, made by build.mjs. For other pages of the website.", headline, compatibility: { ...compatibility, areas: undefined } }, null, 2) + "\n",
 };
 const stale = [];

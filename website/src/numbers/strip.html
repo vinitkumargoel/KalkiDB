@@ -25,14 +25,5 @@
 <p class="n-legend"><span><i class="n-key n-kalkidb"></i>538 in full</span><span><i class="n-key n-partly"></i>23 in part</span></p>
 <p class="n-foot">Compared with MongoDB 9.0.9 on 26 December 2026. <a href="/numbers#compatibility">Area by area</a></p></li>
 </ul>
-<div class="n-homefiles">
-<div class="n-homefiles-head"><h3>The same server stores files, over S3's protocol</h3><p>What S3-compatible file storage costs beside the database. <a href="/numbers#files">File storage measurements and their tests</a></p></div>
-<ul>
-<li><strong><span data-count="5900">5,900</span> <small>a second</small></strong><span>stored, of 4 KB each</span></li>
-<li><strong><span data-count="0.3">0.3</span> <small>ms</small></strong><span>to open one of a million</span></li>
-<li><strong><span data-count="141">141</span> <small>MB</small></strong><span>of its own memory with a million</span></li>
-</ul>
-<p class="n-foot">Measured on 30 December 2026 with a release build, on a virtual machine with 4 cores of a Xeon and a disk that makes a write safe in 0.1 ms, without TLS. The clients ran on the same 4 cores, so a server of its own does more, and a network less. New and in beta. No other product was measured. <span class="n-source">Source: <code>docs/files.md</code></span></p>
-</div>
-<p class="n-honest"><b>And where is it behind?</b> In 37 of 276 measurements the other one is ahead. <a href="/numbers#behind">See all 37, the furthest behind first</a></p>
+<p class="n-honest"><b>And where is it behind?</b> In 37 of 276 measurements the other one is ahead. <a href="/numbers#behind">See all 37, the furthest behind first</a>. <a href="/numbers">All numbers, and how they were measured</a>. <a href="/numbers#files">What S3-compatible file storage costs</a>.</p>
 </div>
