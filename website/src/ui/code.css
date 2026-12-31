@@ -9,6 +9,6 @@
 .code-frame .line { display: inline-block; width: 100%; padding-inline: 1.125rem; }
 .code-frame.wrapped pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-frame.wrapped pre code { width: auto; }
-.code-frame.marked .line:not([data-mark]) { opacity: 0.66; }
+.code-frame.marked .line:not([data-mark]) { opacity: 0.74; }
 .code-frame.marked .line[data-mark] { background: rgb(255 255 255 / 0.075); box-shadow: inset 3px 0 #ff5166; }
 .code-frame.bare { border-radius: 0; box-shadow: none; background: none; }
