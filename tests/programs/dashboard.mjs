@@ -310,18 +310,62 @@ const tests = {
     await click("text=Add user");
     await p.fill("dialog [name=user]", "reader");
     await p.fill("dialog [name=pwd]", "another password");
-    await p.selectOption("dialog select", "read");
-    await p.fill("dialog [name=db]", "shop");
+    await click("dialog button.main");   // nothing was chosen
+    await p.waitForSelector("dialog .err:text('Choose a database')");
+    await p.fill("dialog [name=grantdb]", "shop");
     await click("dialog button.main");
     await p.toast("added");
     await p.shot("users-list");
-    await click("text=Change password >> nth=0");
+    // what one may do is changed in one form, and the server says what comes of it
+    await click("tr:has-text('reader')");
+    await p.waitForSelector("#side .a-matrix");
+    same((await p.innerText("#side .a-matrix tbody")).split(/\s+/).filter(Boolean), ["shop", "Yes", "–", "–", "–"]);
+    await click("#side >> text=Edit access");
+    await p.selectOption("dialog [name=grantrole]", "readWrite");
+    await click("dialog >> text=Add database");
+    await p.fill("dialog [name=grantdb] >> nth=1", "All databases");
+    await p.selectOption("dialog [name=grantrole] >> nth=1", "dbOwner");
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('needs Full access')");
+    await p.selectOption("dialog [name=grantrole] >> nth=1", "read");
+    await p.check("dialog .a-seg label:has-text('View and edit') input");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "reader" })).users[0].roles.map(r => `${r.role} ${r.db}`).sort()), ["readAnyDatabase admin", "readWrite kalkidb_files", "readWrite shop"]);
+    await click("tr:has-text('reader')");
+    await click("#side >> text=Edit access");
+    await click("dialog .a-grant >> nth=1 >> button");
+    await p.check("dialog .a-seg label:has-text('None') input");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "reader" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // nobody shuts themselves out
+    await click("tr:has-text('You')");
+    await click("#side >> text=Edit access");
+    await click("dialog .choice:has-text('Specific')");
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('full access from yourself')");
+    await click("dialog [data-act=cancel]");
+    await click("tr:has-text('You')");
+    await click("#side >> text=Change password");
     await p.fill("dialog [name=pwd]", "a newer password");
     await click("dialog button.main");
     await p.toast("changed");
     same(await p.evaluate(() => document.documentElement.innerHTML.includes("a newer password")), false);
     await p.screen("server");
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
+    await click("[role=tab]:text('Settings')");
+    await click("[role=switch][name=notablescan]");
+    await p.toast("on");
+    await click("[data-act=tune][data-arg=cursorTimeoutMillis]");
+    await p.fill("dialog [name=n]", "90");
+    await click("dialog button.main");
+    await p.waitForSelector("text=90 seconds");
+    same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
+    await click("[role=switch][name=notablescan]");
+    await p.toast("off");
+    for (const t of ["Security", "Backup", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
     await click(".who"); await click("#pop >> text=Sign out");
@@ -390,7 +434,7 @@ const tests = {
     for (const s of ["overview", "users"]) { await p.screen(s); same([s, /Your user may not see this/.test(await p.innerText("main"))], [s, true]) }
     await p.screen("server");
     const shown = await p.innerText("main");
-    same([/Your user may see no more than this/.test(shown), /free of/.test(shown)], [true, true]);
+    same([/Your user may see no more than this/.test(shown), /free/.test(shown)], [true, true]);
     await p.screen("collections");
     await p.waitForSelector("tr[data-act=doc]");
     await p.click("[role=tab]:text('Indexes')");
@@ -515,7 +559,7 @@ const tests = {
     await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the key now')");
     const key = (await p.textContent("dialog .copy code")).trim();
-    await p.click("text=I have the key");
+    await p.click("dialog .end >> text=Done");
     const call = async (name, args) => { const r = await (await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": "helper/1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { database: "shop", collection: "orders", ...args } } }) })).json(); return r.result ? r.result.content[0].text : r.error.message };
     await call("insert_documents", { documents: [{ _id: 4, status: "open", note: "<img src=x> \u202etxt" }] });
     const text = await call("update_documents", { filter: { status: "open", total: { $gt: 10 } }, update: { $set: { status: "shipped", "ship.city": "Voss" } } });
@@ -527,14 +571,14 @@ const tests = {
     await p.waitForSelector("#health >> text=waits for your approval");
     await p.shot("agents-alert");
     await p.click("#health a:has-text('Agents')");
-    await p.click("#waits tr[data-act=write]");
+    await p.click("#waits [data-act=write]");
     await p.waitForSelector("#side >> text=as they are now");
     const seen = await p.innerText("#side");
     same([/"\$gt": 10/.test(seen), seen.includes('"ship.city": "Voss"'), seen.includes('"city": "Oslo"')], [true, true, true]);
     await p.shot("agents-review");
     await p.click("#side >> text=Approve");
     await p.toast("2 documents changed");
-    same(await p.locator("#waits table").count(), 0);
+    same(await p.locator("#waits section").count(), 0);
     await p.click("#writes tr:has-text('Change documents')");
     await p.waitForSelector("#side .diff");
     same(await p.locator("#side .diff").count(), 2);
@@ -548,9 +592,10 @@ const tests = {
     await p.waitForSelector("#side:has(h2:text('Add documents')) .diff");
     same((await p.innerText("#side .diff")).includes("\\u{202e}txt"), true);
     // no, and why
+    await p.click("#side [data-act=close]");
     await call("delete_documents", { filter: { _id: 3 } });
-    await p.waitForSelector("#waits >> text=Delete documents", { timeout: 15000 });
-    await p.click("#waits tr[data-act=write]");
+    await p.waitForSelector("#waits >> text=delete documents", { timeout: 15000 });
+    await p.click("#waits [data-act=write]");
     await p.waitForSelector("#side button.danger:text('Approve: delete')");
     await p.click("#side >> text=Refuse");
     await p.fill("[name=why]", "Keep paid orders.");
@@ -558,11 +603,11 @@ const tests = {
     await p.toast("Nothing was changed");
     await p.waitForSelector("#writes >> text=Refused");
     await p.shot("agents-changes");
-    await p.click("tr[data-act=agent]");
+    await p.click(".a-card [data-act=agent]");
     await p.waitForSelector("#side:has-text('What it changed')");
-    same((await p.innerText("#side")).includes("May add documents; asks before it may change documents, delete documents"), true);
+    same((await p.innerText("#side")).includes("Read, add · asks to change, delete"), true);
     await p.shot("agents-side-writes");
-    await p.click("#side >> text=Change");
+    await p.click("#side [data-act^=edit]");
     same(await p.inputValue("[name=may-insert]"), "allow");
     await p.selectOption("[name=write]", "off");
     await p.click("dialog button.main");
@@ -589,7 +634,7 @@ const tests = {
     await p.click("text=Add another");
     same(await p.locator("dialog .place").count(), 2);
     await p.click("dialog .place:nth-of-type(2) button");
-    await p.click("dialog summary");
+    await p.click("dialog .a-more summary");
     await p.shot("api-keys-new");
     await p.fill("[name=once]", "0");
     await p.click("dialog button.main");
@@ -599,23 +644,23 @@ const tests = {
     await p.waitForSelector("dialog:has-text('Copy the key now')");
     await p.shot("api-keys-key");
     const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
-    same([/^kalki_api_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`curl http://localhost:${free}/v1/command -H "Authorization: Bearer ${key}"`)], [true, true]);
-    await p.click("text=I have the key");
+    same([/^kalki_api_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`KALKIDB_KEY=${key}`) && words.includes(`curl http://localhost:${free}/v1/command`)], [true, true]);
+    await p.click("dialog .end >> text=Done");
     same([await call(key, { find: "orders" }), await call(key, add), await call(key, { find: "pay" })], [200, 403, 403]);
-    await p.waitForFunction(() => document.querySelector("tr[data-act=apikey] td:nth-child(4)")?.textContent === "3", null, { timeout: 15000 });   // the page looks again by itself
+    await p.waitForFunction(() => document.querySelector("tr[data-act=apikey] td:nth-child(3)")?.textContent === "3", null, { timeout: 15000 });   // the page looks again by itself
     await p.shot("api-keys-list");
     await p.click("tr[data-act=apikey]");
     await p.waitForSelector("#side:has-text('shop.orders')");
     await p.shot("api-keys-side");
-    await p.click("#side >> text=Change");
+    await p.click("#side [data-act^=edit]");
     same([await p.inputValue("[name=place]"), await p.inputValue("[name=level]"), await p.inputValue("[name=once]")], ["shop.orders", "read", "4"]);
     await p.selectOption("[name=level]", "write");
     await p.click("dialog button.main");
     await p.toast("Saved");
     same(await call(key, add), 200);
     await p.click("tr[data-act=apikey]");
-    await p.click("#side >> text=Stop");
-    await p.toast("Stopped");
+    await p.click("#side >> text=Pause");
+    await p.toast("Paused");
     same(await call(key, add), 403);
     await p.click("tr[data-act=apikey]");
     await p.click("#side >> text=Delete");
@@ -653,7 +698,7 @@ const tests = {
     await p.click("text=Add another");
     same(await p.locator("dialog .place").count(), 2);
     await p.click("dialog .place:nth-of-type(2) button");
-    await p.click("dialog summary");
+    await p.click("dialog .a-more summary");
     await p.shot("agents-new");
     await p.fill("[name=docs]", "0");
     await p.click("dialog button.main");
@@ -664,41 +709,42 @@ const tests = {
     await p.shot("agents-key");
     const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
     same([/^kalki_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`claude mcp add --transport http kalkidb http://localhost:${free}/mcp --header "Authorization: Bearer ${key}"`)], [true, true]);
-    await p.click("text=I have the key");
+    await p.click("dialog .end >> text=Done");
     const got = (await call(key, "find", orders)).content[0].text;
     same([got.includes('{"_id":1,"total":5}'), got.includes("secret")], [true, false]);
     same((await call(key, "find", { database: "shop", collection: "pay" })).isError, true);
+    await p.click("[data-act=agenttab][data-arg=calls]");
     await p.waitForSelector("#done >> text=Refused", { timeout: 15000 });   // the page looks again by itself
     await p.shot("agents-list");
-    await p.click("tr[data-act=agent]");
-    await p.waitForSelector("#side:has-text('shop.orders without mail')");
+    await p.click(".a-card [data-act=agent]");
+    await p.waitForSelector("#side:has-text('mail hidden')");
     await p.shot("agents-side");
     // what it may do changes with its next call
-    await p.click("#side >> text=Change");
+    await p.click("#side [data-act^=edit]");
     await p.check("[name=perf]");
     same([await p.inputValue("[name=place]"), await p.inputValue("[name=hide]"), await p.inputValue("[name=docs]")], ["shop.orders", "mail", "50"]);
     await p.click("dialog button.main");
     await p.toast("Saved");
     same((await call(key, "slow_queries")).isError, false);
-    await p.click("text=Stop all");
+    await p.click("text=Pause all agents");
     await p.click("dialog button.main");
-    await p.toast("All agents are stopped");
+    await p.toast("All agents are paused");
     same(await call(key, "find", orders), 403);
-    await p.click("tr[data-act=agent]");
-    await p.click("#side >> text=Start again");
+    await p.click(".a-card [data-act=agent]");
+    await p.click("#side >> text=Resume");
     await p.toast("can call again");
     same((await call(key, "find", orders)).isError, false);
-    await p.click("tr[data-act=agent]");
-    await p.click("#side >> text=New key");
+    await p.click(".a-card [data-act=agent]");
+    await p.click("#side >> text=Replace key");
     await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the key now')");
     const next = (await p.textContent("dialog .copy code")).trim();
     same([await call(key, "find", orders), (await call(next, "find", orders)).isError], [401, false]);
-    await p.click("text=I have the key");
+    await p.click("dialog .end >> text=Done");
     await p.screen("users");   // they are no users that sign in here
     same(await p.locator("main tbody tr").count(), 1);
     await p.screen("agents");
-    await p.click("tr[data-act=agent]");
+    await p.click(".a-card [data-act=agent]");
     await p.click("#side >> text=Delete");
     await p.fill("dialog [name=name]", "Claude <img src=x>");
     await p.click("dialog button.danger");
@@ -1238,12 +1284,12 @@ const tests = {
     await boss.click("[data-act=adduser]");
     await boss.fill("dialog [name=user]", "clerk");
     await boss.fill("dialog [name=pwd]", pwd);
-    await boss.selectOption("dialog [name=role]", "files read");
+    await boss.check('dialog [name=files][value="read"]', { force: true });
     await boss.click("dialog button.main");
     await boss.toast("User clerk added");
-    await boss.waitForSelector("tr:has-text('clerk'):has-text('See stored files')");
+    await boss.waitForSelector("tr:has-text('clerk'):has-text('View')");
     await boss.evaluate(async () => { await askFiles("make", { bucket: "box" }); F.bucket = "box"; await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" }) });
-    const p = await open(server), rights = async t => { await boss.click("tr:has-text('clerk') [data-act=filesright]"); await boss.selectOption("dialog [name=role]", t); await boss.click("dialog button.main"); await boss.toast("Saved"); await p.screen("overview").catch(() => {}); await p.screen("files") };
+    const p = await open(server), rights = async t => { await boss.click("tr:has-text('clerk')"); await boss.click("#side >> text=Edit access"); await boss.check(`dialog [name=files][value="${t}"]`, { force: true }); await boss.click("dialog button.main"); await boss.toast("Saved"); await p.screen("overview").catch(() => {}); await p.screen("files") };
     p.refused = true;
     await p.evaluate(pwd => api("signin", { user: "clerk", db: "admin", pwd }), pwd);
     await p.reload();
@@ -1337,7 +1383,7 @@ const tests = {
     await p.shot("files-link");
     const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
     same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
-    await p.click("dialog button:text('Close')");
+    await p.click("dialog [aria-label=Close]");
     await bucketsTab(p, "Keys");
     await p.click("tr[data-act=s3key]");
     await p.click("#side >> text=Stop");
@@ -1517,6 +1563,35 @@ const tests = {
     await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
     const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
     same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // one of the numbers on top is drawn large, a name in a legend shows its line alone, and a chart opens larger with all its values
+    await p.click("#v-net");
+    same(await p.locator(".stage h2").textContent(), "Network");
+    await p.click(".m-grid [data-act=solo][data-arg='kinds:1']");
+    await p.waitForFunction(() => document.querySelectorAll(".m-grid [data-chart=kinds] .draw path[stroke-linejoin]").length === 1);
+    await p.click("[data-act=grow][data-arg=ops]");
+    await p.click("dialog summary");
+    await p.waitForSelector("dialog td[data-name=Reads]");
+    await p.click("dialog [aria-label=Close]");
+    // a time that is dragged over a chart is shown in all of them, and the way back
+    const past = (n, step) => p.evaluate(([n, step]) => { const now = Date.now(); D.past.hour = D.past.hour15 = Array.from({ length: n }, (_, i) => ({ t: now - (n - 1 - i) * step, v: Array.from({ length: POINT }, (_, k) => 10 + k + i % 7) })); pollKept = async () => { }; pollPast = async () => { } }, [n, step]);
+    await past(720, 5000);
+    await p.click("[data-act=span][data-arg=hour15]");
+    await p.evaluate(() => scrollTo(0, 0));
+    const box = await p.locator(".stage .draw").boundingBox(), y = box.y + 100;
+    await p.mouse.move(box.x + 300, y); await p.mouse.down(); await p.mouse.move(box.x + 420, y, { steps: 3 }); await p.mouse.up();
+    await p.waitForSelector("#unzoom:visible");
+    same(await p.evaluate(() => [S.zoom[1] - S.zoom[0] < 300000, [...document.querySelectorAll(".chart")].every(b => b.plot.start === S.zoom[0])]), [true, true]);
+    await p.keyboard.press("Escape");
+    await p.waitForSelector("#unzoom", { state: "hidden" });
+    // the time before is there to compare with, the keyboard reads a chart out, and moves the time on the strip
+    await p.check("[data-change=compare]");
+    await p.waitForSelector(".stage .legend:has-text('The 15 minutes before')");
+    await p.focus(".stage .draw svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForFunction(() => /^\d\d:\d\d.*: Out .*, In /.test(document.querySelector(".told").textContent));
+    await p.focus("#strip svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("#unzoom:visible");
     // a database, and from it a collection with its fields
     await p.screen("databases");
     await p.click("tr[data-act=viewdb]:has-text('shop')");
@@ -1876,7 +1951,7 @@ const tests = {
     same(await p.evaluate(() => document.activeElement.dataset.arg), "<b>zoo.birds");
     await p.click("button:text('Pause')");
     await p.waitForSelector("#ovnote:has-text('Paused at')");
-    await p.click("button:text('24 hours')");
+    await p.click("button:has-text('24 hours')");
     await p.waitForSelector("#ovnote:has-text('Recording since')");
     // no number is cut off, however long it is
     for (const w of [1440, 1280, 1180, 1100, 768, 390]) {
@@ -1935,7 +2010,7 @@ const tests = {
     await ended(other);
     await p.screen("overview");
     await wait(5500);
-    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
     await ended(p);
   },
 

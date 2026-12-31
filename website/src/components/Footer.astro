@@ -1,0 +1,23 @@
+---
+import { nav, published, repository } from "../site";
+---
+
+<footer>
+  <div class="wrap">
+    <nav aria-label="Footer">
+      <a href="/">Home</a>
+      {nav.map((item) => <a href={item.href}>{item.label}</a>)}
+      {published && <a href={repository}>GitHub</a>}
+    </nav>
+    <p>KalkiDB is under the Apache 2.0 license. MongoDB is a trademark of MongoDB, Inc., which has nothing to do with this project.</p>
+  </div>
+</footer>
+
+<style>
+  footer { border-top: 1px solid var(--line); padding-block: 2rem; color: var(--muted); font-size: var(--text-small); }
+  .wrap { display: flex; flex-wrap: wrap; gap: 0.75rem 3rem; justify-content: space-between; align-items: center; }
+  nav { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
+  nav a { display: flex; align-items: center; min-height: 2.75rem; text-decoration: none; }
+  nav a:hover { color: var(--ink); }
+  p { max-width: 38rem; }
+</style>

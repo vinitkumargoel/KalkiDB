@@ -1,6 +1,6 @@
 # KalkiDB design
 
-How KalkiDB looks: the logo, the colours, and the rules for the dashboard that ships with the server ([dashboard.md](docs/dashboard.md)).
+How KalkiDB looks: the logo, the colours, and the rules for the dashboard that ships with the server ([dashboard.md](docs/dashboard.md)) and for [the website](website/README.md).
 Change this file in the same commit as the design it describes.
 
 ## 1. Feel
@@ -150,8 +150,12 @@ Series colours, in this order. Use no more than five; put the rest in "Other".
 People who see colours differently can tell neighbours apart, in both themes. Check that again when one changes. None of them is a red, so that a line never looks like an error or like the accent.
 
 - A measure keeps its colour on every screen: reads are series 1 and writes are series 2.
-- The legend above a chart has the present value of each line; the page Metrics adds the mean and the highest. Always show the unit and the time range.
-- Pointing at one chart marks the same moment in all of them.
+- The legend above a chart has the present value of each line, or its mean when the time is over. Large charts add a table with the lowest and the highest, and when they were. Always show the unit and the time range.
+- Failures are drawn in `error`, as the only measure with a colour of the status list.
+- Lines have a wash of their colour that fades to the bottom. Parts of a whole are stacked. Where a point stands for several, a pale band goes from their lowest to their highest.
+- What is compared to is dotted, in the colour of its measure, and the legend names it.
+- The axis of time has round moments, and always all of the range that was chosen, also where nothing is known.
+- Pointing at one chart marks the same moment in all of them. The arrow keys do the same, and a screen reader hears the values.
 - One axis for a chart. Two measures of different kinds are two charts.
 - Start bars and filled areas at zero. Show missing data as a gap, not as zero.
 
@@ -164,7 +168,17 @@ KalkiDB is chosen for its small footprint, and its dashboard has to match.
 - The logo and icon in `src/doors/web/` are the ones of `docs/brand/` with coordinates rounded, which makes them a third of the size.
 - Both themes from the start, following the system's setting until the person chooses one.
 
-## 9. Words
+## 9. The website
+
+The public site in `website/` has the same logo, colours, fonts and words. A page is read there, not operated, so these differ:
+
+- **Sizes** are larger and grow with the window: 40 to 76 px for the title of a page, 28 to 44 for a section, 17 for text and 14 for the smallest. They are in `website/src/styles/tokens.css`.
+- **Sections are not cards.** Space and a `line` keep them apart. A card holds only what is a thing of its own, such as code or a picture.
+- **Motion** may take up to a second and a half where it shows something: a number that grows, a line of code that changes. It runs once, never moves what is being read, and the result is there without it.
+- **Kalki stands still.** The symbol is large on the homepage, whole and unanimated.
+- **Links** in text are underlined, not red. Red marks the page and the tab one is on.
+
+## 10. Words
 
 Short, plain and exact. Say what happened and what to do: "Can't reach the server on port 27017. Check that it is running."
 Show real numbers with units, and never "blazing fast" or "Oops".
