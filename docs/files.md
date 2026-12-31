@@ -411,7 +411,7 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
   files are damaged. It takes the right to read `kalkidb_files`. `db.serverStatus().files.traffic` has the sums, for monitoring.
 - **A bucket can have a limit** in bytes, in files, or both, set on the dashboard. The bytes are those of files, their older versions, and uploads in parts that have not ended. An upload that would go over it is refused with
   `QuotaExceeded` (403). A file that takes the place of another only needs room for the difference. A limit below what is there deletes nothing.
-- **Is it well, and why was my program refused?** The dashboard's page Buckets, tab Overview, shows room, damage, what members and the backup lack, and the last 200 requests with the reason for each refusal.
+- **Is it well, and why was my program refused?** The dashboard's page Buckets, tab Monitoring, shows room, damage, what members and the backup lack, and the last 200 requests with the reason for each refusal.
 - **A line for each request:** `--s3Log` writes one to the [log files](logs.md), with everything but the name of the file.
 - **When a key was used last** is kept over a restart, and may be an hour old then.
 
