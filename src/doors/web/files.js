@@ -118,15 +118,6 @@ function showS3Key(title, id, secret) {
 
 // ---- how programs use it ----
 const awsSetup = (id, secret) => [["aws_access_key_id", id], ["aws_secret_access_key", secret], ["region", "us-east-1"], ["endpoint_url", s3Url()]].map(([k, v]) => `aws configure set ${k} ${v} --profile kalkidb`).join("\n");
-function usePage() {
-  if (!ME.auth) return s3NoAuth();
-  const url = s3Url(), bucket = F.bucket || "photos", part = (t, help, text) => `<section><h2>${t}</h2><p class="help">${help}</p>${copy(text)}</section>`;
-  return s3Off() + facts([["Address", `<code>${esc(url)}</code>`], ["Region", "us-east-1, or any other: it makes no difference"], ["Bucket names", "In the path, which most programs call path style"], ["Id and secret", `From a key: ${btn("ftab", "make one", "link", "keys")}`]])
-    + part("aws command", "Once for each machine, with version 2.13 or later:", awsSetup("KEY_ID", "SECRET")) + part("Then", "Store a file, list the bucket, and make a link that holds for an hour:", `aws s3 cp photo.jpg s3://${bucket}/ --profile kalkidb\naws s3 ls s3://${bucket}/ --profile kalkidb\naws s3 presign s3://${bucket}/photo.jpg --profile kalkidb`)
-    + part("Python", "With boto3:", `import boto3\nfrom botocore.config import Config\n\ns3 = boto3.client("s3", endpoint_url="${url}", region_name="us-east-1",\n    aws_access_key_id="KEY_ID", aws_secret_access_key="SECRET",\n    config=Config(s3={"addressing_style": "path"}))\ns3.upload_file("photo.jpg", "${bucket}", "photo.jpg", ExtraArgs={"ContentType": "image/jpeg"})`)
-    + part("JavaScript", "With @aws-sdk/client-s3, on a server. Never put the secret into a web page:", `import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";\nimport { readFile } from "node:fs/promises";\n\nconst s3 = new S3Client({\n  endpoint: "${url}", region: "us-east-1", forcePathStyle: true,\n  credentials: { accessKeyId: "KEY_ID", secretAccessKey: "SECRET" },\n});\nawait s3.send(new PutObjectCommand({ Bucket: "${bucket}", Key: "photo.jpg", Body: await readFile("photo.jpg"), ContentType: "image/jpeg" }));`);
-}
-
 // ---- what buttons do ----
 const FILE_ACTS = {
   ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
