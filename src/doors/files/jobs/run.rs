@@ -12,7 +12,8 @@ use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
-use crate::doors::s3::{Level, unescape};
+use crate::doors::s3::allow::{Act, Need, need};
+use crate::doors::s3::unescape;
 use crate::doors::web_server::lock;
 use crate::replication::files as others;
 use crate::storage::gate;
@@ -166,13 +167,7 @@ struct Run {
 impl Run {
     fn run(mut self) -> Res<()> {
         let mut files = Files::lasting(&self.srv);
-        let (from, to) = (self.job.bucket.clone(), self.job.to.as_ref().map(|t| t.bucket.clone()));
-        let mut needs = match to {
-            Some(t) => vec![(from, Level::Read), (t, Level::Write)],
-            None => vec![(from, Level::Write)],
-        };
-        needs.extend(self.job.list.as_ref().map(|l| (l.bucket.clone(), Level::Read)));
-        let still = match self.job.who.still(&self.srv, needs).and_then(|s| s().map(|()| s)) {
+        let still = match self.job.who.still(&self.srv, self.job.needs(), &self.job.prefix).and_then(|s| s().map(|()| s)) {
             Ok(s) => s,
             Err(e) => return self.end(&mut files, State::Failed, &e.msg),
         };
@@ -239,7 +234,6 @@ impl Run {
                 for _ in 0..FILES_AT_ONCE.min(items.len()) {
                     _ = std::thread::Builder::new().name("files-job".into()).stack_size(4 << 20).spawn_scoped(s, || {
                         let mut files = Files::lasting(&self.srv);
-                        files.only_while(still.clone());
                         while self.goes_on() && lock(&pause).is_none() {
                             let Some((i, item)) = lock(&left).next() else { return };
                             let r = self.item(&mut files, item);
@@ -374,6 +368,10 @@ impl Run {
             // (what is known of a file may have changed since the list was read)
             Ok(c.filter(|c| listed || job.fits(c)))
         };
+        // (the rights can be for some files alone)
+        let (srv, who) = (self.srv.clone(), job.who.clone());
+        let still = |needs: Vec<Need>| who.still(&srv, needs, &job.prefix).and_then(|s| s().map(|()| s));
+        let version = item.version.is_some();
         let gone = || if listed { bad("There is no such file.") } else { Ok(Did::Nothing) };
         match &job.to {
             Some(t) => {
@@ -381,6 +379,16 @@ impl Run {
                 if to.is_empty() || to.len() > 1024 {
                     return bad("The name of the copy has more than 1024 bytes.");
                 }
+                let read = if version { Act::GetObjectVersion } else { Act::GetObject };
+                files.only_while(still(vec![need(read, &job.bucket, &item.key), need(Act::PutObject, &t.bucket, &to)])?);
+                let find = |files: &mut Files| -> Res<Option<Card>> {
+                    let c = find(files)?;
+                    if c.as_ref().is_some_and(|c| !c.tags.is_empty()) {
+                        let read = if version { Act::GetObjectVersionTagging } else { Act::GetObjectTagging };
+                        still(vec![need(read, &job.bucket, &item.key), need(Act::PutObjectTagging, &t.bucket, &to)])?;
+                    }
+                    Ok(c)
+                };
                 match files.copy_to(find, &t.bucket, &to, t.over)? {
                     Copied::Done(c) => Ok(Did::Done(c.size)),
                     Copied::Stays => Ok(Did::Nothing),
@@ -388,6 +396,7 @@ impl Run {
                 }
             }
             None => {
+                files.only_while(still(vec![need(Act::DeleteObject, &job.bucket, &item.key)])?);
                 let Some(c) = find(files)? else { return gone() };
                 Ok(if files.remove_if(&job.bucket, &item.key, &c.same())?.is_some() { Did::Done(c.size) } else { Did::Nothing })
             }

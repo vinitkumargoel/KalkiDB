@@ -1,6 +1,6 @@
 """Whether jobs copy and delete the files that they are for, and no others, whatever comes in between. Run: python3 tests/files/jobs.py
 Needs a debug build, for the part in which the server dies."""
-import os, socket, time
+import json, os, socket, time
 import boto3, pymongo
 from botocore.config import Config
 from lab import code_of, until
@@ -110,6 +110,30 @@ def fails(s):
     assert r["job"]["state"] == "failed" and "may not" in r["job"]["why"] and 0 < len(keys(s, "much")) <= before, r
 
 
+def folders(s):
+    """Rights can be for a folder: a job then does what is in it, and names all else as failed."""
+    for k in ["in/1", "in/2", "out/1"]:
+        s.s3.put_object(Bucket="kept", Key=k, Body=b"1", Tagging="a=b")
+    s.db.admin.command("createUser", "f", pwd="f", roles=[])
+    f = pymongo.MongoClient("127.0.0.1", s.port, username="f", password="f", directConnection=True).admin
+    assert refused(lambda: f.command("manageFileJobs", "list")).code == 13
+    s.db.admin.command("manageS3Access", "setUser", user="f", access=[{"bucket": "kept", "folder": "in/", "level": "write"}])
+    assert f.command("manageFileJobs", "list")["jobs"] == []
+    for more in [dict(prefix="out/"), dict(prefix=""), dict(prefix="in")]:
+        assert refused(lambda: f.command("manageFileJobs", "create", kind="expire", bucket="kept", **more)).code == 13
+        assert refused(lambda: f.command("manageFileJobs", "count", kind="expire", bucket="kept", **more)).code == 13
+    r = ended(s, f.command("manageFileJobs", "create", kind="copy", bucket="kept", prefix="in/", toPrefix="in/new/")["id"])
+    assert r["job"]["done"] == 2 and r["job"]["failed"] == 0 and len(f.command("manageFileJobs", "list")["jobs"]) == 1, r
+    r = ended(s, f.command("manageFileJobs", "create", kind="copy", bucket="kept", prefix="in/", toPrefix="out/new/")["id"])
+    assert (r["job"]["done"], r["job"]["failed"]) == (0, 4) and "may not" in r["failures"][0]["why"] and keys(s, "kept", "out/") == ["out/1"], r
+    # a policy that keeps one file from it
+    policy = {"Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}, {"Effect": "Deny", "Action": "s3:DeleteObject", "Resource": "arn:aws:s3:::kept/in/1"}]}
+    s.db.admin.command("manageS3Access", "setPolicy", name="most", policy=json.dumps(policy))
+    s.db.admin.command("manageS3Access", "setUser", user="f", policies=["most"])
+    r = ended(s, f.command("manageFileJobs", "create", kind="expire", bucket="kept")["id"])
+    assert [x["key"] for x in r["failures"]] == ["in/1"] and keys(s, "kept") == ["in/1"], r
+
+
 def many(s, bucket, n):
     from concurrent.futures import ThreadPoolExecutor
     s.s3.create_bucket(Bucket=bucket)
@@ -215,7 +239,7 @@ def cut():
 
 def main():
     with Server("--s3Domain", "files.test", env=HURRY) as s:
-        for f in [copies, expires, fails, stops, batch]:
+        for f in [copies, expires, fails, folders, stops, batch]:
             f(s)
             print(f"{f.__name__}: ok", flush=True)
     print(f"jobs copy and delete what they should, also on a server that died {cut()} times")

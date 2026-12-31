@@ -1,14 +1,14 @@
 //! Whose rights a job has: a user of the database, or a key of the S3 door.
-use super::may;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::doors::files::Still;
-use crate::doors::run::{self, Known};
-use crate::doors::s3::{Level, S3Key};
-use crate::doors::web_server::{Peer, lock};
+use crate::doors::run::Known;
+use crate::doors::s3::S3Key;
+use crate::doors::s3::allow::{Facts, Need, Rights};
+use crate::doors::web_server::Peer;
 use crate::types::bson::*;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Who {
@@ -58,26 +58,48 @@ impl Who {
             _ => return None,
         })
     }
-    /// Says each time whether this one may still read these buckets and write to those.
-    pub(super) fn still(&self, srv: &Arc<Server>, needs: Vec<(String, Level)>) -> Res<Still> {
-        let gone = || fault(UNAUTHORIZED, "Whoever has made this job may not do that any more.");
-        match self {
+    /// Says each time whether this one may still do all of this. `prefix`: which files are listed for it.
+    pub(super) fn still(&self, srv: &Arc<Server>, needs: Vec<Need>, prefix: &str) -> Res<Still> {
+        Ok(match self {
             // (the server may have been started with --auth since then)
             Who::Anyone => {
                 let srv = srv.clone();
-                Ok(Arc::new(move || if srv.auth { Err(gone()) } else { Ok(()) }))
+                Arc::new(move || if srv.auth { Err(gone()) } else { Ok(()) })
             }
             Who::User(u) => {
-                let (srv, sess) = (srv.clone(), Mutex::new(run::session(srv, "KalkiDB files", &run::here(), Some(u))));
-                Ok(Arc::new(move || may(&srv, &mut lock(&sess), true).map_err(|e| if e.code == UNAUTHORIZED || e.code == USER_NOT_FOUND { gone() } else { e })))
+                let (srv, u, facts) = (srv.clone(), u.clone(), Facts::default().list(prefix));
+                Arc::new(move || {
+                    let r = rights(&srv, &u)?;
+                    if needs.iter().all(|n| r.has(n, &facts)) { Ok(()) } else { Err(gone()) }
+                })
             }
             Who::Key(id, client, server) => {
                 let key = S3Key::find(srv, id).ok_or_else(gone)?;
                 let peer = Peer { addr: format!("{client}:0"), client: *client, server: *server };
-                Ok(key.still(srv, &peer, needs))
+                let facts = Facts::from(&peer).list(prefix);
+                key.still(srv, &peer, needs, facts)
             }
-        }
+        })
     }
+    /// The same, for now.
+    pub(super) fn may(&self, srv: &Arc<Server>, needs: Vec<Need>, prefix: &str) -> Res<()> {
+        self.still(srv, needs, prefix)?().map_err(|e| if e.code == UNAUTHORIZED { fault(UNAUTHORIZED, "You may not do this with files.") } else { e })
+    }
+    /// Refuses a user who may do nothing at all with files.
+    pub(super) fn has_some(&self, srv: &Arc<Server>) -> Res<()> {
+        let Who::User(u) = self else { return Ok(()) };
+        let r = rights(srv, u)?;
+        if r.places.is_empty() && r.policies.is_empty() { err(UNAUTHORIZED, "Your user may not do this with files.") } else { Ok(()) }
+    }
+}
+fn gone() -> Err {
+    fault(UNAUTHORIZED, "Whoever has made this job may not do that, or not any more.")
+}
+/// What the user may do with files now: by roles, and by what the user and the user's groups were given.
+fn rights(srv: &Server, (name, id): &Known) -> Res<Rights> {
+    let cat = srv.db.catalog()?;
+    let u = cat.users.iter().find(|u| u.id == *id && (&u.name, &u.db) == (&name.0, &name.1)).ok_or_else(gone)?;
+    Ok(Rights::of_user(&cat, u))
 }
 
 #[cfg(test)]

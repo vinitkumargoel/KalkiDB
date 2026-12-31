@@ -3,15 +3,15 @@
 //! and who carries it out, files/jobs says.
 //!
 //! Of the things that such a job can do, KalkiDB has the copy. All others are refused, and so is what a copy could have beside it.
-use super::keys::Level;
+use super::allow::Act;
 use super::lifecycle::{inside, number, parts, text, yes};
-use super::no::{No, denied, invalid, no, no_bucket, not_here};
+use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{body, malformed, put};
 use super::{Call, dates};
 use crate::base::err::DUP;
 use crate::base::hash::{hex, sha256};
 use crate::doors::files::jobs::{self, Job, Manifest, State, Target, Who};
-use crate::doors::web_server::{Answer, Method, Peer, answer as of_kind};
+use crate::doors::web_server::{Answer, Method, answer as of_kind};
 use crate::replication::files::elsewhere;
 
 const ROOT: &str = "v20180820";
@@ -33,8 +33,7 @@ fn page(name: &str, inside: &str) -> Answer {
 fn bad(why: &str) -> No {
     no("400 Bad Request", "BadRequestException", why)
 }
-/// `from`: who asks.
-pub fn answer(c: &mut Call, from: &Peer) -> Result<Answer, No> {
+pub fn answer(c: &mut Call) -> Result<Answer, No> {
     if !matches!(c.r.method, Method::Get)
         && let Some(host) = elsewhere(&c.files.srv)
     {
@@ -42,7 +41,7 @@ pub fn answer(c: &mut Call, from: &Peer) -> Result<Answer, No> {
     }
     let path = path(c).unwrap_or_default();
     match (c.r.method, &path.split('/').collect::<Vec<_>>()[..]) {
-        (Method::Post, ["jobs"]) => create(c, from),
+        (Method::Post, ["jobs"]) => create(c),
         (Method::Get, ["jobs"]) => list(c),
         (Method::Get, ["jobs", id]) => describe(c, id),
         (Method::Post, ["jobs", id, "status"]) => set_status(c, id),
@@ -66,9 +65,9 @@ fn arn(s: &str) -> Result<(String, String), No> {
     let (b, k) = rest.split_once('/').unwrap_or((rest, ""));
     Ok((b.into(), k.into()))
 }
-fn create(c: &mut Call, from: &Peer) -> Result<Answer, No> {
+fn create(c: &mut Call) -> Result<Answer, No> {
     let sent = body(c)?;
-    let who = Who::Key(c.signed.key.id.clone(), from.client, from.server);
+    let who = Who::Key(c.signed.key.id.clone(), c.peer.client, c.peer.server);
     let (mut job, mut to, mut token) = (Job::new(who), None, String::new());
     for (name, x) in parts(whole(&sent, "CreateJobRequest")?)? {
         match name {
@@ -90,9 +89,8 @@ fn create(c: &mut Call, from: &Peer) -> Result<Answer, No> {
         }
     }
     let (bucket, prefix) = to.ok_or_else(|| bad("The job says nothing of what is to be done (Operation)."))?;
-    let may = |c: &Call, b: &str, l: Level| if c.signed.key.may(Some(b), l) { Ok(()) } else { Err(denied(format!("This key may not {} the bucket {b}.", if l == Level::Read { "read" } else { "write to" }))) };
     if let Some(l) = &mut job.list {
-        may(c, &l.bucket, Level::Read)?;
+        c.allow(Act::GetObject, &l.bucket, &l.key)?;
         c.files.bucket(&l.bucket)?.ok_or_else(no_bucket)?;
         let card = c.files.card(&l.bucket, &l.key)?.filter(|f| f.etag == l.etag).ok_or_else(|| bad("The manifest is not there, or has another ETag."))?;
         let content = c.files.open(&card, 0, card.size)?.ok_or_else(|| bad("The manifest can't be read."))?;
@@ -100,8 +98,6 @@ fn create(c: &mut Call, from: &Peer) -> Result<Answer, No> {
     } else if job.bucket.is_empty() {
         return Err(bad("The job says nothing of the files that it is for (Manifest, ManifestGenerator)."));
     }
-    may(c, &job.bucket, Level::Read)?;
-    may(c, &bucket, Level::Write)?;
     // (the whole key stays, and what is asked for comes before it)
     let before = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
     job.to = Some(Target { bucket, prefix: format!("{before}{}", job.prefix), over: true });
@@ -215,9 +211,10 @@ fn word(j: &Job) -> &'static str {
         State::Stopped => "Cancelled",
     }
 }
-/// Whoever has made a job sees it, and whoever manages the bucket that it is for.
+/// Whoever has made a job sees it, and whoever could have made it.
 fn may_see(c: &Call, j: &Job) -> bool {
-    matches!(&j.who, Who::Key(id, ..) if *id == c.signed.key.id) || c.signed.key.may(Some(&j.bucket), Level::Manage)
+    let facts = c.facts.clone().list(&j.prefix);
+    matches!(&j.who, Who::Key(id, ..) if *id == c.signed.key.id) || j.needs().iter().all(|n| c.signed.key.rights.has(n, &facts))
 }
 fn find(c: &mut Call, id: &str) -> Result<Job, No> {
     let j = jobs::one(&mut c.files, id)?;

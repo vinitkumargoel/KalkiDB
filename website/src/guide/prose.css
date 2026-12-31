@@ -73,6 +73,7 @@
   .prose th, .prose td { padding-inline: 0.75rem; }
   .prose td:first-child { min-width: 7.5rem; max-width: 45vw; }
   .prose td:first-child code { padding-inline: 0.25em; font-size: 0.75em; white-space: normal; overflow-wrap: normal; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+  .prose td:first-child code.tiny { white-space: nowrap; }
   .prose td:not(:first-child) { min-width: 11rem; }
   /* the names of the rows stay while the rest is pushed sideways */
   .prose th:first-child, .prose td:first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }

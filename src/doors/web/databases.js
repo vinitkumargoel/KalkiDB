@@ -176,10 +176,10 @@ V.databases = DATABASES_PAGE;
 /** The tab Indexes of a collection: what it needs, and what it shows. */
 async function loadIndexes() {
   if (DBP.on !== ns()) { DBP.on = ns(); DBP.find.indexes = ""; DBP.only.indexes = "all" }
-  const [stats, all] = await Promise.all([may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } })), list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })]);
+  const [stats, all] = await Promise.all([may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } })), list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } }), siLoad()]); // siLoad: in searchindexes.js
   D.ix = all.map(i => { const s = stats?.find(s => s.name === i.name)?.accesses; return { ...i, uses: s?.ops, since: s?.since, size: D.stats?.indexSizes?.[i.name] } });
 }
-const indexesTab = () => indexesPart(D.ix || [], ns(), HIDDEN.has(S.db));
+const indexesTab = () => indexesPart(D.ix || [], ns(), HIDDEN.has(S.db)) + (HIDDEN.has(S.db) ? "" : siCard());
 /** Only the rows, so that the field one types in stays as it is. */
 function redrawRows() {
   if ($("#db-dbs")) put("db-dbs", dbRows());

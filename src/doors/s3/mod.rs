@@ -1,5 +1,6 @@
 //! The door for programs that speak S3's protocol. This is where a request comes in: whose it is, what it wants, and which function does
 //! it. The files themselves are doors/files.
+pub mod allow;
 mod asked;
 mod batch;
 mod buckets;
@@ -18,6 +19,8 @@ mod links;
 mod list;
 mod no;
 mod objects;
+mod people;
+pub mod policy;
 mod public;
 mod rename;
 mod sign;
@@ -30,6 +33,7 @@ mod visitors;
 mod whole;
 mod xml;
 
+use allow::{Act, Facts, Need, need};
 use asked::Asks;
 pub use buckets::is_name;
 pub use conditions::{Part, range};
@@ -49,9 +53,9 @@ use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Ru
 use crate::replication::files;
 use crate::types::bson::random_bytes;
 use host::Place;
-pub use keys::Level;
 pub use keys::command;
-use no::{No, busy, denied, invalid, no, not_here};
+pub use people::command as access;
+use no::{No, busy, invalid, no, not_here};
 use sign::{Payload, Signed};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -80,6 +84,10 @@ pub struct Call<'a> {
     pub files: Files,
     pub signed: Signed,
     pub v: &'a mut Visit,
+    /// Who sends it, also behind a proxy.
+    pub peer: Peer,
+    /// What conditions of policies look at.
+    pub facts: Facts,
     pub r: &'a Request,
     pub q: Query,
     /// Empty: the request is about all buckets.
@@ -139,47 +147,59 @@ pub fn plain(code: &'static str, more: String) -> Answer {
 }
 
 type Work = fn(&mut Call) -> Result<Answer, No>;
-/// What a request asks for, what its key has to be allowed, and what else it may ask for if it changes something.
-fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
+/// What a request asks for, the action that its key has to be allowed (`needs` has what goes with it), and what else it may ask for if it
+/// changes something.
+fn work(c: &Call) -> Result<(Work, Act, Option<Asks>), No> {
     use Method::*;
     let copies = c.r.header("x-amz-copy-source").is_some();
     let has = |w: &str| c.q.has(w);
     let of_key = !c.key.is_empty();
-    let read = |w: Work| (w, Level::Read, None);
-    let write = |w: Work, a: Asks| (w, Level::Write, Some(a));
-    let manage = |w: Work, a: Asks| (w, Level::Manage, Some(a));
+    let old = versions::wanted(c.q.get("versionId")).is_some();
+    let read = |w: Work, act: Act| (w, act, None);
+    let write = |w: Work, act: Act, a: Asks| (w, act, Some(a));
     Ok(match c.r.method {
         // (an address that begins with two slashes must not pass for the list of buckets: a program would save that as the file)
         _ if c.bucket.is_empty() && !c.key.is_empty() => return Err(no("400 Bad Request", "InvalidBucketName", "The address names no bucket. Does it begin with two slashes?")),
-        Get if c.bucket.is_empty() => read(buckets::all),
-        Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, asked::FORM),
+        Get if c.bucket.is_empty() => read(buckets::all, Act::ListAllMyBuckets),
+        Post if matches!(c.signed.payload, Payload::Form(_)) => write(form::store, Act::PutObject, asked::FORM),
         _ if c.bucket.is_empty() => return Err(no("405 Method Not Allowed", "MethodNotAllowed", "This is only for a bucket.")),
-        // (what these say is for whoever sets them: for whom the bucket is open, what goes when, and whose pages may use it)
-        Get | Head if !of_key && matches!(c.about, "policy" | "policyStatus" | "publicAccessBlock" | "website" | "cors" | "lifecycle" | "tagging") => (buckets::settings, Level::Manage, None),
-        Get | Head if !c.about.is_empty() => read(buckets::settings),
-        _ if !c.about.is_empty() && of_key => write(buckets::settings, asked::SETTING),
-        _ if !c.about.is_empty() => manage(buckets::settings, asked::SETTING),
-        Get if of_key && has("uploadId") => read(uploads::parts),
-        Get | Head if of_key => read(objects::get),
-        Put if of_key && has("renameObject") => write(rename::rename, asked::RENAME),
-        Put if of_key && has("uploadId") && copies => write(uploads::part_copy, asked::PART_COPY),
-        Put if of_key && has("uploadId") => write(uploads::part, asked::PART),
-        Put if of_key && copies => write(copy::copy, asked::COPY),
-        Put if of_key => write(objects::put, asked::PUT),
-        Post if of_key && has("uploads") => write(uploads::begin, asked::BEGIN),
-        Post if of_key && has("uploadId") => write(uploads::finish, asked::FINISH),
-        Delete if of_key && has("uploadId") => write(uploads::abort, asked::ABORT),
+        m if !c.about.is_empty() => {
+            let reads = matches!(m, Get | Head);
+            let act = Act::of_setting(c.about, of_key, reads, m == Delete);
+            (buckets::settings, if old { act.of_version() } else { act }, (!reads).then_some(asked::SETTING))
+        }
+        Get if of_key && has("uploadId") => read(uploads::parts, Act::ListMultipartUploadParts),
+        Get | Head if of_key => read(objects::get, if old { Act::GetObjectVersion } else { Act::GetObject }),
+        Put if of_key && has("renameObject") => write(rename::rename, Act::PutObject, asked::RENAME),
+        Put if of_key && has("uploadId") && copies => write(uploads::part_copy, Act::PutObject, asked::PART_COPY),
+        Put if of_key && has("uploadId") => write(uploads::part, Act::PutObject, asked::PART),
+        Put if of_key && copies => write(copy::copy, Act::PutObject, asked::COPY),
+        Put if of_key => write(objects::put, Act::PutObject, asked::PUT),
+        Post if of_key && has("uploads") => write(uploads::begin, Act::PutObject, asked::BEGIN),
+        Post if of_key && has("uploadId") => write(uploads::finish, Act::PutObject, asked::FINISH),
+        Delete if of_key && has("uploadId") => write(uploads::abort, Act::AbortMultipartUpload, asked::ABORT),
         // (what is deleted by its version is gone for good, also from a bucket that keeps them: a key that only stores files can't do that)
-        Delete if of_key && versions::wanted(c.q.get("versionId")).is_some() => manage(objects::remove, asked::REMOVE),
-        Delete if of_key => write(objects::remove, asked::REMOVE),
-        Get if has("uploads") => read(uploads::list),
-        Get => read(list::files),
-        Head => read(buckets::head),
-        Put => manage(buckets::make, asked::MAKE),
-        Delete => manage(buckets::remove, asked::NOTHING),
-        Post if has("delete") => write(objects::remove_many, asked::REMOVE_MANY),
+        Delete if of_key => write(objects::remove, if old { Act::DeleteObjectVersion } else { Act::DeleteObject }, asked::REMOVE),
+        Get if has("uploads") => read(uploads::list, Act::ListBucketMultipartUploads),
+        Get => read(list::files, Act::ListBucket),
+        Head => read(buckets::head, Act::HeadBucket),
+        Put => write(buckets::make, Act::CreateBucket, asked::MAKE),
+        Delete => write(buckets::remove, Act::DeleteBucket, asked::NOTHING),
+        Post if has("delete") => write(objects::remove_many, Act::DeleteObject, asked::REMOVE_MANY),
         _ => return Err(not_here("this kind of request")),
     })
+}
+/// All that a request with this action does, as far as it is known before its body has come. (Copies and new names say later what they
+/// take, and a list of files to delete which ones.)
+fn needs(c: &Call, act: Act) -> Vec<Need> {
+    if act.kind() == allow::Kind::File && c.key.is_empty() {
+        return vec![Need { act, bucket: c.bucket.clone(), key: None }];
+    }
+    let mut all = vec![need(act, &c.bucket, &c.key)];
+    if act == Act::PutObject && c.r.header("x-amz-tagging").is_some_and(|t| !t.is_empty()) {
+        all.push(need(Act::PutObjectTagging, &c.bucket, &c.key));
+    }
+    all
 }
 impl Service for Door {
     fn rules(&self) -> &'static Rules {
@@ -246,6 +266,7 @@ impl Door {
             return Err(No { more: "Retry-After: 1\r\n".into(), ..no("503 Service Unavailable", "ServiceUnavailable", who) });
         }
         let from = v.peer().clone();
+        let proxied = self.proxies.has(from.client);
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
         trace.from(peer.client);
         let of_form;
@@ -272,14 +293,15 @@ impl Door {
         }
         let own = asked::unfolded(r, &q)?;
         let r = own.as_ref().unwrap_or(r);
-        let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
+        let mut c = Call { files: Files::new(&srv), signed, v, peer, facts: Facts::default(), r, q, bucket, key, hosted, about };
+        c.facts = Facts::of(&c, proxied);
         if batch::is_one(&c) {
-            return batch::answer(&mut c, &peer);
+            return batch::answer(&mut c);
         }
-        let (work, level, asks) = work(&c)?;
-        // (whoever asks for all buckets sees those that the key may use)
-        if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {
-            return Err(denied("This key may not do that in this bucket."));
+        let (work, act, asks) = work(&c)?;
+        let mut needs = needs(&c, act);
+        if !needs.iter().all(|n| c.signed.key.rights.has(n, &c.facts)) {
+            return Err(allow::refusal(act));
         }
         // (before its body is read, which would be in vain)
         if asks.is_some()
@@ -291,11 +313,8 @@ impl Door {
         asked::check(&c, asks.as_ref())?;
         if asks.is_some() {
             // Its body can take hours, and the key can be stopped meanwhile. A copy has to be allowed to read all the while, too.
-            // (which files a list deletes for good is known only when it has come)
-            let list = c.r.method == Method::Post && c.key.is_empty() && c.signed.key.may(Some(&c.bucket), Level::Manage);
-            let mut needs = vec![(c.bucket.clone(), if list { Level::Manage } else { level })];
-            needs.extend(copy::from(&c).map(|b| (b, Level::Read)));
-            c.files.only_while(c.signed.key.still(&srv, &peer, needs));
+            needs.extend(copy::from(&c));
+            c.only_while(needs);
         }
         work(&mut c)
     }

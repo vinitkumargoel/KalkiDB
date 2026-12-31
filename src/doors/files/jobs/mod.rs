@@ -10,15 +10,15 @@ mod who;
 pub use run::{bucket_of, start};
 pub use who::Who;
 
-use super::{BUCKETS, Card, Files, OBJECTS, tags};
+use super::{Card, Files, tags};
 use crate::base::clock::now_ms;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::base::report;
-use crate::commands::cmd::{Cx, Server, Session};
-use crate::commands::rights::On;
+use crate::commands::cmd::{Cx, Server};
 use crate::doors::files::events::SERVER;
+use crate::doors::s3::allow::{Act, Need, need};
 use crate::doors::run as door;
 use crate::types::bson::*;
 use std::sync::{Arc, Weak};
@@ -111,6 +111,19 @@ pub struct Job {
     from: i64,
 }
 impl Job {
+    /// What whoever has made it has to be allowed. (Whether that is so for each file is asked when it is the file's turn.)
+    pub fn needs(&self) -> Vec<Need> {
+        let some = |act, bucket: &str| Need { act, bucket: bucket.into(), key: None };
+        let mut all = vec![match &self.list {
+            Some(l) => need(Act::GetObject, &l.bucket, &l.key),
+            None => need(Act::ListBucket, &self.bucket, ""),
+        }];
+        match &self.to {
+            Some(t) => all.extend([some(Act::GetObject, &self.bucket), some(Act::PutObject, &t.bucket)]),
+            None => all.push(some(Act::DeleteObject, &self.bucket)),
+        }
+        all
+    }
     pub fn new(who: Who) -> Job {
         // (as those of S3 look, since programs put them in addresses)
         let b = hex(&random_bytes::<16>());
@@ -288,6 +301,7 @@ fn in_states(all: &[State]) -> Vec<u8> {
 /// Makes a job, once it is clear that it can be. Gives it back as it is kept.
 pub fn make(files: &mut Files, job: Job) -> Res<Job> {
     job.check().map_err(|why| fault(BAD_VALUE, why))?;
+    job.who.may(&files.srv, job.needs(), &job.prefix)?;
     for b in [Some(&job.bucket), job.to.as_ref().map(|t| &t.bucket)].into_iter().flatten() {
         if files.bucket(b)?.is_none() {
             return err(NS_NOT_FOUND, format!("There is no bucket {b}."));
@@ -383,7 +397,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let body = cx.body;
     let who = Who::user(cx);
     let Some(srv) = SERVER.get().and_then(Weak::upgrade) else { return bad("This server stores no files.") };
-    let done = door::as_sender(cx, "manageFileJobs", |_, sess, o| manage(&srv, sess, what, who, body, o))?;
+    let done = door::as_sender(cx, "manageFileJobs", |_, _, o| manage(&srv, what, who, body, o))?;
     o.extend(done);
     Ok(())
 }
@@ -409,25 +423,20 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
     }
     Ok(())
 }
-/// May this user read files, or change them? The same right as on the dashboard's page of files.
-pub(super) fn may(srv: &Server, sess: &mut Session, writes: bool) -> Res<()> {
-    let all = [OBJECTS, BUCKETS].map(|c| On::Ns(super::DB, c));
-    door::with_rights(srv, sess, &doc(|o| o.str("$db", super::DB)), super::DB, |cx| {
-        let good = |on: &On| cx.may(on, "find") && (!writes || ["insert", "update", "remove"].iter().all(|act| cx.granted(on, act)));
-        if !srv.auth || all.iter().all(good) { Ok(()) } else { err(UNAUTHORIZED, "Your user may not do this with files.") }
-    })
-}
-fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, who: Who, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
-    may(srv, sess, !matches!(what, "list" | "get" | "count"))?;
+fn manage(srv: &Arc<Server>, what: &str, who: Who, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+    who.has_some(srv)?;
     let mut files = Files::lasting(srv);
     let id = opt_str(body, "id").unwrap_or("");
     let by = who.name().to_string();
     let say = |what: &str| report::say('I', "STORAGE", &format!("job {what}{}", if by.is_empty() { String::new() } else { format!(" by {by}") }));
-    let there = |files: &mut Files| one(files, id)?.ok_or_else(|| fault(NO_SUCH_KEY, "There is no such job."));
+    // whoever has made a job sees it and may stop it, and whoever could have made it
+    let sees = |j: &Job| j.who == who || who.may(srv, j.needs(), &j.prefix).is_ok();
+    let there = |files: &mut Files| one(files, id)?.filter(sees).ok_or_else(|| fault(NO_SUCH_KEY, "There is no such job."));
     match what {
         "create" | "count" => {
-            let job = asked(who, body)?;
+            let job = asked(who.clone(), body)?;
             if what == "count" {
+                who.may(srv, vec![need(Act::ListBucket, &job.bucket, "")], &job.prefix)?;
                 return count(&mut files, &job, o);
             }
             let job = make(&mut files, job)?;
@@ -436,7 +445,7 @@ fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, who: Who, body: &[u
         }
         "list" => {
             let all = all(&mut files, &[])?;
-            o.raw(ARRAY, b"jobs", &V::array(all.iter().map(|j| V::own(DOC, doc(|o| j.write(o, false))))).b);
+            o.raw(ARRAY, b"jobs", &V::array(all.iter().filter(|j| sees(j)).map(|j| V::own(DOC, doc(|o| j.write(o, false))))).b);
         }
         "get" => {
             let job = there(&mut files)?;

@@ -178,14 +178,14 @@ fn statement(s: &[u8], bucket: &str) -> Result<Opened, No> {
     Ok((if reads { files } else { vec![] }, lists))
 }
 /// A text, or a list of them that has at least one.
-fn texts(e: &El) -> Option<Vec<String>> {
+pub(super) fn texts(e: &El) -> Option<Vec<String>> {
     match e.t {
         ARRAY => e.items().map(|x| x.as_str().map(String::from)).collect::<Option<Vec<_>>>().filter(|l| !l.is_empty()),
         _ => e.as_str().map(|s| vec![s.into()]),
     }
 }
 /// How many names of fields a JSON text has: each has a colon after it, outside of quotes.
-fn colons(json: &str) -> usize {
+pub(super) fn colons(json: &str) -> usize {
     let (mut n, mut quoted, mut escaped) = (0, false, false);
     for c in json.bytes() {
         match c {
@@ -199,7 +199,7 @@ fn colons(json: &str) -> usize {
     n
 }
 /// How many of them were read.
-fn names(e: &El) -> usize {
+pub(super) fn names(e: &El) -> usize {
     match e.t {
         DOC => e.items().map(|x| 1 + names(&x)).sum(),
         ARRAY => e.items().map(|x| names(&x)).sum(),
