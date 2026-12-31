@@ -74,7 +74,7 @@ function filePath() {
   const parts = F.folder.split("/").slice(0, -1), sum = `<span class="help sum" role="status">${summary()}</span>`;
   if (F.find && !F.gone) {
     const n = listed().length, set = [F.find.text && `for “${esc(plain(F.find.text))}”`, ...Object.entries(FILTERS).map(([t, f]) => { const x = f(F.find); return x && `<span class="help">${t.toLowerCase()}</span> ${esc(x)}` })].filter(Boolean).join(", ");
-    const scope = F.folder ? `<div class="seg" role="group" aria-label="Where to look">${[["", "Whole bucket"], ["1", "This folder"]].map(([k, t]) => `<button type="button" data-act="scope" data-arg="${k}" aria-pressed="${(F.find.here || "") === k}">${t}</button>`).join("")}</div>` : "";
+    const scope = F.folder ? `<div class="seg" role="group" aria-label="Where to look">${[["", "Whole bucket"], ["1", "This folder"]].map(([k, t]) => `<button type="button" data-act="lookhere" data-arg="${k}" aria-pressed="${(F.find.here || "") === k}">${t}</button>`).join("")}</div>` : "";
     return `${sign("search")}<b class="results" role="status">${!F.list ? "Looking" : `${num(n)}${F.list.next ? " or more" : ""} ${n === 1 ? "result" : "results"}`} <span>${set}</span></b><span class="end2">${scope}</span>`;
   }
   const all = [F.bucket, ...parts].map((p, i) => [plain(p) || "/", parts.slice(0, i).map(p => p + "/").join("")]), last = all.length - 1;
@@ -323,7 +323,7 @@ document.addEventListener("drop", e => {
 const BROWSE_ACTS = {
   bucket: a => { openBucket(a); newFolder() },
   folder: a => { closeSide(); openFolder(a); notePlace(true); return newFolder() },
-  scope: here => { F.find = { ...F.find, here }; F.from = []; F.picked.clear(); return newFolder() },
+  lookhere: here => { F.find = { ...F.find, here }; F.from = []; F.picked.clear(); return newFolder() },
   deep: () => { const on = !F.deep; F.deep = on; F.from = []; F.list = null; F.picked.clear(); return newFolder() },
   notext: () => { const form = $(".fbfind"); form.elements.text.value = ""; form.elements.text.focus(); form.requestSubmit() },
   toolmenu: (_, b) => fileMenu([["refresh", "Refresh", "refiles"], ...F.gone || F.find ? [] : [["list", F.deep ? "Show folders" : "Include subfolders", "deep"]], ...F.keeps || F.gone ? [["trash", F.gone ? "Back to the files" : "Deleted files", "goners"]] : []], b),

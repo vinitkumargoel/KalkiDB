@@ -5,7 +5,7 @@
 /** At most as many as somebody reads. */
 const MOST_DBS = 200, MOST_COLLS = 1000;
 /** What these pages show. `find`, `sort` and `only` are what the person chose for each list. */
-const B = { all: [], one: null, system: false, find: {}, sort: { dbs: ["size", -1], colls: ["size", -1], indexes: ["size", -1] }, only: { colls: "all", indexes: "added" } };
+const DBP = { all: [], one: null, system: false, find: {}, sort: { dbs: ["size", -1], colls: ["size", -1], indexes: ["size", -1] }, only: { colls: "all", indexes: "added" } };
 const dbAt = () => rest()[0] || "";
 const dbTab = () => rest()[1] === "indexes" ? "indexes" : "collections";
 const dbHref = (name, tab) => hrefTo("databases", name, ...tab ? [tab] : []);
@@ -19,18 +19,18 @@ const kindFor = c => c.type === "view" ? "view" : c.type === "timeseries" ? "ser
 /** How often each collection was read and written since the server started; null for a user who may not see that. */
 async function loadUse() {
   const [top, now] = await Promise.all([may(look("admin", { top: 1 })), may(look("admin", { serverStatus: 1, none: true }))]);
-  B.up = Number(now?.uptime) || 0;
-  B.use = top && Object.fromEntries(Object.entries(top.totals).filter(([k]) => k !== "note").map(([k, x]) => [k, { r: Number(x.queries.count) + Number(x.getmore.count), w: Number(x.insert.count) + Number(x.update.count) + Number(x.remove.count) }]));
+  DBP.up = Number(now?.uptime) || 0;
+  DBP.use = top && Object.fromEntries(Object.entries(top.totals).filter(([k]) => k !== "note").map(([k, x]) => [k, { r: Number(x.queries.count) + Number(x.getmore.count), w: Number(x.insert.count) + Number(x.update.count) + Number(x.remove.count) }]));
 }
 const useOf = (db, coll) => {
-  if (!B.use) return null;
-  const all = coll ? [B.use[`${db}.${coll}`]] : Object.entries(B.use).filter(([k]) => refs(k)[0] === db).map(([, u]) => u);
+  if (!DBP.use) return null;
+  const all = coll ? [DBP.use[`${db}.${coll}`]] : Object.entries(DBP.use).filter(([k]) => refs(k)[0] === db).map(([, u]) => u);
   return all.filter(Boolean).reduce((a, u) => ({ r: a.r + u.r, w: a.w + u.w }), { r: 0, w: 0 });
 };
 async function loadDatabases() {
   const [all] = await Promise.all([may(look("admin", { listDatabases: 1, authorizedDatabases: true })), loadNames(), loadUse()]), names = D.dbs.slice(0, MOST_DBS);
   const stats = await Promise.all(names.map(n => may(look(n, { dbStats: 1 }))));
-  B.all = names.map((name, i) => ({ name, system: HIDDEN.has(name), size: Number(all?.databases.find(d => d.name === name)?.sizeOnDisk ?? stats[i]?.totalSize ?? 0), stats: stats[i], use: useOf(name) }));
+  DBP.all = names.map((name, i) => ({ name, system: HIDDEN.has(name), size: Number(all?.databases.find(d => d.name === name)?.sizeOnDisk ?? stats[i]?.totalSize ?? 0), stats: stats[i], use: useOf(name) }));
 }
 /** One answer for many collections: what `stage` says of each. `more` is added to its pipeline. */
 async function ofEach(db, names, more) {
@@ -50,7 +50,7 @@ async function loadDatabase(db) {
     ofEach(db, names, coll => [{ $indexStats: {} }, { $project: { _id: 0, coll: { $literal: coll }, name: 1, key: 1, spec: 1, uses: "$accesses.ops", since: "$accesses.since" } }]),
   ]);
   const size = new Map(sizes.map(s => [s.coll, s.s]));
-  B.one = {
+  DBP.one = {
     name: db, stats, system: HIDDEN.has(db), there: all.length > 0 || D.dbs.includes(db),
     colls: all.map(c => ({ ...c, stats: size.get(c.name), use: c.type === "view" ? null : useOf(db, c.name) })),
     indexes: uses.map(i => ({ ...i.spec, name: i.name, key: i.key, coll: i.coll, uses: i.uses, since: i.since, size: size.get(i.coll)?.indexSizes?.[i.name] })),
@@ -68,15 +68,15 @@ const dbTile = (k, cls = "") => `<i class="db-tile ${cls}" aria-hidden="true">${
 const dbMenu = (name, items, more) => menuBtn(items.map(i => i === null ? "-" : i && { act: i[0], arg: i[1], sign: i[2], text: i[3], danger: i[4] }), { name, ...more });
 /** A table whose columns sort it. `cols`: [words, what sorts it or "", "n" for numbers]. */
 function dbTable(which, cols, rows, empty) {
-  const [by, way] = B.sort[which];
+  const [by, way] = DBP.sort[which];
   return table(cols.map(([t, k, n]) => k ? sortHead(t, "dbsort", `${which} ${k}`, by === k ? way : 0, !!n) : t), rows, empty, `db-list db-of-${which}`);
 }
-const dbSorted = (which, all, of) => { const [k, way] = B.sort[which], f = of[k]; return [...all].sort((a, b) => { const x = f(a), y = f(b); return (x < y ? -1 : x > y ? 1 : 0) * way || (a.name < b.name ? -1 : 1) }) };
-const dbFinder = (which, words) => searchBox(`db-find-${which}`, words, B.find[which] || "");
+const dbSorted = (which, all, of) => { const [k, way] = DBP.sort[which], f = of[k]; return [...all].sort((a, b) => { const x = f(a), y = f(b); return (x < y ? -1 : x > y ? 1 : 0) * way || (a.name < b.name ? -1 : 1) }) };
+const dbFinder = (which, words) => searchBox(`db-find-${which}`, words, DBP.find[which] || "");
 /** What a list says when nothing is left of it. */
-const dbNothing = (which, what, else_) => B.find[which] ? `<p>No ${what} matches “${esc(B.find[which])}”.</p>${btn("dbclear", "Clear search", "small", which)}` : else_;
-const dbMatches = (which, ...texts) => { const q = (B.find[which] || "").toLowerCase().trim(); return !q || texts.some(t => t.toLowerCase().includes(q)) };
-const dbPicks = (which, all) => seg("Show", "dbonly", Object.fromEntries(Object.entries(all).map(([k, [t, n]]) => [`${which} ${k}`, `${t}<span class="db-count">${num(n)}</span>`])), `${which} ${B.only[which]}`);
+const dbNothing = (which, what, else_) => DBP.find[which] ? `<p>No ${what} matches “${esc(DBP.find[which])}”.</p>${btn("dbclear", "Clear search", "small", which)}` : else_;
+const dbMatches = (which, ...texts) => { const q = (DBP.find[which] || "").toLowerCase().trim(); return !q || texts.some(t => t.toLowerCase().includes(q)) };
+const dbPicks = (which, all) => seg("Show", "dbonly", Object.fromEntries(Object.entries(all).map(([k, [t, n]]) => [`${which} ${k}`, `${t}<span class="db-count">${num(n)}</span>`])), `${which} ${DBP.only[which]}`);
 /** Data and indexes as one bar, as long as its share of the largest. */
 const dbSplit = (data, index, most) => {
   const all = 100 * (data + index) / Math.max(1, most);
@@ -85,7 +85,7 @@ const dbSplit = (data, index, most) => {
 const dbSize = (data, index, most) => `<td class="n db-size"><span>${size(data + index)}</span>${dbSplit(data, index, most)}</td>`;
 const dbCount = n => n == null ? '<span class="help">–</span>' : `<span title="${num(n)}">${n < 1e7 ? num(n) : short(Number(n))}</span>`;
 const dbFigures = all => `<div class="tiles strip db-figures">${all.filter(Boolean).map(t => tile(...t)).join("")}</div>`;
-const dbSince = () => B.up ? `since the server started ${span(B.up)} ago` : "since the server started";
+const dbSince = () => DBP.up ? `since the server started ${span(DBP.up)} ago` : "since the server started";
 
 /** How many collections there are; the server counts the views among them. */
 const plainColls = s => Number(s?.collections || 0) - Number(s?.views || 0);
@@ -102,16 +102,16 @@ ${split(parts.map(d => ({ value: d.size, name: d.name ? `<a href="${dbHref(d.nam
 <dl class="db-sums">${[["Collections", num(of("collections") - of("views"))], ["Documents", num(docs)], ["Average document", docs ? size(of("dataSize") / docs) : "–"], ["Indexes", `${num(of("indexes"))} <span class="help">${size(of("indexSize"))} in memory</span>`]].map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl></section>`;
 }
 function dbRows() {
-  const all = B.all.filter(d => (B.system || !d.system) && dbMatches("dbs", d.name)), most = Math.max(1, ...all.map(d => sizeOf(d.stats)));
+  const all = DBP.all.filter(d => (DBP.system || !d.system) && dbMatches("dbs", d.name)), most = Math.max(1, ...all.map(d => sizeOf(d.stats)));
   const rows = dbSorted("dbs", all, { name: d => d.name.toLowerCase(), colls: d => plainColls(d.stats), docs: d => Number(d.stats?.objects || 0), size: d => sizeOf(d.stats), reads: d => d.use?.r || 0, writes: d => d.use?.w || 0 });
   return dbTable("dbs", [["Database", "name"], ["Collections", "colls", "n"], ["Documents", "docs", "n"], ["Storage", "size", "n"], ["Reads", "reads", "n"], ["Writes", "writes", "n"], ["", ""]], rows.map(d => `<tr data-act="goto" data-arg="${esc(dbHref(d.name).slice(1))}"><td><span class="db-name">${dbTile("databases")}<span><a href="${dbHref(d.name)}">${esc(plain(d.name))}</a><span class="help db-brief">${d.stats ? `${many(d.stats.objects, "document")} · ${size(sizeOf(d.stats))}` : ""}</span></span>${d.system ? badge("System") : ""}</span></td><td class="n">${dbCount(d.stats && plainColls(d.stats))}</td><td class="n">${dbCount(d.stats?.objects)}</td>${dbSize(Number(d.stats?.storageSize || 0), Number(d.stats?.indexSize || 0), most)}<td class="n">${dbCount(d.use?.r)}</td><td class="n">${dbCount(d.use?.w)}</td><td class="db-end">${dbMenu(`Actions for ${d.name}`, [["goto", dbHref(d.name).slice(1), "collections", "Open"], ["dbindexes", d.name, "index", "Show indexes"], ["copy", d.name, "copy", "Copy name"], ...d.system ? [] : [["newcoll", d.name, "plus", "New collection"], null, ["dropdb", d.name, "trash", "Delete database", "danger"]]])}</td></tr>`), dbNothing("dbs", "database", "Your user may not see any database."));
 }
 const dbLegend = () => `<span class="db-legend"><span><i class="c0"></i>Data</span><span><i class="c2"></i>Indexes</span></span>`;
 function databasesList() {
-  const own = B.all.filter(d => !d.system), system = B.all.length - own.length;
+  const own = DBP.all.filter(d => !d.system), system = DBP.all.length - own.length;
   const top = head("Databases", "Each holds collections of documents.", btn("reload", "Refresh", "db-second") + btn("newdb", sign("plus") + "New database", "main"));
-  if (!own.length && !B.system) return top + empty("databases", "No databases yet", "Programs make them by adding documents. You can also start here, with a name and a first collection.", btn("newdb", sign("plus") + "New database", "main") + btn("connect", "Connect a program") + (system ? btn("dbsystem", "Show system databases") : ""));
-  return top + storageCard(own) + `<section class="db-card"><div class="toolbar">${dbFinder("dbs", "Find a database")}<span class="grow"></span>${dbLegend()}${system ? `<label class="check"><input type="checkbox" data-dbsystem ${B.system ? "checked" : ""}>System databases</label>` : ""}</div><div id="db-dbs">${dbRows()}</div></section><p class="help">Reads and writes count the commands of programs ${dbSince()}.${D.dbs.length > MOST_DBS ? ` These are the first ${MOST_DBS} of ${num(D.dbs.length)} databases.` : ""}</p>`;
+  if (!own.length && !DBP.system) return top + empty("databases", "No databases yet", "Programs make them by adding documents. You can also start here, with a name and a first collection.", btn("newdb", sign("plus") + "New database", "main") + btn("connect", "Connect a program") + (system ? btn("dbsystem", "Show system databases") : ""));
+  return top + storageCard(own) + `<section class="db-card"><div class="toolbar">${dbFinder("dbs", "Find a database")}<span class="grow"></span>${dbLegend()}${system ? `<label class="check"><input type="checkbox" data-dbsystem ${DBP.system ? "checked" : ""}>System databases</label>` : ""}</div><div id="db-dbs">${dbRows()}</div></section><p class="help">Reads and writes count the commands of programs ${dbSince()}.${D.dbs.length > MOST_DBS ? ` These are the first ${MOST_DBS} of ${num(D.dbs.length)} databases.` : ""}</p>`;
 }
 
 // ---- one database ----
@@ -123,7 +123,7 @@ const DB_TELLS = {
 };
 const DB_KIND_SIGN = { plain: "collections", view: "view", series: "clock", capped: "capped", clustered: "clustered" };
 function collRows() {
-  const one = B.one, only = B.only.colls, all = one.colls.filter(c => dbMatches("colls", c.name) && (only === "all" || (only === "views") === (c.type === "view"))), data = c => Number(c.stats?.storageSize || 0), most = Math.max(1, ...all.map(c => sizeOf(c.stats)));
+  const one = DBP.one, only = DBP.only.colls, all = one.colls.filter(c => dbMatches("colls", c.name) && (only === "all" || (only === "views") === (c.type === "view"))), data = c => Number(c.stats?.storageSize || 0), most = Math.max(1, ...all.map(c => sizeOf(c.stats)));
   const rows = dbSorted("colls", all, { name: c => c.name.toLowerCase(), docs: c => Number(c.stats?.count || 0), avg: c => Number(c.stats?.avgObjSize || 0), size: c => sizeOf(c.stats), indexes: c => Number(c.stats?.nindexes || 0), reads: c => c.use?.r || 0, writes: c => c.use?.w || 0 });
   return dbTable("colls", [["Collection", "name"], ["Documents", "docs", "n"], ["Average", "avg", "n"], ["Storage", "size", "n"], ["Indexes", "indexes", "n"], ["Reads", "reads", "n"], ["Writes", "writes", "n"], ["", ""]], rows.map(c => {
     const at = `${one.name}.${c.name}`, k = kindFor(c), tells = [DB_TELLS[k](c), c.options?.validator && Object.keys(c.options.validator).length && "Checks documents"].filter(Boolean).join(" · "), s = c.stats;
@@ -139,10 +139,10 @@ const indexKey = key => `<span class="db-chips">${(key instanceof Map ? [...key]
 const indexTraits = i => [i.unique && "Unique", i.sparse && "Sparse", i.partialFilterExpression && "Partial", i.expireAfterSeconds != null && `Expires after ${span(Number(i.expireAfterSeconds))}`, i.collation && `Collation ${esc(i.collation.locale)}`].filter(Boolean).map(t => badge(t)).join("") + (i.hidden ? badge("Hidden") : "");
 /** Rows of indexes. `coll`: those of one collection, on its own page. */
 function indexRows(all, coll, system) {
-  const most = Math.max(1, ...all.map(i => Number(i.size || 0))), making = [...D.building].map(b => [b.slice(0, b.lastIndexOf(" ")), b.slice(b.lastIndexOf(" ") + 1)]).filter(([at]) => coll ? at === coll : refs(at)[0] === B.one?.name);
+  const most = Math.max(1, ...all.map(i => Number(i.size || 0))), making = [...D.building].map(b => [b.slice(0, b.lastIndexOf(" ")), b.slice(b.lastIndexOf(" ") + 1)]).filter(([at]) => coll ? at === coll : refs(at)[0] === DBP.one?.name);
   const rows = dbSorted("indexes", all, { name: i => i.name.toLowerCase(), coll: i => i.coll.toLowerCase(), size: i => Number(i.size || 0), uses: i => Number(i.uses || 0) });
   return dbTable("indexes", [["Index", "name"], ...coll ? [] : [["Collection", "coll"]], ["Properties", ""], ["Size", "size", "n"], ["Times used", "uses", "n"], ["", ""]], [...making.map(([at, name]) => `<tr><td><span class="db-name">${dbTile("index")}<b>${esc(name)}</b></span></td>${coll ? "" : `<td>${esc(refs(at)[1])}</td>`}<td>${state("info", "Building")}</td><td class="n"></td><td class="n"></td><td></td></tr>`), ...rows.map(i => {
-    const at = coll || `${B.one.name}.${i.coll}`, id = JSON.stringify([at, i.name]), base = i.name === "_id_";
+    const at = coll || `${DBP.one.name}.${i.coll}`, id = JSON.stringify([at, i.name]), base = i.name === "_id_";
     return `<tr class="${i.hidden ? "db-dim" : ""}"><td><span class="db-name">${dbTile("index")}<span><b>${esc(plain(i.name))}</b>${indexKey(askedKey(i))}<span class="help db-brief">${[coll ? "" : esc(plain(i.coll)), i.size != null && size(i.size), !base && i.uses != null && (Number(i.uses) ? `used ${many(i.uses, "time")}` : idleIndex(i) && "never used")].filter(Boolean).join(" · ")}</span>${base ? "" : `<span class="db-traits db-brief db-badges">${indexTraits(i)}</span>`}</span></span></td>${coll ? "" : `<td><button type="button" class="link" data-act="openindexes" data-arg="${esc(at)}">${esc(plain(i.coll))}</button></td>`}<td><span class="db-traits">${base ? '<span class="help">Built in</span>' : indexTraits(i)}</span></td><td class="n db-size"><span>${i.size != null ? size(i.size) : "–"}</span>${Number(i.size) ? `<span class="db-split"><i class="c2" data-width="${100 * Number(i.size) / most}"></i></span>` : ""}</td><td class="n">${i.uses == null ? "–" : Number(i.uses) ? num(i.uses) : idleIndex(i) ? state("warn", "Never") : "0"}</td><td class="db-end">${dbMenu(`Actions for ${i.name}`, [["copy", `db.getCollection(${JSON.stringify(refs(at)[1])}).createIndex(${show(askedKey(i))}${Object.keys(indexOptions(i)).length ? `, ${show(indexOptions(i))}` : ""})`, "copy", "Copy as command"], ["copy", i.name, "copy", "Copy name"], ...base || system ? [] : [["hideindex", id, i.hidden ? "view" : "hide", i.hidden ? "Show to queries again" : "Hide from queries"], null, ["dropindex", id, "trash", "Delete index", "danger"]]])}</td></tr>`;
   })], dbNothing("indexes", "index", "There is no index of this kind."));
 }
@@ -150,32 +150,32 @@ const indexOptions = i => Object.fromEntries(["unique", "sparse", "expireAfterSe
 const INDEX_PICKS = { added: ["Added", i => i.name !== "_id_"], all: ["All", () => true], idle: ["Never used", idleIndex], unique: ["Unique", i => i.unique], expiring: ["Expiring", i => i.expireAfterSeconds != null] };
 /** The parts above the rows, for the indexes of a database and for those of a collection. */
 function indexesPart(all, coll, system) {
-  if (B.only.indexes === "added" && !all.some(INDEX_PICKS.added[1])) B.only.indexes = "all";
-  const n = Object.fromEntries(Object.entries(INDEX_PICKS).map(([k, [t, f]]) => [k, [t, all.filter(f).length]]).filter(([k, [, n]]) => n || k === "all" || k === B.only.indexes));
+  if (DBP.only.indexes === "added" && !all.some(INDEX_PICKS.added[1])) DBP.only.indexes = "all";
+  const n = Object.fromEntries(Object.entries(INDEX_PICKS).map(([k, [t, f]]) => [k, [t, all.filter(f).length]]).filter(([k, [, n]]) => n || k === "all" || k === DBP.only.indexes));
   const lazy = all.filter(idleIndex);
   return (lazy.length ? alert(`<b>${many(lazy.length, "index")}`.replace("indexs", "indexes") + ` ${lazy.length === 1 ? "was" : "were"} never used in a day or longer.</b> ${lazy.length === 1 ? "It takes" : "They take"} ${size(lazy.reduce((n, i) => n + Number(i.size || 0), 0))} of memory, and time on every write. Hide one first to see whether anything misses it.`, "warn") : "")
     + `<section class="db-card"><div class="toolbar">${dbFinder("indexes", "Find an index or a field")}${dbPicks("indexes", n)}<span class="grow"></span>${system ? "" : btn("newindex", sign("plus") + "New index", "", coll ? `|${coll}` : "")}</div><div id="db-indexes">${shownIndexes(all, coll, system)}</div></section><p class="help">Indexes are kept in memory. Uses count from when the server started or the index was made.</p>`;
 }
-const shownIndexes = (all, coll, system) => indexRows(all.filter(i => INDEX_PICKS[B.only.indexes][1](i) && dbMatches("indexes", i.name, i.coll || "", Object.keys(askedKey(i)).join(" "))), coll, system);
+const shownIndexes = (all, coll, system) => indexRows(all.filter(i => INDEX_PICKS[DBP.only.indexes][1](i) && dbMatches("indexes", i.name, i.coll || "", Object.keys(askedKey(i)).join(" "))), coll, system);
 function databasePage() {
-  const { name, stats: s, colls, indexes, system, there } = B.one, views = colls.filter(c => c.type === "view").length;
+  const { name, stats: s, colls, indexes, system, there } = DBP.one, views = colls.filter(c => c.type === "view").length;
   const menu = dbMenu(`Actions for ${name}`, [["copy", name, "copy", "Copy name"], ["reload", "", "refresh", "Refresh"], ...system || !there ? [] : [null, ["dropdb", name, "trash", "Delete database", "danger"]]], { text: `${sign("more")}<span class="hidden">Actions for ${esc(name)}</span>`, cls: "only" }).replace("has-menu", "has-menu db-second");
   const top = `<div class="head"><div class="db-title">${dbTile("databases", "db-large")}<div><h1 class="cut">${esc(plain(name))}</h1><p>${system ? "A database of the server itself. It can be read here, not changed." : `${collsText(colls.length - views, views)}`}</p></div></div><div class="row">${menu}${system ? "" : btn("newcoll", sign("plus") + "New collection", "main", name)}</div></div>`;
   if (!colls.length) return (there ? top.replace(/<button[^>]*data-act="newcoll".*?<\/button>/, "") : "") + `<div class="empty"><span class="mark">${sign("collections")}</span>${there ? "<h2>No collections</h2>" : `<h1>There is no database named ${esc(plain(name))}</h1>`}<p class="help">${system ? "There is nothing here that your user may see." : "A database appears with its first collection, and disappears with its last."}</p><div class="row">${system ? "" : btn("newcoll", sign("plus") + "New collection", "main", name)}${there ? "" : '<a class="btn" href="#databases">All databases</a>'}</div></div>`;
   const use = useOf(name), tabs = { collections: ["Collections", colls.length], indexes: ["Indexes", indexes.length] };
-  return top + dbFigures([["Documents", s ? num(s.objects) : "–", s && Number(s.objects) ? `${size(s.avgObjSize)} each` : ""], ["Data", s ? size(s.dataSize) : "–", s ? `${size(s.storageSize)} on disk` : ""], ["Indexes", s ? size(s.indexSize) : "–", s ? "in memory" : ""], use && ["Reads", dbCount(use.r), B.up ? `in ${span(B.up)}` : ""], use && ["Writes", dbCount(use.w), B.up ? `in ${span(B.up)}` : ""]])
+  return top + dbFigures([["Documents", s ? num(s.objects) : "–", s && Number(s.objects) ? `${size(s.avgObjSize)} each` : ""], ["Data", s ? size(s.dataSize) : "–", s ? `${size(s.storageSize)} on disk` : ""], ["Indexes", s ? size(s.indexSize) : "–", s ? "in memory" : ""], use && ["Reads", dbCount(use.r), DBP.up ? `in ${span(DBP.up)}` : ""], use && ["Writes", dbCount(use.w), DBP.up ? `in ${span(DBP.up)}` : ""]])
     + `<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, [t, n]]) => `<button type="button" role="tab" id="db-tab-${k}" aria-controls="db-panel" tabindex="${dbTab() === k ? 0 : -1}" data-act="dbtab" data-arg="${k}" aria-selected="${dbTab() === k}">${t}<span class="db-count">${num(n)}</span></button>`).join("")}</div>`
     + `<div class="db-panel" role="tabpanel" id="db-panel" aria-labelledby="db-tab-${dbTab()}">` + (dbTab() === "indexes" ? indexesPart(indexes, "", system) : `<section class="db-card"><div class="toolbar">${dbFinder("colls", "Find a collection")}${views ? dbPicks("colls", { all: ["All", colls.length], collections: ["Collections", colls.length - views], views: ["Views", views] }) : ""}<span class="grow"></span>${dbLegend()}</div><div id="db-colls">${collRows()}</div></section>${colls.length > MOST_COLLS ? `<p class="help">Sizes are shown for the first ${num(MOST_COLLS)} collections.</p>` : ""}`) + "</div>";
 }
 const DATABASES_PAGE = {
-  load: async () => { const at = dbAt(); if (at) { if (B.one?.name !== at) { B.one = null; Object.assign(B, { find: { dbs: B.find.dbs }, only: { colls: "all", indexes: "added" } }) } await loadDatabase(at) } else await loadDatabases() },
-  html: () => dbAt() && B.one ? databasePage() : databasesList(),
+  load: async () => { const at = dbAt(); if (at) { if (DBP.one?.name !== at) { DBP.one = null; Object.assign(DBP, { find: { dbs: DBP.find.dbs }, only: { colls: "all", indexes: "added" } }) } await loadDatabase(at) } else await loadDatabases() },
+  html: () => dbAt() && DBP.one ? databasePage() : databasesList(),
   crumbs: () => dbAt() ? [dbAt()] : [],
 };
 V.databases = DATABASES_PAGE;
 /** The tab Indexes of a collection: what it needs, and what it shows. */
 async function loadIndexes() {
-  if (B.on !== ns()) { B.on = ns(); B.find.indexes = ""; B.only.indexes = "all" }
+  if (DBP.on !== ns()) { DBP.on = ns(); DBP.find.indexes = ""; DBP.only.indexes = "all" }
   const [stats, all] = await Promise.all([may(list(S.db, { aggregate: S.coll, pipeline: [{ $indexStats: {} }], cursor: { batchSize: 200 } })), list(S.db, { listIndexes: S.coll, cursor: { batchSize: 200 } })]);
   D.ix = all.map(i => { const s = stats?.find(s => s.name === i.name)?.accesses; return { ...i, uses: s?.ops, since: s?.since, size: D.stats?.indexSizes?.[i.name] } });
 }
@@ -184,10 +184,10 @@ const indexesTab = () => indexesPart(D.ix || [], ns(), HIDDEN.has(S.db));
 function redrawRows() {
   if ($("#db-dbs")) put("db-dbs", dbRows());
   if ($("#db-colls")) put("db-colls", collRows());
-  if ($("#db-indexes")) put("db-indexes", where() === "databases" ? shownIndexes(B.one.indexes, "", B.one.system) : shownIndexes(D.ix || [], ns(), HIDDEN.has(S.db)));
+  if ($("#db-indexes")) put("db-indexes", where() === "databases" ? shownIndexes(DBP.one.indexes, "", DBP.one.system) : shownIndexes(D.ix || [], ns(), HIDDEN.has(S.db)));
 }
-document.addEventListener("input", e => { const which = /^db-find-(\w+)$/.exec(e.target.id)?.[1]; if (which) { B.find[which] = e.target.value; redrawRows() } });
-document.addEventListener("change", e => { if (e.target.matches("[data-dbsystem]")) { B.system = e.target.checked; redrawRows() } });
+document.addEventListener("input", e => { const which = /^db-find-(\w+)$/.exec(e.target.id)?.[1]; if (which) { DBP.find[which] = e.target.value; redrawRows() } });
+document.addEventListener("change", e => { if (e.target.matches("[data-dbsystem]")) { DBP.system = e.target.checked; redrawRows() } });
 
 document.addEventListener("keydown", e => { const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key]; if (!step || !e.target.matches?.("[data-act=dbtab]")) return; e.preventDefault(); const all = $$("[data-act=dbtab]"); all[(all.indexOf(e.target) + step + all.length) % all.length].click() });
 
@@ -298,7 +298,7 @@ function openNewIndex(arg = "") {
   const cut = arg.lastIndexOf("|"), text = cut < 0 ? arg : arg.slice(0, cut), at = cut < 0 ? where() === "collections" ? ns() : "" : arg.slice(cut + 1);
   let key = [["", 1]];
   if (text) key = [...parseDoc(text, "The list of fields")].map(([k, v]) => [k, v?.valueOf()]);
-  const colls = at ? [] : B.one.colls.filter(c => !["view"].includes(kindFor(c))).map(c => `${B.one.name}.${c.name}`);
+  const colls = at ? [] : DBP.one.colls.filter(c => !["view"].includes(kindFor(c))).map(c => `${DBP.one.name}.${c.name}`);
   dbAsk("New index", `${at ? `<p class="help">On <b>${esc(at)}</b></p><input type="hidden" name="at" value="${esc(at)}">` : `<label>Collection<select name="at" data-dbfields>${colls.map(c => `<option value="${esc(c)}">${esc(refs(c)[1])}</option>`).join("")}</select></label>`}
 <fieldset class="db-fieldset"><legend>Fields</legend><div id="db-rows">${key.map(([k, v]) => dbField(k, v)).join("")}</div><datalist id="db-fields"></datalist><div>${btn("fieldadd", "Add field", "small")}</div><p class="help">The order counts: put fields that are compared with one value first, then the one you sort by, then ranges.</p></fieldset>
 <label class="check"><input type="checkbox" name="unique"><span>Unique<span class="help">Refuses two documents with the same value.</span></span></label>
@@ -323,13 +323,13 @@ document.addEventListener("change", e => { if (e.target.matches("[data-dbfields]
 
 // ---- what the buttons do ----
 Object.assign(ACT, {
-  dbsort: a => { const [which, k] = a.split(" "), s = B.sort[which]; B.sort[which] = [k, s[0] === k ? -s[1] : ["name", "coll"].includes(k) ? 1 : -1]; redrawRows(); $(`[data-act=dbsort][data-arg="${a}"]`)?.focus() },
-  dbonly: a => { const [which, k] = a.split(" "); B.only[which] = k; $$(`[data-act=dbonly]`).forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === a)); redrawRows() },
-  dbclear: which => { B.find[which] = ""; redrawRows(); const i = $(`#db-find-${which}`); i.value = ""; i.focus() },
+  dbsort: a => { const [which, k] = a.split(" "), s = DBP.sort[which]; DBP.sort[which] = [k, s[0] === k ? -s[1] : ["name", "coll"].includes(k) ? 1 : -1]; redrawRows(); $(`[data-act=dbsort][data-arg="${a}"]`)?.focus() },
+  dbonly: a => { const [which, k] = a.split(" "); DBP.only[which] = k; $$(`[data-act=dbonly]`).forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === a)); redrawRows() },
+  dbclear: which => { DBP.find[which] = ""; redrawRows(); const i = $(`#db-find-${which}`); i.value = ""; i.focus() },
   dbtab: a => { toTab(a); draw(); $("[role=tab][aria-selected=true]")?.focus() },
-  dbsystem: () => { B.system = true; draw() },
+  dbsystem: () => { DBP.system = true; draw() },
   dbindexes: a => { location.hash = dbHref(a, "indexes") },
-  openindexes: a => { ACT.open(a); S.tab = "indexes" },
+  openindexes: a => { location.hash = hrefTo("collections", ...refs(a), "indexes") },
   newdb: () => openNewCollection("", true),
   newcoll: a => openNewCollection(a || S.db || ""),
   newindex: openNewIndex,
@@ -349,16 +349,16 @@ Object.assign(ACT, {
     $("[name=to]", dlg).select();
   },
   dropcoll: a => {
-    const [db, coll] = a ? refs(a) : [S.db, S.coll], here = where() === "databases" && B.one?.colls.find(c => c.name === coll), view = here ? here.type === "view" : kindOf() === "view", n = here ? here.stats?.count : D.stats?.count;
+    const [db, coll] = a ? refs(a) : [S.db, S.coll], here = where() === "databases" && DBP.one?.colls.find(c => c.name === coll), view = here ? here.type === "view" : kindOf() === "view", n = here ? here.stats?.count : D.stats?.count;
     dbSure(`Delete ${esc(`${db}.${coll}`)}?`, view ? "The documents that it shows stay where they are." : `${n == null ? "All its documents" : `${many(n, "document")}`} and all its indexes are deleted. This can't be undone.`, coll, "Delete", async () => { await cmd(db, { drop: coll }); D.stale = true; if (S.db === db && S.coll === coll) select(S.db, ""); delete D.colls[db]; await again(); say(`${coll} deleted.`) });
   },
   dropdb: a => {
-    const s = (B.one?.name === a && dbAt() ? B.one : B.all.find(d => d.name === a))?.stats;
+    const s = (DBP.one?.name === a && dbAt() ? DBP.one : DBP.all.find(d => d.name === a))?.stats;
     dbSure(`Delete the database ${esc(a)}?`, `${s ? `${collsText(plainColls(s), Number(s.views))} with ${many(s.objects, "document")}` : "All its collections"} and all indexes are deleted. This can't be undone.`, a, "Delete database", async () => { await cmd(a, { dropDatabase: 1 }); D.stale = true; delete D.colls[a]; D.open.delete(a); if (S.db === a) select("", ""); if (dbAt()) history.pushState(null, "", "#databases"); await again(); say(`Database ${a} deleted.`) });
   },
-  hideindex: async a => { const [at, name] = JSON.parse(a), [db, coll] = refs(at), i = (where() === "databases" ? B.one.indexes : D.ix).find(i => i.name === name && (!i.coll || i.coll === coll)); await cmd(db, { collMod: coll, index: { name, hidden: !i.hidden } }); await again(); say(i.hidden ? `Queries may use ${name} again.` : `Queries no longer use ${name}. It is still kept up to date.`) },
+  hideindex: async a => { const [at, name] = JSON.parse(a), [db, coll] = refs(at), i = (where() === "databases" ? DBP.one.indexes : D.ix).find(i => i.name === name && (!i.coll || i.coll === coll)); await cmd(db, { collMod: coll, index: { name, hidden: !i.hidden } }); await again(); say(i.hidden ? `Queries may use ${name} again.` : `Queries no longer use ${name}. It is still kept up to date.`) },
   dropindex: a => {
-    const [at, name] = JSON.parse(a), [db, coll] = refs(at), i = (where() === "databases" ? B.one.indexes : D.ix).find(i => i.name === name && (!i.coll || i.coll === coll));
+    const [at, name] = JSON.parse(a), [db, coll] = refs(at), i = (where() === "databases" ? DBP.one.indexes : D.ix).find(i => i.name === name && (!i.coll || i.coll === coll));
     ask("Delete this index?", `<pre>${esc(name)}</pre><p>${Number(i.uses) ? `It was used ${many(i.uses, "time")} since the server started. Queries that need it will get slower.` : i.unique ? "Without it, two documents may have the same value." : "Nothing has used it since the server started."}${i.hidden ? "" : " To try first how queries do without it, hide it."}</p>`, "Delete index", async () => { await cmd(db, { dropIndexes: coll, index: name }); await again(); say("Index deleted.") }, "danger");
   },
 });
