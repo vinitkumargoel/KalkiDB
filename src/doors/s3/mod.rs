@@ -19,6 +19,7 @@ mod no;
 mod objects;
 mod public;
 mod rename;
+mod select;
 mod sign;
 mod sums;
 mod tags;
@@ -156,6 +157,8 @@ fn work(c: &Call) -> Result<(Work, Level, Option<Asks>), No> {
         // (what these say is for whoever sets them: for whom the bucket is open, what goes when, and whose pages may use it)
         Get | Head if !of_key && matches!(c.about, "policy" | "policyStatus" | "publicAccessBlock" | "website" | "cors" | "lifecycle" | "tagging") => (buckets::settings, Level::Manage, None),
         Get | Head if !c.about.is_empty() => read(buckets::settings),
+        // (it comes with POST, as the question is its body, and only reads)
+        Post if of_key && c.about == "select" => read(select::select),
         _ if !c.about.is_empty() && of_key => write(buckets::settings, asked::SETTING),
         _ if !c.about.is_empty() => manage(buckets::settings, asked::SETTING),
         Get if of_key && has("uploadId") => read(uploads::parts),
