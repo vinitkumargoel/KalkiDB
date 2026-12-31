@@ -14,14 +14,14 @@ import Band from "../ui/Band.astro";
 import Closing from "../ui/Closing.astro";
 import { questions } from "../home/questions";
 import { address } from "../seo";
-import { tagline } from "../site";
+import { published, repository, tagline } from "../site";
 
 const title = "KalkiDB: AI-first database, MongoDB and S3 compatible";
 const description = "KalkiDB is an AI-first database in one server written in Rust: MongoDB-compatible documents, S3-compatible files, MCP for AI agents, HTTP for serverless.";
 const home = Astro.site && address("/", Astro.site);
 // only what the page shows; no download address while there is nothing to download
 const data = [
-  { "@type": "WebSite", name: "KalkiDB", url: home, description: tagline },
+  { "@type": "WebSite", name: "KalkiDB", url: home, description: tagline, inLanguage: "en" },
   {
     "@type": "SoftwareApplication",
     name: "KalkiDB",
@@ -32,6 +32,7 @@ const data = [
     applicationSubCategory: "Database",
     operatingSystem: "Linux",
     license: "https://www.apache.org/licenses/LICENSE-2.0",
+    ...(published && { sameAs: repository }),
     offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
   },
   {

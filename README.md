@@ -5,15 +5,22 @@
   </picture>
 </h1>
 
-**A small, fast database that your MongoDB drivers already know how to talk to.**
+**The AI-first database that speaks MongoDB and S3.**
 
-KalkiDB is one program, written in Rust, that speaks the MongoDB 9.0 protocol. Point your application at it and keep your code.
+KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compatible documents, S3-compatible file storage, MCP for AI agents and an HTTP API for serverless apps in one server.
 
-- **Fast:** about 6 times MongoDB's speed for reads, inserts and updates under load. Without a fitting index, counts and searches over a whole
-  collection are 133 to 334 times as fast, and groups and totals 18 to 73 times ([measurements](docs/benchmarks.md#queries-about-a-whole-collection)).
-- **Light:** 12 MB of its own memory with a million documents loaded, where MongoDB uses 702 MB.
-- **Compatible:** MongoDB's drivers, `mongosh`, `mongodump` and `mongorestore` work with it, and
-  14,369 of 14,423 test cases give the same answer as a real MongoDB.
+| Way in | For | Start with |
+| --- | --- | --- |
+| **[MCP](docs/mcp.md)** | AI agents such as Claude Code, Codex and Gemini CLI. At first an agent only reads what you allow, and changes can wait for your approval | `--auth --mcp 29017` |
+| **[MongoDB's protocol](docs/compatibility.md)** | MongoDB's drivers, Mongoose, `mongosh`, `mongodump` and `mongorestore`. Usually only the address changes | always on, port 27017 |
+| **[S3's protocol](docs/files.md)** | aws cli, boto3, the AWS SDK for JavaScript and rclone, for files beside the documents | `--auth --s3 31017` |
+| **[HTTP](docs/http.md)** | Cloudflare Workers, Vercel, AWS Amplify and anything else that can send a web request | `--auth --http 30017` |
+
+- **Fast:** 330,600 reads a second where MongoDB does 49,400, and 279,700 inserts where it does 37,700, [side by side on one machine](#how-fast-how-small).
+- **Light:** 12 MB of its own memory with a million documents loaded, where MongoDB uses 598 MB.
+- **Compatible:** 14,369 of 14,423 test cases give the same answer as a real MongoDB 9.0.9.
+
+"AI-first" means that agents work with the database itself, under permissions that you set. It is not a vector database: it can compare vectors document by document, but has no vector index.
 
 > **Beta.** A single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)
@@ -115,19 +122,20 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
-  <img alt="Reads by id per second: KalkiDB 238,700, MongoDB 37,000, DocumentDB 13,600. Inserts per second: 202,100, 32,500 and 13,700. Own memory with 1 million documents: 12, 702 and 182 MB." src="docs/images/benchmark-light.svg">
+  <img alt="Reads by id per second: KalkiDB 330,600, MongoDB 49,400. Inserts per second: 279,700 and 37,700. Own memory with 1 million documents: 12 and 598 MB." src="docs/images/benchmark-light.svg">
 </picture>
 
-MongoDB 9.0.9 and the open source DocumentDB 1.3.0, each with 2 cores of the same machine, 1 million documents and 64 connections.
+KalkiDB and MongoDB 9.0.9, both measured on one machine on 29 December 2026: 2 cores for the server, 1 million documents and 64 connections. KalkiDB is the tuned build of commit [`9625c25`](https://github.com/vinitkumargoel/kalkidb/commit/9625c251a9f8814ce6251fd2513884fb8dc54c73) with `--threads 2`.
 
 - **You see the gain under load.** With a single connection, reads of one document and inserts are twice as fast as MongoDB's, and behind one
   Node.js process the difference is small, because MongoDB's driver is the bottleneck. With [our own client](packages/client/README.md) reads, inserts and updates
   are about 10 times as fast there as MongoDB's with its driver, and 2 to 4.5 times as fast as [MongoDB's with the same client](docs/benchmarks.md#with-mongodbs-driver-and-with-our-client).
+- **Counts and groups over a whole collection gain the most.** In the same test, groups were 31 times as fast as MongoDB's. KalkiDB answers them from [columns in memory](docs/columns.md),
+  so the first query or two for a field are slower.
 - **Own memory leaves out the file cache.** KalkiDB lets the operating system cache the data files. That counts as the
   program's memory in some tools, but the system takes it back when another program needs it.
 
-MongoDB and DocumentDB were measured on 26 December 2026. KalkiDB's figures are for the tuned build of commit [`9625c25`](https://github.com/vinitkumargoel/kalkidb/commit/9625c251a9f8814ce6251fd2513884fb8dc54c73), brought to the same machine by calculation from
-measurements on 29 December. [All results and how they were measured](docs/benchmarks.md)
+[All results, DocumentDB beside them, and how they were measured](docs/benchmarks.md)
 
 ### Or SQLite?
 
@@ -156,6 +164,8 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Replica sets** | elections, failover, rollback, read and write concerns | a set can't include MongoDB servers |
 | **[Security](docs/security.md)** | users, roles, passwords, certificates, TLS | no FIPS mode |
 | **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
+| **[AI agents](docs/mcp.md)** | MCP in the server itself: reading, hidden fields, changes with approval, and a record of each | a key only, so programs that need OAuth, such as ChatGPT on the web, can't connect; not in a sharded cluster |
+| **[HTTP](docs/http.md)** | MongoDB's queries as web requests, with a key for each program | not tried on Vercel or AWS Amplify themselves; no change streams, and not in a sharded cluster |
 | **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; no object lock, and not in a sharded cluster |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
@@ -167,6 +177,7 @@ Of the 561 features we test, 538 give MongoDB's answer in every case and 23 diff
 A single server passes all our tests that kill it, cut its power, fill its disk and attack it. What it doesn't have yet is months of real use, so keep [a backup with `--backupTo`](docs/backups.md) and check these:
 
 - **Sharding is the newest part.** Its known faults are fixed and it passes our tests, but use a single server or a replica set where you can.
+- **File storage over S3 is new**, from the end of December 2026. It is not all of S3: [what is there and what isn't](docs/files.md#what-is-there-and-what-isnt).
 - **Indexes must fit in memory.** After a crash, a start also reads and checks all data, so big collections then start more slowly. After a normal stop it takes milliseconds.
 - **Some big queries must fit in memory too.** Big sorts, `$group`, `$setWindowFields`, `$fill`, `$bucketAuto` and `$sample` go to disk. Every other stage may use 512 MB; past that the query fails, even with `allowDiskUse`.
 - **A power cut can lose the last 100 ms of writes**, as with MongoDB's defaults. Write with `j: true` for what must not be lost.
@@ -182,7 +193,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [The dashboard](docs/dashboard.md): signing in, opening it to other machines, what it costs
 - [The shell](docs/shell.md): a prompt for the commands of `mongosh`, and scripts in JavaScript
 - [From the command line](docs/cli.md): every operation as one command with JSON in and out, for AI agents and scripts
-- [AI agents over MCP](docs/mcp.md): Claude Code, Codex and Cursor, what they may see, and changes that wait for your approval
+- [AI agents over MCP](docs/mcp.md): Claude Code, Codex, Gemini CLI and others, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
 - [Storing files, as with S3](docs/files.md): images, documents and backups in the same server, with aws cli, boto3, JavaScript and browsers
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
