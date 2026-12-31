@@ -36,6 +36,7 @@ const COMMANDS = [
   ["key", "New API key", "For a program that uses the database over HTTP.", "create add token", "plus", () => atPage("api-keys", "newkey"), () => ME.auth],
   ["agent", "New agent", "A key for an AI agent, with what it may see and change.", "create add mcp ai claude", "plus", () => atPage("agents", "newagent"), () => ME.auth],
   ["theme", "Change between light and dark", "This browser remembers what you choose.", "theme mode appearance colour color", "moon", () => ACT.theme()],
+  ["import", "Import documents", "A JSON or CSV file, into the collection you are looking at.", "upload file load csv json", "upload", () => atPage("collections", "ximport"), () => !!S.coll],
   ["csv", "Download the metrics", "What the charts show, as a CSV file for a spreadsheet.", "export csv excel", "metrics", () => atPage("metrics", "savemetrics")],
   ["out", "Sign out", "Ends your sign-in in this browser.", "logout leave exit", "out", () => ACT.signout(), () => ME.auth],
 ];
