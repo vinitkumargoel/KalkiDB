@@ -137,7 +137,7 @@ All of these work, except the ones listed above as partly there.
 </details>
 
 <details>
-<summary><b>Aggregation stages</b> (47)</summary>
+<summary><b>Aggregation stages</b> (51)</summary>
 
 `$addFields`, `$set`, `$unset`, `$bucket`, `$bucketAuto`, `$count`, `$facet`, `$densify`, `$fill`, `$documents`, `$geoNear`, `$graphLookup`, `$group`, `$indexStats`, `$collStats`, `$planCacheStats`, `$limit`, `$skip`, `$match`, `$sort`, `$sortByCount`, `$lookup`, `$out`, `$merge`, `$project`, `$redact`, `$replaceRoot`, `$replaceWith`, `$sample`, `$setWindowFields`, `$unionWith`, `$unwind`, `$currentOp`, `$listLocalSessions`, `$listSessions`, `$listClusterCatalog`, `$querySettings`, `$queryStats`, `$changeStream`, `$changeStreamSplitLargeEvent`, `$rankFusion`, `$score`, `$scoreFusion`, `$search`, `$searchMeta`, `$vectorSearch` and `$listSearchIndexes` ([in part](search.md))
 
