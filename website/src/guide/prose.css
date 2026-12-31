@@ -26,20 +26,37 @@
 .prose li + li { margin-top: 0.5rem; }
 .prose li::marker { color: var(--muted); }
 .prose li > * + * { margin-top: 0.75rem; }
-.prose li > figure { margin-bottom: 1.25rem; }
 .prose :not(pre) > code { padding: 0.1em 0.35em; border-radius: 4px; background: var(--panel); font-size: 0.86em; overflow-wrap: anywhere; }
 .prose code.short { white-space: nowrap; }
 .prose a code { background: none; padding: 0; }
 
-.prose .code { border: 1px solid var(--edge); border-radius: var(--round); background: var(--card); overflow: hidden; }
-.prose figcaption { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-left: 1rem; border-bottom: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 0.8125rem; font-weight: 500; }
-.prose .copy { min-height: 2.25rem; min-width: 5.5rem; padding: 0 1rem; border: 0; border-left: 1px solid var(--line); background: none; color: var(--ink); font: inherit; cursor: pointer; }
-.prose .copy:hover { background: color-mix(in srgb, var(--ink) 7%, transparent); }
-.prose .copy:focus-visible { outline-offset: -3px; }
-.prose pre { padding: 0.875rem 1rem; background: none !important; font-size: 0.84375rem; line-height: 1.65; overflow-x: auto; tab-size: 4; }
-.prose pre:focus-visible { outline-offset: -2px; }
-.prose pre code { font-size: inherit; }
-@media (pointer: coarse) { .prose .copy { min-height: 2.75rem; } }
+/* Code has the frame of ui/code.css. A name of a file stands brighter than that of a language. */
+.prose figcaption span { min-width: 0; margin-right: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prose figcaption .file { color: #e6e9ee; }
+.prose .code-frame figcaption { gap: 0; }
+.prose > * + .code-frame { margin-top: 1.125rem; }
+.prose > .heading + .code-frame { margin-top: 0.875rem; }
+.prose li > .code-frame { margin-block: 0.75rem 1.25rem; }
+.prose .wraps { flex: none; min-height: 2.75rem; padding: 0 0.5rem; border: 0; background: none; color: #a7b0bd; font: 500 0.8125rem var(--sans); cursor: pointer; }
+.prose .wraps[hidden] { display: none; }
+.prose .wraps:hover, .prose .wraps[aria-pressed="true"] { color: #e6e9ee; text-decoration: underline; text-underline-offset: 0.2em; }
+
+/* 80 letters in a line beside both columns */
+.prose .code-frame pre { font-size: 0.8125rem; }
+
+/* Several ways to do the same, as in ui/Tabs.astro: their names at the left, and the buttons of the chosen one in the same row */
+.prose .tabs { color-scheme: dark; display: grid; grid-template-columns: minmax(0, 1fr) auto; border-radius: var(--round); background: #14181d; color: #e6e9ee; box-shadow: inset 0 0 0 1px #2b323b; overflow: hidden; }
+.prose .tabs .names { display: flex; overflow-x: auto; padding-inline: 0.125rem; border-bottom: 1px solid #2b323b; scrollbar-width: none; }
+.prose .names button { flex: none; min-width: 2.75rem; min-height: 3rem; padding: 0 1rem; border: 0; background: none; color: #a7b0bd; font: 500 0.9375rem var(--sans); white-space: nowrap; cursor: pointer; }
+.prose .names button:hover { color: #f1f3f6; }
+.prose .names button:focus-visible { outline: 2px solid #ff5166; outline-offset: -3px; }
+.prose .names button[aria-selected="true"], .prose .names:not([role]) button:first-child { color: #f1f3f6; box-shadow: inset 0 -2px #ff5166; }
+.prose .tabs .code-frame { display: contents; }
+.prose .tabs:has([data-on]) .code-frame:not([data-on]), .prose .tabs:not(:has([data-on])) .code-frame ~ .code-frame { display: none; }
+.prose .tabs figcaption { padding-left: 0.5rem; }
+.prose .tabs .kind { display: none; }
+.prose .tabs pre { grid-column: 1 / -1; min-width: 0; }
+@media (max-width: 40rem) { .prose .tabs .file, .prose .tabs .wraps { display: none; } }
 
 .prose .table { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--round); background: var(--card); }
 .prose table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; line-height: 1.5; font-variant-numeric: tabular-nums; }
@@ -55,6 +72,7 @@
 @media (max-width: 40rem) {
   .prose th, .prose td { padding-inline: 0.75rem; }
   .prose td:first-child { min-width: 7.5rem; max-width: 10rem; }
+  .prose td:first-child code.short { white-space: normal; }
   .prose td:not(:first-child) { min-width: 11rem; }
   /* the names of the rows stay while the rest is pushed sideways */
   .prose th:first-child, .prose td:first-child { position: sticky; left: 0; box-shadow: 1px 0 var(--line); }
