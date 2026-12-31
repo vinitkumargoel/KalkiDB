@@ -157,6 +157,9 @@ fn put_may(o: &mut Vec<u8>, may: &May, bucket: &str, begin: &str) {
 /// The buckets in which there is something for this person.
 fn buckets(files: &mut Files, may: &May, o: &mut Vec<u8>) -> Res<()> {
     let all: Vec<_> = files.buckets()?.into_iter().filter(|b| may.reaches(&b.0, "") || may.lists(Act::ListBucket, &b.0, "")).collect();
+    if all.is_empty() && may.has_nothing() {
+        return err(UNAUTHORIZED, "Your user may not do this with files.");
+    }
     let one = |(name, at): &(String, i64)| {
         V::own(
             DOC,
@@ -165,6 +168,7 @@ fn buckets(files: &mut Files, may: &May, o: &mut Vec<u8>) -> Res<()> {
                 o.date("at", *at);
                 put_may(o, may, name, "");
                 o.bool("opens", may.opens(name));
+                o.bool("drops", may.does(Act::DeleteBucket, name, ""));
             }),
         )
     };

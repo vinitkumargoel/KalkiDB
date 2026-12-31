@@ -2032,7 +2032,118 @@ const tests = {
     await p.toast("Key deleted");
     await ended(p);
   },
-
+  async "finer rights for files: folders, policies, groups, people and the policy of a bucket"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files"), pwd = "a long password";
+    await p.evaluate(async () => { for (const b of ["product-photos", "invoices"]) await askFiles("make", { bucket: b }); F.bucket = "product-photos"; for (const k of ["uploads/a.txt", "uploads/deep/b.txt", "private/c.txt", "top.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: k }) });
+    await p.run(`{ createUser: "ann", pwd: "${pwd}", roles: [] }`);
+    // a key for one folder, with two of three things
+    await bucketsTab(p, "Keys");
+    await p.click("[data-act=news3key]");
+    await p.fill("dialog [name=label]", "Photo upload app");
+    await p.selectOption("dialog [name=place]", "product-photos");
+    await p.selectOption("dialog [name=where]", "folder");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('Name the folder')");
+    await p.fill("dialog [name=folder]", "uploads");
+    await p.selectOption("dialog [name=level]", "own");
+    await p.shot("grants-key");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const id = (await p.locator("dialog .copy code").first().textContent()).trim();
+    await p.click("text=I have the secret");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('product-photos/uploads/')");
+    const kept = async () => JSON.parse(await p.evaluate(async () => JSON.stringify((await askS3Keys("list")).keys.map(k => ({ access: k.access, policies: k.policies, groups: k.groups })))));
+    same(await kept(), [{ access: [{ bucket: "product-photos", folder: "uploads/", can: ["read", "upload"] }] }]);
+    // a policy: what is no JSON, or says something unknown, is not saved
+    await bucketsTab(p, "Access");
+    await p.waitForSelector("text=No policies yet");
+    await p.click("[data-act=grnewpol]");
+    await p.fill("dialog [name=name]", "never-delete");
+    await p.click("dialog button:text('Never delete')");
+    const text = await p.inputValue("dialog textarea");
+    same(JSON.parse(text).Statement[0].Effect, "Deny");
+    await p.fill("dialog textarea", text.slice(1)); await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('This is no JSON')");
+    await p.fill("dialog textarea", text.replace("s3:DeleteObject\"", "s3:Fly\"")); await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('no action s3:Fly')");
+    await p.fill("dialog textarea", text); await p.shot("grants-policy-new"); await p.click("dialog button.main");
+    await p.toast("Policy created");
+    // a group with it, and the group for the key
+    await p.click("[data-act=grnewgroup]");
+    await p.fill("dialog [name=name]", "photo-team"); await p.fill("dialog [name=about]", "Those who make the pictures <img src=x>");
+    await p.selectOption("dialog [name=place]", "product-photos"); await p.selectOption("dialog [name=level]", "write");
+    await p.check("dialog [name=policy][value=never-delete]");
+    await p.click("dialog button.main");
+    await p.toast("Group created");
+    await bucketsTab(p, "Keys");
+    await p.click("tr[data-act=s3key]"); await p.click("#side >> text=Change");
+    same([await p.inputValue("dialog [name=place]"), await p.inputValue("dialog [name=folder]"), await p.inputValue("dialog [name=level]"), await p.isChecked("dialog [name=can-upload]"), await p.isChecked("dialog [name=can-delete]")], ["product-photos", "uploads/", "own", true, false]);
+    await p.check("dialog [name=group][value=photo-team]"); await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await kept())[0].groups, ["photo-team"]);
+    // one for a person
+    await bucketsTab(p, "Access");
+    await p.click("[data-act=grgive]");
+    await p.selectOption("dialog [name=who]", { label: "ann" });
+    await p.selectOption("dialog [name=place]", "product-photos"); await p.selectOption("dialog [name=where]", "folder"); await p.fill("dialog [name=folder]", "uploads/"); await p.selectOption("dialog [name=level]", "read");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    await p.shot("grants");
+    // what the server would say
+    await p.click("[data-act=grcheck]");
+    await p.fill("dialog [name=bucket]", "product-photos");
+    const ask = async (who, action, file, says) => { await p.selectOption("dialog [name=who]", { label: who }); await p.selectOption("dialog [name=action]", action); await p.fill("dialog [name=file]", file); await p.evaluate(() => put("grsays", "")); await p.click("dialog button.main"); await p.waitForSelector(`#grsays:has-text('${says}')`) };
+    await ask("Photo upload app", "s3:PutObject", "top.txt", "Allowed"); await ask("Photo upload app", "s3:DeleteObject", "uploads/a.txt", "Refused"); await ask("ann", "s3:GetObject", "uploads/a.txt", "Allowed"); await ask("ann", "s3:ListBucket", "", "Refused");
+    await p.shot("grants-check");
+    await p.click("dialog [aria-label=Close]");
+    // what is in use stays
+    await p.click("tr[data-act=grpol]"); await p.shot("grants-policy"); await p.click("#side [data-act=grdelpol]");
+    await p.waitForSelector("dialog:has-text('still in use')"); await p.click("dialog button.main");
+    same(await p.locator("main img[src=x], #side img[src=x]").count(), 0);
+    // the policy of the bucket names the key
+    await settingsTab(p);
+    await p.evaluate(() => { openBucket("product-photos"); return toBucket("settings") });
+    await p.waitForSelector("text=This bucket has no policy");
+    await p.click("[data-act=grofbucket]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('KEY_ID')");
+    await p.fill("dialog textarea", (await p.inputValue("dialog textarea")).replace("KEY_ID", id)); await p.click("dialog button.main");
+    await p.toast("Saved");
+    await p.waitForSelector(`.gr-says:has-text('${id}')`);
+    await p.shot("grants-bucket");
+    await p.click("[data-act=grnobucket]"); await p.fill("dialog [name=name]", "product-photos"); await p.click("dialog button.danger");
+    await p.toast("Policy deleted");
+    // ann sees the way to her folder, and nothing else
+    const q = await open(server);
+    q.refused = true;
+    await q.evaluate(pwd => api("signin", { user: "ann", db: "admin", pwd }), pwd);
+    await q.reload(); await q.waitForSelector(".who");
+    await q.screen("files");
+    await q.waitForSelector("tr[data-act=folder]");
+    const names = () => q.locator("tr[data-key]").evaluateAll(all => all.map(r => r.dataset.key));
+    same([await names(), await q.locator("[data-act=upload]").count()], [["uploads/"], 0]);
+    await q.shot("grants-ann");
+    await q.click("tr[data-act=folder]"); await q.waitForSelector("tr[data-act=file]");
+    same(await names(), ["uploads/deep/", "uploads/a.txt"]);
+    same(await q.evaluate(async () => { const no = (...d) => askFiles(...d).then(() => "yes", e => e.message.split(".")[0]); return [await no("remove", { bucket: "product-photos", keys: ["uploads/a.txt"] }), (await fetch(fileUrl("private/c.txt"))).status, (await fetch(fileUrl("uploads/a.txt"))).status] }), ["Your user may not change files here: it needs s3:DeleteObject", 403, 200]);
+    await q.context().close();
+    // in both themes, down to a phone's width, nothing runs over the edge
+    for (const [width, theme] of [[1360, "dark"], [390, "light"], [360, "dark"]]) {
+      const r = await open(server, { width, theme });
+      await r.evaluate(pwd => api("signin", { user: "root", db: "admin", pwd }).catch(() => {}), pwd);
+      await r.context().addCookies(await p.context().cookies()); await r.reload(); await r.waitForSelector(".who, .shell");
+      await r.goto(server.base + "/#buckets/access"); await r.waitForSelector("text=never-delete");
+      const fits = async at => same([at, width, await r.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll("dialog[open] .ask-body")].every(e => e.scrollWidth <= e.clientWidth + 1))], [at, width, true]);
+      await fits("page"); await r.shot(`grants-${width}-${theme}`);
+      await r.evaluate(() => ACT.greditgroup(0)); await r.waitForSelector("dialog [name=place]"); await fits("group"); await r.waitForTimeout(400); await r.shot(`grants-group-${width}-${theme}`);
+      await r.click("dialog [aria-label=Close]"); await r.evaluate(() => ACT.greditpol(0)); await r.waitForSelector("dialog textarea"); await fits("policy"); await r.waitForTimeout(400); await r.shot(`grants-pol-${width}-${theme}`);
+      await r.context().close();
+    }
+    // and the change log says who did it
+    await p.screen("changes");
+    await p.waitForSelector("text=Changed access to files");
+    await ended(p);
+  },
   async "how file storage is doing, and why a request was refused"() {
     const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
     const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();

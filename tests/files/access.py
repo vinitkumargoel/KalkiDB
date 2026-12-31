@@ -265,7 +265,8 @@ def people(s, port):
         assert isinstance(r, str) and "may not" in r, r
 
     names = lambda who: [b["name"] for b in ask(who, "buckets")["buckets"]]
-    assert names("none") == names("ann") == [] and "desk" in names("reader")
+    no(ask("none", "buckets")), no(ask("ann", "buckets"))
+    assert "desk" in names("reader")
     access(s, "setUser", user="ann", access=[{"bucket": "desk", "folder": "ann/", "can": ["read", "upload"]}, {"bucket": "desk", "folder": "zed/", "level": "read"}])
     r = ask("ann", "buckets")
     assert [(b["name"], b["may"], b["opens"]) for b in r["buckets"]] == [("desk", ["read", "upload"], False)] and not r["writes"], r
@@ -336,7 +337,7 @@ def people(s, port):
     s.db.admin.command("dropUser", "ann")
     s.db.admin.command("createUser", "ann", pwd="pw", roles=[])
     page["ann"] = Page(port).enter("ann")
-    assert names("ann") == []
+    no(ask("ann", "buckets"))
 
 
 def older(old):

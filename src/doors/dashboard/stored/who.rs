@@ -50,6 +50,10 @@ impl May {
     fn any(&self, f: impl Fn(&Rights) -> bool) -> bool {
         self.all || self.of.iter().any(f)
     }
+    /// Neither a role nor anything else says something of files.
+    pub fn has_nothing(&self) -> bool {
+        !self.any(|r| r.broken || !r.places.is_empty() || !r.policies.is_empty())
+    }
     /// `key`: empty if it is not about a file.
     pub fn does(&self, act: Act, bucket: &str, key: &str) -> bool {
         self.any(|r| r.allows(act, bucket, key, &self.facts))
