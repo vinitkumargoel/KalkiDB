@@ -74,7 +74,7 @@ pub fn beyond_update(p: &El) -> Option<String> {
     found
 }
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    meta::knowing(meta::FRESH, || parse_rest(p, at))
+    meta::unsearched(|| meta::knowing(meta::FRESH, || parse_rest(p, at)))
 }
 /// The same for the end of a longer pipeline, whose documents carry what meta::known() says.
 pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {

@@ -60,6 +60,9 @@ pub fn parse(name: &str, e: &El) -> Res<Stage> {
             }
         }
     }
+    if matches!(kind, Kind::Search(_) | Kind::Vector(_)) {
+        meta::set_searched();
+    }
     Ok(Stage::of(Search { kind, ns: String::new(), top: 0 }))
 }
 /// Tells a `$search` how many of its results the stages behind it want, so that it keeps no more.

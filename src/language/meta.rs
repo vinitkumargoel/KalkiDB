@@ -1,5 +1,6 @@
 //! What stages know about a document that is not in it, which `$meta` gives: scores.
-pub use crate::language::context::{ask, asking, ending, joined, known, knowing, lacking, set_joined, set_known_meta as set_known};
+pub use crate::language::context::{ask, asking, ending, joined, known, knowing, lacking, set_joined, set_known_meta as set_known, set_searched, unsearched};
+use crate::language::context::searched;
 use crate::types::bson::*;
 use crate::types::collation;
 use crate::base::err::*;
@@ -67,8 +68,9 @@ fn told(name: &str) -> Option<(u8, &'static str)> {
         "textScore" => (TEXT, "text score"),
         "geoNearDistance" => (GEO, "$geoNear distance"),
         "geoNearPoint" => (GEO, "$geoNear point"),
-        "searchScore" => (SCORE, "$search score"),
-        "vectorSearchScore" => (SCORE, "$vectorSearch score"),
+        // without a search before, nothing has these, whatever else gives scores
+        "searchScore" => (if searched() { SCORE } else { 0 }, "$search score"),
+        "vectorSearchScore" => (if searched() { SCORE } else { 0 }, "$vectorSearch score"),
         // nothing here gives this one
         "searchRootDocumentId" => (0, "$search root document id"),
         _ => return None,
