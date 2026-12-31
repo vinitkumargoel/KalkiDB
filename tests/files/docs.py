@@ -249,6 +249,19 @@ def versions(text, s):
     refused(lambda: s.s3.delete_bucket(Bucket="photos"), "BucketNotEmpty")
 
 
+@check("bash", "put-object-lock-configuration", "aws")
+def locks(text, s):
+    # (its bucket could never be emptied, so it is on a server of its own)
+    with Server() as own:
+        assert "COMPLIANCE" in bash(text, own)
+        v = own.s3.head_object(Bucket="records", Key="2026.pdf")
+        assert v["ObjectLockLegalHoldStatus"] == "ON"
+        refused(lambda: own.s3.delete_object(Bucket="records", Key="2026.pdf", VersionId=v["VersionId"], BypassGovernanceRetention=True), "AccessDenied")
+        v = own.s3.put_object(Bucket="records", Key="x", Body=b"")["VersionId"]
+        refused(lambda: own.s3.delete_object(Bucket="records", Key="x", VersionId=v), "AccessDenied")
+        own.s3.delete_object(Bucket="records", Key="x", VersionId=v, BypassGovernanceRetention=True)
+
+
 @check("bash", "put-object-tagging", "aws")
 def tags(text, s):
     fresh(s, "x")

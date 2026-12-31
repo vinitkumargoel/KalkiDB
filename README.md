@@ -166,7 +166,7 @@ SQLite also runs on phones, Windows and Macs, and has two decades of use behind 
 | **Tools** | a [shell](docs/shell.md) of its own, `mongosh`, `mongodump`, `mongorestore`, `mongoexport`, `mongoimport`, GridFS | |
 | **[AI agents](docs/mcp.md)** | MCP in the server itself: reading, hidden fields, changes with approval, and a record of each | a key only, so programs that need OAuth, such as ChatGPT on the web, can't connect; not in a sharded cluster |
 | **[HTTP](docs/http.md)** | MongoDB's queries as web requests, with a key for each program | not tried on Vercel or AWS Amplify themselves; no change streams, and not in a sharded cluster |
-| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; no object lock, and not in a sharded cluster |
+| **Files** | images, documents and films [through S3's protocol](docs/files.md), beside the documents | new; not in a sharded cluster |
 | **Sharding** | shards, config servers, routers, chunk moves, resharding, zones | new, so try it on a copy first; a cluster can't include MongoDB servers |
 
 Of the 561 features we test, 538 give MongoDB's answer in every case and 23 differ in part. None is missing.

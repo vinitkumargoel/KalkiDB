@@ -38,7 +38,7 @@ const bsNone = (look, text, right = "") => `<div class="bs-none">${sign(look)}<s
 const bsBtn = (...a) => BS.writes ? btn(...a) : "";
 /** The same for what opens the bucket to everyone, which takes more than the right to change files. */
 const bsOpenBtn = (...a) => BS.opens ? btn(...a) : "";
-const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
+const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => lkBucket(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
 function bucketTab() {
   if (BS.wrong) return `<div class="settings">${alert(esc(BS.wrong))}</div>`;
   const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) ? ["bad", "A webhook is failing"] : BS.tells?.some(t => t.goal?.on && t.goal.failing) && ["bad", "An event target is failing"] };
@@ -108,8 +108,8 @@ const bsOrigins = s => words(s).map(o => {
 function bsVersions() {
   if (!bsKnows("versions")) return "";
   const v = bsIs("versions");
-  const on = v === "on", help = on ? "A file that is replaced or deleted stays as an older version, and can be brought back. Older versions take space until they are deleted, by hand or by a rule." : v ? "Versions that are there stay. What is replaced or deleted from now on is lost." : "When a file is replaced or deleted, what it was is lost.";
-  return bsPart("Versioning", help, `<span class="bs-is">${on ? "On" : v ? "Suspended" : "Off"}</span>${BS.writes ? bkSwitch("bsversions", on ? "paused" : "on", on, "Versioning") : ""}`, "");
+  const on = v === "on", help = lkHas() ? "A file that is replaced or deleted stays as an older version. As files here can be locked, this can't be suspended." : on ? "A file that is replaced or deleted stays as an older version, and can be brought back. Older versions take space until they are deleted, by hand or by a rule." : v ? "Versions that are there stay. What is replaced or deleted from now on is lost." : "When a file is replaced or deleted, what it was is lost.";
+  return bsPart("Versioning", help, `<span class="bs-is">${on ? "On" : v ? "Suspended" : "Off"}</span>${BS.writes && !lkHas() ? bkSwitch("bsversions", on ? "paused" : "on", on, "Versioning") : ""}`, "");
 }
 
 const BS_RULE = ["id", "on", "prefix", "tags", "over", "under", "days", "date", "oldDays", "oldKept", "partsDays", "markers"];

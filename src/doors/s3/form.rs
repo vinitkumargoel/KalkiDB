@@ -118,7 +118,7 @@ fn headers(fields: &Fields) -> Result<Vec<(String, String)>, No> {
             "acl" | "x-amz-acl" if matches!(&value[..], "" | "private" | "bucket-owner-full-control" | "bucket-owner-read") => continue,
             "acl" | "x-amz-acl" => return Err(not_here("access for others than the keys")),
             "tagging" => ("x-amz-tagging", tags(value)?),
-            "x-amz-storage-class" => (&name[..], value.clone()),
+            "x-amz-storage-class" | "x-amz-object-lock-mode" | "x-amz-object-lock-retain-until-date" | "x-amz-object-lock-legal-hold" => (&name[..], value.clone()),
             "x-amz-server-side-encryption" if value == "AES256" => (&name[..], value.clone()),
             n if n.starts_with("x-amz-meta-") || n.starts_with("x-amz-checksum-") => (n, value.clone()),
             n if n.starts_with("x-amz-") => return Err(not_here(&format!("the field {n} of a form"))),
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(of("x-amz-meta-a", "ü").unwrap(), is("x-amz-meta-a", "ü"));
         assert_eq!(of("tagging", "<Tagging><TagSet><Tag><Key>a b</Key><Value>&amp;</Value></Tag><Tag><Key>c</Key><Value></Value></Tag></TagSet></Tagging>").unwrap(), is("x-amz-tagging", "a%20b=%26&c="));
         // what would change the way in which the request is read
-        for name in ["x-amz-copy-source", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-content-sha256", "x-amz-server-side-encryption-customer-key", "x-amz-object-lock-mode"] {
+        for name in ["x-amz-copy-source", "x-amz-decoded-content-length", "x-amz-trailer", "x-amz-content-sha256", "x-amz-server-side-encryption-customer-key", "x-amz-bypass-governance-retention"] {
             assert_eq!(of(name, "1").unwrap_err().code, "NotImplemented", "{name}");
         }
         assert_eq!(of("acl", "public-read").unwrap_err().code, "NotImplemented");

@@ -39,6 +39,7 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |
 | `rules.py` | old files, versions and unfinished uploads go by the rules of their buckets, and nothing else does: with files that are replaced, rules that change, a clock that jumps, a new primary. `--many 1000000` measures |
 | `tools.py` | aws cli, boto3, s3cmd, rclone and Amazon's kit for JavaScript with their default settings |
+| `locks.py` | locked files: every request, and every way that could end a locked version before its time, with rules, a lock and a delete at once, a kill, and a clock that is set |
 | `versions.py` | versions: every request, lists in pages, many writers of one file, and changes at random against a model, with kills and with a server that dies between any two writes |
 | `versions_members.py` | the same on three members whose primary dies again and again, and after restores to earlier moments |
 | `crash.py` | kills under all kinds of changes at once: confirmed files are whole, deleted ones gone, nothing is left over |

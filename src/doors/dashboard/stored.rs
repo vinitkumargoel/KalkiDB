@@ -19,7 +19,7 @@ use crate::base::report;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
 use crate::doors::files::public::Public;
-use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted};
+use crate::doors::files::{BUCKETS, Card, DB, Files, Keep, OBJECTS, Wanted, locks};
 use crate::doors::run;
 use crate::doors::s3;
 use crate::types::bson::*;
@@ -79,6 +79,8 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.doc("file", &shown(&c, true));
             o.bool("public", version.is_empty() && Public::of(&b).shows(&c.key));
             put_keep(o, &b);
+            o.bool("locks", locks::has(&b));
+            o.bool("opens", locks::has(&b) && may_write(srv, sess, body).is_ok() && super::bucket::may_open(srv, sess, body));
             Ok(())
         }
         "there" => {
@@ -96,7 +98,11 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             if !s3::is_name(bucket) {
                 return bad("A bucket's name has 3 to 63 small letters, digits, dots and dashes, and begins with a letter or a digit.");
             }
-            if !files.make_bucket(bucket)? {
+            let locks = opt_bool(body, "locks", false);
+            if locks && !super::bucket::may_open(srv, sess, body) {
+                return err(UNAUTHORIZED, "Your user may not make a bucket that locks files.");
+            }
+            if !files.make_bucket_with(bucket, locks)? {
                 return bad(format!("There is a bucket {bucket} already."));
             }
             tell(bucket, "made", by);
@@ -119,7 +125,10 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             o.i32("n", n);
             Ok(())
         }
-        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" => past::manage(&mut files, what, &keys(body, "keys")?, body, o),
+        "versions" | "deleted" | "undelete" | "bringBack" | "endVersion" | "lock" | "hold" => {
+            let opens = super::bucket::may_open(srv, sess, body);
+            past::manage(&mut files, what, &keys(body, "keys")?, opens, body, o)
+        }
         "describe" => change::describe(&mut files, body),
         "carry" => change::carry(&mut files, &keys(body, "keys")?, body, o),
         "zip" => {
@@ -188,6 +197,16 @@ fn shown(c: &Card, all: bool) -> Vec<u8> {
         o.str("type", &c.kind);
         o.date("at", c.at);
         o.str("view", View::of(c).map_or("", View::name));
+        if !c.lock.is_none() {
+            o.doc("lock", &doc(|o| {
+                if let Some((mode, until)) = c.lock.until {
+                    o.str("mode", mode.name());
+                    o.date("until", until);
+                }
+                o.bool("held", c.lock.held);
+                o.bool("on", c.lock.is_on());
+            }));
+        }
         if all {
             o.str("etag", &c.etag);
             pairs(o, "headers", &c.headers);

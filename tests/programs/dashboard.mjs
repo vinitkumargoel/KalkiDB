@@ -2568,6 +2568,60 @@ const tests = {
     redis.close();
   },
 
+  async "locked files: a bucket that locks, dates, holds, and versions that can't be deleted"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
+    const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) }, off = () => p.click("dialog >> text=Cancel");
+    const date = days => p.evaluate(days => lkDay(new Date(Date.now() + days * DAY)), days), lockOf = version => p.evaluate(version => askFiles("card", { bucket: F.bucket, key: "a.txt", ...version && { version } }).then(r => { const l = r.file.lock; return l ? [l.mode || "", l.until ? lkDay(l.until) : "", l.held] : null }), version);
+    const put = () => p.evaluate(async () => { const r = await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }); if (!r.ok) throw Error(await r.text()); await newFolder() });
+    // one that is made with it, and one that gets it later, with versioning
+    await p.click("[data-act=newbucket]"); await p.fill("dialog [name=bucket]", "records"); await p.check("dialog [name=locks]"); await p.shot("locks-new-bucket"); await yes("Bucket created");
+    await p.click("[role=tab]:text('Settings')"); await p.waitForSelector(".bs-page");
+    same([await setting(p, "versions"), await setting(p, "locks"), await p.locator("[data-act=bsversions]").count()], ["on", {}, 0]);
+    await p.evaluate(() => askFiles("make", { bucket: "later" }));
+    await settingsTab(p); await p.evaluate(async () => { await loadBuckets(); openBucket("later"); return toBucket("settings") });
+    await p.waitForSelector("text=Files in this bucket can't be locked"); await p.click("[data-act=lkon]");
+    await p.fill("dialog [name=span]", "0"); await wrong("whole number"); await p.fill("dialog [name=span]", "101"); await p.selectOption("dialog [name=unit]", "years"); await wrong("too long");
+    await p.fill("dialog [name=span]", "7"); await p.check("dialog [value=compliance]", { force: true }); await p.shot("locks-turn-on"); await yes("Object lock is on");
+    same([await setting(p, "versions"), await setting(p, "locks"), await p.locator("[data-act=bsversions]").count()], ["on", { mode: "compliance", years: 7 }, 0]);
+    await p.waitForSelector("text=Locked for 7 years, compliance mode"); await p.shot("locks-settings");
+    await p.click("[data-act=lkusual]"); same([await p.inputValue("dialog [name=span]"), await p.inputValue("dialog [name=unit]"), await p.isChecked("dialog [value=compliance]")], ["7", "years", true]);
+    await p.selectOption("dialog [name=unit]", "days"); await p.check("dialog [value=governance]", { force: true }); await yes("Saved");
+    same(await setting(p, "locks"), { days: 7, mode: "governance" });
+    // a version that its bucket has locked: shorter and longer, and held
+    await p.evaluate(() => toBucket("files")); await put();
+    await p.click("#fblist tr:has-text('a.txt')"); await p.waitForSelector("#side:has-text('Governance')");
+    same(await lockOf(), ["governance", await date(7), false]);
+    await p.waitForSelector("#olds:has-text('Locked until')"); await p.shot("locks-panel");
+    await p.click("#side [data-act=lkuntil]"); await p.fill("dialog [name=until]", await date(3)); await yes("Locked until"); same(await lockOf(), ["governance", await date(3), false]);
+    await p.click("#side [data-act=lkhold]"); await yes("on legal hold"); same(await lockOf(), ["governance", await date(3), true]);
+    await put(); await p.evaluate(() => openFile("a.txt"));
+    const old = await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => r.files[1].version)), oldRow = "#olds .f-did:not(.here)";
+    await p.click(`${oldRow} [data-act=endversion]`); await p.waitForSelector("dialog:has-text('On legal hold')"); await p.click("dialog button.main");
+    await p.click(`${oldRow} [data-act=oldfile]`); await p.waitForSelector("#side:has-text('An older version')");
+    await p.click("#side [data-act=lkhold]"); await yes("The hold is taken off"); same(await lockOf(old), ["governance", await date(3), false]);
+    await p.waitForSelector("#side:has-text('An older version')");
+    // the soft lock can be passed by, but only by saying so
+    await p.click("#side .doing [data-act=endversion]"); await wrong("This version is locked"); await p.shot("locks-delete"); await p.check("dialog [name=past]"); await yes("Version deleted", true);
+    // the firm one only grows
+    await p.evaluate(() => openFile("a.txt")); await p.click("#side [data-act=lkuntil]"); await p.fill("dialog [name=until]", await date(20)); await p.check("dialog [value=compliance]", { force: true }); await yes("Locked until");
+    await p.click("#side [data-act=lkuntil]"); same(await p.locator("dialog [name=mode]:visible").count(), 0); await p.shot("locks-firm"); await p.fill("dialog [name=until]", await date(5)); await wrong("Nobody can end that before"); await off();
+    same([await lockOf(), await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => askFiles("endVersion", { bucket: F.bucket, key: "a.txt", version: r.files[0].version, past: true })).then(() => "gone", e => /nobody can end that/.test(e.message)))], [["compliance", await date(20), false], true]);
+    // deleting the file only hides it, and so its version is still there
+    await p.evaluate(() => askFiles("remove", { bucket: F.bucket, keys: ["a.txt"] })); same(await p.evaluate(() => askFiles("versions", { bucket: F.bucket, key: "a.txt" }).then(r => r.files.map(v => v.gone))), [true, false]);
+    // whoever may only change files locks them, and ends no lock
+    await p.evaluate(() => fetch(fileUrl("b.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }).then(r => r.text()));
+    await p.run('{ createRole: "files", privileges: [{ resource: { db: "kalkidb_files", collection: "" }, actions: ["find", "insert", "update", "remove"] }], roles: [] }');
+    await p.run('{ createUser: "writes", pwd: "a long password", roles: ["files"] }');
+    const q = await openAs(server, "writes", "a long password"); q.refused = true;
+    same(await q.evaluate(async () => {
+      const bucket = "later", key = "b.txt", o = [], v = (await askFiles("versions", { bucket, key })).files[0].version, at = d => new Date(Date.now() + d * DAY), all = { bucket, key, version: v };
+      for (const [what, m] of [["lock", { until: at(30), mode: "governance" }], ["lock", { until: at(2), mode: "governance" }], ["lock", { until: at(2), mode: "governance", past: true }], ["hold", { held: true }], ["hold", { held: false }], ["endVersion", {}], ["endVersion", { past: true }], ["make", { bucket: "mine", locks: true }]]) o.push(await askFiles(what, { ...all, ...m }).then(() => "yes", () => "no"));
+      F.bucket = bucket; o.push(await askBucket("set", { setting: "locks", to: {}, stamp: (await askBucket("settings")).settings.locks.stamp }).then(() => "yes", () => "no")); return o;
+    }), ["yes", "no", "no", "no", "no", "no", "no", "no", "no"]);
+    // and on a phone
+    await p.setViewportSize({ width: 390, height: 860 }); await p.evaluate(() => toBucket("settings")); await p.waitForSelector("[data-act=lkusual]"); await p.locator("[data-act=lkusual]").scrollIntoViewIfNeeded(); await p.shot("locks-phone");
+    await ended(p);
+  },
   async "a bucket is made with its settings, found, and deleted"() {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
     await p.click("[data-act=newbucket]");
