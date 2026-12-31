@@ -442,7 +442,13 @@ impl Drives {
     /// The same while the server runs, after a drive has come back: takes in what is there now.
     fn go_through(self: &Arc<Self>) -> io::Result<Vec<Arc<Spread>>> {
         let mut new = vec![];
+        let missed = self.incomplete();
         let parts = self.parts();
+        if missed && !self.incomplete() {
+            // (what is on a drive that came just now is not among these, and must not be taken for lost)
+            self.look_again();
+            return Ok(new);
+        }
         let all: HashSet<u64> = parts.keys().copied().collect();
         for (vol, parts) in parts {
             if lock(&self.gone).contains(&vol) {
@@ -713,9 +719,13 @@ impl Spread {
             drop(d.ask_if(d.writes(), move |p| p.remove(&name(vol, part))));
             return;
         }
-        // Without an index nobody can say whether it has all. If it had, it has missed nothing since: whoever fails to write to it knows.
-        if sealed.is_none() && had.as_ref().is_some_and(|h| h.whole) {
-            return;
+        // Without an index nobody can say whether it has all. If it had, it has missed nothing since, as whoever fails to write to it knows. But its file
+        // may be of a time before the other machine was started anew.
+        if let Some(h) = had.as_ref().filter(|h| h.whole && sealed.is_none()) {
+            let file = h.file.clone();
+            if !matches!(d.ask_if(d.reads(), move |_| file.len()).get(), Err(e) if super::part::is_stale(&e)) {
+                return;
+            }
         }
         let Ok(Some((file, sum))) = d
             .ask_if(d.reads(), move |p| {
@@ -730,7 +740,11 @@ impl Spread {
         let whole = sealed.is_some() && sum == sealed;
         let mut i = self.change();
         if let Some(h) = i.parts.get_mut(part)
-            && h.as_ref().is_none_or(|h| !h.whole || h.drive.id == d.id)
+            // (unless it has been made anew meanwhile)
+            && match (&*h, &had) {
+                (Some(h), Some(had)) => Arc::ptr_eq(&h.file, &had.file),
+                (h, had) => h.is_none() && had.is_none(),
+            }
         {
             *h = Some(Held { drive: d.clone(), file, whole });
         }

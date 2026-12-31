@@ -334,7 +334,7 @@ pub fn get(c: &mut Call) -> Result<Answer, No> {
         // (without its content if it has been replaced meanwhile: then there is a new card)
         let Some(content) = content else { continue };
         // (so that damage right at the beginning still gets an answer that says so)
-        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|_| if card.far.is_some() { away() } else { hurt() })?) };
+        let content: Box<dyn Read + Send> = if c.r.method == Method::Head { content } else { Box::new(Begun::new(content, to - from).map_err(|e| if card.far.is_some() { away() } else if e.kind() == std::io::ErrorKind::NotConnected { e.into() } else { hurt() })?) };
         c.v.stream(to - from, content);
         c.v.stay(!c.r.closes);
         return Ok(plain(code, more));

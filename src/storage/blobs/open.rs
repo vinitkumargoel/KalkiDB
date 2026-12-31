@@ -6,6 +6,7 @@
 //! volume stays as it is until the cards have been looked at (`unsure`).
 use super::check::Checks;
 use super::footer::{Entry, List};
+use super::twins::Twin;
 use super::volume::{HEADER, Head, Volume, id_of, name};
 use super::walk::Found;
 use super::{Blob, Blobs, DIR, Id, Known, Spot, shared};
@@ -37,6 +38,8 @@ struct Gather {
     parts: HashMap<Id, Parts>,
     /// The volumes on several drives.
     spread: HashMap<u64, Arc<Spread>>,
+    /// Pieces on several drives that are there once more.
+    twins: Vec<Twin>,
 }
 impl Gather {
     /// Of a piece that is there twice the later one counts: it was written when the volume of the first was cleaned. But if the server was stopped in the middle of that, it may be
@@ -49,20 +52,29 @@ impl Gather {
             _ => true,
         }
     }
+    /// The same, and the other one is noted.
+    fn takes(&mut self, new: &Entry, old: Spot) -> bool {
+        let better = self.is_better(&new.spot, &old);
+        if self.spread.contains_key(&{ old.vol }) {
+            self.twins.push(Twin { id: new.id, n: new.n, spot: if better { old } else { new.spot } });
+        }
+        better
+    }
     /// Has a piece with this number been met already?
     fn has(&self, h: &Head) -> bool {
         if h.n == 0 && h.last { self.blobs.contains_key(&h.id) } else { self.parts.get(&h.id).is_some_and(|p| p.met.contains_key(&h.n)) }
     }
     fn add(&mut self, e: Entry) {
         if e.n == 0 && e.last {
-            if self.blobs.get(&e.id).is_some_and(|b| b.spots.first().is_some_and(|s| !self.is_better(&e.spot, s))) {
+            let old = self.blobs.get(&e.id).and_then(|b| b.spots.first().copied());
+            if old.is_some_and(|s| !self.takes(&e, s)) {
                 return;
             }
             self.blobs.insert(e.id, Blob { len: e.spot.len as u64, spots: vec![e.spot].into() });
             return;
         }
-        let old = self.parts.get(&e.id).and_then(|p| p.met.get(&e.n));
-        let better = old.is_none_or(|s| self.is_better(&e.spot, s));
+        let old = self.parts.get(&e.id).and_then(|p| p.met.get(&e.n).copied());
+        let better = old.is_none_or(|s| self.takes(&e, s));
         let b = self.parts.entry(e.id).or_default();
         if better {
             b.met.insert(e.n, e.spot);
@@ -72,7 +84,7 @@ impl Gather {
         }
     }
     /// The blobs of which all pieces are there, and the pieces of others.
-    fn whole(mut self) -> (HashMap<Id, Blob>, HashMap<Id, Parts>) {
+    fn whole(mut self) -> (HashMap<Id, Blob>, HashMap<Id, Parts>, Vec<Twin>) {
         let mut rest = HashMap::new();
         for (id, p) in self.parts {
             match p.blob() {
@@ -80,7 +92,7 @@ impl Gather {
                 None => _ = rest.insert(id, p),
             }
         }
-        (self.blobs, rest)
+        (self.blobs, rest, self.twins)
     }
 }
 /// The files of the volumes in this directory, oldest first. There need not be any.
@@ -224,7 +236,7 @@ impl Blobs {
         let found = all;
         // room for all at once: a table that grows is copied each time, and may end up with twice the room it needs
         let count = found.iter().filter_map(|f| f.2.as_ref()).map(|l| l.blobs as usize).sum();
-        let mut all = Gather { blobs: HashMap::with_capacity(count), parts: HashMap::new(), spread: HashMap::new() };
+        let mut all = Gather { blobs: HashMap::with_capacity(count), parts: HashMap::new(), spread: HashMap::new(), twins: vec![] };
         all.spread = found.iter().filter_map(|f| Some((f.0.id, f.0.file.spread()?.clone()))).collect();
         let (mut known, mut hurt) = (Known::default(), vec![]);
         // in the order in which they were written: where a piece is there twice, the newer place counts
@@ -233,7 +245,9 @@ impl Blobs {
             take_in(&mut v, len, list, i == newest, &mut all, &mut hurt)?;
             known.volumes.insert(v.id, Arc::new(v));
         }
-        (known.blobs, known.rest) = all.whole();
+        let twins;
+        (known.blobs, known.rest, twins) = all.whole();
+        known.have_twins(twins);
         known.rest_is_unsure();
         known.needs.highest = drives.as_ref().map_or(0, |d| d.highest());
         known.bytes = known.blobs.values().map(|b| b.len).sum();
@@ -246,12 +260,17 @@ impl Blobs {
             let Some(mut v) = Volume::open_file(&self.dir.join(name(s.id())), Body::Many(s))? else { continue };
             let len = v.file.len()?;
             let list = v.find_list(len);
-            let (mut met, mut hurt) = (Gather { blobs: HashMap::new(), parts: HashMap::new(), spread: HashMap::new() }, vec![]);
+            let (mut met, mut hurt) = (Gather { blobs: HashMap::new(), parts: HashMap::new(), spread: HashMap::new(), twins: vec![] }, vec![]);
             take_in(&mut v, len, list, false, &mut met, &mut hurt)?;
             let v = Arc::new(v);
             let there: Vec<Id> = self.known(|k| {
                 k.needed(); // counted before there is more
                 k.volumes.insert(v.id, v.clone());
+                // (what is there already stays where it is)
+                let one = |(id, b): (&Id, &Blob)| Twin { id: *id, n: 0, spot: b.spots[0] };
+                let mut twins: Vec<Twin> = met.blobs.iter().map(one).collect();
+                twins.extend(met.parts.iter().flat_map(|(id, p)| p.met.iter().map(|(n, s)| Twin { id: *id, n: *n, spot: *s })));
+                k.have_twins(twins);
                 let mut whole: Vec<(Id, Blob)> = met.blobs.into_iter().collect();
                 for (id, p) in met.parts {
                     let all = k.rest.entry(id).or_default();

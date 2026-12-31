@@ -165,6 +165,10 @@ type Shards = BTreeMap<usize, Vec<u8>>;
 pub(super) fn few(d: usize, have: usize) -> io::Error {
     io::Error::new(ErrorKind::NotConnected, format!("too many drives with stored files are missing: {have} can be used, and it takes {d}"))
 }
+/// Does this say that a file has to be opened anew, as the machine with it has been started again?
+pub(super) fn is_stale(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::StaleNetworkFileHandle
+}
 impl Spread {
     pub(super) fn of(all: Arc<Drives>, id: u64, code: Code, inner: Inner) -> Arc<Spread> {
         let s = Arc::new(Spread { id, code, all, inner: RwLock::new(inner), work: Mutex::new(()), doomed: AtomicBool::new(false) });
@@ -295,6 +299,14 @@ impl Spread {
             }));
         }
     }
+    /// This part could not be read, or what it gives is wrong.
+    pub(super) fn misread(&self, part: usize, h: &Held, e: &io::Error) {
+        h.drive.misread(e);
+        self.lacks(part, &h.file);
+        if is_stale(e) {
+            self.all.look_again();
+        }
+    }
     /// This part lacks something from now on.
     pub(super) fn lacks(&self, part: usize, of: &Arc<dyn Shard>) {
         let mut i = self.change();
@@ -373,6 +385,9 @@ impl Spread {
                 Err(e) => {
                     h.drive.failed(&e);
                     self.lacks(n, &h.file);
+                    if is_stale(&e) {
+                        self.all.look_again();
+                    }
                 }
             }
         }
@@ -570,7 +585,9 @@ impl Spread {
                     let file = h.file.clone();
                     asked.push((p, h, h.drive.ask(move |_| file.read(phys, n))));
                 }
-                _ => away += self.all.incomplete() as usize,
+                // (asked about this one alone: it may be back in a moment, and then none would seem to be missing)
+                Some(h) => away += !self.all.leaves(h.drive.id) as usize,
+                None => away += self.all.incomplete() as usize,
             }
         }
         // the same attempt has to be in d of them
@@ -591,15 +608,13 @@ impl Spread {
                     Ok(b) => match self.intact(p, f, &b, 0) {
                         Some((head, s)) => met.entry(head.try_).or_default().push((p, s.to_vec())),
                         None if h.whole => {
-                            h.drive.misread(&io::Error::new(ErrorKind::InvalidData, "what it gives is not what was written"));
-                            self.lacks(p, &h.file);
+                            self.misread(p, h, &io::Error::new(ErrorKind::InvalidData, "what it gives is not what was written"));
                         }
                         None => {}
                     },
                     Err(e) => {
                         unread += 1;
-                        h.drive.misread(&e);
-                        self.lacks(p, &h.file);
+                        self.misread(p, h, &e);
                     }
                 }
             }
