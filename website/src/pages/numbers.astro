@@ -1,10 +1,14 @@
 ---
 import Page from "../layouts/Page.astro";
-// The numbers section replaces what is inside Page.
+import "../numbers/numbers.css";
+import html from "../numbers/numbers.html?raw"; // made by numbers/build.mjs from ../docs
 ---
 
 <Page title="Numbers: KalkiDB" description="How fast and how small KalkiDB is, beside MongoDB, DocumentDB and SQLite.">
   <div class="wrap" style="padding-block: var(--section)">
-    <h1>Numbers</h1>
+    <Fragment set:html={html} />
   </div>
 </Page>
+<script>
+  import "../numbers/numbers.js";
+</script>
