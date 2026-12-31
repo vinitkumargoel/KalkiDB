@@ -339,7 +339,8 @@ mod tests {
             assert_eq!(of(bad).unwrap_err().code, "NotImplemented", "{bad}");
         }
         assert_eq!(copy("<LambdaInvoke/>").unwrap_err().code, "NotImplemented");
-        let m = "<Spec><Format>S3BatchOperations_CSV_20180820</Format><Fields><member>Bucket</member><member>Key</member></Fields></Spec><Location><ObjectArn>arn:aws:s3:::b/l.csv</ObjectArn><ETag>\"x\"</ETag></Location>";
+        let m =
+            "<Spec><Format>S3BatchOperations_CSV_20180820</Format><Fields><member>Bucket</member><member>Key</member></Fields></Spec><Location><ObjectArn>arn:aws:s3:::b/l.csv</ObjectArn><ETag>\"x\"</ETag></Location>";
         assert_eq!(manifest(m).unwrap(), Manifest { bucket: "b".into(), key: "l.csv".into(), etag: "x".into() });
         assert!(manifest(&m.replace("CSV", "XML")).is_err() && manifest(&m.replace(">Key<", ">Size<")).is_err());
         let mut j = Job::new(Who::Anyone);

@@ -21,8 +21,8 @@ mod sender;
 mod settings;
 
 pub(super) use post::{check as check_address, may as may_reach};
-pub(super) use settings::{SERVER, allowed};
 pub use settings::{KEEPER, command};
+pub(super) use settings::{SERVER, allowed};
 
 use super::{Card, Files, TELLS};
 use crate::base::clock::now_ms;

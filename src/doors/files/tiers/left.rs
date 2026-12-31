@@ -140,11 +140,14 @@ pub(super) fn is_used(files: &mut Files, tier: &str) -> Res<bool> {
 }
 /// The name of an object that a file needs there.
 pub(super) fn one_of(files: &mut Files, tier: &str) -> Res<Option<String>> {
-    let d = files.find_one(MOVED, &doc(|o| {
-        o.str("t", tier);
-        o.bool("there", true);
-        missing(o, "gone");
-    }))?;
+    let d = files.find_one(
+        MOVED,
+        &doc(|o| {
+            o.str("t", tier);
+            o.bool("there", true);
+            missing(o, "gone");
+        }),
+    )?;
     Ok(d.and_then(|d| opt_str(&d, "_id").map(String::from)))
 }
 pub(super) fn counts(files: &mut Files) -> Res<HashMap<String, Counts>> {
@@ -153,7 +156,9 @@ pub(super) fn counts(files: &mut Files) -> Res<HashMap<String, Counts>> {
         let r = files.ask(|o| {
             o.str("aggregate", MOVED);
             let fits = doc(|o| {
-                if gone { o.doc("gone", &doc(|o| o.bool("$exists", true))) } else {
+                if gone {
+                    o.doc("gone", &doc(|o| o.bool("$exists", true)))
+                } else {
                     o.bool("there", true);
                     missing(o, "gone");
                 }
@@ -224,7 +229,11 @@ pub(super) fn hold(files: &mut Files) -> Res<()> {
         o.str("insert", MOVED);
         o.raw(ARRAY, b"documents", &V::array([V::own(DOC, doc(|o| o.str("_id", HELD)))]).b);
     })?;
-    say('W', "STORAGE", "this server was restored from a backup, and has files in cheaper storage. They are read from there, but nothing is moved or deleted there, as the server that the backup is of may still need it. If that one is gone, press \"Take over\" on the dashboard's page Buckets, or run manageFileTiers: \"takeOver\"");
+    say(
+        'W',
+        "STORAGE",
+        "this server was restored from a backup, and has files in cheaper storage. They are read from there, but nothing is moved or deleted there, as the server that the backup is of may still need it. If that one is gone, press \"Take over\" on the dashboard's page Buckets, or run manageFileTiers: \"takeOver\"",
+    );
     Ok(())
 }
 pub(super) fn take_over(files: &mut Files) -> Res<()> {
@@ -236,14 +245,17 @@ pub(super) fn sweep(files: &mut Files, all: bool, margin: Duration) -> Res<()> {
     loop {
         let some = files.ask(|o| {
             o.str("find", MOVED);
-            o.doc("filter", &doc(|o| {
-                o.doc("_id", &doc(|o| o.str("$gt", &last)));
-                o.doc("at", &doc(|o| o.date("$lt", before)));
-                missing(o, "gone");
-                if !all {
-                    missing(o, "there");
-                }
-            }));
+            o.doc(
+                "filter",
+                &doc(|o| {
+                    o.doc("_id", &doc(|o| o.str("$gt", &last)));
+                    o.doc("at", &doc(|o| o.date("$lt", before)));
+                    missing(o, "gone");
+                    if !all {
+                        missing(o, "there");
+                    }
+                }),
+            );
             o.doc("sort", &doc(|o| o.i32("_id", 1)));
             o.doc("projection", &doc(|o| o.i32("there", 1)));
             o.i32("limit", BATCH as i32);
@@ -268,10 +280,14 @@ pub(super) fn sweep(files: &mut Files, all: bool, margin: Duration) -> Res<()> {
 }
 /// Deletes some of what is not needed any more in this tier. `before`: what was gone by then can go. True: there may be more.
 pub(super) fn clear(files: &mut Files, tier: &Tier, before: i64) -> Res<bool> {
-    let some = find(files, &doc(|o| {
-        o.str("t", &tier.name);
-        o.doc("gone", &doc(|o| o.date("$lte", before)));
-    }), BATCH)?;
+    let some = find(
+        files,
+        &doc(|o| {
+            o.str("t", &tier.name);
+            o.doc("gone", &doc(|o| o.date("$lte", before)));
+        }),
+        BATCH,
+    )?;
     let names: Vec<&str> = some.iter().map(|d| name_of(d)).collect();
     if names.is_empty() {
         return Ok(false);

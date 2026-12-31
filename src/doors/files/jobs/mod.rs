@@ -18,8 +18,8 @@ use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::{Cx, Server};
 use crate::doors::files::events::SERVER;
-use crate::doors::s3::allow::{Act, Need, need};
 use crate::doors::run as door;
+use crate::doors::s3::allow::{Act, Need, need};
 use crate::types::bson::*;
 use std::sync::{Arc, Weak};
 
@@ -487,7 +487,8 @@ fn asked(who: Who, body: &[u8]) -> Res<Job> {
     let text = |k| opt_str(body, k).unwrap_or("").to_string();
     let number = |k: &str| get(body, k.as_bytes()).and_then(|n| n.as_i64());
     let Some(tags) = pairs(get(body, b"tags")) else { return bad("\"tags\" is a list of [name, value].") };
-    let mut job = Job { bucket: text("bucket"), prefix: text("prefix"), tags, over: number("over"), under: number("under"), days: number("days"), label: text("label"), priority: number("priority").unwrap_or(0), ..Job::new(who) };
+    let mut job =
+        Job { bucket: text("bucket"), prefix: text("prefix"), tags, over: number("over"), under: number("under"), days: number("days"), label: text("label"), priority: number("priority").unwrap_or(0), ..Job::new(who) };
     if job.bucket.is_empty() {
         return bad("\"bucket\" has to say which bucket.");
     }
@@ -527,7 +528,20 @@ mod tests {
     fn a_job_comes_back() {
         let to = Target { bucket: "other".into(), prefix: "b/".into(), over: true };
         let list = Manifest { bucket: "box".into(), key: "l".into(), etag: "e".into() };
-        let j = Job { to: Some(to), tags: vec![("a".into(), "".into())], over: Some(1), days: Some(2), list: Some(list), label: "l".into(), state: State::Failed, why: "w".into(), ended: 5, after: "a/x".into(), from: 7, ..job() };
+        let j = Job {
+            to: Some(to),
+            tags: vec![("a".into(), "".into())],
+            over: Some(1),
+            days: Some(2),
+            list: Some(list),
+            label: "l".into(),
+            state: State::Failed,
+            why: "w".into(),
+            ended: 5,
+            after: "a/x".into(),
+            from: 7,
+            ..job()
+        };
         for j in [j, job()] {
             assert_eq!(format!("{:?}", Job::read(&doc(|o| j.write(o, true))).unwrap()), format!("{j:?}"));
         }

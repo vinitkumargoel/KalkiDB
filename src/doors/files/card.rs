@@ -251,10 +251,13 @@ mod tests {
         assert_eq!(get(&moved.same(), b"far.o").and_then(|n| n.as_str().map(String::from)).as_deref(), Some("b/1"));
         assert_eq!((moved.clone().without(&moved).far, c.clone().without(&moved).pieces.len()), (None, 2));
         // (one that says so in a way that this server doesn't know is no card, and not an empty file)
-        assert_eq!(Card::read(&doc(|o| {
-            iter(&c.write()).for_each(|e| o.el(&e));
-            o.doc("far", &doc(|o| o.str("t", "COLD")));
-        })), None);
+        assert_eq!(
+            Card::read(&doc(|o| {
+                iter(&c.write()).for_each(|e| o.el(&e));
+                o.doc("far", &doc(|o| o.str("t", "COLD")));
+            })),
+            None
+        );
         assert_eq!(Card::read(EMPTY), None);
     }
 }

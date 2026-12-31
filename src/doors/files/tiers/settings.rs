@@ -111,7 +111,9 @@ impl Tier {
     }
     /// Takes what a command says, and leaves the rest as it is.
     fn set(&mut self, body: &[u8]) -> Res<()> {
-        for (k, to) in [("endpoint", &mut self.url), ("bucket", &mut self.bucket), ("prefix", &mut self.prefix), ("region", &mut self.region), ("id", &mut self.id), ("secret", &mut self.secret), ("class", &mut self.class)] {
+        for (k, to) in
+            [("endpoint", &mut self.url), ("bucket", &mut self.bucket), ("prefix", &mut self.prefix), ("region", &mut self.region), ("id", &mut self.id), ("secret", &mut self.secret), ("class", &mut self.class)]
+        {
             if let Some(v) = opt_str(body, k) {
                 *to = v.trim().into();
             }
