@@ -38,7 +38,13 @@ class Member(Server):
 
 
 def used(s):
-    return sum(os.path.getsize(f) for f in glob.glob(s.dir + ("/drive*/*.part" if DRIVES else "/files/*"))) // (2 if DRIVES else 1)   # (of four drives, two are to spare)
+    n = 0
+    for f in glob.glob(s.dir + ("/drive*/*.part" if DRIVES else "/files/*")):
+        try:
+            n += os.path.getsize(f)
+        except FileNotFoundError:
+            pass   # freed just now
+    return n // (2 if DRIVES else 1)   # (of four drives, two are to spare)
 
 
 def configure(member, version, hosts):
