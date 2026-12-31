@@ -21,7 +21,7 @@ const MOST: u64 = 8 << 20;
 /// Commands that change who may do what, what there is, or how the server runs. They are noted whoever sends them.
 const ALWAYS: &[&str] = &[
     "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
-    "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "collMod",
+    "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex", "collMod",
     "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
     "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
     "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",

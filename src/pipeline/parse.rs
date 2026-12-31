@@ -36,7 +36,7 @@ pub(super) const MAX_STAGES: usize = 1000;
 /// How many may wait for one another, pipelines within pipelines included.
 pub(super) const MAX_DEPTH: usize = 3000;
 /// Stages that make their own documents, and so come first.
-pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream", "$shardedDataDistribution"];
+pub(super) const FIRST: &[&str] = &["$collStats", "$indexStats", "$planCacheStats", "$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$listCatalog", "$changeStream", "$shardedDataDistribution", "$search", "$searchMeta", "$vectorSearch", "$listSearchIndexes"];
 /// Those of them that no collection is needed for.
 pub(super) const ALONE: &[&str] = &["$currentOp", "$documents", "$listLocalSessions", "$listSessions", "$querySettings", "$queryStats", "$listClusterCatalog", "$shardedDataDistribution"];
 /// The name MongoDB's messages use for a stage: some stand for others.
@@ -74,7 +74,7 @@ pub fn beyond_update(p: &El) -> Option<String> {
     found
 }
 pub fn parse(p: &El, at: &At) -> Res<Vec<Stage>> {
-    meta::knowing(meta::FRESH, || parse_rest(p, at))
+    meta::unsearched(|| meta::knowing(meta::FRESH, || parse_rest(p, at)))
 }
 /// The same for the end of a longer pipeline, whose documents carry what meta::known() says.
 pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
@@ -90,6 +90,7 @@ pub fn parse_rest(p: &El, at: &At) -> Res<Vec<Stage>> {
     }
     mark(p, &mut v)?;
     optimize(&mut v);
+    crate::pipeline::stages::search::bound(&mut v);
     told::place(&mut v, asked);
     Ok(v)
 }
@@ -336,6 +337,7 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$setWindowFields" => crate::pipeline::stages::window_parse::stage(e)?,
         "$sample" => sample(e)?,
         "$geoNear" => Stage::of(GeoNear::parse(e)?),
+        "$search" | "$searchMeta" | "$vectorSearch" | "$listSearchIndexes" => crate::pipeline::stages::search::parse(name, e)?,
         "$unionWith" => union(e, at)?,
         "$documents" => {
             let mut d = vec![];

@@ -199,6 +199,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work
 - [The log](docs/logs.md): errors, crashes and slow queries, and how to send those of a time frame to someone
 - [Compatibility](docs/compatibility.md): what works, feature by feature
+- [Search and vector search](docs/search.md): `$search` and `$vectorSearch`, as in Atlas
 - [Storing more on a small disk](docs/compression.md): what compression saves, and what to do with pictures
 - [Benchmarks](docs/benchmarks.md): every number, and how to repeat them
 - [In more situations](docs/scenarios.md): hard disks, many connections, transactions, reports, large data, crashes and more, beside MongoDB

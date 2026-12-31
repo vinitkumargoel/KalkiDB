@@ -304,7 +304,9 @@ fn check(name: &str, stages: &[El], text: bool) -> Res<()> {
     }
     let has = |n: &str| stages.iter().any(|s| s.key == n.as_bytes());
     let near = stages[0].key == b"$geoNear";
-    if !has(wants) && !(if rank { near } else { text }) {
+    // a search gives its results in order, each with a score
+    let search = matches!(stages[0].key, b"$search" | b"$vectorSearch");
+    if !has(wants) && !search && !(if rank { near } else { text }) {
         return err(code + 2, format!("Pipeline did not begin with a {made} stage and did not contain an explicit {wants} stage. {begin}"));
     }
     if rank && has("$score") {
@@ -312,7 +314,7 @@ fn check(name: &str, stages: &[El], text: bool) -> Res<()> {
     }
     // $geoNear is fine as long as it adds no fields
     let adds = |s: &El| ["distanceField", "includeLocs"].iter().any(|k| s.t == DOC && get(s.v, k.as_bytes()).is_some());
-    let plain = |i: usize, s: &El| matches!(s.key, b"$match" | b"$sort" | b"$limit" | b"$skip" | b"$sample" | b"$score") || near && i == 0 && !adds(s);
+    let plain = |i: usize, s: &El| matches!(s.key, b"$match" | b"$sort" | b"$limit" | b"$skip" | b"$sample" | b"$score") || search && i == 0 || near && i == 0 && !adds(s);
     match stages.iter().enumerate().find(|(i, s)| !plain(*i, s)) {
         Some((_, s)) => err(code + if rank { 4 } else { 3 }, format!("{name} input pipelines must not contain {} because it modifies or transforms the input documents. Only stages that retrieve, limit, or order documents are allowed.", String::from_utf8_lossy(s.key))),
         None => Ok(()),
