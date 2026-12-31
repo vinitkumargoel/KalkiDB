@@ -71,9 +71,9 @@ const newFolder = () => load(true, loadFolder);
 /** The page of one bucket has the first two, the page of all of them the others. */
 const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
-/** To another address, without an empty page in between. */
-const turnTo = to => { const here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
-const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : hrefTo("files", F.bucket)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "#buckets");
+/** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
+const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
+const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : hrefTo("files", F.bucket)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "buckets");
 function bucketPage() {
   const pick = `<label class="pick">Bucket<select data-change="bucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
   const tree = `<nav class="tree" aria-label="Buckets">${F.buckets.length > 8 ? sifter() : ""}<div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;

@@ -141,8 +141,6 @@ function storagePage() {
 }
 /** A line about files for the pages Overview and Server, and a warning if something is wrong. Nothing, if there are none. */
 const storedLine = () => O.d?.buckets.length ? `${storeCounts() ? `${many(storedFiles(), "file")} in ${many(O.d.buckets.length, "bucket")}, ${size(storedBytes())}` : `${many(O.d.buckets.length, "bucket")}, still counting the files`}${storeLeft() === null ? "" : storeLeft() ? `. Room for ${size(storeLeft())} more` : ". No room for more"}` : "";
-const storedShort = () => { const t = storedLine(); return t ? `<p class="help">Stored files: ${t}. ${btn("storage", "Show", "link")}</p>` : "" };
-const storedAlert = () => { const [first, ...more] = O.d?.buckets.length ? storeIlls() : []; return first ? alert(`<b>File storage needs a look.</b> ${first[0]}: ${first[2][0].toLowerCase() + first[2].slice(1)}.${more.length ? ` And ${many(more.length, "more thing")} to look at.` : ""} ${btn("storage", "Show", "link")}`, first[1]) : "" };
 const storedFact = () => { const ills = storeIlls(); return `${storedLine()}<br>${ills.length ? storeState() : state("ok", "All is well")} ${btn("storage", "Show", "link")}` };
 
 const STORAGE_ACTS = {
