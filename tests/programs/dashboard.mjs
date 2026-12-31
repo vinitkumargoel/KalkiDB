@@ -298,6 +298,35 @@ const tests = {
     await p.shot("backup-full");
     await ended(p);
   },
+  async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
+    const server = await serve("--auth"), p = await begin(server);
+    await p.run("{ insert: 'birds', documents: [{ _id: 1 }, { _id: 2 }] }", "shop");
+    await p.screen("server");
+    await p.click("[role=tab]:text('Backup')");
+    await p.click("button:text('Back up now')");
+    await p.toast("Backup made");
+    await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
+    await p.click("[data-act=restorecopy]");
+    await p.fill("dialog [name=suffix]", "_back");
+    await p.shot("restore");
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("#rst-state :text('2 documents')");
+    same(await p.evaluate(async () => (await list("shop_back", { find: "birds" })).length), 2);
+    await p.shot("restored");
+    await p.run('{ manageAlerts: "setRules", rules: { disk: { on: true, value: 80 } } }');
+    await p.run('{ manageAlerts: "get" }');
+    await p.screen("console");
+    const line = p.locator("main textarea").first();
+    await line.fill("db.getSiblingDB('shop').notes.insertOne({ _id: 7 })");
+    await line.press("Enter");
+    await until(p, async () => (await list("shop", { find: "notes" })).length === 1);
+    await p.screen("changes");
+    const rows = (await p.locator("#changes tbody tr").allTextContents()).join("\n");
+    for (const t of ["Restored a backup", "Changed the alerts", "KalkiDB console", "shop.notes"]) same([t, rows.includes(t)], [t, true]);
+    same(rows.split("Changed the alerts").length, 2);   // looking at them is no change
+    await p.shot("changes");
+    await ended(p);
+  },
   async "a backup needs the right to make one"() {
     const server = await serve("--auth"), boss = await begin(server), say = "a long password";
     await boss.run(`{ createUser: "reader", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);

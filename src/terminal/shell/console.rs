@@ -337,6 +337,7 @@ fn command(js: &mut Js, _: Val, a: &Args) -> R<Val> {
         std::thread::scope(|s| {
             let t = std::thread::Builder::new().stack_size(threads::STACK).spawn_scoped(s, || {
                 let mut sess = run::session(&at.srv, NAME, &at.peer, at.user.as_ref());
+                sess.person = true;
                 run::counted(&at.srv, |stats| run::command_while(&at.srv, &mut sess, stats, &body, &wanted))
             });
             t.ok()?.join().ok()?
