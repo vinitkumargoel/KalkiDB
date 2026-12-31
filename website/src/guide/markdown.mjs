@@ -39,6 +39,8 @@ const links = {
 };
 
 const LANGUAGES = { bash: "Terminal", js: "JavaScript", python: "Python", go: "Go", java: "Java", csharp: "C#", rust: "Rust", c: "C", json: "JSON", yaml: "YAML", html: "HTML", nginx: "nginx", markdown: "Markdown" };
+/** How many tables each page has had so far, so that no two of them have the same name. */
+const tables = new Map();
 /** Code says what it is and can be copied. What stands in the shell has the title "shell": tools/check_guide.py runs it. */
 const frames = {
   name: "guide-frames",
@@ -63,7 +65,16 @@ const frames = {
     {
       filter: ["table"],
       visit(node, ctx) {
-        ctx.wrapNode(node, element("div", { className: ["table"], tabIndex: 0, role: "region", ariaLabel: "Table" }, []));
+        const page = String(ctx.fileURL);
+        tables.set(page, (tables.get(page) ?? 0) + 1);
+        ctx.wrapNode(node, element("div", { className: ["table"], tabIndex: 0, role: "region", ariaLabel: `Table ${tables.get(page)}` }, []));
+      },
+    },
+    {
+      // the empty corner of a table is no heading, and a screen reader would announce it as one
+      filter: ["th"],
+      visit(node, ctx) {
+        if (!ctx.textContent(node).trim()) ctx.replaceNode(node, element("td", node.properties, node.children));
       },
     },
   ],

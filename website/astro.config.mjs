@@ -11,6 +11,6 @@ export default defineConfig({
   vite: { server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } } },
   markdown: {
     processor: satteri({ hastPlugins: plugins }),
-    shikiConfig: { transformers: [titles], themes: { light: "github-light", dark: "github-dark" }, defaultColor: "light-dark()" },
+    shikiConfig: { transformers: [titles], themes: { light: "github-light-default", dark: "github-dark-default" }, defaultColor: "light-dark()" },
   },
 });
