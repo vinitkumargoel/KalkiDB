@@ -217,7 +217,7 @@ db.adminCommand({ filesStatus: 1 })
 
 Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
 
-**Not there:** object lock, access lists, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
+**Not there:** object lock, access lists beyond `private`, bucket policies beyond "anyone may read", replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 
 A request to change something the server can't do is refused with the code `NotImplemented`, and nothing is changed. [Every S3 action by name, and the limits](s3-compatibility.md)
 

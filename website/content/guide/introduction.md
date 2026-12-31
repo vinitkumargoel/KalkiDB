@@ -11,7 +11,7 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 
 ## What you get in one server
 
-- **AI agents over MCP.** MCP (Model Context Protocol) is how AI agents use outside tools. Claude Code, Codex and Grok Build (formerly Cursor) connect to the database itself. At first an agent only reads; you hide fields, approve changes and see what was changed.
+- **AI agents over MCP.** MCP (Model Context Protocol) is how AI agents use outside tools. Claude Code, Codex and Gemini CLI connect to the database itself. At first an agent only reads; you hide fields, approve changes and see what was changed.
 - **MongoDB-compatible documents.** A document is a record that looks like a JSON object, and a collection is a group of them. KalkiDB speaks the protocol of MongoDB 9.0, so MongoDB's drivers (the libraries your code calls) and tools work with it.
 - **S3-compatible file storage.** Images, documents and backups, over the protocol of Amazon's S3.
 - **An HTTP API for serverless.** Cloudflare Workers, Vercel Functions, AWS Amplify and anything else that sends web requests can use the database.

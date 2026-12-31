@@ -1,10 +1,10 @@
 ---
 title: Connect an AI agent
 seo: "Connect Claude Code or Codex to a database | KalkiDB"
-description: "Set up KalkiDB as an MCP server for Claude Code, Codex, Gemini CLI or Grok Build: start it, make a key, and ask your first question."
+description: "Set up KalkiDB as an MCP server for Claude Code, Codex or Gemini CLI: start it, make a key, and ask your first question."
 ---
 
-KalkiDB is an MCP server itself, so an AI agent connects to the database with nothing in between. MCP (Model Context Protocol) is how agents such as Claude Code, Codex and Grok Build (formerly Cursor) use outside tools. A new agent can only read, and only the collections that you choose.
+KalkiDB is an MCP server itself, so an AI agent connects to the database with nothing in between. MCP (Model Context Protocol) is how agents such as Claude Code, Codex and Gemini CLI use outside tools. A new agent can only read, and only the collections that you choose.
 
 ## 1. Start the MCP server
 

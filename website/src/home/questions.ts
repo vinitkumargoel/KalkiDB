@@ -18,7 +18,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Can AI agents such as Claude Code and Codex use KalkiDB?",
-    answer: "Yes, Claude Code, Codex, Grok Build (formerly Cursor), Gemini CLI and other agents that can send a key work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.",
+    answer: "Yes, Claude Code, Codex and Gemini CLI work with it over MCP, which the database serves itself once you start it with --auth --mcp 29017. Other agents that can send a key in a header should too; Grok Build (formerly Cursor) has the setting, but we haven't tried it. At first an agent only reads what you allow; you can hide fields, make changes wait for your approval, and see each change with the documents before and after. ChatGPT on the web can't connect yet, because it needs OAuth. Connectors on claude.ai need it too, except in organizations with the beta for request headers.",
     page: "ai-agents",
     link: "AI agents over MCP",
   },
@@ -36,7 +36,7 @@ export const questions: { question: string; answer: string; page?: string; link?
   },
   {
     question: "Does it work with the AWS SDKs, aws cli and rclone?",
-    answer: "Yes, aws cli, boto3, the AWS SDKs and rclone work with it. Give them the server's address, a key you have made and the region us-east-1, and choose path-style addresses if asked. S3 is off until you start the server with --auth --s3 31017.",
+    answer: "Yes, we test it with aws cli, boto3 (the AWS SDK for Python), the AWS SDK for JavaScript, rclone and s3cmd. We haven't tried the SDKs for other languages. Give them the server's address, a key you have made and the region us-east-1, and choose path-style addresses if asked. S3 is off until you start the server with --auth --s3 31017.",
     page: "files",
     link: "Set up keys and clients",
   },

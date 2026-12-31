@@ -12,7 +12,7 @@ const count = (n: number) => n.toLocaleString("en-US");
 
 const ways = [
   {
-    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Grok Build",
+    name: "AI agents over MCP", port: 29017, page: "/ai-agents", who: "Claude Code, Codex, Gemini CLI",
     talk: { ask: "How many teas did we sell?", tool: "aggregate", on: "shop.orders", answer: "5 teas, in 2 orders." },
   },
   {
@@ -20,7 +20,7 @@ const ways = [
     code: `await orders.insertOne({\n  item: "tea",\n  amount: 2,\n});`,
   },
   {
-    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "AWS SDKs, aws cli, rclone",
+    name: "S3 file storage", port: 31017, page: "/s3-compatible-storage", who: "aws cli, boto3, rclone",
     code: `aws s3 cp receipt.pdf \\\n  s3://shop/receipts/1.pdf`,
   },
   {
