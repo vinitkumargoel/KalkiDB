@@ -24,7 +24,7 @@ Three words of S3 come up below. A **bucket** holds files, much as a top folder 
    The database listens on port 27017, the dashboard on 28017 and S3 on 31017. All of them answer only the same machine.
 
 2. Open <http://localhost:28017> on that machine. It asks you to make the first user, who may do everything.
-3. Go to **Buckets**, tab **Keys**, and press **New key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
+3. Go to **Buckets**, tab **Keys**, and press **Create key**. Give it a name. Under **Permissions** choose **All buckets, also later ones** and, as access, **Read, write, and manage buckets**, so that it can make your first bucket.
 4. Copy the **id** and the **secret**. The secret is shown only this once.
 
 Without a browser, make the user and the key in [the shell](shell.md):
