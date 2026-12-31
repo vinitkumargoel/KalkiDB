@@ -120,7 +120,9 @@ const tabs = {
     visit(node, ctx) {
       if (!tabOf(node)) return;
       const beside = ctx.parent(node).children.filter((c) => c.type !== "text" || c.value.trim());
-      const at = beside.findIndex((c) => c === node || (tabOf(c) && c.position?.start.offset === node.position?.start.offset && tabOf(c) === tabOf(node)));
+      // the node is found again by what it says: a page can have several runs with the same names, and a frame has no position
+      const said = ctx.textContent(node);
+      const at = beside.findIndex((c) => c === node || (tabOf(c) === tabOf(node) && ctx.textContent(c) === said));
       if (tabOf(beside[at - 1])) return ctx.removeNode(node);
       let end = at + 1;
       while (tabOf(beside[end])) end++;

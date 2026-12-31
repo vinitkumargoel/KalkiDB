@@ -87,3 +87,13 @@
 .callout.tip .kind::before { mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='m8 12 3 3 5-6'/%3E%3C/svg%3E"); }
 .callout.warning .kind::before { mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4 2.5 20h19L12 4ZM12 10v4M12 17h.01'/%3E%3C/svg%3E"); }
 .callout :not(pre) > code { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+
+/* a screenshot in two files, *-light.png and *-dark.png: the one of the reader's theme shows */
+.prose img[src^="/guide/"] { width: 100%; height: auto; border: 1px solid var(--edge); border-radius: var(--round); }
+.prose img[src$="-dark.png"] { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .prose img[src$="-dark.png"] { display: block; }
+  :root:not([data-theme="light"]) .prose img[src$="-light.png"] { display: none; }
+}
+:root[data-theme="dark"] .prose img[src$="-dark.png"] { display: block; }
+:root[data-theme="dark"] .prose img[src$="-light.png"] { display: none; }

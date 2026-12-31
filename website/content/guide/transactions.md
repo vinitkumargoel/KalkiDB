@@ -49,11 +49,11 @@ Ann now has 70 and Bob 50:
 [ { _id: 'ann', money: 70 }, { _id: 'bob', money: 50 } ]
 ```
 
-## Transactions in Node.js
+## Transactions in your application
 
-With a `client` that is [connected](connect.md#connect-from-nodejs):
+With a `client` that is [connected](connect.md#connect-from-your-language):
 
-```js
+```js tab="Node.js"
 const accounts = client.db("shop").collection("accounts");
 const session = client.startSession();
 await session.withTransaction(async () => {
@@ -63,17 +63,15 @@ await session.withTransaction(async () => {
 await session.endSession();
 ```
 
-Pass the `session` to every operation. One without it runs outside of the transaction.
-
-## Transactions in Python
-
-```python
+```python tab="Python"
 accounts = client.shop.accounts
 with client.start_session() as session:
     with session.start_transaction():
         accounts.update_one({"_id": "ann"}, {"$inc": {"money": -30}}, session=session)
         accounts.update_one({"_id": "bob"}, {"$inc": {"money": 30}}, session=session)
 ```
+
+Pass the `session` to every operation. One without it runs outside of the transaction.
 
 ## Transactions from the command line
 
@@ -103,4 +101,4 @@ kalkidb batch @transfer.json --db shop --transaction
 
 On a replica set, drivers send a write again when the answer got lost, and the server does it once. That is on by default (`retryWrites`), and also works outside of transactions.
 
-Next: [hear of changes as they happen](change-streams.md).
+**Next:** [hear of changes as they happen](change-streams.md).
