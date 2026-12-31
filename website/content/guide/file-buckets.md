@@ -131,4 +131,20 @@ s3.put_bucket_notification_configuration(Bucket="photos", NotificationConfigurat
 
 [All settings of targets](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/event-targets.md) are in the source's documentation.
 
+## Keep a copy on another server
+
+A bucket can have live copies on up to ten other servers: KalkiDB, MinIO, Amazon S3 or any other that speaks S3. Make the bucket there, and a key that may read and write it. Then choose "Add a copy" in the bucket's settings on the dashboard, or run:
+
+```js title="JavaScript"
+db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://files.eu.example.com", to: "photos-copy", accessKey: "KALKI…", secretKey: "…" })
+```
+
+- Each change goes there within moments. If the other server is away, changes wait, and are copied when it is back.
+- Files that you delete here stay there, unless you add `deletes: true`.
+- Only the newest state of each file is copied, with its headers, tags and locks. Older versions are not.
+- Two servers may copy to each other. Nothing goes in circles.
+- Addresses in private networks are refused unless `--bucketCopiesTo` names them, as `--bucketCopiesTo 10.0.0.0/8`.
+
+`{ manageBucketCopies: "list", … }` says how many files wait and what went wrong. `"update"` with `on: false` pauses a copy, `"compare"` looks through all files, and `"delete"` ends it. For rules by prefix and tag, use S3's own `put-bucket-replication` afterwards.
+
 **Next:** [keep small images in the database](small-files.md), or [back up the files](backups.md).

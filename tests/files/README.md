@@ -25,6 +25,7 @@ KALKIDB_OPTIONS=--compress python3 tests/files/run.py target/debug/kalkidb   # a
 | `signatures.py` | every kind of signature and checksum, right and wrong, by hand and by the programs |
 | `forms.py` | uploads by forms with a signed policy, right, wrong and broken, by boto3, Amazon's kit for JavaScript and a real form in Chromium; buckets in the name of the host |
 | `events.py` | programs that are told of new and deleted files: signatures, order, addresses that are refused, one that is away, kills, a full disk, another primary |
+| `copies.py` | live copies of a bucket on another server: what is sent, S3's own setting, one that is away, kills on both sides, large files that break off, two that copy to each other, another primary. `MINIO=<its program>` copies to MinIO too |
 | `select.py` | questions in SQL about CSV and JSON files, packed or not, against the same in Python; broken ones, limits, a reader who leaves |
 | `functions.py` | programs that change files as they are read: what they get, what the reader gets, that nobody gets the unchanged file that way |
 | `targets.py` | the same events sent to Kafka, Redis, PostgreSQL, RabbitMQ and a web address by S3's own setting: real servers of the test's own, with passwords, TLS, stops and kills. Needs those that it shall test, and `KAFKA` with the folder of one |

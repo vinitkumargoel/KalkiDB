@@ -219,7 +219,7 @@ db.adminCommand({ filesStatus: 1 })
 
 ## What works with S3's protocol, and what doesn't
 
-Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites and events.
+Storing, reading, copying, renaming and deleting work, and so do uploads in parts, conditions, checksums, versions, locked files, tags and links. Some [bucket settings](file-buckets.md) work in part: lifecycle rules, policies, websites, events and copies on other servers.
 
 **Not there:** access lists beyond `private`, replication to elsewhere, encryption with keys of your own, and signatures of version 2. Files are not encrypted on the disk: encrypt the disk if you need that. Files don't work in a sharded cluster.
 

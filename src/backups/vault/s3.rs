@@ -108,6 +108,9 @@ impl Answer {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|h| h.0 == name).map(|h| &h.1[..])
     }
+    pub(crate) fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
     /// How many bytes are left of its body. None: that shows when they end.
     pub(crate) fn len(&self) -> Option<u64> {
         match self.left {
@@ -163,14 +166,38 @@ impl Read for Answer {
     }
 }
 /// Sends a request and reads the beginning of the answer.
-pub(crate) fn ask(mut conn: Conn, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Answer> {
+pub(crate) fn ask(conn: Conn, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> io::Result<Answer> {
+    ask_with(conn, method, target, headers, body.len() as u64, &mut &*body)
+}
+/// The same with a body of this length that is read while it is sent. Whoever refuses it may answer before all of it has come.
+pub(crate) fn ask_with(mut conn: Conn, method: &str, target: &str, headers: &[(String, String)], len: u64, body: &mut dyn Read) -> io::Result<Answer> {
     let mut head = format!("{method} {target} HTTP/1.1\r\n");
     headers.iter().for_each(|(k, v)| head.push_str(&format!("{k}: {v}\r\n")));
-    head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    head.push_str(&format!("content-length: {len}\r\n\r\n"));
     let w = conn.get_mut();
     w.write_all(head.as_bytes())?;
-    w.write_all(body)?;
-    w.flush()?;
+    let (mut left, mut b, mut cut_off) = (len, vec![0; len.min(256 << 10) as usize], None);
+    while left > 0 {
+        let most = b.len().min(left.min(1 << 30) as usize);
+        let n = body.read(&mut b[..most])?;
+        if n == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "the body is shorter than it was said to be"));
+        }
+        if let Err(e) = w.write_all(&b[..n]) {
+            cut_off = Some(e);
+            break;
+        }
+        left -= n as u64;
+    }
+    drop(b);
+    match cut_off {
+        None => w.flush()?,
+        // (the answer that says why may be here already)
+        Some(e) => return answer_to(conn, method).map(|a| Answer { stays: false, ..a }).map_err(|_| e),
+    }
+    answer_to(conn, method)
+}
+fn answer_to(mut conn: Conn, method: &str) -> io::Result<Answer> {
     loop {
         let first = line(&mut conn)?;
         let code = first.strip_prefix("HTTP/1.").and_then(|s| s.get(2..5)).and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| io::Error::other("the answer is not HTTP"))?;
@@ -207,7 +234,7 @@ pub(crate) fn ask(mut conn: Conn, method: &str, target: &str, headers: &[(String
 }
 
 #[derive(Clone)]
-struct Keys {
+pub(crate) struct Keys {
     id: String,
     secret: String,
     token: String,
@@ -228,6 +255,10 @@ fn plain(method: &str, url: &str, headers: &[(&str, String)]) -> io::Result<Vec<
     if a.code == 200 { Ok(b) } else { Err(io::Error::other(format!("{url} answers {}", a.code))) }
 }
 impl Keys {
+    /// Those that somebody has given.
+    pub(crate) fn given(id: &str, secret: &str) -> Keys {
+        Keys { id: id.into(), secret: secret.into(), token: String::new(), until: None }
+    }
     fn find() -> io::Result<Keys> {
         if let (Some(id), Some(secret)) = (env("AWS_ACCESS_KEY_ID"), env("AWS_SECRET_ACCESS_KEY")) {
             return Ok(Keys { id, secret, token: env("AWS_SESSION_TOKEN").unwrap_or_default(), until: None });
@@ -284,7 +315,7 @@ fn sign(key: &[u8], b: &str) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), b.as_bytes())
 }
 /// As signatures want it.
-fn escape(s: &str, slash: bool) -> String {
+pub(crate) fn escape(s: &str, slash: bool) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
@@ -295,21 +326,20 @@ fn escape(s: &str, slash: bool) -> String {
     }
     o
 }
-/// The headers that prove who asks: Signature Version 4. `query` is in order and escaped.
+/// The headers that prove who asks: Signature Version 4. `query` is in order and escaped, `hash` the SHA-256 of the body in hex.
 #[allow(clippy::too_many_arguments)]
-fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &str, body: &[u8], more: &[(&str, String)], ms: i64) -> Vec<(String, String)> {
+pub(crate) fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &str, hash: &str, more: &[(&str, String)], ms: i64) -> Vec<(String, String)> {
     let at = crate::types::date_format::iso(ms, "").unwrap_or_default(); // 2026-12-29T15:36:50.123
     let day = at[..10].replace('-', "");
     let time = format!("{day}T{}Z", at[11..19].replace(':', ""));
-    let hash = hex(&sha(body));
     let mut h: Vec<(String, String)> =
-        [("host", host.to_string()), ("x-amz-content-sha256", hash.clone()), ("x-amz-date", time.clone())].into_iter().chain(more.iter().cloned()).map(|(k, v)| (k.to_string(), v)).collect();
+        [("host", host.to_string()), ("x-amz-content-sha256", hash.to_string()), ("x-amz-date", time.clone())].into_iter().chain(more.iter().cloned()).map(|(k, v)| (k.to_string(), v)).collect();
     if !k.token.is_empty() {
         h.push(("x-amz-security-token".into(), k.token.clone()));
     }
     h.sort();
     let names = h.iter().map(|x| &x.0[..]).collect::<Vec<_>>().join(";");
-    let lines: String = h.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let lines: String = h.iter().map(|(k, v)| format!("{k}:{}\n", v.split_ascii_whitespace().collect::<Vec<_>>().join(" "))).collect();
     let request = format!("{method}\n{path}\n{query}\n{lines}\n{names}\n{hash}");
     let scope = format!("{day}/{region}/s3/aws4_request");
     let text = format!("AWS4-HMAC-SHA256\n{time}\n{scope}\n{}", hex(&sha(request.as_bytes())));
@@ -319,15 +349,15 @@ fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &str, query: &
     h
 }
 /// What stands between two tags, the first time.
-fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let rest = xml.split_once(&format!("<{name}>"))?.1;
     Some(rest.split_once(&format!("</{name}>"))?.0)
 }
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
 }
 /// Is it worth another try?
-fn passing(code: u16) -> bool {
+pub(crate) fn passing(code: u16) -> bool {
     matches!(code, 408 | 429 | 500..=599)
 }
 impl Inner {
@@ -341,7 +371,7 @@ impl Inner {
     fn once(&self, method: &str, name: &str, query: &str, headers: &[(&str, String)], body: &[u8]) -> io::Result<Answer> {
         let path = format!("{}/{}", self.root, escape(name, true));
         let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
-        let h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, body, headers, crate::base::clock::now_ms());
+        let h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, &hex(&sha(body)), headers, crate::base::clock::now_ms());
         loop {
             let old = {
                 let mut idle = self.idle.lock().unwrap();
@@ -586,9 +616,9 @@ mod tests {
     fn signatures() {
         let k = Keys { id: "AKIAIOSFODNN7EXAMPLE".into(), secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(), token: String::new(), until: None };
         let ms = 1_369_353_600_000; // 2013-05-24
-        let h = signed(&k, "us-east-1", "examplebucket.s3.amazonaws.com", "GET", "/test.txt", "", b"", &[("range", "bytes=0-9".into())], ms);
+        let h = signed(&k, "us-east-1", "examplebucket.s3.amazonaws.com", "GET", "/test.txt", "", &hex(&sha(b"")), &[("range", "bytes=0-9".into())], ms);
         assert!(h.last().unwrap().1.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), "{h:?}");
-        let h = signed(&k, "us-east-1", "examplebucket.s3.amazonaws.com", "GET", "/", "max-keys=2&prefix=J", b"", &[], ms);
+        let h = signed(&k, "us-east-1", "examplebucket.s3.amazonaws.com", "GET", "/", "max-keys=2&prefix=J", &hex(&sha(b"")), &[], ms);
         assert!(h.last().unwrap().1.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"), "{h:?}");
     }
     #[test]

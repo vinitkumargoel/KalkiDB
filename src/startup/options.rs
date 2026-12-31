@@ -53,6 +53,7 @@ The server:
   --fileEventsTo <addresses>  addresses of this machine and of private networks that may be told of new files, by web or as
                      Kafka, Redis, PostgreSQL and RabbitMQ, or change files as they are read, as 127.0.0.1,10.0.0.0/8;
                      without this only public ones may (docs/files.md, docs/event-targets.md)
+  --bucketCopiesTo <addresses>  the same for servers that get a live copy of a bucket (docs/files.md)
   --s3Log            write a line to the log files for each request at --s3 (docs/logs.md)
   --agentHistory <days>       how long it is kept what agents have changed, 0 for ever (default: 365)
   --replyMemory <n>  megabytes of replies that may wait for clients that read slowly, at least 64 (default: a sixth of the memory);
@@ -161,6 +162,7 @@ pub struct Options {
     pub s3_domains: Option<Domains>,
     /// Where events of files may go beside public addresses.
     pub events_to: Option<Proxies>,
+    pub copies_to: Option<Proxies>,
     /// The log gets a line for each request there.
     pub s3_log: bool,
     /// What --http lets in, and the web servers in front of it that are believed.
@@ -211,6 +213,7 @@ impl Options {
             s3_proxies: None,
             s3_domains: None,
             events_to: None,
+            copies_to: None,
             s3_log: false,
             apps: Arc::new(http::Door::new("").unwrap_or_else(|e| quit(e))),
             agent_history: None,
@@ -319,6 +322,7 @@ impl Options {
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
             "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
+            "--bucketCopiesTo" => self.copies_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--bucketCopiesTo: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
             "--agentHistory" => self.agent_history = Some(number(&val(), |n| (0..=36_500).contains(n), "--agentHistory needs a number of days from 0 to 36500")),
             "--shardsvr" => self.be(Part::Shard),

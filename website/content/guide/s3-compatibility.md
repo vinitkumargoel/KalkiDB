@@ -41,6 +41,7 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | `GetBucketWebsite` `PutBucketWebsite` `DeleteBucketWebsite` | **Partly.** Host a website. Index and error page. Redirects and routing rules are refused. |
 | `GetBucketAcl` `PutBucketAcl` `GetObjectAcl` `PutObjectAcl` | **Partly.** Set access lists (ACL). Only `private` and what means the same here. Use access keys, or a policy for public files. |
 | `GetBucketNotification` `PutBucketNotification` `GetBucketNotificationConfiguration` `PutBucketNotificationConfiguration` | **Partly.** Be told of new files, with [targets of the server](file-buckets.md#send-events-to-kafka-redis-postgresql-or-rabbitmq): Kafka, Redis, PostgreSQL, RabbitMQ and web addresses. Amazon's own queues, topics and functions are refused. |
+| `GetBucketReplication` `PutBucketReplication` `DeleteBucketReplication` | **Partly.** Keep a copy elsewhere. Rules by prefix, tag and priority. The other server is [set here first](file-buckets.md#keep-a-copy-on-another-server). Only the newest state of a file is copied. Choosing a storage class, copying the deletion of single versions, and guaranteed times are refused. |
 
 ## Signing, links and checksums
 
@@ -62,7 +63,6 @@ KalkiDB speaks the protocol of Amazon's S3 on a port of its own, in the same ser
 | --- | --- |
 | `GetObjectLockConfiguration` `PutObjectLockConfiguration` `GetObjectRetention` `PutObjectRetention` `GetObjectLegalHold` `PutObjectLegalHold` | **Works.** Lock versions until a date in the modes `GOVERNANCE` and `COMPLIANCE`, legal holds, and a default for new files. The bucket has to keep versions, and can't stop that again. |
 | `GetBucketEncryption` `PutBucketEncryption` `DeleteBucketEncryption` `UpdateObjectEncryption` | **Not there.** Encrypt a bucket. Encrypt the disk. |
-| `GetBucketReplication` `PutBucketReplication` `DeleteBucketReplication` | **Not there.** Replicate to another place. Use a [replica set](replica-sets.md), and a [backup](backups.md) elsewhere. |
 | `GetBucketOwnershipControls` `PutBucketOwnershipControls` `DeleteBucketOwnershipControls` | **Not there.** Let other accounts own files. Everything belongs to the server. |
 | `GetBucketLogging` `PutBucketLogging` | **Not there.** Write access logs to a bucket. `--s3Log` writes each request to the [log](monitoring.md). |
 | `RestoreObject` `GetBucketDefaultStorageClass` `PutBucketDefaultStorageClass` `GetBucketIntelligentTieringConfiguration` `PutBucketIntelligentTieringConfiguration` `DeleteBucketIntelligentTieringConfiguration` `ListBucketIntelligentTieringConfigurations` | **Not there.** Change storage classes, archive and restore. There is one kind of storage, on your disk. |
