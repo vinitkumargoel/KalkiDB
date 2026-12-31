@@ -163,7 +163,7 @@ pub(in crate::storage) struct Spread {
 type Shards = BTreeMap<usize, Vec<u8>>;
 
 pub(super) fn few(d: usize, have: usize) -> io::Error {
-    io::Error::other(format!("too many drives with stored files are missing: {have} can be used, and it takes {d}"))
+    io::Error::new(ErrorKind::NotConnected, format!("too many drives with stored files are missing: {have} can be used, and it takes {d}"))
 }
 impl Spread {
     pub(super) fn of(all: Arc<Drives>, id: u64, code: Code, inner: Inner) -> Arc<Spread> {
@@ -240,6 +240,11 @@ impl Spread {
     pub(in crate::storage) fn is_in_place(&self) -> bool {
         let i = self.see();
         self.all.fits(i.parts.len(), self.code.p) && !i.parts.iter().flatten().any(|h| self.all.leaves(h.drive.id))
+    }
+    pub(super) fn write_end(&self, off: u64) -> Option<u64> {
+        let i = self.see();
+        let n = i.frames.partition_point(|f| f.at as u64 <= off);
+        (off < i.len).then(|| i.frames.get(n).map_or(i.len, |f| f.at as u64))
     }
     /// How many drives could fail and the frame with this place could still be read, as it was found when this was opened. A copy that was being written when the server
     /// stopped may have less of that than what it was made from. And how much there is of it at best.

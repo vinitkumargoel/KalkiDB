@@ -15,7 +15,7 @@ impl Blobs {
     pub(super) fn disk(&self) -> io::Result<Option<(u64, u64)>> {
         match self.drives().filter(|d| d.is_on()) {
             None => Ok(sys::disk(self.dir.parent().unwrap()).map(|(all, _, free)| (all, free))),
-            Some(d) => d.room().map(Some).ok_or_else(|| io::Error::other("too many drives with stored files are missing, so nothing can be stored")),
+            Some(d) => d.room().map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "too many drives with stored files are missing, so nothing can be stored")),
         }
     }
     /// Spreads files over these drives from now on, of which `spare` may fail (None: as many as usual), and brings those there that are

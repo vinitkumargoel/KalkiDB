@@ -56,7 +56,9 @@ impl Window<'_> {
         let len = self.v.file.len().unwrap_or(0);
         let failed = || _ = self.v.unread.fetch_add(1, Relaxed);
         let left = len.saturating_sub(self.from + at as u64).min((self.buf.len() - at) as u64) as usize;
-        let page = &mut self.buf[at..at + left.min(PAGE)];
+        // (on several drives it is one write that can't be read. What comes behind it may be well)
+        let some = left.min(self.v.file.write_end(self.from + at as u64).map_or(PAGE, |end| (end - self.from) as usize - at));
+        let page = &mut self.buf[at..at + some];
         if self.v.file.read_exact_at(page, self.from + at as u64).is_err() {
             page.fill(0);
             failed();
@@ -66,7 +68,7 @@ impl Window<'_> {
             failed();
             self.buf.truncate(at);
         }
-        at + left.min(PAGE)
+        at + some
     }
 }
 impl Volume {

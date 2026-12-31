@@ -70,6 +70,8 @@ impl From<io::Error> for No {
         match e.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => no("400 Bad Request", "IncompleteBody", "The body of the request is not as its headers say."),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => no("400 Bad Request", "RequestTimeout", "Nothing of the body came for too long."),
+            // (drives with files are missing: storage/spread)
+            io::ErrorKind::NotConnected => no("503 Service Unavailable", "ServiceUnavailable", "Too many of the drives with stored files are missing."),
             _ => Err::from(e).into(),
         }
     }

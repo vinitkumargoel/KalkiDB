@@ -79,6 +79,10 @@ impl Body {
             Body::Many(s) => s.seal(),
         }
     }
+    /// Where the write ends that brought this byte, if it is on several drives.
+    pub(in crate::storage) fn write_end(&self, off: u64) -> Option<u64> {
+        self.spread().and_then(|s| s.write_end(off))
+    }
     /// May new records be added to it? (Not if a backup has the same file, or if a drive may know more than is seen here.)
     pub(in crate::storage) fn goes_on(&self) -> io::Result<bool> {
         match self {
