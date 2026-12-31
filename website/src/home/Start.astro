@@ -1,31 +1,188 @@
 ---
-import { published, repository } from "../site";
+// From nothing to a running server with a database and a bucket. Each command was run in this order against the server.
+// The simple start and the start with S3 are both here; with `published` on, the ways to get the program come first.
+import { image, published, repository } from "../site";
+import GuideLink from "./GuideLink.astro";
+
+const run = published ? "./kalkidb" : "kalkidb";
+const terminal = (code: string, label = "Terminal") => ({ label, code });
+const shell = (code: string) => ({ label: "KalkiDB shell", code });
+const database = published ? 4 : 3; // the number of the step "Store a document"
+
+const get = {
+  title: "Get the program",
+  text: "Build it from source. This takes a few minutes, and needs Linux, Rust and a C compiler.",
+  blocks: [terminal(`git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release`)],
+  after: "Or take the Docker image. These commands do steps 2 and 3 for you: they start the server with S3 and make the user admin.",
+  more: [
+    terminal(
+      `openssl rand -hex 24 > kalkidb-password\nsudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password\ndocker run -d --name kalkidb --stop-timeout 60 -v kalkidb-data:/data \\\n  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \\\n  -p 127.0.0.1:31017:31017 \\\n  -e KALKIDB_ROOT_USERNAME=admin \\\n  -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \\\n  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \\\n  ${image}:latest \\\n  --dashboard 0.0.0.0:28017 --s3 0.0.0.0:31017`,
+      "Docker",
+    ),
+    terminal("sudo cat kalkidb-password    # the password\ndocker exec -it kalkidb kalkidb shell admin -u admin", "Docker: open the shell, then go to step 4"),
+  ],
+};
+
 const steps = [
-  ...(published ? [{ text: "Build it. This takes a few minutes, and needs Linux, Rust and a C compiler.", code: `git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release` }] : []),
-  { text: "Start it. The data goes into that directory.", code: `${published ? "./" : ""}kalkidb --dbpath ./data` },
-  { text: "Look around, in the shell or in the dashboard at localhost:28017.", code: `${published ? "./" : ""}kalkidb shell` },
-  { text: "Copy a database over from MongoDB, here with KalkiDB on port 27018, and run your tests against it.", code: "mongodump --uri mongodb://localhost:27017 --db shop --archive |\n  mongorestore --uri mongodb://localhost:27018 --archive" },
+  ...(published ? [get] : []),
+  {
+    title: "Start the server",
+    text: "One program, for the database and the files. The data goes into the directory data, and `--s3` needs `--auth`, which makes users sign in.",
+    blocks: [terminal(`${run} --dbpath ./data --auth --s3 31017`)],
+    after: `Only want the database? Start it like this instead, with no sign-in, open \`${run} shell\` and go on with step ${database}.`,
+    more: [terminal(`${run} --dbpath ./data`, "Terminal: database only")],
+  },
+  {
+    title: "Make the first user",
+    text: `In a second terminal on the same machine${published ? ", in the same directory" : ""}, open the shell. Then make a user and sign in as it. Each asks for the password.`,
+    blocks: [
+      terminal(`${run} shell admin`),
+      shell(`db.createUser({ user: "admin", pwd: passwordPrompt(), roles: ["root"] })`),
+      shell(`db.auth("admin", passwordPrompt())`),
+    ],
+  },
+  {
+    title: "Store a document",
+    text: "The database and the collection are made when you first use them.",
+    blocks: [shell(`db.getSiblingDB("shop").orders.insertOne({ item: "tea", amount: 2 })`)],
+  },
+  {
+    title: "Make a key for a bucket",
+    text: "The answer has an id and a secret. Keep both: the secret is shown only this once.",
+    blocks: [shell(`db.adminCommand({ manageS3Keys: "create", label: "first key",\n  access: [{ bucket: "photos", level: "manage" }] })`)],
+  },
+  {
+    title: "Store a file",
+    text: "In a third terminal, with the AWS CLI. Put your id and secret in place of the dots, and use any file for cat.jpg.",
+    blocks: [
+      terminal("export AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… AWS_REGION=us-east-1\nexport AWS_ENDPOINT_URL_S3=http://localhost:31017"),
+      terminal("aws s3 mb s3://photos\naws s3 cp cat.jpg s3://photos/cat.jpg\naws s3 ls s3://photos/"),
+    ],
+  },
+  {
+    title: "Bring your data from MongoDB",
+    text: "This needs MongoDB's database tools. With MongoDB on the same machine it has port 27017, so add `--port 27018` where you start the server and the shell. Then copy a database, and run your tests against it.",
+    blocks: [
+      terminal(`mongodump --uri mongodb://localhost:27017 --db shop --archive=shop.archive\nmongorestore --archive=shop.archive \\\n  --uri "mongodb://admin@localhost:27018/?authSource=admin"`),
+    ],
+    after: "Indexes and views come along, users don't. Without `--auth`, leave `admin@` and `?authSource=admin` out.",
+  },
 ];
+
+/** What stands between backticks in a sentence is code. */
+const words = (text: string) => text.split("`").map((part, i) => ({ part, code: i % 2 === 1 }));
 ---
 
 <section aria-labelledby="start">
   <div class="wrap">
-    <header>
-      <h2 id="start">Try it with your own data</h2>
-      {!published && <p class="lead">The downloads aren't public yet. This is all it takes once you have the program.</p>}
-      <a class="button main" href="/guide">Read the guide</a>
-    </header>
-    <ol>
-      {steps.map((step) => <li><p>{step.text}</p><pre tabindex="0"><code>{step.code}</code></pre></li>)}
-    </ol>
+    <div class="grid">
+      <header>
+        <h2 id="start">Try it with your own data</h2>
+        <p class="lead">{published ? "A MongoDB-compatible database and S3-compatible storage, running on your machine." : "The downloads aren't public yet. This is all it takes once you have the program."}</p>
+        <dl>
+          <div><dt>Database, MongoDB's protocol</dt><dd>localhost:27017</dd></div>
+          <div><dt>Files, S3's protocol</dt><dd>localhost:31017</dd></div>
+          <div><dt>Dashboard, in a browser</dt><dd>localhost:28017</dd></div>
+        </dl>
+      </header>
+      <ol>
+        {steps.map((step) => (
+          <li>
+            <h3>{step.title}</h3>
+            <p>{words(step.text).map((w) => w.code ? <code>{w.part}</code> : w.part)}</p>
+            {[step.blocks, step.more ?? []].map((blocks, part) => (
+              <>
+                {part === 1 && step.after && <p class="after">{words(step.after).map((w) => w.code ? <code>{w.part}</code> : w.part)}</p>}
+                {blocks.map((block, i) => (
+                  <figure>
+                    <figcaption><span>{block.label}</span><button type="button" class="copy" aria-label={`Copy: ${step.title}, ${block.label}${blocks.length > 1 ? `, ${i + 1}` : ""}`} hidden>Copy</button></figcaption>
+                    <pre tabindex="0"><code>{block.code}</code></pre>
+                  </figure>
+                ))}
+              </>
+            ))}
+          </li>
+        ))}
+      </ol>
+    </div>
+
+    <div class="end">
+      <h3>One server for your documents and your files</h3>
+      <p>Written in Rust, MongoDB-compatible and S3-compatible. It is in beta: try it beside what you use now.</p>
+      <p class="links">
+        <a class="button main" href="/guide">Read the guide</a>
+        <GuideLink page="files">How file storage works</GuideLink>
+      </p>
+    </div>
   </div>
+  <p class="spoken" role="status"></p>
 </section>
+
+<script>
+  const status = document.querySelector<HTMLElement>('section[aria-labelledby="start"] [role="status"]')!;
+  document.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="start"] .copy').forEach((button) => {
+    let back = 0;
+    button.hidden = false; // without JavaScript there is nothing to press
+    button.addEventListener("click", async () => {
+      const code = button.closest("figure")!.querySelector("code")!;
+      let said = "Copied";
+      try {
+        await navigator.clipboard.writeText(code.textContent!);
+      } catch {
+        // without the right to the clipboard, the text is at least selected
+        getSelection()?.selectAllChildren(code);
+        said = "Selected";
+      }
+      button.textContent = status.textContent = said;
+      clearTimeout(back);
+      back = window.setTimeout(() => {
+        button.textContent = "Copy";
+        status.textContent = "";
+      }, 2000);
+    });
+  });
+</script>
 
 <style>
   section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
-  .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); }
-  header { display: grid; gap: 1.25rem; align-content: start; justify-items: start; }
-  ol { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
-  pre { margin-top: 0.625rem; padding: 0.875rem 1.125rem; border-radius: var(--round-small); background: var(--panel); overflow-x: auto; font-size: 0.9375rem; line-height: 1.65; }
-  @media (max-width: 56rem) { .wrap { grid-template-columns: minmax(0, 1fr); } }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
+  header { display: grid; gap: 1.25rem; position: sticky; top: calc(var(--header) + 2rem); }
+  dl { margin-top: 0.75rem; border-bottom: 1px solid var(--line); }
+  dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.75rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  dt { color: var(--muted); }
+  dd { font-family: var(--mono); }
+
+  /* the numbers stand on one line that runs through the steps */
+  ol { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+  li { counter-increment: step; position: relative; padding: 0 0 2.75rem 3.25rem; min-width: 0; }
+  li::before { content: counter(step); position: absolute; left: 0; top: -0.25rem; width: 2rem; height: 2rem; display: grid; place-items: center; border: 1px solid var(--edge); border-radius: 50%; font: 500 var(--text-small) var(--mono); }
+  li:not(:last-child)::after { content: ""; position: absolute; left: 1rem; top: 2.25rem; bottom: 0.75rem; border-left: 1px solid var(--line); }
+  li:last-child { padding-bottom: 0; }
+  li > p { margin-top: 0.375rem; color: var(--muted); }
+  li > .after { margin-top: 1.25rem; }
+
+  figure { margin: 0.75rem 0 0; border: 1px solid var(--line); border-radius: var(--round); background: var(--panel); overflow: hidden; }
+  figcaption { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.75rem; padding-left: 1rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
+  .copy { flex: none; min-width: 5.5rem; min-height: 2.75rem; padding: 0 1rem; border: 0; background: none; color: var(--ink); font: 500 0.8125rem var(--sans); cursor: pointer; }
+  .copy:hover { text-decoration: underline; text-underline-offset: 0.2em; }
+  .copy:focus-visible { outline-offset: -3px; }
+  pre { padding: 0.875rem 1rem; font-size: 0.84375rem; line-height: 1.7; overflow-x: auto; }
+  pre code { font-size: inherit; }
+  pre:focus-visible { outline-offset: -3px; }
+  li > p code { overflow-wrap: anywhere; color: var(--ink); }
+
+  .end { display: grid; justify-items: center; gap: 0.875rem; margin-top: var(--section); padding-top: var(--section); border-top: 1px solid var(--line); text-align: center; }
+  .end h3 { font-size: var(--title-2); line-height: 1.12; letter-spacing: -0.025em; max-width: 34rem; }
+  .end p { max-width: var(--measure); color: var(--muted); }
+  .end .links { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem 1.75rem; margin-top: 1.25rem; color: var(--ink); }
+  .links :global(a:not(.button)) { display: inline-block; padding-block: 0.625rem; }
+
+  .spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @media (max-width: 56rem) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    header { position: static; }
+    li { padding-left: 2.5rem; }
+    li::before { width: 1.75rem; height: 1.75rem; }
+    li:not(:last-child)::after { left: 0.875rem; }
+  }
 </style>
