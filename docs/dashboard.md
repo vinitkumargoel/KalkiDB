@@ -16,7 +16,8 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
-| Replication | the members of a replica set, how far behind they are, and how many may fail |
+| Replication | the members of a replica set, how far behind they are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
+| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones |
 | Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, until a restart; [the backup](backups.md), and the commands for one |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
