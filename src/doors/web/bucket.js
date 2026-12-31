@@ -31,19 +31,19 @@ async function bsSet(setting, to, done, more = {}) {
 }
 
 // ---- what it looks like ----
-const bsPart = (title, help, right, body, cls = "") => `<section class="${cls}"><div class="head"><div><h2>${title}</h2>${help ? `<p>${help}</p>` : ""}</div><div class="row">${right}</div></div>${body}</section>`;
+const bsPart = (title, help, right, body, cls = "") => card(title, body, { help, right, cls });
 /** What a part shows as long as nothing is set. */
 const bsNone = (look, text, right = "") => `<div class="bs-none">${sign(look)}<span>${text}</span>${right ? `<div class="row">${right}</div>` : ""}</div>`;
 /** Buttons only for whoever may use them. */
 const bsBtn = (...a) => BS.writes ? btn(...a) : "";
 /** The same for what opens the bucket to everyone, which takes more than the right to change files. */
 const bsOpenBtn = (...a) => BS.opens ? btn(...a) : "";
-const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["bin", [() => bsDrop()]] };
+const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], Access: ["lock", [() => bsPublic(), () => bsKeys(), () => bsCors()]], "Data lifecycle": ["history", [() => bsVersions(), () => bsRules(), () => bsUploads()]], "Storage limit": ["gauge", [() => bsMost()]], Events: ["bell", [() => bsTells()]], "Delete bucket": ["trash", [() => bsDrop()]] };
 function bucketTab() {
   if (BS.wrong) return `<div class="settings">${alert(esc(BS.wrong))}</div>`;
   const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) && ["bad", "A webhook is failing"] };
   const groups = Object.entries(BS_GROUPS).map(([t, [icon, all]]) => [t, icon, all.map(f => f()).join("")]).filter(g => g[2]);
-  return `<div class="bs-page"><nav class="bs-nav" aria-label="Parts of this page">${groups.map(([t, look], i) => `<button type="button" data-act="jump" data-arg="${t}" ${i ? "" : 'aria-current="true"'}>${sign(look)}<span>${t}</span>${ills[t] ? `<span class="${ills[t][0]}">${icon(ills[t][0])}<span class="hidden">${ills[t][1]}</span></span>` : ""}</button>`).join("")}</nav><div class="col settings">${BS.writes ? "" : alert("Your user may see these settings, but not change them.", "info")}${Object.entries(ills).filter(([, x]) => x).map(([t, [k, text]]) => `<div class="bs-ill">${alert(`${text}. ${btn("jump", "Show", "link", t)}`, k)}</div>`).join("")}${groups.map(([t, , html]) => `<div class="bs-group" data-group="${t}" role="group" aria-label="${t}">${html}</div>`).join("")}</div></div>`;
+  return `<div class="with-toc bs-page"><nav class="toc bs-nav" aria-label="Parts of this page">${groups.map(([t, look], i) => `<button type="button" data-act="jump" data-arg="${t}" ${i ? "" : 'aria-current="true"'}>${sign(look)}<span>${t}</span>${ills[t] ? `<span class="${ills[t][0]}">${icon(ills[t][0])}<span class="hidden">${ills[t][1]}</span></span>` : ""}</button>`).join("")}</nav><div class="col settings">${BS.writes ? "" : alert("Your user may see these settings, but not change them.", "info")}${Object.entries(ills).filter(([, x]) => x).map(([t, [k, text]]) => `<div class="bs-ill">${alert(`${text}. ${btn("jump", "Show", "link", t)}`, k)}</div>`).join("")}${groups.map(([t, , html]) => `<div class="bs-group" data-group="${t}" role="group" aria-label="${t}">${html}</div>`).join("")}</div></div>`;
 }
 /** The part that one reads is marked in the list at the side. At the end of the page that is the last one, however short. */
 addEventListener("scroll", () => {
@@ -59,7 +59,7 @@ for (const t of ["wheel", "touchmove", "keydown", "pointerdown"]) addEventListen
 
 function bsGeneral() {
   const s = BS.has, b = F.buckets.find(b => b.name === F.bucket), old = Number(s?.oldBytes || 0), parts = Number(s?.partBytes || 0);
-  return bsPart("General", "What programs need to use this bucket.", "", `${s?.files == null ? "" : `<dl class="bk-stats">${bkStat("Storage used", size(bkRoom(s)), old ? `${size(s.bytes)} current, ${size(old)} older versions` : "")}${bkStat("Files", num(s.files))}${bkStat("Older versions", num(s.oldFiles || 0))}${bkStat("Incomplete uploads", size(parts))}</dl>`}${facts([["S3 address", bkCopy(bkUrl(F.bucket), "the address of the bucket")], ["Endpoint", bkCopy(s3Url(), "the endpoint")], ["Region", 'us-east-1 <span class="help">Any region is accepted.</span>'], ["Created", b?.at ? day(b.at) : "Not known"]])}${ME.s3Port ? "" : '<p class="help">The addresses work once the server is started with --s3.</p>'}`);
+  return bsPart("General", "What programs need to use this bucket.", "", `${s?.files == null ? "" : bkTiles([["Storage used", size(bkRoom(s)), old ? `${size(old)} in older versions` : ""], ["Files", num(s.files)], ["Older versions", num(s.oldFiles || 0)], ["Incomplete uploads", size(parts)]])}${facts([["S3 address", bkCopy(bkUrl(F.bucket), "the address of the bucket")], ["Endpoint", bkCopy(s3Url(), "the endpoint")], ["Region", 'us-east-1 <span class="help">Any region is accepted.</span>'], ["Created", b?.at ? day(b.at) : "Not known"]])}${ME.s3Port ? "" : '<p class="help">The addresses work once the server is started with --s3.</p>'}`);
 }
 const bsDrop = () => { const holds = bkHolds(BS.has); return F.writes ? bsPart("Delete this bucket", holds ? `It still holds ${holds}. Only an empty bucket can be deleted.` : "The bucket is empty. Deleting it can't be undone.", holds ? btn("storebucket", "Go to files", "", F.bucket) + btn("dropbucket", "Delete bucket", "danger").replace("<button ", "<button disabled ") : btn("dropbucket", "Delete bucket", "danger"), "", "bs-danger") : "" };
 const bsMine = k => k.access.filter(a => a.bucket == null || a.bucket === F.bucket);
@@ -134,7 +134,7 @@ function bsRules() {
   if (!bsKnows("rules")) return "";
   const all = (bsIs("rules") || []).map((r, i) => `<div class="bs-rule ${r.on ? "" : "off"}">${BS.writes ? bkSwitch("bsruleon", i, r.on, `Rule ${r.id || "without a name"}`) : ""}<div><b>${bsText(r.id || "Unnamed")}</b>${r.on ? "" : ' <span class="help">Off</span>'}<p class="help">${bsSays(r)}</p></div><div class="row">${bsBtn("bsrule", "Change", "small", i)}${bsBtn("bsnorule", "Delete", "small danger", i)}</div></div>`).join("");
   const ready = Object.entries(BS_READY).filter(([k]) => k !== "old" || bsIs("versions")).map(([k, r]) => bsBtn("bsrule", r.text, "small", k)).join("");
-  return bsPart("Lifecycle rules", "Delete files by age, name, size or tag. Rules run about once an hour, and days count from midnight UTC.", bsBtn("bsrule", "Add rule"), all ? `<div class="bs-rules">${all}</div>` : bsNone("bin", "No lifecycle rules. Files stay until someone deletes them.", ready));
+  return bsPart("Lifecycle rules", "Delete files by age, name, size or tag. Rules run about once an hour, and days count from midnight UTC.", bsBtn("bsrule", "Add rule"), all ? `<div class="bs-rules">${all}</div>` : bsNone("trash", "No lifecycle rules. Files stay until someone deletes them.", ready));
 }
 /** Rules that many buckets have, to begin with. */
 const BS_READY = { days: { text: "Delete files after 30 days", id: "Delete old files", days: 30 }, old: { text: "Delete older versions after 30 days", id: "Delete older versions", oldDays: 30 }, parts: { text: "Abort incomplete uploads after 2 days", id: "Abort incomplete uploads", partsDays: 2 } };
@@ -281,6 +281,7 @@ function bsTellFrom(f) {
 
 // ---- what buttons do ----
 const BUCKET_ACTS = {
+  jump: a => $(`[data-group="${a}"]`)?.scrollIntoView({ block: "start" }),
   bspage: a => { const last = BS.ups.at(-1); if (+a < 0) BS.from.pop(); else if (BS.more && last) BS.from.push({ key: last.key, id: last.id }); else return; BS.more = false; return load(true, loadBucketTab) },
   bskey: () => ask("New key", s3Form({ access: [{ bucket: F.bucket, level: "write" }] }), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
 
@@ -291,7 +292,7 @@ const BUCKET_ACTS = {
   }),
   bscors: i => {
     const old = i === "" ? { origins: [], methods: ["GET", "HEAD"], headers: [], shown: [] } : bsIs("cors")[i];
-    ask(i === "" ? "Add a CORS rule" : "Change this rule", bsCorsForm(old), "Save", async f => { await bsSet("cors", bsPut("cors", i, bsWith(old, bsCorsFrom(f))), "Saved.") });
+    ask(i === "" ? "Add a CORS rule" : "Change this rule", bsCorsForm(old), "Save", async f => { await bsSet("cors", bsPut("cors", i, bsWith(old, bsCorsFrom(f))), "Saved.") }, "main", { shape: "sheet" });
   },
   bsnocors: i => ask("Delete this rule?", `<pre>${bsText(bsIs("cors")[i].origins.join("\n"))}</pre><p>Browsers then stop pages of these websites from using the bucket. Those that remember the rule do so a little later.</p>`, "Delete rule", async () => { await bsSet("cors", bsPut("cors", i), "Rule deleted.") }, "danger"),
 
@@ -306,7 +307,7 @@ const BUCKET_ACTS = {
       const r = bsRuleRight(bsRuleFrom(f, old));
       if ((bsIs("rules") || []).some((x, n) => x.id === r.id && String(n) !== i)) throw Error("Another rule has this name.");
       await bsSet("rules", bsPut("rules", i, r), "Rule saved.");
-    });
+    }, "main", { shape: "sheet" });
   },
   bsruleon: async i => {
     const r = bsIs("rules")[i], go = () => bsSet("rules", bsPut("rules", i, { ...r, on: !r.on }), r.on ? "The rule is off." : "The rule is on.");

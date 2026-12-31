@@ -4,9 +4,9 @@
 
 /** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
  *  that are not; `find` what is looked for, null: the folder is shown as it is;
- *  `stats`: what filesStatus says of each bucket;
+ *  `stats`: what filesStatus says of each bucket; `lost`: the bucket that the address names and that isn't there;
  *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
-const F = { tab: "files", all: "buckets", buckets: null, stats: new Map(), bucket: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
+const F = { tab: "files", all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
@@ -53,16 +53,27 @@ async function loadS3Keys() {
   F.keys = null; F.noKeys = "";
   if (ME.auth) try { F.keys = (await askS3Keys("list")).keys } catch (e) { if (e.code === "gone" || e.code === 401) throw e; F.noKeys = explained(e) }
 }
-const loadFiles = async () => { await loadBuckets(); await { files: loadFolder, settings: loadBucketTab }[F.tab]() };
+/** Opens the bucket that the address names. `lost`: there is none of this name. */
+function openNamed(name) {
+  F.lost = name && !F.buckets.some(b => b.name === name) ? name : "";
+  if (F.lost) openBucket(""); else if (name && name !== F.bucket) openBucket(name);
+}
+async function loadFiles() {
+  const [name] = rest();
+  F.tab = "files";
+  await loadBuckets(); openNamed(name);
+  if (!name && F.bucket && location.hash === "#files") history.replaceState(null, "", hrefTo("files", F.bucket));
+  await loadFolder();
+}
 const newFolder = () => load(true, loadFolder);
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */
 const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
 const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
-/** To one of the two pages, or drawn anew if it is the one that is there. */
-const turnTo = page => where() === page ? again() : void (location.hash = page);
-const toBucket = (tab = "files") => { F.tab = tab; return turnTo("files") }, toBuckets = tab => { F.all = tab; return turnTo("buckets") };
+/** To another address, without an empty page in between. */
+const turnTo = to => { const here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
+const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : hrefTo("files", F.bucket)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "#buckets");
 function bucketPage() {
   const pick = `<label class="pick">Bucket<select data-change="bucket">${F.buckets.map(b => `<option ${b.name === F.bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>`;
   const tree = `<nav class="tree" aria-label="Buckets">${F.buckets.length > 8 ? sifter() : ""}<div><h3 class="help">Buckets</h3>${F.buckets.map(b => `<button type="button" data-act="bucket" data-arg="${esc(b.name)}" title="${esc(b.name)}" ${b.name === F.bucket ? 'aria-current="true"' : ""}><span>${esc(b.name)}</span></button>`).join("")}</div></nav>`;
@@ -100,7 +111,7 @@ const s3NoAuth = () => alert("<b>This server doesn't ask for a sign-in,</b> so i
 function s3KeysPage() {
   if (!ME.auth) return s3NoAuth();
   if (!F.keys) return alert(F.noKeys);
-  if (!F.keys.length) return `${s3Off()}<div class="empty bk-empty"><span class="bk-tile">${sign("api-keys")}</span><h2>No program has a key yet</h2><p class="help">A program signs its requests with a key. You choose which buckets it may use, and whether it may change files.</p>${btn("news3key", "Create key", "main")}</div>`;
+  if (!F.keys.length) return s3Off() + empty("api-keys", "No program has a key yet", "A program signs its requests with a key. You choose which buckets it may use, and whether it may change files.", btn("news3key", "Create key", "main"));
   const places = k => `<ul class="bk-may">${k.access.slice(0, 3).map(a => `<li><span class="tag" title="${esc(s3Place(a))}">${esc(s3Place(a))}</span> <span class="help">${S3_MAY[a.level]}</span></li>`).join("")}${k.access.length > 3 ? `<li class="help">and ${num(k.access.length - 3)} more</li>` : ""}</ul>`;
   return s3Off() + table(["Key", "State", "Access", ">Requests", "Last used", "Expires"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(esc(plain(k.label || "Unnamed")))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td>${places(k)}</td><td class="n">${num(k.calls || 0)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not yet</span>'}</td><td class="nowrap">${k.expires ? day(k.expires) : '<span class="help">Never</span>'}</td></tr>`), "There are no keys yet.", "bk-tall bk-keys") + '<p class="help">Each program signs its requests with its key. Requests are counted since the server started.</p>';
 }
@@ -143,7 +154,7 @@ function usePage() {
 const FILE_ACTS = {
   ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
   ftab: async a => { if (a in FILE_TABS) await toBucket(a); else await toBuckets(a); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
-  bucket: a => { openBucket(a); newFolder() },
+  bucket: a => { openBucket(a); return toBucket() },
   folder: a => { openFolder(a); newFolder() },
   allfiles: () => { openFolder(F.folder); newFolder() },
   filepage: a => { if (+a < 0) F.from.pop(); else if (F.list?.next) F.from.push(F.list.next); else return; F.picked.clear(); F.list = { ...F.list, next: null }; newFolder() }, // a second click before the answer does nothing
@@ -176,3 +187,4 @@ const FILE_FORMS = {
     await newFolder(); $("[name=text]")?.focus({ preventScroll: true });
   },
 };
+V.files = { under: "buckets", load: loadFiles, html: () => filesPage(), crumbs: () => [F.lost || F.bucket].filter(Boolean) };

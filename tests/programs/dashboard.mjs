@@ -293,7 +293,7 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
-    await click("text=Sign out");
+    await click(".who"); await click("#pop >> text=Sign out");
     await p.waitForSelector("form");
     await p.fill("[name=user]", "reader");
     await p.fill("[name=pwd]", "wrong");
@@ -742,8 +742,8 @@ const tests = {
     same(await p.locator(".bs-danger [data-act=dropbucket]").isDisabled(), true);
     same(await p.evaluate(() => askFiles("drop", { bucket: "photos" }).then(() => "", e => e.message)).then(t => /There are files in this bucket/.test(t)), true);
     await p.screen("buckets");
-    await p.click("tr:has-text('photos') [data-act=bkmenu]");
-    await p.click("#bkpop >> text=Delete");
+    await p.click("tr:has-text('photos') [data-menu]");
+    await p.click("#pop >> text=Delete");
     await p.waitForSelector("dialog:has-text(\"photos isn't empty\")");
     await p.click("dialog button.main");
     await p.waitForSelector("[data-act=pickfile]");
@@ -1225,7 +1225,7 @@ const tests = {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
     await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a b/ü+%.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }) });
     await bucketsTab(p, "Keys");
-    await p.waitForSelector("text=There are no keys yet");
+    await p.waitForSelector("text=No program has a key yet");
     await p.click("[data-act=news3key]");
     await p.fill("dialog [name=label]", "Shop <img src=x>");
     await p.click("dialog button.main");
@@ -1288,7 +1288,7 @@ const tests = {
     await put("photos", "large.bin", "2026/film.bin"); await put("photos", "heron.png", "2026/heron.png"); await put("invoices", "invoice.pdf", "2026/12/invoice.pdf");
     // what the server says itself
     await tab("Monitoring");
-    await p.waitForFunction(() => document.querySelector("#storetiles .tile b").textContent === "3");
+    await p.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "3");
     same([await p.textContent("#storestate"), await wrong()], ["All is well", []]);
     // a program that gets a file with a link, and one that has no key
     const link = await p.evaluate(async () => { const k = await askS3Keys("create", { label: "Shop", access: [{ bucket: "photos", level: "read" }] }); return s3Url() + (await askFiles("link", { bucket: "photos", key: "2026/heron.png", id: k.id, seconds: 600, host: new URL(s3Url()).host })).link });
@@ -1395,6 +1395,38 @@ const tests = {
     await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
     await ended(a);
   },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("a"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "As the system", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
+  },
   async "metrics, databases, the search, the theme, and the way into a bucket"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
@@ -1439,7 +1471,7 @@ const tests = {
     const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "overview");
     await p.evaluate(async () => { for (const bucket of ["other", "photos"]) await askFiles("make", { bucket }) });
     await settingsTab(p);
-    await p.evaluate(() => { openBucket("photos"); return again() });
+    await p.evaluate(() => { openBucket("photos"); return toBucket(F.tab) });
     await p.waitForSelector("text=No key may use this bucket");
     // a key for this bucket, made here
     await p.click("[data-act=bskey]");
@@ -1523,7 +1555,7 @@ const tests = {
       await q.evaluate(user => api("signin", { user, db: "admin", pwd: "a long password" }), user);
       await q.reload();
       await q.waitForSelector(".who");
-      if (user === "looks") { await settingsTab(q); await q.evaluate(() => { openBucket("photos"); return again() }); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload], [data-act=copy], .bk-opener)").count(), 0) }
+      if (user === "looks") { await settingsTab(q); await q.evaluate(() => { openBucket("photos"); return toBucket(F.tab) }); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload], [data-act=copy], .bk-opener)").count(), 0) }
       may[user] = await q.evaluate(async () => { F.bucket = "photos"; const o = []; for (const a of [["settings"], ["uploads"], ["set", { setting: "cors", to: null, stamp: 0 }], ["giveupall", { until: new Date() }], ["giveup", { key: "later.bin" }], ["what"]]) o.push(await askBucket(...a).then(() => "yes", () => "no")); return o });
       await q.context().close();
     }
@@ -1647,16 +1679,25 @@ const tests = {
     await p.fill("#bkq", "nothing"); await p.waitForSelector("text=No bucket matches");
     await p.fill("#bkq", "zeb");
     // with the keyboard alone: the menu of a row, and in it to the last entry
-    await p.focus("#bklist [data-act=bkmenu]");
-    await p.keyboard.press("Enter"); await p.waitForSelector("#bkpop:popover-open");
-    await p.keyboard.press("Escape"); same(await p.evaluate(() => document.activeElement.dataset.act), "bkmenu");
+    await p.focus("#bklist [data-menu]");
+    await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    await p.keyboard.press("Escape"); same(await p.evaluate(() => document.activeElement.ariaLabel), "More for zebra");
     await wait(250);
     await p.keyboard.press("Enter"); await p.keyboard.press("End"); await p.keyboard.press("Enter");
     await p.fill("dialog input", "zebra"); await p.click("dialog button.danger"); await p.toast("Bucket deleted");
     await p.fill("#bkq", ""); same((await shown()).sort(), ["invoices", "photos"]);
     // from one bucket to another in the head
-    await p.click("tr[data-arg=photos] .bk-opener"); await p.click(".bk-pick"); await p.click("#bkpop [data-arg=invoices]");
+    await p.click("tr[data-arg=photos] .bk-opener"); await p.click(".bk-pick"); await p.click("#pop [data-arg=invoices]");
     await p.waitForSelector("h1:has-text('invoices')");
+    // the address says where one is: for a reload, for "Back", and for a link that someone has sent
+    const at = () => p.evaluate(() => location.hash);
+    same(await at(), "#files/invoices");
+    await p.click("[role=tab]:text('Settings')"); await p.waitForSelector(".bs-page"); same(await at(), "#buckets/invoices/settings");
+    await p.reload(); await p.waitForSelector(".bs-page"); await p.waitForSelector("h1:has-text('invoices')");
+    await p.goBack(); await p.waitForSelector("[role=tab][aria-selected=true]:text('Files')"); await p.waitForSelector("h1:has-text('invoices')");
+    await p.evaluate(() => { location.hash = "#buckets/gone/settings" }); await p.waitForSelector("text=There is no bucket gone");
+    await p.evaluate(() => { location.hash = "#buckets/monitoring" }); await p.waitForSelector("#storetiles");
+    await p.click("[role=tab]:text('Buckets')"); same(await at(), "#buckets"); same(await p.getAttribute("tr[data-arg=photos] a", "href"), "#files/photos");
     await ended(p);
   },
   async "settings of a bucket in both themes and at every width"() {
@@ -1674,7 +1715,7 @@ const tests = {
       await p.waitForSelector(".tiles");
       await p.screen("files");
       await p.evaluate(async () => {
-        openBucket("photos"); F.tab = "settings"; await again();
+        openBucket("photos"); await toBucket("settings");
         const all = { cors: [{ origins: ["https://shop.example", "http://localhost:3000"], methods: ["GET", "HEAD", "PUT", "POST"], headers: ["*"], shown: ["ETag"], age: 3600 }], versions: "on", public: { read: ["images/"], list: true, index: "index.html" }, most: { bytes: 1600000n, files: 1000n }, tags: [["team", "web"], ["costs", "marketing"]],
           rules: [{ id: "Old logs", on: true, prefix: "logs/", days: 30, oldDays: 7, oldKept: 3 }, { id: "Unfinished uploads", on: false, partsDays: 2 }] };
         for (const [k, to] of Object.entries(all)) await askBucket("set", { setting: k, to, stamp: BS.settings[k].stamp, sure: "photos" });
@@ -1688,7 +1729,7 @@ const tests = {
         await p.click(`main [data-act=${act}] >> nth=0`);
         await p.waitForSelector("dialog[open]");
         await fits("the form for " + name);
-        await p.click("dialog [data-act=cancel]");
+        await p.click("dialog .end [data-act=cancel]");
       }
       await ended(p);
     }
