@@ -158,7 +158,7 @@ const link = await getSignedUrl(s3, new GetObjectCommand({ Bucket: "photos", Key
 
 A link holds for a week at most, and ends early when its access key is stopped or renewed. Whoever has it can use it, so keep the time short. To open a whole folder to everyone, without links, [set a bucket policy](file-buckets.md#make-a-folder-public-with-a-bucket-policy).
 
-## Upload from a browser
+## Let a browser download or upload
 
 The browser sends the file straight to KalkiDB, with a link that your server made for this one upload:
 
