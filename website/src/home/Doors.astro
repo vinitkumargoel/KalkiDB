@@ -1,56 +1,146 @@
 ---
 import GuideLink from "./GuideLink.astro";
+
+// The command that opens every door, in the order of the rows below. `lights` names the rows that each part opens.
+const command = [
+  { part: "kalkidb", label: "database, dashboard", id: "program", to: "database" },
+  { part: "--auth", label: "sign-in", id: "auth" },
+  { part: "--s3 31017", label: "S3 files", id: "files", to: "files" },
+  { part: "--mcp 29017", label: "AI agents", id: "agents", to: "agents" },
+  { part: "--http 30017", label: "HTTP API", id: "http", to: "http" },
+];
+
 const doors = [
-  { port: "27017", page: "move-from-mongodb", link: "Move from MongoDB", name: "MongoDB's protocol", text: "For every MongoDB driver, mongosh, mongodump and mongorestore, and for the shell that comes with KalkiDB." },
-  { port: "28017", name: "The dashboard", text: "Browse and edit data, build indexes, find slow queries and manage users, in your browser." },
-  { port: "29017", page: "ai-agents", link: "Let an agent in", name: "AI agents", option: "--mcp 29017", text: "Claude Code, Codex and Cursor read the collections you allow. A change can wait for your approval." },
-  { port: "30017", page: "http-api", link: "Connect over HTTP", name: "HTTP", option: "--http 30017", text: "For Cloudflare Workers and anything else that sends web requests. Each key opens only the collections you choose." },
-  { port: "31017", page: "files", link: "Store files", name: "Files, as with S3", option: "--s3 31017", text: "Images, documents and backups beside your data, through the S3 libraries you already use." },
+  {
+    id: "database", port: "27017", main: true, name: "MongoDB-compatible database",
+    text: "Your application, with the MongoDB driver it has, and mongosh, mongodump and mongorestore.",
+    page: "move-from-mongodb", link: "Move from MongoDB",
+    start: "kalkidb", safe: "Listens to this machine only. Without --auth nobody signs in, and it won't open to others unless you say --noAuth.",
+  },
+  {
+    id: "files", port: "31017", main: true, name: "S3-compatible file storage",
+    text: "The S3 libraries you use, such as boto3 and the AWS SDKs, and the aws command line. For images, documents and backups.",
+    note: "New in December 2026: keep a copy of what you can't lose.",
+    page: "files", link: "Store files over S3",
+    start: "kalkidb --auth --s3 31017", safe: "Off until you ask. A request needs a key or a signed link, unless you open a bucket for reading.",
+  },
+  {
+    id: "dashboard", port: "28017", name: "Web dashboard",
+    text: "You, in a browser: documents, indexes, files, slow queries, logs and users.",
+    page: "dashboard", link: "Tour the dashboard",
+    start: "kalkidb", safe: "Open from the start, to this machine only. There is no default password.",
+  },
+  {
+    id: "agents", port: "29017", name: "AI agents, over MCP",
+    text: "Claude Code, Codex, Cursor and other agents that speak the Model Context Protocol.",
+    page: "ai-agents", link: "Connect an AI agent",
+    start: "kalkidb --auth --mcp 29017", safe: "An agent sees only the collections you allow. At first it can only read; a change can wait for your approval.",
+  },
+  {
+    id: "http", port: "30017", name: "HTTP API for Cloudflare Workers",
+    text: "Workers, and programs in any language that can send a web request but can't keep a connection open.",
+    page: "http-api", link: "Query the database over HTTP",
+    start: "kalkidb --auth --http 30017", safe: "Each key opens only the collections you choose. Requests from web pages are refused.",
+  },
+  {
+    id: "library", name: "Embedded library, no server",
+    text: "Python, Node.js, Rust and C programs on Linux that keep their data in a directory, as SQLite does in a file. You build the package yourself for now.",
+    page: "embedded", link: "Use KalkiDB as a library",
+    start: 'kalkidb.Client("./data")', safe: "No port and no passwords: whoever can read the directory can read the data.",
+  },
 ];
 ---
 
 <section class="wrap doors" aria-labelledby="doors">
   <header>
-    <h2 id="doors">One program with five doors</h2>
-    <p class="lead">There is nothing to install beside it. Two doors are open from the start, to the same machine only. The other three open when you ask, with sign-in turned on, and each program gets a key of its own.</p>
+    <h2 id="doors">One server for your database and your S3 files</h2>
+    <p class="lead">A single program, written in Rust, with five doors and nothing to install beside it. Two are open from the start, to your own machine. The other three open when you ask, with sign-in turned on.</p>
   </header>
+
+  <figure>
+    <figcaption class="muted">One command opens all five. Each number is the usual port, and you can choose another.</figcaption>
+    <div class="command">
+      {command.map(({ part, label, id, to }) => {
+        const Tag = to ? "a" : "span";
+        return (
+          <Tag class="part" data-part={id} href={to && `#door-${to}`}>
+            <code>{part}</code>
+            <span>{label}</span>
+          </Tag>
+        );
+      })}
+    </div>
+  </figure>
+
   <ul>
     {doors.map((door) => (
-      <li>
-        <span class="port">{door.port}</span>
-        <div>
+      <li id={`door-${door.id}`} class:list={{ main: door.main }}>
+        {door.port ? <p class="port"><span class="sr">Port </span>{door.port}</p> : <p class="port none">No port</p>}
+        <div class="who">
           <h3>{door.name}</h3>
-          <p class="muted">{door.text} {door.page && <GuideLink page={door.page}>{door.link}</GuideLink>}</p>
+          <p class="muted">{door.text}</p>
+          {door.note && <p class="note">{door.note}</p>}
+          <p class="more"><GuideLink page={door.page}>{door.link}</GuideLink></p>
         </div>
-        <span class="open">{door.option ? <code>{door.option}</code> : "Open from the start"}</span>
+        <dl>
+          <dt>Start</dt>
+          <dd><code>{door.start}</code></dd>
+          <dt>By default</dt>
+          <dd class="muted">{door.safe.split(/(--\w+)/).map((bit) => (bit.startsWith("--") ? <span class="flag">{bit}</span> : bit))}</dd>
+        </dl>
       </li>
     ))}
-    <li>
-      <span class="port none">No port</span>
-      <div>
-        <h3>Inside your application</h3>
-        <p class="muted">KalkiDB is a library too: it keeps its data in a directory, as SQLite does in a file. For Python, Node.js, Rust and C, on Linux. <GuideLink page="embedded">Use the library</GuideLink></p>
-      </div>
-      <span class="open"><code>kalkidb.Client("./data")</code></span>
-    </li>
   </ul>
 </section>
 
 <style>
   header { display: grid; gap: 1.25rem; }
-  ul { margin: clamp(2rem, 5vw, 3.5rem) 0 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
-  li { display: grid; grid-template-columns: 15rem minmax(0, 1fr) 14rem; gap: 0.5rem 2rem; align-items: baseline; padding-block: 1.5rem; border-bottom: 1px solid var(--line); }
-  li p { margin-top: 0.25rem; max-width: var(--measure); }
-  .port { font-size: clamp(2rem, 1.4rem + 2vw, 3.25rem); font-weight: 600; line-height: 1; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
-  .port.none { color: var(--muted); }
-  .open { justify-self: end; color: var(--muted); font-size: var(--text-small); }
-  .open code { color: var(--ink); font-size: 0.875rem; white-space: nowrap; }
-  @media (max-width: 60rem) {
-    li { grid-template-columns: 9.5rem minmax(0, 1fr); }
-    .open { grid-column: 2; justify-self: start; }
+  figure { margin: clamp(2rem, 5vw, 3rem) 0 0; display: grid; gap: 0.75rem; }
+  figcaption { font-size: var(--text-small); }
+  .command { width: fit-content; max-width: 100%; display: flex; flex-wrap: wrap; gap: 0.25rem; padding: 0.75rem; background: var(--card); border: 1px solid var(--line); border-radius: var(--round); }
+  .part { display: grid; gap: 0.125rem; align-content: center; min-height: 2.75rem; padding: 0.5rem 0.875rem; border-radius: var(--round-small); border-bottom: 2px solid transparent; text-decoration: none; }
+  .part code { font-size: clamp(0.9375rem, 0.8rem + 0.6vw, 1.25rem); white-space: nowrap; }
+  .part span { color: var(--muted); font-size: var(--text-small); -webkit-user-select: none; user-select: none; }
+  a.part:hover { background: var(--panel); }
+
+  ul { margin: clamp(2rem, 5vw, 3rem) 0 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+  li { display: grid; grid-template-columns: 11rem minmax(0, 1fr) minmax(0, 24rem); gap: 1rem 2rem; align-items: start; padding: 1.75rem 0.75rem; border-bottom: 1px solid var(--line); transition: background 0.15s; }
+  li:hover, li:focus-within, li:target { background: var(--card); }
+  .port { font-size: clamp(1.5rem, 1.2rem + 0.9vw, 2rem); font-weight: 500; line-height: 1; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .main .port { font-size: clamp(2.25rem, 1.4rem + 2.4vw, 3.5rem); font-weight: 600; letter-spacing: -0.04em; color: var(--ink); }
+  .main h3 { font-size: clamp(1.25rem, 1.05rem + 0.7vw, 1.625rem); }
+  .who { display: grid; gap: 0.375rem; max-width: var(--measure); }
+  .note { font-size: var(--text-small); }
+  .more a { display: inline-block; padding-block: 0.25rem; font-weight: 500; }
+  dl { margin: 0; display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); gap: 0.5rem 0.75rem; align-items: baseline; font-size: var(--text-small); line-height: 1.5; }
+  dt { color: var(--muted); }
+  dd { margin: 0; }
+  dd code { font-size: 0.875rem; overflow-wrap: anywhere; }
+  .flag { white-space: nowrap; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+  /* Pointing at a door, or reaching it with the keyboard or a link, lights the parts of the command that open it, and the other way round. */
+  .doors:has(:is(#door-database, #door-dashboard):is(:hover, :focus-within, :target)) [data-part="program"],
+  .doors:has(#door-files:is(:hover, :focus-within, :target)) :is([data-part="auth"], [data-part="files"]),
+  .doors:has(#door-agents:is(:hover, :focus-within, :target)) :is([data-part="auth"], [data-part="agents"]),
+  .doors:has(#door-http:is(:hover, :focus-within, :target)) :is([data-part="auth"], [data-part="http"]) { background: var(--panel); border-bottom-color: var(--accent); }
+  .doors:has([data-part="program"]:is(:hover, :focus-visible)) :is(#door-database, #door-dashboard),
+  .doors:has([data-part="files"]:is(:hover, :focus-visible)) #door-files,
+  .doors:has([data-part="agents"]:is(:hover, :focus-visible)) #door-agents,
+  .doors:has([data-part="http"]:is(:hover, :focus-visible)) #door-http { background: var(--card); }
+
+  @media (max-width: 62rem) {
+    li { grid-template-columns: 9rem minmax(0, 1fr); }
+    dl { grid-column: 2; }
   }
-  @media (max-width: 38rem) {
-    li { grid-template-columns: 1fr; }
-    .open { grid-column: 1; }
+  @media (max-width: 40rem) {
+    .command { width: auto; flex-direction: column; }
+    .part { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.75rem; }
+    li { grid-template-columns: minmax(0, 1fr); padding-inline: 0; }
+    li:hover, li:focus-within, li:target { background: transparent; }
+    dl { grid-column: 1; margin-top: 0.25rem; }
+  }
+  @media (pointer: coarse) {
+    .more a { padding-block: 0.625rem; }
   }
 </style>
