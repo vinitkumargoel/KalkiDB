@@ -25,3 +25,22 @@ npm run build      # writes dist/
 - **Nothing loads from other sites:** fonts and scripts are part of the build.
 - **`published` in `src/site.ts`** is off while the repository is private. Turn it on in the change that makes it public: the links to GitHub and the commands to install then appear.
 - **`SITE_URL=https://… npm run build`** puts the public address into the pages, for search engines.
+
+## Put it online
+
+The site runs on [Cloudflare Workers](https://developers.cloudflare.com/workers/static-assets/) as plain files. `wrangler.jsonc` says how they are served, and `public/_headers` which headers they get.
+
+1. In Cloudflare's dashboard, make a Worker from this repository. Name it `kalkidb-website`, as in `wrangler.jsonc`, and give it these settings:
+
+   | Setting | Value |
+   | --- | --- |
+   | Git branch | `main` |
+   | Root directory | `website` |
+   | Build command | `npm run build` |
+   | Deploy command | `npx wrangler deploy` |
+   | Build variable `SITE_URL` | `https://` and the domain, once there is one |
+
+   **The first build makes the site public,** at an address that ends in `workers.dev`. From then on, each change on `main` goes online by itself.
+2. Once the domain is in the same Cloudflare account, put it into `routes` in `wrangler.jsonc` and set `SITE_URL`.
+
+To see the site as Cloudflare serves it, without putting it online: `npm run build && npx wrangler dev`.
