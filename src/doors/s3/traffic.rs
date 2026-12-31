@@ -172,6 +172,7 @@ fn what(m: Method, q: &Query, bucket: &str, file: &str, about: &'static str, cop
         Options => ("preflight", None),
         Get if about == "versions" => ("list versions", lists),
         _ if !about.is_empty() => (about, None),
+        Post if bucket.is_empty() => ("temporary key", None),
         Get if bucket.is_empty() => ("list buckets", lists),
         Get if file.is_empty() => (if q.has("uploads") { "list uploads" } else { "list" }, lists),
         Get => {

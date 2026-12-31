@@ -2711,6 +2711,80 @@ const tests = {
     await ended(p);
   },
 
+  async "temporary keys for files"() {
+    const at = await freePort(), server = await serve("--auth", "--s3", String(at)), p = await begin(server, "buckets/keys");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.run('{ createUser: "looks", pwd: "looks", roles: [{ role: "read", db: "kalkidb_files" }] }');
+    await p.evaluate(() => again());
+    same(await p.textContent(".tk-none"), "None now. This list has those that this server made or was shown since it started.");
+    // one is made, and its three parts are shown once
+    await p.click("[data-act=tempnew]");
+    await p.fill("#dlg [name=label]", "Phone <7>");
+    await p.fill("#dlg [name=folder]", "/uploads/");
+    await p.click("#dlg .end button.main");
+    await p.waitForSelector("#dlg .err:has-text('Choose the bucket')");
+    await p.selectOption("#dlg [name=bucket]", "photos");
+    await p.check("#dlg [name=may][value=put]");
+    await p.selectOption("#dlg [name=seconds]", "900");
+    await p.shot("temporary-new");
+    await p.click("#dlg .end button.main");
+    await p.waitForSelector("#dlg:has-text('Session token')");
+    await p.shot("temporary-made");
+    const [id, secret, token] = await p.$$eval("#dlg .copy code", all => all.map(e => e.textContent));
+    same([/^KALKT\w{15}$/.test(id), secret.length, token.length > 200], [true, 40, true]);
+    await p.click("#dlg .end button.main");
+    const row = `#tempkeys tr:has-text("${id}")`;
+    same((await p.$$eval(`${row} td`, all => all.map(e => e.textContent))).slice(0, 4), [`Phone <7>${id}`, "adminUser", "14 minutes", "0"]);
+    same(await p.evaluate(async s => { await again(); return document.body.innerHTML.includes(s) }, secret), false);
+    // a request signed with it, as a program would: it stores in its folder and nowhere else
+    const send = async (key, method = "PUT") => {
+      const sha = x => createHash("sha256").update(x).digest("hex"), mac = (k, x) => createHmac("sha256", k).update(x).digest(), body = method === "PUT" ? "x" : "", time = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), scope = `${time.slice(0, 8)}/us-east-1/s3/aws4_request`;
+      const h = { host: `127.0.0.1:${at}`, "x-amz-content-sha256": sha(body), "x-amz-date": time, "x-amz-security-token": token }, names = Object.keys(h).join(";");
+      const text = `AWS4-HMAC-SHA256\n${time}\n${scope}\n${sha(`${method}\n/photos/${key}\n\n${Object.entries(h).map(([k, v]) => `${k}:${v}\n`).join("")}\n${names}\n${sha(body)}`)}`;
+      const signature = mac(scope.split("/").reduce(mac, "AWS4" + secret), text).toString("hex");
+      return (await fetch(`http://127.0.0.1:${at}/photos/${key}`, { method, headers: { ...h, authorization: `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=${names}, Signature=${signature}` }, ...body && { body } })).status;
+    };
+    same([await send("uploads/a"), await send("uploads/a", "GET"), await send("b")], [200, 403, 403]);
+    await until(p, `$('#tempkeys tr td.n')?.textContent === "3"`);
+    await p.shot("temporary-list");
+    await p.click("[data-act=temphow]");
+    await p.waitForSelector("#dlg:has-text('assume-role-with-web-identity')");
+    await p.shot("temporary-programs");
+    await p.click("#dlg .end button.main");
+    // ended early
+    await p.click(`${row} [data-act=tempend]`);
+    await p.click("#dlg .end button.danger");
+    await p.toast("Ended.");
+    await p.waitForSelector(".tk-none");
+    same(await send("uploads/a"), 400);
+    // a lasting key ends all that came from it
+    await p.run('{ manageS3Keys: "create", label: "shop", access: [{ bucket: "photos", level: "read" }] }');
+    await p.evaluate(() => again());
+    await p.click("[data-act=s3key]");
+    await p.click("[data-act=tempendall]");
+    await p.click("#dlg .end button.danger");
+    await p.toast("Ended.");
+    same(p.wrong, []);
+    // who may see no keys makes some for themselves, and none that writes
+    const q = await openAs(server, "looks", "looks");
+    await q.screen("buckets/keys");
+    await q.click("[data-act=tempnew]");
+    same(await q.$$eval("#dlg [name=may]", all => all.map(e => e.value)), ["read", "get"]);
+    await q.fill("#dlg [name=label]", "mine");
+    await q.click("#dlg .end button.main");
+    await q.click("#dlg:has-text('Session token') .end button.main");
+    await q.waitForSelector("#tempkeys tr:has-text('mine')");
+    same(q.wrong, []);
+    for (const [name, width, theme] of [["phone", 360, "light"], ["dark", 1360, "dark"]]) {
+      const r = await p.context().browser().newContext({ viewport: { width, height: 860 }, colorScheme: theme, storageState: await p.context().storageState() }), t = await r.newPage();
+      await t.goto(server.base + "/#buckets/keys");
+      await t.waitForSelector("#tempkeys tr:has-text('mine')");
+      same(await t.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      if (shots) await t.screenshot({ path: `${shots}/temporary-${name}.png`, fullPage: true });
+      await t.click("[data-act=tempnew]");
+      if (shots) await t.waitForTimeout(400), await t.screenshot({ path: `${shots}/temporary-${name}-new.png` });
+    }
+  },
   async "it only asks while someone looks"() {
     const server = await serve(), p = await open(server), asked = [];
     await p.waitForSelector(".tiles");

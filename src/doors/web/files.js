@@ -126,7 +126,7 @@ const FILE_ACTS = {
   adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
   s3key: (i, tr) => {
     const k = F.keys[i];
-    openSide(esc(plain(k.label || "Unnamed")), `<div class="row">${btn("edits3key", "Change", "main", i)}${btn("stops3key", k.stopped ? "Start again" : "Stop", "", i)}${btn("renews3key", "New secret", "", i)}${btn("dels3key", "Delete", "danger", i)}</div>${k.renew ? alert("This key came back from a backup without its secret. Give it a new one before it can be used.", "warn") : ""}
+    openSide(esc(plain(k.label || "Unnamed")), `<div class="row">${btn("edits3key", "Change", "main", i)}${btn("stops3key", k.stopped ? "Start again" : "Stop", "", i)}${btn("renews3key", "New secret", "", i)}${btn("tempendall", "End its temporary keys", "", k.id)}${btn("dels3key", "Delete", "danger", i)}</div>${k.renew ? alert("This key came back from a backup without its secret. Give it a new one before it can be used.", "warn") : ""}
 <section><h3>Key id</h3>${copy(k.id)}</section>${facts([["State", s3KeyState(k)], ...k.access.map((a, n) => [n ? "" : "Permissions", `${esc(s3Place(a))}<br><span class="help">${S3_MAY[a.level]}</span>`]), k.from?.length && ["Addresses", esc(k.from.join(", "))], ["Requests", `${num(k.calls || 0)} since the server started`], ["Expires", k.expires ? day(k.expires) : "Never"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
   },
   edits3key: i => { const k = F.keys[i]; ask(`Change ${esc(plain(k.label || k.id))}`, s3Form(k), "Save", async f => { await askS3Keys("update", { id: k.id, expires: null, ...s3From(f) }); await again(); say("Saved. It holds from the next request.") }) },

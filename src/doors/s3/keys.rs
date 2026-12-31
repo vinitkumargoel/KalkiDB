@@ -6,6 +6,7 @@
 use super::allow::{Facts, Need, Place, Rights, places, put_places};
 use super::no::{No, busy, denied};
 use super::people;
+use super::temp::{self, Parent, Temp};
 use crate::base::clock::now_ms;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
@@ -23,9 +24,10 @@ use crate::replication::files::elsewhere;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex};
 
-static KIND: Kind = Kind { user: KEEPS.user, key: "KALKI", field: KEEPS.field, gone: "There is no such key any more." };
+pub(super) static KIND: Kind = Kind { user: KEEPS.user, key: "KALKI", field: KEEPS.field, gone: "There is no such key any more." };
 pub const MOST_PLACES: usize = 200;
 /// The id and the secret are as long as those of AWS, since some programs count.
 const ID_LEN: usize = 20;
@@ -35,7 +37,7 @@ const SECRET_LEN: usize = 40;
 pub struct S3Key {
     pub id: String,
     pub secret: String,
-    key: Key,
+    pub(super) key: Key,
     /// What it may do: what is said below, and what its groups may.
     pub rights: Rights,
     /// What it was given itself.
@@ -43,6 +45,8 @@ pub struct S3Key {
     /// The names of its policies and groups.
     policies: Vec<String>,
     groups: Vec<String>,
+    /// What a key has that ends by itself (temp.rs).
+    pub temp: Option<Temp>,
 }
 impl S3Key {
     /// The one with this id. None: there is none, or it has lost its secret, as one that comes from a dump has.
@@ -53,12 +57,17 @@ impl S3Key {
     }
     /// None: an ordinary user.
     fn of(cat: &Catalog, u: &User) -> Option<S3Key> {
-        // (some of them are no keys: they keep what events are signed with and where they go, the settings of alerts, and policies and groups)
-        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER].contains(&&u.name[..]))?;
+        // (some of them are no keys: they keep what events are signed with and where they go, the settings of alerts,
+        // policies and groups, and the secret of temporary keys)
+        let d = KIND.settings(u).filter(|_| ![files::events::KEEPER, files::events::targets::KEEPER, alerts::KEEPER, people::KEEPER, temp::KEEPER].contains(&&u.name[..]))?;
         let key = Key::of(&KIND, u, d)?;
         let (places, policies, groups) = (places(d).unwrap_or_default(), people::words(d, "policies"), people::words(d, "groups"));
         let rights = people::rights(cat, &key.id, &places, &policies, &groups);
-        Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, rights, places, policies, groups })
+        Some(S3Key { id: key.id.clone(), secret: opt_str(d, KEEPS.secret).unwrap_or("").into(), key, rights, places, policies, groups, temp: None })
+    }
+    /// One that is kept nowhere but in its token.
+    pub(super) fn temporary(id: &str, secret: String, key: Key, rights: Rights, temp: Temp) -> S3Key {
+        S3Key { secret, key, rights, temp: Some(temp), ..S3Key::empty(id.into(), "") }
     }
     fn new(by: &str) -> S3Key {
         let id = format!("{}{}", KIND.key, random(ID_LEN - KIND.key.len(), b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"));
@@ -73,7 +82,7 @@ impl S3Key {
         cat.users.iter().filter(|u| u.name != people::KEEPER).filter_map(|u| KIND.settings(u)).filter_map(|d| Some((opt_str(d, "label")?, d)))
     }
     fn empty(id: String, by: &str) -> S3Key {
-        S3Key { id: id.clone(), secret: String::new(), key: Key::with(&KIND, id, by), rights: Rights::default(), places: vec![], policies: vec![], groups: vec![] }
+        S3Key { id: id.clone(), secret: String::new(), key: Key::with(&KIND, id, by), rights: Rights::default(), places: vec![], policies: vec![], groups: vec![], temp: None }
     }
     pub fn label(&self) -> &str {
         &self.key.label
@@ -81,16 +90,27 @@ impl S3Key {
     /// Says later whether this key may still do these things: whether it is there, with the same secret, not stopped, and with the rights that
     /// it takes. A request that takes long asks each time before it changes something (files/which.rs).
     pub fn still(&self, srv: &Arc<Server>, from: &Peer, needs: Vec<Need>, facts: Facts) -> files::Still {
-        let (srv, id, secret, user, client, server) = (srv.clone(), self.id.clone(), self.secret.clone(), self.key.user, from.client, from.server);
+        let (srv, id, token, secret, user, client, server) = (srv.clone(), self.id.clone(), self.temp.as_ref().map(|t| t.token.clone()), self.secret.clone(), self.key.user, from.client, from.server);
         Arc::new(move || {
             let cat = srv.db.catalog()?;
-            let now = S3Key::find(&srv, &id).filter(|k| k.key.user == user && k.secret == secret && k.key.barred(&cat, client, server).is_none());
+            let now = temp::any(&srv, &id, token.as_deref()).ok().filter(|k| k.key.user == user && k.secret == secret && k.barred(&cat, client, server).is_none());
             if now.is_some_and(|k| needs.iter().all(|n| k.rights.has(n, &facts))) { Ok(()) } else { err(UNAUTHORIZED, "This key may not do that any more.") }
         })
     }
+    /// The lasting key or the user that a temporary key comes from, and for others the key itself: all of one share what one may take.
+    pub fn behind(&self) -> String {
+        self.temp.as_ref().map_or(self.id.clone(), |t| t.parent.name())
+    }
+    fn barred(&self, cat: &Catalog, client: IpAddr, server: IpAddr) -> Option<Barred> {
+        match &self.temp {
+            Some(t) if t.ends <= now_ms() => Some(Barred::Expired),
+            Some(Temp { parent: Parent::User(..), .. }) => (!cat.users.iter().any(|u| u.id == self.key.user && auth::admits(cat, u, client, server))).then_some(Barred::Address),
+            _ => self.key.barred(cat, client, server),
+        }
+    }
     /// Lets it in, or says why it can't come in now. Its signature is right.
     pub fn enter(&self, srv: &Arc<Server>, from: &Peer) -> Result<(), No> {
-        let barred = self.key.barred(&*srv.db.catalog().map_err(|_| busy())?, from.client, from.server);
+        let barred = self.barred(&*srv.db.catalog().map_err(|_| busy())?, from.client, from.server);
         let mut all = lock(&USES);
         // (those of deleted keys)
         if all.len() > 10_000 {
@@ -99,6 +119,9 @@ impl S3Key {
         let u = all.entry(self.key.user).or_default();
         let why = match barred {
             None => {
+                if let Some(t) = &self.temp {
+                    t.used(&self.id, from.client);
+                }
                 (u.calls, u.last) = (u.calls + 1, now_ms());
                 if u.last - u.kept >= KEPT_EVERY {
                     u.kept = u.last;
@@ -107,6 +130,7 @@ impl S3Key {
                 }
                 return Ok(());
             }
+            Some(Barred::Stopped) if self.temp.is_some() => "The key that this temporary key comes from has been stopped.",
             Some(Barred::Stopped) => "This key has been stopped.",
             Some(Barred::Expired) => "This key has expired.",
             Some(Barred::Address) => "This key may not be used from this address.",
@@ -114,14 +138,18 @@ impl S3Key {
         let tells = u.told.tells();
         drop(all);
         if tells {
-            report::say('W', "ACCESS", &format!("s3: refused {} ({}) from {}: {why}", self.key.name(), self.key.label, from.client));
+            report::say('W', "ACCESS", &format!("s3: refused {}{} ({}) from {}: {why}", KIND.user, self.id, self.key.label, from.client));
         }
         Err(denied(why))
     }
 
     /// Writes down that it is used now. The request need not wait for that. A member that is not primary can't write, and doesn't.
     fn keep_use(&self, srv: &Arc<Server>) {
-        let (srv, id) = (srv.clone(), self.id.clone());
+        // (behind a temporary key there may be a user, of whom nothing is kept here)
+        if self.key.id.is_empty() {
+            return;
+        }
+        let (srv, id) = (srv.clone(), self.key.id.clone());
         let write = move || {
             if elsewhere(&srv).is_none()
                 && let Err(e) = files::Files::new(&srv).used(&id, now_ms())
@@ -182,7 +210,7 @@ impl S3Key {
     }
 }
 /// Letters that nobody can guess. A byte that would favour some of them is passed over.
-fn random(n: usize, letters: &[u8]) -> String {
+pub(super) fn random(n: usize, letters: &[u8]) -> String {
     let even = 256 - 256 % letters.len();
     let all = std::iter::repeat_with(random_bytes::<64>).flatten().map(usize::from).filter(|b| *b < even);
     all.map(|b| letters[b % letters.len()] as char).take(n).collect()

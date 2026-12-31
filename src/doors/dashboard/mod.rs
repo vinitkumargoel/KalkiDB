@@ -6,7 +6,7 @@ mod files;
 mod logins;
 mod logs;
 mod second;
-mod sso;
+pub mod sso;
 mod storage;
 mod stored;
 
@@ -149,10 +149,7 @@ impl Dashboard {
             Ok(n) => n,
             Err(a) => return a,
         };
-        // a user that is made for this is of $external, which has no passwords; one that is there already may sign in too
-        let user = srv.db.catalog().ok().and_then(|c| {
-            ["$external", "admin"].iter().find_map(|db| c.users.iter().find(|u| u.db == *db && u.name == name && u.settings_field().is_none()).cloned())
-        });
+        let user = srv.db.catalog().ok().and_then(|c| sso::user(&c, &name).cloned());
         let Some(u) = user else { return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one.")) };
         sso::go("/", self.logins.open(&u, encrypted) + &sso.done(encrypted))
     }

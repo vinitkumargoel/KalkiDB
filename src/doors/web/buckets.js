@@ -43,13 +43,13 @@ V.buckets = {
     const [name] = rest();
     if (atSettings()) { F.tab = "settings"; await loadBuckets(); openNamed(name); return loadBucketTab() }
     F.all = Object.keys(BUCKETS_AT).find(k => name && BUCKETS_AT[k] === name) || "buckets";
-    await Promise.all([loadBuckets(), F.all === "keys" ? loadS3Keys() : F.all === "use" ? null : loadStorage()]);
+    await Promise.all([loadBuckets(), F.all === "keys" ? Promise.all([loadS3Keys(), tempKeys.load()]) : F.all === "use" ? null : loadStorage()]);
   },
   html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.writes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
-    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: s3KeysPage, use: usePage }[F.all](),
+    + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, keys: () => s3KeysPage() + tempKeys.part(), use: usePage }[F.all](),
   crumbs: () => atSettings() ? F.bucket ? [[F.bucket, placeUrl(F.bucket, F.folder)], "Settings"] : [F.lost] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
-  get tick() { return F.all === "overview" && !atSettings() ? storageTick : undefined },
-  show: storageShow,
+  get tick() { return F.all === "overview" && !atSettings() ? storageTick : F.all === "keys" && !atSettings() ? tempKeys.tick : undefined },
+  show: () => F.all === "keys" ? tempKeys.show() : storageShow(),
 };
 const noBuckets = () => empty("buckets", "There are no buckets yet", `A bucket holds files such as images, backups and exports. ${F.writes ? "Create one here, or let a program do it over S3." : "Your user may not make one."}`, F.writes ? btn("newbucket", "Create bucket", "main") : "");
 
