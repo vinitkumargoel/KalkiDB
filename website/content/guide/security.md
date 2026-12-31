@@ -175,9 +175,9 @@ The Linux packages run the server as a user of its own, which may not change the
 
 ## Before you go live
 
-- [ ] `--auth` is on, and the first user exists
-- [ ] each application has its own user with rights for its own database
-- [ ] TLS is on for every connection that leaves the machine
-- [ ] the firewall opens only the ports in use, and not the dashboard's
-- [ ] key files and password files can be read by the server's user only
-- [ ] [backups](backups.md) run, are encrypted, and a restore was tried
+- `--auth` is on, and the first user exists
+- each application has its own user with rights for its own database
+- TLS is on for every connection that leaves the machine
+- the firewall opens only the ports in use, and not the dashboard's
+- key files and password files can be read by the server's user only
+- [backups](backups.md) run, are encrypted, and a restore was tried
