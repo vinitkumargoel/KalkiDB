@@ -42,8 +42,9 @@ pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
     if !cx.srv.auth || !cx.may(&On::Ns(cx.db, name), "find") {
         return Ok(());
     }
-    let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El::MISSING);
-    if p.t == ARRAY && crate::commands::seen::asks_others(&cx.sess.users, &p) {
+    // (a view without a pipeline shows all of what it is on, which has to be allowed all the same)
+    let p = get(cx.body, b"pipeline").filter(|p| p.t == ARRAY).unwrap_or(El { t: ARRAY, key: b"", v: EMPTY });
+    if crate::commands::seen::asks_others(&cx.sess.users, &p) {
         cx.need(On::Cluster, "listSessions")?;
     }
     crate::commands::cmd::reads(cx.db, on, &p)?.iter().try_for_each(|(db, c, act)| cx.need(On::Ns(db, c), act))
