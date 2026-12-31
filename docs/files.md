@@ -262,6 +262,40 @@ db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 
 S3's own setting (`put-bucket-notification-configuration`) names queues and functions of Amazon, which the server can't reach. It is refused.
 
+### Keep a copy on another server
+
+A bucket can have live copies on up to ten other servers: KalkiDB, MinIO, Amazon S3 or any other that speaks S3. A replica set keeps all data on several machines that belong together. This is for one bucket, and for a server that has
+nothing else to do with this one. Make the bucket and a key for it there, then name both here, or in the bucket's settings on the dashboard:
+
+```js
+db.adminCommand({ manageBucketCopies: "create", bucket: "photos", url: "https://files.eu.example.com", to: "photos-copy", accessKey: "KALKI…", secretKey: "…" })
+// { id: '4f0c2a9b7e11', arn: 'arn:kalkidb:replication::4f0c2a9b7e11:photos-copy', ok: 1 }     once the other server was reached with this key
+```
+
+More fields: `prefix` copies only names that begin so. `deletes: true` deletes there what is deleted here from then on; without it, files stay there. `existing: false` leaves out files that were here before. `region` is for clouds that have them.
+
+- **What is copied** is each file as it is now, with its type, headers, own headers and tags, within moments of a change. Large files go in the same parts, so the ETag is the same too. Older versions stay here. If the bucket there
+  keeps versions, it keeps its own.
+- **Uploads never wait** for the other server. If it is away, what changed is remembered, across restarts, kills and a change of the primary, and is copied when it is back. A large file goes on where it broke off. A file
+  that changed many times meanwhile is sent once.
+- **If the other server refuses a file**, the rest goes on, and that file is tried again, at last every 15 minutes. `list` and the dashboard say which and why.
+- **Files that only the other server has** are never touched. `compare` looks through all files and sends what is missing or different there. It compares content, not headers and tags.
+- **Two servers may copy to each other.** What came as a copy is not copied on, so nothing goes in circles, nor from a second server to a third. If the same file is changed on both within moments, it can end up different on each: write it on one side.
+- **Only public addresses**, as for events. `--bucketCopiesTo 10.0.0.0/8` names private ones that are allowed.
+- The secret is kept as those of S3 keys are, and never shown. A copy of the server that is made from a backup copies to the same places: start it without a way to them, if you only want to look at it.
+
+```js
+db.adminCommand({ manageBucketCopies: "list", bucket: "photos" })       // waiting, last (when a file was copied), failing: {since, why}, refused, files: [{key, why}]
+db.adminCommand({ manageBucketCopies: "test", bucket: "photos", id: "4f0c…" })                    // { reached: true }
+db.adminCommand({ manageBucketCopies: "update", bucket: "photos", id: "4f0c…", on: false })       // or prefix, deletes, region, accessKey and secretKey
+db.adminCommand({ manageBucketCopies: "update", bucket: "photos", id: "4f0c…", on: true })        // copies what changed meanwhile
+db.adminCommand({ manageBucketCopies: "compare", bucket: "photos", id: "4f0c…" })
+db.adminCommand({ manageBucketCopies: "delete", bucket: "photos", id: "4f0c…" })                  // the files there stay
+```
+
+S3's own setting has the rules: which prefixes and tags go where, with priorities. Programs read and set it with `get-bucket-replication` and `put-bucket-replication`, once the other server is known here. As `Destination` they give its ARN from
+above, or `arn:aws:s3:::photos-copy` if only one place has this bucket name. `head-object` says `ReplicationStatus`: `PENDING`, `COMPLETED` or `FAILED`.
+
 **From a program that is connected to the database**, a change stream on the files does the same without a web address. It needs a replica set, which can have a single member (`--replSet`, with a `--keyFile`), and a user who may read `kalkidb_files`:
 
 ```python
@@ -343,9 +377,10 @@ Point both `files.example.com` and `*.files.example.com` to the server, and give
 | **Forms** | uploads by HTML form with a signed policy (version 4). [More about them](#a-form-in-a-page) |
 | **Public files** | a bucket or a folder that anyone may read, and websites. [More about them](#files-for-everyone) |
 | **Events** | web addresses that are told of new and deleted files, signed, in S3's form. [More about them](#tell-a-program-of-new-files) |
+| **Copies** | live copies of a bucket on other servers, with S3's rules. [More about them](#keep-a-copy-on-another-server) |
 | **Buckets** | make, delete, list, CORS, tags, also in the name of the host with `--s3Domain` |
 
-**Not there:** object lock, access lists, policies that say more than "anyone may read", replication to elsewhere, encryption with keys of your own, signatures of version 2.
+**Not there:** object lock, access lists, policies that say more than "anyone may read", encryption with keys of your own, signatures of version 2.
 
 **Nothing is passed over in silence.** A request that asks for something the server can't do is refused with `NotImplemented`, and changes nothing. That goes for each header and each word in the query, so `--acl public-read`, a
 key of your own for encryption, `aws:kms` or an object lock never look as if they had worked. A program that only asks for such a setting is told that there is none, as S3 does.
@@ -363,6 +398,7 @@ Accepted without effect: the storage class (there is only one), who pays, and `A
 | Own headers of a file (`x-amz-meta-…`) | 2 KB, names and values together |
 | Fields of a form, without the file | 20 KB |
 | Addresses of a bucket that are told of changes | 10 |
+| Copies of a bucket on other servers | 10 |
 | Everything together | what the disk holds |
 
 ### Who gets a connection

@@ -16,12 +16,13 @@
 //! A full disk takes no messages, but it still deletes files. Those messages wait in memory, and only they are lost if the server ends
 //! before there is room again.
 mod keeper;
-mod post;
+pub(super) mod post;
 mod sender;
 mod settings;
 
 pub use settings::{KEEPER, command};
 
+use super::copies::{self, Copying};
 use super::{Card, Files, TELLS};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -104,11 +105,11 @@ impl Drop for Telling {
 }
 
 /// The term in which this member is primary. None: it is not.
-fn term(srv: &Server) -> Option<i64> {
+pub(super) fn term(srv: &Server) -> Option<i64> {
     srv.repl.as_ref().map_or(Some(0), |r| r.primary().then(|| r.term()))
 }
 /// Runs a command that writes, as Files::write does, but without waiting for other members: what comes after it in the log does that.
-fn write(files: &mut Files, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
+pub(super) fn write(files: &mut Files, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     let r = files.ask(|o| {
         f(o);
         o.doc("writeConcern", &doc(|o| o.i32("w", 1)));
@@ -192,27 +193,33 @@ fn name_of(now: Option<&Card>, versions: bool) -> &'static str {
         None => "ObjectRemoved:Delete",
     }
 }
-/// The addresses of a bucket that are told, and whether it keeps versions.
-fn addresses(files: &mut Files, bucket: &str) -> Res<(Vec<Address>, bool)> {
-    let Some(b) = files.bucket(bucket)? else { return Ok((vec![], false)) };
-    let all = settings::addresses(&b).into_iter().filter(|a| a.on).collect();
-    Ok((all, opt_str(&b, "versions").is_some()))
+/// The addresses of a bucket that are told, and whether it keeps versions. `bucket`: its document.
+fn addresses(bucket: Option<&[u8]>) -> (Vec<Address>, bool) {
+    let Some(b) = bucket else { return (vec![], false) };
+    let all = settings::addresses(b).into_iter().filter(|a| a.on).collect();
+    (all, opt_str(b, "versions").is_some())
 }
 
 /// Has to be called right before the write that changes the cards of these files, and what it returns kept until after `changed`. A card:
 /// it is stored. None: the file is deleted. An error here is no reason not to store a file: then `changed` does what can still be done.
-pub(super) fn before(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)]) -> Telling {
-    announce(files, bucket, all, None)
+/// (Whoever keeps copies of these files, copies.rs, hears of it here, too.)
+pub(super) fn before(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)]) -> (Telling, Copying) {
+    both(files, bucket, all, None)
 }
 /// The same where a version of a file is deleted for good. `now`: if it was the newest, the one before it, which is there again then.
 /// (Nobody calls `changed` for an older one: the keeper sees whether it is gone.)
-pub(super) fn before_end(files: &mut Files, gone: &Card, now: Option<&Card>) -> Telling {
-    announce(files, &gone.bucket, &[(&gone.key, now)], Some(gone))
+pub(super) fn before_end(files: &mut Files, gone: &Card, now: Option<&Card>) -> (Telling, Copying) {
+    both(files, &gone.bucket, &[(&gone.key, now)], Some(gone))
 }
-fn announce(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], gone: Option<&Card>) -> Telling {
+fn both(files: &mut Files, bucket: &str, all: &[(&str, Option<&Card>)], gone: Option<&Card>) -> (Telling, Copying) {
+    let Ok(d) = files.bucket(bucket) else { return (Telling(vec![]), Copying::none()) };
+    let told = announce(files, d.as_deref(), bucket, all, gone);
+    (told, copies::before(files, d.as_deref(), bucket, all.iter().map(|k| k.0)))
+}
+fn announce(files: &mut Files, d: Option<&[u8]>, bucket: &str, all: &[(&str, Option<&Card>)], gone: Option<&Card>) -> Telling {
     // (made only where it is returned, as its end has a meaning)
     let none = || Telling(vec![]);
-    let Ok((to, versions)) = addresses(files, bucket) else { return none() };
+    let (to, versions) = addresses(d);
     LOOKED.set(true);
     if to.is_empty() {
         return none();
@@ -283,7 +290,8 @@ pub(super) fn changed(files: &mut Files, was: Option<&Card>, now: Option<&Card>)
         return;
     }
     // Nobody has called `before`, or it couldn't do anything: the message begins its life now.
-    let Ok((to, _)) = addresses(files, &c.bucket) else { return };
+    let Ok(d) = files.bucket(&c.bucket) else { return };
+    let to = addresses(d.as_deref()).0;
     let to: Vec<_> = to.iter().filter(|a| a.wants(&c.key, now.is_some())).collect();
     if to.is_empty() {
         return;

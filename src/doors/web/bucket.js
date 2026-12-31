@@ -17,9 +17,11 @@ async function loadBucketTab() {
   const mine = ++BS.turn, bucket = F.bucket;
   if (BS.bucket !== bucket) Object.assign(BS, { bucket, from: [], settings: {}, tells: null, ups: [] });
   if (!bucket) return;
+  const copies = loadCopies(bucket);
   try {
     const [r, u, all, t] = await Promise.all([askBucket("settings"), askBucket("uploads", BS.from.at(-1)), may(look("admin", { filesStatus: 1 })), ME.auth ? may(askTells("list")) : null, loadS3Keys()]);
     if (mine === BS.turn) Object.assign(BS, r, { has: all?.buckets.find(b => b.name === bucket), tells: t?.addresses, ups: u.uploads, more: u.more, now: u.now, wrong: "" });
+    await copies;
   } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === BS.turn) BS.wrong = e.message }
   if (BS.to) setTimeout(() => { $(`[data-group="${BS.to}"]`)?.scrollIntoView({ block: "start" }); BS.to = "" }, 50); // (once it is drawn)
 }
@@ -42,6 +44,7 @@ const BS_GROUPS = { General: ["buckets", [() => bsGeneral(), () => bsTags()]], A
 function bucketTab() {
   if (BS.wrong) return `<div class="settings">${alert(esc(BS.wrong))}</div>`;
   const ills = { "Storage limit": BS.has && storeLimit(BS.has) >= 90 && [storeLimit(BS.has) >= 100 ? "bad" : "warn", storeLimit(BS.has) >= 100 ? "The bucket is full" : "The bucket is almost full"], Events: BS.tells?.some(t => t.on && t.failing) && ["bad", "A webhook is failing"] };
+  ills["Live copies"] = bcIll();
   const groups = Object.entries(BS_GROUPS).map(([t, [icon, all]]) => [t, icon, all.map(f => f()).join("")]).filter(g => g[2]);
   return `<div class="with-toc bs-page"><nav class="toc bs-nav" aria-label="Parts of this page">${groups.map(([t, look], i) => `<button type="button" data-act="jump" data-arg="${t}" ${i ? "" : 'aria-current="true"'}>${sign(look)}<span>${t}</span>${ills[t] ? `<span class="${ills[t][0]}">${icon(ills[t][0])}<span class="hidden">${ills[t][1]}</span></span>` : ""}</button>`).join("")}</nav><div class="col settings">${BS.writes ? "" : alert("Your user may see these settings, but not change them.", "info")}${Object.entries(ills).filter(([, x]) => x).map(([t, [k, text]]) => `<div class="bs-ill">${alert(`${text}. ${btn("jump", "Show", "link", t)}`, k)}</div>`).join("")}${groups.map(([t, , html]) => `<div class="bs-group" data-group="${t}" role="group" aria-label="${t}">${html}</div>`).join("")}</div></div>`;
 }

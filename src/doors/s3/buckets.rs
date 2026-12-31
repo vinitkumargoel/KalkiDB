@@ -3,7 +3,7 @@ use super::keys::Level;
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
-use super::{Call, cors, dates, events, lifecycle, objects, plain, public, tags, versions};
+use super::{Call, cors, dates, events, lifecycle, objects, plain, public, replication, tags, versions};
 use crate::base::base64::base64;
 use crate::doors::files::Card;
 use crate::doors::web_server::{Answer, Method};
@@ -108,6 +108,7 @@ pub fn settings(c: &mut Call) -> Result<Answer, No> {
         "tagging" => tags::of_bucket(c),
         "policy" | "policyStatus" | "publicAccessBlock" | "website" => public::of_bucket(c),
         "notification" => events::of_bucket(c),
+        "replication" => replication::of_bucket(c),
         _ => usual(c),
     }
 }
@@ -122,7 +123,7 @@ pub fn usual(c: &mut Call) -> Result<Answer, No> {
             setting(c.about)
         }
         (Method::Put, "acl") => acl(c),
-        (Method::Delete, "encryption" | "replication" | "ownershipControls") => nothing_to_delete(c),
+        (Method::Delete, "encryption" | "ownershipControls") => nothing_to_delete(c),
         _ => Err(not_here(&format!("the setting {} of a bucket", c.about))),
     }
 }
@@ -138,7 +139,6 @@ fn setting(about: &str) -> Result<Answer, No> {
         "requestPayment" => Ok(page("RequestPaymentConfiguration", "<Payer>BucketOwner</Payer>")),
         "acl" => Ok(page("AccessControlPolicy", &full_control())),
         "encryption" => none("ServerSideEncryptionConfigurationNotFoundError", "This bucket has no encryption of its own."),
-        "replication" => none("ReplicationConfigurationNotFoundError", "This bucket has no replication of its own."),
         "ownershipControls" => none("OwnershipControlsNotFoundError", "This bucket has no rules on who owns files."),
         "object-lock" => none("ObjectLockConfigurationNotFoundError", "This bucket has no locked files."),
         _ => Err(not_here(&format!("the setting {about} of a bucket"))),

@@ -19,6 +19,7 @@ mod no;
 mod objects;
 mod public;
 mod rename;
+mod replication;
 mod sign;
 mod sums;
 mod tags;
@@ -43,6 +44,7 @@ use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
+use crate::doors::files::copies::REPLICA;
 use crate::doors::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::replication::files;
@@ -272,6 +274,7 @@ impl Door {
         let own = asked::unfolded(r, &q)?;
         let r = own.as_ref().unwrap_or(r);
         let mut c = Call { files: Files::new(&srv), signed, v, r, q, bucket, key, hosted, about };
+        c.files.replica = r.header(REPLICA).is_some();
         let (work, level, asks) = work(&c)?;
         // (whoever asks for all buckets sees those that the key may use)
         if !c.bucket.is_empty() && !c.signed.key.may(Some(&c.bucket), level) {

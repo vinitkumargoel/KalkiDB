@@ -21,7 +21,7 @@ const ABOUT = {
   collections: ["Find, add and change documents. Pipelines, fields and indexes.", "documents docs data query find insert update delete remove drop aggregate"],
   "slow-queries": ["What took long, why, and the index that would help.", "performance profiler index explain"],
   connections: ["Which programs are connected, and what runs now.", "clients operations kill"],
-  buckets: ["Stored files, the keys of programs, and how storage is doing.", "files s3 storage objects r2"],
+  buckets: ["Stored files, the keys of programs, and how storage is doing.", "files s3 storage objects r2 replication live copies another server"],
   users: ["Who may sign in, and what they may do.", "roles password permissions access"],
   "api-keys": ["Keys for programs that use the database over HTTP.", "http token rest worker"],
   agents: ["AI agents: what each may see and change, and what waits for you.", "ai mcp claude cursor approve"],

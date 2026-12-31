@@ -36,6 +36,10 @@ const NO_TLS: &str = "No encrypted connection comes about: its certificate may n
 
 /// Checks an address that someone wants to have told. An error says what is wrong with it.
 pub(super) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
+    check_for(url, allowed, "--fileEventsTo and the addresses that may be told")
+}
+/// The same for something else than messages. `option`: what allows other addresses.
+pub(in crate::doors::files) fn check_for(url: &str, allowed: &Proxies, option: &str) -> Result<(), String> {
     if url.len() > LONGEST || !url.bytes().all(|c| c.is_ascii_graphic()) {
         return Err(format!("An address has at most {LONGEST} letters, digits and signs of ASCII. Others are written as %XX."));
     }
@@ -51,7 +55,7 @@ pub(super) fn check(url: &str, allowed: &Proxies) -> Result<(), String> {
     // (names are looked at when they are used: what they lead to can change)
     let ip = name.unwrap_or(&host.name).parse::<IpAddr>().ok().or_else(|| host.name.eq_ignore_ascii_case("localhost").then_some(Ipv4Addr::LOCALHOST.into()));
     if ip.is_some_and(|ip| !may(ip, allowed)) {
-        return Err("This address leads to the server's own machine or into a private network. To allow that, start the server with --fileEventsTo and the addresses that may be told.".into());
+        return Err(format!("This address leads to the server's own machine or into a private network. To allow that, start the server with {option}."));
     }
     Ok(())
 }
@@ -144,15 +148,18 @@ pub(super) struct Line {
     from: Instant,
     used: Instant,
 }
+/// The addresses that a name leads to now and that may be used. None: it leads to none at all.
+pub(in crate::doors::files) fn resolve(host: &Host, allowed: &Proxies) -> Option<Vec<SocketAddr>> {
+    let all: Vec<SocketAddr> = (host.name.trim_matches(['[', ']']), host.port).to_socket_addrs().ok()?.collect();
+    (!all.is_empty()).then(|| all.into_iter().filter(|a| may(a.ip(), allowed)).collect())
+}
 fn connect(url: &str, host: &Host, allowed: &Proxies) -> Result<Line, &'static str> {
-    let name = host.name.trim_matches(['[', ']']);
-    let all: Vec<SocketAddr> = (name, host.port).to_socket_addrs().map_err(|_| NO_NAME)?.collect();
-    let open: Vec<_> = all.iter().filter(|a| may(a.ip(), allowed)).collect();
+    let open = resolve(host, allowed).ok_or(NO_NAME)?;
     if open.is_empty() {
-        return Err(if all.is_empty() { NO_NAME } else { FORBIDDEN });
+        return Err(FORBIDDEN);
     }
     let from = Instant::now();
-    for a in open {
+    for a in &open {
         let left = PATIENCE.saturating_sub(from.elapsed()) / 2;
         if left.is_zero() {
             break;

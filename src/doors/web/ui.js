@@ -137,7 +137,7 @@ function closeSide() { if (!side.hidden) { side.hidden = true; stillBehind(false
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
   button.disabled = true; err.hidden = true;
-  try { await work(); return true } catch (e) { err.textContent = e.message; err.hidden = false } finally { button.disabled = false }
+  try { await work(); return true } catch (e) { err.textContent = e.message; err.hidden = false; err.scrollIntoView({ block: "nearest" }) } finally { button.disabled = false }
 }
 
 // ---- menus, popovers and tips ----

@@ -16,7 +16,7 @@
 //! The double of a version that has become the current file again stays: tend.rs needs it.
 use super::describe::changed;
 use super::list::{FEW, MANY, Start, card as light, gate, range};
-use super::{BUCKETS, Card, DB, Files, OBJECTS, Piece, VERSIONS, Wanted, events, place_if, removed};
+use super::{BUCKETS, Card, DB, copies, Files, OBJECTS, Piece, VERSIONS, Wanted, events, place_if, removed};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -591,6 +591,8 @@ impl Files {
     pub fn change_version(&mut self, bucket: &str, key: &str, v: Option<&str>, mut f: impl FnMut(&mut Card)) -> Res<Option<Card>> {
         let _bucket = self.hold_bucket(bucket)?;
         let _key = hold_keys(bucket, &[key]);
+        let d = self.bucket(bucket)?;
+        let _copying = copies::before(self, d.as_deref(), bucket, [key].into_iter());
         // (only in a bucket that keeps no versions can anyone come between)
         for _ in 0..TRIES_TO_CHANGE {
             let now = self.card(bucket, key)?;
