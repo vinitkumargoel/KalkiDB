@@ -49,6 +49,8 @@ async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
     await p.waitForFunction(() => document.querySelector("main .head h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
     await wait(150);
   };
+  /** Asks in the page until the answer is yes. (To waitForFunction the promise of an async function is a yes, whatever its answer.) */
+  p.until = async (f, timeout = 8000) => { for (const end = Date.now() + timeout; !await p.evaluate(f).catch(() => false); await wait(200)) if (Date.now() > end) throw Error(`never came true: ${f}`.slice(0, 300)) };
   /** Runs a command, or asks something else, as the page does. */
   p.run = (c, db = "admin") => p.evaluate(([c, db]) => { const m = parse(c); m.set("$db", db); return api("command", m, ["firstBatch"]).then(answered).then(r => show(r)) }, [c, db]);
   await p.goto(server.base + "/" + hash);
@@ -1264,7 +1266,7 @@ const tests = {
     await p.waitForFunction(() => F.ups[0]?.parts?.some(p => p.state === "done"));
     await p.click("[data-act=stopup]");
     await p.waitForSelector(".up:has-text('Stopped')");
-    await p.waitForFunction(async () => (await api("look", { count: "uploads", $db: "kalkidb_files" })).n === 0);
+    await p.until(async () => (await api("look", { count: "uploads", $db: "kalkidb_files" })).n === 0);
     same([await right(), await p.evaluate(() => localStorage.length)], [want, 0]);
     same(p.wrong.filter(w => !/ERR_/.test(w)), []);
   },
@@ -1593,9 +1595,9 @@ const tests = {
     // each member has all, and one that is away says nothing
     const a = await open(one);
     await a.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${one.port}", priority: 5 }, { _id: 1, host: "127.0.0.1:${two.port}" }] } }`);
-    await a.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), null, { timeout: 40000, polling: 500 });
+    await a.until(async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), 40000);
     // (on a busy machine the first primary may lose its place again)
-    await a.waitForFunction(async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, null, { timeout: 40000, polling: 1000 });
+    await a.until(async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, 40000);
     await a.screen("files");
     await show(a);
     await a.waitForFunction(() => (document.querySelector("#storehealth")?.textContent.match(/Has all files/g) || []).length === 2, null, { timeout: 20000 });
@@ -1603,7 +1605,7 @@ const tests = {
     const b = await open(two, { hash: "#files" });
     await show(b);
     await b.waitForSelector("text=This server is not the primary");
-    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later on a busy machine)
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later)
     await ended(b);
     const end = new Promise(r => two.process.on("exit", r));
     two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
@@ -1645,7 +1647,7 @@ const tests = {
   async "a panel with something unsaved asks before it closes"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     const now = () => p.evaluate(() => [document.querySelector("#dlg").open, document.querySelector("#side").hidden, document.activeElement.id]);
     const asked = async what => { same([what, ...await now()].slice(0, 3), [what, true, false]); await p.click("#dlg .end [data-act=cancel]"); same([what, ...await now()], [what, false, false, "unsaved"]) };
     await p.fill("#unsaved", "new");
@@ -1656,12 +1658,12 @@ const tests = {
     await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
     await p.waitForFunction(() => location.hash === "#databases" && document.querySelector("#side").hidden);
     // the browser's own way back asks too
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
     same(await p.evaluate(() => location.hash), "#databases");
     await p.goBack(); await p.click("#dlg .end .danger"); await p.waitForFunction(() => location.hash !== "#databases" && document.querySelector("#side").hidden);
     // with nothing changed it just closes
-    await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
     await p.keyboard.press("Escape"); same((await now()).slice(0, 2), [false, true]);
     same(p.wrong, []);
   },
@@ -2111,7 +2113,7 @@ const tests = {
     await p.click("[data-act=qtab][data-arg=waits]");
     same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
     await p.click("button:text('Create index')");
-    await p.waitForFunction(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
+    await p.until(async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
