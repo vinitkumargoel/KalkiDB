@@ -1,6 +1,6 @@
 [package]
 name = "kalkidb"
-version = "0.1.1"
+version = "0.1.71"
 description = "A small, fast database that speaks MongoDB's protocol"
 license = "Apache-2.0"
 repository = "https://github.com/vinitkumargoel/kalkidb"
@@ -12,8 +12,24 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
 stringprep.workspace = true
+zeroize.workspace = true
 zstd-safe.workspace = true
 psm = { workspace = true, optional = true }
+
+# Memory for the server on Alpine, whose own C library is slow at handing it out to several threads. The versions are fixed because
+# another one may take more memory: measure that before moving on. dependabot tells of new ones
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "=3.7.3", default-features = false }
+libmimalloc-sys = { version = "=3.7.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Security", "Win32_Media", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
+    "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_Memory", "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation", "Win32_System_Threading",
+] }
+# epoll for Windows, made of a completion port: the event loops are written for readiness. The patch lets another thread wake one
+wepoll-ffi = { version = "0.1.2", features = ["null-overlapped-wakeups-patch"] }
 
 [profile.dev]
 opt-level = 1
@@ -45,7 +61,16 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 aws-lc-sys = { version = "0.48", default-features = false, features = ["all-bindings"] }
 # how passwords with letters beyond ASCII have to be written before they are hashed (RFC 4013)
 stringprep = "0.1"
+# clears passwords out of memory in a way that the compiler does not leave out; rustls brings it along
+zeroize = "1"
 # compression with zstd: the standard library for it, which is faster than what we had of our own
-zstd-safe = { version = "7", default-features = false, features = ["std"] }
+zstd-safe = { version = "7", default-features = false, features = ["std", "experimental", "zdict_builder"] }
 # commands of an application run on stacks of our own, because its threads may have small ones
 psm = "0.1"
+
+# for a developer's own tests: nearly as fast as `release`, and built in a fraction of the time
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

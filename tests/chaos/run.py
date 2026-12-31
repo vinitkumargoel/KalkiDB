@@ -3,8 +3,12 @@ usage: run.py [--server <binary>] [--only <text>] [--seed n] [--seconds n] [--jo
 --server takes our binary (default target/release/kalkidb), or "mongodb": the real one that the comparison harness
 downloads must pass every test, which is how the tests themselves are tested. Prints one JSON object per test; exit code 1 if any failed.
 Needs root on Linux with iptables, ext4 and loop devices. KEEP=1 keeps the servers' files and logs."""
-import argparse, json, multiprocessing, os, signal, subprocess, sys, time, traceback
+import argparse, importlib, json, multiprocessing, os, signal, subprocess, sys, time, traceback
 from concurrent.futures import ThreadPoolExecutor
+
+
+# where the tests are, which tests.TESTS gets when they are imported
+FILES = ("tests", "catchup", "waiting", "members", "healing", "keyfile", "archive", "backup", "restore", "transactions", "shards", "routers", "shardplans", "shardwrites", "reshard", "together")
 
 
 class TooSlow(BaseException):
@@ -37,8 +41,11 @@ def main():
         mongodb.program("mongod")
         o.server = mongodb.ROOT
 
+    for f in FILES:
+        importlib.import_module(f)
+
     if o.one:  # a process of its own for each test
-        import backup, cluster, history, keyfile, load, members, reshard, restore, shards, tests
+        import cluster, history, load, tests
         history.self_test()
         name, area, feature, f = next(t for t in tests.TESTS if t[0] == o.one)
         cx, t0 = tests.Cx(o.server, o.seed, o.seconds), time.time()
@@ -66,7 +73,7 @@ def main():
             cluster.clean()
             os._exit(bool(bad or gone))
 
-    import backup, keyfile, members, reshard, restore, shards, tests
+    import tests
     picked = [t for t in tests.TESTS if any(x in t[0] for x in o.only.split(","))]
     if o.list:
         for name, _, feature, f in picked:

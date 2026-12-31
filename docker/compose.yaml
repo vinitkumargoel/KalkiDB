@@ -1,7 +1,7 @@
 # KalkiDB in production on one machine. docs/docker.md explains it.
 services:
   kalkidb:
-    image: ghcr.io/vinitkumargoel/kalkidb:0.1.1
+    image: ghcr.io/vinitkumargoel/kalkidb:0.1.71 # as in Cargo.toml: tests/security/release.py sees to it
     container_name: kalkidb
     restart: unless-stopped
     command: ["--dashboard", "0.0.0.0:28017"]
@@ -19,7 +19,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    logging: # the server does not rotate its log
+    logging: # what the server says on the standard error, which it does not rotate
       driver: local
       options: { max-size: 20m, max-file: "5" }
 volumes:

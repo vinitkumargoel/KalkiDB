@@ -1,0 +1,16 @@
+// How Cloudflare serves the site: the files of dist/, without a program of ours. "Put it online" in README.md has the steps.
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "kalkidb-website",
+  "compatibility_date": "2026-12-31",
+  // Without a domain the site is at kalkidb-website.<account>.workers.dev, which public/_headers keeps out of search engines.
+  // With one, name it here. Cloudflare then makes the DNS record and the certificate, and the workers.dev address closes:
+  // "workers_dev": false,
+  // "routes": [{ "pattern": "example.com", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    // The site links to /guide, not /guide/, so that is the address of the page and the other one leads there.
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}

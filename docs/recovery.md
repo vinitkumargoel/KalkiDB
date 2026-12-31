@@ -6,28 +6,30 @@ Times are for a million documents (1 GB, two more indexes) on 4 cores.
 
 | | How | Time |
 | --- | --- | --- |
+| **All the time, on another disk or machine, or in S3** | [`--backupTo`](backups.md#saving-all-the-time), and back with `kalkidb restore --from` to any moment of the last days | by itself, 2 s and the time to copy |
 | **One server or a set, with the tools** | `mongodump --oplog --gzip --archive=file`, and back with `mongorestore --gzip --archive=file --oplogReplay` | 5 s, 13 s |
 | **While it is in use, all at one moment** | [`createBackup`](backups.md). Start a server on a copy of it | milliseconds, 1 s and the time to copy |
 
 - `--oplog` needs `--replSet`, which works with one member too. Without it a backup made while others write can hold half of what they did at one moment.
 - Don't just copy the files of a running server: the copy may not start, or lack documents. `createBackup` makes one that does.
 - Restore a backup now and then to see that it works. `mongorestore --dryRun` does not notice a damaged archive.
-- A backup of a sharded cluster needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
+- For a sharded cluster use [`--backupTo`](backups.md#a-sharded-cluster), which brings all of it back to one moment. Any other backup needs the config servers and all shards from the same time, with the balancer stopped. Config servers that are older than their
   shards do not know where pieces have gone since: documents are then missing from answers or come twice, and nothing warns of it.
 
 ## Undoing a mistake
 
-Something was dropped, deleted or overwritten, and there is a backup from before. `kalkidb restore` brings the data back as it was just before the
+Something was dropped, deleted or overwritten, and the server runs with `--backupTo` or there is a backup from before. `kalkidb restore` brings the data back as it was just before the
 mistake: [the steps](backups.md#undoing-a-mistake). It needs `--replSet`.
 
 A member with `secondaryDelaySecs` and priority 0 still has what the others dropped a moment ago, without any of this.
 
 ## Damaged files
 
-Every record has a checksum. The server checks them all at a start, `validate` does so while it runs, and so do the cleaner and the copy to a new member, so that
-damage does not spread. When it finds some, the log or the answer of `validate` names the file.
+Every record has a checksum. After a crash, and when a file is not the one it was, the server checks them all before it serves anybody. After a normal stop it
+starts at once and checks in the background what nobody has checked for a week, 16 MB of it each second at most. `validate` checks while it runs, and so do the cleaner
+and the copy to a new member, so that damage does not spread. When it finds some, the log or the answer of `validate` names the file.
 
-**In a replica set,** stop the damaged member, empty its folder and start it. It copies everything from the others.
+**In a replica set** the damaged member copies everything from the others by itself ([when](high-availability.md#copying-again-by-itself)). If it could not, stop it, empty its folder and start it.
 
 **With a backup,** restore it.
 
@@ -35,12 +37,16 @@ damage does not spread. When it finds some, the log or the answer of `validate` 
 
 **The files were deleted, but the server still runs:** do not stop it. It goes on answering reads and refuses writes with code 39, unless it is a member of a larger set: then it ends, and copies the data from the others at its next start. `mongodump` still gets everything out.
 
+## The whole machine or set is lost
+
+With `--backupTo`, [restore on a new machine](backups.md#the-machine-is-lost): all but the last seconds comes back. Without it, start a server on the last copy you have.
+
 ## Lost members
 
 - **Fewer than half are lost:** nothing to do but start new ones with the same names. They fill themselves, a gigabyte in 3 seconds.
 - **Most are lost:** on a survivor, `cfg = rs.conf()`, take the lost ones out of `cfg.members`, then `rs.reconfig(cfg, {force: true})`. Add new ones back one at a
   time. Writes that a majority had confirmed are there only if this survivor had them.
-- **A backup from before the oplog's start** is of no use for a member: it says so. Empty its folder instead.
+- **A backup from before the oplog's start** is of no use for a member: it copies everything again.
 - **What a member had to undo** after a failover is in its folder under `rollback/`, as BSON.
 
 ## Access

@@ -1,0 +1,6 @@
+{
+  "name": "kalkidb-project-tracker",
+  "private": true,
+  "description": "A multi-tenant project tracker that runs the same work on MongoDB and KalkiDB and compares them",
+  "dependencies": { "mongodb": "7.10.1", "mongoose": "9.14.1" }
+}

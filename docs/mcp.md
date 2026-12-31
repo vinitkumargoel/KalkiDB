@@ -4,6 +4,8 @@ Claude Code, Codex, Cursor and other AI agents can use the database: find data, 
 the [Model Context Protocol](https://modelcontextprotocol.io) with the server itself, so there is nothing else to install. At first an agent can only read. It changes something only with your
 permission: for a kind of change in general, or for each single change.
 
+An agent that can run commands in a terminal can also use [the command line](cli.md), which has every operation but no approvals and no hidden fields.
+
 ## Let one in
 
 1. Start the server with `--auth` and `--mcp`:
@@ -63,7 +65,7 @@ An update or delete needs a filter that isn't empty, never adds a document, and 
 
 ## What has been changed
 
-*What agents changed* on the page Agents lists every change, those that were refused or failed too. Each shows the agent and its program, the address, when, what it
+*What agents did* on the page Agents lists every change, those that were refused or failed too. Each shows the agent and its program, the address, when, what it
 asked for, who approved it, and each document before and after, field by field. **Download** gives all of that as a JSON file. It also lists who made, changed or stopped an agent.
 
 - **It is written down first.** A change that can't be written down isn't made. If the server stops in the middle of one, the change is marked *Interrupted*, is not taken up again, and the documents that it may have changed stand there as they were before.
@@ -90,10 +92,10 @@ such reads, also when it is to change them. A key ends after 90 days unless you 
 
 ## Watching and stopping
 
-The page Agents lists every call: when, which tool and collection, how long it took, how many documents it gave, and why it was refused. The calls
+The page Agents lists every call under *Calls*: when, which tool and collection, how long it took, how many documents it gave, and why it was refused. The calls
 are kept in `local.agentLog` on the member that answered them. It holds 32 MB, and the oldest go first. If a call can't be written there, the agent gets no data.
 
-**Stop** and **Stop all** hold from the next call. **New key** ends the old key at once. Who may manage users may manage agents.
+**Pause** and **Pause all agents** hold from the next call. **Replace key** ends the old key at once. Who may manage users may manage agents.
 This list of calls, unlike the one of changes, is an ordinary collection that administrators can change.
 
 ## Good to know

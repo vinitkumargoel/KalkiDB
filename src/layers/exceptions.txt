@@ -1,0 +1,20 @@
+# Uses that go up, against the order of the layers (docs/architecture.md), one section for each folder.
+# This list may only get shorter: take out the lines of what you have turned around, and add none.
+
+## storage
+
+## engine
+
+## commands
+commands::bulk -> sharding::router
+commands::cmd -> network::news
+commands::cmd -> network::tls
+commands::cmd -> network::unread
+commands::cmd -> replication::repl
+commands::cmd -> replication::serve
+commands::cmd -> sharding::across
+commands::cmd -> sharding::afar
+commands::cmd -> sharding::mesh
+commands::cmd -> sharding::router
+commands::cmd -> sharding::shard
+commands::session -> sharding::router

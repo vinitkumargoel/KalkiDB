@@ -1,0 +1,57 @@
+---
+// The questions people ask before they try it. Each answer is in the HTML, folded away with details, so that it opens without JavaScript.
+import GuideLink from "./GuideLink.astro";
+import { questions } from "./questions";
+
+// The first sentence is the answer and is set in ink; what follows explains it.
+const parts = (answer: string) => answer.match(/^(.*?\.)(\s.*)?$/s)!;
+// An option of the server, as --s3 31017, is not broken over two lines.
+const pieces = (text = "") => text.split(/(--\w+(?: \d+)?)/);
+const whole = (piece: string) => (piece.startsWith("--") ? "option" : undefined);
+// Two columns of their own, so that opening an answer moves nothing in the other one.
+const half = Math.ceil(questions.length / 2);
+const columns = [questions.slice(0, half), questions.slice(half)];
+---
+
+<section class="wrap" aria-labelledby="questions">
+  <h2 id="questions">Drivers, AI agents, hosting and cost: short answers</h2>
+  <div class="columns">
+    {columns.map((column, at) => (
+      <div>
+        {column.map(({ question, answer, page, link }, i) => {
+          const [, first, rest] = parts(answer);
+          return (
+            <details open={at === 0 && i === 0}>
+              <summary><h3>{question}</h3></summary>
+              <div class="answer">
+                <p>{[first, rest ?? ""].map((text, n) => <span class={n ? undefined : "first"}>{pieces(text).map((piece) => <span class={whole(piece)}>{piece}</span>)}</span>)}</p>
+                {page && <p class="more"><GuideLink page={page}>{link}</GuideLink></p>}
+              </div>
+            </details>
+          );
+        })}
+      </div>
+    ))}
+  </div>
+</section>
+
+<style>
+  h2 { max-width: 40rem; }
+  .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: clamp(2rem, 5vw, 4rem); align-items: start; margin-top: clamp(1.5rem, 3vw, 2.5rem); }
+  details { border-top: 1px solid var(--line); }
+  summary { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 3.75rem; padding-block: 0.875rem; cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  /* A plus, which loses its upright stroke when the answer is open. */
+  summary::after { content: ""; flex: none; width: 0.75rem; height: 0.75rem; color: var(--muted); background: linear-gradient(currentColor 0 0) center / 100% 1.5px no-repeat, linear-gradient(currentColor 0 0) center / 1.5px 100% no-repeat; }
+  details[open] > summary::after { background-size: 100% 1.5px, 0 0; }
+  summary:hover::after { color: var(--ink); }
+  h3 { font-size: 1.0625rem; line-height: 1.4; }
+  .answer { padding-bottom: 1.25rem; color: var(--muted); max-width: var(--measure); }
+  .first { color: var(--ink); }
+  .option { white-space: nowrap; }
+  .more { margin-top: 0.5rem; font-size: 1rem; color: var(--ink); }
+  .more:empty { display: none; }
+  .more :global(a) { display: inline-block; padding-block: 0.125rem; }
+  @media (pointer: coarse) { .more :global(a) { padding-block: 0.625rem; } }
+  @media (max-width: 56rem) { .columns { grid-template-columns: minmax(0, 1fr); } }
+</style>

@@ -1,0 +1,5 @@
+vendor/
+java/target/
+node_modules/
+bin/
+obj/

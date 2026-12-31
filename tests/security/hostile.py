@@ -567,7 +567,8 @@ def wrong_passwords(s):
     for _ in range(30):
         k = Conn(s.port, 5)
         r = k.ask("admin", {"saslStart": 1, "mechanism": "SCRAM-SHA-256", "payload": b"n,,n=boss,r=abcdefghijkl"})
-        k.ask("admin", {"saslContinue": 1, "conversationId": r["conversationId"], "payload": b"c=biws,r=" + re.search(rb"r=([^,]+)", r["payload"])[1] + b",p=" + b"A" * 43 + b"=", })
+        # it lets those wait who send many wrong ones, so this doesn't
+        k.s.sendall(msg({"saslContinue": 1, "conversationId": r["conversationId"], "payload": b"c=biws,r=" + re.search(rb"r=([^,]+)", r["payload"])[1] + b",p=" + b"A" * 43 + b"=", "$db": "admin"}))
         k.close()
     k = Conn(s.port, 5)
     boss(k)
@@ -586,7 +587,7 @@ def memory(s):
 
 def boss(k):
     """Signs a connection in."""
-    import wire
+    from common import wire
     wire.sign_in(lambda cmd: k.ask(cmd["$db"], {a: b for a, b in cmd.items() if a != "$db"}), *servers.ADMIN)
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "kalkidb-library"
-version = "0.1.0"
+version = "0.1.71"
 description = "KalkiDB inside an application, for languages that can call C"
 license = "Apache-2.0"
 repository = "https://github.com/vinitkumargoel/kalkidb"
@@ -21,6 +21,7 @@ rustls.workspace = true
 aws-lc-rs.workspace = true
 aws-lc-sys.workspace = true
 stringprep.workspace = true
+zeroize.workspace = true
 zstd-safe.workspace = true
 psm.workspace = true
 

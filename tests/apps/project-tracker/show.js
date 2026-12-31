@@ -1,0 +1,4 @@
+// node show.js file [name] [max]: prints the paths at which answers differ
+const d=JSON.parse(require('fs').readFileSync(process.argv[2]));const f=process.argv[3],max=+process.argv[4]||3;const seen={};
+function walk(a,b,p,o){if(JSON.stringify(a)===JSON.stringify(b))return;if(a&&b&&typeof a==='object'&&typeof b==='object'&&Array.isArray(a)===Array.isArray(b)){const ka=Object.keys(a),kb=Object.keys(b);for(const k of new Set([...ka,...kb]))walk(a[k],b[k],p+'.'+k,o);if(!o.length)o.push(`${p}: order ${ka} | ${kb}`)}else o.push(`${p}: ${JSON.stringify(a)?.slice(0,250)} | ${JSON.stringify(b)?.slice(0,250)}`)}
+for(const x of d){if(f&&x.name!==f&&f!=='-')continue;if((seen[x.name]=(seen[x.name]||0)+1)>max)continue;const o=[];walk(JSON.parse(x.mongodb),JSON.parse(x.kalkidb),'',o);console.log(`#${x.n} ${x.name} ${x.args?.slice(0,300)}\n   `+o.slice(0,6).join('\n   '))}

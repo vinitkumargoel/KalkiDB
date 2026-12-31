@@ -3,6 +3,8 @@
 You can keep images, films and all the content of a website in KalkiDB. This page says how to lay them out, what limits there are, and
 what a small server with a hard disk can do.
 
+To upload and fetch files by their names, with the libraries for Amazon's S3 and without a program of your own in between, use [the door for files](files.md) instead.
+
 ## What goes where
 
 | Size of a file | Keep it as | Why |
@@ -19,8 +21,8 @@ db.photos.createIndex({ album: 1, created: -1 })
 ```
 
 - **Lists stay fast.** A query reads whole documents from the disk, also when the projection leaves the image out.
-- **Small changes stay small.** Any change to a document writes all of it again. Counting a view in the document of an 800 KB image writes 800 KB,
-  and counting 1,350 of them made the data folder grow by 1 GB within 10 seconds, before old versions were cleaned up.
+- **Small changes stay small.** A replacement, and any change in a sharded cluster or a transaction, writes all of a document again. Counting a view in the document
+  of an 800 KB image that way writes 800 KB, while `$inc` alone writes less than 1 KB ([limits](limits.md)).
 - **Thumbnails** go in a collection of their own, for the same reasons.
 
 **Store files as binary, not as base64 text.** Text takes a third more space, and a document then holds an image of 12 MB at most.
@@ -58,7 +60,7 @@ db.pages.find({ $text: { $search: "garden bridge" } }, { title: 1, score: { $met
 | | |
 | --- | --- |
 | One document | 16 MB, as in MongoDB. Larger ones are refused with an error, and nothing is stored |
-| All data files | 512 GB |
+| All data files | 512 GB ([less on a Raspberry Pi 3 or 4](limits.md#data-and-memory)) |
 | Free disk space | The files can be up to half as large again as the data, as space of deleted and changed documents is only taken back when it pays |
 | Large replies at once | Those that clients have not yet read may take a sixth of the memory: about twenty images of 8 MB on a server with 1 GB. Past that the slowest readers lose their connection, and the log says so. `--replyMemory <megabytes>` sets another limit. GridFS sends small pieces, so it is far from it |
 
@@ -66,11 +68,11 @@ A full disk refuses new files, while reads and deletes go on. In our test upload
 
 ## Restarts
 
-A start reads and checks all data, and nobody is served meanwhile. On a hard disk that is about 14 seconds for each GB with large files in it, and an
+After a normal stop, a start takes well under a second. After a crash it reads and checks all data, and nobody is served meanwhile. On a hard disk that is about 14 seconds for each GB with large files in it, and an
 SSD is several times faster. The indexes are saved, so they need not be built from the images again. They do have to be built after an update of KalkiDB, and the
 first start then takes two to three times as long, so do that at a quiet time.
 
-If a minute is too long for your site, use a [replica set](replication.md): with three members, the others serve while one restarts.
+If a minute after a crash is too long for your site, use a [replica set](replication.md): with three members, the others serve while one restarts.
 
 ## What a small server does
 

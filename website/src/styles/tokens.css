@@ -1,0 +1,48 @@
+/* The names and colours of DESIGN.md, light and dark in one. Use the names, never the codes. */
+:root {
+  color-scheme: light dark;
+
+  --canvas: light-dark(#f3f4f6, #08090b);
+  --page: light-dark(#fbfbfc, #0d0f12);
+  --card: light-dark(#ffffff, #13161a);
+  --panel: light-dark(#f2f3f5, #1c2025);
+  --line: light-dark(#e5e7eb, #23282f);
+  --edge: light-dark(#d0d4db, #39404a);
+  --ink: light-dark(#12151a, #f1f3f6);
+  --muted: light-dark(#59616d, #9ba4b1);
+  --accent: light-dark(#d01f3a, #ff5166);
+  --mark: light-dark(#16191d, #ffffff); /* the body of the logo, nothing else */
+
+  --ok: light-dark(#0f7043, #45c98c);
+  --warn: light-dark(#8a5300, #f2b544);
+  --error: light-dark(#b42318, #ff8a75);
+  --info: light-dark(#1b5bb0, #6fb1ff);
+
+  --series-1: light-dark(#2f6fed, #4c8dff);
+  --series-2: light-dark(#ea6a1a, #f0762b);
+  --series-3: light-dark(#0f9d8a, #1fab96);
+  --series-4: light-dark(#8b5cf6, #9b74f7);
+  --series-5: light-dark(#d6469b, #dd55a4);
+
+  --sans: "Geist Variable", system-ui, sans-serif;
+  --mono: "Geist Mono Variable", ui-monospace, Menlo, Consolas, monospace;
+
+  /* The website's sizes. A page of text is read, not operated, so they are larger than the dashboard's. */
+  --text-small: 0.875rem;
+  --text: 1.0625rem;
+  --text-lead: clamp(1.125rem, 1rem + 0.5vw, 1.3125rem);
+  --title-3: 1.1875rem;
+  --title-2: clamp(1.75rem, 1.3rem + 1.9vw, 2.75rem);
+  --title-1: clamp(2.5rem, 1.5rem + 4.4vw, 4.75rem);
+
+  --wide: 75rem; /* the page */
+  --measure: 40rem; /* a paragraph */
+  --gutter: clamp(1rem, 4vw, 2.5rem);
+  --section: clamp(4.5rem, 10vw, 8.5rem); /* between the sections of a page */
+  --header: 4rem;
+
+  --round: 12px;
+  --round-small: 8px;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }

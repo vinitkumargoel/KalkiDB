@@ -1,0 +1,39 @@
+#!/sbin/openrc-run
+# Made by KalkiDB's install.sh, which puts a new one here with each update. Settings go into /etc/kalkidb/kalkidb.conf.
+name="KalkiDB"
+description="A small, fast database that speaks MongoDB's protocol"
+
+KALKIDB_DATA=/var/lib/kalkidb
+KALKIDB_OPTIONS=
+if [ -r /etc/kalkidb/kalkidb.conf ]; then
+    # the first user's name and password have to reach the server, too
+    set -a
+    . /etc/kalkidb/kalkidb.conf
+    set +a
+fi
+
+supervisor=supervise-daemon
+command=/usr/local/bin/kalkidb
+command_args="--dbpath $KALKIDB_DATA $KALKIDB_OPTIONS"
+command_user="kalkidb:kalkidb"
+pidfile=/run/kalkidb.pid
+output_log=/var/log/kalkidb.log
+error_log=/var/log/kalkidb.log
+respawn_delay=2
+respawn_max=5
+respawn_period=60
+# a stop writes the indexes to the disk
+retry="TERM/120/KILL/5"
+rc_ulimit="-n 64000"
+
+# nobody else reads what the server writes
+umask 077
+
+depend() {
+    need localmount
+    after net firewall
+}
+
+start_pre() {
+    checkpath --file --owner kalkidb:kalkidb --mode 0640 /var/log/kalkidb.log
+}

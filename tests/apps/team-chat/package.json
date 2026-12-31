@@ -1,0 +1,1 @@
+{ "name": "team-chat-check", "private": true, "type": "module", "dependencies": { "mongodb": "^8.0.0" } }

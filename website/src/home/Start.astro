@@ -1,0 +1,179 @@
+---
+// The first three steps: start everything, make a user, make keys. The guide has the walk that follows.
+// The start command was run against the server. With `published` on, the ways to get the program come first.
+import { image, published, repository } from "../site";
+import GuideLink from "./GuideLink.astro";
+
+const run = published ? "./kalkidb" : "kalkidb";
+const terminal = (code: string, label = "Terminal") => ({ label, code });
+
+const get = [
+  terminal(`git clone ${repository}\ncd kalkidb && cargo build --release\ncd target/release`, "Build from source: Linux, Rust, a C compiler"),
+  terminal(
+    `openssl rand -hex 24 > kalkidb-password\nsudo chown 65532 kalkidb-password && sudo chmod 400 kalkidb-password\ndocker run -d --name kalkidb --stop-timeout 60 -v kalkidb-data:/data \\\n  -p 127.0.0.1:27017:27017 -p 127.0.0.1:28017:28017 \\\n  -p 127.0.0.1:29017:29017 -p 127.0.0.1:30017:30017 \\\n  -p 127.0.0.1:31017:31017 \\\n  -e KALKIDB_ROOT_USERNAME=admin \\\n  -e KALKIDB_ROOT_PASSWORD_FILE=/run/secrets/password \\\n  -v "$PWD/kalkidb-password:/run/secrets/password:ro" \\\n  ${image}:latest \\\n  --dashboard 0.0.0.0:28017 --s3 0.0.0.0:31017 \\\n  --mcp 0.0.0.0:29017 --http 0.0.0.0:30017`,
+    "Or Docker, which does steps 1 and 2",
+  ),
+];
+
+const steps = [
+  ...(published ? [{ title: "Get the program", text: "", blocks: get, unnumbered: true }] : []),
+  {
+    title: "Start the server with everything on",
+    text: "One program for documents, files, AI agents and HTTP. `--auth` makes everyone sign in or bring a key. Only the database? `--dbpath ./data` is enough.",
+    blocks: [terminal(`${run} --dbpath ./data --auth --s3 31017 --mcp 29017 --http 30017`)],
+  },
+  {
+    title: "Make the first user",
+    text: "In a second terminal on the same machine. It asks for a password.",
+    blocks: [terminal(`${run} shell admin \\\n  --eval 'db.createUser({\n    user: "admin", pwd: passwordPrompt(), roles: ["root"] })'`)],
+  },
+  {
+    title: "Make keys in the dashboard",
+    text: "Open `localhost:28017` and sign in. Each door has its own keys, and each key opens only what you choose.",
+    keys: [
+      ["Programs that store files", "Buckets, tab Keys"],
+      ["AI agents such as Claude Code", "Agents, New agent"],
+      ["Serverless functions", "API keys, New key"],
+    ],
+  },
+];
+
+const next = [
+  ["files", "Store a first file over S3"],
+  ["ai-agents", "Let an AI agent in over MCP"],
+  ["http-api", "Call it from a serverless function"],
+  ["move-from-mongodb", "Move your data from MongoDB"],
+];
+
+/** What stands between backticks in a sentence is code. */
+const words = (text: string) => text.split("`").map((part, i) => ({ part, code: i % 2 === 1 }));
+---
+
+<section aria-labelledby="start">
+  <div class="wrap">
+    <div class="grid">
+      <header>
+        <h2 id="start">Try it with your own data</h2>
+        <p class="lead">{published ? "Get the program, then three steps." : "The downloads aren't public yet. This is all it takes once you have the program."}</p>
+        <dl>
+          <div><dt>Database, MongoDB's protocol</dt><dd>localhost:27017</dd></div>
+          <div><dt>Files, S3's protocol</dt><dd>localhost:31017</dd></div>
+          <div><dt>AI agents, MCP</dt><dd>localhost:29017</dd></div>
+          <div><dt>Serverless functions, HTTP</dt><dd>localhost:30017</dd></div>
+          <div><dt>Dashboard, in a browser</dt><dd>localhost:28017</dd></div>
+        </dl>
+      </header>
+      <div>
+        <ol>
+          {steps.map((step) => (
+            <li class:list={[{ plain: "unnumbered" in step }]}>
+              <h3>{step.title}</h3>
+              {step.text && <p>{words(step.text).map((w) => w.code ? <code>{w.part}</code> : w.part)}</p>}
+              {step.blocks?.map((block) => (
+                <figure>
+                  <figcaption><span>{block.label}</span><button type="button" class="copy" aria-label={`Copy: ${step.title}, ${block.label}`} hidden>Copy</button></figcaption>
+                  <pre tabindex="0"><code>{block.code}</code></pre>
+                </figure>
+              ))}
+              {step.keys && (
+                <ul class="keys">
+                  {step.keys.map(([who, where]) => <li><span>{who}</span><strong>{where}</strong></li>)}
+                </ul>
+              )}
+            </li>
+          ))}
+        </ol>
+        <ul class="next" aria-label="Next, in the guide">
+          {next.map(([page, text]) => <li><GuideLink page={page}>{text}</GuideLink></li>)}
+        </ul>
+      </div>
+    </div>
+
+    <div class="end">
+      <h3>AI-first, <span>MongoDB-compatible,</span> <span>S3-compatible</span></h3>
+      <p>One server written in Rust, with MCP for AI agents and HTTP for serverless functions built in. It is in beta: try it beside what you use now.</p>
+      <p class="links">
+        <a class="button main" href="/guide">Read the guide</a>
+        <a href="/numbers">See the numbers</a>
+      </p>
+    </div>
+  </div>
+  <p class="spoken" role="status"></p>
+</section>
+
+<script>
+  const status = document.querySelector<HTMLElement>('section[aria-labelledby="start"] [role="status"]')!;
+  document.querySelectorAll<HTMLButtonElement>('section[aria-labelledby="start"] .copy').forEach((button) => {
+    let back = 0;
+    button.hidden = false; // without JavaScript there is nothing to press
+    button.addEventListener("click", async () => {
+      const code = button.closest("figure")!.querySelector("code")!;
+      let said = "Copied";
+      try {
+        await navigator.clipboard.writeText(code.textContent!);
+      } catch {
+        // without the right to the clipboard, the text is at least selected
+        getSelection()?.selectAllChildren(code);
+        said = "Selected";
+      }
+      button.textContent = status.textContent = said;
+      clearTimeout(back);
+      back = window.setTimeout(() => {
+        button.textContent = "Copy";
+        status.textContent = "";
+      }, 2000);
+    });
+  });
+</script>
+
+<style>
+  section { background: var(--card); border-top: 1px solid var(--line); padding-block: var(--section); }
+  .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 2.5rem clamp(2rem, 6vw, 6rem); align-items: start; }
+  header { display: grid; gap: 1.25rem; }
+  dl { margin-top: 0.75rem; border-bottom: 1px solid var(--line); }
+  dl > div { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.75rem; border-top: 1px solid var(--line); font-size: var(--text-small); }
+  dt { color: var(--muted); }
+  dd { font-family: var(--mono); }
+
+  /* the numbers stand on one line that runs through the steps */
+  ol { margin: 0; padding: 0; list-style: none; counter-reset: step; }
+  ol > li { counter-increment: step; position: relative; padding: 0 0 2.25rem 3.25rem; min-width: 0; }
+  ol > li::before { content: counter(step); position: absolute; left: 0; top: -0.25rem; width: 2rem; height: 2rem; display: grid; place-items: center; border: 1px solid var(--edge); border-radius: 50%; font: 500 var(--text-small) var(--mono); }
+  ol > li:not(:last-child)::after { content: ""; position: absolute; left: 1rem; top: 2.25rem; bottom: 0.75rem; border-left: 1px solid var(--line); }
+  ol > li > p { margin-top: 0.375rem; color: var(--muted); }
+  ol > li > p code { overflow-wrap: anywhere; color: var(--ink); }
+
+  ol > li.plain { counter-increment: none; }
+  ol > li.plain::before, ol > li.plain::after { content: none; }
+
+  figure { margin: 0.75rem 0 0; border: 1px solid var(--line); border-radius: var(--round); background: var(--panel); overflow: hidden; }
+  figcaption { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.75rem; padding-left: 1rem; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 0.8125rem; }
+  .copy { flex: none; min-width: 5.5rem; min-height: 2.75rem; padding: 0 1rem; border: 0; background: none; color: var(--ink); font: 500 0.8125rem var(--sans); cursor: pointer; }
+  .copy:hover { text-decoration: underline; text-underline-offset: 0.2em; }
+  .copy:focus-visible { outline-offset: -3px; }
+  pre { padding: 0.875rem 1rem; font-size: 0.84375rem; line-height: 1.7; overflow-x: auto; }
+  pre code { font-size: inherit; }
+  pre:focus-visible { outline-offset: -3px; }
+
+  .keys { margin: 0.75rem 0 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
+  .keys li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem 1rem; padding-block: 0.625rem; border-top: 1px solid var(--line); }
+  .keys strong { font-weight: 500; }
+
+  .next { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 0 2rem; margin: 0; padding: 0; list-style: none; }
+  .next li :global(a) { display: block; padding-block: 0.75rem; border-top: 1px solid var(--line); font-weight: 500; }
+
+  .end { display: grid; justify-items: center; gap: 0.875rem; margin-top: var(--section); padding-top: var(--section); border-top: 1px solid var(--line); text-align: center; }
+  .end h3 { font-size: var(--title-2); line-height: 1.12; letter-spacing: -0.025em; max-width: 48rem; }
+  .end h3 span { white-space: nowrap; }
+  .end p { max-width: var(--measure); color: var(--muted); }
+  .end .links { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem 1.75rem; margin-top: 1.25rem; color: var(--ink); }
+  .links :global(a:not(.button)) { display: inline-block; padding-block: 0.625rem; }
+
+  .spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  @media (max-width: 56rem) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+    ol > li { padding-left: 2.5rem; }
+    ol > li::before { width: 1.75rem; height: 1.75rem; }
+    ol > li:not(:last-child)::after { left: 0.875rem; }
+  }
+</style>

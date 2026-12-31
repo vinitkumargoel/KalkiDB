@@ -50,8 +50,8 @@ you need users, replicas or shards. You can change your mind: close the one, and
   `--replSet rs0` on that port.
 - **Backups:** the command `createBackup` copies the open directory to a new one while threads go on writing: `client.admin.command("createBackup",
   backupDir="/data/backup-monday")` in Python. [How it works and how to restore](backups.md)
-- **Opening reads the data once** to check it, and builds the indexes if they weren't saved: at most 0.4 seconds for a million small documents. Indexes
-  stay in memory, 11 MB in that case. Closing saves them in the directory (`.idx` files, [more](limits.md)), which takes a fifth of a second for 3 million
+- **Opening takes milliseconds** when the database was closed before. After a crash it reads the data once to check it, and builds the indexes if they
+  weren't saved: at most 0.4 seconds for a million small documents. Indexes stay in memory once they were used, at most 11 MB in that case. Closing saves them in the directory (`.idx` files, [more](limits.md)), which takes a fifth of a second for 3 million
   documents with three indexes.
 - **After a fork**, only the parent can go on. Open the directory in the child, once the parent has closed it.
 - **When the disk fails, the program goes on** and only that database stops: every command on it gets the error with code 39 (`FileStreamFailed`), also those
@@ -66,11 +66,11 @@ you need users, replicas or shards. You can change your mind: close the one, and
 
 ## How it is built
 
-`src/embed.rs` runs a command on the thread that calls, on a stack of its own, since recursion may need more than the caller has. What waits, such as a change
+`src/embedded/embed.rs` runs a command on the thread that calls, on a stack of its own, since recursion may need more than the caller has. What waits, such as a change
 stream, sleeps on a condition that writes wake. Threads that ask for the disk at the same time share one flush. Three threads of the library's own put
-the log on disk ten times a second, tidy up and delete expired documents. A large `$group` or `$count` starts others for as long as it runs, for at most half of the cores. `src/own.rs` keeps apart what belongs to each open database. `src/fail.rs` ends one of them when it fails, where a server would stop.
+the log on disk ten times a second, tidy up and delete expired documents. A large `$group` or `$count` starts others for as long as it runs, for at most half of the cores. `src/base/own.rs` keeps apart what belongs to each open database. `src/base/fail.rs` ends one of them when it fails, where a server would stop.
 
-`src/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
+`src/embedded/c.rs` is the C interface, with which Python and Node.js work. The library is built from the server's source as one crate: split in two, the
 compiler made grouping up to 25% slower. The Rust package has that disadvantage.
 
 [How it compares with SQLite](sqlite.md) · [How it is tested](testing.md)

@@ -1,0 +1,62 @@
+# Running KalkiDB safely
+
+What a server needs before other machines may reach it, the most important first.
+
+## In short
+
+1. Leave it on `127.0.0.1`, or start it with `--auth`. It refuses other addresses without one of the two.
+2. Make the first user at once, from the same machine.
+3. Give each application a user of its own, with rights for its own database only.
+4. Turn on TLS as soon as connections leave the machine.
+5. Let only the machines that need it reach its ports.
+6. Keep encrypted backups elsewhere, and update when there is a new version.
+
+## Users
+
+- **Sign-in is off by default**, as in MongoDB, so every program and user on the machine can read and change everything. `--auth` turns it on.
+- **The first user:** while there is none, a connection from the same machine may make one, and nothing else. That ends with the first user. `KALKIDB_ROOT_USERNAME` with
+  `KALKIDB_ROOT_PASSWORD_FILE` does it at the start. If they are misspelled, incomplete or empty, the server doesn't start.
+- **Few rights:** `{ role: "readWrite", db: "shop" }` is enough for most applications. `root` is for people. Whoever has `userAdmin` on `admin`, or `userAdminAnyDatabase`,
+  can give themselves everything.
+- **Wrong passwords** are slowed down: after 10 from one address within a minute, answers to more of them wait for 1 to 30 seconds. That stops guessing, but not a password that others know, so
+  use long random ones (`openssl rand -hex 24`).
+- **Passwords don't belong on a command line**, where others on the machine can read them. The tools ask, or take `--passwordFile`. The server takes files too: `KALKIDB_ROOT_PASSWORD_FILE`,
+  `--tlsCertificateKeyFilePasswordFile` and `--tlsClusterPasswordFile`.
+
+## The network
+
+- **Addresses:** `--bind_ip 0.0.0.0` listens on all. Without `--auth` the server refuses it. `--noAuth` insists, for a network that only you can reach.
+- **Firewall:** let only your applications' machines reach port 27017, and nobody the dashboard's 28017: use a tunnel, `ssh -L 28017:localhost:28017 <server>`. Docker opens published ports past
+  the machine's firewall, so keep `127.0.0.1:` in front of them.
+- **TLS:** `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`. Without it, passwords are never sent as they are, but whoever is in between reads the data and can act
+  in the name of who is signed in. `preferTLS` and `allowTLS` still take plain connections. Clients have to check the certificate: `--tlsAllowInvalidCertificates` gives up most of what TLS is for.
+- **Certificates of clients:** a server with a `--tlsCAFile` asks each client for one, unless `--tlsAllowConnectionsWithoutCertificates` is there. The dashboard can't ask for it, so it needs `--auth` as well.
+- **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, and use TLS here too: whoever reads a signed link on its way can use it until it ends.
+  [More about keys](files.md#keys-from-a-script)
+- **Web addresses that are told of new files** can't lead to this machine or into a private network, unless `--fileEventsTo` names them. Name single addresses, not whole networks: who may set them could look around there.
+
+## Replica sets and clusters
+
+- **The key file** makes a server a member, which may do everything. Use a long random one (`openssl rand -base64 756`), the same for all members, that only the server's user can read.
+- **Members talk in plain text without TLS**, also about new passwords' traces and all data. Between machines use TLS with `--tlsClusterFile`.
+- **Shards and config servers** are for routers only. Let applications reach the routers and nothing else. A user who writes to a shard directly needs the right `issueDirectShardOperations`.
+
+## Files
+
+- **The data directory** is not encrypted. Put it on an encrypted disk if someone could take the disk. Only the server's user can read it.
+  It also holds the secrets of `--s3` keys as they are, because S3's signatures need them.
+- **Backups** are encrypted with `--backupKey <file>`. Keep a copy of that file elsewhere: without it, a backup is worth nothing.
+- **Keys and passwords in files:** the server says so when others on the machine can read one, and refuses a key file (`--keyFile`) like that. `chmod 400` helps.
+- **The log** shows the shape of slow queries without the values in them, and never passwords. The profiler (`system.profile`) keeps whole queries, so give few people the right to read it.
+
+## Scripts
+
+`$where`, `$function`, `$accumulator` and `mapReduce` run JavaScript of clients in the server, with limits on its time and memory and no way to files or the network. If your applications don't use
+them, `--noscripting` takes away the largest thing there is to attack.
+
+## The service on Linux
+
+The packages run the server as its own user, who may not change the system, see other users' files or become root. Ports below 1024 don't work for it.
+`systemd-analyze security kalkidb` shows what it may do.
+
+[Reporting a weakness](../SECURITY.md) · [What differs from MongoDB](limits.md) · [After a disaster](recovery.md)

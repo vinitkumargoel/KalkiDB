@@ -211,7 +211,7 @@ def files(x):
         m("put", "two.txt", f"--local={f}/one.bin")
         m("put_id", "three", '{"n": 3}', f"--local={f}/one.bin")
         out.append(sorted(re.sub(r"\S*/", "", l) for l in m("list").splitlines() if l))
-        out.append(m("search", "wo"))
+        out.append(m("search", "wo.t"))
         m("get", "two.txt", f"--local={f}/back")
         out.append(open(f"{f}/back", "rb").read() == data)
         m("get_id", '{"n": 3}', f"--local={f}/back3")

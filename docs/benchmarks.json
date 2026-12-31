@@ -1,6 +1,6 @@
 {
  "about": "The numbers of docs/benchmarks.md, docs/sqlite.md and docs/small-servers.md, for programs. Change them here and there together.",
- "kalkidb": {"commit": "21a66c9", "build": "tuned (tools/tuned.sh) as a server, cargo build --release as a library", "measured": "2026-12-29"},
+ "kalkidb": {"commit": "9625c25", "commit_note": "Rows with a commit of their own are for that one.", "build": "tuned (tools/tuned.sh) as a server, cargo build --release as a library", "measured": "2026-12-29"},
  "others": {"mongodb": "9.0.9", "documentdb": "1.3.0", "sqlite": "3.54.1", "measured": "2026-12-26 to 2026-12-28"},
  "method": "KalkiDB's figures are estimates for the machine on which the others were measured: the published figure times new / old, where the old and the new KalkiDB took turns on another, faster machine. Only the section 'check' has both sides measured on one machine on one day. Say so where the numbers are shown.",
  "kalkidb_times_better_than_note": "How many times as fast, as small or as quick KalkiDB is, worked out from the rounded values. Below 1, the other one is ahead.",
@@ -16,104 +16,105 @@
      "label": "Bulk load, documents/s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 745300, "mongodb": 339200, "documentdb": 180800},
-     "kalkidb_times_better_than": {"mongodb": 2.2, "documentdb": 4.12}
+     "commit": "c80b6b1",
+     "values": {"kalkidb": 1179000, "mongodb": 339200, "documentdb": 180800},
+     "kalkidb_times_better_than": {"mongodb": 3.48, "documentdb": 6.52}
     },
     {
      "id": "server.read-by-id-64-connections",
      "label": "Read by id, 64 connections, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 223300, "mongodb": 37000, "documentdb": 13600},
-     "kalkidb_times_better_than": {"mongodb": 6.04, "documentdb": 16.4}
+     "values": {"kalkidb": 238700, "mongodb": 37000, "documentdb": 13600},
+     "kalkidb_times_better_than": {"mongodb": 6.45, "documentdb": 17.6}
     },
     {
      "id": "server.read-by-id-1-connection",
      "label": "Read by id, 1 connection, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 36000, "mongodb": 16800, "documentdb": 4710},
-     "kalkidb_times_better_than": {"mongodb": 2.14, "documentdb": 7.64}
+     "values": {"kalkidb": 36900, "mongodb": 16800, "documentdb": 4710},
+     "kalkidb_times_better_than": {"mongodb": 2.2, "documentdb": 7.83}
     },
     {
      "id": "server.indexed-query",
      "label": "Indexed query, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 114700, "mongodb": 16200, "documentdb": 6930},
-     "kalkidb_times_better_than": {"mongodb": 7.08, "documentdb": 16.6}
+     "values": {"kalkidb": 135300, "mongodb": 16200, "documentdb": 6930},
+     "kalkidb_times_better_than": {"mongodb": 8.35, "documentdb": 19.5}
     },
     {
      "id": "server.group-by",
      "label": "Group by, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 23200, "mongodb": 770, "documentdb": 337},
-     "kalkidb_times_better_than": {"mongodb": 30.1, "documentdb": 68.8}
+     "values": {"kalkidb": 27100, "mongodb": 770, "documentdb": 337},
+     "kalkidb_times_better_than": {"mongodb": 35.2, "documentdb": 80.4}
     },
     {
      "id": "server.full-scan-of-1m-documents",
      "label": "Full scan of 1M documents, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 4040, "mongodb": 11, "documentdb": 0.4},
-     "kalkidb_times_better_than": {"mongodb": 367.0, "documentdb": 10100.0}
+     "values": {"kalkidb": 4020, "mongodb": 11, "documentdb": 0.4},
+     "kalkidb_times_better_than": {"mongodb": 365.0, "documentdb": 10000.0}
     },
     {
      "id": "server.insert",
      "label": "Insert, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 199900, "mongodb": 32500, "documentdb": 13700},
-     "kalkidb_times_better_than": {"mongodb": 6.15, "documentdb": 14.6}
+     "values": {"kalkidb": 202100, "mongodb": 32500, "documentdb": 13700},
+     "kalkidb_times_better_than": {"mongodb": 6.22, "documentdb": 14.8}
     },
     {
      "id": "server.insert-1-connection",
      "label": "Insert, 1 connection, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 31800, "mongodb": 14900, "documentdb": 3640},
-     "kalkidb_times_better_than": {"mongodb": 2.13, "documentdb": 8.74}
+     "values": {"kalkidb": 31600, "mongodb": 14900, "documentdb": 3640},
+     "kalkidb_times_better_than": {"mongodb": 2.12, "documentdb": 8.68}
     },
     {
      "id": "server.insert-confirmed-on-disk",
      "label": "Insert confirmed on disk (j: true), /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 73600, "mongodb": 25200, "documentdb": 11800},
-     "kalkidb_times_better_than": {"mongodb": 2.92, "documentdb": 6.24}
+     "values": {"kalkidb": 82200, "mongodb": 25200, "documentdb": 11800},
+     "kalkidb_times_better_than": {"mongodb": 3.26, "documentdb": 6.97}
     },
     {
      "id": "server.update",
      "label": "Update, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 100500, "mongodb": 23300, "documentdb": 10700},
-     "kalkidb_times_better_than": {"mongodb": 4.31, "documentdb": 9.39}
+     "values": {"kalkidb": 141400, "mongodb": 23300, "documentdb": 10700},
+     "kalkidb_times_better_than": {"mongodb": 6.07, "documentdb": 13.2}
     },
     {
      "id": "server.mixed-reads-and-writes",
      "label": "Mixed reads and writes, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 129800, "mongodb": 28300, "documentdb": 11200},
-     "kalkidb_times_better_than": {"mongodb": 4.59, "documentdb": 11.6}
+     "values": {"kalkidb": 177300, "mongodb": 28300, "documentdb": 11200},
+     "kalkidb_times_better_than": {"mongodb": 6.27, "documentdb": 15.8}
     },
     {
      "id": "server.build-an-index-on-1m-documents",
      "label": "Build an index on 1M documents",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 1.14, "mongodb": 1.22, "documentdb": 6.0},
-     "kalkidb_times_better_than": {"mongodb": 1.07, "documentdb": 5.26}
+     "values": {"kalkidb": 1.11, "mongodb": 1.22, "documentdb": 6.0},
+     "kalkidb_times_better_than": {"mongodb": 1.1, "documentdb": 5.41}
     },
     {
      "id": "server.slowest-1-of-reads-take-at-least",
      "label": "Slowest 1% of reads take at least",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.5, "mongodb": 2.5, "documentdb": 8.4},
-     "kalkidb_times_better_than": {"mongodb": 5.0, "documentdb": 16.8}
+     "values": {"kalkidb": 0.42, "mongodb": 2.5, "documentdb": 8.4},
+     "kalkidb_times_better_than": {"mongodb": 5.95, "documentdb": 20.0}
     }
    ]
   },
@@ -127,40 +128,40 @@
      "label": "Own memory, idle",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 1.6, "mongodb": 78, "documentdb": 34},
-     "kalkidb_times_better_than": {"mongodb": 48.8, "documentdb": 21.2}
+     "values": {"kalkidb": 1.9, "mongodb": 78, "documentdb": 34},
+     "kalkidb_times_better_than": {"mongodb": 41.1, "documentdb": 17.9}
     },
     {
      "id": "footprint.own-memory-1m-documents-loaded",
      "label": "Own memory, 1M documents loaded",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 13, "mongodb": 702, "documentdb": 182},
-     "kalkidb_times_better_than": {"mongodb": 54.0, "documentdb": 14.0}
+     "values": {"kalkidb": 12, "mongodb": 702, "documentdb": 182},
+     "kalkidb_times_better_than": {"mongodb": 58.5, "documentdb": 15.2}
     },
     {
      "id": "footprint.own-memory-with-a-second-index",
      "label": "Own memory, with a second index",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 31, "mongodb": 772, "documentdb": 309},
-     "kalkidb_times_better_than": {"mongodb": 24.9, "documentdb": 9.97}
+     "values": {"kalkidb": 29, "mongodb": 772, "documentdb": 309},
+     "kalkidb_times_better_than": {"mongodb": 26.6, "documentdb": 10.7}
     },
     {
      "id": "footprint.own-memory-end-of-the-round",
      "label": "Own memory, end of the round",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 38, "mongodb": 876, "documentdb": 356},
-     "kalkidb_times_better_than": {"mongodb": 23.1, "documentdb": 9.37}
+     "values": {"kalkidb": 39, "mongodb": 876, "documentdb": 356},
+     "kalkidb_times_better_than": {"mongodb": 22.5, "documentdb": 9.13}
     },
     {
      "id": "footprint.disk-1m-documents-loaded",
      "label": "Disk, 1M documents loaded",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 307, "mongodb": 404, "documentdb": 963},
-     "kalkidb_times_better_than": {"mongodb": 1.32, "documentdb": 3.14}
+     "values": {"kalkidb": 309, "mongodb": 404, "documentdb": 963},
+     "kalkidb_times_better_than": {"mongodb": 1.31, "documentdb": 3.12}
     }
    ]
   },
@@ -175,120 +176,120 @@
      "label": "Count, one of 500 cities",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 1.2, "mongodb": 374},
-     "kalkidb_times_better_than": {"mongodb": 312.0}
+     "values": {"kalkidb": 1.12, "mongodb": 374},
+     "kalkidb_times_better_than": {"mongodb": 334.0}
     },
     {
      "id": "whole.count-a-range-of-amounts",
      "label": "Count, a range of amounts",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 2.66, "mongodb": 362},
-     "kalkidb_times_better_than": {"mongodb": 136.0}
+     "values": {"kalkidb": 2.73, "mongodb": 362},
+     "kalkidb_times_better_than": {"mongodb": 133.0}
     },
     {
      "id": "whole.count-two-conditions",
      "label": "Count, two conditions",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 1.9, "mongodb": 537},
-     "kalkidb_times_better_than": {"mongodb": 283.0}
+     "values": {"kalkidb": 1.75, "mongodb": 537},
+     "kalkidb_times_better_than": {"mongodb": 307.0}
     },
     {
      "id": "whole.find-a-name-that-isnt-there",
      "label": "Find a name that isn't there",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 1.58, "mongodb": 298},
-     "kalkidb_times_better_than": {"mongodb": 189.0}
+     "values": {"kalkidb": 1.45, "mongodb": 298},
+     "kalkidb_times_better_than": {"mongodb": 206.0}
     },
     {
      "id": "whole.find-by-three-conditions",
      "label": "Find by three conditions",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 2.5, "mongodb": 422},
-     "kalkidb_times_better_than": {"mongodb": 169.0}
+     "values": {"kalkidb": 2.42, "mongodb": 422},
+     "kalkidb_times_better_than": {"mongodb": 174.0}
     },
     {
      "id": "whole.count-by-age",
      "label": "Count by age",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 4.71, "mongodb": 286},
-     "kalkidb_times_better_than": {"mongodb": 60.7}
+     "values": {"kalkidb": 3.92, "mongodb": 286},
+     "kalkidb_times_better_than": {"mongodb": 73.0}
     },
     {
      "id": "whole.sum-and-average-by-city",
      "label": "Sum and average by city",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 11.3, "mongodb": 685},
-     "kalkidb_times_better_than": {"mongodb": 60.6}
+     "values": {"kalkidb": 10.2, "mongodb": 685},
+     "kalkidb_times_better_than": {"mongodb": 67.2}
     },
     {
      "id": "whole.total-and-maximum",
      "label": "Total and maximum",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 18.0, "mongodb": 323},
-     "kalkidb_times_better_than": {"mongodb": 17.9}
+     "values": {"kalkidb": 17.7, "mongodb": 323},
+     "kalkidb_times_better_than": {"mongodb": 18.2}
     },
     {
      "id": "whole.sums-by-group-of-a-tenth",
      "label": "Sums by group of a tenth",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 7.0, "mongodb": 394},
-     "kalkidb_times_better_than": {"mongodb": 56.3}
+     "values": {"kalkidb": 7.14, "mongodb": 394},
+     "kalkidb_times_better_than": {"mongodb": 55.2}
     },
     {
      "id": "whole.revenue-with-tax-by-month",
      "label": "Revenue with tax by month",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 21.9, "mongodb": 828},
-     "kalkidb_times_better_than": {"mongodb": 37.8}
+     "values": {"kalkidb": 21.2, "mongodb": 828},
+     "kalkidb_times_better_than": {"mongodb": 39.1}
     },
     {
      "id": "whole.highest-10",
      "label": "Highest 10",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 2.12, "mongodb": 284},
-     "kalkidb_times_better_than": {"mongodb": 134.0}
+     "values": {"kalkidb": 2.02, "mongodb": 284},
+     "kalkidb_times_better_than": {"mongodb": 141.0}
     },
     {
      "id": "whole.highest-10-of-a-half",
      "label": "Highest 10 of a half",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 2.57, "mongodb": 473},
-     "kalkidb_times_better_than": {"mongodb": 184.0}
+     "values": {"kalkidb": 2.61, "mongodb": 473},
+     "kalkidb_times_better_than": {"mongodb": 181.0}
     },
     {
      "id": "whole.distinct-cities",
      "label": "Distinct cities",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 3.44, "mongodb": 679},
-     "kalkidb_times_better_than": {"mongodb": 197.0}
+     "values": {"kalkidb": 3.75, "mongodb": 679},
+     "kalkidb_times_better_than": {"mongodb": 181.0}
     },
     {
      "id": "whole.distinct-ages-of-a-half",
      "label": "Distinct ages of a half",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 2.25, "mongodb": 470},
-     "kalkidb_times_better_than": {"mongodb": 209.0}
+     "values": {"kalkidb": 2.22, "mongodb": 470},
+     "kalkidb_times_better_than": {"mongodb": 212.0}
     },
     {
      "id": "whole.averages-by-age-of-1-000",
      "label": "Averages by age of 1,000",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.5, "mongodb": 4.01},
-     "kalkidb_times_better_than": {"mongodb": 8.02}
+     "values": {"kalkidb": 0.39, "mongodb": 4.01},
+     "kalkidb_times_better_than": {"mongodb": 10.3}
     }
    ]
   },
@@ -303,72 +304,72 @@
      "label": "Count, one of 500 cities",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.23, "mongodb": 0.84},
-     "kalkidb_times_better_than": {"mongodb": 3.65}
+     "values": {"kalkidb": 0.21, "mongodb": 0.84},
+     "kalkidb_times_better_than": {"mongodb": 4.0}
     },
     {
      "id": "whole-indexed.count-a-range-of-amounts",
      "label": "Count, a range of amounts",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.26, "mongodb": 15.1},
-     "kalkidb_times_better_than": {"mongodb": 58.1}
+     "values": {"kalkidb": 0.24, "mongodb": 15.1},
+     "kalkidb_times_better_than": {"mongodb": 62.9}
     },
     {
      "id": "whole-indexed.count-two-conditions",
      "label": "Count, two conditions",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.21, "mongodb": 11.7},
-     "kalkidb_times_better_than": {"mongodb": 55.7}
+     "values": {"kalkidb": 0.2, "mongodb": 11.7},
+     "kalkidb_times_better_than": {"mongodb": 58.5}
     },
     {
      "id": "whole-indexed.find-a-name-that-isnt-there",
      "label": "Find a name that isn't there",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.22, "mongodb": 0.23},
-     "kalkidb_times_better_than": {"mongodb": 1.05}
+     "values": {"kalkidb": 0.21, "mongodb": 0.23},
+     "kalkidb_times_better_than": {"mongodb": 1.1}
     },
     {
      "id": "whole-indexed.find-by-three-conditions",
      "label": "Find by three conditions",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.38, "mongodb": 0.54},
-     "kalkidb_times_better_than": {"mongodb": 1.42}
+     "values": {"kalkidb": 0.37, "mongodb": 0.54},
+     "kalkidb_times_better_than": {"mongodb": 1.46}
     },
     {
      "id": "whole-indexed.count-by-age",
      "label": "Count by age",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 3.54, "mongodb": 290},
-     "kalkidb_times_better_than": {"mongodb": 81.9}
+     "values": {"kalkidb": 3.0, "mongodb": 290},
+     "kalkidb_times_better_than": {"mongodb": 96.7}
     },
     {
      "id": "whole-indexed.sum-and-average-by-city",
      "label": "Sum and average by city",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 9.48, "mongodb": 699},
-     "kalkidb_times_better_than": {"mongodb": 73.7}
+     "values": {"kalkidb": 8.93, "mongodb": 699},
+     "kalkidb_times_better_than": {"mongodb": 78.3}
     },
     {
      "id": "whole-indexed.total-and-maximum",
      "label": "Total and maximum",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 16.2, "mongodb": 395},
-     "kalkidb_times_better_than": {"mongodb": 24.4}
+     "values": {"kalkidb": 15.8, "mongodb": 395},
+     "kalkidb_times_better_than": {"mongodb": 25.0}
     },
     {
      "id": "whole-indexed.sums-by-group-of-a-tenth",
      "label": "Sums by group of a tenth",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 6.36, "mongodb": 47.2},
-     "kalkidb_times_better_than": {"mongodb": 7.42}
+     "values": {"kalkidb": 6.15, "mongodb": 47.2},
+     "kalkidb_times_better_than": {"mongodb": 7.67}
     },
     {
      "id": "whole-indexed.revenue-with-tax-by-month",
@@ -391,32 +392,32 @@
      "label": "Highest 10 of a half",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.32, "mongodb": 0.48},
-     "kalkidb_times_better_than": {"mongodb": 1.5}
+     "values": {"kalkidb": 0.3, "mongodb": 0.48},
+     "kalkidb_times_better_than": {"mongodb": 1.6}
     },
     {
      "id": "whole-indexed.distinct-cities",
      "label": "Distinct cities",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.84, "mongodb": 2.86},
-     "kalkidb_times_better_than": {"mongodb": 3.4}
+     "values": {"kalkidb": 0.72, "mongodb": 2.86},
+     "kalkidb_times_better_than": {"mongodb": 3.97}
     },
     {
      "id": "whole-indexed.distinct-ages-of-a-half",
      "label": "Distinct ages of a half",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.24, "mongodb": 0.52},
-     "kalkidb_times_better_than": {"mongodb": 2.17}
+     "values": {"kalkidb": 0.23, "mongodb": 0.52},
+     "kalkidb_times_better_than": {"mongodb": 2.26}
     },
     {
      "id": "whole-indexed.averages-by-age-of-1-000",
      "label": "Averages by age of 1,000",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.73, "mongodb": 1.51},
-     "kalkidb_times_better_than": {"mongodb": 2.07}
+     "values": {"kalkidb": 0.67, "mongodb": 1.51},
+     "kalkidb_times_better_than": {"mongodb": 2.25}
     }
    ]
   },
@@ -430,64 +431,64 @@
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 386600, "sqlite": 412500, "sqlite_json": 244100},
-     "kalkidb_times_better_than": {"sqlite": 0.937, "sqlite_json": 1.58}
+     "values": {"kalkidb": 379000, "sqlite": 412500, "sqlite_json": 244100},
+     "kalkidb_times_better_than": {"sqlite": 0.919, "sqlite_json": 1.55}
     },
     {
      "id": "sqlite-1.indexed-query-20-results",
      "label": "Indexed query, 20 results",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 90300, "sqlite": 68400, "sqlite_json": 57200},
-     "kalkidb_times_better_than": {"sqlite": 1.32, "sqlite_json": 1.58}
+     "values": {"kalkidb": 98900, "sqlite": 68400, "sqlite_json": 57200},
+     "kalkidb_times_better_than": {"sqlite": 1.45, "sqlite_json": 1.73}
     },
     {
      "id": "sqlite-1.group-about-1-000-documents",
      "label": "Group about 1,000 documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 13000, "sqlite": 969, "sqlite_json": 739},
-     "kalkidb_times_better_than": {"sqlite": 13.4, "sqlite_json": 17.6}
+     "values": {"kalkidb": 12900, "sqlite": 969, "sqlite_json": 739},
+     "kalkidb_times_better_than": {"sqlite": 13.3, "sqlite_json": 17.5}
     },
     {
      "id": "sqlite-1.full-scan-of-1m-documents",
      "label": "Full scan of 1M documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 3260, "sqlite": 19, "sqlite_json": 8.9},
-     "kalkidb_times_better_than": {"sqlite": 172.0, "sqlite_json": 366.0}
+     "values": {"kalkidb": 3130, "sqlite": 19, "sqlite_json": 8.9},
+     "kalkidb_times_better_than": {"sqlite": 165.0, "sqlite_json": 352.0}
     },
     {
      "id": "sqlite-1.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 282400, "sqlite": 66000, "sqlite_json": 26200},
-     "kalkidb_times_better_than": {"sqlite": 4.28, "sqlite_json": 10.8}
+     "values": {"kalkidb": 305200, "sqlite": 66000, "sqlite_json": 26200},
+     "kalkidb_times_better_than": {"sqlite": 4.62, "sqlite_json": 11.6}
     },
     {
      "id": "sqlite-1.insert-confirmed-on-disk",
      "label": "Insert confirmed on disk",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 7260, "sqlite": 12900, "sqlite_json": 8870},
-     "kalkidb_times_better_than": {"sqlite": 0.563, "sqlite_json": 0.818}
+     "values": {"kalkidb": 10100, "sqlite": 12900, "sqlite_json": 8870},
+     "kalkidb_times_better_than": {"sqlite": 0.783, "sqlite_json": 1.14}
     },
     {
      "id": "sqlite-1.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 187700, "sqlite": 39300, "sqlite_json": 36300},
-     "kalkidb_times_better_than": {"sqlite": 4.78, "sqlite_json": 5.17}
+     "values": {"kalkidb": 188900, "sqlite": 39300, "sqlite_json": 36300},
+     "kalkidb_times_better_than": {"sqlite": 4.81, "sqlite_json": 5.2}
     },
     {
      "id": "sqlite-1.mixed-reads-and-updates",
      "label": "Mixed reads and updates",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 197500, "sqlite": 68500, "sqlite_json": 60100},
-     "kalkidb_times_better_than": {"sqlite": 2.88, "sqlite_json": 3.29}
+     "values": {"kalkidb": 216300, "sqlite": 68500, "sqlite_json": 60100},
+     "kalkidb_times_better_than": {"sqlite": 3.16, "sqlite_json": 3.6}
     }
    ]
   },
@@ -501,72 +502,73 @@
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 1200000, "sqlite": 812900, "sqlite_json": 720300},
-     "kalkidb_times_better_than": {"sqlite": 1.48, "sqlite_json": 1.67}
+     "values": {"kalkidb": 1031300, "sqlite": 812900, "sqlite_json": 720300},
+     "kalkidb_times_better_than": {"sqlite": 1.27, "sqlite_json": 1.43}
     },
     {
      "id": "sqlite-4.indexed-query-20-results",
      "label": "Indexed query, 20 results",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 241000, "sqlite": 282600, "sqlite_json": 228500},
-     "kalkidb_times_better_than": {"sqlite": 0.853, "sqlite_json": 1.05}
+     "values": {"kalkidb": 300900, "sqlite": 282600, "sqlite_json": 228500},
+     "kalkidb_times_better_than": {"sqlite": 1.06, "sqlite_json": 1.32}
     },
     {
      "id": "sqlite-4.group-about-1-000-documents",
      "label": "Group about 1,000 documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 47600, "sqlite": 4320, "sqlite_json": 2930},
-     "kalkidb_times_better_than": {"sqlite": 11.0, "sqlite_json": 16.2}
+     "values": {"kalkidb": 59300, "sqlite": 4320, "sqlite_json": 2930},
+     "kalkidb_times_better_than": {"sqlite": 13.7, "sqlite_json": 20.2}
     },
     {
      "id": "sqlite-4.full-scan-of-1m-documents",
      "label": "Full scan of 1M documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 14200, "sqlite": 80, "sqlite_json": 35},
-     "kalkidb_times_better_than": {"sqlite": 178.0, "sqlite_json": 406.0}
+     "values": {"kalkidb": 9230, "sqlite": 80, "sqlite_json": 35},
+     "kalkidb_times_better_than": {"sqlite": 115.0, "sqlite_json": 264.0}
     },
     {
      "id": "sqlite-4.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 284900, "sqlite": 50000, "sqlite_json": 18600},
-     "kalkidb_times_better_than": {"sqlite": 5.7, "sqlite_json": 15.3}
+     "values": {"kalkidb": 269200, "sqlite": 50000, "sqlite_json": 18600},
+     "kalkidb_times_better_than": {"sqlite": 5.38, "sqlite_json": 14.5}
     },
     {
      "id": "sqlite-4.insert-confirmed-on-disk",
      "label": "Insert confirmed on disk",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 10300, "sqlite": 11700, "sqlite_json": 8770},
-     "kalkidb_times_better_than": {"sqlite": 0.88, "sqlite_json": 1.17}
+     "values": {"kalkidb": 14400, "sqlite": 11700, "sqlite_json": 8770},
+     "kalkidb_times_better_than": {"sqlite": 1.23, "sqlite_json": 1.64}
     },
     {
      "id": "sqlite-4.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 150200, "sqlite": 25600, "sqlite_json": 22700},
-     "kalkidb_times_better_than": {"sqlite": 5.87, "sqlite_json": 6.62}
+     "values": {"kalkidb": 170400, "sqlite": 25600, "sqlite_json": 22700},
+     "kalkidb_times_better_than": {"sqlite": 6.66, "sqlite_json": 7.51}
     },
     {
      "id": "sqlite-4.mixed-reads-and-updates",
      "label": "Mixed reads and updates",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 227600, "sqlite": 31500, "sqlite_json": 28300},
-     "kalkidb_times_better_than": {"sqlite": 7.23, "sqlite_json": 8.04}
+     "values": {"kalkidb": 218500, "sqlite": 31500, "sqlite_json": 28300},
+     "kalkidb_times_better_than": {"sqlite": 6.94, "sqlite_json": 7.72}
     },
     {
      "id": "sqlite-4.bulk-load-documents",
      "label": "Bulk load, documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 675500, "sqlite": 756800, "sqlite_json": 40500},
-     "kalkidb_times_better_than": {"sqlite": 0.893, "sqlite_json": 16.7}
+     "commit": "c80b6b1",
+     "values": {"kalkidb": 926800, "sqlite": 756800, "sqlite_json": 40500},
+     "kalkidb_times_better_than": {"sqlite": 1.22, "sqlite_json": 22.9}
     }
    ]
   },
@@ -580,32 +582,32 @@
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 110800, "sqlite": 216400},
-     "kalkidb_times_better_than": {"sqlite": 0.512}
+     "values": {"kalkidb": 118800, "sqlite": 216400},
+     "kalkidb_times_better_than": {"sqlite": 0.549}
     },
     {
      "id": "sqlite-python.indexed-query-20-results",
      "label": "Indexed query, 20 results",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 24400, "sqlite": 23900},
-     "kalkidb_times_better_than": {"sqlite": 1.02}
+     "values": {"kalkidb": 25200, "sqlite": 23900},
+     "kalkidb_times_better_than": {"sqlite": 1.05}
     },
     {
      "id": "sqlite-python.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 85500, "sqlite": 38600},
-     "kalkidb_times_better_than": {"sqlite": 2.22}
+     "values": {"kalkidb": 90400, "sqlite": 38600},
+     "kalkidb_times_better_than": {"sqlite": 2.34}
     },
     {
      "id": "sqlite-python.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 68700, "sqlite": 48700},
-     "kalkidb_times_better_than": {"sqlite": 1.41}
+     "values": {"kalkidb": 70600, "sqlite": 48700},
+     "kalkidb_times_better_than": {"sqlite": 1.45}
     }
    ]
   },
@@ -619,32 +621,32 @@
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 115500, "sqlite": 399600},
-     "kalkidb_times_better_than": {"sqlite": 0.289}
+     "values": {"kalkidb": 118300, "sqlite": 399600},
+     "kalkidb_times_better_than": {"sqlite": 0.296}
     },
     {
      "id": "sqlite-node.indexed-query-20-results",
      "label": "Indexed query, 20 results",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 16800, "sqlite": 43000},
-     "kalkidb_times_better_than": {"sqlite": 0.391}
+     "values": {"kalkidb": 17700, "sqlite": 43000},
+     "kalkidb_times_better_than": {"sqlite": 0.412}
     },
     {
      "id": "sqlite-node.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 101800, "sqlite": 41500},
-     "kalkidb_times_better_than": {"sqlite": 2.45}
+     "values": {"kalkidb": 101400, "sqlite": 41500},
+     "kalkidb_times_better_than": {"sqlite": 2.44}
     },
     {
      "id": "sqlite-node.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 110100, "sqlite": 52700},
-     "kalkidb_times_better_than": {"sqlite": 2.09}
+     "values": {"kalkidb": 109200, "sqlite": 52700},
+     "kalkidb_times_better_than": {"sqlite": 2.07}
     }
    ]
   },
@@ -658,32 +660,32 @@
      "label": "Read by id",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 226100, "sqlite": 483700},
-     "kalkidb_times_better_than": {"sqlite": 0.467}
+     "values": {"kalkidb": 233800, "sqlite": 483700},
+     "kalkidb_times_better_than": {"sqlite": 0.483}
     },
     {
      "id": "sqlite-rust.indexed-query-20-results",
      "label": "Indexed query, 20 results",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 39200, "sqlite": 47000},
-     "kalkidb_times_better_than": {"sqlite": 0.834}
+     "values": {"kalkidb": 40300, "sqlite": 47000},
+     "kalkidb_times_better_than": {"sqlite": 0.857}
     },
     {
      "id": "sqlite-rust.insert",
      "label": "Insert",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 181900, "sqlite": 39300},
-     "kalkidb_times_better_than": {"sqlite": 4.63}
+     "values": {"kalkidb": 188800, "sqlite": 39300},
+     "kalkidb_times_better_than": {"sqlite": 4.8}
     },
     {
      "id": "sqlite-rust.update",
      "label": "Update",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 154500, "sqlite": 51400},
-     "kalkidb_times_better_than": {"sqlite": 3.01}
+     "values": {"kalkidb": 155800, "sqlite": 51400},
+     "kalkidb_times_better_than": {"sqlite": 3.03}
     }
    ]
   },
@@ -875,7 +877,8 @@
      "values": {"kalkidb": 1400, "mongodb": 1210},
      "kalkidb_times_better_than": {"mongodb": 1.16}
     }
-   ]
+   ],
+   "note": "KalkiDB at commit 21a66c9."
   },
   {
    "id": "small-p99",
@@ -922,7 +925,8 @@
      "values": {"kalkidb": 4.2, "mongodb": 26.33},
      "kalkidb_times_better_than": {"mongodb": 6.27}
     }
-   ]
+   ],
+   "note": "KalkiDB at commit 21a66c9."
   },
   {
    "id": "small-ssd",
@@ -1047,101 +1051,665 @@
      "label": "Bulk load, documents/s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 979100, "mongodb": 452000, "kalkidb_before": 1330800},
-     "kalkidb_times_better_than": {"mongodb": 2.17, "kalkidb_before": 0.736}
+     "values": {"kalkidb": 1461200, "mongodb": 435000, "kalkidb_before": 1375700},
+     "kalkidb_times_better_than": {"mongodb": 3.36, "kalkidb_before": 1.06}
     },
     {
      "id": "check.read-by-id-64-connections",
      "label": "Read by id, 64 connections, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 307000, "mongodb": 49800, "kalkidb_before": 308600},
-     "kalkidb_times_better_than": {"mongodb": 6.16, "kalkidb_before": 0.995}
+     "values": {"kalkidb": 330600, "mongodb": 49400, "kalkidb_before": 311000},
+     "kalkidb_times_better_than": {"mongodb": 6.69, "kalkidb_before": 1.06}
     },
     {
      "id": "check.read-by-id-1-connection",
      "label": "Read by id, 1 connection, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 43200, "mongodb": 20200, "kalkidb_before": 42400},
-     "kalkidb_times_better_than": {"mongodb": 2.14, "kalkidb_before": 1.02}
+     "values": {"kalkidb": 44000, "mongodb": 19700, "kalkidb_before": 42200},
+     "kalkidb_times_better_than": {"mongodb": 2.23, "kalkidb_before": 1.04}
     },
     {
      "id": "check.indexed-query",
      "label": "Indexed query, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 148700, "mongodb": 25300, "kalkidb_before": 145300},
-     "kalkidb_times_better_than": {"mongodb": 5.88, "kalkidb_before": 1.02}
+     "values": {"kalkidb": 176300, "mongodb": 24200, "kalkidb_before": 146100},
+     "kalkidb_times_better_than": {"mongodb": 7.29, "kalkidb_before": 1.21}
     },
     {
      "id": "check.group-by",
      "label": "Group by, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 25800, "mongodb": 1040, "kalkidb_before": 8450},
-     "kalkidb_times_better_than": {"mongodb": 24.8, "kalkidb_before": 3.05}
+     "values": {"kalkidb": 31200, "mongodb": 1000, "kalkidb_before": 8750},
+     "kalkidb_times_better_than": {"mongodb": 31.2, "kalkidb_before": 3.57}
     },
     {
      "id": "check.full-scan-of-1m-documents",
      "label": "Full scan of 1M documents, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 4600, "mongodb": 7, "kalkidb_before": 62},
-     "kalkidb_times_better_than": {"mongodb": 657.0, "kalkidb_before": 74.2}
+     "values": {"kalkidb": 4450, "mongodb": 15, "kalkidb_before": 61},
+     "kalkidb_times_better_than": {"mongodb": 297.0, "kalkidb_before": 73.0}
     },
     {
      "id": "check.insert",
      "label": "Insert, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 274600, "mongodb": 42900, "kalkidb_before": 270100},
-     "kalkidb_times_better_than": {"mongodb": 6.4, "kalkidb_before": 1.02}
+     "values": {"kalkidb": 279700, "mongodb": 37700, "kalkidb_before": 272100},
+     "kalkidb_times_better_than": {"mongodb": 7.42, "kalkidb_before": 1.03}
     },
     {
      "id": "check.insert-1-connection",
      "label": "Insert, 1 connection, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 40000, "mongodb": 18200, "kalkidb_before": 39100},
-     "kalkidb_times_better_than": {"mongodb": 2.2, "kalkidb_before": 1.02}
+     "values": {"kalkidb": 40500, "mongodb": 17900, "kalkidb_before": 39900},
+     "kalkidb_times_better_than": {"mongodb": 2.26, "kalkidb_before": 1.02}
     },
     {
      "id": "check.insert-confirmed-on-disk",
      "label": "Insert confirmed on disk (j: true), /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 107300, "mongodb": 36100, "kalkidb_before": 112300},
-     "kalkidb_times_better_than": {"mongodb": 2.97, "kalkidb_before": 0.955}
+     "values": {"kalkidb": 112800, "mongodb": 34700, "kalkidb_before": 105600},
+     "kalkidb_times_better_than": {"mongodb": 3.25, "kalkidb_before": 1.07}
     },
     {
      "id": "check.update",
      "label": "Update, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 142400, "mongodb": 33900, "kalkidb_before": 198500},
-     "kalkidb_times_better_than": {"mongodb": 4.2, "kalkidb_before": 0.717}
+     "values": {"kalkidb": 201700, "mongodb": 33300, "kalkidb_before": 199800},
+     "kalkidb_times_better_than": {"mongodb": 6.06, "kalkidb_before": 1.01}
     },
     {
      "id": "check.mixed-reads-and-writes",
      "label": "Mixed reads and writes, /s",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 173000, "mongodb": 39400, "kalkidb_before": 210900},
-     "kalkidb_times_better_than": {"mongodb": 4.39, "kalkidb_before": 0.82}
+     "values": {"kalkidb": 236600, "mongodb": 37600, "kalkidb_before": 211200},
+     "kalkidb_times_better_than": {"mongodb": 6.29, "kalkidb_before": 1.12}
     },
     {
      "id": "check.own-memory-1m-documents-loaded",
      "label": "Own memory, 1M documents loaded",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 13, "mongodb": 588, "kalkidb_before": 10},
-     "kalkidb_times_better_than": {"mongodb": 45.2, "kalkidb_before": 0.769}
+     "values": {"kalkidb": 12, "mongodb": 598, "kalkidb_before": 10},
+     "kalkidb_times_better_than": {"mongodb": 49.8, "kalkidb_before": 0.833}
+    }
+   ]
+  },
+  {
+   "id": "nodejs",
+   "title": "From Node.js: both databases, each with MongoDB's driver and with KalkiDB's client",
+   "source": "docs/benchmarks.md",
+   "note": "The names in values are database_library. When the best figure is compared with mongodb_mongodbs_driver, both the database and the library differ: show mongodb_kalkidbs_client beside it.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "commit 03be8030, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3; for the web server Node.js on 2 and the load generator (wrk) on 3", "mongodbs_driver": "mongodb 8.0.0", "kalkidbs_client": "packages/client 0.1.0, default settings", "figures": "medians of three rounds in which the four took turns", "program": "tests/bench/node.js"},
+   "rows": [
+    {
+     "id": "nodejs.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 186000, "mongodb_kalkidbs_client": 89200, "kalkidb_mongodbs_driver": 18800, "mongodb_mongodbs_driver": 15600},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.09, "same_client_mongodbs_driver": 1.2, "kalkidbs_client_against_mongodbs_driver": 11.9}
+    },
+    {
+     "id": "nodejs.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 228000, "mongodb_kalkidbs_client": 77600, "kalkidb_mongodbs_driver": 27400, "mongodb_mongodbs_driver": 21900},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.94, "same_client_mongodbs_driver": 1.25, "kalkidbs_client_against_mongodbs_driver": 10.4}
+    },
+    {
+     "id": "nodejs.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 223000, "mongodb_kalkidbs_client": 49700, "kalkidb_mongodbs_driver": 32700, "mongodb_mongodbs_driver": 22600},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 4.48, "same_client_mongodbs_driver": 1.45, "kalkidbs_client_against_mongodbs_driver": 9.87}
+    },
+    {
+     "id": "nodejs.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 180000, "mongodb_kalkidbs_client": 79400, "kalkidb_mongodbs_driver": 19800, "mongodb_mongodbs_driver": 16200},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 2.27, "same_client_mongodbs_driver": 1.22, "kalkidbs_client_against_mongodbs_driver": 11.1}
+    },
+    {
+     "id": "nodejs.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 21800, "mongodb_kalkidbs_client": 21400, "kalkidb_mongodbs_driver": 5780, "mongodb_mongodbs_driver": 5300},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.02, "same_client_mongodbs_driver": 1.09, "kalkidbs_client_against_mongodbs_driver": 4.11}
+    },
+    {
+     "id": "nodejs.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 26100, "mongodb_kalkidbs_client": 16500, "kalkidb_mongodbs_driver": 17500, "mongodb_mongodbs_driver": 11900},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.58, "same_client_mongodbs_driver": 1.47, "kalkidbs_client_against_mongodbs_driver": 2.19}
+    },
+    {
+     "id": "nodejs.read-two-processes",
+     "label": "Read by id, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 347000, "mongodb_kalkidbs_client": 68400, "kalkidb_mongodbs_driver": 30000, "mongodb_mongodbs_driver": 26000},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 5.07, "same_client_mongodbs_driver": 1.15, "kalkidbs_client_against_mongodbs_driver": 13.3}
+    },
+    {
+     "id": "nodejs.insert-two-processes",
+     "label": "Insert, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 414000, "mongodb_kalkidbs_client": 60600, "kalkidb_mongodbs_driver": 54500, "mongodb_mongodbs_driver": 48300},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 6.84, "same_client_mongodbs_driver": 1.13, "kalkidbs_client_against_mongodbs_driver": 8.58}
+    },
+    {
+     "id": "nodejs.update-two-processes",
+     "label": "Update, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "values": {"kalkidb_kalkidbs_client": 282000, "mongodb_kalkidbs_client": 41200, "kalkidb_mongodbs_driver": 56900, "mongodb_mongodbs_driver": 39100},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 6.85, "same_client_mongodbs_driver": 1.46, "kalkidbs_client_against_mongodbs_driver": 7.22}
+    },
+    {
+     "id": "nodejs.web-server",
+     "label": "Web server on one core, a read for each page",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"kalkidb_kalkidbs_client": 34800, "mongodb_kalkidbs_client": 33400, "kalkidb_mongodbs_driver": 9550, "mongodb_mongodbs_driver": 8850},
+     "kalkidb_times_better_than_mongodb": {"same_client_kalkidbs": 1.04, "same_client_mongodbs_driver": 1.08, "kalkidbs_client_against_mongodbs_driver": 3.94}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-mongoose",
+   "title": "From Node.js with stock Mongoose",
+   "source": "docs/benchmarks.md",
+   "note": "The same program and the unmodified package on both sides: only the address differs. The last three rows look at the whole collection; KalkiDB answers them from columns.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "commit 03be8030, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3, unless a row says otherwise", "mongoose": "9.14.1, with its own mongodb 7.10.1", "figures": "medians of so many rounds as each row says, in which both took turns", "program": "tests/bench/mongoose.js"},
+   "rows": [
+    {
+     "id": "nodejs-mongoose.find-by-id",
+     "label": "findById",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 15600, "mongodb": 13500},
+     "kalkidb_times_better_than": {"mongodb": 1.16}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-lean",
+     "label": "findById with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 21300, "mongodb": 16100},
+     "kalkidb_times_better_than": {"mongodb": 1.32}
+    },
+    {
+     "id": "nodejs-mongoose.create",
+     "label": "create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 13400, "mongodb": 11300},
+     "kalkidb_times_better_than": {"mongodb": 1.19}
+    },
+    {
+     "id": "nodejs-mongoose.update-one",
+     "label": "updateOne",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 28900, "mongodb": 19400},
+     "kalkidb_times_better_than": {"mongodb": 1.49}
+    },
+    {
+     "id": "nodejs-mongoose.load-and-save",
+     "label": "findById, a change, and save()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 6120, "mongodb": 5580},
+     "kalkidb_times_better_than": {"mongodb": 1.1}
+    },
+    {
+     "id": "nodejs-mongoose.mixed",
+     "label": "70% findById, 15% updateOne, 15% create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 5,
+     "values": {"kalkidb": 10200, "mongodb": 9380},
+     "kalkidb_times_better_than": {"mongodb": 1.08}
+    },
+    {
+     "id": "nodejs-mongoose.web-server",
+     "label": "Web server on one core, a findById for each page",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "cores": "server on cores 0-1, Node.js on 2, the load generator (wrk) on 3",
+     "values": {"kalkidb": 7680, "mongodb": 7100},
+     "kalkidb_times_better_than": {"mongodb": 1.08}
+    },
+    {
+     "id": "nodejs-mongoose.find-20",
+     "label": "find with an index, 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 2280, "mongodb": 2320},
+     "kalkidb_times_better_than": {"mongodb": 0.984}
+    },
+    {
+     "id": "nodejs-mongoose.find-20-lean",
+     "label": "find with an index, 20 documents, with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 4310, "mongodb": 4400},
+     "kalkidb_times_better_than": {"mongodb": 0.979}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-one-at-a-time",
+     "label": "findById, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 12900, "mongodb": 9260},
+     "kalkidb_times_better_than": {"mongodb": 1.4}
+    },
+    {
+     "id": "nodejs-mongoose.create-one-at-a-time",
+     "label": "create, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 10700, "mongodb": 7590},
+     "kalkidb_times_better_than": {"mongodb": 1.41}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-two-processes",
+     "label": "findById, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 26700, "mongodb": 21800},
+     "kalkidb_times_better_than": {"mongodb": 1.23}
+    },
+    {
+     "id": "nodejs-mongoose.create-two-processes",
+     "label": "create, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 18000, "mongodb": 16600},
+     "kalkidb_times_better_than": {"mongodb": 1.09}
+    },
+    {
+     "id": "nodejs-mongoose.update-one-two-processes",
+     "label": "updateOne, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 2,
+     "rounds": 5,
+     "values": {"kalkidb": 52000, "mongodb": 52600},
+     "kalkidb_times_better_than": {"mongodb": 0.989}
+    },
+    {
+     "id": "nodejs-mongoose.find-by-id-one-core",
+     "label": "findById, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 40000, "mongodb": 35300},
+     "kalkidb_times_better_than": {"mongodb": 1.13}
+    },
+    {
+     "id": "nodejs-mongoose.create-one-core",
+     "label": "create, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 28200, "mongodb": 31100},
+     "kalkidb_times_better_than": {"mongodb": 0.907}
+    },
+    {
+     "id": "nodejs-mongoose.update-one-one-core",
+     "label": "updateOne, three processes, one core for the server",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 3,
+     "rounds": 3,
+     "cores": "server on core 0, Node.js on 1-3",
+     "values": {"kalkidb": 76300, "mongodb": 25500},
+     "kalkidb_times_better_than": {"mongodb": 2.99}
+    },
+    {
+     "id": "nodejs-mongoose.group",
+     "label": "aggregate: $group over all documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 1030, "mongodb": 41.7},
+     "kalkidb_times_better_than": {"mongodb": 24.6}
+    },
+    {
+     "id": "nodejs-mongoose.count",
+     "label": "countDocuments with a filter that no index serves",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 15100, "mongodb": 50},
+     "kalkidb_times_better_than": {"mongodb": 302}
+    },
+    {
+     "id": "nodejs-mongoose.search",
+     "label": "find by a field without an index, sorted, limit 50",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 16,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb": 8390, "mongodb": 39.2},
+     "kalkidb_times_better_than": {"mongodb": 214}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-mongoose-package",
+   "title": "From Node.js with Mongoose, plain and with KalkiDB's package for it",
+   "source": "docs/benchmarks.md",
+   "note": "The package speeds up MongoDB as well. When kalkidb_with_package is compared with mongodb_plain, both the database and the library differ: show mongodb_with_package beside it.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "the branch of pull request 276 at main a361f452, cargo build --release, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on 2 cores, Node.js on the other 2", "mongoose": "9.14.1, with its own mongodb 7.10.1", "figures": "medians of three rounds in which all took turns", "program": "tests/bench/mongoose.js", "kalkidb_mongoose": "packages/mongoose of pull request 276, default settings"},
+   "rows": [
+    {
+     "id": "nodejs-mongoose-package.find-by-id",
+     "label": "findById",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 73400, "mongodb_with_package": 71500, "kalkidb_plain": 16100, "mongodb_plain": 14000},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.03, "both_plain": 1.15, "kalkidb_with_package_against_mongodb_plain": 5.25}
+    },
+    {
+     "id": "nodejs-mongoose-package.find-by-id-lean",
+     "label": "findById with lean()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 115000, "mongodb_with_package": 96700, "kalkidb_plain": 19400, "mongodb_plain": 16200},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.19, "both_plain": 1.19, "kalkidb_with_package_against_mongodb_plain": 7.1}
+    },
+    {
+     "id": "nodejs-mongoose-package.create",
+     "label": "create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 34100, "mongodb_with_package": 33400, "kalkidb_plain": 13200, "mongodb_plain": 11800},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.02, "both_plain": 1.12, "kalkidb_with_package_against_mongodb_plain": 2.9}
+    },
+    {
+     "id": "nodejs-mongoose-package.update-one",
+     "label": "updateOne",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 127000, "mongodb_with_package": 62300, "kalkidb_plain": 27400, "mongodb_plain": 20400},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 2.05, "both_plain": 1.34, "kalkidb_with_package_against_mongodb_plain": 6.26}
+    },
+    {
+     "id": "nodejs-mongoose-package.load-and-save",
+     "label": "findById, a change, and save()",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 29700, "mongodb_with_package": 27700, "kalkidb_plain": 6170, "mongodb_plain": 5110},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.07, "both_plain": 1.21, "kalkidb_with_package_against_mongodb_plain": 5.8}
+    },
+    {
+     "id": "nodejs-mongoose-package.mixed",
+     "label": "70% findById, 15% updateOne, 15% create",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 50000, "mongodb_with_package": 50700, "kalkidb_plain": 9990, "mongodb_plain": 9560},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 0.986, "both_plain": 1.04, "kalkidb_with_package_against_mongodb_plain": 5.23}
+    },
+    {
+     "id": "nodejs-mongoose-package.find-20",
+     "label": "find with an index, 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "rounds": 3,
+     "values": {"kalkidb_with_package": 7050, "mongodb_with_package": 6820, "kalkidb_plain": 2640, "mongodb_plain": 2620},
+     "kalkidb_times_better_than_mongodb": {"both_with_package": 1.03, "both_plain": 1.01, "kalkidb_with_package_against_mongodb_plain": 2.69}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-libraries-on-mongodb",
+   "title": "The libraries for Node.js compared, all on MongoDB",
+   "source": "docs/benchmarks.md",
+   "note": "The database is MongoDB in every column; no KalkiDB server took part. Mongoose also checks each document against a schema, converts types and builds objects with methods, which the other two leave to the program. A set of rounds of its own, so the figures differ a little from the other sections.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3", "mongoose": "9.14.1, with its own mongodb 7.10.1", "mongodbs_driver": "mongodb 8.0.0", "kalkidbs_client": "packages/client 0.1.0, default settings", "figures": "medians of three rounds in which all took turns"},
+   "rows": [
+    {
+     "id": "nodejs-libraries-on-mongodb.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 12800, "mongoose_lean": 14900, "mongodbs_driver": 15400, "kalkidbs_client": 94500}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 10800, "mongodbs_driver": 21600, "kalkidbs_client": 59400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 19300, "mongodbs_driver": 21600, "kalkidbs_client": 45400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 8270, "mongodbs_driver": 15700, "kalkidbs_client": 66400}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 64,
+     "node_processes": 1,
+     "values": {"mongoose": 2190, "mongoose_lean": 6460, "mongodbs_driver": 5400, "kalkidbs_client": 21300}
+    },
+    {
+     "id": "nodejs-libraries-on-mongodb.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "requests_at_a_time_per_process": 1,
+     "node_processes": 1,
+     "values": {"mongoose": 9240, "mongodbs_driver": 12300, "kalkidbs_client": 16600}
+    }
+   ]
+  },
+  {
+   "id": "nodejs-before",
+   "title": "From Node.js with MongoDB's driver, before and after KalkiDB's event loops learned to sleep less",
+   "source": "docs/benchmarks.md",
+   "note": "kalkidb is the branch of pull request 264, kalkidb_before is commit 8df713e4. An earlier set of rounds than the section nodejs, so the figures differ a little. The dates in the inserted documents were too large for JavaScript here; with valid ones, as in the section nodejs, inserts came out alike.",
+   "setup": {"machine": "virtual machine (KVM), 4 cores of an Intel Xeon, 15 GB of memory, Linux 6.18, everything on this one machine over loopback", "documents": 200000, "node": "22.24.0", "mongodb": "9.0.9, single server, default settings", "kalkidb": "the branch of pull request 264 before its last merge with main, and commit 8df713e4, cargo build --release, default settings", "encryption_and_sign_in": "none", "date": "2026-12-30", "cores": "server on cores 0-1, Node.js on 2-3; for the web server Node.js on 2 and the load generator (wrk) on 3", "mongodbs_driver": "mongodb 8.0.0, for all", "figures": "medians of three rounds in which all took turns"},
+   "rows": [
+    {
+     "id": "nodejs-before.read-by-id",
+     "label": "Read by id",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 19300, "kalkidb_before": 16100, "mongodb": 16500},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.2, "mongodb": 1.17}
+    },
+    {
+     "id": "nodejs-before.insert",
+     "label": "Insert",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 32000, "kalkidb_before": 21500, "mongodb": 21900},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.49, "mongodb": 1.46}
+    },
+    {
+     "id": "nodejs-before.update",
+     "label": "Update",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 31000, "kalkidb_before": 22800, "mongodb": 22600},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.36, "mongodb": 1.37}
+    },
+    {
+     "id": "nodejs-before.mixed",
+     "label": "70% reads, 15% updates, 15% inserts",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 20000, "kalkidb_before": 16500, "mongodb": 16000},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.21, "mongodb": 1.25}
+    },
+    {
+     "id": "nodejs-before.20-documents",
+     "label": "Indexed query for 20 documents",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 5700, "kalkidb_before": 5600, "mongodb": 5700},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.02, "mongodb": 1.0}
+    },
+    {
+     "id": "nodejs-before.read-one-at-a-time",
+     "label": "Read by id, one request at a time",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 17200, "kalkidb_before": 16600, "mongodb": 12000},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.04, "mongodb": 1.43}
+    },
+    {
+     "id": "nodejs-before.insert-two-processes",
+     "label": "Insert, two processes",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 55500, "kalkidb_before": 43600, "mongodb": 56300},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.27, "mongodb": 0.986}
+    },
+    {
+     "id": "nodejs-before.web-server",
+     "label": "Web server on one core, a read for each page",
+     "unit": "per second",
+     "better": "higher",
+     "values": {"kalkidb": 9800, "kalkidb_before": 9300, "mongodb": 9100},
+     "kalkidb_times_better_than": {"kalkidb_before": 1.05, "mongodb": 1.08}
     }
    ]
   }
  ],
- "scenarios_note": "KalkiDB 21a66c9 and MongoDB 9.0.9, both measured on 29 December 2026 on the same machine, in turns. Each scenario had a machine of its own, so compare within a scenario only.",
+ "scenarios_note": "MongoDB 9.0.9 and KalkiDB 21a66c9, or 9625c25 in the rows that say so. Both were measured on 29 December 2026 on the same machine, in turns. Rows with before_the_fixes were measured again after the fixes of that day, mostly in one quick round; that field has the first figures of both. Each scenario had a machine of its own, so compare within a row only.",
  "scenarios": [
   {
    "id": "hard-disks",
@@ -1154,95 +1722,121 @@
      "label": "Inserts, 64 clients, 1 million documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 111645, "mongodb": 27919},
-     "kalkidb_times_better": 4.0
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 111645, "mongodb": 27919},
+     "values": {"kalkidb": 146649, "mongodb": 32965},
+     "kalkidb_times_better": 4.45
     },
     {
      "label": "Updates, 64 clients, 1 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 113583, "mongodb": 11268},
-     "kalkidb_times_better": 10.1
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 113583, "mongodb": 11268},
+     "values": {"kalkidb": 126432, "mongodb": 13882},
+     "kalkidb_times_better": 9.11
     },
     {
      "label": "Inserts confirmed on disk, 64 clients, 1 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 881, "mongodb": 843},
-     "kalkidb_times_better": 1.05
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 881, "mongodb": 843},
+     "values": {"kalkidb": 6640, "mongodb": 811},
+     "kalkidb_times_better": 8.19
     },
     {
      "label": "Updates confirmed on disk, 16 clients, 1 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 307, "mongodb": 501},
-     "kalkidb_times_better": 0.613
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 307, "mongodb": 501},
+     "values": {"kalkidb": 1833, "mongodb": 438},
+     "kalkidb_times_better": 4.18
     },
     {
      "label": "Reads by id, 1 client, 16 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 225, "mongodb": 99.6},
-     "kalkidb_times_better": 2.26
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 225, "mongodb": 99.6},
+     "values": {"kalkidb": 219, "mongodb": 116},
+     "kalkidb_times_better": 1.89
     },
     {
      "label": "Reads by id, 64 clients, 16 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 899, "mongodb": 494},
-     "kalkidb_times_better": 1.82
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 899, "mongodb": 494},
+     "values": {"kalkidb": 784, "mongodb": 560},
+     "kalkidb_times_better": 1.4
     },
     {
      "label": "Indexed query, 16 clients, 16 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 46.0, "mongodb": 51.0},
-     "kalkidb_times_better": 0.902
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 46.0, "mongodb": 51.0},
+     "values": {"kalkidb": 40.8, "mongodb": 50.1},
+     "kalkidb_times_better": 0.814
     },
     {
      "label": "Bulk load of 16 million documents",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 352252, "mongodb": 444654},
-     "kalkidb_times_better": 0.792
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 352252, "mongodb": 444654},
+     "values": {"kalkidb": 396766, "mongodb": 434664},
+     "kalkidb_times_better": 0.913
     },
     {
      "label": "First search of all 16 million",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 23.1, "mongodb": 24.2},
-     "kalkidb_times_better": 1.05
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 23.1, "mongodb": 24.2},
+     "values": {"kalkidb": 23.2, "mongodb": 24.8},
+     "kalkidb_times_better": 1.07
     },
     {
      "label": "Second search, which makes the column",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 76.9, "mongodb": 17.7},
-     "kalkidb_times_better": 0.23
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 76.9, "mongodb": 17.7},
+     "values": {"kalkidb": 23.6, "mongodb": 18.3},
+     "kalkidb_times_better": 0.775
     },
     {
      "label": "Third search and later ones",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 0.014, "mongodb": 18.9},
-     "kalkidb_times_better": 1350.0
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 0.014, "mongodb": 18.9},
+     "values": {"kalkidb": 0.012, "mongodb": 18.5},
+     "kalkidb_times_better": 1540.0
     },
     {
      "label": "Open 16 million documents",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 28.5, "mongodb": 1.96},
-     "kalkidb_times_better": 0.0688
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 28.5, "mongodb": 1.96},
+     "values": {"kalkidb": 29.1, "mongodb": 1.94},
+     "kalkidb_times_better": 0.0667
     },
     {
      "label": "Disk, 16 million documents",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 5128, "mongodb": 2945},
-     "kalkidb_times_better": 0.574
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 5128, "mongodb": 2945},
+     "values": {"kalkidb": 5128, "mongodb": 2937},
+     "kalkidb_times_better": 0.573
     }
    ],
-   "note": "KalkiDB is well ahead where memory does the work. The disk sets the pace of confirmed writes, so those are mostly even. The page also has a 15,000 rpm drive, where most leads on large data are smaller, and a script for a real disk."
+   "note": "KalkiDB is well ahead where memory does the work, and many clients share one turn of the disk for confirmed writes. It takes long to open large data. The page also has a 15,000 rpm drive, measured before the fixes, and a script for a real disk."
   },
   {
    "id": "many-connections",
@@ -1255,53 +1849,67 @@
      "label": "Reads, 256 connections",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 266394, "mongodb": 39100},
-     "kalkidb_times_better": 6.81
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 266394, "mongodb": 39100},
+     "values": {"kalkidb": 288191, "mongodb": 45923},
+     "kalkidb_times_better": 6.28
     },
     {
      "label": "Reads, 7,500 connections",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 183824, "mongodb": 26280},
-     "kalkidb_times_better": 6.99
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 183824, "mongodb": 26280},
+     "values": {"kalkidb": 212163, "mongodb": 28565},
+     "kalkidb_times_better": 7.43
     },
     {
      "label": "Updates, 7,500 connections",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 103914, "mongodb": 15035},
-     "kalkidb_times_better": 6.91
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 103914, "mongodb": 15035},
+     "values": {"kalkidb": 155220, "mongodb": 18834},
+     "kalkidb_times_better": 8.24
     },
     {
      "label": "Inserts, 7,500 connections",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 121752, "mongodb": 18481},
-     "kalkidb_times_better": 6.59
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 121752, "mongodb": 18481},
+     "values": {"kalkidb": 195063, "mongodb": 21521},
+     "kalkidb_times_better": 9.06
     },
     {
      "label": "Slowest 1% of reads take at least, 7,500 connections",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 75.5, "mongodb": 336},
-     "kalkidb_times_better": 4.45
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 75.5, "mongodb": 336},
+     "values": {"kalkidb": 48.8, "mongodb": 466},
+     "kalkidb_times_better": 9.55
     },
     {
      "label": "Slowest 1% of reads take at least, 64 connections",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 4.26, "mongodb": 1.75},
-     "kalkidb_times_better": 0.411
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 4.26, "mongodb": 1.75},
+     "values": {"kalkidb": 0.373, "mongodb": 1.79},
+     "kalkidb_times_better": 4.8
     },
     {
      "label": "Slowest 1% of reads take at least, 16 connections",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 4.06, "mongodb": 0.41},
-     "kalkidb_times_better": 0.101
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 4.06, "mongodb": 0.41},
+     "values": {"kalkidb": 0.152, "mongodb": 0.414},
+     "kalkidb_times_better": 2.72
     }
    ],
-   "note": "An idle connection costs KalkiDB about 2 KB and MongoDB about 123 KB. With the default of 4 event loops on 2 cores, KalkiDB's slowest reads take longer than MongoDB's (issue 156)."
+   "note": "An idle connection costs KalkiDB about 2 KB and MongoDB about 123 KB. KalkiDB's slowest reads took 4 ms with 16 and 64 connections before a fix (156)."
   },
   {
    "id": "latency",
@@ -1425,29 +2033,37 @@
      "label": "On disk (`j: true`), 256 clients",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 169300, "mongodb": 38143},
-     "kalkidb_times_better": 4.44
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 169300, "mongodb": 38143},
+     "values": {"kalkidb": 146173, "mongodb": 33714},
+     "kalkidb_times_better": 4.34
     },
     {
      "label": "On disk (`j: true`), 64 clients",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 114062, "mongodb": 38382},
-     "kalkidb_times_better": 2.97
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 114062, "mongodb": 38382},
+     "values": {"kalkidb": 95671, "mongodb": 33868},
+     "kalkidb_times_better": 2.82
     },
     {
      "label": "On disk (`j: true`), 8 clients",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 26021, "mongodb": 25166},
-     "kalkidb_times_better": 1.03
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 26021, "mongodb": 25166},
+     "values": {"kalkidb": 27540, "mongodb": 21758},
+     "kalkidb_times_better": 1.27
     },
     {
      "label": "On disk (`j: true`), 1 client",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 6532, "mongodb": 6284},
-     "kalkidb_times_better": 1.04
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 6532, "mongodb": 6284},
+     "values": {"kalkidb": 8647, "mongodb": 5328},
+     "kalkidb_times_better": 1.62
     },
     {
      "label": "On disk, 64 clients, 1 ms added to each sync",
@@ -1457,7 +2073,7 @@
      "kalkidb_times_better": 1.1
     }
    ],
-   "note": "This disk confirms a write in about 0.1 ms, and nothing tells it to empty its own cache. With 1 ms more, a simulation, the lead with 64 clients falls from 3.0x to 1.1x. Neither lost a write confirmed on disk in a simulated power cut."
+   "note": "This disk confirms a write in about 0.1 ms, and nothing tells it to empty its own cache. With 1 ms more, a simulation, the lead with 64 clients fell to 1.1x, before the fixes. Neither lost a write confirmed on disk in a simulated power cut."
   },
   {
    "id": "transactions",
@@ -1522,67 +2138,85 @@
      "label": "All 24 reports in a row, first time",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 5.0, "mongodb": 10.0},
-     "kalkidb_times_better": 2.0
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 5.0, "mongodb": 10.0},
+     "values": {"kalkidb": 4.72, "mongodb": 10.7},
+     "kalkidb_times_better": 2.27
     },
     {
      "label": "All 24 reports in a row, fourth time",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 3.3, "mongodb": 9.7},
-     "kalkidb_times_better": 2.94
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 3.3, "mongodb": 9.7},
+     "values": {"kalkidb": 2.94, "mongodb": 9.91},
+     "kalkidb_times_better": 3.37
     },
     {
      "label": "20 largest orders, from the third run on",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 0.9, "mongodb": 246},
-     "kalkidb_times_better": 273.0
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 0.9, "mongodb": 246},
+     "values": {"kalkidb": 0.949, "mongodb": 263},
+     "kalkidb_times_better": 277.0
     },
     {
      "label": "Orders and revenue by status, first run",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 164, "mongodb": 519},
-     "kalkidb_times_better": 3.16
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 164, "mongodb": 519},
+     "values": {"kalkidb": 161, "mongodb": 549},
+     "kalkidb_times_better": 3.41
     },
     {
      "label": "Orders and revenue by status, from the third run on",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 8.19, "mongodb": 214},
-     "kalkidb_times_better": 26.1
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 8.19, "mongodb": 214},
+     "values": {"kalkidb": 7.89, "mongodb": 217},
+     "kalkidb_times_better": 27.5
     },
     {
      "label": "Revenue by category with joins, from the third run on",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 204, "mongodb": 990},
-     "kalkidb_times_better": 4.85
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 204, "mongodb": 990},
+     "values": {"kalkidb": 187, "mongodb": 1007},
+     "kalkidb_times_better": 5.39
     },
     {
      "label": "Top 10 customers, with names, from the third run on",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 633, "mongodb": 613},
-     "kalkidb_times_better": 0.968
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 633, "mongodb": 613},
+     "values": {"kalkidb": 667, "mongodb": 708},
+     "kalkidb_times_better": 1.06
     },
     {
      "label": "Revenue by day, second run",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 115, "mongodb": 48.6},
-     "kalkidb_times_better": 0.423
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 115, "mongodb": 48.6},
+     "values": {"kalkidb": 98.5, "mongodb": 51.9},
+     "kalkidb_times_better": 0.527
     },
     {
      "label": "Key figures with indexes made for the reports",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 69.9, "mongodb": 25.3},
-     "kalkidb_times_better": 0.362
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 69.9, "mongodb": 25.3},
+     "values": {"kalkidb": 1.98, "mongodb": 25.5},
+     "kalkidb_times_better": 12.9
     }
    ],
-   "note": "The leads of 26x to 275x begin with the third run, once fields are in columns. On the second run, which copies them, 3 of the 24 reports are slower than MongoDB. Issue 163 is about the last row."
+   "note": "The largest leads begin with the third run, once fields are in columns. The second run copies them, and is slower than MongoDB's in a few reports."
   },
   {
    "id": "indexes-sorts",
@@ -1644,18 +2278,22 @@
      "label": "Skip 10,000, take 20",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 655, "mongodb": 718},
-     "kalkidb_times_better": 0.912
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 655, "mongodb": 718},
+     "values": {"kalkidb": 160676, "mongodb": 728},
+     "kalkidb_times_better": 221.0
     },
     {
      "label": "Count documents with any of 3 tags",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 296, "mongodb": 1541},
-     "kalkidb_times_better": 0.192
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 296, "mongodb": 1541},
+     "values": {"kalkidb": 21634, "mongodb": 1693},
+     "kalkidb_times_better": 12.8
     }
    ],
-   "note": "KalkiDB is faster in 45 of 48 kinds of query with 64 connections, typically 3.6x, and all 28,023 compared answers agree. Counting several array values (issue 160) and paging with skip (issue 161) are slower."
+   "note": "In the first measurement KalkiDB was faster in 45 of 48 kinds of query with 64 connections, typically 3.6x, and all 28,023 compared answers agreed. The three it lost, a count over arrays and paging with skip, are fixed."
   },
   {
    "id": "document-sizes",
@@ -1783,8 +2421,10 @@
      "label": "First answer on restored files, 5 million documents",
      "unit": "s",
      "better": "lower",
-     "values": {"kalkidb": 5.42, "mongodb": 2.04},
-     "kalkidb_times_better": 0.376
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 5.42, "mongodb": 2.04},
+     "values": {"kalkidb": 2.38, "mongodb": 1.71},
+     "kalkidb_times_better": 0.718
     },
     {
      "label": "Reads during mongodump",
@@ -1849,11 +2489,13 @@
      "label": "Own memory after the deletes",
      "unit": "MB",
      "better": "lower",
-     "values": {"kalkidb": 86, "mongodb": 1421},
-     "kalkidb_times_better": 16.5
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 86, "mongodb": 1421},
+     "values": {"kalkidb": 56.0, "mongodb": 1144},
+     "kalkidb_times_better": 20.4
     }
    ],
-   "note": "Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady load, for a reason not yet known, and it keeps memory after mass deletes (issue 165)."
+   "note": "Neither slows down over time. KalkiDB stalled for up to 146 ms at the steady load, for a reason not yet known. The memory after the deletes was measured again in a shorter run, 2 minutes instead of 22."
   },
   {
    "id": "growth",
@@ -1866,15 +2508,19 @@
      "label": "Reads by id, 1 million documents, 64 connections",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 234837, "mongodb": 45851},
-     "kalkidb_times_better": 5.12
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 234837, "mongodb": 45851},
+     "values": {"kalkidb": 316932, "mongodb": 52404},
+     "kalkidb_times_better": 6.05
     },
     {
      "label": "Reads by id, 10 million",
      "unit": "per second",
      "better": "higher",
-     "values": {"kalkidb": 188916, "mongodb": 22059},
-     "kalkidb_times_better": 8.56
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 188916, "mongodb": 22059},
+     "values": {"kalkidb": 282640, "mongodb": 27831},
+     "kalkidb_times_better": 10.2
     },
     {
      "label": "Reads by id, 100 million",
@@ -1915,8 +2561,10 @@
      "label": "Slowest 1% of reads take at least, 1 million",
      "unit": "ms",
      "better": "lower",
-     "values": {"kalkidb": 4.2, "mongodb": 1.93},
-     "kalkidb_times_better": 0.46
+     "commit": "9625c25",
+     "before_the_fixes": {"kalkidb": 4.2, "mongodb": 1.93},
+     "values": {"kalkidb": 0.307, "mongodb": 2.48},
+     "kalkidb_times_better": 8.08
     },
     {
      "label": "Own memory, 100 million",

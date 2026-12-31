@@ -1,0 +1,178 @@
+---
+// Both halves of one server, side by side: the database line and the files line. Only the address differs.
+import GuideLink from "./GuideLink.astro";
+
+// Each half is: the lines above, the line with the address (split around the host), and the lines below.
+// The two halves of a language have the same number of lines above, so that the changed lines stand level.
+type Half = { top: string[]; line: [string, string]; end: string[] };
+const halves = [
+  { key: "db", title: "Database", about: "MongoDB's protocol, port 27017", scheme: "mongodb://", old: "mongo:27017", fresh: "kalkidb:27017" },
+  { key: "s3", title: "Files", about: "S3's protocol, port 31017", scheme: "http://", old: "s3:9000", fresh: "kalkidb:31017" },
+] as const;
+
+const examples: { id: string; name: string; db: Half; s3: Half }[] = [
+  {
+    id: "node", name: "Node.js",
+    db: {
+      top: [`import { MongoClient } from "mongodb";`, ``, `const client = new MongoClient(`],
+      line: [`  "`, `",`],
+      end: [`);`, `const orders = client.db("shop").collection("orders");`],
+    },
+    s3: {
+      top: [`import { S3Client } from "@aws-sdk/client-s3";`, ``, `const s3 = new S3Client({`],
+      line: [`  endpoint: "`, `",`],
+      end: [`  region: "us-east-1",`, `  forcePathStyle: true,`, `}); // key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`],
+    },
+  },
+  {
+    id: "python", name: "Python",
+    db: {
+      top: [`from pymongo import MongoClient`, ``, ``, `client = MongoClient(`],
+      line: [`    "`, `",`],
+      end: [`)`, `orders = client.shop.orders`],
+    },
+    s3: {
+      top: [`import boto3`, `from botocore.config import Config`, ``, `s3 = boto3.client("s3",`],
+      line: [`    endpoint_url="`, `",`],
+      end: [`    region_name="us-east-1",`, `    config=Config(signature_version="s3v4"),`, `)  # key: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY`],
+    },
+  },
+  {
+    id: "go", name: "Go",
+    db: {
+      top: [`// go.mongodb.org/mongo-driver/v2`, ``, `client, err := mongo.Connect(options.Client().ApplyURI(`],
+      line: [`    "`, `",`],
+      end: [`))`, `orders := client.Database("shop").Collection("orders")`],
+    },
+    s3: {
+      top: [`// github.com/aws/aws-sdk-go-v2`, `cfg, err := config.LoadDefaultConfig(ctx) // reads the key`, `files := s3.NewFromConfig(cfg, func(o *s3.Options) {`],
+      line: [`    o.BaseEndpoint = aws.String("`, `")`],
+      end: [`    o.Region = "us-east-1"`, `    o.UsePathStyle = true`, `})`],
+    },
+  },
+  {
+    id: "terminal", name: "Terminal",
+    db: {
+      top: [`# mongosh`, ``],
+      line: [`mongosh "`, `/shop"`],
+      end: [`shop> db.orders.find({ item: "tea" })`],
+    },
+    s3: {
+      top: [`# aws cli, with your key in AWS_ACCESS_KEY_ID`, `# and AWS_SECRET_ACCESS_KEY`],
+      line: [`export AWS_ENDPOINT_URL_S3=`, ``],
+      end: [`export AWS_REGION=us-east-1`, `aws s3 ls s3://shop/`],
+    },
+  },
+];
+---
+
+<section class="wrap" aria-labelledby="one-line-title">
+  <header>
+    <h2 id="one-line-title">Keep your drivers. Change the address.</h2>
+    <p class="lead">Your MongoDB driver and your S3 library stay as they are.</p>
+  </header>
+  <div class="card play" id="one-line">
+    <div class="tabs" role="tablist" aria-label="Language">
+      {examples.map((example, i) => (
+        <button type="button" role="tab" id={`tab-${example.id}`} aria-controls={`code-${example.id}`} aria-selected={i === 0 ? "true" : "false"} tabindex={i === 0 ? 0 : -1}>{example.name}</button>
+      ))}
+    </div>
+    <div class="panels">
+      {examples.map((example, i) => (
+        <div class:list={["panel", { off: i !== 0 }]} role="tabpanel" id={`code-${example.id}`} aria-labelledby={`tab-${example.id}`} tabindex="0">
+          {halves.map((half) => {
+            const { top, line: [a, c], end } = example[half.key];
+            return (
+              <div class="half">
+                <p class="name"><strong>{half.title}</strong> <span class="muted">{half.about}</span></p>
+                <pre><code>{top.map((text) => <span class="rest">{text}</span>)}<del><span class="sign">- </span>{a}{half.scheme}<b>{half.old}</b>{c}</del><ins><span class="sign">+ </span>{a}{half.scheme}<b>{half.fresh}</b>{c}</ins>{end.map((text) => <span class="rest">{text}</span>)}</code></pre>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  </div>
+  <p class="note muted">S3 is off until you start with <code>--auth --s3 31017</code> and make a key; the database then wants a user name and password in its address. <GuideLink page="files">Set up S3 file storage</GuideLink></p>
+</section>
+
+<script>
+  const card = document.getElementById("one-line")!;
+  const tabs = [...card.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const choose = (tab: HTMLButtonElement) => {
+    card.classList.remove("play"); // the line changes before one's eyes once, not at every language
+    for (const other of tabs) {
+      const on = other === tab;
+      other.setAttribute("aria-selected", String(on));
+      other.tabIndex = on ? 0 : -1;
+      document.getElementById(other.getAttribute("aria-controls")!)!.classList.toggle("off", !on);
+    }
+  };
+  // The line changes when it can be seen, not while it is still further down the page.
+  // The old line is watched: the new one is still clipped away, and a clipped element never counts as seen.
+  card.classList.add("wait");
+  new IntersectionObserver(([entry], observer) => {
+    if (!entry.isIntersecting) return;
+    card.classList.remove("wait");
+    observer.disconnect();
+  }, { threshold: 1 }).observe(card.querySelector("del")!);
+  tabs.forEach((tab, i) => {
+    tab.addEventListener("click", () => choose(tab));
+    tab.addEventListener("keydown", (event) => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: -1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      const next = tabs.at(to % tabs.length)!;
+      choose(next);
+      next.focus();
+    });
+  });
+</script>
+
+<style>
+  section { display: grid; gap: 2rem; }
+  header { display: grid; gap: 1rem; }
+  h2 { max-width: 24ch; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--round); overflow: hidden; }
+  .tabs { display: flex; padding-inline: 0.75rem; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  .tabs button { min-height: 2.875rem; min-width: 2.75rem; padding: 0 0.875rem; border: 0; background: none; color: var(--muted); font: 500 0.9375rem var(--sans); cursor: pointer; white-space: nowrap; }
+  .tabs button:hover { color: var(--ink); }
+  .tabs button[aria-selected="true"] { color: var(--ink); box-shadow: inset 0 -2px var(--accent); }
+  .tabs button:focus-visible, .panel:focus-visible { outline-offset: -3px; }
+  /* All languages lie in one place, so the card is as tall as the tallest and nothing below moves. */
+  .panels { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .panel { grid-area: 1 / 1; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; }
+  .panel.off { visibility: hidden; }
+  .half { min-width: 0; padding-block: 1.25rem; }
+  .half + .half { border-left: 1px solid var(--line); }
+  .name { padding-inline: 1.5rem; margin-bottom: 1rem; font-size: var(--text-small); }
+  .name strong { margin-right: 0.5rem; font-size: var(--text); font-weight: 600; }
+  /* The address is what matters, so a long line goes on below instead of out of sight. */
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: clamp(0.75rem, 0.55rem + 0.35vw, 0.875rem); line-height: 1.85; }
+  code { font-size: inherit; }
+  .rest, del, ins { display: block; padding-inline: calc(1.5rem + 2ch) 1.5rem; min-height: 1lh; text-decoration: none; }
+  del, ins { text-indent: -2ch; }
+  .rest, del { color: var(--muted); }
+  del b { font-weight: 400; background: linear-gradient(currentColor, currentColor) 0 55% / 100% 1px no-repeat; }
+  ins { background: var(--panel); color: var(--ink); }
+  ins b { font-weight: 600; }
+  .note { max-width: 52rem; margin-top: -0.75rem; font-size: var(--text-small); }
+  .note code { color: var(--ink); white-space: nowrap; }
+  .note :global(a) { display: inline-block; color: var(--ink); }
+  @media (max-width: 64rem) {
+    .panel { grid-template-columns: minmax(0, 1fr); }
+    .half + .half { border-left: 0; border-top: 1px solid var(--line); }
+    pre { font-size: 0.8125rem; }
+  }
+  @media (max-width: 40rem) {
+    .name { padding-inline: 0.875rem; }
+    pre { font-size: 0.75rem; }
+    .rest, del, ins { padding-inline: calc(0.875rem + 2ch) 0.875rem; }
+  }
+  @media (pointer: coarse) { .note :global(a) { padding-block: 0.625rem; } }
+  .play del b { animation: strike 0.35s 0.5s ease-out backwards; }
+  .play ins { animation: arrive 0.45s 0.85s cubic-bezier(0.2, 0.8, 0.2, 1) backwards; }
+  .wait del b, .wait ins { animation-play-state: paused; }
+  @keyframes strike { from { background-size: 0 1px; } }
+  @keyframes arrive { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+</style>

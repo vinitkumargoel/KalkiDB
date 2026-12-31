@@ -1,0 +1,138 @@
+"use strict";
+// The page "Files": buckets, the files in them, and the keys for programs. The files of one bucket are drawn by browser.js, and what is done with them is in file.js and upload.js. All of it is
+// loaded before app.js, which has the pieces that all pages are made of; nothing here runs before that has. src/doors/dashboard/stored.rs answers.
+
+/** What the page shows. `from` holds after which name, or file, each page begins, up to the one shown; `ups` the uploads, also of folders
+ *  that are not; `stats`: what filesStatus says of each bucket; `lost`: a bucket that the address names and that is not there;
+ *  `find` what is looked for, null: the folder is shown as it is; `deep`: files in folders are listed too, without their folders;
+ *  `gone`: deleted files are shown; `keeps` whether the bucket keeps versions. */
+const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new Map(), bucket: "", lost: "", folder: "", find: null, sort: "name", down: false, from: [], work: null, file: null, gone: false, keeps: "", list: null, wrong: "", picked: new Set(), writes: false, opens: false, ups: [], keys: null, turn: 0 };
+const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users, with the button Files beside your name, or in mongosh with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
+const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files. ${WHO_GIVES}`, 0) : e });
+const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
+const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}`;
+const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
+const s3Url = () => urlOf(ME.s3At, ME.s3Port || ME.port + 4000, "");
+
+const loadStats = async () => F.stats = new Map((await look("admin", { filesStatus: 1 })).buckets.map(b => [b.name, b]));
+async function loadBuckets() {
+  const [r] = await Promise.all([askFiles("buckets"), may(loadStats())]);
+  F.buckets = r.buckets; F.writes = r.writes; F.opens = r.opens;
+  const asked = F.bucket || F.lost, there = F.buckets.some(b => b.name === asked);
+  if (there && !F.bucket) openBucket(asked);
+  // (never another bucket than the address names: files could be stored or deleted in the wrong one)
+  if (!there) { const here = where() === "files" && asked; openBucket(here ? "" : F.buckets[0]?.name || ""); F.lost = here || "" }
+}
+function openBucket(name) { Object.assign(F, { bucket: name, lost: "", sort: "name", down: false }); openFolder("") }
+function openFolder(name) { Object.assign(F, { folder: name, find: null, deep: false, gone: false, from: [], list: null, wrong: "" }); F.picked.clear() }
+/** The page shows files from many folders: some that are looked for, or all. */
+const finding = () => F.gone || !!F.find || F.deep;
+/** What the names of all that is listed begin with, and is not shown. */
+const listBase = () => F.find && !F.find.here ? "" : F.folder;
+/** A search as the server wants it. */
+function wanted() {
+  const w = F.find || {}, o = { bucket: F.bucket, prefix: listBase(), sort: F.sort, down: F.down }, mb = v => Math.round(parseFloat(v.replace(",", ".")) * 1e6);
+  if (w.text) o.text = w.text;
+  if (w.kind) o.kind = w.kind;
+  if (w.least) o.least = mb(w.least);
+  if (w.most) o.most = mb(w.most);
+  if (w.since) o.since = new Date(w.since + "T00:00");
+  if (w.until) { o.until = new Date(w.until + "T00:00"); o.until.setDate(o.until.getDate() + 1) }
+  if (F.from.length) o.after = F.from.at(-1);
+  return o;
+}
+/** The server gives a folder in the order of names. Any other is made here, of what is on the page. */
+function inOrder(r) {
+  const by = { name: f => f.key, size: f => Number(f.size), time: f => +f.at }[F.sort], turn = F.down ? -1 : 1;
+  r.files.sort((a, b) => { const x = by(a), y = by(b); return x < y ? -turn : x > y ? turn : 0 });
+  if (F.sort === "name" && F.down) r.folders.reverse();
+}
+async function loadFolder() {
+  notePlace();
+  const mine = ++F.turn; // a late answer to an earlier question changes nothing
+  if (!F.bucket) return;
+  try {
+    const r = F.gone ? await askFiles("deleted", { bucket: F.bucket, prefix: F.folder, ...F.from.length && { after: F.from.at(-1) } }).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: F.keeps })) : finding() ? await askFiles("find", wanted()).then(r => ({ files: r.files, folders: [], next: r.after, early: r.early, versions: r.versions })) : await askFiles("list", { bucket: F.bucket, prefix: F.folder, after: F.from.at(-1) || "" });
+    if (mine !== F.turn) return;
+    if (!finding() && (F.sort !== "name" || F.down)) inOrder(r);
+    F.list = r; F.keeps = r.versions || ""; F.wrong = "";
+    const there = new Set([...r.folders, ...r.files.map(f => f.key)]);
+    F.picked.forEach(k => there.has(k) || F.picked.delete(k));
+  } catch (e) { if (e.code === "gone" || e.code === 401) throw e; if (mine === F.turn) { F.list = null; F.wrong = e.message } }
+}
+async function loadS3Keys() {
+  F.keys = null; F.noKeys = "";
+  if (ME.auth) try { F.keys = (await askS3Keys("list")).keys } catch (e) { if (e.code === "gone" || e.code === 401) throw e; F.noKeys = explained(e) }
+}
+/** Opens the bucket that the address of its settings names. (That of its files is read in browser.js.) */
+function openNamed(name) {
+  if (!F.buckets.some(b => b.name === name)) { openBucket(""); F.lost = name } else if (name !== F.bucket) openBucket(name);
+}
+const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.lost) await loadFolder() };
+
+// ---- what it looks like ----
+/** The page of one bucket has the first two, the page of all of them the others. */
+const FILE_TABS = { files: "Files", settings: "Settings" }, BUCKETS_TABS = { buckets: "Buckets", overview: "Monitoring", keys: "Keys", use: "Connect" };
+const tabsOf = (all, now) => `<div class="tabs" role="tablist">${Object.entries(all).map(([k, t]) => `<button type="button" role="tab" data-act="ftab" data-arg="${k}" aria-selected="${now === k}">${t}</button>`).join("")}</div>`;
+/** To another page, by its name or with an address from hrefTo(), without an empty one in between. */
+const turnTo = page => { const to = page[0] === "#" ? page : "#" + page, here = location.hash === to; if (!here) history.pushState(null, "", to); D.fail = null; return load(here) };
+const toBucket = (tab = "files") => turnTo(tab === "settings" ? hrefTo("buckets", F.bucket, "settings") : placeUrl(F.bucket, F.folder)), toBuckets = tab => turnTo(BUCKETS_AT[tab] ? hrefTo("buckets", BUCKETS_AT[tab]) : "buckets");
+
+// ---- keys ----
+const S3_MAY = { read: "Read", write: "Read and write", manage: "Read, write, and manage buckets" };
+const s3Place = a => a.bucket == null ? "All buckets" : a.bucket;
+const s3KeyOpen = k => !k.stopped && !k.renew && !(k.expires && k.expires <= Date.now());
+const s3KeyState = k => k.renew ? state("warn", "Needs a new secret") : k.stopped ? state("warn", "Stopped") : !s3KeyOpen(k) ? state("warn", "Expired") : ME.s3Port ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
+const s3Off = () => ME.s3Port ? "" : alert("<b>No program can connect yet.</b> Restart the server with one more option. Programs on this machine then connect to the port that it names. This page works without it.", "warn") + copy(`--s3 ${ME.port + 4000}`);
+const s3NoAuth = () => alert("<b>This server doesn't ask for a sign-in,</b> so it can't take keys, and programs can't store files. Start it with --auth and --s3.", "warn") + copy(`kalkidb --auth --s3 ${ME.port + 4000} …`);
+function s3KeysPage() {
+  if (!ME.auth) return s3NoAuth();
+  if (!F.keys) return alert(F.noKeys);
+  if (!F.keys.length) return s3Off() + empty("api-keys", "No program has a key yet", "A program signs its requests with a key. You choose which buckets it may use, and whether it may change files.", btn("news3key", "Create key", "main"));
+  const places = k => `<ul class="bk-may">${k.access.slice(0, 3).map(a => `<li><span class="tag" title="${esc(s3Place(a))}">${esc(s3Place(a))}</span> <span class="help">${S3_MAY[a.level]}</span></li>`).join("")}${k.access.length > 3 ? `<li class="help">and ${num(k.access.length - 3)} more</li>` : ""}</ul>`;
+  return s3Off() + table(["Key", "State", "Access", ">Requests", "Last used", "Expires"], F.keys.map((k, i) => `<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(esc(plain(k.label || "Unnamed")))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td>${places(k)}</td><td class="n">${num(k.calls || 0)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not yet</span>'}</td><td class="nowrap">${k.expires ? day(k.expires) : '<span class="help">Never</span>'}</td></tr>`), "There are no keys yet.", "bk-tall bk-keys") + '<p class="help">Each program signs its requests with its key. Requests are counted since the server started.</p>';
+}
+const s3Row = (a = {}) => {
+  const now = "bucket" in a ? a.bucket ?? "*" : "", names = F.buckets.map(b => b.name), known = now && now !== "*" && !names.includes(now) ? [now, ...names] : names;
+  return `<div class="place keyplace"><label>Bucket<select name="place"><option value="">Choose</option><option value="*" ${now === "*" ? "selected" : ""}>All buckets, also later ones</option>${known.map(b => `<option value="${esc(b)}" ${b === now ? "selected" : ""}>${esc(b)}</option>`).join("")}</select></label><label>Access<select name="level">${Object.entries(S3_MAY).map(([k, t]) => `<option value="${k}" ${a.level === k ? "selected" : ""}>${t}</option>`).join("")}</select></label>${btn("dropplace", "Remove", "small")}</div>`;
+};
+const s3Form = k => `<label>Name<input name="label" value="${esc(k.label || "")}" maxlength="80" placeholder="Website of the shop" autocomplete="off" required></label>
+<div class="places"><h3>Permissions</h3>${(k.access || [{}]).map(s3Row).join("")}<div>${btn("adds3place", "Add another", "small")}</div></div>
+<label>Or a bucket that isn't there yet<input name="newbucket" autocomplete="off" spellcheck="false" placeholder="photos"><span class="help">The key may do in it what is chosen in the first line above.</span></label>
+<label>Expires on<input type="date" name="expires" value="${k.expires ? k.expires.toISOString().slice(0, 10) : ""}"><span class="help">Leave it empty for a key that never expires.</span></label>
+<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address.</span></label>`;
+function s3From(f) {
+  const levels = f.getAll("level"), access = f.getAll("place").map((p, i) => ({ bucket: p === "*" ? null : p, level: levels[i] })).filter(a => a.bucket !== "");
+  if (f.get("newbucket").trim()) access.push({ bucket: f.get("newbucket").trim(), level: levels[0] || "read" });
+  if (!access.length) throw Error("Choose a bucket.");
+  const o = { label: f.get("label").trim(), access, from: words(f.get("from")) };
+  if (f.get("expires")) { o.expires = new Date(f.get("expires") + "T23:59:59Z"); if (o.expires <= Date.now()) throw Error("The key has to end on a later day.") }
+  return o;
+}
+/** The only time that the secret can be seen. */
+function showS3Key(title, id, secret) {
+  ask(title, `${alert("<b>Copy the secret now.</b> It is never shown again.", "warn")}<section><h3>Key id</h3>${copy(id)}</section><section><h3>Secret</h3>${copy(secret)}</section>
+<section><h3>For the aws command</h3><p class="help">Run this in a terminal:</p>${copy(awsSetup(id, secret))}</section>`, "I have the secret", () => {});
+  $(".end [data-act=cancel]", dlg).remove();
+}
+
+// ---- how programs use it ----
+const awsSetup = (id, secret) => [["aws_access_key_id", id], ["aws_secret_access_key", secret], ["region", "us-east-1"], ["endpoint_url", s3Url()]].map(([k, v]) => `aws configure set ${k} ${v} --profile kalkidb`).join("\n");
+// ---- what buttons do ----
+const FILE_ACTS = {
+  ...UPLOAD_ACTS, ...ONE_FILE_ACTS,
+  ftab: async a => { if (a in FILE_TABS) await toBucket(a); else await toBuckets(a); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
+  news3key: () => ask("New key", s3Form({}), "Create key", async f => { const r = await askS3Keys("create", s3From(f)); await again(); showS3Key("The new key", r.id, r.secret) }),
+  adds3place: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", s3Row()),
+  s3key: (i, tr) => {
+    const k = F.keys[i];
+    openSide(esc(plain(k.label || "Unnamed")), `<div class="row">${btn("edits3key", "Change", "main", i)}${btn("stops3key", k.stopped ? "Start again" : "Stop", "", i)}${btn("renews3key", "New secret", "", i)}${btn("dels3key", "Delete", "danger", i)}</div>${k.renew ? alert("This key came back from a backup without its secret. Give it a new one before it can be used.", "warn") : ""}
+<section><h3>Key id</h3>${copy(k.id)}</section>${facts([["State", s3KeyState(k)], ...k.access.map((a, n) => [n ? "" : "Permissions", `${esc(s3Place(a))}<br><span class="help">${S3_MAY[a.level]}</span>`]), k.from?.length && ["Addresses", esc(k.from.join(", "))], ["Requests", `${num(k.calls || 0)} since the server started`], ["Expires", k.expires ? day(k.expires) : "Never"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}`, tr);
+  },
+  edits3key: i => { const k = F.keys[i]; ask(`Change ${esc(plain(k.label || k.id))}`, s3Form(k), "Save", async f => { await askS3Keys("update", { id: k.id, expires: null, ...s3From(f) }); await again(); say("Saved. It holds from the next request.") }) },
+  stops3key: async i => { const k = F.keys[i]; await askS3Keys("update", { id: k.id, stopped: !k.stopped }); await again(); say(k.stopped ? "The key works again." : "Stopped. The next request is refused.") },
+  renews3key: i => { const k = F.keys[i]; ask("Make a new secret?", `<p>The secret that ${esc(plain(k.label || k.id))} has now stops working at once, and so do links signed with it. The id and what it may do stay as they are.</p>`, "Make a new secret", async () => { const r = await askS3Keys("renew", { id: k.id }); await again(); showS3Key("The new secret", r.id || k.id, r.secret) }) },
+  dels3key: i => { const k = F.keys[i], name = k.label || k.id; sure(`Delete key ${esc(plain(name))}?`, "Programs that use it are refused at once, and links signed with it end.", name, "Delete key", async () => { await askS3Keys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
+};
+const FILE_FORMS = {};
+V.files = { under: "buckets", load: loadFiles, html: () => filesPage(), crumbs: () => [F.lost || F.bucket].filter(Boolean) };

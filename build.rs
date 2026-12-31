@@ -1,16 +1,17 @@
-//! Tells the program which source it was made from. Saved indexes (src/saved.rs) are only good for a program that would make the
-//! same keys, and nothing short of all the source decides that: the data files compiled into it too, such as src/collation.bin.
+//! Tells the program which source it was made from. Saved indexes (src/storage/saved.rs) are only good for a program that would make the
+//! same keys, and nothing short of all the source decides that: the data files compiled into it too, such as src/types/collation.bin.
 use std::path::{Path, PathBuf};
 
-/// `not`: the dashboard's pages, which no key depends on. With them, each change to a page would have every index built again.
-fn files(dir: &Path, not: &Path, all: &mut Vec<PathBuf>) {
+/// `not`: the dashboard's pages, the log files, the command line's side and the test of the layers, which no key depends on.
+/// With them, each change to a page would have every index built again.
+fn files(dir: &Path, not: &[PathBuf], all: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap() {
         let p = e.unwrap().path();
         if p.is_dir() {
-            if p != not {
+            if !not.contains(&p) {
                 files(&p, not, all);
             }
-        } else {
+        } else if !not.contains(&p) {
             all.push(p);
         }
     }
@@ -18,10 +19,10 @@ fn files(dir: &Path, not: &Path, all: &mut Vec<PathBuf>) {
 fn main() {
     // the library and the package for Rust are made from the same source, further up
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let src = here.ancestors().map(|d| d.join("src")).find(|s| s.join("store.rs").exists()).expect("the source of the database");
+    let src = here.ancestors().map(|d| d.join("src")).find(|s| s.join("storage/store.rs").exists()).expect("the source of the database");
     println!("cargo:rerun-if-changed={}", src.display());
     let mut all = vec![];
-    files(&src, &src.join("web"), &mut all);
+    files(&src, &["doors/web", "terminal", "commands/diary", "commands/diary.rs", "base/sys/terminal.rs", "layers", "layers.rs"].map(|f| src.join(f)), &mut all);
     all.sort();
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut add = |b: &[u8]| {
@@ -35,4 +36,8 @@ fn main() {
     }
     add(std::env::var("TARGET").unwrap().as_bytes());
     println!("cargo:rustc-env=KALKIDB_SOURCE={h}");
+    // for --version. The scripts that make packages and images name the commit; nothing else does, as each commit would build all anew
+    println!("cargo:rerun-if-env-changed=KALKIDB_COMMIT");
+    let commit = std::env::var("KALKIDB_COMMIT").ok().filter(|c| !c.is_empty());
+    println!("cargo:rustc-env=KALKIDB_BUILD={}", commit.map_or(format!("source {:08x}", h >> 32), |c| format!("commit {c}")));
 }

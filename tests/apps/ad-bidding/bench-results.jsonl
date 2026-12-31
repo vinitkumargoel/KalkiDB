@@ -1,0 +1,114 @@
+{"server":"mongodb","round":1,"op":"Load 300,000 documents with 16 indexes","seconds":3.7283834160000002}
+{"server":"mongodb","round":1,"op":"size after the load","VmHWM":543.66015625,"VmRSS":537.9921875,"RssAnon":451.3984375,"RssFile":86.59375,"disk":293.33984375,"journal":200.00390625,"documents":302400}
+{"server":"mongodb","round":1,"op":"Read one user","clients":16,"rate":24833.5,"median":0.41353499999968335,"p99":4.6326069999995525,"n":99334}
+{"server":"mongodb","round":1,"op":"Match a request against 20,000 rules","clients":8,"rate":31.5,"median":272.3673239999989,"p99":410.9220519999999,"n":126}
+{"server":"mongodb","round":1,"op":"Report: campaign board","clients":2,"rate":12.25,"median":164.98968999999852,"p99":175.3199620000014,"n":98}
+{"server":"mongodb","round":1,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":7.375,"median":257.083332000002,"p99":369.92147500000283,"n":59}
+{"server":"mongodb","round":1,"op":"Report: why auctions were lost","clients":2,"rate":10.75,"median":184.2813210000022,"p99":192.24793900000077,"n":86}
+{"server":"mongodb","round":1,"op":"Report: prices by device and country","clients":2,"rate":10.25,"median":197.92813300000125,"p99":214.00056799999584,"n":82}
+{"server":"mongodb","round":1,"op":"Report: reach and frequency","clients":2,"rate":14.5,"median":138.6938250000021,"p99":205.50204099999974,"n":116}
+{"server":"mongodb","round":1,"op":"Report: funnel with five parts","clients":2,"rate":3.5,"median":584.8130339999916,"p99":639.9147459999949,"n":28}
+{"server":"mongodb","round":1,"op":"Attribute late sales to clicks and views","clients":2,"rate":23.75,"median":73.50948599999538,"p99":229.35227600000508,"n":95}
+{"server":"mongodb","round":1,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":32.75,"median":207.86006599999382,"p99":460.597689000002,"n":131}
+{"server":"mongodb","round":1,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":5765,"median":2.492115000000922,"p99":8.959447999994154,"n":23060}
+{"server":"mongodb","round":1,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":8312.75,"median":1.7187509999930626,"p99":5.594627999991644,"n":33251}
+{"server":"mongodb","round":1,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":2413.75,"median":2.4075169999996433,"p99":16.249589000013657,"n":9655}
+{"server":"mongodb","round":1,"op":"Record 100 impressions (insertMany)","clients":8,"rate":3156.5,"median":1.9563800000032643,"p99":12.611864999998943,"n":12626}
+{"server":"mongodb","round":1,"op":"Count 50 events (bulk upserts)","clients":8,"rate":783.5,"median":8.124324999997043,"p99":41.57641700000386,"n":3134}
+{"server":"mongodb","round":1,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":818.5,"median":8.013557999991463,"p99":28.96091900000465,"n":3274}
+{"server":"mongodb","round":1,"op":"size at the end","VmHWM":1481.99609375,"VmRSS":1481.99609375,"RssAnon":1388.9609375,"RssFile":93.03515625,"disk":604.94140625,"journal":200.00390625,"documents":2063959}
+{"server":"kalkidb","round":1,"op":"Load 300,000 documents with 16 indexes","seconds":2.511474373}
+{"server":"kalkidb","round":1,"op":"size after the load","VmHWM":51.4921875,"VmRSS":45.3359375,"RssAnon":31.37890625,"RssFile":13.45703125,"disk":116.08984375,"journal":0,"documents":302400}
+{"server":"kalkidb","round":1,"op":"Read one user","clients":16,"rate":29017.5,"median":0.33576800000082585,"p99":4.6410219999997935,"n":116070}
+{"server":"kalkidb","round":1,"op":"Match a request against 20,000 rules","clients":8,"rate":220.25,"median":35.365914999998495,"p99":76.30946799999947,"n":881}
+{"server":"kalkidb","round":1,"op":"Report: campaign board","clients":2,"rate":23.25,"median":71.96933699999863,"p99":354.2223199999971,"n":186}
+{"server":"kalkidb","round":1,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":11,"median":171.832319000001,"p99":288.3786309999996,"n":88}
+{"server":"kalkidb","round":1,"op":"Report: why auctions were lost","clients":2,"rate":70.75,"median":16.3456309999965,"p99":96.99756699999853,"n":566}
+{"server":"kalkidb","round":1,"op":"Report: prices by device and country","clients":2,"rate":9.375,"median":156.41822400000092,"p99":989.1673500000034,"n":75}
+{"server":"kalkidb","round":1,"op":"Report: reach and frequency","clients":2,"rate":10.5,"median":89.83830100000341,"p99":747.4251349999977,"n":84}
+{"server":"kalkidb","round":1,"op":"Report: funnel with five parts","clients":2,"rate":3.5,"median":709.469431000005,"p99":1091.9345109999995,"n":28}
+{"server":"kalkidb","round":1,"op":"Attribute late sales to clicks and views","clients":2,"rate":63,"median":30.808315999995102,"p99":69.59829999999783,"n":252}
+{"server":"kalkidb","round":1,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":215,"median":35.673844000004465,"p99":73.86909999999625,"n":860}
+{"server":"kalkidb","round":1,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":27242,"median":0.5120899999892572,"p99":2.03108999998949,"n":108968}
+{"server":"kalkidb","round":1,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":31678.75,"median":0.4012090000032913,"p99":2.254887000002782,"n":126715}
+{"server":"kalkidb","round":1,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":5672.75,"median":0.7582530000072438,"p99":10.773996000003535,"n":22691}
+{"server":"kalkidb","round":1,"op":"Record 100 impressions (insertMany)","clients":8,"rate":4911.75,"median":1.2671969999937573,"p99":7.299043999999412,"n":19647}
+{"server":"kalkidb","round":1,"op":"Count 50 events (bulk upserts)","clients":8,"rate":2151.75,"median":3.582334999999148,"p99":8.689645999998902,"n":8607}
+{"server":"kalkidb","round":1,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":3031.75,"median":2.426820000007865,"p99":7.658998999992036,"n":12127}
+{"server":"kalkidb","round":1,"op":"size at the end","VmHWM":741.31640625,"VmRSS":644.59375,"RssAnon":83.9921875,"RssFile":560.1015625,"disk":1005.53515625,"journal":0,"documents":3110234}
+{"server":"kalkidb","round":2,"op":"Load 300,000 documents with 16 indexes","seconds":2.470270316}
+{"server":"kalkidb","round":2,"op":"size after the load","VmHWM":51.1640625,"VmRSS":44.125,"RssAnon":30.625,"RssFile":13,"disk":115.859375,"journal":0,"documents":302400}
+{"server":"kalkidb","round":2,"op":"Read one user","clients":16,"rate":31634.25,"median":0.32343200000013894,"p99":3.8728209999990213,"n":126537}
+{"server":"kalkidb","round":2,"op":"Match a request against 20,000 rules","clients":8,"rate":222.75,"median":34.75513200000023,"p99":68.72519199999988,"n":891}
+{"server":"kalkidb","round":2,"op":"Report: campaign board","clients":2,"rate":16,"median":81.67598899999939,"p99":329.15489300000263,"n":128}
+{"server":"kalkidb","round":2,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":12.375,"median":157.44105999999738,"p99":291.10100500000044,"n":99}
+{"server":"kalkidb","round":2,"op":"Report: why auctions were lost","clients":2,"rate":77,"median":16.2093309999982,"p99":100.98091800000111,"n":616}
+{"server":"kalkidb","round":2,"op":"Report: prices by device and country","clients":2,"rate":4.125,"median":231.50866899999528,"p99":1048.8915070000003,"n":33}
+{"server":"kalkidb","round":2,"op":"Report: reach and frequency","clients":2,"rate":6.75,"median":103.5710689999978,"p99":754.5386379999982,"n":54}
+{"server":"kalkidb","round":2,"op":"Report: funnel with five parts","clients":2,"rate":6,"median":178.22279600000184,"p99":1004.5624360000074,"n":48}
+{"server":"kalkidb","round":2,"op":"Attribute late sales to clicks and views","clients":2,"rate":67.5,"median":26.807225999989896,"p99":117.0126969999983,"n":270}
+{"server":"kalkidb","round":2,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":218.75,"median":35.104383999991114,"p99":72.58103499999561,"n":875}
+{"server":"kalkidb","round":2,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":27400,"median":0.5005600000004051,"p99":2.372951999990619,"n":109600}
+{"server":"kalkidb","round":2,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":34687.75,"median":0.3871240000007674,"p99":1.7927120000094874,"n":138751}
+{"server":"kalkidb","round":2,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":6096,"median":0.7177479999954812,"p99":10.084002000003238,"n":24384}
+{"server":"kalkidb","round":2,"op":"Record 100 impressions (insertMany)","clients":8,"rate":5665.75,"median":1.098178000000189,"p99":6.932077000004938,"n":22663}
+{"server":"kalkidb","round":2,"op":"Count 50 events (bulk upserts)","clients":8,"rate":2236.25,"median":3.47354799999448,"p99":7.7864830000035,"n":8945}
+{"server":"kalkidb","round":2,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":3064.25,"median":2.450767000002088,"p99":6.46947199999704,"n":12257}
+{"server":"kalkidb","round":2,"op":"size at the end","VmHWM":816.7265625,"VmRSS":752.97265625,"RssAnon":85.921875,"RssFile":666.55078125,"disk":1166.5625,"journal":0,"documents":3438602}
+{"server":"mongodb","round":2,"op":"Load 300,000 documents with 16 indexes","seconds":3.5998610350000004}
+{"server":"mongodb","round":2,"op":"size after the load","VmHWM":531.83203125,"VmRSS":531.83203125,"RssAnon":445.359375,"RssFile":86.47265625,"disk":293.83203125,"journal":200.00390625,"documents":302400}
+{"server":"mongodb","round":2,"op":"Read one user","clients":16,"rate":26027.75,"median":0.39885100000174134,"p99":4.547372000000905,"n":104111}
+{"server":"mongodb","round":2,"op":"Match a request against 20,000 rules","clients":8,"rate":31.75,"median":266.7990640000007,"p99":423.6909560000022,"n":127}
+{"server":"mongodb","round":2,"op":"Report: campaign board","clients":2,"rate":13.5,"median":148.21617799999876,"p99":157.1922940000004,"n":108}
+{"server":"mongodb","round":2,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":8.125,"median":241.86767099999997,"p99":339.1565190000001,"n":65}
+{"server":"mongodb","round":2,"op":"Report: why auctions were lost","clients":2,"rate":12,"median":165.98816900000384,"p99":179.6635529999985,"n":96}
+{"server":"mongodb","round":2,"op":"Report: prices by device and country","clients":2,"rate":10.25,"median":191.45538900000247,"p99":206.67352000000392,"n":82}
+{"server":"mongodb","round":2,"op":"Report: reach and frequency","clients":2,"rate":15.5,"median":127.5654429999995,"p99":149.5332500000004,"n":124}
+{"server":"mongodb","round":2,"op":"Report: funnel with five parts","clients":2,"rate":3.75,"median":539.9555959999998,"p99":668.306819999998,"n":30}
+{"server":"mongodb","round":2,"op":"Attribute late sales to clicks and views","clients":2,"rate":26,"median":70.13797599999816,"p99":184.1060129999969,"n":104}
+{"server":"mongodb","round":2,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":42.5,"median":178.3307610000047,"p99":347.26597700000275,"n":170}
+{"server":"mongodb","round":2,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":5879.75,"median":2.418417999986559,"p99":7.924456000007922,"n":23519}
+{"server":"mongodb","round":2,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":8659.5,"median":1.673168999986956,"p99":5.661028000002261,"n":34638}
+{"server":"mongodb","round":2,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":2400.5,"median":2.360052000003634,"p99":16.419246999997995,"n":9602}
+{"server":"mongodb","round":2,"op":"Record 100 impressions (insertMany)","clients":8,"rate":3164.75,"median":1.990709000005154,"p99":11.844828000001144,"n":12659}
+{"server":"mongodb","round":2,"op":"Count 50 events (bulk upserts)","clients":8,"rate":845,"median":7.991704000000027,"p99":32.92013100000622,"n":3380}
+{"server":"mongodb","round":2,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":839,"median":7.732151999996859,"p99":30.937659999995958,"n":3356}
+{"server":"mongodb","round":2,"op":"size at the end","VmHWM":1449.79296875,"VmRSS":1449.79296875,"RssAnon":1356.85546875,"RssFile":92.9375,"disk":612.38671875,"journal":200.00390625,"documents":2086121}
+{"server":"mongodb","round":3,"op":"Load 300,000 documents with 16 indexes","seconds":3.565966356}
+{"server":"mongodb","round":3,"op":"size after the load","VmHWM":526.58203125,"VmRSS":526.58203125,"RssAnon":439.28515625,"RssFile":87.296875,"disk":293.10546875,"journal":200.00390625,"documents":302400}
+{"server":"mongodb","round":3,"op":"Read one user","clients":16,"rate":25700.5,"median":0.40768799999932526,"p99":4.558105000000069,"n":102802}
+{"server":"mongodb","round":3,"op":"Match a request against 20,000 rules","clients":8,"rate":41.25,"median":178.78629999999976,"p99":319.8907220000001,"n":165}
+{"server":"mongodb","round":3,"op":"Report: campaign board","clients":2,"rate":13.25,"median":150.36117899999954,"p99":193.09910500000115,"n":106}
+{"server":"mongodb","round":3,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":7.875,"median":249.7436579999994,"p99":353.89315700000225,"n":63}
+{"server":"mongodb","round":3,"op":"Report: why auctions were lost","clients":2,"rate":11.875,"median":168.82018699999753,"p99":181.84671900000103,"n":95}
+{"server":"mongodb","round":3,"op":"Report: prices by device and country","clients":2,"rate":10.125,"median":195.61965000000055,"p99":210.34768500000064,"n":81}
+{"server":"mongodb","round":3,"op":"Report: reach and frequency","clients":2,"rate":15.75,"median":126.00883500000054,"p99":143.67007400000148,"n":126}
+{"server":"mongodb","round":3,"op":"Report: funnel with five parts","clients":2,"rate":3.75,"median":528.468928000002,"p99":559.079155000014,"n":30}
+{"server":"mongodb","round":3,"op":"Attribute late sales to clicks and views","clients":2,"rate":27.75,"median":62.706621000004816,"p99":202.10607699998945,"n":111}
+{"server":"mongodb","round":3,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":42,"median":181.61639300000388,"p99":326.63106799998786,"n":168}
+{"server":"mongodb","round":3,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":5802.5,"median":2.453177000003052,"p99":9.754569999990053,"n":23210}
+{"server":"mongodb","round":3,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":8488.75,"median":1.722326000002795,"p99":5.3221099999937,"n":33955}
+{"server":"mongodb","round":3,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":2353.75,"median":2.442198000004282,"p99":16.95130600000266,"n":9415}
+{"server":"mongodb","round":3,"op":"Record 100 impressions (insertMany)","clients":8,"rate":3221.25,"median":1.9238960000075167,"p99":11.50934600000619,"n":12885}
+{"server":"mongodb","round":3,"op":"Count 50 events (bulk upserts)","clients":8,"rate":844.5,"median":8.011769000004278,"p99":35.59051999999792,"n":3378}
+{"server":"mongodb","round":3,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":888.75,"median":7.357818999997107,"p99":29.894660000005388,"n":3555}
+{"server":"mongodb","round":3,"op":"size at the end","VmHWM":1498.89453125,"VmRSS":1498.89453125,"RssAnon":1406.4375,"RssFile":92.45703125,"disk":616.27734375,"journal":200.00390625,"documents":2100945}
+{"server":"kalkidb","round":3,"op":"Load 300,000 documents with 16 indexes","seconds":2.4213817910000004}
+{"server":"kalkidb","round":3,"op":"size after the load","VmHWM":50.66015625,"VmRSS":44.58203125,"RssAnon":30.75,"RssFile":13.33203125,"disk":107.60546875,"journal":0,"documents":302400}
+{"server":"kalkidb","round":3,"op":"Read one user","clients":16,"rate":31079.25,"median":0.3264790000002904,"p99":4.33474699999897,"n":124317}
+{"server":"kalkidb","round":3,"op":"Match a request against 20,000 rules","clients":8,"rate":221.25,"median":34.425326999999015,"p99":71.45778500000051,"n":885}
+{"server":"kalkidb","round":3,"op":"Report: campaign board","clients":2,"rate":16.25,"median":58.1232749999981,"p99":420.0336700000007,"n":130}
+{"server":"kalkidb","round":3,"op":"Report: pacing by hour with gaps filled","clients":2,"rate":12,"median":158.8259560000006,"p99":242.29725999999937,"n":96}
+{"server":"kalkidb","round":3,"op":"Report: why auctions were lost","clients":2,"rate":77.125,"median":15.226364000001922,"p99":106.22476999999344,"n":617}
+{"server":"kalkidb","round":3,"op":"Report: prices by device and country","clients":2,"rate":3.75,"median":192.41506899999513,"p99":1266.2242250000054,"n":30}
+{"server":"kalkidb","round":3,"op":"Report: reach and frequency","clients":2,"rate":7.375,"median":106.99592799999664,"p99":733.2642429999978,"n":59}
+{"server":"kalkidb","round":3,"op":"Report: funnel with five parts","clients":2,"rate":4.25,"median":685.3382350000029,"p99":876.7091130000044,"n":34}
+{"server":"kalkidb","round":3,"op":"Attribute late sales to clicks and views","clients":2,"rate":68.75,"median":26.579655999987153,"p99":84.35215099999914,"n":275}
+{"server":"kalkidb","round":3,"op":"Whole auction: match, hold budget, count cap, record","clients":8,"rate":207.75,"median":37.25560299999779,"p99":77.09264499999699,"n":831}
+{"server":"kalkidb","round":3,"op":"Hold budget, 16 clients on 4 campaigns","clients":16,"rate":25191.75,"median":0.5271989999891957,"p99":2.689343000005465,"n":100767}
+{"server":"kalkidb","round":3,"op":"Count a view against the frequency cap (upsert)","clients":16,"rate":34431.5,"median":0.3640889999951469,"p99":2.144029999995837,"n":137726}
+{"server":"kalkidb","round":3,"op":"Win in a transaction, 8 clients on 20 campaigns","clients":8,"rate":6143,"median":0.6813320000073873,"p99":10.588587000005646,"n":24572}
+{"server":"kalkidb","round":3,"op":"Record 100 impressions (insertMany)","clients":8,"rate":5444.5,"median":1.123819000000367,"p99":7.332937999992282,"n":21778}
+{"server":"kalkidb","round":3,"op":"Count 50 events (bulk upserts)","clients":8,"rate":2273,"median":3.36640100000659,"p99":8.422850000002654,"n":9092}
+{"server":"kalkidb","round":3,"op":"bulkWrite of 40 mixed operations, some refused","clients":8,"rate":2980.75,"median":2.4122429999988526,"p99":7.898656999997911,"n":11923}
+{"server":"kalkidb","round":3,"op":"size at the end","VmHWM":814.578125,"VmRSS":713.20703125,"RssAnon":84.58984375,"RssFile":628.1171875,"disk":1088.1484375,"journal":0,"documents":3312141}

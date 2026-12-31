@@ -1,0 +1,86 @@
+---
+import Symbol from "./Symbol.astro";
+
+// The one server's four ports. All but the first are off until their option is given, with --auth.
+const ports = [
+  { number: 27017, name: "MongoDB drivers", guide: "/guide/connect" },
+  { number: 31017, name: "S3 files", guide: "/guide/files" },
+  { number: 29017, name: "AI agents (MCP)", guide: "/guide/ai-agents" },
+  { number: 30017, name: "HTTP for serverless", guide: "/guide/http-api" },
+];
+---
+
+<section class="wrap hero">
+  <div class="words">
+    <h1>
+      <span class="term">AI-first database.</span> <span class="term">MongoDB-compatible.</span> <span class="term">S3-compatible.</span>
+      <span class="one">One server, written in Rust.</span>
+    </h1>
+    <p class="lead">MongoDB drivers and S3 libraries connect as they are. AI agents such as Claude Code and Cursor connect over MCP, and serverless functions over HTTP.</p>
+    <div class="buttons">
+      <a class="button main" href="/guide">Read the guide</a>
+      <a class="button" href="/numbers">See the numbers</a>
+    </div>
+    <p class="beta">In beta, and the S3 part is new. <a href="#before">What to know first</a></p>
+  </div>
+  <div class="symbol"><Symbol /></div>
+  <div class="doors">
+    <ul aria-label="The four ports of one KalkiDB server">
+      {ports.map((port) => (
+        <li><a href={port.guide}><code>{port.number}</code><span>{port.name}</span></a></li>
+      ))}
+    </ul>
+    <p>Ports on localhost. The last three are each switched on by an option.</p>
+  </div>
+</section>
+
+<style>
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+    grid-template-areas: "words symbol" "words doors";
+    align-content: center;
+    column-gap: clamp(2rem, 5vw, 4.5rem);
+    padding-block: clamp(2.5rem, 5vw, 4rem) clamp(2.5rem, 5vw, 4.5rem);
+  }
+  .words { grid-area: words; align-self: center; }
+  /* "MongoDB-compatible." is the longest word and stays whole, so the size follows the width of the words */
+  h1 { font-size: min(4.25rem, 4.6vw); }
+  .term { white-space: nowrap; }
+  .one { display: block; margin-top: 1.25rem; font-size: var(--text-lead); line-height: 1.4; letter-spacing: -0.01em; }
+  .lead { margin-top: 0.5rem; max-width: 33rem; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 2rem; }
+  .beta { margin-top: 1.25rem; color: var(--muted); font-size: var(--text-small); }
+  .symbol { grid-area: symbol; justify-self: center; align-self: end; width: min(100%, 27rem); position: relative; left: -2.8%; } /* puts the database, not the box, over the fork */
+
+  /* Four ways in to the one program: a fine line forks from under the database. */
+  .doors { grid-area: doors; align-self: start; text-align: center; }
+  ul { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 2rem 0 0; list-style: none; }
+  ul::before { content: ""; position: absolute; left: 50%; top: 0; height: 1rem; border-left: 1px solid var(--edge); }
+  li { position: relative; }
+  li::before { content: ""; position: absolute; top: -1rem; left: 50%; height: 0.75rem; border-left: 1px solid var(--edge); }
+  li::after { content: ""; position: absolute; top: -1rem; left: 0; right: 0; height: 1px; background: var(--edge); }
+  li:first-child::after { left: 50%; }
+  li:last-child::after { right: calc(50% - 1px); }
+  li a { display: grid; justify-items: center; align-content: start; gap: 0.25rem; min-height: 2.75rem; padding-inline: 0.25rem; text-decoration: none; }
+  code { font-size: 0.9375rem; }
+  li span { color: var(--muted); font-size: var(--text-small); line-height: 1.35; text-wrap: balance; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 0.2em; }
+  li a:hover span { color: var(--ink); text-decoration-color: currentColor; }
+  .doors p { margin-top: 0.75rem; color: var(--muted); font-size: var(--text-small); text-wrap: balance; }
+
+  @media (max-width: 56rem) {
+    .hero { grid-template-columns: minmax(0, 1fr); grid-template-areas: "symbol" "words" "doors"; padding-top: 1.5rem; }
+    h1 { font-size: min(3.75rem, 8.8vw); }
+    .symbol { justify-self: start; width: 8.5rem; margin: 0 0 1rem -0.375rem; left: 0; }
+    .buttons { margin-top: 1.5rem; }
+    .doors { margin-top: 1.5rem; max-width: 26rem; text-align: left; }
+    /* two by two, each on a short line of its own */
+    ul { grid-template-columns: 1fr 1fr; gap: 0.75rem 1rem; padding: 0; }
+    ul::before, li::before, li::after { display: none; }
+    li a { justify-items: start; gap: 0; padding-inline: 0.75rem 0; border-left: 1px solid var(--edge); }
+  }
+  /* a tap on the small link in the line needs room */
+  @media (pointer: coarse) {
+    .beta a { display: inline-block; padding-block: 0.75rem; margin-block: -0.75rem; }
+  }
+</style>

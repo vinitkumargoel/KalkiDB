@@ -1,0 +1,120 @@
+{"server":"mongodb","op":"load 1.3 million documents with all indexes","perSecond":73619}
+{"server":"mongodb","size":"after loading","memoryMB":1045,"withFileCacheMB":1134,"peakMB":1137,"diskMB":753}
+{"server":"mongodb","op":"check a session by its id","perSecond":27310,"median":0.925,"p99":3.5,"calls":109270}
+{"server":"mongodb","op":"find a user by name, any capitals","perSecond":18420,"median":1.72,"p99":5.29,"calls":73714}
+{"server":"mongodb","op":"may this person do that (nested groups)","perSecond":1430,"median":20.4,"p99":44.4,"calls":5742}
+{"server":"mongodb","op":"sessions of one person, newest first","perSecond":21040,"median":1.16,"p99":4.61,"calls":84161}
+{"server":"mongodb","op":"audit page of an organization","perSecond":7423,"median":3,"p99":13.7,"calls":29725}
+{"server":"mongodb","op":"rate limit","perSecond":11420,"median":2.44,"p99":7.73,"calls":45726}
+{"server":"mongodb","op":"change a profile","perSecond":13770,"median":2.05,"p99":9,"calls":55084}
+{"server":"mongodb","op":"sign in (transaction, 8 writes)","perSecond":834.3,"median":26.4,"p99":179,"calls":3362}
+{"server":"mongodb","op":"refresh a token (transaction)","perSecond":3069,"median":9.33,"p99":35.2,"calls":12302}
+{"server":"mongodb","op":"write 500 audit entries","perSecond":157.6,"median":198,"p99":368,"calls":659}
+{"server":"mongodb","op":"connect and sign in to the database","perSecond":893.1,"median":33.5,"p99":67,"calls":3582}
+{"server":"mongodb","op":"search the audit text","perSecond":9097,"median":2.5,"p99":15.4,"calls":36411}
+{"server":"mongodb","op":"report: open sessions by organization and system","perSecond":4.13,"median":242,"p99":248,"calls":17}
+{"server":"mongodb","op":"report: sign-ins from two places in an hour","perSecond":0.637,"median":1570,"p99":1580,"calls":3}
+{"server":"mongodb","op":"report: check the audit chain","perSecond":0.404,"median":2500,"p99":2500,"calls":2}
+{"server":"mongodb","op":"report: mail domains","perSecond":10.3,"median":97,"p99":102,"calls":42}
+{"server":"mongodb","op":"report: sign-ins every 6 hours","perSecond":7.83,"median":127,"p99":132,"calls":32}
+{"server":"mongodb","size":"at the end","memoryMB":1670,"withFileCacheMB":1764,"peakMB":1940,"diskMB":861}
+{"server":"kalkidb","op":"load 1.3 million documents with all indexes","perSecond":108802}
+{"server":"kalkidb","size":"after loading","memoryMB":90,"withFileCacheMB":147,"peakMB":154,"diskMB":400}
+{"server":"kalkidb","op":"check a session by its id","perSecond":32980,"median":0.743,"p99":4.03,"calls":131929}
+{"server":"kalkidb","op":"find a user by name, any capitals","perSecond":32650,"median":0.751,"p99":4.56,"calls":130638}
+{"server":"kalkidb","op":"may this person do that (nested groups)","perSecond":10470,"median":2.78,"p99":9.27,"calls":41893}
+{"server":"kalkidb","op":"sessions of one person, newest first","perSecond":21690,"median":0.947,"p99":7.68,"calls":86787}
+{"server":"kalkidb","op":"audit page of an organization","perSecond":5644,"median":4.06,"p99":18.6,"calls":22607}
+{"server":"kalkidb","op":"rate limit","perSecond":23060,"median":1.12,"p99":4.89,"calls":92235}
+{"server":"kalkidb","op":"change a profile","perSecond":21410,"median":1.19,"p99":4.94,"calls":85652}
+{"server":"kalkidb","op":"sign in (transaction, 8 writes)","perSecond":1453,"median":15.5,"p99":112,"calls":5877}
+{"server":"kalkidb","op":"refresh a token (transaction)","perSecond":7076,"median":3.75,"p99":13.9,"calls":28321}
+{"server":"kalkidb","op":"write 500 audit entries","perSecond":297.9,"median":102,"p99":313,"calls":1220}
+{"server":"kalkidb","op":"connect and sign in to the database","perSecond":915.9,"median":31.5,"p99":71.1,"calls":3673}
+{"server":"kalkidb","op":"search the audit text","perSecond":12110,"median":1.54,"p99":13.3,"calls":48500}
+{"server":"kalkidb","op":"report: open sessions by organization and system","perSecond":5.88,"median":170,"p99":182,"calls":24}
+{"server":"kalkidb","op":"report: sign-ins from two places in an hour","perSecond":1.23,"median":815,"p99":821,"calls":5}
+{"server":"kalkidb","op":"report: check the audit chain","perSecond":0.466,"median":2150,"p99":2150,"calls":2}
+{"server":"kalkidb","op":"report: mail domains","perSecond":15.7,"median":65.8,"p99":69.2,"calls":63}
+{"server":"kalkidb","op":"report: sign-ins every 6 hours","perSecond":186,"median":5.12,"p99":7.43,"calls":743}
+{"server":"kalkidb","size":"at the end","memoryMB":169,"withFileCacheMB":831,"peakMB":1018,"diskMB":806}
+{"server":"kalkidb","op":"load 1.3 million documents with all indexes","perSecond":107104}
+{"server":"kalkidb","size":"after loading","memoryMB":91,"withFileCacheMB":133,"peakMB":138,"diskMB":396}
+{"server":"kalkidb","op":"check a session by its id","perSecond":32750,"median":0.754,"p99":4.31,"calls":130993}
+{"server":"kalkidb","op":"find a user by name, any capitals","perSecond":28290,"median":0.79,"p99":5.31,"calls":113176}
+{"server":"kalkidb","op":"may this person do that (nested groups)","perSecond":9755,"median":2.99,"p99":8.49,"calls":39033}
+{"server":"kalkidb","op":"sessions of one person, newest first","perSecond":24330,"median":0.97,"p99":5.76,"calls":97381}
+{"server":"kalkidb","op":"audit page of an organization","perSecond":7378,"median":3.11,"p99":14.3,"calls":29559}
+{"server":"kalkidb","op":"rate limit","perSecond":32590,"median":0.817,"p99":3.12,"calls":130370}
+{"server":"kalkidb","op":"change a profile","perSecond":33000,"median":0.781,"p99":3.64,"calls":132024}
+{"server":"kalkidb","op":"sign in (transaction, 8 writes)","perSecond":1954,"median":11.1,"p99":78.1,"calls":7842}
+{"server":"kalkidb","op":"refresh a token (transaction)","perSecond":7998,"median":3.39,"p99":11.8,"calls":32023}
+{"server":"kalkidb","op":"write 500 audit entries","perSecond":308.1,"median":99.7,"p99":400,"calls":1263}
+{"server":"kalkidb","op":"connect and sign in to the database","perSecond":964.8,"median":30.7,"p99":69.4,"calls":3873}
+{"server":"kalkidb","op":"search the audit text","perSecond":12060,"median":1.56,"p99":13.4,"calls":48262}
+{"server":"kalkidb","op":"report: open sessions by organization and system","perSecond":5.8,"median":172,"p99":181,"calls":24}
+{"server":"kalkidb","op":"report: sign-ins from two places in an hour","perSecond":1.17,"median":855,"p99":863,"calls":5}
+{"server":"kalkidb","op":"report: check the audit chain","perSecond":0.453,"median":2360,"p99":2360,"calls":2}
+{"server":"kalkidb","op":"report: mail domains","perSecond":15,"median":69,"p99":74.1,"calls":60}
+{"server":"kalkidb","op":"report: sign-ins every 6 hours","perSecond":178,"median":5.36,"p99":6.89,"calls":712}
+{"server":"kalkidb","size":"at the end","memoryMB":172,"withFileCacheMB":879,"peakMB":1086,"diskMB":856}
+{"server":"mongodb","op":"load 1.3 million documents with all indexes","perSecond":77375}
+{"server":"mongodb","size":"after loading","memoryMB":1060,"withFileCacheMB":1150,"peakMB":1154,"diskMB":751}
+{"server":"mongodb","op":"check a session by its id","perSecond":27640,"median":0.881,"p99":4.64,"calls":110568}
+{"server":"mongodb","op":"find a user by name, any capitals","perSecond":23210,"median":0.992,"p99":7.21,"calls":92846}
+{"server":"mongodb","op":"may this person do that (nested groups)","perSecond":1831,"median":15.1,"p99":33.3,"calls":7350}
+{"server":"mongodb","op":"sessions of one person, newest first","perSecond":13710,"median":2.22,"p99":9.19,"calls":54857}
+{"server":"mongodb","op":"audit page of an organization","perSecond":6351,"median":2.92,"p99":16.5,"calls":25445}
+{"server":"mongodb","op":"rate limit","perSecond":11280,"median":2.48,"p99":8.64,"calls":45140}
+{"server":"mongodb","op":"change a profile","perSecond":13840,"median":2.06,"p99":8.13,"calls":55406}
+{"server":"mongodb","op":"sign in (transaction, 8 writes)","perSecond":820.1,"median":27,"p99":199,"calls":3310}
+{"server":"mongodb","op":"refresh a token (transaction)","perSecond":3351,"median":8.33,"p99":28.6,"calls":13420}
+{"server":"mongodb","op":"write 500 audit entries","perSecond":182.2,"median":170,"p99":338,"calls":744}
+{"server":"mongodb","op":"connect and sign in to the database","perSecond":1077,"median":26.9,"p99":67.7,"calls":4318}
+{"server":"mongodb","op":"search the audit text","perSecond":8949,"median":2.98,"p99":15.2,"calls":35836}
+{"server":"mongodb","op":"report: open sessions by organization and system","perSecond":4.33,"median":232,"p99":247,"calls":18}
+{"server":"mongodb","op":"report: sign-ins from two places in an hour","perSecond":0.602,"median":1660,"p99":1670,"calls":3}
+{"server":"mongodb","op":"report: check the audit chain","perSecond":0.37,"median":2730,"p99":2730,"calls":2}
+{"server":"mongodb","op":"report: mail domains","perSecond":10.3,"median":96.5,"p99":102,"calls":42}
+{"server":"mongodb","op":"report: sign-ins every 6 hours","perSecond":7.27,"median":137,"p99":141,"calls":30}
+{"server":"mongodb","size":"at the end","memoryMB":1625,"withFileCacheMB":1719,"peakMB":1953,"diskMB":867}
+{"server":"mongodb","op":"load 1.3 million documents with all indexes","perSecond":75376}
+{"server":"mongodb","size":"after loading","memoryMB":1084,"withFileCacheMB":1174,"peakMB":1178,"diskMB":744}
+{"server":"mongodb","op":"check a session by its id","perSecond":25550,"median":0.922,"p99":4.8,"calls":102227}
+{"server":"mongodb","op":"find a user by name, any capitals","perSecond":23160,"median":1.07,"p99":6.37,"calls":92688}
+{"server":"mongodb","op":"may this person do that (nested groups)","perSecond":1840,"median":15.1,"p99":33.9,"calls":7392}
+{"server":"mongodb","op":"sessions of one person, newest first","perSecond":22970,"median":0.995,"p99":6.95,"calls":91894}
+{"server":"mongodb","op":"audit page of an organization","perSecond":5256,"median":5.18,"p99":19.4,"calls":21048}
+{"server":"mongodb","op":"rate limit","perSecond":11230,"median":2.45,"p99":9.1,"calls":44957}
+{"server":"mongodb","op":"change a profile","perSecond":13750,"median":2.07,"p99":8.9,"calls":55114}
+{"server":"mongodb","op":"sign in (transaction, 8 writes)","perSecond":784.3,"median":27.9,"p99":224,"calls":3197}
+{"server":"mongodb","op":"refresh a token (transaction)","perSecond":3529,"median":7.98,"p99":32.2,"calls":14137}
+{"server":"mongodb","op":"write 500 audit entries","perSecond":177.4,"median":174,"p99":337,"calls":723}
+{"server":"mongodb","op":"connect and sign in to the database","perSecond":960.9,"median":30.3,"p99":65,"calls":3853}
+{"server":"mongodb","op":"search the audit text","perSecond":11740,"median":1.67,"p99":13,"calls":46989}
+{"server":"mongodb","op":"report: open sessions by organization and system","perSecond":4.29,"median":230,"p99":250,"calls":18}
+{"server":"mongodb","op":"report: sign-ins from two places in an hour","perSecond":0.635,"median":1560,"p99":1600,"calls":3}
+{"server":"mongodb","op":"report: check the audit chain","perSecond":0.416,"median":2410,"p99":2410,"calls":2}
+{"server":"mongodb","op":"report: mail domains","perSecond":10.6,"median":94.5,"p99":98.8,"calls":43}
+{"server":"mongodb","op":"report: sign-ins every 6 hours","perSecond":7.68,"median":130,"p99":132,"calls":31}
+{"server":"mongodb","size":"at the end","memoryMB":1686,"withFileCacheMB":1780,"peakMB":1970,"diskMB":871}
+{"server":"kalkidb","op":"load 1.3 million documents with all indexes","perSecond":116011}
+{"server":"kalkidb","size":"after loading","memoryMB":91,"withFileCacheMB":139,"peakMB":144,"diskMB":396}
+{"server":"kalkidb","op":"check a session by its id","perSecond":34020,"median":0.73,"p99":4.16,"calls":136089}
+{"server":"kalkidb","op":"find a user by name, any capitals","perSecond":34790,"median":0.7,"p99":4.08,"calls":139233}
+{"server":"kalkidb","op":"may this person do that (nested groups)","perSecond":11150,"median":2.69,"p99":9.24,"calls":44682}
+{"server":"kalkidb","op":"sessions of one person, newest first","perSecond":23700,"median":0.904,"p99":6.17,"calls":94952}
+{"server":"kalkidb","op":"audit page of an organization","perSecond":6595,"median":2.79,"p99":16.7,"calls":26412}
+{"server":"kalkidb","op":"rate limit","perSecond":30240,"median":0.843,"p99":3.97,"calls":120968}
+{"server":"kalkidb","op":"change a profile","perSecond":34500,"median":0.782,"p99":3.32,"calls":138007}
+{"server":"kalkidb","op":"sign in (transaction, 8 writes)","perSecond":1865,"median":11.5,"p99":88.8,"calls":7493}
+{"server":"kalkidb","op":"refresh a token (transaction)","perSecond":9585,"median":3.04,"p99":9.59,"calls":38368}
+{"server":"kalkidb","op":"write 500 audit entries","perSecond":324.6,"median":92.5,"p99":401,"calls":1331}
+{"server":"kalkidb","op":"connect and sign in to the database","perSecond":1034,"median":28.2,"p99":70.3,"calls":4145}
+{"server":"kalkidb","op":"search the audit text","perSecond":12210,"median":1.54,"p99":12.4,"calls":48848}
+{"server":"kalkidb","op":"report: open sessions by organization and system","perSecond":5.8,"median":172,"p99":182,"calls":24}
+{"server":"kalkidb","op":"report: sign-ins from two places in an hour","perSecond":1.12,"median":884,"p99":929,"calls":5}
+{"server":"kalkidb","op":"report: check the audit chain","perSecond":0.454,"median":2230,"p99":2230,"calls":2}
+{"server":"kalkidb","op":"report: mail domains","perSecond":15.9,"median":60.9,"p99":71.1,"calls":64}
+{"server":"kalkidb","op":"report: sign-ins every 6 hours","perSecond":182,"median":5.2,"p99":8.26,"calls":730}
+{"server":"kalkidb","size":"at the end","memoryMB":176,"withFileCacheMB":913,"peakMB":1125,"diskMB":878}

@@ -10,14 +10,15 @@ same information again, so it is not written twice: a record carries a short tra
 what it was written. `local.oplog.rs` is a view that turns these records into MongoDB's oplog entries.
 
 - **Trailer:** optime (8 bytes: seconds, counter), term, wall time, kind of operation, and when present the session, transaction
-  number, statement number, the changes an update made, and a pre-image. A document knows its own length, so readers of
+  number, statement number, the changes an update made, and a pre-image or, of a large document, how to take the changes back. A document knows its own length, so readers of
   documents never see the trailer.
 - **Optimes** are given out while the end of the log is locked, so the order of the log is the order of optimes and a reader never
   meets a gap.
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
 - **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
-  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more.
+  When the disk is nearly full and there is nothing older to clean, the oldest of them go too (`Db::at_worst`), but not what another member has yet to read, nor the last eighth.
+  While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.
 
 ## Transactions
 
@@ -28,7 +29,9 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - Snapshot reads keep a snapshot open for `minSnapshotHistoryWindowInSeconds`, so that later reads can ask for the same moment. A file lists
   these; a start finds the versions replaced since in the log again. Members tell each other that there are such reads, and then all keep
   snapshots, so a session can go on at the next primary. The first such read in a while waits until the others have heard, and only then chooses its
-  time. Without such reads nothing is kept.
+  time. Without such reads nothing is kept, unless somebody has set `minSnapshotHistoryWindowInSeconds`, at the start or while the server runs: then the past
+  is always kept. What only these snapshots need of the log may take twice the size of the oplog, or 2 GB if that is more. Then the older half of them goes, or the files would
+  grow by all that is written in 5 minutes, and the next start would read all of it.
 - A read inside a snapshot uses the ordinary plan for records that have not changed since, then looks at the changed ones one by one.
 - A record a transaction has written is claimed. Another transaction that wants it, or that finds it changed since its snapshot, fails at once
   with `WriteConflict`; a write outside any transaction waits until the claim is gone. Keys of unique indexes are claimed as well.
@@ -40,9 +43,11 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - `local.oplog.rs` is not stored. A read of it walks the log and writes each record or group as the entry MongoDB would show.
 - A change stream walks the same log up to the commit point. A resume token holds the optime and the place within its transaction, so it stays
   good across restarts and on other members, for as long as the log goes back.
-- An update records which paths its operators wrote to, so that `updateDescription` names them as MongoDB does.
+- The operators of an update note what they do while they do it, and the log keeps that, so that `updateDescription` tells it as MongoDB does. Comparing the
+  document before and after would miss a write that gives the same value, the items that an array filter took without changing them, and the order of the
+  work. Only what a pipeline did is found by comparing, as in MongoDB (`src/language/update/told.rs`).
 - A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it. New records are read
-  once for all change streams (`src/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
+  once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
   catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
 - Whoever waits for something else looks after every write: tailable readers of the oplog, and on the servers of a sharded cluster the change streams of routers.
 - Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
@@ -71,6 +76,15 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   each member has got travels back the same way, through a chain when members copy from each other. Two such reports may be on their way at a
   time: the one that a write is on disk does not wait for the answer to the one that it has arrived. That answer never tells the commit point: a former
   primary with writes to undo reports before it has heard that its records differ, and would take them for committed.
+- **A primary that has ended** is told from a silent one: its machine refuses connections. After half a second of that the others need not wait for
+  the election timeout. A member that can still reach the primary refuses its vote in the dry run, so a firewall between two members deposes nobody.
+- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush. After the election timeout a primary hands over to
+  the member that has got furthest and ends all connections. Nothing that takes the lock on the set's state writes to such a disk: a vote is refused, a
+  newer configuration waits. If the disk hangs while the log gets more room or the set's state is saved, those locks are taken already. Then the thread "watch", which takes
+  none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.
+- **A member that is of no use** copies everything again ([when](high-availability.md#copying-again-by-itself)). It says in its heartbeats whether its files are damaged, so that nobody relies on it.
+- **A first copy outlives its connection:** both sides are known by a number that each process draws, and as long as the source is the same process, every question can be asked again.
+- **New members with a vote** are marked `newlyAdded` in the configuration, which `replSetGetConfig` leaves out. The primary takes the mark away, one member at a time, once it sees that they have the data.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.
 - A write concern does not hold a thread: the answer is put aside and sent when enough members have the write.
@@ -80,6 +94,13 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   other's against `--tlsCAFile`.
 - Whoever ran `replSetInitiate` becomes the first primary.
 
+## Files
+
+- The content of [files](files.md) is not in the log. The log carries a file's card (its name, size and the ids of its content), and the content goes from member to member beside it.
+- **The order makes it safe:** the content is on the disks of a majority first, and only then the card is written, with `w: "majority"`. So a card that a majority has never names content that is lost with one member.
+- A member that finds a card without its content, after a pause, a first copy or a rollback, fetches it from another one.
+- Ids of content are the same on all members, places are not: each packs its volumes as it likes.
+
 ## Settings, locks and messages
 
 - **Default read and write concern** (`setDefaultRWConcern`) are a document in `config.settings`, so they replicate like any other. Each member keeps
@@ -88,6 +109,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   waits. Pool threads and the ones that copy the log, expire documents or clean segments stop where they take a collection to change it. The
   lock is held once every network thread has finished what it was doing and every collection was free once. From then on no file changes.
 - **`createBackup`** needs no lock ([backups.md](backups.md)). A new member can start on a backup of another one and catches up from there.
+- **`--backupTo`** ([backups.md](backups.md#saving-all-the-time)) reads the log as a member that copies does, but only up to the commit point and what is on this disk (`src/backups/changes.rs`). `restore --from` applies it.
 - **`kalkidb restore`** ([backups.md](backups.md#undoing-a-mistake)) opens a copy of one backup as a secondary, and hands it the records from the log of
   a later backup, up to a moment. It only reads that log. The result has no configuration but keeps its term, so that the new set it begins
   goes on with later ones.
@@ -107,12 +129,12 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 
 ## Not the same as MongoDB
 
-- The history for snapshot reads begins with the first such read. A start loses the part before the last drop or rename of a collection.
+- The history for snapshot reads begins with the first such read, for remembering it costs memory and disk that most servers have no use for. So `atClusterTime` a
+  moment ago fails with `SnapshotTooOld` before that. To always keep it, start each member with `--setParameter minSnapshotHistoryWindowInSeconds=300`. A start loses the part before the last drop or rename of a collection.
 - Members with `buildIndexes: false` build indexes all the same.
 - After a rollback or a first copy, parameters set with `setParameter` while running are back at what the command line says.
-- A secondary pauses replication while it builds an index.
+- A secondary builds an index when the record of it arrives. For more than 50,000 documents it goes on with the log meanwhile, so that writes that wait for a majority
+  don't wait for the build, and until it is done a `hint` for that index fails there. Unique indexes, and other changes of the same collection's catalog entry, still hold the log up.
 - An idle set writes nothing: MongoDB notes "periodic noop" every ten seconds.
-- A member added by `replSetReconfig` votes at once; MongoDB waits until its first copy is done. Until then it refuses to vote here and does not
-  count towards a majority of copies, so this cannot lose a write, but with it down the set is one vote shorter.
 - An index is one `createIndexes` entry, without the `startIndexBuild` and `commitIndexBuild` around it.
 - Members talk to each other in their own way. A set cannot mix `mongod` and kalkidb.

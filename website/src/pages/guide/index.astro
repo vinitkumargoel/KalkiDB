@@ -1,0 +1,126 @@
+---
+import Page from "../../layouts/Page.astro";
+import Search from "../../guide/Search.astro";
+import { allPages, grouped, groupId, href } from "../../guide/pages";
+const pages = await allPages();
+const groups = grouped(pages);
+
+// Ways through the guide for four kinds of readers. A page that is renamed or gone stops the build.
+const page = (id: string) => {
+  const found = pages.find((p) => p.id === id);
+  if (!found) throw new Error(`The guide's first page leads to ${id}, which is no page`);
+  return found;
+};
+const routes = [
+  { name: "New to KalkiDB", about: "From nothing to a program that stores data.", stops: ["introduction", "install", "first-steps", "connect"] },
+  { name: "Coming from MongoDB", about: "See what differs, then try it on a copy.", stops: ["limits", "move-from-mongodb", "connect"] },
+  { name: "Storing files with S3", about: "S3-compatible storage in the same server.", stops: ["files", "file-buckets", "small-files"] },
+  { name: "Running it safely", about: "Before other people depend on it.", stops: ["security", "backups", "replica-sets", "recovery", "monitoring"] },
+].map((route) => ({ ...route, stops: route.stops.map(page) }));
+const tries = ["backup", "$lookup", "presigned", "--tlsMode"];
+---
+
+<Page title="KalkiDB guide: MongoDB and S3, MCP and HTTP, in Rust" description="How to use KalkiDB, the AI-first database in one Rust server: MongoDB-compatible and S3-compatible, with MCP and HTTP built in.">
+  <div class="wrap guide">
+    <header>
+      <h1>Install, use and run KalkiDB</h1>
+      <p class="lead">One server, written in Rust, gives you a MongoDB-compatible database and S3-compatible file storage. This guide covers both, from the first document to a cluster.</p>
+      <div class="find">
+        <Search large />
+        <p class="tries">
+          <span>Try</span>
+          {tries.map((word) => <button type="button" data-search={word}>{word}</button>)}
+        </p>
+      </div>
+    </header>
+
+    <section class="routes" aria-labelledby="routes">
+      <h2 id="routes">Where do you start?</h2>
+      <div>
+        {routes.map((route) => (
+          <section>
+            <h3>{route.name}</h3>
+            <p>{route.about}</p>
+            <ol>
+              {route.stops.map((p) => <li><a href={href(p)}>{p.data.title}</a></li>)}
+            </ol>
+          </section>
+        ))}
+      </div>
+    </section>
+
+    <section class="all" aria-labelledby="all">
+      <div class="head">
+        <h2 id="all">All {pages.length} pages</h2>
+        <nav aria-label="Groups of pages">
+          {groups.map((group) => <a href={`#${groupId(group.name)}`}>{group.name}</a>)}
+        </nav>
+      </div>
+      {groups.map((group) => (
+        <section class="set" id={groupId(group.name)}>
+          <h3>{group.name}</h3>
+          <ul>
+            {group.pages.map((p) => (
+              <li><a href={href(p)}><strong>{p.data.title}</strong><span>{p.data.description}</span></a></li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </section>
+  </div>
+</Page>
+
+<style>
+  .guide { padding-block: clamp(2.5rem, 6vw, 4.5rem) var(--section); }
+  h1 { max-width: 18ch; font-size: clamp(2.25rem, 1.6rem + 3vw, 3.75rem); }
+  .lead { margin-top: 1.25rem; }
+  .find { max-width: 46rem; margin-top: 2rem; }
+  .tries { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; color: var(--muted); font-size: 0.875rem; }
+  .tries button { min-height: 2rem; padding: 0 0.625rem; border: 1px solid var(--line); border-radius: var(--round-small); background: none; color: var(--ink); font: 0.8125rem var(--mono); cursor: pointer; }
+  .tries button:hover { border-color: var(--edge); background: var(--panel); }
+
+  h2 { font-size: 1.5rem; letter-spacing: -0.02em; }
+  .routes, .all { margin-top: clamp(3.5rem, 7vw, 5rem); }
+  .routes > div { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 1.25rem; border-top: 1px solid var(--ink); }
+  .routes section { padding: 1.25rem 1.5rem 0 0; }
+  .routes section + section { padding-left: 1.5rem; border-left: 1px solid var(--line); }
+  .routes h3 { font-size: 1.0625rem; }
+  .routes p { margin-top: 0.25rem; color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
+  /* a route is a line with its stops in order */
+  ol { margin: 1rem 0 0; padding: 0; list-style: none; counter-reset: stop; }
+  ol li { position: relative; counter-increment: stop; }
+  ol li::before { content: counter(stop); position: absolute; left: 0; top: 50%; translate: 0 -50%; z-index: 1; display: grid; place-items: center; width: 1.5rem; height: 1.5rem; border: 1px solid var(--edge); border-radius: 50%; background: var(--page); color: var(--muted); font: 0.75rem var(--mono); pointer-events: none; }
+  ol li:not(:last-child)::after { content: ""; position: absolute; left: calc(0.75rem - 0.5px); top: 50%; height: 100%; border-left: 1px solid var(--edge); }
+  ol a { display: flex; align-items: center; min-height: 2.75rem; padding: 0.25rem 0 0.25rem 2.25rem; font-weight: 500; font-size: 0.9375rem; line-height: 1.35; text-decoration: none; }
+  ol a:hover { text-decoration: underline; }
+  ol li:hover::before { border-color: var(--ink); color: var(--ink); }
+
+  .head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.5rem 2rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--ink); }
+  .head nav { display: flex; flex-wrap: wrap; column-gap: 1.25rem; font-size: 0.9375rem; }
+  .head nav a { display: inline-flex; align-items: center; min-height: 2rem; color: var(--muted); text-decoration: none; }
+  .head nav a:hover { color: var(--ink); text-decoration: underline; }
+  .set { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: 0.5rem 2rem; padding-block: 1.5rem; border-bottom: 1px solid var(--line); }
+  .set h3 { font-size: 1.25rem; }
+  ul { margin: -0.5rem 0 -0.5rem -0.75rem; padding: 0; list-style: none; }
+  ul a { display: grid; grid-template-columns: 17rem minmax(0, 1fr); gap: 0 1.5rem; align-items: baseline; min-height: 2.75rem; padding: 0.625rem 0.75rem; border-radius: var(--round-small); text-decoration: none; }
+  ul a:hover { background: var(--panel); }
+  ul a:hover strong { text-decoration: underline; text-underline-offset: 0.2em; text-decoration-color: var(--muted); }
+  strong { font-weight: 600; }
+  ul span { color: var(--muted); font-size: 0.9375rem; line-height: 1.45; }
+
+  @media (max-width: 64rem) {
+    .routes > div { grid-template-columns: 1fr 1fr; }
+    .routes section { padding-bottom: 1rem; }
+    .routes div section:nth-child(3) { padding-left: 0; border-left: 0; }
+    .routes section:nth-child(n + 3) { border-top: 1px solid var(--line); }
+    ul a { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 40rem) {
+    .routes > div { grid-template-columns: 1fr; }
+    .routes section, .routes section + section { padding: 1.25rem 0 0.75rem; border-left: 0; }
+    .routes section + section { border-top: 1px solid var(--line); }
+    .set { grid-template-columns: 1fr; }
+    .head nav a { min-height: 2.75rem; }
+    .tries button { min-height: 2.75rem; }
+  }
+</style>

@@ -36,7 +36,8 @@ def answers(server, user=None):
 
 MAY = {  # MongoDB 9.0.9's answers: 0 is allowed, everything not here is refused with 13, Unauthorized
     "before it is a set": {"ping": 0, "hello": 0, "isMaster": 0, "buildInfo": 0, "whatsmyuri": 0, "connectionStatus": 0, "getnonce": 59, "getMore": 14, "listDatabases": 13436, "grantRolesToUser": 10107, "replSetGetStatus": 94, "replSetReconfig": 94},
-    "secondary, no user yet": {"ping": 0, "hello": 0, "isMaster": 0, "buildInfo": 0, "whatsmyuri": 0, "connectionStatus": 0, "getnonce": 59, "getMore": 14, "listDatabases": 0, "grantRolesToUser": 10107, "replSetGetStatus": 0, "replSetReconfig": 103},
+    # (MongoDB also allows here what it does on the primary. We don't: a member that has no users yet may belong to a set that has some)
+    "secondary, no user yet": {"ping": 0, "hello": 0, "isMaster": 0, "connectionStatus": 0, "getnonce": 59, "replSetGetStatus": 0},
     "primary, no user yet": {"ping": 0, "hello": 0, "isMaster": 0, "buildInfo": 0, "whatsmyuri": 0, "connectionStatus": 0, "getnonce": 59, "getMore": 14, "listDatabases": 0, "grantRolesToUser": 11, "replSetGetStatus": 0, "replSetReconfig": 103},
     "primary": {"ping": 0, "hello": 0, "isMaster": 0, "connectionStatus": 0, "getnonce": 59},
     "secondary": {"ping": 0, "hello": 0, "isMaster": 0, "connectionStatus": 0, "getnonce": 59},

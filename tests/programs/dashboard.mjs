@@ -1,0 +1,2450 @@
+#!/usr/bin/env node
+// Uses the dashboard in a real browser as a person would, on servers of its own: every screen, both themes, down to a phone's width.
+// Needs Playwright (`npm install playwright && npx playwright install chromium`).
+// usage: node tests/programs/dashboard.mjs [--binary target/release/kalkidb] [--shots <folder>] [--only <word>]
+import { createContext, runInContext } from "node:vm";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, createHmac } from "node:crypto";
+import { createRequire } from "node:module";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+const require = createRequire(import.meta.url), { chromium } = require("playwright");
+const here = p => fileURLToPath(new URL(p, import.meta.url));
+const option = (name, or) => { const i = process.argv.indexOf("--" + name); return i > 0 ? process.argv[i + 1] : or };
+const binary = option("binary", here("../../target/release/kalkidb")), shots = option("shots"), only = option("only", "");
+if (shots) mkdirSync(shots, { recursive: true });
+const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const SCREENS = ["overview", "metrics", "databases", "collections", "buckets", "files", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "replication", "server"];
+
+const servers = [];
+async function serve(...options) {
+  const free = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+  const home = mkdtempSync(tmpdir() + "/dashboard-"), port = await free(), at = await free();
+  const process = spawn(binary, ["--dbpath", home, "--port", port, "--dashboard", `127.0.0.1:${at}`, ...options], { stdio: ["ignore", "ignore", "pipe"] });
+  const server = { home, port, process, base: `http://localhost:${at}`, log: "" };
+  servers.push(server);
+  process.stderr.on("data", d => server.log += d);
+  for (let i = 0; i < 500 && !server.log.includes("dashboard on"); i++) await wait(20);
+  if (!server.log.includes("dashboard on")) throw Error("the server did not start: " + server.log);
+  return server;
+}
+
+const browser = await chromium.launch();
+/** A window on the server, which notes everything that goes wrong in it. */
+async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
+  const context = await browser.newContext({ viewport: { width, height: 860 }, colorScheme: theme });
+  const p = await context.newPage();
+  p.wrong = [];
+  p.setDefaultTimeout(8000);
+  p.on("pageerror", e => p.wrong.push("an exception: " + e.message));
+  p.on("console", m => { if (["error", "warning"].includes(m.type()) && !(p.refused && /40[139]|429/.test(m.text()))) p.wrong.push("in the console: " + m.text()) });
+  p.on("request", r => { if (!r.url().startsWith(server.base)) p.wrong.push("a request to elsewhere: " + r.url()) });
+  p.on("dialog", d => { p.wrong.push("a script of the data ran"); d.dismiss() });
+  p.shot = name => shots && p.screenshot({ path: `${shots}/${name}.png` });
+  p.toast = t => p.waitForFunction(t => document.querySelector("#toast.on")?.textContent.includes(t), t);
+  p.screen = async s => {
+    await p.goto(server.base + "/#" + s);
+    await p.waitForFunction(() => document.querySelector("main .head h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
+    await wait(150);
+  };
+  /** Runs a command, or asks something else, as the page does. */
+  p.run = (c, db = "admin") => p.evaluate(([c, db]) => { const m = parse(c); m.set("$db", db); return api("command", m, ["firstBatch"]).then(answered).then(r => show(r)) }, [c, db]);
+  await p.goto(server.base + "/" + hash);
+  return p;
+}
+/** Asks in the page, again and again, until the answer is yes. (waitForFunction takes the promise of an async function for a yes.) */
+async function until(p, ask, most = 8000) {
+  for (const end = Date.now() + most; ; await wait(250)) {
+    let wrong = "it never said yes";
+    try { if (await p.evaluate(ask)) return } catch (e) { wrong = e.message }
+    if (Date.now() > end) throw Error(`${wrong}: ${ask}`.slice(0, 300));
+  }
+}
+/** The first user of a server with --auth, and the page after that. */
+async function begin(server, screen) {
+  const p = await open(server);
+  await p.waitForSelector("form");
+  await p.fill("[name=pwd]", "a long password");
+  await p.click("form button.main");
+  await p.waitForSelector(".tiles");
+  if (screen) await p.screen(screen);
+  return p;
+}
+/** The page for another user, who is signed in. */
+async function openAs(server, user, pwd) {
+  const p = await open(server);
+  p.refused = true;
+  await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, pwd]);
+  await p.reload();
+  await p.waitForSelector(".who");
+  return p;
+}
+const freePort = () => new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+/** Files as a person would have them: a real image and a real PDF, and pages that would run a script. */
+async function samples() {
+  const dir = mkdtempSync(tmpdir() + "/samples-"), c = await browser.newContext({ viewport: { width: 640, height: 400 } }), q = await c.newPage();
+  await q.setContent('<body style="margin:0;height:100vh;background:linear-gradient(135deg,#2f7f86,#e0a63a)"><h1 style="font:600 60px sans-serif;color:#fff;padding:60px;margin:0">Heron</h1>');
+  const all = { "heron.png": await q.screenshot(), "invoice.pdf": await q.pdf(), "page.html": "<script>alert(1)</script>", "drawing.svg": '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "large.bin": Buffer.alloc(9_000_000, "kalki"), "empty.txt": "" };
+  await c.close();
+  for (const [k, v] of Object.entries(all)) writeFileSync(`${dir}/${k}`, v);
+  return { dir, all, path: k => `${dir}/${k}` };
+}
+/** Chooses files for the button "Upload files". */
+async function choose(p, paths) { const [c] = await Promise.all([p.waitForEvent("filechooser"), p.click("[data-act=upload]")]); await c.setFiles(paths) }
+const stored = (p, n) => p.waitForSelector(`.ups:has-text('${n} of ${n} file')`);
+const names = p => p.locator("#fblist tbody td.cut").allTextContents();
+/** Something in the menu of the panel of a file. */
+const more = async (p, t) => {
+  // (a menu closes when what is behind it scrolls, as it does when the button had to be brought into view first)
+  for (let i = 0; i < 3 && !await p.locator("#pop.menu").isVisible(); i++) { await p.click("#side [data-act=sidemenu]"); await p.waitForTimeout(100) }
+  await p.click(`#pop button:has-text('${t}')`);
+};
+/** Has the page hear of file storage what `change` makes of the server's answers: states that take days, or a broken disk. It gets the
+ *  numbers of the look, the document of filesStatus and that of the health, and changes them. */
+const pretend = (p, change) => p.evaluate(change => {
+  const real = window.realFetch ??= window.fetch, f = eval(change);
+  let looks = 0;
+  window.fetch = async (url, o) => {
+    const asked = o?.body && /look|storage/.test(url) ? decode(o.body) : {}, status = "filesStatus" in asked, health = asked.do === "health", r = await real(url, o);
+    if (!status && !health) return r;
+    const d = { ...decode(new Uint8Array(await r.arrayBuffer())), ok: 1 };
+    f(status ? looks++ : looks, status ? d : null, health ? d : null);
+    return new Response(encode(d));
+  };
+}, `(${change})`);
+/** Traffic and requests of some programs, with one refusal of each kind that people meet. */
+const BUSY = (n, d) => {
+  if (!d) return;
+  const now = Date.now(), at = i => new Date(Math.floor(now / 1000) * 1000 - i * 1700), web = { key: "Website <b>of</b> the shop", id: "KALKIWEBSITE00000001", from: "10.0.0.7" }, app = { key: "Phone app", id: "KALKIPHONEAPP0000002", from: "10.0.0.9" };
+  const one = (i, who, what, bucket, file, status, code, bytesIn, bytesOut) => ({ at: at(i), ...who, what, bucket, file, status, ...code && { code }, millis: 1 + i % 7, bytesIn, bytesOut });
+  const wave = 40 + 25 * Math.sin(n / 5);
+  window.sum = { r: (window.sum?.r || 5000) + Math.round(wave), w: (window.sum?.w || 900) + Math.round(wave / 4), o: (window.sum?.o || 4e8) + wave * 4e5, i: (window.sum?.i || 1e8) + wave * 9e4 };
+  d.traffic = { since: new Date(now - now % 864e5), requests: sum.r + sum.w, reads: sum.r, writes: sum.w, lists: 40, deletes: 12, refused: 4, failed: 1, bytesIn: Math.round(sum.i), bytesOut: Math.round(sum.o), running: 2 };
+  d.recent = [one(0, web, "GET", "photos", "2026/heron.png", 200, "", 0, 48211), one(1, app, "PUT", "photos", "2026/cat.jpg", 403, "AccessDenied", 0, 280), one(2, { from: "10.0.0.31" }, "PUT", "invoices", "a.pdf", 403, "InvalidAccessKeyId", 0, 251), one(3, app, "PUT", "invoices", "2026/12/report.pdf", 200, "", 1843200, 0),
+    one(4, web, "PUT", "invoices", "<img src=x onerror=alert(1)>", 507, "InsufficientStorage", 0, 230), one(5, web, "HEAD", "photos", "none.png", 404, "", 0, 0), ...Array.from({ length: 60 }, (_, i) => one(6 + i, i % 3 ? web : app, "GET", "photos", `2026/${i}.png`, 200, "", 0, 9000 + 100 * i))];
+};
+
+/** A request to the S3 door, signed as programs do it. `path` and `query` have nothing in them that needs escaping. */
+async function s3(port, [id, secret], method, path, query = "", body) {
+  const at = new Date().toISOString().replace(/[-:]|\.\d+/g, ""), day = at.slice(0, 8), host = `127.0.0.1:${port}`, sign = (k, t) => createHmac("sha256", k).update(t).digest(), scope = `${day}/us-east-1/s3/aws4_request`;
+  const asked = [method, path, query, `host:${host}`, "x-amz-content-sha256:UNSIGNED-PAYLOAD", `x-amz-date:${at}`, "", "host;x-amz-content-sha256;x-amz-date", "UNSIGNED-PAYLOAD"].join("\n");
+  const text = ["AWS4-HMAC-SHA256", at, scope, createHash("sha256").update(asked).digest("hex")].join("\n"), key = [day, "us-east-1", "s3", "aws4_request"].reduce(sign, "AWS4" + secret);
+  const r = await fetch(`http://${host}${path}${query ? "?" + query : ""}`, { method, body, headers: { "x-amz-date": at, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", Authorization: `AWS4-HMAC-SHA256 Credential=${id}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${sign(key, text).toString("hex")}` } });
+  return { status: r.status, text: await r.text() };
+}
+/** Begins an upload in parts, and sends some. */
+async function begun(port, key, name, parts = []) {
+  const id = /<UploadId>(\w+)/.exec((await s3(port, key, "POST", `/photos/${name}`, "uploads=")).text)[1];
+  for (const [i, p] of parts.entries()) same((await s3(port, key, "PUT", `/photos/${name}`, `partNumber=${i + 1}&uploadId=${id}`, p)).status, 200);
+  return id;
+}
+/** Runs in the page: answers for the settings of a bucket that this server doesn't know (yet), and keeps them as it would. */
+function standIn() {
+  const real = window.fetch, kept = {}, tells = [], answer = r => new Response(encode({ ...r, ok: 1 })), names = ["versions", "rules", "tags", "public", "most"], stamp = k => BigInt(k in kept ? show(kept[k]).length : 0);
+  window.fetch = async (url, o) => {
+    if (url === "/api/command") {
+      const q = decode(o.body), t = tells.find(t => t.id === q.id), what = q.manageFileEvents;
+      if (!what) return real(url, o);
+      const r = await real(url, o), said = decode(new Uint8Array(await r.clone().arrayBuffer()));
+      if (said.code !== 59) return r;
+      if (what === "list") return answer({ addresses: tells });
+      if (what === "create") { tells.push({ bucket: q.bucket, id: "t" + tells.length, url: q.url, events: q.events, ...q.prefix && { prefix: q.prefix }, on: true, waiting: 0 }); return answer({ id: "t0", secret: "s".repeat(40) }) }
+      if (what === "test") { t.failing = { since: new Date(), why: "The address answered 500." }; return answer({ told: false, why: "The address answered 500." }) }
+      if (what === "update") for (const k of ["url", "events", "on"]) if (k in q) t[k] = q[k];
+      if (what === "delete") tells.splice(tells.indexOf(t), 1);
+      return answer({ secret: "r".repeat(40) });
+    }
+    if (url === "/api/look" && decode(o.body).filesStatus) {
+      const r = await real(url, o);
+      return decode(new Uint8Array(await r.clone().arrayBuffer())).code === 59 ? answer({ buckets: [{ name: "photos", files: 3n, bytes: 1500000n }] }) : r;
+    }
+    if (url !== "/api/bucket") return real(url, o);
+    const q = decode(o.body), r = await real(url, o), said = decode(new Uint8Array(await r.clone().arrayBuffer()));
+    if (q.do === "set" && said.errmsg === "This server doesn't know this setting.") {
+      if (q.stamp !== stamp(q.setting)) return answer({ ok: 0, errmsg: "Someone else has changed this meanwhile." });
+      if (q.to === null) delete kept[q.setting]; else kept[q.setting] = q.to;
+      return answer({});
+    }
+    if (q.do !== "settings" || !said.settings) return r;
+    for (const k of names) said.settings[k] ??= { ...k in kept && { is: kept[k] }, stamp: stamp(k) };
+    return answer(said);
+  };
+}
+/** A setting as the page has it, whatever the order of its fields and the kind of its numbers. */
+const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
+/** The page of all buckets, at one of its tabs. */
+const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Incomplete multipart uploads')") };
+
+const ended = p => { same(p.wrong, []); return p.context().close() };
+
+const tests = {
+  /** All scripts share one scope: a name that two of them declare stops one of them, and an action, a form or a page that two define is only the last one's. */
+  async "no two scripts use the same name"() {
+    const server = await serve(), context = await browser.newContext(), p = await context.newPage(), wrong = [];
+    p.on("pageerror", e => wrong.push("an exception: " + (e.message || e)));
+    p.on("console", m => { if (m.type() === "error") wrong.push(m.text()) });
+    const files = [...(await (await fetch(server.base + "/")).text()).matchAll(/<script src="([^"]+)"/g)].map(m => m[1]), declared = {};
+    for (const f of files) {
+      const text = await (await fetch(`${server.base}/${f}`)).text();   // (strict as in the browser: a function in a block is then its own)
+      for (const n of new Set([...text.matchAll(/(?:\b(?:const|let|class|function\*?)|[,{[])\s*([\w$]+)/g)].map(m => m[1]))) {
+        const scope = createContext({});
+        try { runInContext(`let ${n}`, scope) } catch { continue }   // a word of the language
+        try { runInContext((/^\s*"use strict"/.test(text) ? '"use strict"; ' : "") + "throw 0\n" + text, scope) } catch (e) { if (/already been declared/.test(e?.message)) (declared[n] ??= []).push(f) }
+      }
+    }
+    same(Object.keys(declared).length > 100, true);
+    same(Object.entries(declared).filter(([, f]) => f.length > 1), []);
+    // nor do two sections give one class a look, as the later one would change the pages of the other. These three are shared on purpose
+    const styled = {};
+    for (const f of [...(await (await fetch(server.base + "/")).text()).matchAll(/href="([^"]+\.css)"/g)].map(m => m[1]).filter(f => f !== "app.css")) {
+      const text = (await (await fetch(`${server.base}/${f}`)).text()).replace(/\/\*[^]*?\*\//g, "");
+      for (const [, rule] of text.matchAll(/([^{}]+)\{/g)) for (const one of rule.replace(/\([^)]*\)/g, "").split(",")) { const c = /^\s*(?:dialog)?\.([\w-]+)(?![\w.-])/.exec(one)?.[1]; if (c) (styled[c] ??= new Set()).add(f) }
+    }
+    same(Object.keys(styled).length > 100, true);
+    same(Object.entries(styled).filter(([c, f]) => f.size > 1 && !["tip", "stats", "log-bars"].includes(c)).map(([c, f]) => [c, ...f]), []);
+    // what each script puts into the shared lists, looked at after each of them
+    await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
+    await p.route("**/*.js", async r => {
+      const got = await r.fetch(), f = new URL(r.request().url()).pathname.slice(1);
+      await r.fulfill({ response: got, body: `${await got.text()}\n;{ const l = {}; try { l.ACT = ACT } catch { } try { l.FORMS = FORMS } catch { } try { l.V = V } catch { } noted(${JSON.stringify(f)}, l) }` });
+    });
+    await p.goto(server.base + "/");
+    await p.waitForSelector("main .head h1");
+    same(await p.evaluate(() => twice), []);
+    same(wrong, []);
+  },
+  async "values keep their types and exact bytes"() {
+    const { decode, encode, show, parse } = require("../../src/doors/web/bson.js");
+    let seed = 7;
+    const r = n => { seed = Math.imul(seed ^ seed >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0; return ((seed ^ seed >>> 13) >>> 0) % n };
+    const pick = l => l[r(l.length)], bytes = n => Buffer.from(Array.from({ length: n }, () => r(256)));
+    const i32 = n => { const b = Buffer.alloc(4); b.writeInt32LE(n | 0); return b }, f64 = x => { const b = Buffer.alloc(8); b.writeDoubleLE(x); return b };
+    const c = s => Buffer.concat([Buffer.from(s), Buffer.of(0)]), text = s => Buffer.concat([i32(Buffer.byteLength(s) + 1), c(s)]);
+    const words = ["", "a", "it's \"quoted\" \\ and\nmore", "é😀\u2028", "{ a: 1 }", "/* no */", "$x", "a.b", "__proto__", "constructor", "0", "12"];
+    const date = () => { const b = Buffer.alloc(8); b.writeBigInt64LE(BigInt(r(2 ** 31)) * BigInt(pick([1, -1, 1000, 4_000_000]))); return b };
+    const value = depth => pick([
+      () => [16, i32(r(2 ** 32))], () => [18, bytes(8)], () => [1, f64(r(100) - 50)], () => [1, f64(pick([0, -0, NaN, Infinity, -Infinity, 1e21, 5e-324, .1]))], () => [2, text(pick(words))], () => [10, Buffer.alloc(0)],
+      () => [8, Buffer.of(r(2))], () => [7, bytes(12)], () => [9, date()], () => { const n = r(20); return [5, Buffer.concat([i32(n), Buffer.of(pick([0, 3, 5, 128])), bytes(n)])] }, () => [5, Buffer.concat([i32(16), Buffer.of(4), bytes(16)])],
+      () => [11, Buffer.concat([c(pick(["^a/b\\d", "x\ny", ""])), c(pick(["", "i", "imsx"]))])], () => [17, bytes(8)], () => [255, Buffer.alloc(0)], () => [127, Buffer.alloc(0)], () => [13, text("function() {}")],
+      () => [19, Buffer.concat([bytes(8), Buffer.of(0, 0, 0, 0, 0, 0, 0x30 + r(12), 0x30 | r(2) << 7)])],
+      ...depth > 3 ? [] : [() => [3, doc(depth + 1)], () => [3, doc(depth + 1)], () => [4, doc(depth + 1, true)]]])();
+    function doc(depth, list) {
+      const used = new Set(), parts = [];
+      for (let i = 0, n = r(7); i < n; i++) { const name = list ? String(i) : pick(words); if (used.has(name)) continue; used.add(name); const [t, b] = value(depth); parts.push(Buffer.of(t), c(name), b) }
+      const all = Buffer.concat(parts);
+      return Buffer.concat([i32(all.length + 5), all, Buffer.of(0)]);
+    }
+    for (let i = 0; i < 10000; i++) {
+      const d = doc(0), outer = Buffer.concat([i32(d.length + 10), Buffer.of(3), c("doc"), d, Buffer.of(0)]);
+      const read = decode(new Uint8Array(outer), ["doc"]).doc;
+      for (const lines of [false, true]) { const t = show(read, lines); if (!d.equals(Buffer.from(encode(parse(t))))) throw Error("changed by showing and reading it: " + t) }
+    }
+  },
+
+  async "the backup"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    await p.waitForSelector("text=run rs.initiate()");
+    same(p.wrong, []);
+    await p.shot("backup");
+    const off = await serve(), q = await open(off, { hash: "#server" });
+    await q.waitForSelector("text=start with --backupTo");
+    same(q.wrong, []);
+  },
+  async "the log of a time frame"() {
+    const server = await serve(), p = await open(server, { hash: "#logs" });
+    await p.click("[data-act=logs]");
+    await p.waitForSelector("dialog [name=from]");
+    await p.shot("logs");
+    const [file] = await Promise.all([p.waitForEvent("download"), p.click("dialog button:has-text('Download')")]);
+    const lines = readFileSync(await file.path(), "utf8").trim().split("\n").map(JSON.parse);
+    same([/^kalkidb-logs-.*Z\.log$/.test(file.suggestedFilename()), lines.some(l => l.id === 70001), lines.some(l => /ready in/.test(l.msg))], [true, true, true]);
+    await ended(p);
+  },
+  async "databases, and the collections and indexes in them"() {
+    const server = await serve(), p = await open(server), row = t => p.locator(`main tbody tr:has-text("${t}")`);
+    const pick = async (t, what, menu = p.locator(`main tbody [aria-label="Actions for ${t}"]`)) => { await menu.click(); await p.click(`#pop [role=menuitem]:has-text("${what}")`) };
+    const make = async (kind, name, fill) => { await p.click("main .head [data-act=newcoll]"); await p.fill("dialog [name=coll]", name); await p.check(`dialog [value=${kind}]`, { force: true }); await fill?.(); await p.click("dialog button.main"); await p.toast(`${name} created`); await row(name).waitFor() };
+    // the first database, with a wrong name before the right one
+    await p.screen("databases");
+    await p.click("main [data-act=newdb]");
+    await p.fill("dialog [name=db]", "my shop");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector("label:has([name=db]) .db-wrong:has-text('spaces')");
+    await p.fill("dialog [name=db]", "shop");
+    await p.click("dialog button.main");
+    await p.toast("shop created");
+    await p.waitForSelector("h1:has-text('shop')");
+    // each kind of collection
+    await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
+    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await make("capped", "last", () => p.fill("[name=max]", "10"));
+    await make("clustered", "ordered");
+    await make("view", "seen", () => p.fill("[name=on]", "first"));
+    same(await p.evaluate(async () => (await list("shop", { listCollections: 1, cursor: {} })).filter(c => !c.name.startsWith("system.")).map(c => [c.name, c.type, !!c.options.capped, !!c.options.clusteredIndex]).sort()), [["first", "collection", false, false], ["heat", "timeseries", false, false], ["last", "collection", true, false], ["ordered", "collection", false, true], ["seen", "view", false, false]]);
+    await p.shot("database");
+    // a name that is taken
+    await p.click("main .head [data-act=newcoll]");
+    await p.fill("dialog [name=coll]", "first");
+    await p.click("dialog button.main");
+    await p.waitForSelector(".db-wrong:has-text('already a collection named first')");
+    await p.keyboard.press("Escape");
+    await pick("first", "Rename");
+    await p.fill("dialog [name=to]", "birds");
+    await p.click("dialog button.main");
+    await p.toast("Renamed to birds");
+    // an index of two fields, in the order they are put in, and one that lets documents expire
+    await p.run(`{ insert: "birds", documents: [{ _id: 1, a: { b: 1 }, c: new Date(0) }] }`.replace("new Date(0)", 'ISODate("2090-01-01T00:00:00Z")'), "shop");
+    await pick("birds", "New index");
+    await p.fill("dialog [name=field]", "a.b");
+    await p.click("[data-act=fieldadd]");
+    await p.locator("dialog [name=field]").nth(1).fill("c");
+    await p.locator("[data-act=fieldup]").nth(1).click();
+    await p.check("dialog [name=unique]");
+    await p.waitForSelector(`#db-shell:has-text('createIndex({ c: 1, "a.b": 1 }, { unique: true })')`);
+    await p.click("dialog button.main");
+    await p.toast("is ready");
+    await p.waitForSelector("tr:has-text('c_1_a.b_1'):has-text('Unique')");
+    same(await p.evaluate(() => location.hash), "#databases/shop/indexes");
+    await p.click("main [data-act=newindex]");
+    await p.selectOption("dialog [name=at]", "shop.birds");
+    await p.fill("dialog [name=field]", "c");
+    await p.click("dialog summary");
+    await p.fill("dialog [name=ttl]", "2");
+    await p.click("dialog button.main");
+    await p.toast("c_1 is ready");
+    await p.waitForSelector("tr:has-text('Expires after 2 days')");
+    await pick("Expires after", "Hide from queries", row("Expires after").locator("[data-menu]"));
+    await p.waitForSelector("tr:has-text('Expires after 2 days'):has-text('Hidden')");
+    await pick("Expires after", "Delete index", row("Expires after").locator("[data-menu]"));
+    await p.click("dialog button.danger");
+    await p.toast("Index deleted");
+    await p.shot("database-indexes");
+    // the menu by keyboard, and back to its button
+    await row("c_1_a.b_1").locator("[data-menu]").focus();
+    await p.keyboard.press("Enter");
+    await p.keyboard.press("ArrowDown");
+    same(await p.evaluate(() => document.activeElement.textContent), "Copy name");
+    await p.keyboard.press("Escape");
+    same(await p.evaluate(() => document.activeElement.matches("[data-menu]")), true);
+    // sorting, finding, and the tab in the address
+    await p.click("[data-act=dbtab][data-arg=collections]");
+    await p.click("[data-act=dbsort][data-arg='colls name']");
+    same(await p.locator("main tbody tr .db-name button").allTextContents(), ["birds", "heat", "last", "ordered", "seen"]);
+    await p.fill("#db-find-colls", "zzz");
+    await p.waitForSelector("text=No collection matches");
+    await p.click("[data-act=dbclear]");
+    same(await row("").count(), 5);
+    // nothing goes without its name
+    await pick("last", "Delete collection");
+    same(await p.isDisabled("dialog button.danger"), true);
+    await p.fill("dialog [name=name]", "last");
+    await p.click("dialog button.danger");
+    await p.toast("last deleted");
+    await p.click("main .head [data-menu]");
+    await p.click("#pop [role=menuitem]:has-text('Delete database')");
+    await p.fill("dialog [name=name]", "shop");
+    await p.click("dialog button.danger");
+    await p.toast("Database shop deleted");
+    same(await p.evaluate(async () => (await look("admin", { listDatabases: 1 })).databases.some(d => d.name === "shop")), false);
+    await ended(p);
+  },
+  async "the page of the log"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    const twice = () => p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await twice(); await twice();
+    await p.screen("logs");
+    await p.click("[data-act=lkind]:has-text('Errors')");
+    // alike ones are one line, until somebody wants each
+    const line = "[data-act=lopen]:has-text('E11000')";
+    await p.waitForSelector(`${line}:has-text('× 2')`);
+    await p.click(line);
+    await p.waitForSelector(".log-more:has-text('DuplicateKey')");
+    await p.shot("log-line");
+    // what comes in while a line is being read waits for a button, and a click still opens the line that it is on
+    await twice();
+    await p.click("[data-act=lnew]");
+    await p.waitForSelector(`${line}:has-text('× 3')`);
+    await p.click(line);
+    await p.click("[data-act=lsame]");
+    same(await p.locator(line).count(), 3);
+    await p.fill("#ltext", "no such words");
+    await p.waitForSelector("text=No line fits this.");
+    await ended(p);
+  },
+  async "the whole way on a server with users"() {
+    const server = await serve("--auth"), p = await open(server), say = "a long password";
+    const text = s => p.textContent(s), click = s => p.click(s);
+    await p.waitForSelector("form");
+    await p.shot("first-user");
+    await p.fill("[name=pwd]", say);
+    await click("form button.main");
+    await p.waitForSelector(".tiles");
+    // a collection, and a document with values that JSON has no words for
+    await p.screen("collections");
+    await click("text=New collection");
+    await p.fill("dialog [name=db]", "shop");
+    await p.fill("dialog [name=coll]", "birds");
+    await click("dialog button.main");
+    await p.toast("created");
+    await click("text=Add document");
+    await p.fill("#doc", '{ _id: 1, name: "heron", legs: 2, big: Long("9007199254740993"), d: 5.0, dec: Decimal128("1.10"), at: ISODate("2026-01-02T03:04:05Z") }');
+    await click("#xsave button.main");
+    await p.toast("added");
+    await click("tr[data-row] [data-act=doc]");
+    await click("[data-act=xform][data-arg=json]");
+    await p.shot("document");
+    await p.fill("#doc", (await p.inputValue("#doc")).replace("legs: 2", "legs: 3"));
+    await click("text=Save changes");
+    await p.toast("saved");
+    const kept = await p.run("{ find: 'birds' }", "shop");
+    same([/legs: 3\b/, /9007199254740993/, /d: 5\.0/, /1\.10/, /ISODate\("2026-01-02T03:04:05/].map(r => r.test(kept)), [true, true, true, true, true]);
+    // finding, with mistakes
+    await click("[data-act=xraw]");
+    const find = async f => { await p.fill("[name=filter]", f); await click("button.main:text('Find')") };
+    await find("{ legs: 3 }");
+    await p.waitForSelector("text=Reads all 1 document");
+    await find("{ legs: ");
+    await p.waitForSelector(".say.bad");
+    await find("{ $foo: 1 }");
+    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("unknown"));
+    await click("[data-act=clear]");
+    await click("[role=tab]:text('Pipeline')");
+    await p.fill("[name=pipe]", "[{ $group: { _id: null, n: { $sum: '$legs' } } }]");
+    await click("button.main:text('Run')");
+    await p.waitForFunction(() => /n: 3/.test(document.querySelector("#piped td:nth-child(3)") && [...document.querySelectorAll("#piped tbody tr")].map(r => "n: " + r.cells[2].textContent).join()));
+    // indexes
+    await click("[role=tab]:text('Indexes')");
+    await click("text=New index");
+    await p.fill("dialog [name=field]", "legs");
+    await p.check("dialog [name=unique]");
+    await click("dialog button.main");
+    await p.toast("is ready");
+    await p.waitForSelector("text=legs_1");
+    await p.shot("indexes");
+    await click("tr:has-text('legs_1') [data-menu]");
+    await click("#pop [role=menuitem]:has-text('Delete index')");
+    await click("dialog button.danger");
+    await p.toast("Index deleted");
+    // nothing goes without its name
+    await click("[role=tab]:text('Details')");
+    await click("text=Delete collection");
+    await p.fill("dialog input", "nope");
+    same(await p.isDisabled("dialog button.danger"), true);
+    await p.fill("dialog input", "birds");
+    await click("dialog button.danger");
+    await p.toast("birds deleted");
+    // users
+    await p.screen("users");
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "reader");
+    await p.fill("dialog [name=pwd]", "another password");
+    await click("dialog button.main");   // nothing was chosen
+    await p.waitForSelector("dialog .err:text('Choose a database')");
+    await p.fill("dialog [name=grantdb]", "shop");
+    await click("dialog button.main");
+    await p.toast("added");
+    await p.shot("users-list");
+    // what one may do is changed in one form, and the server says what comes of it
+    await click("tr:has-text('reader')");
+    await p.waitForSelector("#side .a-matrix");
+    same((await p.innerText("#side .a-matrix tbody")).split(/\s+/).filter(Boolean), ["shop", "Yes", "–", "–", "–"]);
+    await click("#side >> text=Edit access");
+    await p.selectOption("dialog [name=grantrole]", "readWrite");
+    await click("dialog >> text=Add database");
+    await p.fill("dialog [name=grantdb] >> nth=1", "All databases");
+    await p.selectOption("dialog [name=grantrole] >> nth=1", "dbOwner");
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('needs Full access')");
+    await p.selectOption("dialog [name=grantrole] >> nth=1", "read");
+    await p.check("dialog .a-seg label:has-text('View and edit') input");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "reader" })).users[0].roles.map(r => `${r.role} ${r.db}`).sort()), ["readAnyDatabase admin", "readWrite kalkidb_files", "readWrite shop"]);
+    await click("tr:has-text('reader')");
+    await click("#side >> text=Edit access");
+    await click("dialog .a-grant >> nth=1 >> button");
+    await p.check("dialog .a-seg label:has-text('None') input");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    await click("dialog button.main");
+    await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "reader" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // nobody shuts themselves out
+    await click("tr:has-text('You')");
+    await click("#side >> text=Edit access");
+    await click("dialog .choice:has-text('Specific')");
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('full access from yourself')");
+    await click("dialog [data-act=cancel]");
+    await click("tr:has-text('You')");
+    await click("#side >> text=Change password");
+    await p.fill("dialog [name=pwd]", "a newer password");
+    await click("dialog button.main");
+    await p.toast("changed");
+    same(await p.evaluate(() => document.documentElement.innerHTML.includes("a newer password")), false);
+    await p.screen("server");
+    await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
+    await click("[role=tab]:text('Settings')");
+    await click("[role=switch][name=notablescan]");
+    await p.toast("on");
+    await click("[data-act=tune][data-arg=cursorTimeoutMillis]");
+    await p.fill("dialog [name=n]", "90");
+    await click("dialog button.main");
+    await p.waitForSelector("text=90 seconds");
+    same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
+    await click("[role=switch][name=notablescan]");
+    await p.toast("off");
+    for (const t of ["Security", "Backup", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
+    same(p.wrong, []);
+    p.refused = true;   // from here on some answers are refusals, which browsers note in the console
+    await click(".who"); await click("#pop >> text=Sign out");
+    await p.waitForSelector("form");
+    await p.fill("[name=user]", "reader");
+    await p.fill("[name=pwd]", "wrong");
+    await click("form button.main");
+    await p.waitForSelector(".err:not([hidden])");
+    await p.shot("wrong-password");
+    await p.fill("[name=pwd]", "another password");
+    await click("form button.main");
+    await p.waitForSelector(".who:has-text('reader')");
+    await p.goto(server.base + "/");
+    await p.waitForFunction(() => location.hash.startsWith("#collections"));   // the rest isn't for them
+    for (const s of SCREENS) { await p.screen(s); same([s, /undefined|NaN|\[object/.test(await p.innerText("main"))], [s, false]) }
+    await ended(p);
+  },
+
+  async "screens that ask their questions together"() {
+    const server = await serve("--auth"), say = "a long password", boss = await open(server);
+    const signIn = async (p, user) => { await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, say]); await p.reload(); await p.waitForSelector(".who") };
+    await boss.waitForSelector("form");
+    await boss.fill("[name=pwd]", say);
+    await boss.click("form button.main");
+    await boss.waitForSelector(".tiles");
+    await boss.run(`{ insert: "c", documents: [{ _id: 1 }] }`, "shop");
+    await boss.run(`{ createUser: "low", pwd: "${say}", roles: [{ role: "read", db: "shop" }] }`);
+    await wait(6000);   // the server keeps a point of the past every 5 seconds
+    // the history is there after an Overview load, even when it comes after the numbers of now, which the page has had before
+    await boss.screen("connections");
+    await boss.reload();   // a page that has no history yet
+    await boss.screen("connections");
+    await boss.route("**/api/past", async r => { await wait(400); await r.continue() });
+    await boss.screen("overview");
+    const history = await boss.evaluate(() => D.live.length);
+    if (history < 2) throw Error(`only ${history} points of history: the past was lost`);   // the past, and what happened since Connections
+    await boss.unroute("**/api/past");
+    // the names are remembered, and read anew once a database has been made
+    await boss.screen("users");
+    await boss.screen("databases");
+    await boss.click("main [data-act=newdb]");
+    await boss.fill("dialog [name=db]", "zoo");
+    await boss.fill("dialog [name=coll]", "owls");
+    await boss.click("dialog button.main");
+    await boss.toast("created");
+    await boss.screen("users");
+    same(await boss.evaluate(() => D.dbs), ["shop", "zoo", "admin", "config", "local"]);
+    await boss.screen("server");
+    await boss.waitForSelector("text=used by the database");
+    same(await boss.evaluate(async () => D.used === (await look("admin", { listDatabases: 1 })).totalSize), true);
+    // any one of the four that is refused is the screen's error
+    const { encode } = require("../../src/doors/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
+    boss.refused = true;
+    for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
+      await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
+      await boss.screen("connections");
+      await boss.screen("overview");
+      same([path, holds, await boss.locator("main .say.bad").count(), await boss.locator(".tiles").count()], [path, holds, 1, 0]);
+      await boss.unroute("**/api/" + path);
+    }
+    await ended(boss);
+    // one who may see little sees the same refusals as ever, and Collections loads after Users has read the names
+    const p = await open(server);
+    p.refused = true;
+    await signIn(p, "low");
+    for (const s of ["overview", "users"]) { await p.screen(s); same([s, /Your user may not see this/.test(await p.innerText("main"))], [s, true]) }
+    await p.screen("server");
+    const shown = await p.innerText("main");
+    same([/Your user may see no more than this/.test(shown), /free/.test(shown)], [true, true]);
+    await p.screen("collections");
+    await p.waitForSelector("tr[data-row]");
+    await p.click("[role=tab]:text('Indexes')");
+    await p.waitForSelector("td:has-text('_id_')");
+    await ended(p);
+  },
+
+  async "large documents can all be reached, page by page"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => { for (let i = 0; i < 40; i++) await cmd("shop", { insert: "big", documents: [{ _id: i, pad: "x".repeat(1e6) }] }) });
+    await p.screen("collections");
+    const range = () => p.evaluate(() => [...document.querySelectorAll(".x-range")].map(e => e.textContent)[0]);
+    const ids = () => p.evaluate(() => D.rows.map(d => Number(d.get("_id"))));
+    const press = async which => {
+      const was = await range();
+      await p.click(`button:text('${which}')`);
+      await p.waitForFunction(was => [...document.querySelectorAll(".x-range")].some(e => e.textContent !== was), was);
+    };
+    await p.waitForSelector("tr[data-row]");
+    const pages = [await ids()], ranges = [await range()];
+    while (await p.isEnabled("button:text('Next')")) { await press("Next"); pages.push(await ids()); ranges.push(await range()) }
+    same(pages.flat(), Array.from({ length: 40 }, (_, i) => i));
+    same(ranges, ["Documents 1 to 16", "Documents 17 to 32", "Documents 33 to 40"]);
+    for (let i = pages.length - 2; i >= 0; i--) { await press("Previous"); same([await range(), await ids()], [ranges[i], pages[i]]) }
+    same(await p.isEnabled("button:text('Previous')"), false);
+    // no cursor is left open on the server
+    same(await p.evaluate(async () => Number((await look("admin", { serverStatus: 1 })).metrics.cursor.open.total)), 0);
+    await ended(p);
+  },
+
+  async "a double click on Next goes one page on"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "c", documents: [${Array.from({ length: 120 }, (_, i) => `{ _id: ${i} }`)}] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("text=Documents 1 to 50");
+    await p.route("**/api/command", async r => { await wait(300); await r.continue() });   // both clicks come before the answer
+    await p.dblclick("button:text('Next')");
+    await wait(1000);
+    await p.waitForSelector("text=Documents 51 to 100");
+    await p.click("button:text('Next')");
+    await p.waitForSelector("text=Documents 101 to 120");
+    same(await p.isEnabled("button:text('Next')"), false);
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 51 to 100");
+    await p.click("button:text('Previous')");
+    await p.waitForSelector("text=Documents 1 to 50");
+    await ended(p);
+  },
+
+  async "an answer that comes late changes nothing"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    for (const c of ["a_first", "b_slow", "c_last"]) await p.run(`{ insert: "${c}", documents: [{ _id: 1, of: "${c}" }] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("td:has-text('a_first')");
+    // the find of b_slow is answered after the person has gone on to c_last
+    await p.route("**/api/command", async r => { const body = r.request().postDataBuffer(); if (body.includes("find") && body.includes("b_slow")) await wait(1000); await r.continue() });
+    const slow = r => { const body = r.postDataBuffer(); return !!body && body.includes("find") && body.includes("b_slow") };
+    const asked = p.waitForRequest(slow), answered = p.waitForResponse(r => slow(r.request()));
+    await p.click(".tree [title=b_slow]");
+    await asked;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await answered).finished();
+    await wait(200);
+    await p.click("tr[data-row] [data-act=doc]");
+    same(await p.inputValue("#xdoc [data-value='[\"of\"]']"), "c_last");
+    // the same for an error: a filter that is wrong for one collection says nothing on the next
+    await p.unroute("**/api/command");
+    await p.click("[data-act=xclosedoc]");
+    await p.route("**/api/command", async r => { if (!slow(r.request())) return r.continue(); await wait(1000); await r.fulfill({ status: 403, body: "late refusal" }) });
+    p.refused = true;
+    const refused = p.waitForResponse(r => slow(r.request())), sent = p.waitForRequest(slow);
+    await p.click(".tree [title=b_slow]");
+    await sent;
+    await p.click(".tree [title=c_last]");
+    await p.waitForSelector("td:has-text('c_last')");
+    await (await refused).finished();
+    await wait(200);
+    same(await p.evaluate(() => [D.wrong, D.rows.map(d => d.get("of"))]), ["", ["c_last"]]);
+    await ended(p);
+  },
+
+  async "a filter is the same as text and as conditions"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const round = t => p.evaluate(t => { const { conditions, filterOf } = V.collections, all = conditions(parseDoc(t)); return all && show(filterOf(all)) }, t);
+    for (const t of ['{ }', '{ status: "paid", total: { $gte: 100, $lt: 200 } }', '{ "a.b": { $in: [1, "x", null] } }', '{ a: { $exists: false }, b: { $exists: true } }', '{ a: RegExp("a\\\\.b", "i") }', '{ at: { $gte: ISODate("2026-01-02T00:00:00.000Z") }, n: Long("5"), d: 5.0 }', '{ $and: [{ a: { $ne: 1 } }, { a: { $ne: 2 } }] }', '{ a: { b: 1 } }'])
+      same(await round(t), t === "{ }" ? "{}" : t);
+    // what the list of conditions can't show stays text
+    for (const t of ['{ $or: [{ a: 1 }, { b: 2 }] }', '{ a: { $elemMatch: { b: 1 } } }', '{ a: RegExp("^a", "") }', '{ a: RegExp("a.b", "i") }', '{ $expr: { $eq: ["$a", 1] } }', '{ a: { $not: { $gt: 1 } } }']) same([t, await round(t)], [t, null]);
+    // a document goes out as extended JSON with each of its types
+    same(JSON.parse(await p.evaluate(() => V.collections.strict(parse('{ a: ObjectId("0123456789abcdef01234567"), b: 5, c: 5.0, d: Long("9007199254740993"), e: Decimal128("1.10"), f: ISODate("2026-01-02T03:04:05Z"), g: [null, true, { h: NaN }], i: /x/i }')))),
+      { a: { $oid: "0123456789abcdef01234567" }, b: 5, c: { $numberDouble: "5.0" }, d: { $numberLong: "9007199254740993" }, e: { $numberDecimal: "1.10" }, f: { $date: "2026-01-02T03:04:05.000Z" }, g: [null, true, { h: { $numberDouble: "NaN" } }], i: { $regularExpression: { pattern: "x", options: "i" } } });
+    await ended(p);
+  },
+
+  async "documents are found, changed, chosen and deleted in the grid"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 80 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i}.5, to: { city: "${i % 2 ? "Oslo" : "Pune"}" }, items: [{ n: 1 }] }`)}] }`, "shop");
+    await p.screen("collections");
+    await p.waitForSelector("tr[data-row]");
+    const one = async id => p.run(`{ find: "orders", filter: { _id: ${id} } }`, "shop"), row = i => `tr[data-row="${i}"]`, value = path => `#xdoc [data-value='${JSON.stringify(path)}']`;
+    // a condition, made by hand
+    await p.click(".x-add");
+    await p.fill("[data-fieldq]", "stat");
+    await p.keyboard.press("Enter");
+    await p.fill("#pop [name=value]", "paid");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("#xfoot :text('of 27')");
+    same(await p.evaluate(() => S.filter), '{ status: "paid" }');
+    // a cell: a wrong value says so, a right one is saved, and there is a way back
+    await p.dblclick(`${row(1)} td[data-c="2"]`);
+    await p.fill("td.edits input", "many");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("td.edits .err:text('This has to be a number')");
+    await p.fill("td.edits input", "7");
+    await p.keyboard.press("Enter");
+    await p.toast("total saved");
+    same(/total: 7\.0/.test(await one(3)), true); // still a double
+    await p.click("#toast [data-act=xundo]");
+    await p.toast("Undone");
+    same(/total: 3\.5/.test(await one(3)), true);
+    // the panel keeps to its document when other rows come
+    await p.click(`${row(1)} [data-act=doc]`);
+    await p.click("th:has-text('total') button");
+    await p.click("#pop [role=menuitem]:has-text('Sort descending')");
+    await p.waitForFunction(() => D.rows?.[0].get("_id") === 78 && document.querySelector("tr.now")?.dataset.row === "25");
+    await p.click("[data-act=xclear]");
+    await p.waitForSelector("#xdoc :text('Not in these results')");
+    // nothing is saved while a value can't be read, and it isn't dropped without a question
+    await p.fill(value(["total"]), "abc");
+    await p.fill(value(["to", "city"]), "Bergen");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector("#xsave :text('Correct total first')");
+    await p.click("[data-act=xclosedoc]");
+    await p.waitForSelector("dialog h2:text('Leave without saving?')");
+    await p.click("dialog [data-act=cancel]");
+    await p.fill(value(["total"]), "4");
+    await p.click("#xsave [data-act=save]");
+    await p.toast("Document saved");
+    const saved = await one(3);
+    same([/total: 4\.0/.test(saved), /city: "Bergen"/.test(saved)], [true, true]);
+    await p.click("[data-act=xdocmenu]");
+    await p.click("#pop [data-act=deldoc]");
+    await p.click("dialog button.danger");
+    await p.toast("Document deleted");
+    same(await p.evaluate(async () => (await cmd("shop", { find: "orders", filter: { _id: { $in: [3, 79] } } })).cursor.firstBatch.map(d => d.get("_id"))), [79]);
+    // a range of rows
+    await p.hover(row(0));
+    await p.click(`${row(0)} [data-mark]`);
+    await p.click(`${row(4)} [data-mark]`, { modifiers: ["Shift"] });
+    await p.click("[data-act=xdelmarked]");
+    await p.click("dialog button.danger");
+    await p.toast("5 documents deleted");
+    same(await p.evaluate(async () => Number((await look("shop", { count: "orders" })).n)), 74);
+    // a filter with a mistake leaves what was there in sight, and marks the place
+    await p.click("[data-act=xraw]");
+    await p.fill("[name=filter]", "{ status: }");
+    await p.click("button.main:text('Find')");
+    await p.waitForSelector("#xbar .say.bad:has-text('at character 11')");
+    same(await p.evaluate(() => [document.activeElement.name, document.activeElement.selectionStart, document.querySelectorAll(".x-dim tbody tr").length > 0]), ["filter", 10, true]);
+    await p.click("[data-act=clear]");
+    await p.waitForSelector("tr[data-row]");
+    // the keys
+    await p.click(`${row(0)} td[data-c="0"]`);
+    for (const k of ["ArrowDown", "ArrowRight", "Enter"]) await p.keyboard.press(k);
+    await p.waitForSelector("#xdoc .x-fields");
+    await p.keyboard.press("Escape");
+    same(await p.evaluate(() => [document.activeElement.parentNode.dataset.row, document.activeElement.dataset.c]), ["1", "1"]);
+    // from a bar of the fields to its documents
+    await p.click("[role=tab]:text('Fields')");
+    await p.click(".x-ft tr[data-arg=total]");
+    await p.click(".x-hist g >> nth=0");
+    await p.waitForSelector(".x-chip:has-text('total')");
+    // an address for each collection and tab; what was changed waits there
+    await p.click(`${row(0)} [data-act=doc]`, { force: true });
+    await p.fill(value(["total"]), "999");
+    await p.goBack();
+    await p.waitForSelector(".x-ft");
+    same(await p.evaluate(() => location.hash), "#collections/shop/orders/fields");
+    await p.run(`{ insert: "other", documents: [{ _id: 1 }] }`, "shop");
+    await p.evaluate(() => location.hash = "#collections/shop/other");
+    await p.waitForSelector("h1:has-text('other')"); await p.waitForSelector(row(0));
+    same(await p.isVisible("#xdoc"), false);
+    await p.evaluate(() => location.hash = "#collections/shop/orders");
+    await p.waitForSelector("#xdoc:visible");
+    same(await p.inputValue(value(["total"])), "999");
+    await p.evaluate(() => location.hash = "#collections/shop/none");
+    await p.waitForSelector("text=There is no collection shop.none");
+    await ended(p);
+  },
+
+  async "names and values can't become part of the page"() {
+    const server = await serve(), p = await open(server), evil = `<img src=x onerror=alert(1)>"'&`;
+    const doc = JSON.stringify({ [evil]: evil, a: { [evil]: [evil] } });
+    await p.waitForSelector(".tiles");
+    for (const c of [`{ insert: ${JSON.stringify(evil)}, documents: [${doc}] }`, `{ createIndexes: ${JSON.stringify(evil)}, indexes: [{ key: { a: 1 }, name: ${JSON.stringify(evil)} }] }`, `{ createUser: ${JSON.stringify(evil)}, pwd: "x", roles: ["read"] }`])
+      await p.run(c, "shop");
+    await p.evaluate(() => own("limit", { ms: 1 }));
+    await p.run(`{ find: ${JSON.stringify(evil)}, filter: { ${JSON.stringify(evil)}: 1, $expr: { $function: { body: "function() { for (const t = Date.now(); Date.now() - t < 20;); return true }", args: [], lang: "js" } } }, comment: ${JSON.stringify(evil)} }`, "shop");
+    for (const s of SCREENS) await p.screen(s);
+    await p.screen("collections");
+    await p.selectOption(".pick select", { index: 0 }).catch(() => {});
+    await p.waitForSelector("tr[data-row]");
+    await p.click("tr[data-row] [data-act=doc]");
+    for (const t of ["Fields", "Indexes", "Details", "Pipeline", "Documents"]) { await p.click(`[role=tab]:text('${t}')`); await wait(200); same([t, await p.locator("main img[src=x], dialog img[src=x]").count()], [t, 0]) }
+    await ended(p);
+  },
+
+  async "agents ask before they change anything"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, status: "open", total: 40, ship: { city: "Oslo", zip: "0150" } }, { _id: 2, status: "open", total: 12, ship: { city: "Bergen", zip: "5003" } }, { _id: 3, status: "paid", total: 7 }] }`, "shop");
+    await p.screen("agents");
+    await p.click("text=New agent");
+    await p.fill("[name=label]", "Order helper");
+    await p.selectOption("[name=place]", "shop.orders");
+    same(await p.isVisible(".acts"), false);
+    await p.selectOption("[name=write]", "own");
+    same(await p.locator("[name=may-drop] option").allTextContents(), ["No", "After approval"]);   // never without asking
+    await p.selectOption("[name=may-insert]", "allow");
+    await p.selectOption("[name=may-update]", "ask");
+    await p.selectOption("[name=may-delete]", "ask");
+    await p.shot("agents-may");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    const key = (await p.textContent("dialog .copy code")).trim();
+    await p.click("dialog .end >> text=Done");
+    const call = async (name, args) => { const r = await (await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, "User-Agent": "helper/1" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { database: "shop", collection: "orders", ...args } } }) })).json(); return r.result ? r.result.content[0].text : r.error.message };
+    await call("insert_documents", { documents: [{ _id: 4, status: "open", note: "<img src=x> \u202etxt" }] });
+    const text = await call("update_documents", { filter: { status: "open", total: { $gt: 10 } }, update: { $set: { status: "shipped", "ship.city": "Voss" } } });
+    same([text.includes("Nothing has been changed yet"), (await call("find", { filter: { status: "shipped" } })).startsWith("0 documents")], [true, true]);
+    // the pages look again by themselves
+    await p.waitForSelector("#waits >> text=Order helper", { timeout: 15000 });
+    same(await p.textContent("#nwaits"), "1");
+    await p.screen("overview");
+    await p.waitForSelector("#health >> text=waits for your approval");
+    await p.shot("agents-alert");
+    await p.click("#health a:has-text('Agents')");
+    await p.click("#waits [data-act=write]");
+    await p.waitForSelector("#side >> text=as they are now");
+    const seen = await p.innerText("#side");
+    same([/"\$gt": 10/.test(seen), seen.includes('"ship.city": "Voss"'), seen.includes('"city": "Oslo"')], [true, true, true]);
+    await p.shot("agents-review");
+    await p.click("#side >> text=Approve");
+    await p.toast("2 documents changed");
+    same(await p.locator("#waits section").count(), 0);
+    await p.click("#writes tr:has-text('Change documents')");
+    await p.waitForSelector("#side .diff");
+    same(await p.locator("#side .diff").count(), 2);
+    same((await p.innerText("#side .diff >> nth=0")).replace(/\s+/g, " ").trim(), '_id 1 status − "open" + "shipped" ship.city − "Oslo" + "Voss"');
+    await p.shot("agents-diff");
+    const [file] = await Promise.all([p.waitForEvent("download"), p.click("#side >> text=Download")]);
+    const kept = JSON.parse(readFileSync(await file.path(), "utf8"));
+    same([kept.change.by, kept.documents.length, kept.documents[0].before.status], ["admin", 2, "open"]);
+    // letters that turn the text around are shown as what they are
+    await p.click("#writes tr:has-text('Add documents')");
+    await p.waitForSelector("#side:has(h2:text('Add documents')) .diff");
+    same((await p.innerText("#side .diff")).includes("\\u{202e}txt"), true);
+    // no, and why
+    await p.click("#side [data-act=close]");
+    await call("delete_documents", { filter: { _id: 3 } });
+    await p.waitForSelector("#waits >> text=delete documents", { timeout: 15000 });
+    await p.click("#waits [data-act=write]");
+    await p.waitForSelector("#side button.danger:text('Approve: delete')");
+    await p.click("#side >> text=Refuse");
+    await p.fill("[name=why]", "Keep paid orders.");
+    await p.click("dialog button.main");
+    await p.toast("Nothing was changed");
+    await p.waitForSelector("#writes >> text=Refused");
+    await p.shot("agents-changes");
+    await p.click(".a-card [data-act=agent]");
+    await p.waitForSelector("#side:has-text('What it changed')");
+    same((await p.innerText("#side")).includes("Read, add · asks to change, delete"), true);
+    await p.shot("agents-side-writes");
+    await p.click("#side [data-act^=edit]");
+    same(await p.inputValue("[name=may-insert]"), "allow");
+    await p.selectOption("[name=write]", "off");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await call("insert_documents", { documents: [{}] })), "Unknown tool: insert_documents");
+  },
+  async "programs get a key and use it over HTTP"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--http", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, total: 5 }] }`, "shop");
+    const call = async (key, command) => (await fetch(`http://127.0.0.1:${free}/v1/command`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ ...command, $db: "shop" }) })).status;
+    const add = { insert: "orders", documents: [{}] };
+    await p.screen("api-keys");
+    await p.shot("api-keys-none");
+    await p.click("text=New key");
+    await p.fill("[name=label]", "Worker <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('Choose a database')");
+    await p.selectOption("[name=place]", "shop.orders");
+    await p.click("text=Add another");
+    same(await p.locator("dialog .place").count(), 2);
+    await p.click("dialog .place:nth-of-type(2) button");
+    await p.click("dialog .a-more summary");
+    await p.shot("api-keys-new");
+    await p.fill("[name=once]", "0");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('from 1 to 128')");
+    await p.fill("[name=once]", "4");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    await p.shot("api-keys-key");
+    const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
+    same([/^kalki_api_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`KALKIDB_KEY=${key}`) && words.includes(`curl http://localhost:${free}/v1/command`)], [true, true]);
+    await p.click("dialog .end >> text=Done");
+    same([await call(key, { find: "orders" }), await call(key, add), await call(key, { find: "pay" })], [200, 403, 403]);
+    await p.waitForFunction(() => document.querySelector("tr[data-act=apikey] td:nth-child(3)")?.textContent === "3", null, { timeout: 15000 });   // the page looks again by itself
+    await p.shot("api-keys-list");
+    await p.click("tr[data-act=apikey]");
+    await p.waitForSelector("#side:has-text('shop.orders')");
+    await p.shot("api-keys-side");
+    await p.click("#side [data-act^=edit]");
+    same([await p.inputValue("[name=place]"), await p.inputValue("[name=level]"), await p.inputValue("[name=once]")], ["shop.orders", "read", "4"]);
+    await p.selectOption("[name=level]", "write");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same(await call(key, add), 200);
+    await p.click("tr[data-act=apikey]");
+    await p.click("#side >> text=Pause");
+    await p.toast("Paused");
+    same(await call(key, add), 403);
+    await p.click("tr[data-act=apikey]");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Worker <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Key deleted");
+    same(await call(key, add), 401);
+    // its user is none that a person could sign in as
+    await p.screen("users");
+    same(await p.locator("tbody tr").count(), 1);
+    await ended(p);
+  },
+  async "Connect has every way in, makes a key, and sees its first request"() {
+    const http = await freePort(), mcp = await freePort(), s3 = await freePort();
+    const server = await serve("--auth", "--http", `127.0.0.1:${http}`, "--mcp", `127.0.0.1:${mcp}`, "--s3", `127.0.0.1:${s3}`), p = await begin(server);
+    await p.run(`{ insert: "orders", documents: [{ _id: 1 }] }`, "shop");
+    await p.click(".top [data-act=connect]");
+    for (const way of ["agents", "files", "shell", "db", "http"]) {
+      await p.click(`dialog [data-act=connway][data-arg=${way}]`);
+      await p.waitForSelector(`dialog [data-arg=${way}][aria-current=true]`);
+      await p.waitForSelector("dialog .connsteps .code");
+      await p.waitForSelector(".connwatch:has-text('Waiting')");
+    }
+    await p.click("dialog [data-act=connkey]");
+    await p.fill("dialog [name=label]", "Worker");
+    await p.selectOption("dialog [name=place]", "shop.");
+    await p.click("dialog button.main");
+    const key = (await p.textContent("dialog .copy code")).trim();
+    await p.click("dialog button:text('Done')");   // back to the steps, which need the key
+    await p.waitForSelector("dialog.connect .connwatch:has-text('Waiting')");
+    const r = await fetch(`http://127.0.0.1:${http}/v1/command`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: '{"find":"orders","$db":"shop"}' });
+    same(r.status, 200);
+    await p.waitForSelector(".connwatch:has-text('Worker')");
+    same(p.wrong, []);
+  },
+  async "agents get a key and what they were given"() {
+    const free = await new Promise(r => { const s = createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => r(port)) }) });
+    const server = await serve("--auth", "--mcp", `127.0.0.1:${free}`), p = await open(server);
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", "a long password");
+    await p.click("form button.main");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, total: 5, mail: "secret" }] }`, "shop");
+    await p.run(`{ insert: "pay", documents: [{ _id: 1 }] }`, "shop");
+    const call = async (key, name, args = {}) => {
+      const r = await fetch(`http://127.0.0.1:${free}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      return r.ok ? (await r.json()).result : r.status;
+    };
+    const orders = { database: "shop", collection: "orders" };
+    await p.screen("agents");
+    await p.shot("agents-none");
+    await p.click("text=New agent");
+    await p.fill("[name=label]", "Claude <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:not([hidden])");   // nothing was chosen
+    await p.selectOption("[name=place]", "shop.orders");
+    await p.fill("[name=hide]", "mail");
+    await p.click("text=Add another");
+    same(await p.locator("dialog .place").count(), 2);
+    await p.click("dialog .place:nth-of-type(2) button");
+    await p.click("dialog .a-more summary");
+    await p.shot("agents-new");
+    await p.fill("[name=docs]", "0");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('from 1 to 1000')");
+    await p.fill("[name=docs]", "50");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    await p.shot("agents-key");
+    const key = (await p.textContent("dialog .copy code")).trim(), words = await p.innerText("dialog");
+    same([/^kalki_[0-9a-f]{12}_[0-9a-f]{64}$/.test(key), words.includes(`claude mcp add --transport http kalkidb http://localhost:${free}/mcp --header "Authorization: Bearer ${key}"`)], [true, true]);
+    await p.click("dialog .end >> text=Done");
+    const got = (await call(key, "find", orders)).content[0].text;
+    same([got.includes('{"_id":1,"total":5}'), got.includes("secret")], [true, false]);
+    same((await call(key, "find", { database: "shop", collection: "pay" })).isError, true);
+    await p.click("[data-act=agenttab][data-arg=calls]");
+    await p.waitForSelector("#done >> text=Refused", { timeout: 15000 });   // the page looks again by itself
+    await p.shot("agents-list");
+    await p.click(".a-card [data-act=agent]");
+    await p.waitForSelector("#side:has-text('mail hidden')");
+    await p.shot("agents-side");
+    // what it may do changes with its next call
+    await p.click("#side [data-act^=edit]");
+    await p.check("[name=perf]");
+    same([await p.inputValue("[name=place]"), await p.inputValue("[name=hide]"), await p.inputValue("[name=docs]")], ["shop.orders", "mail", "50"]);
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same((await call(key, "slow_queries")).isError, false);
+    await p.click("text=Pause all agents");
+    await p.click("dialog button.main");
+    await p.toast("All agents are paused");
+    same(await call(key, "find", orders), 403);
+    await p.click(".a-card [data-act=agent]");
+    await p.click("#side >> text=Resume");
+    await p.toast("can call again");
+    same((await call(key, "find", orders)).isError, false);
+    await p.click(".a-card [data-act=agent]");
+    await p.click("#side >> text=Replace key");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the key now')");
+    const next = (await p.textContent("dialog .copy code")).trim();
+    same([await call(key, "find", orders), (await call(next, "find", orders)).isError], [401, false]);
+    await p.click("dialog .end >> text=Done");
+    await p.screen("users");   // they are no users that sign in here
+    same(await p.locator("main tbody tr").count(), 1);
+    await p.screen("agents");
+    await p.click(".a-card [data-act=agent]");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Claude <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Agent deleted");
+    same(await call(next, "find", orders), 401);
+    await ended(p);
+  },
+
+  async "files are uploaded, looked at and deleted"() {
+    const server = await serve("--auth"), p = await begin(server, "files"), files = await samples();
+    await p.waitForSelector("text=There are no buckets yet");
+    await p.shot("files-none");
+    await p.click("[data-act=newbucket]");
+    await p.fill("dialog [name=bucket]", "No Good");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('3 to 63 lowercase letters')");
+    await p.fill("dialog [name=bucket]", "photos");
+    await p.click("dialog button.main");
+    await p.toast("Bucket created");
+    await p.waitForSelector("text=Nothing here yet");
+    await choose(p, Object.keys(files.all).map(files.path));
+    await stored(p, 6);
+    await p.waitForSelector("tr:has-text('page.html')");
+    same(await names(p), Object.keys(files.all).sort());
+    await p.shot("files-list");
+    // what comes back is what went in, and every page is only ever a file to keep
+    for (const [name, want] of Object.entries(files.all)) {
+      await p.click(`tr[data-act=file]:has-text('${name}')`);
+      await p.waitForSelector(`#side h2:text('${name}')`);
+      const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
+      same([d.suggestedFilename(), readFileSync(await d.path()).equals(Buffer.from(want))], [name, true]);
+      same([name, await p.locator("#side img.preview").count(), await p.locator("#side a:text('Open')").count()], [name, +(name === "heron.png"), +(name === "invoice.pdf")]);
+      if (name === "heron.png") { await p.waitForFunction(() => document.querySelector("#side .preview").naturalWidth === 640); await p.shot("files-preview") }
+      await p.click("[data-act=close]");
+    }
+    const asked = await p.evaluate(async () => { const o = {}; for (const k of ["page.html", "drawing.svg", "heron.png", "invoice.pdf"]) for (const v of ["", "&view=1"]) { const r = await fetch(fileUrl(k, v)); o[k + v] = [r.status, r.headers.get("content-type"), r.headers.get("content-disposition")?.split(";")[0], /sandbox/.test(r.headers.get("content-security-policy")), r.headers.get("x-content-type-options")] } return o });
+    const keep = [200, "application/octet-stream", "attachment", true, "nosniff"], no = [403, "text/plain; charset=utf-8", null, false, "nosniff"];
+    same(asked, { "page.html": keep, "page.html&view=1": no, "drawing.svg": keep, "drawing.svg&view=1": no, "heron.png": keep, "heron.png&view=1": [200, "image/png", "inline", true, "nosniff"], "invoice.pdf": keep, "invoice.pdf&view=1": [200, "application/pdf", "inline", false, "nosniff"] });
+    p.wrong = p.wrong.filter(w => !/403/.test(w));
+    // folders, by dropping
+    await p.click("[data-act=newfolder]");
+    await p.fill("dialog [name=folder]", "2026/may");
+    await p.click("dialog button.main");
+    await p.waitForSelector(".f-path b:text('may')");
+    await p.evaluate(() => { const d = new DataTransfer(); d.items.add(new File(["one"], "one.txt", { type: "text/plain" })); d.items.add(new File(["two"], "two.txt")); for (const t of ["dragover", "drop"]) document.querySelector("main").dispatchEvent(new DragEvent(t, { dataTransfer: d, bubbles: true, cancelable: true })) });
+    await stored(p, 2);
+    await p.waitForSelector("tr:has-text('two.txt')");
+    same([await names(p), await p.locator("main.drop").count()], [["one.txt", "two.txt"], 0]);
+    await p.click(".f-path a:text('photos')");
+    await p.waitForSelector("tr[data-act=folder]:has-text('2026/')");
+    await p.fill("[name=text]", "HERO"); // (it looks by itself, a moment after the last letter)
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody tr").length === 1);
+    same(await names(p), ["heron.png"]);
+    await p.click("[data-act=allfiles]");
+    // nothing is replaced without a question
+    await p.waitForSelector("tr:has-text('empty.txt')");
+    await choose(p, [files.path("empty.txt")]);
+    await p.waitForSelector("dialog:has-text('Replace this file?')");
+    await p.click("dialog button:text('Cancel')");
+    await choose(p, [files.path("empty.txt")]);
+    await p.click("dialog button:text('Replace')");
+    await stored(p, 1);
+    // deleting: one, some with a folder, and the bucket only when it is empty
+    await p.click("tr[data-act=file]:has-text('page.html')");
+    await more(p, "Delete");
+    await p.click("dialog button.danger");
+    await p.toast("File deleted");
+    await p.click("[role=tab]:text('Settings')");
+    // a bucket that has files can't be deleted, and the list of buckets says so too
+    await p.waitForSelector(".bs-danger:has-text('It still holds 8 files')");
+    same(await p.locator(".bs-danger [data-act=dropbucket]").isDisabled(), true);
+    same(await p.evaluate(() => askFiles("drop", { bucket: "photos" }).then(() => "", e => e.message)).then(t => /There are files in this bucket/.test(t)), true);
+    await p.screen("buckets");
+    await p.click("tr:has-text('photos') [data-menu]");
+    await p.click("#pop >> text=Delete");
+    await p.waitForSelector("dialog:has-text(\"photos isn't empty\")");
+    await p.click("dialog button.main");
+    await p.waitForSelector("[data-act=pickfile]");
+    for (const b of await p.locator("[data-act=pickfile]").all()) await b.check();
+    await p.waitForSelector("text=6 selected"); // (the folder that was made has a file for itself, which only the server counts)
+    await p.shot("files-selected");
+    await p.click("[data-act=delfiles]");
+    await p.fill("dialog input", "photos");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("#work >> text=8 files deleted");
+    await p.click("[role=tab]:text('Settings')");
+    await p.click("[data-act=dropbucket]");
+    await p.fill("dialog input", "photos");
+    await p.click("dialog button.danger");
+    await p.toast("Bucket deleted");
+    await p.waitForSelector("text=There are no buckets yet");
+    await ended(p);
+  },
+  async "uploads show how far they are, and can be stopped or fail"() {
+    const server = await serve(), p = await open(server), files = await samples();
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.screen("files");
+    const line = await p.context().newCDPSession(p);
+    await line.send("Network.enable");
+    await line.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: 1_500_000 });
+    await choose(p, [files.path("large.bin")]);
+    const far = n => p.waitForFunction(n => parseInt(document.querySelector(".up .how")?.textContent) > n, n);
+    await far(10);
+    await p.shot("files-upload");
+    // it goes on while another page is open
+    await p.screen("users");
+    await p.screen("files");
+    await far(30);
+    await p.click("[data-act=stopup]");
+    await p.waitForSelector(".up:has-text('Stopped')");
+    same([await names(p), await p.evaluate(async () => (await askFiles("there", { bucket: "photos", keys: ["large.bin"] })).keys)], [[], []]);
+    await p.route("**/file?*", r => r.abort());
+    await choose(p, [files.path("large.bin")]);
+    await p.waitForSelector(".up .bad:has-text('The connection ended')");
+    same(p.wrong.filter(w => !/ERR_/.test(w)), []);
+  },
+  async "files page by page, with names of every kind"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const evil = `<img src=x onerror=alert(1)>"'&%2F+ü \u202etxt`;
+    await p.evaluate(async evil => {
+      await askFiles("make", { bucket: "many" });
+      F.bucket = "many";
+      const all = [...Array.from({ length: 430 }, (_, i) => `n/${String(i).padStart(3, "0")}`), `${evil}/${evil}`];
+      for (let i = 0; i < all.length; i += 6) await Promise.all(all.slice(i, i + 6).map(async k => { const r = await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: k }); if (!r.ok) throw Error(await r.text()) }));
+    }, evil);
+    await p.screen("files");
+    same(await names(p), [`${evil.replace("\u202e", "\\u{202e}")}/`, "n/"]);
+    await p.click("tr[data-act=folder] >> nth=0");
+    await p.click("tr[data-act=file]");
+    await p.waitForSelector("#side dl");
+    const [d] = await Promise.all([p.waitForEvent("download"), p.click("#side a:text('Download')")]);
+    same([readFileSync(await d.path(), "utf8"), await p.locator("main img[src=x], #side img[src=x]").count()], [`${evil}/${evil}`, 0]);
+    await p.click("[data-act=close]");
+    await p.click(".f-path a");
+    await p.click("tr[data-act=folder]:has-text('n/')");
+    const seen = [], page = n => p.waitForSelector(`text=on page ${n}`);
+    for (const n of [1, 2, 3]) { await page(n); seen.push(...await names(p)); if (n < 3) await p.dblclick("button:text('Next')") }
+    same([seen.length, new Set(seen).size, seen.at(-1), await p.isEnabled("button:text('Next')")], [430, 430, "429", false]);
+    await p.click("button:text('Previous')");
+    await page(2);
+    await ended(p);
+  },
+  async "files are found by name, kind, size and time, and sorted"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "box" }); F.bucket = "box";
+      const all = [["a/Invoice (1).pdf", 10], ["a/b/invoice.txt", 3000], ["c/photo.JPG", 2_500_000], ["film.webm", 500, "video/webm"], ["odd.jpg", 7, "text/plain"], ["zz\\.*", 1], ...Array.from({ length: 230 }, (_, i) => [`n/${String(i).padStart(3, "0")}.dat`, 1000 + i % 5])];
+      for (let i = 0; i < all.length; i += 6) await Promise.all(all.slice(i, i + 6).map(([k, n, t = ""]) => fetch(fileUrl(k, "&type=" + t), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: new Uint8Array(n) })));
+    });
+    await p.screen("files");
+    const find = async (fields, want) => {
+      for (const [k, v] of Object.entries({ text: "", kind: "", least: "", most: "", since: "", until: "", ...fields })) await p.evaluate(([k, v]) => { if (k === "kind") $(`.fbfind [name=kind][value="${v}"]`).checked = true; else $(".fbfind").elements[k].value = v }, [k, v]);
+      await p.press(".fbfind [name=text]", "Enter");
+      const is = JSON.stringify(want);
+      await p.waitForFunction(is => JSON.stringify([...document.querySelectorAll("#fblist tbody td.cut")].map(e => e.textContent)) === is, is).catch(async () => same(await names(p), want));
+    };
+    await find({ text: "INVOICE" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
+    await find({ text: "(1)" }, ["a/Invoice (1).pdf"]);
+    await find({ text: "\\.*" }, ["zz\\.*"]);
+    await find({ kind: "image" }, ["c/photo.JPG"]);
+    await find({ kind: "film" }, ["film.webm"]);
+    await find({ kind: "text" }, ["a/b/invoice.txt", "odd.jpg"]);
+    await find({ least: "0.002" }, ["a/b/invoice.txt", "c/photo.JPG"]);
+    await find({ least: "0,002", most: "0.1" }, ["a/b/invoice.txt"]);
+    await p.shot("files-found");
+    const day = n => { const d = new Date(Date.now() + n * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` };
+    await find({ kind: "pdf", since: day(-1), until: day(0) }, ["a/Invoice (1).pdf"]);
+    await find({ kind: "pdf", since: day(1) }, []);
+    await p.click("summary:has-text('Size')");
+    await p.fill(".find [name=least]", "many");
+    await p.click(".chip[open] button:text-is('Apply')");
+    await p.waitForSelector(".find .err:text('A size is a number')");
+    await p.click("[data-act=allfiles]");
+    // all of the bucket by size, over two pages, each file once: many have the same size
+    // a folder keeps its folders in any order, and the address says which one it is
+    await p.click("th button:text('Size')");
+    await p.waitForFunction(() => document.querySelector("#fblist [data-act=file] td.cut")?.textContent === "film.webm");
+    same(await names(p), ["a/", "c/", "n/", "film.webm", "odd.jpg", "zz\\.*"]);
+    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
+    await p.waitForSelector("tr:has-text('invoice.txt')");
+    same(await p.locator(".f-path b").textContent(), "b");
+    await p.goBack();
+    await p.waitForSelector("tr:has-text('film.webm')");
+    // a bucket that is not there: no other one is opened in its place
+    await p.goto(server.base + "/#files/gone/a/"); await p.reload();
+    await p.waitForSelector("text=There is no such bucket");
+    same([new URL(p.url()).hash, await p.locator("[data-act=upload]").count()], ["#files/gone/a/", 0]);
+    await p.goto(server.base + "/#files/box/n/");
+    await p.waitForSelector("tr:has-text('000.dat')");
+    // the keyboard stays in the list while a file is open, or on the arrow that leads to the next, and comes back to its row
+    const held = () => p.evaluate(() => document.activeElement.dataset.key || document.activeElement.getAttribute("aria-label"));
+    await p.focus("tr[data-key='n/000.dat']"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#side h2:text('000.dat')");
+    same(await held(), "n/000.dat");
+    await p.click("#side [aria-label='The next file']");
+    await p.waitForSelector("#side h2:text('001.dat')");
+    await p.waitForFunction(() => document.activeElement.getAttribute("aria-label") === "The next file");
+    await p.keyboard.press("Escape");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    // so it does after a menu whose dialog is cancelled
+    await p.click("tr[data-key='n/001.dat'] [data-act=filemenu]");
+    await p.click("#pop button:has-text('Rename')");
+    await p.click("dialog .end [data-act=cancel]");
+    await p.waitForFunction(() => document.activeElement.dataset.key === "n/001.dat");
+    await p.goto(server.base + "/#files/box/");
+    await p.waitForSelector("tr:has-text('film.webm')");
+    await p.click("[data-act=deep]");
+    await p.click("th button:text('Size')");
+    await p.waitForSelector("text=on page 1");
+    const first = await names(p);
+    same(first.slice(0, 3), ["c/photo.JPG", "a/b/invoice.txt", "n/004.dat"]);
+    await p.click("button:text-is('Next')");
+    await p.waitForSelector("text=on page 2");
+    const all = [...first, ...await names(p)];
+    same([all.length, new Set(all).size, all.at(-1)], [236, 236, "zz\\.*"]);
+    await p.click("th button:text('Size')");
+    await p.waitForFunction(() => document.querySelector("#fblist tbody td.cut")?.textContent === "zz\\.*");
+    await p.click("th button:text('Stored')");
+    await p.waitForSelector("th button:text('Stored ↓')");
+    await p.click("th button:text('Name')");
+    await p.waitForSelector("th button:text('Name ↑')");
+    await p.click("th button:text('Name')");
+    await p.waitForFunction(() => document.querySelector("#fblist tbody td.cut")?.textContent === "zz\\.*");
+    // in a folder: from there on down
+    await p.click("[data-act=deep]");
+    await p.click("tr[data-act=folder]:has-text('a/')");
+    await p.waitForSelector(".f-path b:text('a')");
+    await p.click("[data-act=deep]");
+    await p.click("th button:text('Size')");
+    await p.waitForSelector("text=All files in this folder and those in it, in this order");
+    same(await names(p), ["b/invoice.txt", "Invoice (1).pdf"]);
+    // in this folder only, or in all of the bucket
+    await p.goto(server.base + "/#files/box/a/b/"); await p.reload();
+    await p.waitForSelector("tr:has-text('invoice.txt')");
+    await find({ text: "invoice" }, ["a/Invoice (1).pdf", "a/b/invoice.txt"]);
+    await p.click(".seg button:text-is('This folder')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 1 && document.querySelector('[data-act=lookhere][data-arg="1"]').ariaPressed === "true");
+    await p.click(".seg button:text-is('Whole bucket')");
+    await p.waitForFunction(() => document.querySelectorAll("#fblist tbody td.cut").length === 2);
+    await ended(p);
+  },
+  async "files are renamed, moved, copied and described"() {
+    const server = await serve(), p = await open(server), evil = "<img src=x onerror=alert(1)>";
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async evil => {
+      for (const bucket of ["one", "two"]) await askFiles("make", { bucket });
+      F.bucket = "one";
+      for (const k of ["a.txt", "d/x.txt", "d/e/y.txt", `d/${evil}`, "b.txt"]) await fetch(fileUrl(k, "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "in " + k });
+    }, evil);
+    const all = bucket => p.evaluate(async bucket => { const o = {}; for (const f of (await askFiles("list", { bucket, flat: true })).files) o[f.key] = await (await fetch(`/file?bucket=${bucket}&key=${encodeURIComponent(f.key)}`)).text(); return o }, bucket);
+    const go = async (fields, over) => { for (const [k, v] of Object.entries(fields)) k === "to" ? await p.selectOption("dialog [name=to]", v) : await p.fill(`dialog [name=${k}]`, v); if (over) await p.check("dialog [name=over]"); await p.click("dialog button.main") };
+    const work = t => p.waitForSelector(`#work:has-text("${t}"):has-text("Close")`);
+    await p.screen("files");
+    // one file: a new name, which is not taken from another file without a question
+    await p.click("tr[data-act=file]:has-text('a.txt')");
+    await more(p, "Rename");
+    await go({ name: "b.txt" });
+    await p.waitForSelector("dialog .err:text('There is a file with this name already')");
+    await p.click("dialog [data-act=cancel]");
+    await more(p, "Copy");
+    await go({ called: "b.txt" });
+    await work("This one stayed");
+    same((await all(await p.evaluate(() => F.bucket)))["b.txt"], "in b.txt");
+    await p.click("tr[data-act=file]:has-text('a.txt')");
+    await more(p, "Rename");
+    await go({ name: "a.txt" });
+    await p.waitForSelector("dialog .err:text('its name already')");
+    await go({ name: "c.txt" });
+    await work("1 file moved");
+    await p.click("tr[data-act=file]:has-text('c.txt')");
+    await more(p, "Move");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('where it is already')");
+    await p.fill("dialog [name=name]", "/new");
+    await p.waitForSelector("#becomes:has-text('s3://one/new/c.txt')");
+    await p.click("dialog button.main");
+    await p.waitForSelector("tr:has-text('new/')");
+    await work("1 file moved");
+    // a folder: into itself it can't go
+    await p.check("tr:has-text('d/') input");
+    await p.click("[data-act=movefiles]");
+    await go({ name: "d" });
+    await work("can't go into itself");
+    await p.check("tr:has-text('d/') input");
+    await p.click("[data-act=movefiles]");
+    await p.waitForSelector("#places button:has-text('new/')");
+    await p.shot("files-move");
+    await p.click("dialog [data-act=cancel]");
+    await p.click("[data-act=renamepick]");
+    await go({ name: "moved" });
+    await work("3 files moved");
+    same(await all("one"), { "b.txt": "in b.txt", [`moved/${evil}`]: `in d/${evil}`, "moved/e/y.txt": "in d/e/y.txt", "moved/x.txt": "in d/x.txt", "new/c.txt": "in a.txt" });
+    // several to another bucket, twice: the second time all are there
+    for (const [over, words] of [[false, "4 files copied"], [false, "4 stayed"], [true, "4 files copied"]]) {
+      for (const n of ["b.txt", "moved/"]) await p.check(`tr:has-text('${n}') input`);
+      await p.click("[data-act=copyfiles]");
+      await go({ to: "two", name: "sub/" }, over);
+      await work(words);
+      if (words === "4 stayed") await p.shot("files-stayed");
+    }
+    same(Object.keys(await all("two")), ["sub/b.txt", `sub/moved/${evil}`, "sub/moved/e/y.txt", "sub/moved/x.txt"]);
+    same(Object.keys(await all("one")).length, 5);
+    // what is said of a file
+    await p.click("tr[data-act=file]:has-text('b.txt')");
+    await more(p, "Change details");
+    await p.fill("dialog [name=type]", "text/csv");
+    await p.click("dialog [data-act=addpair][data-arg=tag]");
+    await p.fill("dialog [name=tag-name]", "for: whom");
+    await p.fill("dialog [name=tag-value]", "a=b");
+    await p.click("dialog [data-act=addpair][data-arg=meta]");
+    await p.fill("dialog [name=meta-name]", "By");
+    await p.fill("dialog [name=meta-value]", evil);
+    await p.click("dialog summary");
+    await p.fill("dialog [name=cache-control]", "no-store");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('small letters')");
+    await p.fill("dialog [name=meta-name]", "by");
+    await p.shot("files-details");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    await p.waitForSelector("#side .pairs tr:has-text('for: whom'):has-text('a=b')");
+    const said = (await p.innerText("#side .pane")).replaceAll("\t", ": ");
+    same([said.includes("text/csv"), said.includes("cache-control: no-store"), said.includes(`by: ${evil}`), await p.locator("main img, #side img").count(), (await all("one"))["b.txt"]], [true, true, true, 0, "in b.txt"]);
+    // one that was replaced meanwhile isn't changed
+    await more(p, "Change details");
+    await p.fill("dialog [name=type]", "text/html");
+    await p.evaluate(() => fetch(fileUrl("b.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "newer" }));
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('changed meanwhile')");
+    await ended(p);
+  },
+  async "texts, sound and films are shown, and nothing that is stored runs"() {
+    const server = await serve(), p = await open(server), { all } = await samples();
+    await p.waitForSelector(".tiles");
+    const rate = 8000, wav = Buffer.alloc(44 + 60 * rate, 128); // a minute of silence
+    wav.write("RIFF", 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate, 28); wav.writeUInt16LE(1, 32); wav.writeUInt16LE(8, 34); wav.write("data", 36); wav.writeUInt32LE(wav.length - 44, 40);
+    const script = "<script>alert(1)</script>", html = `<!DOCTYPE html><html><body onload=alert(1)>${script}<img src=x onerror=alert(1)>`;
+    // [name, type, content]: pages under every name and type that a browser could be made to believe
+    const files = [["readme.md", "", "# Heron\n\nü " + script], ["table.csv", "text/csv", "a,b\n1,2"], ["long.log", "", "line ü\n".repeat(60_000)], ["silence.wav", "", wav], ["LICENSE", "", "Free"], ["bin", "", Buffer.from([1, 0, 2])],
+      ["page.html", "text/html", html], ["page.png", "text/html", html], ["page.txt", "text/plain", html], ["x.xhtml", "application/xhtml+xml", `<html xmlns="http://www.w3.org/1999/xhtml">${script}</html>`], ["d.svg", "image/svg+xml", all["drawing.svg"]], ["image.png", "image/png", html], ["film.mp4", "video/mp4", html], ["song.mp3", "audio/mpeg", html], ["false.pdf", "application/pdf", html], ["s.js", "text/javascript", "alert(1)"], ["m", "multipart/x-mixed-replace; boundary=x", `--x\r\nContent-Type: text/html\r\n\r\n${html}\r\n--x--`], ["r", "text/html\r\nRefresh: 0", html], ["xslt.xml", "text/xml", `<?xml-stylesheet href="/file?bucket=box&key=d.svg&view=text"?><a/>`]];
+    await p.evaluate(async files => {
+      await askFiles("make", { bucket: "box" }); F.bucket = "box";
+      for (const [k, t, b] of files) await fetch(fileUrl(k, "&type=" + encodeURIComponent(t)), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: typeof b === "string" ? b : Uint8Array.from(atob(b.base64), c => c.charCodeAt(0)) });
+      // a film of our own making
+      const c = Object.assign(document.createElement("canvas"), { width: 64, height: 48 }), g = c.getContext("2d"), r = new MediaRecorder(c.captureStream(30), { mimeType: "video/webm" }), parts = [];
+      r.ondataavailable = e => parts.push(e.data);
+      const over = new Promise(ok => r.onstop = ok); r.start();
+      for (let i = 0; i < 20; i++) { g.fillStyle = `rgb(${i * 12},90,90)`; g.fillRect(0, 0, 64, 48); await new Promise(ok => setTimeout(ok, 30)) }
+      r.stop(); await over;
+      await fetch(fileUrl("film.webm"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: new Blob(parts) });
+    }, files.map(([k, t, b]) => [k, t, typeof b === "string" ? b : { base64: b.toString("base64") }]));
+    await p.screen("files");
+    const look = async name => { await p.evaluate(() => closeSide()); await p.locator("tr[data-act=file]").filter({ has: p.locator(`td.cut[title="${name}"]`) }).click(); await p.waitForSelector(`#side h2:text-is('${name}')`) };
+    await look("readme.md");
+    await p.waitForSelector("#look pre");
+    same([await p.textContent("#look pre"), await p.locator("#look pre *").count()], ["# Heron\n\nü " + script, 0]);
+    await p.shot("files-text");
+    await look("long.log");
+    await p.waitForSelector("#look:has-text('The first 256 KB of')");
+    same([/\ufffd/.test(await p.textContent("#look pre")), (await p.textContent("#look pre")).length > 220_000], [false, true]);
+    await look("LICENSE");
+    await p.click("#look >> text=Show as text");
+    await p.waitForSelector("#look pre:text('Free')");
+    p.refused = true;
+    await look("bin");
+    await p.click("#look >> text=Show as text");
+    await p.waitForSelector("#look:has-text('This is no text')");
+    // sound and films, and jumping in them
+    const parts = [];
+    p.on("response", r => { if (/silence/.test(r.url())) parts.push(r.status()) });
+    await look("silence.wav");
+    await p.waitForFunction(() => document.querySelector("#look audio")?.duration === 60);
+    await p.evaluate(() => new Promise(ok => { const a = document.querySelector("#look audio"); a.onseeked = ok; a.currentTime = 55 }));
+    same([parts.every(s => s === 206), await p.evaluate(() => document.querySelector("#look audio").currentTime)], [true, 55]);
+    await look("film.webm");
+    await p.waitForFunction(() => document.querySelector("#look video")?.videoWidth === 64);
+    await p.shot("files-film");
+    const range = h => p.evaluate(async h => { const r = await fetch(fileUrl("table.csv"), { headers: h }); return [r.status, r.headers.get("content-range"), r.ok ? await r.text() : ""] }, h);
+    const tag = await p.evaluate(async () => (await fetch(fileUrl("table.csv"))).headers.get("etag"));
+    same([await range({ Range: "bytes=4-5" }), await range({ Range: "bytes=-1", "If-Range": tag }), await range({ Range: "bytes=4-", "If-Range": '"other"' }), await range({ Range: "bytes=99-" })], [[206, "bytes 4-5/7", "1,"], [206, "bytes 6-6/7", "2"], [200, null, "a,b\n1,2"], [416, "bytes */7", ""]]);
+    // every way to every file, in the panel and in a tab of its own: no script runs, no page of it is made
+    for (const [name] of files) { await look(name); if (await p.locator("#look [data-act=astext]").count()) await p.click("#look [data-act=astext]"); await wait(60) }
+    const heads = await p.evaluate(async names => { const o = []; for (const k of names) for (const v of ["", "&view=1", "&view=text", "&view=text/html"]) { const r = await fetch(fileUrl(k, v)); o.push([k + v, r.status, r.headers.get("content-type"), r.headers.get("x-content-type-options"), r.headers.get("content-security-policy") || "", r.headers.get("refresh")]); } return o }, files.map(f => f[0]));
+    const safe = /^(application\/octet-stream|text\/plain; charset=utf-8|image\/png|video\/mp4|audio\/(mpeg|wav))$/;
+    same(heads.filter(([, status, kind, sniff, policy, more]) => !safe.test(kind) || sniff !== "nosniff" || more !== null || !(status > 299 || /sandbox/.test(policy)) || !/default-src 'none'/.test(policy)), []);
+    const tab = await p.context().newPage(), ran = [];
+    tab.on("dialog", d => { ran.push(tab.url()); d.dismiss() });
+    for (const [k] of files) for (const v of ["&view=1", "&view=text"]) {
+      await tab.goto(`${server.base}/file?bucket=box&key=${encodeURIComponent(k)}${v}`).catch(() => {});
+      await wait(30);
+      if (await tab.evaluate(() => !!document.querySelector("script, svg, [onload], [onerror]")).catch(() => false)) ran.push(k + v);
+    }
+    same(ran, []);
+    await tab.close();
+    same(p.wrong.filter(w => !/40[03]|416|ERR_|net::/.test(w)), []);
+  },
+  async "large files go in parts, and go on where they stopped"() {
+    const server = await serve(), p = await open(server), dir = mkdtempSync(tmpdir() + "/parts-"), path = dir + "/large.bin", content = Buffer.alloc(5_300_000);
+    for (let i = 0; i < content.length; i += 4) content.writeUInt32LE(i * 2654435761 >>> 0, i);
+    writeFileSync(path, content);
+    await p.waitForSelector(".tiles");
+    const small = () => p.evaluate(() => Object.assign(UP, { whole: 1_000_000, part: 1_048_576, pause: 50 }));
+    await p.evaluate(() => askFiles("make", { bucket: "box" }));
+    await small();
+    await p.screen("files");
+    const sent = [], right = () => p.evaluate(async () => { const b = new Uint8Array(await (await fetch(fileUrl("large.bin"))).arrayBuffer()); return [b.length, Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", b))).map(x => x.toString(16).padStart(2, "0")).join("")] });
+    const want = [content.length, (await import("node:crypto")).createHash("sha256").update(content).digest("hex")];
+    // the line breaks twice at the third part: it comes again by itself
+    let breaks = 2;
+    await p.route("**/file?*part=*", r => { const n = +new URL(r.request().url()).searchParams.get("part"); if (n === 3 && breaks-- > 0) return r.abort(); sent.push(n); return r.continue() });
+    await choose(p, [path]);
+    await stored(p, 1);
+    same([[...sent].sort(), await right()], [[1, 2, 3, 4, 5, 6], want]);
+    // the tab is closed in the middle: the same file, chosen again, goes on
+    await p.evaluate(() => askFiles("remove", { bucket: "box", keys: ["large.bin"] }));
+    await p.evaluate(() => { UP.tries = 0; UP.slots = 1 });
+    sent.length = 0; breaks = 1;
+    await choose(p, [path]);
+    await p.waitForSelector(".up .bad:has-text('The connection breaks')");
+    await p.shot("files-broken");
+    same([sent, await p.evaluate(async () => (await askFiles("there", { bucket: "box", keys: ["large.bin"] })).keys)], [[1, 2], []]);
+    await p.reload();
+    await small();
+    await p.waitForSelector("[data-act=upload]");
+    sent.length = 0;
+    await choose(p, [path]);
+    await p.toast("Going on with large.bin");
+    await stored(p, 1);
+    same([[...sent].sort(), await right(), await p.evaluate(() => localStorage.length)], [[3, 4, 5, 6], want, 0]);
+    // stopped: nothing is left of it
+    await p.unroute("**/file?*part=*");
+    await p.route("**/file?*part=*", async r => { await wait(300); await r.continue().catch(() => {}) });
+    await p.click("[data-act=clearups]");
+    await choose(p, [path]);
+    await p.click("dialog button:text('Replace')");
+    await p.waitForFunction(() => F.ups[0]?.parts?.some(p => p.state === "done"));
+    await p.click("[data-act=stopup]");
+    await p.waitForSelector(".up:has-text('Stopped')");
+    await until(p, async () => (await api("look", { count: "uploads", $db: "kalkidb_files" })).n === 0);
+    same([await right(), await p.evaluate(() => localStorage.length)], [want, 0]);
+    same(p.wrong.filter(w => !/ERR_/.test(w)), []);
+  },
+  async "several files come as one zip"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const all = { "a/ü.txt": "one", "a/b/empty": "", "a/b/large.bin": "kalki".repeat(300_000), "a/../../evil.txt": "inside", "z.txt": "alone" };
+    await p.evaluate(async all => { await askFiles("make", { bucket: "box" }); F.bucket = "box"; for (const [k, v] of Object.entries(all)) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: v }) }, all);
+    await p.screen("files");
+    const take = async (picks, name) => {
+      for (const n of picks) await p.check(`tr:has(td.cut[title="${n}"]) input`);
+      const [d] = await Promise.all([p.waitForEvent("download"), p.click("[data-act=zipfiles]")]);
+      same(d.suggestedFilename(), name);
+      const o = execFileSync("python3", ["-c", "import json, sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nassert z.testzip() is None\nprint(json.dumps({n: z.read(n).decode() for n in z.namelist()}))", await d.path()], { maxBuffer: 1 << 26 });
+      await p.click("[data-act=unpick]");
+      return JSON.parse(o);
+    };
+    const { "z.txt": z, ...a } = all, clean = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k.replaceAll("..", "__"), v]).sort());
+    same(Object.entries(await take(["a/"], "a.zip")).sort(), Object.entries(clean(a)));
+    same(Object.entries(await take(["a/", "z.txt"], "box.zip")).sort(), Object.entries(clean(all)));
+    p.refused = true;
+    same(await p.evaluate(async () => (await fetch("/file?zip=0123")).status), 404);
+    p.wrong = p.wrong.filter(w => !/404/.test(w));
+    await ended(p);
+  },
+  async "older versions and deleted files are seen and brought back"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server), html = "<script>alert(1)</script><img src=x onerror=alert(1)>";
+    const key = await p.evaluate(async () => { await askFiles("make", { bucket: "box" }); F.bucket = "box"; const k = await askS3Keys("create", { label: "all", access: [{ bucket: null, level: "manage" }] }); return { id: k.id, secret: k.secret } });
+    const put = (k, body, type = "text/plain") => p.evaluate(async ([k, body, type]) => { const r = await fetch(fileUrl(k, "&type=" + type), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body }); if (!r.ok) throw Error(await r.text()) }, [k, body, type]);
+    const now = k => p.evaluate(async k => { const r = await fetch(fileUrl(k)); return r.ok ? r.text() : r.status }, k);
+    await p.screen("files");
+    same(await p.locator("[data-act=goners]").count(), 0);
+    same((await s3(free, [key.id, key.secret], "PUT", "/box", "versioning=", '<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>')).status, 200);
+    await put("a/note.txt", "the first");
+    await put("a/note.txt", html, "text/html");
+    await put("a/note.txt", "the third one");
+    await put("a/note.txt.old", "another file");
+    for (let i = 0; i < 5; i++) await put(`many/${i}`, "x");
+    await p.evaluate(() => newFolder());
+    await p.click("tr[data-act=folder]:has-text('a/')");
+    const open = async () => { await p.evaluate(() => closeSide()); await p.click(`tr:has(td.cut[title="a/note.txt"])`); await p.waitForSelector("#olds .f-did") }, rows = () => p.locator("#olds .f-did").count(), nth = n => p.locator("#olds .f-did").nth(n);
+    await open();
+    same([await rows(), /The file now.*Shown above/s.test(await nth(0).innerText())], [3, true]);
+    await p.shot("files-versions");
+    // each can be looked at and downloaded, and a page among them is only text
+    await nth(1).locator("text=Look").click();
+    await p.waitForSelector("#side >> text=An older version");
+    if (await p.locator("#look [data-act=astext]").count()) await p.click("#look [data-act=astext]");
+    await p.waitForSelector("#look pre:has-text('alert')");
+    same([await p.textContent("#look pre"), await p.locator("#look pre *").count()], [html, 0]);
+    await p.shot("files-version-old");
+    const [d] = await Promise.all([p.waitForEvent("download"), nth(2).locator("text=Download").click()]);
+    same(readFileSync(await d.path(), "utf8"), "the first");
+    // the first is the file again, and what was there becomes older
+    await nth(2).locator("text=Bring back").click();
+    await p.toast("It is the file now");
+    await p.waitForFunction(() => document.querySelectorAll("#olds .f-did").length === 4);
+    same(await now("a/note.txt"), "the first");
+    await nth(1).locator("text=Delete").click();
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog", { state: "hidden" });
+    await open();
+    same([await rows(), await now("a/note.txt")], [3, "the first"]);
+    // deleted: gone from the list, there among the deleted, and back with one press
+    await more(p, "Delete");
+    await p.waitForSelector("dialog:has-text('it can be brought back')");
+    await p.click("dialog button.danger");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=file]").length === 1);
+    p.refused = true;
+    same(await now("a/note.txt"), 404);
+    await p.click("[data-act=goners]");
+    await p.waitForSelector("tr[data-act=gonefile]");
+    same(await names(p), ["note.txt"]);
+    await p.click("tr[data-act=gonefile]");
+    await p.waitForSelector("#side:has-text('This file was deleted') #olds .f-did:nth-of-type(4)");
+    await p.shot("files-deleted");
+    await p.click("#side >> [data-act=undelete]");
+    await p.toast("The file is there again");
+    same(await now("a/note.txt"), "the first");
+    await p.click("[data-act=goners]");
+    // a whole folder: deleted, and all of it back
+    await p.evaluate(() => { openFolder(""); return newFolder() });
+    await p.check('tr:has(td.cut[title="many/"]) input');
+    await p.click("[data-act=delfiles]");
+    await p.waitForSelector("dialog:has-text('can be brought back')");
+    await p.fill("dialog [name=name]", "box");
+    await p.click("dialog button.danger");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=folder]").length === 1);
+    await p.click("[data-act=goners]");
+    await p.waitForFunction(() => document.querySelectorAll("tr[data-act=gonefile]").length === 5);
+    for (const i of [0, 1, 2, 3, 4]) await p.check(`tr:has(td.cut[title="many/${i}"]) input`);
+    await p.click("[data-act=undeletes]");
+    await p.waitForSelector("text=No deleted files");
+    same([await now("many/0"), await now("many/4")], ["x", "x"]);
+    // someone who may only see files looks at versions, and changes none
+    await p.run(`{ createUser: "looks", pwd: "a long password", roles: [{ role: "read", db: "kalkidb_files" }] }`);
+    const q = await openAs(server, "looks", "a long password");
+    const ids = await q.evaluate(async () => (await askFiles("versions", { bucket: "box", key: "a/note.txt" })).files.map(f => f.version));
+    same(await q.evaluate(async v => { const no = (...d) => askFiles(...d).then(() => "yes", e => /may not change/.test(e.message) ? "no" : e.message); return [await no("bringBack", { bucket: "box", key: "a/note.txt", version: v }), await no("endVersion", { bucket: "box", key: "a/note.txt", version: v }), await no("undelete", { bucket: "box", keys: ["a/note.txt"] }), (await fetch(`/file?bucket=box&key=a/note.txt&version=${v}`)).status, (await fetch(`/file?bucket=box&key=a/note.txt&version=00`)).status > 399] }, ids[1]), ["no", "no", "no", 200, true]);
+    await q.context().close();
+    p.wrong = p.wrong.filter(w => !/404/.test(w));
+    await ended(p);
+  },
+  async "rights for files are given on the page Users"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), boss = await begin(server, "users"), pwd = "a long password";
+    await boss.click("[data-act=adduser]");
+    await boss.fill("dialog [name=user]", "clerk");
+    await boss.fill("dialog [name=pwd]", pwd);
+    await boss.check('dialog [name=files][value="read"]', { force: true });
+    await boss.click("dialog button.main");
+    await boss.toast("User clerk added");
+    await boss.waitForSelector("tr:has-text('clerk'):has-text('View')");
+    await boss.evaluate(async () => { await askFiles("make", { bucket: "box" }); F.bucket = "box"; await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" }) });
+    const p = await open(server), rights = async t => { await boss.click("tr:has-text('clerk')"); await boss.click("#side >> text=Edit access"); await boss.check(`dialog [name=files][value="${t}"]`, { force: true }); await boss.click("dialog button.main"); await boss.toast("Saved"); await p.screen("overview").catch(() => {}); await p.screen("files") };
+    p.refused = true;
+    await p.evaluate(pwd => api("signin", { user: "clerk", db: "admin", pwd }), pwd);
+    await p.reload();
+    await p.waitForSelector(".who");
+    await p.screen("files");
+    await p.waitForSelector("text=Your user may see files, but not change them");
+    await p.shot("files-reader");
+    same([await names(p), await p.locator("[data-act=upload]").count()], [["a.txt"], 0]);
+    await rights("readWrite");
+    await p.waitForSelector("[data-act=upload]");
+    same(await p.evaluate(async () => { const r = await askFiles("remove", { bucket: "box", keys: ["a.txt"] }), direct = await api("command", { delete: "objects", deletes: [{ q: {}, limit: 0 }], $db: "kalkidb_files" }); return [r.n, direct.code] }), [1, 13]);
+    await rights("");
+    await p.waitForSelector(".say.bad:has-text('Your user may not see files')");
+    // a link that takes a file, for whoever has it: this name and no other
+    await boss.screen("files");
+    await boss.run('{ manageS3Keys: "create", label: "reads", access: [{ bucket: "box", level: "read" }] }');
+    await boss.click("[data-act=upmenu]");
+    await boss.click("#pop button:has-text('Link for uploading')");
+    await boss.waitForSelector("dialog:has-text('A link needs a key')");
+    await boss.click("dialog button:text('Cancel')");
+    await boss.run('{ manageS3Keys: "create", label: "writes", access: [{ bucket: "box", level: "write" }] }');
+    await boss.click("[data-act=upmenu]");
+    await boss.click("#pop button:has-text('Link for uploading')");
+    await boss.fill("dialog [name=key]", "in/ü 1.txt");
+    await boss.click("dialog button.main");
+    await boss.waitForSelector("dialog h2:text('The link')");
+    await boss.shot("files-uplink");
+    const link = (await boss.locator("dialog .copy code").first().textContent()).trim(), send = async (l, body) => (await fetch(l, { method: "PUT", body })).status;
+    same([await send(link, "sent"), await send(link.replace("1.txt", "2.txt"), "no"), (await fetch(link)).status], [200, 403, 403]);
+    same(await boss.evaluate(async () => (await fetch(fileUrl("in/ü 1.txt"))).text()), "sent");
+    // a file that anyone may read shows its plain address
+    await p.context().close();
+    await ended(boss);
+  },
+  async "files need their rights, and a page of ours"() {
+    const server = await serve("--auth"), boss = await begin(server, "files"), say = "a long password";
+    await boss.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" }) });
+    for (const [user, role, db] of [["looks", "read", "kalkidb_files"], ["other", "readWrite", "shop"], ["writes", "readWriteAnyDatabase", "admin"], ["own", "readWrite", "kalkidb_files"]]) await boss.run(`{ createUser: "${user}", pwd: "${say}", roles: [{ role: "${role}", db: "${db}" }] }`);
+    const url = `${server.base}/file?bucket=photos&key=a.txt`, may = {};
+    for (const user of ["looks", "other", "writes", "own"]) {
+      const p = await open(server);
+      p.refused = true;
+      await p.evaluate(([user, pwd]) => api("signin", { user, db: "admin", pwd }), [user, say]);
+      await p.reload();
+      await p.waitForSelector(".who");
+      await p.screen("files");
+      may[user] = [await p.locator("tr[data-act=file]").count(), await p.locator("[data-act=upload]").count(), ...await p.evaluate(async () => { const at = "/file?bucket=photos&key=", ask = d => askFiles(...d).then(() => "yes", () => "no");
+        return [(await fetch(at + "a.txt")).status, (await fetch(at + "b.txt", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "b" })).status, await ask(["remove", { bucket: "photos", keys: ["b.txt"] }]), await ask(["make", { bucket: "z-of-" + ME.user }])] })];
+      await p.context().close();
+    }
+    same(may, { looks: [1, 0, 200, 403, "no", "no"], other: [0, 0, 403, 403, "no", "no"], writes: [1, 1, 200, 200, "yes", "yes"], own: [1, 1, 200, 200, "yes", "yes"] });
+    // without a sign-in, from another website, or as a form would send it
+    const cookie = (await boss.context().cookies()).map(c => `${c.name}=${c.value}`).join("; "), post = { method: "POST", body: "x" }, bin = { "Content-Type": "application/octet-stream" };
+    const status = async (headers, more = {}) => (await fetch(url, { headers, ...more })).status;
+    same([await status({}), await status({ cookie }), await status({ cookie, "Sec-Fetch-Site": "cross-site" }), await status({ cookie, "Sec-Fetch-Site": "same-site" }), await status({ cookie, Origin: "http://evil.example", ...bin }, post), await status({ cookie, "Content-Type": "text/plain" }, post), await status({ ...bin }, post), await status({ cookie, ...bin }, post)], [401, 200, 403, 403, 403, 403, 401, 200]);
+    same(boss.wrong, []);
+  },
+  async "keys for programs that store files, and links"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "files");
+    await p.evaluate(async () => { await askFiles("make", { bucket: "photos" }); F.bucket = "photos"; await fetch(fileUrl("a b/ü+%.txt", "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }) });
+    await bucketsTab(p, "Keys");
+    await p.waitForSelector("text=No program has a key yet");
+    await p.click("[data-act=news3key]");
+    await p.fill("dialog [name=label]", "Shop <img src=x>");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:text('Choose a bucket')");
+    await p.selectOption("dialog [name=place]", "photos");
+    await p.selectOption("dialog [name=level]", "write");
+    await p.shot("files-key-new");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const [id, secret] = (await p.locator("dialog .copy code").allTextContents()).map(s => s.trim());
+    same([/^[A-Z0-9]{20}$/.test(id), secret.length], [true, 40]);
+    await p.shot("files-key");
+    await p.click("text=I have the secret");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('Active')");
+    await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.shot("files-keys");
+    await bucketsTab(p, "Connect");
+    await p.waitForSelector(`text=http://localhost:${free}`);
+    await p.shot("files-use");
+    // a link works for whoever has it, for this file alone, until its key is stopped
+    await p.screen("files");
+    await p.click("tr[data-act=folder]");
+    await p.click("tr[data-act=file]");
+    await p.click("#side >> text=Share");
+    await p.selectOption("dialog [name=seconds]", "900");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog h2:text('The link')");
+    await p.shot("files-link");
+    const link = (await p.textContent("dialog .copy code")).trim(), get = async l => { const r = await fetch(l); return [r.status, r.ok ? await r.text() : ""] };
+    same([await get(link), (await get(link.replace("a%20b", "a%20c")))[0], (await get(link.replace("Expires=900", "Expires=901")))[0]], [[200, "hello"], 403, 403]);
+    await p.click("dialog [aria-label=Close]");
+    await bucketsTab(p, "Keys");
+    await p.click("tr[data-act=s3key]");
+    await p.click("#side >> text=Stop");
+    await p.toast("Stopped");
+    same((await get(link))[0], 403);
+    await p.click("tr[data-act=s3key]");
+    await p.click("#side >> text=Change");
+    same([await p.inputValue("dialog [name=place]"), await p.inputValue("dialog [name=level]")], ["photos", "write"]);
+    await p.fill("dialog [name=from]", "10.0.0.0/8");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    await p.click("tr[data-act=s3key]");
+    await p.waitForSelector("#side >> text=10.0.0.0/8");
+    await p.click("#side >> text=Delete");
+    await p.fill("dialog [name=name]", "Shop <img src=x>");
+    await p.click("dialog button.danger");
+    await p.toast("Key deleted");
+    await ended(p);
+  },
+
+  async "how file storage is doing, and why a request was refused"() {
+    const server = await serve("--auth", "--s3", `127.0.0.1:${await freePort()}`), p = await begin(server, "files"), files = await samples();
+    const tab = t => bucketsTab(p, t), wrong = () => p.locator("#storehealth .bad, #storehealth .warn").allTextContents();
+    await p.waitForSelector("text=There are no buckets yet");
+    await tab("Monitoring"); await p.waitForSelector("#storetiles");
+    await p.evaluate(async () => { for (const b of ["invoices", "photos", "empty"]) await askFiles("make", { bucket: b }); F.bucket = "photos" });
+    const put = (bucket, name, as = name) => p.evaluate(async ([bucket, key, b]) => { const r = await fetch(`/file?bucket=${bucket}&key=${encodeURIComponent(key)}`, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: Uint8Array.from(atob(b), c => c.charCodeAt(0)) }); if (!r.ok) throw Error(await r.text()) }, [bucket, as, Buffer.from(files.all[name]).toString("base64")]);
+    await put("photos", "large.bin", "2026/film.bin"); await put("photos", "heron.png", "2026/heron.png"); await put("invoices", "invoice.pdf", "2026/12/invoice.pdf");
+    // what the server says itself
+    await tab("Monitoring");
+    await p.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "3");
+    same([await p.textContent("#storestate"), await wrong()], ["All is well", []]);
+    // a program that gets a file with a link, and one that has no key
+    const link = await p.evaluate(async () => { const k = await askS3Keys("create", { label: "Shop", access: [{ bucket: "photos", level: "read" }] }); return s3Url() + (await askFiles("link", { bucket: "photos", key: "2026/heron.png", id: k.id, seconds: 600, host: new URL(s3Url()).host })).link });
+    const got = await fetch(link); await got.arrayBuffer();
+    same([got.status, (await fetch(link.split("?")[0])).status], [200, 403]);
+    await p.waitForFunction(() => document.querySelectorAll("#requests tr[data-act=request]").length === 2);
+    const rows = await p.locator("#requests tbody tr").allTextContents();
+    same([/None.*photos\/2026\/heron\.png403 AccessDenied/.test(rows[0]), /Shop.*photos\/2026\/heron\.png200/.test(rows[1])], [true, true]);
+    await p.click("#requests tr[data-act=request] >> nth=0");
+    await p.waitForSelector("#side:has-text('no signature')");
+    await p.shot("storage-real");
+    await p.click("[data-act=close]");
+    // traffic: the charts move, and hostile names stay names
+    await pretend(p, BUSY.toString());
+    await p.waitForFunction(() => O.live.length > 8 && document.querySelectorAll("#requests tbody tr").length === 66, null, { timeout: 20000 });
+    same(await p.locator("[data-chart=requests] path[stroke-width='2']").evaluateAll(l => l.map(x => x.getAttribute("d").length > 40)), [true, true, true]);
+    same([await p.locator("main img[src=x]").count(), /NaN|undefined|null/.test(await p.innerText("main"))], [0, false]);
+    await p.shot("storage-traffic");
+    // only what was refused, of one key, of one bucket
+    const shown = () => p.locator("#requests tbody tr").count();
+    await p.click("[data-act=reqbad]"); same(await shown(), 4);
+    await p.selectOption("[data-change=reqkey]", "KALKIPHONEAPP0000002"); same(await shown(), 1);
+    await p.selectOption("[data-change=reqbucket]", "invoices"); same(await p.textContent("#requests tbody"), "None of the last requests is like that.");
+    await p.selectOption("[data-change=reqbucket]", "photos");
+    await wait(2500);
+    same([await shown(), await p.locator("[data-act=reqbad]").isChecked(), await p.locator("[data-change=reqkey]").inputValue()], [1, true, "KALKIPHONEAPP0000002"]);
+    await p.click("#requests tr[data-act=request]");
+    await p.waitForSelector("#side:has-text('which buckets it may use')");
+    await p.shot("storage-refused");
+    await p.click("[data-act=close]");
+    // all that can go wrong, each with what to do
+    await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) { Object.assign(d, { damaged: 2, hurt: [{ bucket: "photos", key: "2026/heron.png" }], uploads: { count: 3, bytes: 73400320 }, deadBytes: 52428800 }); d.buckets = d.buckets.map(b => b.name === "photos" ? { ...b, most: { bytes: Math.round(Number(b.bytes) / 0.98) } } : b.name === "invoices" ? { ...b, most: { files: 1 } } : b) }
+      if (h) Object.assign(h, { left: 0, backup: { state: "failing", message: "The disk of the backup is full", savedUpTo: new Date(Date.now() - 7200000), secondsBehind: 7200 }, oldest: { bucket: "photos", key: "film.mov", at: new Date(Date.now() - 3 * 86400000) }, members: [{ name: "a:1", self: true, missing: 0, looking: false }, { name: "b:1", self: false, missing: 12, looking: false }, { name: "c:1", self: false }] }) }`);
+    await p.waitForSelector("#storestate:has-text('7 things to look at')", { timeout: 15000 });
+    same((await wrong()).sort(), ["2 damaged pieces of files", "Can't be reached", "No room, uploads are refused", "Lacks the content of 12 pieces", "Reached, uploads are refused", await p.locator("#storehealth .bad:has-text('Lacks files')").textContent(), "98% used"].sort());
+    await p.shot("storage-wrong");
+    // the other pages say so too, and lead here
+    await p.evaluate(() => { location.hash = "overview" });
+    await p.waitForSelector("#health:has-text('Disk: no room, uploads are refused')", { timeout: 15000 });
+    same([/3 buckets, /.test(await p.textContent("#stored")), await p.locator("#stored tbody tr").count()], [true, 3]);
+    await p.shot("storage-main-overview");
+    await p.click("nav a[href='#server']");
+    await p.click("dd:has-text('3 files in 3 buckets') [data-act=storage]");
+    await p.waitForSelector("#storetiles");
+    await p.click("[data-act=hurtfile]");
+    await p.waitForFunction(() => document.querySelector(".find [name=text]")?.value === "heron.png");
+    same(await names(p), ["heron.png"]);
+    await tab("Monitoring");
+    await p.click("[role=tab]:text-is('Buckets')");
+    await p.click("tr[data-arg=invoices]");
+    await p.waitForSelector("h1:has-text('invoices')");
+    // it asks once a second at most, and not when nobody looks
+    await tab("Monitoring");
+    const asked = [];
+    p.on("request", r => r.url().includes("/api/") && asked.push(r.url()));
+    await wait(5000);
+    if (asked.length < 3 || asked.length > 8) throw Error(`${asked.length} requests in 5 seconds`);
+    await p.evaluate(() => Object.defineProperty(document, "hidden", { get: () => true }));
+    await wait(500); asked.length = 0; await wait(2500);
+    same(asked, []);
+    await ended(p);
+  },
+
+  async "file storage without a door, without rights, and in a replica set"() {
+    const [plain, own, one, two] = await Promise.all([serve(), serve("--auth"), serve("--replSet", "r"), serve("--replSet", "r")]), show = p => bucketsTab(p, "Monitoring");
+    const p = await open(plain, { hash: "#files" });
+    await show(p);
+    await p.waitForSelector("text=This server doesn't ask for a sign-in");
+    same([await p.locator("#storetiles .tile").count(), await p.locator("#requests").count()], [4, 0]);
+    await ended(p);
+    const boss = await begin(own, "files");
+    await show(boss);
+    await boss.waitForSelector("text=No program can connect yet");
+    // who may only read the cards sees all but where the backup is; who may not, nothing
+    await boss.run(`{ createUser: "looks", pwd: "a long password", roles: [{ role: "read", db: "kalkidb_files" }] }`);
+    await boss.run(`{ createUser: "other", pwd: "a long password", roles: [{ role: "readWrite", db: "shop" }] }`);
+    await ended(boss);
+    for (const [user, sees] of [["looks", true], ["other", false]]) {
+      const q = await open(own);
+      await q.fill("[name=user]", user); await q.fill("[name=pwd]", "a long password"); await q.click("form button.main");
+      await q.waitForSelector("main .head h1");
+      await q.screen("files");
+      if (sees) { await show(q); await q.waitForSelector("#storestate:has-text('All is well')") } else await q.waitForSelector("text=Your user may not see files");
+      same(await q.evaluate(() => own("storage", { do: "health" }).then(() => true, () => false)), sees);
+      await ended(q);
+    }
+    // each member has all, and one that is away says nothing
+    const a = await open(one);
+    await a.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${one.port}", priority: 5 }, { _id: 1, host: "127.0.0.1:${two.port}" }] } }`);
+    await until(a, async () => (await look("admin", { hello: 1 })).isWritablePrimary && (await look("admin", { replSetGetStatus: 1 })).members.every(m => /PRIMARY|SECONDARY/.test(m.stateStr)), 40000);
+    // (on a busy machine the first primary may lose its place again)
+    await until(a, async () => { F.bucket = "photos"; if (!(await askFiles("buckets")).buckets.length) await askFiles("make", { bucket: "photos" }).catch(() => {}); return (await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "a" })).ok }, 40000);
+    await a.screen("files");
+    await show(a);
+    await a.waitForFunction(() => (document.querySelector("#storehealth")?.textContent.match(/Has all files/g) || []).length === 2, null, { timeout: 20000 });
+    await a.shot("storage-members");
+    const b = await open(two, { hash: "#files" });
+    await show(b);
+    await b.waitForSelector("text=This server is not the primary");
+    await b.waitForFunction(() => document.querySelector("#storetiles .tile b")?.textContent === "1", null, { timeout: 20000 }); // (the copy arrives a moment later)
+    await ended(b);
+    const end = new Promise(r => two.process.on("exit", r));
+    two.process.kill(); await end; servers.splice(servers.indexOf(two), 1); rmSync(two.home, { recursive: true });
+    await a.waitForSelector("#storehealth:has-text(\"Can't be reached\")", { timeout: 30000 });
+    await ended(a);
+  },
+  async "the sidebar, menus by keyboard, and the tabs of a phone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    const side = () => p.evaluate(() => document.querySelector(".nav").offsetWidth);
+    const wideOne = await side();
+    await p.keyboard.press("Control+b");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth < 80);
+    await p.reload(); await p.waitForSelector(".tiles");
+    same([wideOne > 200, await side() < 80], [true, true]); // it stays folded
+    await p.click("[data-act=fold]");
+    await p.waitForFunction(() => document.querySelector(".nav").offsetWidth > 200);
+    // a menu: arrows and letters move in it, Escape brings back to its button, a choice closes it
+    const now = () => p.evaluate(() => document.activeElement.textContent.trim() || document.activeElement.className);
+    await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    const seen = [await now()];
+    await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("s"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
+    same(seen, ["Light", "Dark", "System", "Light"]);
+    await p.keyboard.press("Escape");
+    same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
+    await p.click(".who"); await p.click("#pop >> text=Dark");
+    same([await p.evaluate(() => document.documentElement.dataset.theme), await p.locator("#pop:popover-open").count()], ["dark", 0]);
+    // a second click on its button closes it
+    await p.click(".brand"); await p.waitForSelector("#pop:popover-open"); await p.click(".brand");
+    same(await p.locator("#pop:popover-open").count(), 0);
+    same(p.wrong, []);
+    const q = await open(server, { width: 390 });
+    await q.waitForSelector(".tiles");
+    await q.click(".thumb >> text=Data"); await q.waitForFunction(() => location.hash === "#collections");
+    await q.click("#menu"); await q.click(".links >> text=Server"); await q.waitForFunction(() => document.querySelector("h1").textContent === "Server");
+    same([await q.locator(".shell.open").count(), await q.locator(".thumb .now").count()], [0, 1]);
+    same(q.wrong, []);
+  },
+  async "a panel with something unsaved asks before it closes"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    const now = () => p.evaluate(() => [document.querySelector("#dlg").open, document.querySelector("#side").hidden, document.activeElement.id]);
+    const asked = async what => { same([what, ...await now()].slice(0, 3), [what, true, false]); await p.click("#dlg .end [data-act=cancel]"); same([what, ...await now()], [what, false, false, "unsaved"]) };
+    await p.fill("#unsaved", "new");
+    await p.keyboard.press("Escape"); await asked("Escape");
+    await p.click("#side [data-act=close]"); await asked("the button");
+    await p.click(".links >> text=Databases"); await asked("a link");
+    same(await p.evaluate(() => location.hash), "");
+    await p.click(".links >> text=Databases"); await p.click("#dlg .end .danger");
+    await p.waitForFunction(() => location.hash === "#databases" && D.shown === "databases" && document.querySelector("#side").hidden);
+    // the browser's own way back asks too
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.fill("#unsaved", "new"); await p.goBack(); await p.waitForSelector("#dlg[open]"); await asked("Back");
+    same(await p.evaluate(() => location.hash), "#databases");
+    await p.goBack(); await p.click("#dlg .end .danger"); await p.waitForFunction(() => location.hash !== "#databases" && document.querySelector("#side").hidden);
+    // with nothing changed it just closes
+    await p.waitForFunction(() => D.shown === where()); await p.evaluate(() => { openSide("Test", '<label>Text<textarea id="unsaved">old</textarea></label>') });
+    await p.keyboard.press("Escape"); same((await now()).slice(0, 2), [false, true]);
+    same(p.wrong, []);
+  },
+  async "metrics, databases, the search, the theme, and the way into a bucket"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [{ _id: 1, status: "paid", total: 5 }, { _id: 2, status: "paid", total: 9 }, { _id: 3, status: "open" }] }`, "shop");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    // the numbers of the metrics, and the file with them
+    await p.screen("metrics");
+    await p.waitForFunction(() => D.live.length > 3, null, { timeout: 15000 });
+    const [d] = await Promise.all([p.waitForEvent("download"), p.click("main button:text('Download CSV')")]), lines = readFileSync(await d.path(), "utf8").trim().split("\n");
+    same([lines.length > 3, new Set(lines.map(l => l.replace(/"[^"]*"/g, "").split(",").length)).size], [true, 1]);
+    // one of the numbers on top is drawn large, a name in a legend shows its line alone, and a chart opens larger with all its values
+    await p.click("#v-net");
+    same(await p.locator(".stage h2").textContent(), "Network");
+    await p.click(".m-grid [data-act=solo][data-arg='kinds:1']");
+    await p.waitForFunction(() => document.querySelectorAll(".m-grid [data-chart=kinds] .draw path[stroke-linejoin]").length === 1);
+    await p.click("[data-act=grow][data-arg=ops]");
+    await p.click("dialog summary");
+    await p.waitForSelector("dialog td[data-name=Reads]");
+    await p.click("dialog [aria-label=Close]");
+    // a time that is dragged over a chart is shown in all of them, and the way back
+    const past = (n, step) => p.evaluate(([n, step]) => { const now = Date.now(); D.past.hour = D.past.hour15 = Array.from({ length: n }, (_, i) => ({ t: now - (n - 1 - i) * step, v: Array.from({ length: POINT }, (_, k) => 10 + k + i % 7) })); pollKept = async () => { }; pollPast = async () => { } }, [n, step]);
+    await past(720, 5000);
+    await p.click("[data-act=span][data-arg=hour15]");
+    await p.evaluate(() => scrollTo(0, 0));
+    const box = await p.locator(".stage .draw").boundingBox(), y = box.y + 100;
+    await p.mouse.move(box.x + 300, y); await p.mouse.down(); await p.mouse.move(box.x + 420, y, { steps: 3 }); await p.mouse.up();
+    await p.waitForSelector("#unzoom:visible");
+    same(await p.evaluate(() => [S.zoom[1] - S.zoom[0] < 300000, [...document.querySelectorAll(".chart")].every(b => b.plot.start === S.zoom[0])]), [true, true]);
+    await p.keyboard.press("Escape");
+    await p.waitForSelector("#unzoom", { state: "hidden" });
+    // the time before is there to compare with, the keyboard reads a chart out, and moves the time on the strip
+    await p.check("[data-change=compare]");
+    await p.waitForSelector(".stage .legend:has-text('The 15 minutes before')");
+    await p.focus(".stage .draw svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForFunction(() => /^\d\d:\d\d.*: Out .*, In /.test(document.querySelector(".told").textContent));
+    await p.focus("#strip svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("#unzoom:visible");
+    // a database, and from it a collection with its fields
+    await p.screen("databases");
+    await p.click("tr:has-text('shop')");
+    await p.waitForSelector("h1:has-text('shop')");
+    await p.click("tr:has-text('orders')");
+    await p.waitForSelector("h1:has-text('orders')");
+    await p.waitForSelector("tr[data-row]");
+    await p.click("[data-act=xshape][data-arg=json]");
+    await p.waitForSelector(".x-card[data-row]");
+    await p.click("[role=tab]:text('Fields')");
+    await p.waitForSelector("tr:has-text('status'):has-text('paid'):has-text('67%')");
+    await p.waitForSelector("tr:has-text('total'):has-text('5 to 9')");
+    // a bucket opens from the list of them
+    await p.screen("buckets");
+    await p.click("tr:has-text('photos')");
+    await p.waitForSelector("h1:has-text('photos')");
+    // the search finds a collection by a part of its name
+    await p.keyboard.press("Control+k");
+    await p.fill("#q", "orde");
+    await p.waitForSelector(".hit:has-text('orders')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h1:has-text('orders')");
+    // with a typing error, to a tab, and to a document by its _id
+    for (const [q, want] of [["ordres", "orders"], ["orders indexes", "Indexes"], ["photos", "photos"], ["connect", "Connect a program"]]) {
+      await p.keyboard.press("Control+k");
+      await p.fill("#q", q);
+      await p.waitForSelector(`.hit[aria-selected=true]:has-text('${want}')`);
+      await p.keyboard.press("Escape");
+      await p.waitForSelector("dialog", { state: "hidden" });
+    }
+    await p.run(`{ insert: "skus", documents: [{ _id: "TEA-1", price: 4 }] }`, "shop");
+    await p.keyboard.press("Control+k");
+    await p.waitForFunction(() => D.colls.shop?.some(c => c.name === "skus"));
+    await p.fill("#q", "TEA-1");
+    await p.waitForSelector(".hit:has-text('shop.skus')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h1:has-text('skus')");
+    // how a program connects: the names of this server are in the code, and a program that comes is seen
+    await p.click(".top [data-act=connect]");
+    await p.waitForSelector(".connwatch:has-text('Waiting')");
+    await p.click("dialog [role=tab]:text('Python')");
+    await p.waitForSelector("dialog .code:has-text('[\"shop\"][\"skus\"]')");
+    same((await p.textContent("dialog .connsteps li code")).trim(), `mongodb://localhost:${server.port}/shop`);
+    const program = createConnection(server.port, "127.0.0.1");
+    await p.waitForSelector(".connwatch:has-text('connect')");
+    await p.waitForSelector(".connwatch .c-dot.on");
+    program.destroy();
+    await p.keyboard.press("Escape");
+    // the theme that was chosen stays
+    const dark = () => p.evaluate(() => getComputedStyle(document.body).backgroundColor), was = await dark();
+    await p.click("[data-act=theme]");
+    const is = await dark();
+    await p.reload();
+    await p.waitForSelector("main h1");
+    same([is !== was, await dark() === is], [true, true]);
+    await ended(p);
+  },
+  async "settings of a bucket: websites, keys, and uploads that have not ended"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "overview");
+    await p.evaluate(async () => { for (const bucket of ["other", "photos"]) await askFiles("make", { bucket }) });
+    await settingsTab(p);
+    await p.evaluate(() => { openBucket("photos"); return toBucket(F.tab) });
+    await p.waitForSelector("text=No key may use this bucket");
+    // a key for this bucket, made here
+    await p.click("[data-act=bskey]");
+    await p.fill("dialog [name=label]", "Shop <img src=x>");
+    same(await p.inputValue("dialog [name=place]"), "photos");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
+    await p.click("text=I have the secret");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    // a website: the browser's question is answered with yes from now on, and only for it
+    const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
+    same(await asks("https://shop.example"), 403);
+    await p.click("[data-act=bssite]");
+    await p.fill("dialog [name=origins]", "shop.example");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('is no address of a website')");
+    await p.fill("dialog [name=origins]", "https://Shop.example/basket?a=1, http://localhost:3000");
+    await p.shot("settings-website");
+    await p.click("dialog button.main");
+    await p.toast("Saved");
+    same([await asks("https://shop.example"), await asks("http://localhost:3000"), await asks("https://evil.example"), await asks("https://shop.example", "DELETE")], [200, 200, 403, 403]);
+    await p.click("[data-act=bscors][data-arg='0']");
+    same(await p.locator("dialog [name=methods]:checked").count(), 4);
+    await p.check("dialog [value=DELETE]");
+    await p.fill("dialog [name=headers]", "x-*-*");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('more than one star')");
+    await p.fill("dialog [name=headers]", "content-type");
+    await p.shot("settings-cors");
+    await p.click("dialog button.main");
+    await p.waitForSelector("main dd:text('GET, HEAD, PUT, POST, DELETE')");
+    same(await asks("https://shop.example", "DELETE"), 200);
+    same(await setting(p, "cors"), [{ age: 3600, headers: ["content-type"], methods: ["GET", "HEAD", "PUT", "POST", "DELETE"], origins: ["https://shop.example", "http://localhost:3000"], shown: ["ETag"] }]);
+    // what another program has set meanwhile is not lost
+    await p.click("[data-act=bsnocors]");
+    same((await s3(free, key, "PUT", "/photos", "cors=", "<CORSConfiguration/>")).status, 403);
+    await p.evaluate(async () => { const r = await askBucket("settings"); await askBucket("set", { setting: "cors", to: [{ origins: ["*"], methods: ["GET"], headers: [], shown: [] }], stamp: r.settings.cors.stamp }) });
+    await p.click("dialog button.danger");
+    await p.waitForSelector("dialog .err:has-text('Someone else has changed this')");
+    await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("text=Any website");
+    await p.click("[data-act=bsnocors]");
+    await p.click("dialog button.danger");
+    await p.waitForSelector("text=No website may use this bucket");
+    same([await asks("https://shop.example", "GET"), await setting(p, "cors")], [403, null]);
+    // uploads: one is given up, and then all that had begun when the person looked
+    const live = async () => Number(await p.evaluate(async () => (await askFiles("buckets")).live));
+    const one = await begun(free, key, "film.mp4", ["x".repeat(5000), "y".repeat(3000)]);
+    await begun(free, key, "none.bin");
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("tr:has-text('film.mp4'):has-text('8 KB'):has-text('Shop')");
+    same(await p.locator("tr:has-text('film.mp4') td.n").allTextContents().then(t => t[0]), "2");
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.shot("settings-real");
+    same(await live(), 8000);
+    await p.click("tr:has-text('film.mp4') >> text=Abort");
+    await p.click("dialog button.danger");
+    await p.toast("Upload aborted");
+    same([await live(), (await s3(free, key, "PUT", "/photos/film.mp4", `partNumber=3&uploadId=${one}`, "z")).status], [0, 404]);
+    await Promise.all(Array.from({ length: 119 }, (_, i) => begun(free, key, `many/${String(i).padStart(3, "0")}`, i % 40 ? [] : ["part"])));
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("tr:has-text('many/049')");
+    for (const last of ["many/099", "none.bin"]) { await p.click("[data-act=bspage][data-arg='1']"); await p.waitForSelector(`tr:has-text('${last}')`) }
+    same(await p.locator("[data-act=bspage][data-arg='1']").isDisabled(), true);
+    await wait(5);
+    await begun(free, key, "later.bin", ["later"]);
+    await p.click("[data-act=bsgiveupall]");
+    await p.click("dialog button.danger");
+    await p.toast("120 uploads aborted");
+    await p.waitForSelector("tr:has-text('later.bin')");
+    same([await p.locator("[data-act=bsgiveup]").count(), await live()], [1, 5]);
+    // rights: who may only look sees no buttons, and the server refuses too
+    for (const [user, role, db] of [["looks", "read", "kalkidb_files"], ["other", "readWrite", "shop"]]) await p.run(`{ createUser: "${user}", pwd: "a long password", roles: [{ role: "${role}", db: "${db}" }] }`);
+    await ended(p);
+    const may = {};
+    for (const user of ["looks", "other"]) {
+      const q = await open(server);
+      q.refused = true;
+      await q.evaluate(user => api("signin", { user, db: "admin", pwd: "a long password" }), user);
+      await q.reload();
+      await q.waitForSelector(".who");
+      if (user === "looks") { await settingsTab(q); await q.evaluate(() => { openBucket("photos"); return toBucket(F.tab) }); await q.waitForSelector("tr:has-text('later.bin')"); same(await q.locator("main .settings button:not([data-act=reload], [data-act=copy], .bk-opener)").count(), 0) }
+      may[user] = await q.evaluate(async () => { F.bucket = "photos"; const o = []; for (const a of [["settings"], ["uploads"], ["set", { setting: "cors", to: null, stamp: 0 }], ["giveupall", { until: new Date() }], ["giveup", { key: "later.bin" }], ["what"]]) o.push(await askBucket(...a).then(() => "yes", () => "no")); return o });
+      await q.context().close();
+    }
+    same(may, { looks: ["yes", "yes", "no", "no", "no", "no"], other: ["no", "no", "no", "no", "no", "no"] });
+  },
+  async "settings of a bucket: versions, rules, public reading, limit, tags and told addresses"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server);
+    await p.context().addInitScript(standIn);
+    await p.reload();
+    await p.waitForSelector(".tiles");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await settingsTab(p);
+    const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
+    await p.click("[data-act=bsversions]"); await yes("Versioning is on");
+    same(await setting(p, "versions"), "on");
+    // a rule says what it will do while it is written
+    await p.click("[data-act=bsrule]");
+    await p.fill("dialog [name=id]", "Old <b>logs</b>");
+    await wrong("Say what the rule deletes");
+    await p.fill("dialog [name=prefix]", "logs/<img src=x>");
+    await p.fill("dialog [name=days]", "30");
+    await p.fill("dialog [name=oldDays]", "7");
+    await p.fill("dialog [name=oldKept]", "2");
+    await p.fill("dialog [name=over]", "0.5");
+    await p.click("dialog [data-act=bstagrow]");
+    await p.fill("dialog [name=tag]", "kind");
+    await p.fill("dialog [name=value]", "debug");
+    await p.waitForFunction(() => document.querySelector("#bssays").textContent === "Deletes files whose names begin with logs/<img src=x> that have the tag kind=debug that are larger than 500 KB, each 30 days after it was stored. Each stays as an older version. Deletes older versions of these files 7 days after they were replaced, but keeps the newest 2 of each file.");
+    await p.shot("settings-rule");
+    await p.fill("dialog [name=date]", "2030-01-02");
+    await wrong("not both");
+    await p.fill("dialog [name=date]", "");
+    await p.click("dialog [data-act=dropplace]");
+    await p.waitForFunction(() => !document.querySelector("#bssays").textContent.includes("kind=debug"));
+    await yes("Rule saved");
+    same(await setting(p, "rules"), [{ days: 30, id: "Old <b>logs</b>", oldDays: 7, oldKept: 2, on: true, over: 500000, prefix: "logs/<img src=x>" }]);
+    same(await p.locator("main img[src=x]").count(), 0);
+    await p.click("[data-act=bsruleon]"); await p.toast("The rule is off");
+    await p.click("[data-act=bsruleon]"); await p.waitForSelector("dialog:has-text('each 30 days after')"); await yes("The rule is on");
+    await p.click("[data-act=bsrule][data-arg='']"); await p.fill("dialog [name=id]", "Old <b>logs</b>"); await p.fill("dialog [name=partsDays]", "1"); await wrong("Another rule has this name");
+    await p.click("dialog >> text=Cancel");
+    // public: only with the name of the bucket, and with the address
+    await p.click("[data-act=bspublic]");
+    await wrong("That is not photos");
+    await p.fill("dialog [name=read]", "images/\nüber uns/");
+    await p.fill("dialog [name=sure]", "photos");
+    await p.shot("settings-public");
+    await yes("Saved");
+    same([await setting(p, "public"), (await p.locator("main .bs-face ~ dl .bk-copy code").allTextContents())], [{ list: false, read: ["images/", "über uns/"] }, [`http://localhost:${free}/photos/images/`, `http://localhost:${free}/photos/%C3%BCber%20uns/`]]);
+    await p.click("[data-act=bspublic]"); await p.fill("dialog [name=read]", ""); await p.fill("dialog [name=sure]", "photos"); await yes("Saved");
+    await p.waitForSelector("text=Anyone can read every file in this bucket");
+    await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", "1.5"); await p.fill("dialog [name=files]", "x"); await wrong("whole number"); await p.fill("dialog [name=files]", "1000"); await yes("Limit saved");
+    same(await setting(p, "most"), { bytes: 1500000000, files: 1000 });
+    await p.click("[data-act=bsmost]"); same([await p.inputValue("dialog [name=bytes]"), await p.inputValue("dialog [name=unit]")], ["1.5", "GB"]); await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=bstags]"); await p.fill("dialog [name=value]", "web"); await wrong("needs a name"); await p.fill("dialog [name=tag]", "team"); await yes("Tags saved");
+    same(await setting(p, "tags"), [["team", "web"]]);
+    // an address that is told: its secret is shown once
+    await p.click("[data-act=bsnewtell]");
+    await p.fill("dialog [name=url]", "https://shop.example/changed");
+    await p.fill("dialog [name=prefix]", "images/");
+    await p.uncheck("dialog [value=deleted]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog:has-text('Copy the secret now')");
+    const secret = (await p.textContent("dialog .copy code")).trim();
+    await p.click("text=I have the secret");
+    await p.waitForFunction(s => !document.documentElement.innerHTML.includes(s), secret);
+    await p.click("[data-act=bstell]");
+    await p.click("#side >> text=Send a test"); await p.toast("The test message was not taken");
+    await p.click("#side >> text=Switch off"); await p.toast("Webhook switched off");
+    await p.click("[data-act=bstell]"); await p.shot("settings-tell");
+    await p.click("#side >> text=Delete"); await yes("Webhook deleted", true);
+    // everything can be taken back
+    await p.click("[data-act=bsprivate]"); await yes("Private again");
+    // a program has barred it (S3's public access block): the page says so, and lifts that only with the name
+    await p.evaluate(async () => { const r = await askBucket("settings"); await askBucket("set", { setting: "public", to: { read: [], list: false, bars: { opening: true, reading: true } }, stamp: r.settings.public.stamp, sure: "photos" }) });
+    await p.click("[data-act=reload]");
+    await p.waitForSelector("text=A public access block is on");
+    same(await p.locator("[data-act=bspublic]").count(), 0);
+    await p.click("[data-act=bsunbar]"); await wrong("That is not photos"); await p.fill("dialog [name=sure]", "photos"); await yes("The block is removed");
+    same(await p.evaluate(() => "bars" in (bsIs("public") || {})), false);
+    await p.click("[data-act=bspublic]"); await p.click("dialog summary"); await p.fill("dialog [name=error]", "404.html"); await p.fill("dialog [name=sure]", "photos"); await wrong("needs a first page too"); await p.click("dialog >> text=Cancel");
+    await p.click("[data-act=bsnorule]"); await yes("Rule deleted", true);
+    await p.click("[data-act=bsversions]"); await yes("Versioning is suspended");
+    await p.click("[data-act=bsmost]"); await p.fill("dialog [name=bytes]", ""); await p.fill("dialog [name=files]", ""); await yes("Limit saved");
+    await p.click("[data-act=bstags]"); await p.click("dialog [data-act=dropplace]"); await yes("Tags saved");
+    same([await p.evaluate(() => { const b = bsIs("public"); return b?.read.length || b?.list || null }), await setting(p, "rules"), await setting(p, "versions"), await setting(p, "most"), await setting(p, "tags")], [null, null, "paused", null, null]);
+    await ended(p);
+  },
+  async "a bucket is made with its settings, found, and deleted"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), p = await begin(server, "buckets");
+    await p.click("[data-act=newbucket]");
+    const hint = t => p.waitForSelector(`#bkhint:has-text("${t}")`);
+    await p.fill("dialog [name=bucket]", "Photos"); await hint("lowercase letters");
+    await p.fill("dialog [name=bucket]", "photos-"); await hint("begins and ends with");
+    await p.fill("dialog [name=bucket]", "photos"); await hint(`http://localhost:${free}/photos`);
+    // public only once that is confirmed, and nothing is made before
+    await p.check("dialog [value=public]", { force: true });
+    await p.check("dialog [name=versions]");
+    await p.fill("dialog [name=bytes]", "1.5");
+    await p.click("dialog button.main");
+    await p.waitForSelector("#bksure:visible");
+    same([await p.evaluate(() => document.activeElement.name), await p.evaluate(async () => (await askFiles("buckets")).buckets.length)], ["sure", 0]);
+    await p.check("dialog [name=sure]");
+    await p.click("dialog button.main");
+    await p.toast("Bucket created");
+    await p.waitForSelector("h1:has-text('photos')");
+    await p.waitForSelector(".bk-head:has-text('Public'):has-text('Versioning')");
+    await p.evaluate(async () => { const r = await fetch(fileUrl("a.txt"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "hello" }); if (!r.ok) throw Error(await r.text()) });
+    same(await (await fetch(`http://127.0.0.1:${free}/photos/a.txt`)).text(), "hello");
+    await p.click("[role=tab]:text('Settings')"); await p.waitForSelector(".bs-page");
+    same([await setting(p, "versions"), await setting(p, "most"), (await setting(p, "public")).read], ["on", { bytes: 1500000000 }, [""]]);
+    // the list: found by a part of the name and by access, and sorted
+    await p.evaluate(async () => { for (const bucket of ["invoices", "zebra"]) await askFiles("make", { bucket }) });
+    await p.screen("buckets");
+    const shown = () => p.locator("#bklist tbody tr[data-act]").evaluateAll(l => l.map(r => r.dataset.arg));
+    same(await shown(), ["invoices", "photos", "zebra"]);
+    await p.click("[data-act=bksort][data-arg=size]"); same([(await shown())[0], await p.getAttribute("#bklist th:has([data-arg=size])", "aria-sort")], ["photos", "descending"]);
+    await p.click("[data-act=bksee][data-arg=public]"); same(await shown(), ["photos"]);
+    await p.click("[data-act=bksee][data-arg=all]");
+    await p.fill("#bkq", "zeb"); same(await shown(), ["zebra"]);
+    await p.fill("#bkq", "nothing"); await p.waitForSelector("text=No bucket matches");
+    await p.fill("#bkq", "zeb");
+    // with the keyboard alone: the menu of a row, and in it to the last entry
+    await p.focus("#bklist [data-menu]");
+    await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
+    await p.keyboard.press("Escape"); same(await p.evaluate(() => document.activeElement.ariaLabel), "More for zebra");
+    await wait(250);
+    await p.keyboard.press("Enter"); await p.keyboard.press("End"); await p.keyboard.press("Enter");
+    await p.fill("dialog input", "zebra"); await p.click("dialog button.danger"); await p.toast("Bucket deleted");
+    await p.fill("#bkq", ""); same((await shown()).sort(), ["invoices", "photos"]);
+    // from one bucket to another in the head
+    await p.click("tr[data-arg=photos] .bk-opener"); await p.click(".bk-pick"); await p.click("#pop [data-arg=invoices]");
+    await p.waitForSelector("h1:has-text('invoices')");
+    // the address says where one is: for a reload, for "Back", and for a link that someone has sent
+    const at = () => p.evaluate(() => location.hash);
+    same(await at(), "#files/invoices/");
+    await p.click("[role=tab]:text('Settings')"); await p.waitForSelector(".bs-page"); same(await at(), "#buckets/invoices/settings");
+    await p.reload(); await p.waitForSelector(".bs-page"); await p.waitForSelector("h1:has-text('invoices')");
+    await p.goBack(); await p.waitForSelector("[role=tab][aria-selected=true]:text('Files')"); await p.waitForSelector("h1:has-text('invoices')");
+    await p.evaluate(() => { location.hash = "#buckets/gone/settings" }); await p.waitForSelector("text=There is no such bucket");
+    await p.evaluate(() => { location.hash = "#buckets/monitoring" }); await p.waitForSelector("#storetiles");
+    await p.click("[role=tab]:text('Buckets')"); same(await at(), "#buckets"); same(await p.getAttribute("tr[data-arg=photos] a", "href"), "#files/photos/");
+    await ended(p);
+  },
+  async "settings of a bucket in both themes and at every width"() {
+    const free = await freePort(), server = await serve("--auth", "--s3", `127.0.0.1:${free}`), first = await begin(server);
+    const key = await first.evaluate(async () => { for (const bucket of ["photos", "a-bucket-with-quite-a-long-name-for-one"]) await askFiles("make", { bucket }); const r = await askS3Keys("create", { label: "Website of the shop", access: [{ bucket: null, level: "write" }] }); return [r.id, r.secret] });
+    await begun(free, key, "films/a-film-with-quite-a-long-name-of-the-summer-in-the-mountains.mp4", ["x".repeat(900000), "y".repeat(400000)]);
+    await begun(free, key, "backup.tar");
+    const cookies = await first.context().cookies();
+    await ended(first);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 768, 390, 360]) {
+      const p = await open(server, { width, theme });
+      await p.context().addCookies(cookies);
+      await p.context().addInitScript(standIn);
+      await p.reload();
+      await p.waitForSelector(".tiles");
+      await p.screen("files");
+      await p.evaluate(async () => {
+        openBucket("photos"); await toBucket("settings");
+        const all = { cors: [{ origins: ["https://shop.example", "http://localhost:3000"], methods: ["GET", "HEAD", "PUT", "POST"], headers: ["*"], shown: ["ETag"], age: 3600 }], versions: "on", public: { read: ["images/"], list: true, index: "index.html" }, most: { bytes: 1600000n, files: 1000n }, tags: [["team", "web"], ["costs", "marketing"]],
+          rules: [{ id: "Old logs", on: true, prefix: "logs/", days: 30, oldDays: 7, oldKept: 3 }, { id: "Unfinished uploads", on: false, partsDays: 2 }] };
+        for (const [k, to] of Object.entries(all)) await askBucket("set", { setting: k, to, stamp: BS.settings[k].stamp, sure: "photos" });
+        await askTells("create", { url: "https://shop.example/files-changed", events: ["stored", "deleted"], prefix: "images/" });
+        await again();
+      });
+      const fits = async what => { same([what, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [what, theme, width, "too wide by", 0]); const faint = await p.evaluate(contrast); same([what, theme, width, faint], [what, theme, width, []]) };
+      await fits("settings");
+      if (shots) await p.screenshot({ path: `${shots}/settings-${theme}-${width}.png`, fullPage: true });
+      for (const [act, name] of [["bscors", "websites"], ["bsrule", "rule"], ["bspublic", "public"], ["bsmost", "limit"], ["bstags", "tags"], ["bsnewtell", "address"]]) {
+        await p.click(`main [data-act=${act}] >> nth=0`);
+        await p.waitForSelector("dialog[open]");
+        await fits("the form for " + name);
+        await p.click("dialog .end [data-act=cancel]");
+      }
+      await ended(p);
+    }
+  },
+
+  async "every screen in both themes and at every width"() {
+    const server = await serve(), first = await open(server);
+    await first.waitForSelector(".tiles");
+    await first.run(`{ insert: "a_collection_with_quite_a_long_name", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, name: "row ${i}", text: "${"long ".repeat(40)}", list: [1, 2, 3], at: ISODate("2026-01-02T03:04:05Z") }`)}] }`, "a_database_with_a_long_name");
+    await first.screen("files");
+    await first.evaluate(async () => { await askFiles("make", { bucket: "a-bucket-with-quite-a-long-name-for-one" }); openBucket("a-bucket-with-quite-a-long-name-for-one") });
+    await first.evaluate(async () => { for (const k of ["2026/may/report.pdf", "heron.png", `${"a long name ".repeat(12)}.txt`]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x".repeat(5000) }) });
+    await ended(first);
+    for (const theme of ["light", "dark"]) for (const width of [1360, 768, 390, 360]) {
+      const p = await open(server, { width, theme });
+      for (const s of SCREENS) {
+        await p.screen(s);
+        if (s === "collections" && await p.locator("tr[data-row]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-row]") }
+        same([s, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [s, theme, width, "too wide by", 0]);
+        const faint = await p.evaluate(contrast);
+        same([s, theme, width, faint], [s, theme, width, []]);
+        await p.shot(`${s}-${theme}-${width}`);
+      }
+      await bucketsTab(p, "Monitoring");
+      await p.waitForSelector("#storetiles");
+      await pretend(p, `(n, d, h) => { (${BUSY})(n, d); if (d) Object.assign(d, { damaged: 1, hurt: [{ bucket: "a-bucket-with-quite-a-long-name-for-one", key: "${"a long name ".repeat(12)}.txt" }] }) }`);
+      await p.evaluate(() => { Object.assign(ME, { auth: true, user: "somebody", s3Port: 1 }); draw() });
+      await p.waitForSelector("#requests tr[data-act=request]");
+      same(["storage", theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], ["storage", theme, width, "too wide by", 0]);
+      same(["storage", theme, width, await p.evaluate(contrast)], ["storage", theme, width, []]);
+      await p.shot(`storage-${theme}-${width}`);
+      await ended(p);
+    }
+  },
+
+  async "requests share connections, and none is lost or sent twice"() {
+    const server = await serve(), p = await open(server), made = [];
+    await p.waitForSelector(".tiles");
+    p.on("requestfinished", r => made.push(r.timing().connectStart >= 0));
+    await wait(4000);
+    if (made.length < 4 || made.filter(x => x).length > 1) throw Error(`${made.filter(x => x).length} connections for ${made.length} requests`);
+    // the server hangs up after 5 seconds: requests just then
+    await p.screen("users");   // it asks for nothing by itself
+    const waits = [4900, 4980, 4995, 5000, 5005, 5020, 5100];
+    const found = await p.evaluate(async waits => {
+      let n = 0;
+      for (const ms of waits) {
+        await Promise.all([1, 2, 3, 4].map(() => look("shop", { ping: 1 })));
+        await new Promise(r => setTimeout(r, ms));
+        await Promise.all([1, 2, 3, 4].map(() => cmd("shop", { insert: "once", documents: [{ n: n++ }] })));
+      }
+      return Number((await look("shop", { count: "once" })).n);
+    }, waits);
+    same(found, waits.length * 4);
+    await ended(p);
+  },
+
+  async "it only asks while someone looks"() {
+    const server = await serve(), p = await open(server), asked = [];
+    await p.waitForSelector(".tiles");
+    p.on("request", r => asked.push(r.url()));
+    await wait(5000);
+    const seen = asked.length, up = () => p.textContent("#up"), was = await up();
+    await p.waitForFunction(was => document.querySelector("#up").textContent !== was, was);
+    if (seen < 2 || seen > 15) throw Error(`${seen} requests in 5 seconds`);
+    await p.evaluate(() => { Object.defineProperty(document, "hidden", { get: () => true }); Object.defineProperty(document, "visibilityState", { get: () => "hidden" }); document.dispatchEvent(new Event("visibilitychange")) });
+    await wait(500);
+    asked.length = 0;
+    await wait(4000);
+    same(asked, []);
+    await ended(p);
+  },
+
+  async "the overview: numbers that open charts, health, and what is stored"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector("#app h2:text('No databases yet')");
+    await p.waitForSelector("#app h2:text('No buckets yet')");
+    same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
+    await p.shot("overview-empty");
+    await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
+    await p.evaluate(() => askFiles("make", { bucket: "photos" }));
+    await p.screen("users"); await p.screen("overview");
+    same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
+    // each number opens its chart
+    for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
+      await p.click(`.ov-numbers [data-arg=${k}]`);
+      await p.waitForSelector(`#ovchart [data-chart=${k}] .legend:has-text('${line}')`);
+      same(await p.locator(".ov-numbers [aria-pressed=true]").getAttribute("data-arg"), k);
+    }
+    // a row keeps the focus while the table is written anew
+    for (let i = 0; i < 40 && !await p.locator("#hot tr[data-act=open]").count(); i++) { await p.run(`{ find: "birds" }`, "<b>zoo"); await wait(300) }
+    await p.focus("#hot tr[data-act=open]");
+    for (let i = 0; i < 7; i++) { await p.run(`{ find: "birds" }`, "<b>zoo"); await wait(900) }
+    same(await p.evaluate(() => document.activeElement.dataset.arg), "<b>zoo.birds");
+    await p.click("button:text('Pause')");
+    await p.waitForSelector("#ovnote:has-text('Paused at')");
+    await p.click("button:has-text('24 hours')");
+    await p.waitForSelector("#ovnote:has-text('Recording since')");
+    // no number is cut off, however long it is
+    for (const w of [1440, 1280, 1180, 1100, 768, 390]) {
+      await p.setViewportSize({ width: w, height: 900 });
+      same([w, ...await p.evaluate(() => {
+        for (const b of $$(".ov-numbers button")) { b.children[1].textContent = "38,618/s"; b.children[2].textContent = "Peak 38,618/s" }
+        return [$$(".ov-numbers span, .ov-numbers b").filter(e => e.scrollWidth > e.clientWidth).map(e => e.textContent), document.documentElement.scrollWidth > innerWidth];
+      })], [w, [], false]);
+    }
+    await p.setViewportSize({ width: 1360, height: 860 });
+    await p.screen("overview");
+    await p.click("tr[data-act=ovdb]");
+    await p.waitForSelector("h1:has-text('<b>zoo')");
+    await ended(p);
+  },
+
+  async "slow queries, running operations and the past"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    // enough of them that looking at all takes longer than 1 ms
+    for (let k = 0; k < 8; k++) await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20000 }, (_, i) => `{ _id: ${k * 20000 + i}, city: "c${i % 500}", pad: "${"x".repeat(60)}" }`)}] }`, "shop");
+    await p.evaluate(() => own("limit", { ms: 1 }));
+    for (let i = 0; i < 3; i++) await p.run(`{ find: "orders", filter: { city: "c${i}" } }`, "shop");
+    await p.screen("slow-queries");
+    // which part of them is shown stands in the address, and is there again after going back
+    await p.click("[data-act=qkind]:text('Reads')");
+    await p.waitForFunction(() => location.hash === "#slow-queries/?kind=reads");
+    await p.click("tr[data-act=slow]:has-text('Full scan')");
+    await p.waitForSelector("text=This index would help");
+    await p.waitForSelector(".q-step:has-text('COLLSCAN')");
+    await p.click("[data-act=qmeasure]");
+    await p.waitForSelector("text=/Measured now: .* 160,000 documents read, [0-9]+ found/");
+    await p.shot("slow-query");
+    await p.goBack();
+    await p.waitForSelector("[data-act=qkind][aria-pressed=true]:text('Reads')");
+    // an operation of the chart, by keyboard
+    await p.focus("[data-dots] svg");
+    await p.keyboard.press("ArrowLeft");
+    await p.waitForSelector("[data-dots] .tip:has-text('shop.orders')");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector("h2:has-text('The run at')");
+    await p.screen("slow-queries");
+    // why something took long: it had to wait for a transaction, a lock or the disk
+    await p.click("[data-act=qtab][data-arg=waits]");
+    same(/The server's own work[^]*Flushing to disk/.test(await p.innerText("main")), true);
+    await p.click("button:text('Create index')");
+    await until(p, async () => (await list("shop", { listIndexes: "orders" })).some(i => i.name === "city_1"));
+    // one that would never end
+    const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
+    await p.screen("connections");
+    await p.click("tr:has-text('while (true)') [data-act=stop]");
+    await p.shot("stop");
+    await p.click("dialog button.danger, dialog button.main");
+    await p.toast("Operation stopped");
+    same(/interrupted/.test(await endless), true);
+    await ended(other);
+    await p.screen("overview");
+    await wait(5500);
+    for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    await ended(p);
+  },
+
+  async "what slow operations waited for"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "birds", documents: [{ _id: 1 }] }`, "shop");
+    await p.run(`{ fsync: 1, lock: true }`);
+    const other = await open(server), late = other.run(`{ insert: "birds", documents: [{ _id: 2 }], writeConcern: { w: 1, j: true } }`, "shop");
+    await wait(300);
+    await p.run(`{ fsyncUnlock: 1 }`);
+    await late;
+    await p.screen("slow-queries");
+    await p.click("[data-act=qtab][data-arg=waits]");
+    await p.waitForSelector("td:has-text('The lock of fsync')");
+    await p.shot("waits");
+    await p.click("[data-act=qtab][data-arg=queries]");
+    await p.click("tr[data-act=slow]:has-text('insert')");
+    await p.waitForSelector("text=/The lock of fsync: [0-9]+ ms on average/");
+    await p.shot("waits-one");
+    await ended(other); await ended(p);
+  },
+
+  async "a replica set"() {
+    const server = await serve("--replSet", "r"), p = await open(server);
+    await p.waitForSelector("main .head h1");
+    p.refused = true;   // the set has no members yet
+    await p.screen("replication");
+    await p.waitForSelector("text=rs.initiate()");
+    await p.shot("replica-set-new");
+    await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${server.port}" }] } }`);
+    await wait(1500);
+    await p.click("text=Refresh");
+    await p.waitForSelector(`text=127.0.0.1:${server.port}`);
+    await p.waitForSelector("text=/primary/i");
+    await p.shot("replica-set");
+    await ended(p);
+  },
+};
+
+/** Texts whose contrast is under WCAG's 4.5 (3 if large). Runs in the page. */
+function contrast() {
+  const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+  const rgba = c => { canvas.clearRect(0, 0, 1, 1); canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); const [r, g, b, a] = canvas.getImageData(0, 0, 1, 1).data; return [r, g, b, a / 255] };
+  const over = (top, under) => under.map((u, i) => i < 3 ? top[i] * top[3] + u * (1 - top[3]) : 1);
+  const light = c => c.slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
+  const found = new Set();
+  for (const e of document.querySelectorAll("body *")) {
+    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true]")) continue;
+    const up = []; for (let x = e; x; x = x.parentElement) up.push(x);
+    const back = up.reverse().reduce((under, x) => over(rgba(getComputedStyle(x).backgroundColor), under), [255, 255, 255, 1]);
+    const s = getComputedStyle(e), [a, b] = [light(over(rgba(s.color), back)), light(back)].sort((x, y) => y - x), ratio = (a + .05) / (b + .05), px = parseFloat(s.fontSize);
+    if (ratio < (px >= 24 || px >= 18.66 && s.fontWeight >= 700 ? 3 : 4.5)) found.add(`${ratio.toFixed(2)} "${e.textContent.trim().slice(0, 30)}"`);
+  }
+  return [...found];
+}
+
+/** A process that a signal killed has no exit code. */
+function gone(process) { return process.exitCode !== null || process.signalCode !== null }
+
+let failed = 0;
+try {
+  for (const [name, f] of Object.entries(tests).filter(([n]) => n.includes(only))) {
+    let error;
+    try { await f() } catch (e) { error = e; failed++; if (shots) for (const x of browser.contexts()) for (const p of x.pages()) await p.screenshot({ path: `${shots}/failed-${failed}.png` }) }
+    for (const x of browser.contexts()) await x.close();
+    console.log(JSON.stringify({ id: "dashboard / " + name, area: "Users and security", feature: "Dashboard", status: error ? "fail" : "pass", detail: error ? `line ${/dashboard\.mjs:(\d+)/.exec(error.stack)?.[1]}: ${error.message}`.replace(/\x1b\[\d+m/g, "").slice(0, 700) : "" }));
+  }
+  for (const s of servers) if (/panicked/.test(s.log) || gone(s.process)) { failed++; console.error("a server stopped or failed inside: " + s.log) }
+} finally {
+  await browser.close();
+  for (const s of servers) {
+    if (!gone(s.process)) { const exit = new Promise(r => s.process.on("exit", r)); s.process.kill(); await exit }   // one that has ended says so no more
+    rmSync(s.home, { recursive: true });
+  }
+}
+process.exit(failed ? 1 : 0);

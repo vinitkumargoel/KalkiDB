@@ -2,7 +2,7 @@
 """Attacks the dashboard's web server: who gets in, who may do what, requests from other websites, broken requests, floods.
 usage: dashboard.py [--show] [--binary target/release/kalkidb] [--seconds 10] [--seed 1]
 
-Prints one JSON object per check and exits with 1 if one fails. tests/dashboard.mjs tries the pages themselves in a browser."""
+Prints one JSON object per check and exits with 1 if one fails. tests/programs/dashboard.mjs tries the pages themselves in a browser."""
 import argparse
 import concurrent.futures
 import http.client
@@ -26,11 +26,13 @@ import bson
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "../harness"))
 import servers
-from wire import Wire
+from common.wire import Wire
 
 PW = "correct horse battery"
 ROOT = {"createUser": "boss", "pwd": PW, "roles": ["root"], "$db": "admin"}
-FILES = ["/", "/app.css", "/bson.js", "/app.js", "/logo.svg", "/icon.svg", "/inter.woff2"]
+FILES = ["/", "/logo.svg", "/icon.svg", "/down.svg", "/geist.woff2", "/geist-mono.woff2",
+         "/app.css", "/charts.css", "/overview.css", "/metrics.css", "/logs.css", "/databases.css", "/explorer.css", "/queries.css", "/buckets.css", "/browser.css", "/access.css", "/search.css", "/connect.css",
+         "/bson.js", "/ui.js", "/shell.js", "/upload.js", "/file.js", "/files.js", "/storage.js", "/bucket.js", "/charts.js", "/overview.js", "/metrics.js", "/logs.js", "/databases.js", "/explorer.js", "/queries.js", "/buckets.js", "/browser.js", "/access.js", "/search.js", "/connect.js", "/app.js"]
 TESTS = []
 
 
@@ -390,8 +392,8 @@ def counters(b):
     same([after[i] - before[i] for i in (0, 1, 8, 10)], [20, 20, 20, 20])
     time.sleep(6)
     past = w.ask("past")
-    same((past["step"], past["most"], len(past["v"]) % 64), (5, 720, 0))
-    assert 1 <= len(past["v"]) // 64 <= 3
+    same((past["step"], past["most"], len(past["v"]) % 80), (5, 720, 0))
+    assert 1 <= len(past["v"]) // 80 <= 3
 
 
 # ---- broken requests and floods ----

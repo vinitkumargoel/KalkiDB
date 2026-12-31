@@ -1,0 +1,380 @@
+//! Commands about the server itself rather than its data.
+use crate::commands::table::{self, AtRouter, Command, Need, OnSecondary, row, NO_SESSION, UNPROFILED, URGENT, WRITES};
+use crate::base::report;
+use crate::base::report::say;
+use crate::commands::admin::VERSION;
+use crate::types::bson::*;
+use crate::commands::cmd::Cx;
+use crate::base::err::*;
+use crate::base::clock::now_ms;
+use crate::storage::store::{self, USES};
+use crate::base::sys;
+use crate::{commands::params, commands::status};
+use std::sync::atomic::Ordering::*;
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+pub const COMMANDS: &[Command] = &[
+    row("listCommands", list_commands, Need::None).with(NO_SESSION).router(AtRouter::Runs),
+    row("buildInfo", build_info, Need::Signed).alias(&["buildinfo"]).options(&[]).with(UNPROFILED).router(AtRouter::Runs),
+    row("features", features, Need::Signed).options(&["oidReset"]).router(AtRouter::Runs),
+    row("hostInfo", host_info, Need::Cluster("hostInfo")).options(&[]).router(AtRouter::Runs),
+    row("getCmdLineOpts", cmd_line, Need::Cluster("getCmdLineOpts")).options(&[]).router(AtRouter::Runs),
+    row("serverStatus", status::server_status, Need::Cluster("serverStatus")).pooled().with(URGENT | UNPROFILED).router(AtRouter::Runs),
+    row("connPoolStats", status::conn_pool_stats, Need::Cluster("connPoolStats")).router(AtRouter::Runs),
+    row("dropConnections", drop_connections, Need::Cluster("dropConnections")).options(&["hostAndPort"]).router(AtRouter::Runs),
+    row("top", top, Need::Cluster("top")),
+    row("lockInfo", lock_info, Need::Cluster("serverStatus")).options(&[]),
+    row("getLog", get_log, Need::Cluster("getLog")).options(&[]).router(AtRouter::Runs),
+    row("logRotate", log_rotate, Need::Cluster("logRotate")).options(&[]).router(AtRouter::Runs),
+    row("getParameter", params::get_parameter, Need::Cluster("getParameter")).router(AtRouter::Runs),
+    row("setParameter", params::set_parameter, Need::Cluster("setParameter")).router(AtRouter::Runs),
+    row("setFeatureCompatibilityVersion", set_version, Need::Cluster("setFeatureCompatibilityVersion"))
+        .options(&["confirm", "fromConfigServer", "dryRun", "downgradeOnDiskChanges", "phase", "timestamp"])
+        .with(WRITES)
+        .secondary(OnSecondary::Refuses),
+    row("shutdown", shutdown, Need::Cluster("shutdown")).pooled().options(&["force", "timeoutSecs"]).with(URGENT).router(AtRouter::Runs),
+    row("createSearchIndexes", search_indexes, Need::Ns("createSearchIndexes")).options(&["indexes"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("updateSearchIndex", search_indexes, Need::Ns("updateSearchIndex")).options(&["id", "name", "definition"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("dropSearchIndex", search_indexes, Need::Ns("dropSearchIndex")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
+    row("listSearchIndexes", search_indexes, Need::Ns("listSearchIndexes")).options(&["id", "name"]).secondary(OnSecondary::Refuses),
+];
+/// What stands where MongoDB has the commit it was built from.
+pub const BUILD: &str = concat!("kalkidb-", env!("CARGO_PKG_VERSION"));
+/// What MongoDB says about its commands: a name, letters for what holds of it, and the help text.
+const TABLE: &str = include_str!("commands.txt");
+
+/// Read once, as `traits` is asked for each command while the server starts.
+static SAID: LazyLock<Said> = LazyLock::new(|| {
+    let words = |l: &'static str| {
+        let mut w = l.split(' ');
+        (w.next().unwrap_or(""), w.next().unwrap_or(""))
+    };
+    let (names, traits) = TABLE.lines().map(words).unzip();
+    Said { names, traits }
+});
+/// The first two words of each line of TABLE.
+struct Said {
+    names: Vec<&'static str>,
+    traits: Vec<&'static str>,
+}
+
+/// The names of all commands of MongoDB, in order.
+pub fn names() -> &'static [&'static str] {
+    &SAID.names
+}
+/// Where a command stands among those names.
+pub fn place(name: &str) -> Option<usize> {
+    names().binary_search(&name).ok()
+}
+/// The letters for what MongoDB says of the command that stands there.
+pub fn traits(place: usize) -> &'static str {
+    SAID.traits.get(place).copied().unwrap_or("")
+}
+/// The commands about Atlas Search, which only Atlas has.
+fn search_indexes(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.ns()?;
+    let name = cx.name;
+    let missing = |f: &str| crate::base::err::missing(&format!("{name}.{f}"));
+    match name {
+        "createSearchIndexes" => {
+            let Some(l) = get(cx.body, b"indexes") else { return missing("indexes") };
+            if l.t != ARRAY {
+                return err(TYPE, format!("BSON field '{name}.indexes' is the wrong type '{}', expected type 'array'", type_name(l.t)));
+            }
+            if iter(l.v).any(|i| i.t == DOC && get(i.v, b"definition").is_none()) {
+                return missing("indexes.definition");
+            }
+        }
+        "updateSearchIndex" if get(cx.body, b"definition").is_none() => return missing("definition"),
+        _ => {}
+    }
+    err(crate::pipeline::parse::NEEDS_ATLAS, crate::pipeline::stages::info::no_search_indexes())
+}
+/// What a command does, in MongoDB's words.
+pub fn help(name: &str) -> String {
+    let line = TABLE.lines().filter_map(|l| l.strip_prefix(name)?.strip_prefix(' ')).next().unwrap_or("");
+    line.split_once(' ').map_or("", |x| x.1).replace("\\n", "\n")
+}
+fn list_commands(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let d = o.begin_el(DOC, b"commands");
+    for l in TABLE.lines() {
+        let mut w = l.splitn(3, ' ');
+        let (name, traits, help) = (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""));
+        if table::find(name).is_none() {
+            continue;
+        }
+        let is = |c: char| traits.contains(c);
+        let x = o.begin_el(DOC, name.as_bytes());
+        o.str("help", &help.replace("\\n", "\n"));
+        o.bool("requiresAuth", is('r'));
+        o.bool("requiresAuthzChecks", is('z'));
+        o.bool("secondaryOk", is('s'));
+        o.bool("adminOnly", is('a'));
+        if is('o') {
+            o.bool("secondaryOverrideOk", true);
+        }
+        let api = |c| V::array(is(c).then(|| V::str("1"))).b;
+        o.raw(ARRAY, b"apiVersions", &api('1'));
+        o.raw(ARRAY, b"deprecatedApiVersions", &api('d'));
+        o.end(x);
+    }
+    o.end(d);
+    Ok(())
+}
+
+// ---- the log ----
+
+fn get_log(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("getLog", "s!")])?;
+    let name = cx.arg.as_str().unwrap_or("");
+    let (all, lines) = match name {
+        "*" => {
+            o.raw(ARRAY, b"names", &V::array([V::str("global"), V::str("startupWarnings")]).b);
+            return Ok(());
+        }
+        "global" => report::latest(),
+        "startupWarnings" => report::warnings(),
+        _ => return err(OPERATION_FAILED, format!("No log named '{name}'")),
+    };
+    o.int("totalLinesWritten", all as i64);
+    o.raw(ARRAY, b"log", &V::array(lines.iter().map(|l| V::str(l))).b);
+    Ok(())
+}
+/// Begins a new log file. What goes to standard error has none.
+fn log_rotate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    match cx.arg.as_str() {
+        Some("server") => rotated(),
+        Some(_) => err(NO_SUCH_KEY, "Log rotation failed due to one or more errors"),
+        None if cx.arg.is_num() || cx.arg.t == BOOL => rotated(),
+        None => err(TYPE, format!("BSON field 'logRotate.logRotate' is the wrong type '{}', expected types '[bool, string]'", type_name(cx.arg.t))),
+    }
+}
+
+fn rotated() -> Res<()> {
+    match crate::commands::diary::rotate() {
+        Some(Err(e)) => err(LOG_WRITE_FAILED, format!("the log files can't be written: {e}")),
+        _ => Ok(()),
+    }
+}
+
+// ---- what the server is ----
+
+fn build_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.str("version", VERSION);
+    o.raw(ARRAY, b"versionArray", &V::array(VERSION.split('.').map(|x| V::i32(x.parse().unwrap_or(0))).chain([V::i32(0)])).b);
+    o.str("gitVersion", BUILD);
+    o.raw(ARRAY, b"modules", EMPTY);
+    o.str("allocator", "system");
+    o.str("javascriptEngine", "kalkidb");
+    o.str("sysinfo", "deprecated");
+    let d = o.begin_el(DOC, b"openssl");
+    o.str("running", "rustls");
+    o.str("compiled", "rustls");
+    o.end(d);
+    let d = o.begin_el(DOC, b"buildEnvironment");
+    o.str("distarch", std::env::consts::ARCH);
+    o.str("target_arch", std::env::consts::ARCH);
+    o.str("target_os", std::env::consts::OS);
+    o.end(d);
+    o.i32("bits", 64);
+    o.bool("debug", cfg!(debug_assertions));
+    o.i64("maxBsonObjectSize", crate::types::bson::MAX_DOC as i64);
+    o.raw(ARRAY, b"storageEngines", &V::array([V::str("kalkidb")]).b);
+    o.bool("opentelemetry", false);
+    Ok(())
+}
+/// The number that `features` gives this process.
+static MACHINE: Mutex<Option<i32>> = Mutex::new(None);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&MACHINE, None);
+}
+fn features(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let new = || (crate::base::chance::random_u64() >> 33) as i32;
+    let mut m = MACHINE.lock().unwrap();
+    let old = *m.get_or_insert_with(new);
+    let d = o.begin_el(DOC, b"js");
+    o.bool("utf8", true);
+    o.end(d);
+    if get(cx.body, b"oidReset").is_some_and(|e| e.truthy()) {
+        o.i32("oidMachineOld", old);
+        *m = Some(new());
+    }
+    o.i32("oidMachine", m.unwrap_or(old));
+    Ok(())
+}
+fn host_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let read = |f: &str| std::fs::read_to_string(f).unwrap_or_default().trim().to_string();
+    let h = sys::host();
+    let page = sys::page_size() as i64;
+    let pages = sys::pages();
+    let d = o.begin_el(DOC, b"system");
+    o.date("currentTime", now_ms());
+    o.str("hostname", &cx.srv.host());
+    o.i32("cpuAddrSize", 64);
+    o.i64("memSizeMB", (pages * page) >> 20);
+    o.i64("memLimitMB", (crate::base::work::machine() >> 20) as i64);
+    o.i32("numCores", sys::cores() as i32);
+    o.i32("numCoresAvailableToProcess", std::thread::available_parallelism().map_or(1, |n| n.get()) as i32);
+    o.int("numPhysicalCores", h.cores);
+    o.int("numCpuSockets", h.sockets);
+    o.str("cpuArch", std::env::consts::ARCH);
+    o.bool("numaEnabled", h.nodes > 1);
+    o.int("numNumaNodes", h.nodes as i64);
+    o.end(d);
+    let d = o.begin_el(DOC, b"os");
+    o.str("type", h.kind);
+    o.str("name", &h.name);
+    o.str("version", &h.version);
+    o.end(d);
+    let d = o.begin_el(DOC, b"extra");
+    o.str("versionString", &h.about);
+    o.str("libcVersion", &h.libc);
+    o.str("kernelVersion", &h.kernel);
+    o.str("cpuString", &h.cpu);
+    o.str("cpuFrequencyMHz", &h.mhz);
+    o.str("cpuFeatures", &h.features);
+    o.i64("pageSize", page);
+    o.int("numPages", pages);
+    o.int("maxOpenFiles", proc_limit());
+    // which of the values between spaces is in brackets
+    let set = |f: &str| read(&format!("/sys/kernel/mm/transparent_hugepage/{f}")).split(['[', ']']).nth(1).unwrap_or("").to_string();
+    o.str("thp_enabled", &set("enabled"));
+    o.str("thp_defrag", &set("defrag"));
+    o.str("thp_max_ptes_none", &read("/sys/kernel/mm/transparent_hugepage/khugepaged/max_ptes_none"));
+    o.str("overcommit_memory", &read("/proc/sys/vm/overcommit_memory"));
+    o.bool("glibc_rseq_present", h.rseq);
+    o.bool("glibc_pthread_rseq_disabled", std::env::var("GLIBC_TUNABLES").is_ok_and(|t| t.contains("glibc.pthread.rseq=0")));
+    let a = o.begin_el(ARRAY, b"mountInfo");
+    for (i, l) in read("/proc/self/mountinfo").lines().enumerate() {
+        // the number of further fields varies, and a dash ends them
+        let (l, rest) = l.split_once(" - ").unwrap_or((l, ""));
+        let (f, g): (Vec<&str>, Vec<&str>) = (l.splitn(7, ' ').collect(), rest.split(' ').collect());
+        let (f, g) = (|i: usize| f.get(i).copied().unwrap_or(""), |i: usize| g.get(i).copied().unwrap_or(""));
+        let (major, minor) = f(2).split_once(':').unwrap_or_default();
+        let d = o.begin_el(DOC, &idx(i));
+        for (k, v) in [("mountId", f(0)), ("parentId", f(1)), ("major", major), ("minor", minor)] {
+            o.i32(k, v.parse().unwrap_or(0));
+        }
+        for (k, v) in [("root", f(3)), ("mountPoint", f(4)), ("options", f(5)), ("fields", f(6)), ("type", g(0)), ("source", g(1)), ("superOpt", g(2))] {
+            o.str(k, v);
+        }
+        o.end(d);
+    }
+    o.end(a);
+    o.end(d);
+    Ok(())
+}
+fn proc_limit() -> i64 {
+    sys::most_files().min(i64::MAX as u64) as i64
+}
+/// The command line as a document, as getCmdLineOpts shows it. Set once the server is ready.
+pub static PARSED: OnceLock<Vec<u8>> = OnceLock::new();
+/// The arguments of this process. Passwords are left out.
+fn arguments() -> Vec<String> {
+    const SECRET: [&str; 4] = ["--tlsCertificateKeyFilePassword", "--tlsClusterPassword", "--sslPEMKeyPassword", "--sslClusterPassword"];
+    let (mut v, mut hide) = (vec![], false);
+    for a in std::env::args() {
+        let secret = a.split_once('=').filter(|(k, _)| SECRET.contains(k)).map(|(k, _)| format!("{k}=<password>"));
+        let next = SECRET.contains(&&a[..]);
+        v.push(if hide { "<password>".into() } else { secret.unwrap_or(a) });
+        hide = next && !hide;
+    }
+    v
+}
+fn cmd_line(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.raw(ARRAY, b"argv", &V::array(arguments().iter().map(|a| V::str(a))).b);
+    o.doc("parsed", PARSED.get().map_or(EMPTY, |p| p));
+    Ok(())
+}
+
+// ---- small ones ----
+
+/// Commands here take no locks that others could wait for long.
+fn lock_info(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    o.raw(ARRAY, b"lockInfo", EMPTY);
+    Ok(())
+}
+/// Closes the server's own connections to others, of which there are none.
+fn drop_connections(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("hostAndPort", "a!")])?;
+    for (i, h) in get(cx.body, b"hostAndPort").iter().flat_map(|a| a.items()).enumerate() {
+        if h.is_nullish() {
+            continue;
+        }
+        let Some(s) = h.as_str() else { return err(TYPE, format!("BSON field 'dropConnections.hostAndPort.{i}' is the wrong type '{}', expected type 'string'", type_name(h.t))) };
+        // [::1]:27017 has colons of its own
+        let (name, port) = match s.rfind(']') {
+            Some(i) => (&s[..=i], s[i + 1..].strip_prefix(':')),
+            None => s.split_once(':').map_or((s, None), |(h, p)| (h, Some(p))),
+        };
+        if name.is_empty() {
+            return err(PARSE, format!("Empty host component parsing HostAndPort from \"{s}\""));
+        }
+        if port.is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0)) {
+            return err(PARSE, format!("Bad digit or port number out of range parsing HostAndPort from \"{s}\""));
+        }
+    }
+    Ok(())
+}
+/// Data files have one format, so all there is to do is to agree.
+fn set_version(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    if let Some(e) = get(cx.body, b"confirm").filter(|e| !e.is_nullish() && e.t != BOOL && !e.is_num()) {
+        return err(TYPE, format!("BSON field 'setFeatureCompatibilityVersion.confirm' is the wrong type '{}', expected types '[double, decimal, bool, int, long]'", type_name(e.t)));
+    }
+    cx.fields(&[("setFeatureCompatibilityVersion", "s!")])?;
+    let v = cx.arg.as_str().unwrap_or("");
+    if !matches!(v, crate::commands::admin::FCV | "8.3" | "8.0") {
+        return err(4926900, format!("Invalid feature compatibility version value '{v}'. Expected one of the following versions: ''9.0', '8.3', '8.0'."));
+    }
+    if !get(cx.body, b"confirm").is_some_and(|c| c.truthy()) {
+        return err(7369100, "To proceed with the FCV downgrade, please re-run this command with 'confirm: true'.");
+    }
+    if v != crate::commands::admin::FCV {
+        return err(ILLEGAL_OPERATION, "this server always works as version 9.0");
+    }
+    Ok(())
+}
+fn shutdown(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    cx.fields(&[("force", "f"), ("timeoutSecs", "n")])?;
+    say('I', "COMMAND", "asked to stop");
+    cx.srv.repl.iter().for_each(|r| r.leave(cx.srv));
+    cx.srv.quit.store(true, Release);
+    Ok(())
+}
+
+/// How often and for how long commands used each collection.
+fn top(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let all: Vec<_> = cx.srv.db.catalog()?.colls.values().map(|c| (c.ns.clone(), c.used())).filter(|c| c.1.iter().any(|n| *n > 0)).collect();
+    let t = o.begin_el(DOC, b"totals");
+    o.str("note", "all times in microseconds");
+    for (ns, n) in all {
+        let kinds = |pick: &[usize]| [0, 1].map(|i| pick.iter().map(|k| n[2 * k + i]).sum::<u64>());
+        let c = o.begin_el(DOC, ns.as_bytes());
+        for (name, pick) in [("total", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9][..]), ("readLock", &store::READS), ("writeLock", &store::WRITES), (USES[0], &[0]), (USES[1], &[1]), (USES[2], &[2]), (USES[3], &[3]), (USES[4], &[4]), (USES[5], &[5, 6, 7, 8, 9])] {
+            let [count, time] = kinds(pick);
+            let x = o.begin_el(DOC, name.as_bytes());
+            o.int("time", time as i64);
+            o.int("count", count as i64);
+            o.end(x);
+        }
+        o.end(c);
+    }
+    o.end(t);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An application never reads a command line, so what it warns about must not pile up for as long as it runs.
+    #[test]
+    fn startup_warnings_have_an_end() {
+        for i in 0..1100 {
+            say('W', "CONTROL", &format!("warning {i}"));
+        }
+        assert!(report::warnings().0 <= 1024);
+    }
+}

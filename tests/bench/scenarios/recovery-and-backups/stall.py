@@ -1,5 +1,5 @@
 """stall.py DB COUNT: the slowest request in 2.5 s windows with 64 mixed connections, by turns with and without a createBackup (command only, no copying)."""
-from common import *
+from shared import *
 import threading
 db="kalkidb"; n=5000000; p=pristine(db,n); cp(p,"run"); os.sync(); s=Server(db,"run"); load("read",64,1,4,n,cpus="2")
 for i in range(int(sys.argv[1])):
