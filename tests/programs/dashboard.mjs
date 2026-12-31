@@ -208,8 +208,11 @@ const tests = {
     same(Object.entries(styled).filter(([c, f]) => f.size > 1 && !["tip", "stats", "log-bars"].includes(c)).map(([c, f]) => [c, ...f]), []);
     // what each script puts into the shared lists, looked at after each of them
     await p.addInitScript(() => { window.twice = []; const had = {}; window.noted = (f, lists) => { for (const [l, o] of Object.entries(lists)) for (const [k, v] of Object.entries(o)) { const id = `${l}.${k}`; if (had[id] && had[id][1] !== v) twice.push(`${id} of ${had[id][0]} and ${f}`); if (had[id]?.[1] !== v) had[id] = [f, v] } } });
+    // one after the other: r.fetch() has a connection for each, and they would be more than the dashboard answers at a time. A browser has six
+    let before = Promise.resolve();
+    const inTurn = r => before = before.then(() => r.fetch());
     await p.route("**/*.js", async r => {
-      const got = await r.fetch(), f = new URL(r.request().url()).pathname.slice(1);
+      const got = await inTurn(r), f = new URL(r.request().url()).pathname.slice(1);
       await r.fulfill({ response: got, body: `${await got.text()}\n;{ const l = {}; try { l.ACT = ACT } catch { } try { l.FORMS = FORMS } catch { } try { l.V = V } catch { } noted(${JSON.stringify(f)}, l) }` });
     });
     await p.goto(server.base + "/");

@@ -52,7 +52,7 @@ ${!safe && !near ? alert("<b>Others on the network could read your password.</b>
 ${first ? "" : '<details><summary>Another authentication database</summary><label>Authentication database<input name="db" placeholder="admin" autocomplete="off" autocapitalize="none" spellcheck="false"></label></details>'}
 <p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button>${ME.sso && !first ? `<a class="btn t-sso" href="/sso/start">Sign in with ${esc(ME.sso)}</a>` : ""}</form>
 <footer class="help">${first ? "Only a browser on the server's own machine sees this page." : "You see what your user has access to. A sign-in lasts 12 hours."}</footer></div>
-<div class="a-poster"><img src="logo.svg" alt="KalkiDB"><ul>${[["databases", "Databases", "Works with MongoDB drivers"], ["buckets", "Buckets", "Works with S3 tools"], ["metrics", "Metrics", "Live, and for the last 24 hours"]].map(([k, t, text]) => `<li>${sign(k)}<span><b>${t}</b><span>${text}</span></span></li>`).join("")}</ul></div></div>`;
+<div class="a-poster"><img src="logo.svg" alt="KalkiDB"><ul>${[["databases", "Databases", "Works with MongoDB drivers"], ["buckets", "Buckets", "Works with S3 tools"], ["metrics", "Metrics", "Live, and for the last 30 days"]].map(([k, t, text]) => `<li>${sign(k)}<span><b>${t}</b><span>${text}</span></span></li>`).join("")}</ul></div></div>`;
 };
 /** Starts the page afresh, so that nothing is left of what another user saw. */
 async function enter(path, f) {
@@ -433,6 +433,7 @@ async function loadServer() {
   // dbStats tells of the disk, and needs the name of a database that this user may read
   const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
   const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, may(loadBackups())]);
+  D.kept = await may(own("settings"));
   Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
 }
 const memoryOf = () => Number(D.now.all[MEMORY]) * 1024;
@@ -463,10 +464,15 @@ const securityTab = () => { const all = audit(), open = all.filter(c => /bad|war
 <section><h2>Ports</h2>${table(["Service", "Port", "Reachable from"], doors().map(([p, t, port, from, option]) => `<tr><td><span class="named">${sign(p)}<b>${t}</b></span></td><td class="mono">${port || '<span class="help">Off</span>'}</td><td>${port ? from : `<span class="help">Turn it on with <code>${option}</code></span>`}</td></tr>`))}</section>` };
 const flat = (d, at = "") => Object.entries(d || {}).flatMap(([k, v]) => v && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype ? flat(v, `${at}${k}.`) : [[at + k, v]]);
 const worth = v => typeof v === "boolean" ? v ? "On" : "Off" : typeof v === "number" || typeof v === "bigint" ? num(v) : Array.isArray(v) ? v.map(worth).join(", ") : String(v?.valueOf() ?? "");
+/** What is known of a setting that was changed here: whether it is saved, and whether the command line wins over it. */
+function keptNote(k) {
+  if (!D.kept?.saved.includes(k)) return "";
+  return `<span class="a-kept">${D.kept.fixed.includes(k) ? badge("The command line wins on restart", "warn") : badge("Saved")}${btn("unkeep", "Reset", "link", k)}</span>`;
+}
 function settingsTab() {
   const p = D.params, options = flat(D.opts?.parsed);
   if (!p) return alert(explained({ code: 13 }), "info");
-  return `<p class="help">Changes apply immediately and are lost on restart. To keep one, start the server with <code>--setParameter name=value</code>.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="settings-list">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row"><span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div></section>`).join("")
+  return `<p class="help">Changes apply immediately and are kept through restarts. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="settings-list">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>${keptNote(k)}`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row"><span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div></section>`).join("")
     + (options.length ? `<section><h2>Startup options</h2><p class="help">Changing one needs a restart.</p>${table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`))}</section>` : "");
 }
 const SERVER_PAGE = {
@@ -562,8 +568,9 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
   refuse: id => ask("Refuse this change?", `<label>Reason<input name="why" maxlength="500" autocomplete="off" placeholder="Not needed"><span class="help">The agent reads it, so it can tell it what to do instead.</span></label>`, "Refuse", async f => { await askAgents("refuse", { write: id, why: f.get("why") }); await again(); say("Refused. Nothing was changed.") }),
 
   servertab: k => { S.servertab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
-  flip: async k => { const to = !D.params[k]; try { await cmd("admin", { setParameter: 1, [k]: to }) } finally { await again() } $(`[role=switch][name=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
-  tune: k => { const [, name, help, unit, times = 1] = tuned(k); ask(name, `<label>${unit ? `In ${unit === "ms" ? "milliseconds" : unit}` : "How many"}<input name="n" inputmode="numeric" value="${Number(D.params[k]) / times}" autocomplete="off"></label><p class="help">${help} Applies immediately, and is lost on restart.</p>`, "Save", async f => { if (!/^\d{1,9}$/.test(f.get("n").trim())) throw Error("Give a whole number."); await cmd("admin", { setParameter: 1, [k]: +f.get("n") * times }); await again(); say("Saved.") }) },
+  flip: async k => { const to = !D.params[k]; try { await own("setting", { set: { [k]: to } }) } finally { await again() } $(`[role=switch][name=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
+  tune: k => { const [, name, help, unit, times = 1] = tuned(k); ask(name, `<label>${unit ? `In ${unit === "ms" ? "milliseconds" : unit}` : "How many"}<input name="n" inputmode="numeric" value="${Number(D.params[k]) / times}" autocomplete="off"></label><p class="help">${help} Applies immediately, and is kept through restarts.</p>`, "Save", async f => { if (!/^\d{1,9}$/.test(f.get("n").trim())) throw Error("Give a whole number."); await own("setting", { set: { [k]: +f.get("n") * times } }); await again(); say("Saved.") }) },
+  unkeep: async k => { try { await own("setting", { reset: k }) } finally { await again() } say(`${tuned(k)[1]}: back to what the server started with.`) },
   certs: async () => { await cmd("admin", { rotateCertificates: 1 }); await again(); say("The certificate was read again.") },
 });
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));

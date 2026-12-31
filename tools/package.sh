@@ -35,7 +35,7 @@ docs() { # <directory>
     sed -i -E "s#\]\(\.\./\.\./#]($web/#g; s#\]\(data#]($web/docs/scenarios/data#g" "$1"/docs/scenarios/*.md
     cp "$work/source/LICENSE" "$1/"
     cp "$work"/source/src/types/*LICENSE.txt "$1/licenses/"
-    cp "$work/source/src/doors/web/inter-LICENSE.txt" "$1/licenses/"
+    cp "$work/source/src/doors/web/geist-LICENSE.txt" "$1/licenses/"
     cp "$work/source/src/language/stem/LICENSE" "$1/licenses/stem-LICENSE.txt"
 }
 for kind; do

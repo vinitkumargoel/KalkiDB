@@ -1,8 +1,10 @@
-//! What the dashboard shows of the past, in memory only: a day of the server's counters, and the last slow operations.
+//! What the dashboard shows of the past: a month of the server's counters, kept in a file, and the last slow operations, in memory only.
 use crate::commands::admin;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::diary;
+use crate::commands::past_file::{History, Point};
+use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::sys;
 use crate::commands::waiting;
@@ -65,13 +67,12 @@ fn binary(bytes: impl Iterator<Item = u8>) -> Vec<u8> {
     o
 }
 
-/// Seconds between two points, and how many are kept: an hour of short steps and a day of long ones.
-const STEPS: [(u64, usize); 2] = [(5, 720), (60, 1440)];
+/// Seconds between two points, and how many are kept: an hour of short steps, a day of minutes and a month of quarters of an hour.
+const STEPS: [(u32, usize); 3] = [(5, 720), (60, 1440), (900, 2880)];
 struct Past {
     last: (Instant, Values),
-    kept: [VecDeque<[f32; N]>; 2],
-    /// How many short steps there were.
-    steps: u64,
+    kept: [VecDeque<Point<N>>; 3],
+    file: History<N>,
 }
 /// Only the server with a dashboard keeps these, and a process has one of those at most.
 static PAST: Mutex<Option<Past>> = Mutex::new(None);
@@ -81,14 +82,67 @@ pub fn forked() {
     crate::base::fork::renew(&PAST, None);
     crate::base::fork::renew(&SLOW, VecDeque::new());
 }
-/// Starts keeping both, unless that has been done. The rings have their full size at once, but the system gives them memory only as they fill.
+fn seconds() -> u32 {
+    (now_ms() / 1000) as u32
+}
+/// Is a point of this tier too old to be kept? Or from a clock that was ahead?
+fn gone(tier: usize, at: u32, now: u32) -> bool {
+    let (step, most) = STEPS[tier];
+    at > now + 60 || now.saturating_sub(at) > step * most as u32
+}
+impl Past {
+    fn put(&mut self, tier: usize, p: Point<N>) {
+        let (step, most) = STEPS[tier];
+        let all = &mut self.kept[tier];
+        // (a clock that was set back)
+        while all.back().is_some_and(|x| x.0 > p.0) {
+            all.pop_back();
+        }
+        while all.front().is_some_and(|x| all.len() >= most || p.0 - x.0 > step * most as u32) {
+            all.pop_front();
+        }
+        all.push_back(p);
+    }
+    fn add(&mut self, tier: usize, p: Point<N>) {
+        // the first point of a new minute, or quarter of an hour, ends the one before: its mean goes to the next tier
+        if let Some(step) = STEPS.get(tier + 1).map(|s| s.0)
+            && let Some(was) = self.kept[tier].back().map(|x| x.0)
+            && was / step != p.0 / step
+        {
+            let (mut mean, mut n) = ([0.0; N], 0);
+            for x in self.kept[tier].iter().rev().take_while(|x| x.0 / step == was / step) {
+                (0..N).for_each(|i| mean[i] += x.1[i]);
+                n += 1;
+            }
+            mean.iter_mut().for_each(|x| *x /= n as f32);
+            self.add(tier + 1, (was, mean));
+        }
+        self.put(tier, p);
+        self.file.add(tier, &p);
+    }
+    fn rewrite(&mut self) {
+        let all = self.kept.iter().enumerate().flat_map(|(t, k)| k.iter().map(move |p| (t, p)));
+        self.file.rewrite(all);
+    }
+}
+/// Starts keeping both, unless that has been done, with what an earlier run has left in the data folder. The system gives the
+/// rings memory only as they fill.
 pub fn start(srv: &Server) {
     let mut p = PAST.lock().unwrap();
     if p.is_some() {
         return;
     }
+    let file = History::new(&srv.db.dir);
     let kept = STEPS.map(|s| VecDeque::with_capacity(s.1));
-    *p = Some(Past { last: (Instant::now(), values(srv)), kept, steps: 0 });
+    let mut past = Past { last: (Instant::now(), values(srv)), kept, file };
+    let now = seconds();
+    for (tier, point) in past.file.read() {
+        if tier < STEPS.len() && !gone(tier, point.0, now) {
+            past.put(tier, point);
+        }
+    }
+    past.rewrite();
+    *p = Some(past);
 }
 /// Called every second or so: notes the counters when it is time.
 pub fn tick(srv: &Server) {
@@ -102,38 +156,35 @@ pub fn tick(srv: &Server) {
     let mut point = [0.0; N];
     (0..N).for_each(|i| point[i] = if i < SUMS { (v[i] - p.last.1[i]).max(0.0) / secs } else { v[i] } as f32);
     p.last = (Instant::now(), v);
-    let add = |all: &mut VecDeque<[f32; N]>, most, x| {
-        if all.len() == most {
-            all.pop_front();
-        }
-        all.push_back(x);
-    };
-    add(&mut p.kept[0], STEPS[0].1, point);
-    // every twelfth point ends a minute
-    p.steps += 1;
-    if p.steps % 12 == 0 {
-        let mut mean = [0.0; N];
-        let short = &p.kept[0];
-        short.iter().skip(short.len() - 12.min(short.len())).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] / 12.0));
-        add(&mut p.kept[1], STEPS[1].1, mean);
+    p.add(0, (seconds(), point));
+    // more of the file is old than not, or writing to it failed
+    let most: usize = STEPS.iter().map(|s| s.1).sum();
+    if p.file.points > 2 * most || p.file.lost() && p.file.points % 12 == 0 {
+        p.rewrite();
     }
 }
 /// The mean of each value over the last seconds, or as many as are known, and how many those are.
 pub fn lately(secs: u64) -> Option<(u64, Values)> {
     let p = PAST.lock().unwrap();
     let all = &p.as_ref()?.kept[0];
-    let n = all.len().min((secs / STEPS[0].0) as usize);
+    let (now, step) = (seconds(), STEPS[0].0 as u64);
+    let recent = |x: &&Point<N>| now.saturating_sub(x.0) as u64 <= secs + step;
+    let n = all.iter().rev().take_while(recent).count().min((secs / step) as usize);
     let mut mean = [0.0; N];
-    all.iter().rev().take(n).for_each(|x| (0..N).for_each(|i| mean[i] += x[i] as f64 / n as f64));
-    (n > 0).then_some((n as u64 * STEPS[0].0, mean))
+    all.iter().rev().take(n).for_each(|x| (0..N).for_each(|i| mean[i] += x.1[i] as f64 / n as f64));
+    (n > 0).then_some((n as u64 * step, mean))
 }
-/// The points of an hour, or of a day with {day: true}: 32-bit fractions, N for each point, the newest last.
+/// The points of an hour, of a day with {day: true}, or of a month with {month: true}: 32-bit fractions, N for each point, the
+/// newest last. `ago` says how many seconds old each one is, as there are gaps where the server did not run.
 pub fn past(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    let i = opt_bool(cx.body, "day", false) as usize;
+    let i = if opt_bool(cx.body, "month", false) { 2 } else { opt_bool(cx.body, "day", false) as usize };
     let p = PAST.lock().unwrap();
+    let now = seconds();
+    let shown = || p.iter().flat_map(|p| p.kept[i].iter()).filter(move |x| !gone(i, x.0, now));
     o.i32("step", STEPS[i].0 as i32);
     o.i32("most", STEPS[i].1 as i32);
-    o.raw(BIN, b"v", &binary(p.iter().flat_map(|p| p.kept[i].iter().flatten()).flat_map(|x| x.to_le_bytes())));
+    o.raw(BIN, b"v", &binary(shown().flat_map(|x| x.1).flat_map(|x| x.to_le_bytes())));
+    o.raw(BIN, b"ago", &binary(shown().flat_map(|x| (now.saturating_sub(x.0) as f32).to_le_bytes())));
     Ok(())
 }
 
@@ -152,6 +203,9 @@ pub fn watch(ms: i64) {
 /// From how many milliseconds on an operation is slow.
 pub fn limit(ms: i64) {
     LIMIT.store(ms * 1000, Relaxed);
+}
+pub fn slow_ms() -> i64 {
+    LIMIT.load(Relaxed) / 1000
 }
 /// Is there a list of slow operations?
 pub fn watched() -> bool {
@@ -256,15 +310,6 @@ pub fn slow(_: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
-pub fn set_limit(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let ms = opt_int(cx.body, "ms", -1);
-    if !(1..=3_600_000).contains(&ms) {
-        return bad("The limit has to be from 1 to 3600000 milliseconds");
-    }
-    limit(ms);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

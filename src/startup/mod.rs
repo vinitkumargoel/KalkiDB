@@ -12,7 +12,7 @@ use crate::backups::{self, keeper, restore, tool};
 use crate::base::stop::{on_quit, quit};
 use crate::base::{sys, work};
 use crate::base::report::say;
-use crate::commands::{cmd::Server, diary, params, recent, state};
+use crate::commands::{cmd::Server, diary, kept, params, recent, state};
 use crate::doors::{self, agents, dashboard, files, http, s3, web_server};
 use crate::network::{net, tls::Tls, unread};
 use crate::pipeline::stages::out;
@@ -134,6 +134,10 @@ fn serve() {
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
     let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
+    // (a router's folder is gone when it ends)
+    if o.part != Part::Router {
+        kept::load(Path::new(&o.dir), |name| o.names(name));
+    }
     open_doors(&mut o, &srv);
     let ready = || {
         let free = if o.auth { "" } else { ", no sign-in required" };
