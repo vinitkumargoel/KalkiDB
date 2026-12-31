@@ -1,0 +1,31 @@
+---
+// All pages of the guide, for the column at the side and the menu on a phone.
+import { allPages, grouped, href } from "./pages";
+interface Props {
+  here: string;
+}
+const { here } = Astro.props;
+const groups = grouped(await allPages());
+---
+
+{
+  groups.map((group) => (
+    <section>
+      <p class="group">{group.name}</p>
+      <ul>
+        {group.pages.map((page) => (
+          <li><a href={href(page)} aria-current={page.id === here ? "page" : undefined}>{page.data.title}</a></li>
+        ))}
+      </ul>
+    </section>
+  ))
+}
+
+<style>
+  section + section { margin-top: 1.5rem; }
+  .group { margin-bottom: 0.25rem; font-size: 0.875rem; font-weight: 600; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  a { display: block; padding: 0.3rem 0.75rem; border-left: 2px solid var(--line); color: var(--muted); font-size: 0.9375rem; line-height: 1.4; text-decoration: none; }
+  a:hover { color: var(--ink); border-color: var(--edge); }
+  a[aria-current] { border-color: var(--accent); color: var(--ink); font-weight: 500; }
+</style>

@@ -63,7 +63,7 @@ const RUNNING = { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true } }, {
 const pollOps = async () => D.ops = await list("admin", RUNNING);
 async function pollConns() {
   D.conns = await list("admin", { aggregate: 1, pipeline: [{ $currentOp: { allUsers: true, idleConnections: true } }, { $match: { client: { $exists: true }, appName: { $ne: "KalkiDB dashboard" } } },
-    { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", user: { $first: "$effectiveUsers.user" }, from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
+    { $group: { _id: { app: "$appName", driver: "$clientMetadata.driver.name", version: "$clientMetadata.driver.version", from: { $first: { $getField: { field: "captures", input: { $regexFind: { input: "$client", regex: "^(.*):[0-9]+$" } } } } } }, n: { $sum: 1 } } },
     { $sort: { n: -1 } }, { $limit: 100 }], cursor: { batchSize: 100 } });
 }
 

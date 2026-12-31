@@ -33,7 +33,7 @@ link = s3.generate_presigned_url("get_object", Params={"Bucket": "photos", "Key"
 3. Copy the id and the secret. The secret is shown once.
 
 The same page finds, shows, uploads, moves and copies files, brings back older versions and deleted files, gives several as one zip, and has the settings of each bucket. It works without `--s3` too: only programs and links need
-that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives with a button. [More about it](dashboard.md#files)
+that. Users need `read` or `readWrite` on `kalkidb_files` for it, which the page Users gives under "Bucket access". [More about it](dashboard.md#files)
 
 ### Keys from a script
 
