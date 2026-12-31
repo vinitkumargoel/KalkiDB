@@ -6,7 +6,12 @@ group: Start here
 order: 5
 ---
 
-Try this MongoDB alternative beside MongoDB first. Nothing in steps 1 to 5 changes your MongoDB server. You need [KalkiDB](install.md), and `mongodump` and `mongorestore` from MongoDB's Database Tools.
+Try KalkiDB beside MongoDB first, on a copy of your data. Nothing in steps 1 to 5 changes your MongoDB server. You need [KalkiDB](install.md), and `mongodump` and `mongorestore` from MongoDB's Database Tools.
+
+**Stay with MongoDB for now** if your application needs Queryable Encryption, Atlas Search, `$vectorSearch` or FIPS mode, because they aren't there. For anything else, [look up the feature](/mongodb-compatibility#features).
+
+> [!NOTE]
+> KalkiDB is in beta, and nobody has run it in production. Keep MongoDB, or a copy of the data, until you are sure.
 
 ## 1. Start KalkiDB on another port
 
@@ -27,7 +32,14 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
   mongorestore --uri mongodb://localhost:27018 --archive
 ```
 
-Documents, indexes, collection options and views come along. Leave out `--db shop` to copy all databases. If your MongoDB asks for a sign-in, put name and password into its address. Users don't come along: [make them anew](security.md#give-each-application-a-user).
+Leave out `--db shop` to copy all databases. If your MongoDB asks for a sign-in, put name and password into its address.
+
+| | |
+| --- | --- |
+| Documents, indexes, views, collection options | come along |
+| Time series | come along, with all readings |
+| Files in GridFS | come along, because they are documents |
+| Users | don't come along with `--db`: [make them anew](security.md#give-each-application-a-user) |
 
 ## 3. Check that the data arrived
 
@@ -60,18 +72,18 @@ Point the tests at `mongodb://localhost:27018`. Then look at two pages of the [d
 - **An address that isn't this machine's needs `--auth`.** MongoDB starts and only warns.
 - **Indexes live in memory.** Reckon with about 10 bytes for each document, and 13 to 25 more for each index on it.
 - **A set or cluster can't mix** KalkiDB and MongoDB servers, so you can't move by adding a member.
-- **Queryable Encryption, FIPS mode and Atlas Search** aren't there. Client-side field level encryption works.
+- **Few features differ in part:** [23 of the 561 that are compared](/mongodb-compatibility#differs), most of them in replies about the server.
 
 ## 6. Switch your application over
 
 1. Stop writes to MongoDB.
-2. Copy the data once more, into an empty KalkiDB.
+2. Copy the data once more, into an empty KalkiDB, and compare the checksums as in step 3.
 3. Change the address in your application, and start it.
 4. Turn on [`--backupTo`](backups.md) from the first day.
 
 ## Go back to MongoDB
 
-The same tools work the other way:
+The same tools work the other way. Stop writes to KalkiDB first, and restore into an empty database, because `mongorestore` skips documents whose `_id` is there already:
 
 ```bash
 mongodump --uri mongodb://localhost:27018 --db shop --archive |

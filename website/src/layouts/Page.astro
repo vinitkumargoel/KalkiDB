@@ -8,6 +8,7 @@ import icon from "../../../docs/brand/icon.svg?url";
 import icon32 from "../../../docs/brand/icon-32.png?url";
 import Header from "../components/Header.astro";
 import Footer from "../components/Footer.astro";
+import SearchDialog from "../guide/SearchDialog.astro";
 import { headline } from "../site";
 import { address, json, pagePath } from "../seo";
 
@@ -73,6 +74,7 @@ const shareAlt = `KalkiDB. ${headline}`;
     <Header />
     <main id="main" tabindex="-1"><slot /></main>
     <Footer />
+    <SearchDialog />
   </body>
 </html>
 <style>

@@ -1,0 +1,14 @@
+/* The frame around code, for ui/Code.astro and the code of the guide. */
+.code-frame { color-scheme: dark; min-width: 0; margin: 0; border-radius: var(--round); background: #14181d; color: #e6e9ee; box-shadow: inset 0 0 0 1px #2b323b; overflow: hidden; }
+.code-frame figcaption { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; padding-left: 1.125rem; border-bottom: 1px solid #2b323b; color: #a7b0bd; font: 500 0.8125rem/1.4 var(--mono); }
+.code-frame [data-copy] { flex: none; min-width: 5.25rem; min-height: 2.75rem; padding: 0 1.125rem; border: 0; background: none; color: #e6e9ee; font: 500 0.8125rem var(--sans); cursor: pointer; }
+.code-frame [data-copy]:hover { text-decoration: underline; text-underline-offset: 0.2em; }
+.code-frame :focus-visible { outline: 2px solid #ff5166; outline-offset: -3px; }
+.code-frame pre { margin: 0; padding: 1.125rem 0; background: none !important; font-size: clamp(0.8125rem, 0.76rem + 0.2vw, 0.9rem); line-height: 1.75; overflow-x: auto; tab-size: 4; }
+.code-frame pre code { display: block; width: max-content; min-width: 100%; font-size: inherit; }
+.code-frame .line { display: inline-block; width: 100%; padding-inline: 1.125rem; }
+.code-frame.wrapped pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.code-frame.wrapped pre code { width: auto; }
+.code-frame.marked .line:not([data-mark]) { opacity: 0.66; }
+.code-frame.marked .line[data-mark] { background: rgb(255 255 255 / 0.075); box-shadow: inset 3px 0 #ff5166; }
+.code-frame.bare { border-radius: 0; box-shadow: none; background: none; }
