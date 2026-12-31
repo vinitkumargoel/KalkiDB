@@ -101,7 +101,7 @@ function drawBars() {
   for (const l of L.lines) if (l.id === 70001 && l.attr?.pid) o += `<path d="M${X(l.t).toFixed(1)} 0V${B}" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="2 2"><title>The server started</title></path>`;
   if (L.lines.length) o += `<path d="M0 ${T}H${W}" stroke="var(--grid)"/><text class="log-most" x="0" y="${T - 5}">${num(most)} lines</text>`;
   const long = last - first > 72e6;
-  for (const t of moments(first, last, W > 560 ? 8 : 3)) o += `<text x="${Math.max(18, Math.min(W - 18, X(t))).toFixed(1)}" y="${H - 4}" text-anchor="middle">${long ? new Date(t).toLocaleString("en-GB", { weekday: "short", ...L.frame > 2000 ? {} : { hour: "2-digit", minute: "2-digit" } }) : clock(t, "")}</text>`;
+  for (const t of timeMarks(first, last, W > 560 ? 8 : 3)) o += `<text x="${Math.max(18, Math.min(W - 18, X(t))).toFixed(1)}" y="${H - 4}" text-anchor="middle">${long ? new Date(t).toLocaleString("en-GB", { weekday: "short", ...L.frame > 2000 ? {} : { hour: "2-digit", minute: "2-digit" } }) : clock(t, "")}</text>`;
   if (L.to) o += `<rect x="${(W * (L.from - first) / (last - first)).toFixed(1)}" y="0" width="${Math.max(2, W * (L.to - L.from) / (last - first)).toFixed(1)}" height="${B}" fill="var(--ink)" fill-opacity=".06" stroke="var(--muted)" stroke-dasharray="3 3"/>`;
   svg.innerHTML = o + '<rect class="q-pull" y="0" fill="var(--ink)" fill-opacity=".08" visibility="hidden"/>';
   box.l = { W, B, n, bins, first, step, sum, time: x => first + (last - first) * Math.max(0, Math.min(W, x)) / W };
