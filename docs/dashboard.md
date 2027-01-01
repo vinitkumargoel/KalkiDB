@@ -127,7 +127,8 @@ whose name is the person's email address, with the roles that they are to have. 
 db.getSiblingDB("$external").createUser({ user: "sam@example.com", roles: [{ role: "readWrite", db: "shop" }] })
 ```
 
-A user of `admin` with that name works too, and keeps the password. Two-step sign-in is not asked for after single sign-on: the provider
+A user of `admin` with that name works too, and keeps the password, if the name is the checked email address or the `sub` of the provider. With any
+other `KALKIDB_SSO_CLAIM` only users of `$external` can sign in this way: people can change such names at many providers. Two-step sign-in is not asked for after single sign-on: the provider
 has its own.
 
 ## Change log
@@ -228,7 +229,7 @@ edit, such as permissions on the server as a whole, is kept and can only be remo
 
 ## What it costs
 
-It adds 1% to the program and at most 400 KB of memory while in use. No library was added for it.
+It adds 1% to the program and about 1 MB of memory while in use, with a browser that unpacks its files itself, as all do. No library was added for it.
 
 - The server keeps numbers for the last day, and the slow queries, in memory only. It keeps the slow ones with the dashboard off too. Each of these is cut to about 1 KB and can hold values that
   someone looked for; only users who may see running operations see them. Commands that carry passwords are left out.

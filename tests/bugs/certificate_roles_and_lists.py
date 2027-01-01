@@ -36,4 +36,4 @@ if not t.start(20):
     print(t.log()[-400:])
     if "version 2" not in t.log():
         bad.append("what is wrong with the list is not said")
-verdict(bool(bad), "; ".join(bad) if bad else "all as it should be")
+verdict(bool(bad), "; ".join(bad) if bad else "all as it should be", dead_ok=True)

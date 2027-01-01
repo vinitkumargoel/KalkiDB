@@ -85,7 +85,10 @@ class Door:
 
     def temporary(self, token):
         """The status of an answer to who wants a temporary key."""
-        return self.ask("/", urllib.parse.urlencode({"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": "arn:aws:iam::000000000000:role/any", "RoleSessionName": "x", "WebIdentityToken": token}), at=self.s3, kind="application/x-www-form-urlencoded")[0]
+        status, _, said = self.ask("/", urllib.parse.urlencode({"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15", "RoleArn": "arn:aws:iam::000000000000:role/any", "RoleSessionName": "phone", "WebIdentityToken": token}), at=self.s3, kind="application/x-www-form-urlencoded")
+        if status != 200:
+            print("  ", said.decode()[:300])
+        return status
 
     def password(self):
         t = time.time()
@@ -95,7 +98,12 @@ class Door:
     def many(self, n, f, at_once=50):
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(at_once) as p:
-            return list(p.map(lambda _: attempt(f), range(n)))
+            def one(_):
+                try:
+                    return f()
+                except (OSError, http.client.HTTPException) as e:   # the server ends, or refuses at once
+                    return str(e)
+            return list(p.map(one, range(n)))
 
 
 d = Door()

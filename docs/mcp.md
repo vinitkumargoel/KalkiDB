@@ -39,7 +39,8 @@ connectors of claude.ai, can't connect yet.
 An agent only hears of the tools it may use.
 
 - **Hidden fields** are taken out of each document before the agent's query sees it, so it can't search, sort or count by them either. A
-  collection with hidden fields can't be joined to another one, nor searched by text or distance. A path such as `card.number` hides that part only. A view of such a
+  collection with hidden fields can't be joined to another one, nor searched by text or distance. A path such as `card.number` hides that part only, in each item of an array
+  too, so a number in a path is refused. An index that holds a hidden field is not used for the agent, as its order would tell of it. A view of such a
   collection can't be read either, as it could show a hidden field under another name, unless you name the view itself among what the agent may read.
 - **Slow queries** come without the values that people searched for, unless you allow those. The names of all collections and fields can stand in them.
 - **The log** can hold names, addresses and parts of documents, in any of its lines. Give it only to agents that may see them.
@@ -56,7 +57,8 @@ set for its database, and nothing can be changed in a collection with hidden fie
 **After approval** means that nothing happens at first. The change appears on the page Agents under *Waiting for you*, and on the Overview: who asks, the
 whole filter and update, how many documents it finds, and the first three of them. Then you approve or refuse it, with a reason if you like, which the agent gets to read.
 
-- **What you approve is what happens.** The documents are settled when the agent asks. One that no longer fits the filter by the time you approve is left as it is, and none is added.
+- **What you approve is what happens.** The documents are settled when the agent asks. One that no longer fits the filter by the time you approve is left as it is, and none is added. If the collection, view or index was
+  replaced or dropped meanwhile, nothing is done.
 - **It happens once,** also if two people approve it at the same moment or the server restarts.
 - **It happens with your rights.** You need the right to do the same yourself, and to manage users. The agent's own role never gets it.
 - After 24 hours a request expires. An agent can have 20 of them waiting. Those of an agent that was stopped can't be approved.

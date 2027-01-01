@@ -106,7 +106,7 @@ impl<'a> Follower<'a> {
                     // it may be that the place is full, and that it holds much that is too old
                     if let Some(at) = self.at.as_ref().filter(|_| self.trimmed.is_none_or(|t| t.elapsed() > TRIM) && !last) {
                         self.trimmed = Some(Instant::now());
-                        super::full::make_room(k, self.srv, &at.archive, &at.line);
+                        super::full::make_room(k, self.srv, &at.archive, &at.line, false);
                     }
                     // the place may be another one when it is back
                     self.at = None;

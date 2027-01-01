@@ -271,8 +271,9 @@ Everything else is refused for every key: deleting a database, users, settings, 
 
 - **Limits:** a command may take 30 seconds, and a key may send 6,000 commands a minute and 32 at a time, unless you say otherwise. The page changes these at any time.
   As many as may run, but no more than 32, wait up to 5 seconds for a place. Commands of an open transaction, and its commit, need not wait.
-  A key can have 100 open cursors, and what was sorted or grouped for them may take a 64th of the memory (from 32 to 128 MB). One more ends the one that was used least recently, if that was 10 seconds ago, and otherwise gets 429. Stopping or deleting the key ends them all.
-- **End:** a key can end on a day. **Stop** closes it at once and can be undone, and a **new key** in its place ends the old one.
+  A key can have 100 open cursors, and what was sorted or grouped for them may take a 64th of the memory (from 32 to 128 MB). One more ends the one that was used least recently, if that was 10 seconds ago, and otherwise gets 429. Stopping, renewing or deleting the key ends them all, and its transactions.
+  A key can use as many sessions in half an hour as fit into its share. `/v1/batch` needs none of them.
+- **End:** a key can end on a day. **Stop** closes it at once, also for requests that are under way and have more to run, and can be undone, and a **new key** in its place ends the old one.
 - **Addresses:** a key can be limited to some addresses. Behind a tunnel or web server, all requests come from that one, so name it with `--httpProxy 127.0.0.1`: then the server
   believes its header `X-Forwarded-For`, and nobody else's. Workers share Cloudflare's addresses with everyone's Workers, so for them this limit keeps few out.
 - The server stores a fingerprint of each key, never the key. It has 256 random bits, so there is nothing to guess.

@@ -505,8 +505,8 @@ aws s3api select-object-content --bucket photos --key people.csv --expression-ty
 - **SQL:** `SELECT` of fields, sums and terms, `WHERE`, `LIMIT`, `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `LIKE`, `IN`, `BETWEEN`, `CASE`, `CAST`, and the functions for text and time that S3 Select has. There is no `GROUP BY`, `ORDER BY` or join, as there is none in S3.
   In JSON, a path goes into the document: `FROM S3Object[*].rows[*] r`. A text that is a number is compared as one, also without `CAST`.
 - **A part of a large file** can be asked for with `ScanRange`, if it is not packed. Each line is then in exactly one of the parts.
-- **It takes the right to read that file,** and the time of a processor: about a second for 100 MB. Two questions for each processor run at a time; past that the answer is 503. One ends after 30 minutes, or when its
-  reader leaves. A line or a record can have 1 MB.
+- **It takes the right to read that file,** and the time of a processor: about a second for 100 MB. Two questions for each processor run at a time; past that the answer is 503. One ends after 30 minutes, when its
+  reader leaves, or when a single record takes longer than 20 seconds. A line or a record can have 1 MB.
 
 The dashboard has the same under "Query", beside a file.
 

@@ -20,7 +20,8 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// A file that no backup names is deleted once it is so old: a backup in the making may be about to name it.
+/// A file that no backup names is deleted once it is so old: a backup in the making may be about to name it. Those of backups that are
+/// deleted go with them, if none is in the making here: another member gives up what it makes when this one takes over.
 const LOOSE: i64 = 24 * 3600 * 1000;
 /// Where a full backup is made ready, in the data directory. The files are linked, so it takes little room.
 const STAGE: &str = "backup.sending";
@@ -68,7 +69,7 @@ pub(super) fn run(k: &Keeper, srv: &Server) {
 /// Makes one. False: the server stops, or another member has taken over.
 fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<bool> {
     let (stage, wall, start) = (srv.db.dir.join(STAGE), now_ms(), Instant::now());
-    make_room(k, srv, archive, line);
+    make_room(k, srv, archive, line, true);
     for d in [&stage, &snapshot::unfinished(&stage)] {
         // left over from a server that was killed
         match std::fs::remove_dir_all(d) {
@@ -120,7 +121,7 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
     archive.vault.put_doc(&Full::name(line, wall, &end), &d)?;
     k.note(|s| (s.full, s.fulls, s.no_full) = (wall, s.fulls + 1, None));
     say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB beside stored files were new, in {:.1} s", k.plan.to, bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
-    make_room(k, srv, archive, line);
+    make_room(k, srv, archive, line, true);
     Ok(true)
 }
 /// What a full backup consists of.
@@ -185,15 +186,18 @@ fn is_writer(k: &Keeper, srv: &Server, line: &str) -> bool {
     let d = k.reach().and_then(|r| r.archive.vault.get_doc(&writer_of(line)).ok());
     d.is_some_and(|d| opt_str(&d, "host") == Some(&own_name(srv)))
 }
-/// Deletes what is too old before anything new is written: on a full disk nothing would be done any more otherwise.
-pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str) {
-    if let Err(e) = trim(k, srv, a, line) {
+/// Deletes what is too old before anything new is written: on a full disk nothing would be done any more otherwise. `making`: whoever
+/// asks is the one that makes full backups here, and has nothing under way.
+pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str, making: bool) {
+    // (one that is about to be made waits for this before it looks at what is there)
+    let _one = k.trimming.lock().unwrap();
+    if let Err(e) = trim(k, srv, a, line, making || k.status().making == 0) {
         say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
     }
 }
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.
-fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str) -> Res<()> {
+fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res<()> {
     _ = a.vault.place.sweep(LOOSE);
     let old = now_ms() - (k.plan.keep * DAY as f64) as i64;
     let fulls = a.fulls(line)?;
@@ -206,7 +210,11 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str) -> Res<()> {
         say('W', "BACKUP", "nothing old is deleted this time: the last full backup is older than it should be, or the clock is wrong");
         return Ok(());
     }
+    let mut theirs = HashSet::new();
     for f in &fulls[..first] {
+        if at_once && (srv.repl.is_none() || is_writer(k, srv, line)) {
+            theirs.extend(a.pieces(&f.name).into_iter().flatten().map(|p| object_of(&p.name)));
+        }
         a.vault.place.delete(&f.name)?;
     }
     // changes in the oldest one that stays may begin before its end
@@ -221,7 +229,7 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str) -> Res<()> {
         }
     }
     for i in a.vault.place.list("files/")? {
-        if !used.contains(&i.name) && now_ms() - i.at > LOOSE {
+        if !used.contains(&i.name) && (theirs.contains(&i.name) || now_ms() - i.at > LOOSE) {
             a.vault.place.delete(&i.name)?;
         }
     }
