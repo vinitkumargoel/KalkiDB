@@ -33,18 +33,15 @@ fn in_turn(cx: &mut Cx, s: &mut Scram, who: &str) -> Res<()> {
         refused::note(who, &cx.sess.who.addr, "", "too many wrong passwords came from there");
         err(AUTHENTICATION_FAILED, "Too many wrong passwords came from this address. Try again in a minute.")
     };
-    if s.turn.is_none() {
-        match guesses::arrives(cx.sess.client, who, true) {
-            Ok(d) => s.turn = Some(Instant::now() + d),
-            Err(_) => return refuse(cx),
-        }
+    let Err(left) = guesses::arrives(cx.sess.client, who) else { return Ok(()) };
+    let end = *s.patience.get_or_insert_with(|| Instant::now() + guesses::PATIENCE);
+    let next = Instant::now() + left;
+    if next > end {
+        return refuse(cx);
     }
-    let left = s.turn.map_or_else(Default::default, |t| t.saturating_duration_since(Instant::now()));
-    if left.is_zero() {
-        return Ok(());
-    }
+    cx.wait.again = Some(next);
     // (a time limit of the client's own ends the wait, and not by a look at the proof)
-    cx.later(left).map_or_else(|| refuse(cx), Err)
+    cx.later(guesses::PATIENCE).map_or_else(|| refuse(cx), Err)
 }
 pub(super) fn sasl_start(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.sess.scram = None;

@@ -89,9 +89,9 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            let news = match cx.name {
-                "hello" | "isMaster" | "saslContinue" => News::Set,
-                _ if cx.wait.more => News::More,
+            let news = match (cx.wait.again, cx.name) {
+                (Some(t), _) => News::At(t),
+                (_, "hello" | "isMaster") => News::Set,
                 _ => cx.wait.news.take().map_or(News::Any, News::Of),
             };
             return Ran::Waits(cx.wait.until.unwrap(), news);

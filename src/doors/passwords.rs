@@ -25,7 +25,7 @@ impl Person {
     /// some milliseconds. An error: nobody, or many wrong passwords came from there, and it has not been looked at.
     pub fn sign_in(srv: &Server, door: &str, peer: &Peer, name: &str, pw: &str) -> Result<Person, No> {
         let asked = name;
-        guesses::arrives(peer.client, asked, false).map_err(No::Wait)?;
+        guesses::arrives(peer.client, asked).map_err(No::Wait)?;
         let find = || {
             let cat = srv.db.catalog().ok()?;
             let there = |db: &str, name: &str| cat.users.iter().any(|u| u.db == db && u.name == name);

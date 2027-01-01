@@ -624,7 +624,7 @@ fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, tur
         Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
         _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
     };
-    cx.wait.more = matches!(&cur.kind, Kind::Agg(a) if a.more);
+    cx.wait.again = matches!(&cur.kind, Kind::Agg(a) if a.more).then(Instant::now);
     cx.wait.news = place.filter(|_| waits).map(|p| cx.srv.news.watch(p, turn));
     {
         let mut all = cx.srv.cursors.lock().unwrap();

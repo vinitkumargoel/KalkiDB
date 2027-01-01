@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 /// For a body to arrive. An answer has as long, and a second more for each SLOWEST bytes.
 pub(super) const BODY_TIME: Duration = Duration::from_secs(60);
 const SLOWEST: usize = 256 << 10;
+/// A body of up to this has to be there before its request gets a place.
+const EARLY: usize = 64 << 10;
 /// For a body that nobody reads.
 const WASTE_TIME: Duration = Duration::from_secs(1);
 /// So long is read on, all in all and without a byte, when the connection ends while the other side may still send a file.
@@ -498,6 +500,17 @@ impl Visit {
                 return Ok(not_understood());
             }
             // (only now: a place costs a thread that works, and whoever sends half a head must not keep one)
+            // (and whoever sends only a head, or the body bit by bit, still works for nobody)
+            // (a page needs none, and a longer one is for those who have signed in: others are told so at once)
+            if r.method == super::Method::Post && self.input.len() < r.len && r.len <= EARLY {
+                if r.waits && !r.old {
+                    self.put(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                }
+                let until = Instant::now() + BODY_TIME;
+                while self.input.len() < r.len {
+                    self.more(until)?;
+                }
+            }
             let who = self.site.asks(self.peer.client);
             if !self.known_as(who)? {
                 return Ok(refuse("503 Service Unavailable", "The server has too many requests at the moment. Try again in a few seconds."));

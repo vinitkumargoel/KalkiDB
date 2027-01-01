@@ -124,6 +124,7 @@ impl Loop {
                 || all
                     && match &s.news {
                         News::Of(w) => heard.get_or_insert_with(|| srv.news.open(&srv.db)).concerns(w),
+                        News::At(_) => false,
                         _ => true,
                     };
             let (look, calm) = (s.look, s.calm());

@@ -591,7 +591,6 @@ impl Machine<'_> {
     /// Has the search gone back to this place before, in the same state? It was no good then.
     #[cold]
     fn was_at(&mut self, pc: u32, i: usize) -> bool {
-        self.steps += 1;
         if self.seen.on.is_none() {
             self.seen = Seen::begin(self.re);
         }

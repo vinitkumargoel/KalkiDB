@@ -44,6 +44,12 @@ l, t = damaged("without some in the middle", lambda at: [os.remove(f) for f in o
 check("missing" in l and "WARNING" in t.stdout, "list and restore say it")
 l, t = damaged("with a writer that can't be read", lambda at: os.truncate(glob.glob(at + "/lines/*/writer")[0], 0))
 check(t.returncode == 0 and "WARNING" in t.stdout, "restore goes on and says it")
+def neither(at, n):
+    [os.remove(f) for f in of(at)[-n:]]
+    [os.remove(f) for f in glob.glob(at + "/lines/*/writer")]
+for n in (3, 0):
+    l, t = damaged(f"without the writer, {n or 'all'} changes gone too", lambda at: neither(at, n))
+    check(t.returncode == 0 and "WARNING" in t.stdout, "restore goes on and says it")
 
 # two at once: one of them, and it is whole
 for _ in range(5):

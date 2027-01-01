@@ -4,7 +4,8 @@ from lab import *
 s = Server()
 c = s.c.t.c
 CASES = [(r"^(\w+\s?)*$", "this is a fairly ordinary sentence!", "ok value"), ("^(a+)+$", "a" * 30 + "!", "aaa"), ("^(a|aa)+$", "a" * 40 + "!", "aaa"),
-         (r"^(\d+\s?)*$", "1" * 30 + "x", "12 3"), (r"^([a-z]+)*\d", "a" * 30 + "!", "ab1")]
+         (r"^(\d+\s?)*$", "1" * 30 + "x", "12 3"), (r"^([a-z]+)*\d", "a" * 30 + "!", "ab1"),
+         (r"(?=a)(?:[^a])??((?:(?:(?:(?:\d)*+|[ab]))?((?:\w)+))+?)\d$", "abaababbbbbb", "ab1")]
 bad = []
 for i, (p, no, yes) in enumerate(CASES):
     c.insert_many([{"i": i, "s": no}, {"i": i, "s": yes}])
