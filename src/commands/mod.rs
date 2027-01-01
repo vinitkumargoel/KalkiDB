@@ -10,6 +10,7 @@ pub mod cmd;
 pub mod diary;
 pub mod explain;
 pub mod failpoint;
+pub mod first;
 pub mod follow;
 pub mod guard;
 pub mod history;

@@ -6,7 +6,7 @@ use super::{Is, Note, Sent, Talk, Trouble};
 use crate::base::clock::iso;
 use crate::base::hash::{hex, md5};
 use crate::doors::files::events::post::AWAY;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use std::io::{Read, Write};
 
 pub(super) struct Postgres {

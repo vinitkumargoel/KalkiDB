@@ -469,6 +469,21 @@ pub fn keep_alive(sock: &TcpStream) {
     set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 15);
     set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
 }
+/// Has the system end a connection when the other side has confirmed nothing for so long, though there was something to confirm: what was
+/// sent, or the question whether it is still there. A way that is cut without a word shows so, while one who only takes long to answer may.
+pub fn give_up_after(sock: &TcpStream, silent: Duration) {
+    let set = |level: i32, name: i32, v: i32| {
+        // SAFETY: v outlives the call. Failing is harmless: then it takes longer until the same is noticed.
+        unsafe { libc::setsockopt(sock.as_raw_fd(), level, name, (&raw const v).cast(), 4) };
+    };
+    let ask = (silent.as_secs() as i32 / 3).max(1);
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, super::KEEPIDLE, ask);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (ask / 2).max(1));
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 4);
+    let (name, unit) = super::UNCONFIRMED;
+    set(libc::IPPROTO_TCP, name, silent.as_secs() as i32 * unit);
+}
 /// A longer queue for a socket that listens than the standard library asks for.
 pub fn lengthen_queue(l: &std::net::TcpListener) {
     // SAFETY: listening again only changes the length of the queue.

@@ -14,7 +14,7 @@ use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
 use crate::doors::files::{BUCKETS, DB, Files, OBJECTS};
 use crate::doors::keys::{Changing, ask_for_key};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::run;
 use crate::doors::web_server::lock;
 use crate::storage::people::KEEPS;

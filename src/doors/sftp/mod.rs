@@ -18,6 +18,7 @@ use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
 use crate::doors::shares::Shares;
 use crate::doors::web_server::lock;
+use crate::network::proxies::Proxies;
 use russh::MethodKind;
 use russh::keys::HashAlg;
 use russh::server::Config;
@@ -38,8 +39,9 @@ const ASKED: Duration = Duration::from_secs(30);
 /// What sessions keep in memory for later: parts of files that came before their turn, and what was asked while the answers were not taken.
 static HELD: Shares = Shares::new(16, 32 << 20, 1 << 30, 16 << 20);
 
-/// Lets programs in from now on, at the address that it returns and the others.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> {
+/// Lets programs in from now on, at the address that it returns and the others. `proxies`: what passes on connections, and says first on each
+/// where it comes from.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
     let first = all[0].local_addr()?;
     let key = host_key::of(srv.db.dir.as_ref())?;
     let print = key.public_key().fingerprint(HashAlg::Sha256);
@@ -58,7 +60,7 @@ pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> 
     config.nodelay = true;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(THREADS);
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(threads).max_blocking_threads(threads).thread_name("sftp").enable_io().enable_time().build()?;
-    let door = Arc::new(ssh::Door::new(srv.clone(), config, rt.handle().clone()));
+    let door = Arc::new(ssh::Door::new(srv.clone(), config, rt.handle().clone(), proxies));
     for l in all {
         let at = l.local_addr()?;
         l.set_nonblocking(true)?;

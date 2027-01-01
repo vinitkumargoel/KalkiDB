@@ -18,6 +18,9 @@ use aws_lc_rs::{constant_time, digest, hmac};
 const TOKEN: &str = "x-amz-security-token";
 /// How far the clocks may be apart.
 const APART: i64 = 15 * 60_000;
+/// The header that proxies change, and what programs for S3 send in it. Empty: they signed that there is none.
+const ENCODINGS: &str = "accept-encoding";
+const SENT: [&str; 8] = ["identity", "gzip", "", "gzip, deflate", "gzip, deflate, br", "gzip, deflate, br, zstd", "gzip,deflate", "*"];
 /// So many headers can be signed.
 const MOST_SIGNED: usize = 100;
 
@@ -213,11 +216,26 @@ fn signed_as(c: &Claim, secret: &str, r: &Request, q: &Query, said: &str) -> Res
         return Err(denied(format!("The signature has to cover the header {h}.")));
     }
     let made = made(secret, &c.scope);
-    let text = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", c.time, c.scope, sha(canonical(r, q, &c.headers, said).as_bytes()));
-    if constant_time::verify_slices_are_equal(hex(&mac(&made, text.as_bytes())).as_bytes(), c.signature.as_bytes()).is_err() {
+    let fits = |r: &Request| {
+        let text = format!("AWS4-HMAC-SHA256\n{}\n{}\n{}", c.time, c.scope, sha(canonical(r, q, &c.headers, said).as_bytes()));
+        constant_time::verify_slices_are_equal(hex(&mac(&made, text.as_bytes())).as_bytes(), c.signature.as_bytes()).is_ok()
+    };
+    if !fits(r) && !(has(ENCODINGS) && rewritten(r).any(|r| fits(&r))) {
         return Err(no("403 Forbidden", "SignatureDoesNotMatch", "The signature is not that of this request. Look at the secret, and at what changes the request on its way, as a proxy that sends another Host."));
     }
     Ok((made, payload(said)?))
+}
+/// What the request may have been before a proxy wrote an Accept-Encoding of its own into it, as Cloudflare does with every one. Some programs
+/// sign that header, rclone and others made with Amazon's library for Go among them. Nothing here depends on what it says, so that it is
+/// another one harms nobody, and all else has to be as it was signed.
+fn rewritten(r: &Request) -> impl Iterator<Item = Request> {
+    let mut bare = r.clone();
+    bare.headers.retain(|h| h.0 != ENCODINGS);
+    SENT.iter().map(move |v| {
+        let mut r = bare.clone();
+        r.headers.push((ENCODINGS.into(), v.to_string()));
+        r
+    })
 }
 /// A time as signatures have it.
 fn for_signature(ms: i64) -> String {
@@ -373,6 +391,30 @@ pub mod tests {
         assert_eq!(ask(&r).unwrap(), Payload::Unsigned);
         r.headers.push(("x-amz-acl".into(), "public-read".into()));
         assert!(ask(&r).unwrap_err().why.contains("x-amz-acl"));
+    }
+    /// Cloudflare replaces Accept-Encoding in all that it passes on.
+    #[test]
+    fn another_accept_encoding() {
+        let names = "accept-encoding;host;x-amz-date";
+        let sent = |signed: &str, came: &str| {
+            let mut r = request(Method::Get, "/b/a", &[("host", "h"), ("accept-encoding", came), ("x-amz-date", "20130524T000000Z"), ("x-amz-content-sha256", EMPTY)]);
+            sign(&mut r, names, &format!("GET\n/b/a\n\naccept-encoding:{signed}\nhost:h\nx-amz-date:20130524T000000Z\n\n{names}\n{EMPTY}"));
+            r
+        };
+        for signed in ["identity", "gzip", "", "gzip, deflate, br", "anything"] {
+            assert!(ask(&sent(signed, signed)).is_ok(), "{signed}");
+        }
+        for signed in ["identity", "gzip", ""] {
+            let mut r = sent(signed, "br, gzip");
+            assert!(ask(&r).is_ok(), "{signed}");
+            r.path = "/b/b".into();
+            assert_eq!(ask(&r).unwrap_err().code, "SignatureDoesNotMatch");
+        }
+        assert_eq!(ask(&sent("anything", "br, gzip")).unwrap_err().code, "SignatureDoesNotMatch");
+        // (the same for one that was not signed)
+        let mut r = request(Method::Get, "/b/a", &[("host", "h2"), ("accept-encoding", "gzip"), ("x-amz-date", "20130524T000000Z"), ("x-amz-content-sha256", EMPTY)]);
+        sign(&mut r, "host;x-amz-date", &format!("GET\n/b/a\n\nhost:h\nx-amz-date:20130524T000000Z\n\nhost;x-amz-date\n{EMPTY}"));
+        assert_eq!(ask(&r).unwrap_err().code, "SignatureDoesNotMatch");
     }
     #[test]
     fn refusals() {

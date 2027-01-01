@@ -58,7 +58,7 @@ use crate::commands::cmd::Server;
 use crate::commands::history::{Change, History};
 use crate::doors::files::Files;
 use crate::doors::files::copies::REPLICA;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::replication::files;
 use crate::types::bson::random_bytes;
@@ -254,9 +254,22 @@ impl Service for Door {
         });
         a.more.push_str(&format!("x-amz-request-id: {id}\r\n"));
         a.more.push_str(&cors::headers(v.server(), r, &bucket));
+        a.more.push_str(unkept(&a.more, r));
         trace.answered(a.code, v.used().saturating_sub(used));
         v.when_sent(move |bytes, how| trace.sent(bytes, how));
         Ok(a)
+    }
+}
+/// What keeps caches in between from holding an answer back for others, and from showing a file after it was deleted, replaced or closed.
+/// Cloudflare keeps pictures, films and the like for two hours if nothing is said, and a 404 for some minutes. What someone signed for is for
+/// them alone: that is said to caches only, as programs take Cache-Control for the file's own. Anyone else gets the file's own, if it has one.
+fn unkept(said: &str, r: &Request) -> &'static str {
+    let signed = r.header("authorization").is_some() || Query::read(&r.query).is_some_and(|q| q.has("X-Amz-Signature"));
+    let own = |name: &str| said.lines().any(|l| l.split_once(':').is_some_and(|(k, _)| k.eq_ignore_ascii_case(name)));
+    match () {
+        _ if signed => "CDN-Cache-Control: no-store\r\n",
+        _ if own("cache-control") || own("expires") => "",
+        _ => "Cache-Control: no-cache\r\n",
     }
 }
 fn names_fit(bucket: &str, key: &str) -> Result<(), No> {

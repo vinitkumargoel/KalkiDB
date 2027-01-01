@@ -11,7 +11,6 @@ mod limits;
 pub mod metrics;
 #[cfg(not(feature = "embed"))]
 mod passwords;
-pub mod proxies;
 pub mod run;
 pub mod s3;
 #[cfg(not(feature = "embed"))]

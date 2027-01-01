@@ -24,6 +24,9 @@ The dashboard has these steps with your address filled in: press Connect, then F
 
 Users of the database can sign in too, with their name and password. A user who isn't in `admin` writes `name@database`.
 
+Behind [`tailscale serve`](tunnels.md#with-tailscale-serve) or a load balancer, all connections seem to come from there. If it speaks the PROXY protocol, name it with `--sftpProxy 127.0.0.1`, and keys that are bound to addresses work. Each of its connections then has to begin with that
+protocol's header.
+
 ## What one sees
 
 The folders on top are the buckets, and `/photos/2026/a.jpg` is the file `2026/a.jpg` in the bucket `photos`. Who may see all buckets can make one with `mkdir /name`, and delete an empty one.

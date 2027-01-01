@@ -4,8 +4,8 @@ use crate::backups::{keeper, vault};
 use crate::base::stop::quit;
 use crate::base::{compress, sys};
 use crate::commands::{admin, auth, params};
-use crate::doors::{http, proxies::Proxies, s3::Domains};
-use crate::network::{tls, unread};
+use crate::doors::{http, s3::Domains};
+use crate::network::{proxies::Proxies, tls, unread};
 use crate::sharding::mesh;
 use crate::types::bson::{DOC, Write, random_bytes};
 use crate::base::flags::{is_on, look_at};
@@ -52,7 +52,13 @@ The server:
                      used (default: off). With --auth, /metrics asks for a user with the role clusterMonitor (docs/metrics.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
+  --mcpProxy <addresses>      the same for --mcp
+  --metricsProxy <addresses>  the same for --metrics
   --dashboardProxy <addresses>  the same for the dashboard, and where they say that a browser uses https, it counts as encrypted
+  --sftpProxy <addresses>     tunnels and load balancers in front of --sftp. Each of their connections has to begin with a header of the PROXY
+                     protocol, as `tailscale serve --proxy-protocol=2` writes it, which is believed (docs/tunnels.md)
+  --proxy <addresses>         the same for --port, where the header may be missing. With an address of this machine among them, nobody can make
+                     the first user over the network
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
                      photos.files.example.com is the bucket photos (docs/files.md)
   --filesOn <directories>     spread stored files over these directories, each on a drive of its own, separated by commas: some of the drives may
@@ -173,6 +179,11 @@ pub struct Options {
     /// The web servers in front of --s3 that are believed.
     pub s3_proxies: Option<Proxies>,
     pub dashboard_proxies: Option<Proxies>,
+    pub mcp_proxies: Option<Proxies>,
+    pub metrics_proxies: Option<Proxies>,
+    /// What passes on connections to --sftp and to the port for drivers, and says so with the PROXY protocol.
+    pub sftp_proxies: Option<Proxies>,
+    pub proxies: Option<Proxies>,
     /// Where buckets are in the name of the host.
     pub s3_domains: Option<Domains>,
     /// Where events of files may go beside public addresses.
@@ -234,6 +245,10 @@ impl Options {
             metrics: None,
             s3_proxies: None,
             dashboard_proxies: None,
+            mcp_proxies: None,
+            metrics_proxies: None,
+            sftp_proxies: None,
+            proxies: None,
             s3_domains: None,
             events_to: None,
             files_on: None,
@@ -356,6 +371,10 @@ impl Options {
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
             "--dashboardProxy" => self.dashboard_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--dashboardProxy: {e}")))),
+            "--mcpProxy" => self.mcp_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--mcpProxy: {e}")))),
+            "--metricsProxy" => self.metrics_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--metricsProxy: {e}")))),
+            "--sftpProxy" => self.sftp_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--sftpProxy: {e}")))),
+            "--proxy" => self.proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--proxy: {e}")))),
             "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
             "--bucketCopiesTo" => self.copies_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--bucketCopiesTo: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
@@ -475,8 +494,10 @@ impl Options {
         if self.sftp.is_some() && in_cluster {
             quit("--sftp can't be used with --shardsvr, --configsvr or --configdb yet");
         }
-        if self.http.is_none() && self.given.contains("--httpProxy") {
-            quit("--httpProxy goes with --http");
+        for (door, its) in [(&self.http, "--http"), (&self.mcp, "--mcp"), (&self.sftp, "--sftp"), (&self.metrics, "--metrics")] {
+            if door.is_none() && self.given.contains(&format!("{its}Proxy")) {
+                quit(format!("{its}Proxy goes with {its}"));
+            }
         }
         if self.dashboard.as_deref() == Some("off") && self.given.contains("--dashboardProxy") {
             quit("--dashboardProxy goes with the dashboard, which is off");

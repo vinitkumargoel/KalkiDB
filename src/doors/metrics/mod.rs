@@ -5,15 +5,16 @@
 mod page;
 
 use super::passwords::{No, Person};
-use super::web_server::{self, Answer, Method, Request, Rules, Service, Visit, answer, not_understood, refuse};
+use super::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::base::base64::unbase64;
 use crate::base::report;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::run;
+use crate::network::proxies::Proxies;
 use crate::replication::files;
 use crate::types::bson::*;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
@@ -22,17 +23,21 @@ use std::time::Duration;
 const NAME: &str = "KalkiDB metrics";
 const RULES: Rules = Rules { most: 32, most_idle: 8, idle_time: Duration::from_secs(100), head_time: Duration::from_secs(5), programs: None };
 
-/// Lets programs in from now on, at the address that it returns and the others.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> {
-    web_server::start(srv, all, "metrics", Watching, |at, url| {
+/// Lets programs in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
+/// requests come from is believed.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
+    web_server::start(srv, all, "metrics", Watching(proxies), |at, url| {
         report::say('I', "CONTROL", &format!("Prometheus can read this server's numbers at {url}/metrics, and {url}/health says whether it can be used"));
         web_server::warn_if_open(srv, at, "metrics", "programs");
     })
 }
-struct Watching;
+struct Watching(Proxies);
 impl Service for Watching {
     fn rules(&self) -> &'static Rules {
         &RULES
+    }
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.0.has(ip)
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         if !matches!(r.method, Method::Get | Method::Head) || r.len > 0 || r.chunked {
@@ -46,7 +51,10 @@ impl Service for Watching {
         let a = match &r.path[..] {
             "/health/live" => answer(TEXT, b"ok\n".to_vec()),
             "/health" | "/health/ready" => health(&srv),
-            "/metrics" => numbers(&srv, v, r),
+            "/metrics" => {
+                let from = v.peer().clone();
+                numbers(&srv, v, r, &Peer { client: self.0.sender(&r.via, from.client), ..from })
+            }
             _ => refuse("404 Not Found", "There is only /metrics, /health and /health/live."),
         };
         v.stay(!r.last && a.code.starts_with("200"));
@@ -67,10 +75,9 @@ fn health(srv: &Server) -> Answer {
     };
     refuse("503 Service Unavailable", why)
 }
-fn numbers(srv: &Arc<Server>, v: &Visit, r: &Request) -> Answer {
-    let peer = v.peer();
+fn numbers(srv: &Arc<Server>, v: &Visit, r: &Request, peer: &Peer) -> Answer {
     let mut sess = if srv.auth {
-        match sign_in(srv, v, r) {
+        match sign_in(srv, peer, r) {
             Ok(s) => s,
             Err(a) => return a,
         }
@@ -89,8 +96,7 @@ fn ask(srv: &Server, sess: &mut Session, v: &Visit, body: &[u8]) -> Option<Vec<u
     let wanted = || !v.gone() && !srv.quit.load(Acquire);
     run::command_while(srv, sess, &Default::default(), body, &wanted).filter(|o| get(o, b"ok").is_some_and(|x| x.truthy()))
 }
-fn sign_in(srv: &Server, v: &Visit, r: &Request) -> Result<Session, Answer> {
-    let peer = v.peer();
+fn sign_in(srv: &Server, peer: &Peer, r: &Request) -> Result<Session, Answer> {
     let no = |why: &str| {
         let mut a = refuse("401 Unauthorized", why);
         a.more = "WWW-Authenticate: Basic realm=\"KalkiDB\", charset=\"UTF-8\"\r\n".into();

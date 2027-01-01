@@ -3,7 +3,7 @@ use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row,
 use crate::commands::cmd::{Cx, Server};
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
-use crate::commands::params;
+use crate::commands::first;
 use crate::storage::people::{Role, User};
 use crate::storage::store::Catalog;
 use crate::storage::txn;
@@ -144,7 +144,14 @@ pub fn nobody(cx: &Cx) -> bool {
 }
 /// The same for any member. They may at least see what the set says of itself, to find the member where the first user can be made.
 pub fn newcomer(cx: &Cx) -> bool {
-    cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty() && params::on("enableLocalhostAuthBypass")
+    if !(cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty()) {
+        return false;
+    }
+    let may = first::may_come();
+    if !may {
+        first::tell();
+    }
+    may
 }
 fn invalidate(_: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(()) // sessions look at the catalog's version, so nothing out of date is ever kept

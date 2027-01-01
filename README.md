@@ -118,6 +118,7 @@ mongodump --uri mongodb://localhost:27017 --db shop --archive |
 | Keep stored files when a disk fails | `--filesOn` with [the drives to spread them over](docs/drives.md), or a replica set |
 | Let FileZilla, `scp` and others use the same files over SFTP | `--sftp 33017`, together with `--auth`, then [connect with a key](docs/sftp.md) |
 | Let Prometheus and load balancers watch the server | `--metrics 32017`, then [tell Prometheus](docs/metrics.md) |
+| Reach it through Tailscale or a Cloudflare Tunnel | [the options for each service](docs/tunnels.md) |
 | Use transactions and change streams | `--replSet rs0`, then run `rs.initiate()` once in `kalkidb shell` |
 | Encrypt connections | `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`, and `--tlsAllowConnectionsWithoutCertificates` if clients have none |
 
@@ -200,6 +201,7 @@ If data files get damaged, `--repairTo` [saves what can be read](docs/repair.md)
 - [From the command line](docs/cli.md): every operation as one command with JSON in and out, for AI agents and scripts
 - [AI agents over MCP](docs/mcp.md): Claude Code, Codex, Gemini CLI and others, what they may see, and changes that wait for your approval
 - [Over HTTP](docs/http.md): Cloudflare Workers, a domain through a Cloudflare Tunnel, and keys for programs
+- [Through Tailscale or a Cloudflare Tunnel](docs/tunnels.md): every service and a backup server, without an open port
 - [Storing files, as with S3](docs/files.md): images, documents and backups in the same server, with aws cli, boto3, JavaScript and browsers
 - [Stored files on several drives](docs/drives.md): some of them may fail and no file is lost
 - [Why was it slow?](docs/slow.md): slow operations, what they waited for, and the server's own work

@@ -303,6 +303,10 @@ impl Clients {
         self.open.lock().unwrap().insert(id, who.clone());
         id
     }
+    /// It has turned out who one of them is.
+    pub fn known(&self, id: i64, who: &Arc<Who>) {
+        self.open.lock().unwrap().insert(id, who.clone());
+    }
     pub fn leave(&self, id: i64) {
         self.open.lock().unwrap().remove(&id);
         self.now.fetch_sub(1, Relaxed);

@@ -87,7 +87,7 @@ one user, that address waits a minute before it can try this user again, and aft
 **Behind a web server or a tunnel,** all browsers seem to have its address. Name it with `--dashboardProxy 127.0.0.1`: then the server believes its headers
 `X-Forwarded-For` and `X-Forwarded-Proto`, and nobody else's. Wrong passwords are then counted for the right address, and behind `https` the cookie is marked for it.
 The web server has to send `X-Forwarded-For`, or pass on the name that the browser asked for: if it asks for `localhost` and says nothing of whom it asks for, strangers look like someone on this machine,
-who may make the first user.
+who may make the first user. Make that one [before the tunnel](tunnels.md#make-the-first-user-before-the-tunnel).
 
 ### Two-step sign-in
 

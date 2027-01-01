@@ -3,7 +3,7 @@
 //! further from there, and of the answer nobody learns more than whether it was a yes.
 use crate::backups::vault::s3::{Answer, Conn, Host, Wire, ask};
 use crate::base::hash::hex;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use aws_lc_rs::hmac;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};

@@ -38,7 +38,9 @@ These are the options of the server itself. Options go behind the program's name
 | --- | --- |
 | `--dashboard <address:port>` | the [dashboard](dashboard.md) (default: 1000 above the port, this machine only), or `off` |
 | `--mcp <address:port>` | [AI agents](ai-agents.md) |
+| `--mcpProxy <addresses>` | web servers in front of it that are believed |
 | `--agentHistory <days>` | how long their changes are kept, 0 for ever (default: 365) |
+| `--dashboardProxy <addresses>` | web servers in front of the dashboard that are believed |
 | `--http <address:port>` | the [HTTP API](http-api.md) |
 | `--httpProxy <addresses>` | web servers in front of it that are believed |
 | `--s3 <address:port>` | [file storage](files.md), by convention on port 31017 |
@@ -48,7 +50,10 @@ These are the options of the server itself. Options go behind the program's name
 | `--filesSpare <n>` | how many of them may fail, 1 of 2 or 3 and 2 of 4 to 7 unless given |
 | `--filesLend <folders>` | lets other servers with the same `--keyFile` use these folders as drives |
 | `--sftp <address:port>` | the same files [over SFTP](files.md#use-sftp-filezilla-and-scp), by convention on port 33017 |
+| `--sftpProxy <addresses>` | tunnels and load balancers in front of it, which say with the PROXY protocol whose connections they pass on |
 | `--metrics <address:port>` | numbers for [Prometheus](monitoring.md#prometheus-and-health-checks) and a health check, by convention on port 32017 |
+| `--metricsProxy <addresses>` | web servers in front of it that are believed |
+| `--proxy <addresses>` | the same as `--sftpProxy` for the database's own port |
 | `--fileEventsTo <addresses>` | private addresses that may be [told of new files](file-buckets.md#tell-a-program-of-new-files), as webhooks, queues or databases, or take old ones as [cheaper storage](file-buckets.md#move-old-files-to-cheaper-storage) |
 | `--bucketCopiesTo <addresses>` | private addresses that may get [copies of buckets](file-buckets.md#keep-a-copy-on-another-server) |
 
@@ -131,7 +136,7 @@ TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setPar
 | `--s3Proxy`, `--s3Log`, `--s3Domain` | only with `--s3` |
 | `--filesSpare` | only with `--filesOn` |
 | `--filesLend` | only with `--keyFile` |
-| `--httpProxy` | only with `--http` |
+| `--httpProxy`, `--mcpProxy`, `--sftpProxy`, `--metricsProxy` | only with `--http`, `--mcp`, `--sftp` or `--metrics` |
 | `--repairTo` | only with `--dbpath` |
 
 ## Environment
@@ -143,6 +148,7 @@ TLS needs `--tlsMode`, `--tlsCertificateKeyFile` and `--tlsCAFile` (or `--setPar
 | `KALKIDB_URI`, `KALKIDB_PASSWORD` | for the [shell](shell.md) and the [command line](command-line.md) |
 | `KALKIDB_READ_ONLY` | the command line changes nothing |
 | `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_ENDPOINT_URL_S3` | for `--backupTo s3://…`. Not for the S3 storage that the server itself offers |
+| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | for the same, if Cloudflare Access protects that place |
 
 ## The program's other commands
 

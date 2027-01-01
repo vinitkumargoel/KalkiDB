@@ -2,7 +2,7 @@
 use super::pipe::{ODD, Pipe, UNSAFE, down, said};
 use super::settings::Target;
 use super::{Is, Note, Sent, Talk, Trouble};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use std::collections::BTreeMap;
 
 pub(super) struct Redis {

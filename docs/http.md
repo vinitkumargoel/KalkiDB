@@ -51,7 +51,7 @@ certificate. You need a domain that uses Cloudflare. The names of the menus are 
    curl https://db.example.com/v1/health
    ```
 
-**Give the tunnel the port of `--http` only**, never the dashboard's (28017) or the one for AI agents (29017).
+**Give the tunnel the port of `--http` only,** unless you need more: [tunnels.md](tunnels.md) says what belongs before the dashboard, AI agents and the other services. Make the [first user](tunnels.md#make-the-first-user-before-the-tunnel) before the tunnel runs.
 
 Three settings of the domain can stop programs before they reach the database:
 
@@ -72,7 +72,7 @@ sudo chown 65532 cloudflare-token && sudo chmod 400 cloudflare-token
 docker compose -f compose.yaml -f compose.cloudflare.yaml up -d --wait
 ```
 
-Here the service URL of the route is `http://kalkidb:30017`, because `cloudflared` is in a container of its own.
+Here the service URL of the route is `http://kalkidb:30017`, because `cloudflared` is in a container of its own. The [other services](tunnels.md#cloudflare-tunnel) are open to the tunnel's network too, and nobody outside reaches one that has no route.
 
 ### A second lock
 
