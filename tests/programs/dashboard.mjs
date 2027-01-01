@@ -424,7 +424,7 @@ const tests = {
     await p.waitForSelector("h1:has-text('shop')");
     // each kind of collection
     await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
-    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await p.waitForSelector(".db-type:has-text('Time series by at, kept for 3 days')");
     await make("capped", "last", () => p.fill("[name=max]", "10"));
     await make("clustered", "ordered");
     await make("view", "seen", () => p.fill("[name=on]", "first"));
@@ -456,6 +456,7 @@ const tests = {
     await p.click("main [data-act=newindex]");
     await p.selectOption("dialog [name=at]", "shop.birds");
     await p.fill("dialog [name=field]", "c");
+    await p.waitForSelector("#db-index-tells:has-text('Finds by c'):has-text('c_1_a.b_1 begins with these fields')");
     await p.click("dialog summary");
     await p.fill("dialog [name=ttl]", "2");
     await p.click("dialog button.main");
@@ -482,6 +483,22 @@ const tests = {
     await p.waitForSelector("text=No collection matches");
     await p.click("[data-act=dbclear]");
     same(await row("").count(), 5);
+    // a file into a collection and out of it, from its menu
+    const [picker] = await Promise.all([p.waitForEvent("filechooser"), pick("birds", "Import a file")]);
+    await picker.setFiles({ name: "b.csv", mimeType: "text/csv", buffer: Buffer.from("name,c\nheron,2\nstork,3\n") });
+    await p.click("dialog button.main:text('Import')");
+    await p.toast("2 documents imported");
+    await p.waitForSelector("tr:has-text('birds') td[data-name=Documents] span:text-is('3')");
+    const [file] = await Promise.all([p.waitForEvent("download"), pick("birds", "Export as JSON")]);
+    same([file.suggestedFilename(), JSON.parse(readFileSync(await file.path(), "utf8")).map(d => d.name)], ["shop.birds.json", [null, "heron", "stork"].map(n => n ?? undefined)]);
+    // the collections of a database, in the list of all
+    await p.screen("databases");
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside:has-text('heat')");
+    same(await p.locator(".db-inside").count(), 5);
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside", { state: "detached" });
+    await p.screen("databases/shop");
     // nothing goes without its name
     await pick("last", "Delete collection");
     same(await p.isDisabled("dialog button.danger"), true);
