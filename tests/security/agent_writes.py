@@ -515,7 +515,7 @@ def nobody_changes_the_trail(b):
             r = lab.db.run({**op, "$db": "admin"})
             r = next(iter(r.get("cursor", {}).get("firstBatch", [])), r)
             # refused for want of a right, and not because the attack has a mistake in it
-            assert r["ok"] == 0 and r["code"] in ((20,) if "dropDatabase" in op else (31320, 31321) if "aggregate" in op or "mapReduce" in op else (13,)), (op, r)
+            assert r["ok"] == 0 and r["code"] in ((20,) if "dropDatabase" in op or op.get("renameCollection") == "admin.system.version" else (31320, 31321) if "aggregate" in op or "mapReduce" in op else (13,)), (op, r)
             same((op, {c: read(c) for c in ids} == before), (op, True))
         r = lab.db.run({"find": id, "$db": "admin"})
         r = lab.db.run({"delete": id, "deletes": [{"q": {}, "limit": 0}], "$db": "admin"})

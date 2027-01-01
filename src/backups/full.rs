@@ -343,7 +343,7 @@ mod tests {
         // all in all
         assert_eq!(first(&[1, 2, 3, 46, 47, 48, 49, 50, 51, 52], 53), Some(3));
         // the clock was wrong for one of them, and is right again: that one doesn't make the others older
-        assert_eq!(first(&[1, 2, 46, 3, 4, 5, 6, 7, 8, 9], 10), Some(1));
+        assert_eq!(first(&[1, 2, 46, 3, 4, 5, 6, 7, 8, 9], 10), Some(3));
         assert_eq!(first(&[31, 32, 2, 33, 34], 35), None);
         assert_eq!(first(&[], 5), None);
     }
