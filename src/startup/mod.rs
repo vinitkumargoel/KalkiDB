@@ -104,6 +104,7 @@ fn serve() {
     if crate::commands::params::on("enableTestCommands") {
         say('W', "CONTROL", "enableTestCommands is on: this server is for tests only. Whoever may set parameters can make its commands fail");
     }
+    warn_of(&o);
     let there = holds_data(&o.dir);
     start_logs(&o, &shown);
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));
@@ -182,6 +183,17 @@ fn apply(o: &Options) {
     o.index_memory.into_iter().for_each(work::limit_indexes);
     o.reply_memory.into_iter().for_each(unread::allow);
     o.agent_history.into_iter().for_each(|days| agents::keep_days(days));
+}
+/// Options that work, and that whoever gave them may take for more than they are.
+fn warn_of(o: &Options) {
+    if ["--tlsCertificateKeyFilePassword", "--tlsClusterPassword"].iter().any(|k| o.given.contains(*k)) {
+        say('W', "ACCESS", "the password of a private key is on the command line, where other users of this machine can read it: put it in a file, and name that with --tlsCertificateKeyFilePasswordFile or --tlsClusterPasswordFile");
+    }
+    let doors = [("--dashboard", &o.dashboard), ("--http", &o.http), ("--s3", &o.s3), ("--mcp", &o.mcp), ("--metrics", &o.metrics), ("--sftp", &o.sftp)];
+    let open: Vec<&str> = doors.iter().filter(|d| d.1.as_deref().is_some_and(|a| a != "off")).map(|d| d.0).collect();
+    if o.tls.guards() && !open.is_empty() {
+        say('W', "ACCESS", &format!("clients of the database need a certificate, but those of {} do not: there a password or a key is enough", open.join(", ")));
+    }
 }
 /// Is there a database in this directory?
 fn holds_data(dir: &str) -> io::Result<bool> {

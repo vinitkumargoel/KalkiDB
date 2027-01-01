@@ -1,5 +1,5 @@
 //! `kalkidb backup`: what is in an archive, and whether all of it is still what was written.
-use crate::backups::archive::{Archive, Line, Piece, object_of, spans};
+use crate::backups::archive::{Archive, Line, Piece, object_of, cut_off, spans};
 use crate::backups::common::{Place, common};
 use crate::backups::moment::{cluster_moment, second_of};
 use crate::backups::vault::Key;
@@ -97,15 +97,20 @@ fn list(a: &Archive) -> io::Result<()> {
         println!("Nothing has been saved yet.");
     }
     for (i, l) in lines.iter().enumerate() {
+        let said = a.saved_to(&l.id).unwrap_or(None);
         let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
         let (told, spans) = (a.told(&l.id), spans(&fulls, &parts));
+        let cut = cut_off(&spans, &parts, said);
         let name = if l.name.is_empty() { "a server without a replica set".into() } else { format!("replica set {}", l.name) };
         println!("{}Line {}, {name}, since {}{}", if i > 0 { "\n" } else { "" }, l.id, time(l.began), if lines.len() > 1 && i + 1 == lines.len() { " (the newest)" } else { "" });
         println!("  Any moment can be brought back:");
         for (n, s) in spans.iter().enumerate() {
             // nothing has changed since the last change that was saved
-            let to = if n + 1 == spans.len() && parts.last().is_none_or(|p| p.to.ts <= s.to.ts) { time(told.max(second_of(&s.to))) } else { moment(&s.to) };
+            let to = if n + 1 == spans.len() && cut.is_none() { time(told.max(second_of(&s.to))) } else { moment(&s.to) };
             println!("    from {} to {to}", moment(&s.from));
+        }
+        if let (Some(c), Some(s)) = (&cut, spans.last()) {
+            println!("  This is not the newest data: changes between {} and {} are missing, and no full backup has been made since", moment(&s.to), moment(c));
         }
         if spans.is_empty() {
             println!("    none{}", if fulls.is_empty() { ": there is no full backup yet" } else { ", only the full backups: the server runs without --replSet" });
@@ -181,7 +186,11 @@ impl Check<'_> {
     /// The changes of a line, and the lists of its full backups.
     fn line(&mut self, l: &Line) -> io::Result<()> {
         let a = self.archive;
+        let said = self.note(|| format!("what says how far the changes of line {} have been saved", l.id), a.saved_to(&l.id))?;
         let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
+        if said.is_some_and(|s| s.is_none()) && !parts.is_empty() {
+            self.wrong(format!("what says how far the changes of line {} have been saved is missing", l.id));
+        }
         for f in &fulls {
             self.fulls += 1;
             let pieces = self.note(|| format!("the full backup of {}", time(f.wall)), a.pieces(&f.name))?;
@@ -200,8 +209,12 @@ impl Check<'_> {
                 self.wrong(format!("{}: they are not what the name says", what()));
             }
         }
-        for w in spans(&fulls, &parts).windows(2) {
-            println!("Note: no moment between {} and {} can be brought back: those changes were never saved", moment(&w[0].to), moment(&w[1].from));
+        let spans = spans(&fulls, &parts);
+        if let (Some(to), Some(s)) = (cut_off(&spans, &parts, said.flatten()), spans.last()) {
+            self.wrong(format!("the newest data can't be brought back: changes between {} and {} are missing, and no full backup has been made since", moment(&s.to), moment(&to)));
+        }
+        for w in spans.windows(2) {
+            println!("Note: no moment between {} and {} can be brought back: those changes are not in the backup. The full backup after them has what they did", moment(&w[0].to), moment(&w[1].from));
         }
         Ok(())
     }

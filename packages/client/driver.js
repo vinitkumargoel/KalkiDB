@@ -84,6 +84,7 @@ const isUpdate = (u) => Array.isArray(u) || (u && Object.keys(u).length > 0 && O
 const concernOf = (o) => {
   let c = o?.writeConcern;
   if (o && (o.w !== undefined || o.j !== undefined || o.journal !== undefined)) c = { ...c, ...pick(o, ["w", "j"]), ...(o.journal === undefined ? {} : { j: o.journal }) };
+  if (c?.wtimeoutMS !== undefined) c = { ...without(c, ["wtimeoutMS"]), wtimeout: c.wtimeoutMS }; // the server knows it by its older name
   return c && Object.keys(c).length ? c : undefined;
 };
 
@@ -605,10 +606,17 @@ for (const stage of ["match", "group", "sort", "limit", "skip", "project", "unwi
   };
 }
 
+const UNSURE = "UnknownTransactionCommitResult";
+/** A commit that was made, but not confirmed as it was asked for. (79 and 100: it never can be.) */
+const unsure = (e) => {
+  if (!e.hasErrorLabel(UNSURE) && e.code !== 79 && e.code !== 100) e.errorLabels.push(UNSURE);
+  return e;
+};
 /** For transactions: what is done with it either all happens, or none of it. */
 class ClientSession {
   #number = 0n;
   #state = "none"; // or starting, open, committed, aborted
+  #sent = false; // has the database heard of this transaction?
   #options = {};
   constructor(client, options = {}) {
     this.client = client;
@@ -631,26 +639,31 @@ class ClientSession {
       command.startTransaction = true;
       if (this.#options.readConcern) levelled(Object.assign(command, { readConcern: this.#options.readConcern }));
       this.#state = "open";
+      this.#sent = true;
     }
   }
   startTransaction(options) {
     if (this.inTransaction()) throw new MongoAPIError("Transaction already in progress");
     this.#number++;
     this.#state = "starting";
+    this.#sent = false;
     this.#options = { ...this.defaults, ...options };
   }
-  async #end(name) {
+  async #end(name, again) {
     const c = { [name]: 1, lsid: this.id, txnNumber: this.#number, autocommit: false };
     const w = concernOf(this.#options) ?? this.client.writeConcern;
     if (w) c.writeConcern = w;
-    await this.client.run("admin", c);
+    // (a commit that is sent again has to be that of a majority, or it could be taken for lost by the next primary)
+    if (again) c.writeConcern = { wtimeout: 10_000, ...w, w: "majority" };
+    const r = await this.client.run("admin", c);
+    if (name === "commitTransaction" && r.writeConcernError) throw unsure(new MongoServerError({ ...r.writeConcernError, errorLabels: r.errorLabels }));
   }
   async commitTransaction() {
     const was = this.#state;
     if (was === "none") throw new MongoAPIError("No transaction started");
     if (was === "aborted") throw new MongoAPIError("Cannot call commitTransaction after calling abortTransaction");
     this.#state = "committed";
-    if (was !== "starting") await this.#end("commitTransaction");
+    if (this.#sent) await this.#end("commitTransaction", was === "committed");
   }
   async abortTransaction() {
     const was = this.#state;
@@ -673,11 +686,16 @@ class ClientSession {
         throw e;
       }
       if (!this.inTransaction()) return r;
-      try {
-        await this.commitTransaction();
-        return r;
-      } catch (e) {
-        if (!again(e)) throw e;
+      for (;;) {
+        try {
+          await this.commitTransaction();
+          return r;
+        } catch (e) {
+          if (again(e)) break;
+          // it may have been done: to ask again is the only way to know
+          if (!(e instanceof MongoError && e.hasErrorLabel(UNSURE)) || e.code === 50 || Date.now() >= end) throw e;
+          await new Promise((go) => setTimeout(go, 20));
+        }
       }
     }
   }

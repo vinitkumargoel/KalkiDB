@@ -89,6 +89,15 @@ static FILES: OnceLock<Files> = OnceLock::new();
 pub fn to_files(f: Files) {
     _ = FILES.set(f);
 }
+/// A text from a client, such as a name, must not begin a line of its own here, nor command the terminal.
+fn plain(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(|c: char| c.is_control()) {
+        return s.into();
+    }
+    let mut o = String::with_capacity(s.len() + 16);
+    s.chars().for_each(|c| if c.is_control() { o.extend(c.escape_default()) } else { o.push(c) });
+    o.into()
+}
 /// Writes a line where the operator sees it.
 pub fn tell(line: std::fmt::Arguments) {
     if let Some(f) = FILES.get() {
@@ -101,7 +110,7 @@ pub fn tell_apart(line: &str, data: &str) {
     if let Some(f) = FILES.get() {
         (f.tell)(line);
     }
-    show(format_args!("{line}{data}"));
+    show(format_args!("{line}{}", plain(data)));
 }
 fn show(line: std::fmt::Arguments) {
     if !INSIDE.load(Relaxed) {
@@ -119,7 +128,7 @@ pub fn say(severity: char, part: &str, msg: &str) {
     if let Some(f) = FILES.get() {
         (f.say)(severity, part, msg);
     }
-    show(format_args!("{}{msg}", if severity == 'W' { "WARNING: " } else { "" }));
+    show(format_args!("{}{}", if severity == 'W' { "WARNING: " } else { "" }, plain(msg)));
     let mut text = String::new();
     for c in msg.chars() {
         match c {

@@ -398,9 +398,13 @@ pub struct Catalog {
     pub(super) secret: std::sync::OnceLock<[u8; 32]>,
 }
 impl Catalog {
-    /// A key made anew in each process, for answers about users that do not exist.
+    /// A key for answers about users that do not exist. Such an answer has to stay the same for as long as one about a user does, after
+    /// another start and on all members too: so it comes from the random id of the oldest user. Without any there is nobody to tell apart.
     pub fn secret(&self) -> [u8; 32] {
-        *self.secret.get_or_init(random_bytes)
+        match self.users.first() {
+            Some(u) => std::array::from_fn(|i| u.id.get(i).copied().unwrap_or(0)),
+            None => *self.secret.get_or_init(random_bytes),
+        }
     }
     /// Refuses the name of a collection whose database would be new, but for another one spelled with other capitals.
     pub(super) fn other_case(&self, ns: &str) -> Res<()> {

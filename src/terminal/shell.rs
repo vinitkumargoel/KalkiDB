@@ -37,10 +37,49 @@ const HISTORY: &str = ".kalkidb_history";
 /// Scripts may nest as deeply as in the server, which gives its threads as much.
 const STACK: usize = 64 << 20;
 
+/// A text as a terminal may have it: what comes from the database can change its colours, but not clear it or write elsewhere.
+fn tame(s: &str) -> std::borrow::Cow<'_, str> {
+    let odd = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !s.contains(odd) {
+        return s.into();
+    }
+    let (mut o, mut rest) = (String::with_capacity(s.len() + 16), s);
+    while let Some(i) = rest.find(odd) {
+        o.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let colour = rest.strip_prefix("\x1b[").and_then(|r| Some(3 + r.find(|c: char| !c.is_ascii_digit() && c != ';').filter(|&n| r[n..].starts_with('m'))?));
+        let n = match colour {
+            Some(n) => {
+                o.push_str(&rest[..n]);
+                n
+            }
+            None => {
+                let c = rest.chars().next().unwrap();
+                if !rest.starts_with("\r\n") {
+                    o.extend(c.escape_default());
+                }
+                c.len_utf8()
+            }
+        };
+        rest = &rest[n..];
+    }
+    o.push_str(rest);
+    o.into()
+}
+#[test]
+fn a_terminal_gets_colours_and_lines_alone() {
+    for (s, t) in [("a\tb\r\nc", "a\tb\nc"), ("\x1b[1;31mred\x1b[0m", "\x1b[1;31mred\x1b[0m"), ("x\x1b[2Jy\x07", "x\\u{1b}[2Jy\\u{7}"), ("é\u{9b}2J\x1b[", "é\\u{9b}2J\\u{1b}[")] {
+        assert_eq!(tame(s), t);
+    }
+}
+/// An empty screen.
+const CLEAR: &str = "\x1b[H\x1b[2J\x1b[3J";
 /// Writes to the standard output. When nobody reads it any more, as behind `| head`, the shell ends.
 fn put_text(s: &str) {
     let mut o = std::io::stdout().lock();
-    let end = if s.starts_with("\x1b[H") { "" } else { "\n" };
+    let end = if s == CLEAR { "" } else { "\n" };
+    // (a program that reads this gets what there is)
+    let s = if s != CLEAR && o.is_terminal() { tame(s) } else { s.into() };
     if o.write_all(s.as_bytes()).and_then(|_| o.write_all(end.as_bytes())).and_then(|_| o.flush()).is_err() {
         std::process::exit(1);
     }
@@ -194,7 +233,7 @@ fn tell(r: Out) -> bool {
         Out::Done(Some(t)) if !t.is_empty() => put_text(&t),
         Out::Done(_) => {}
         Out::Failed(m) => {
-            std::eprintln!("{m}");
+            std::eprintln!("{}", tame(&m));
             return false;
         }
         Out::Ended => std::eprintln!("Stopped."),

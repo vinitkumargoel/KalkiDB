@@ -1,5 +1,5 @@
 //! The bridge between the shell's scripts and the program: what src/terminal/shell/lib.js finds under names with two underscores.
-use super::{ask_password, edit, put_text, show};
+use super::{CLEAR, ask_password, edit, put_text, show, tame};
 use crate::base::err::*;
 use crate::base::work;
 use crate::types::ejson;
@@ -90,7 +90,7 @@ pub(super) static NATIVES: &[Spec] = &[
     }),
     f("__warn", 1, |js, _, a| {
         let t = js.display(a.at(js, 0))?;
-        std::eprintln!("{t}");
+        std::eprintln!("{}", tame(&t));
         Ok(Undef)
     }),
     f("__ejson", 3, |js, _, a| {
@@ -170,7 +170,7 @@ pub(super) static NATIVES: &[Spec] = &[
         std::process::exit(n)
     }),
     f("__cls", 0, |_, _, _| {
-        put_text("\x1b[H\x1b[2J\x1b[3J");
+        put_text(CLEAR);
         Ok(Undef)
     }),
     library::w("__version", library::What::Str(env!("CARGO_PKG_VERSION"))),

@@ -723,6 +723,7 @@ class Session:
         self.session_id = {"id": Binary(uuid.uuid4().bytes, 4)}
         self._number = 0
         self._state = ""  # "starting", "open", "committed" or "aborted"
+        self._sent = False  # has the database heard of this transaction?
         self._options: dict = {}
         self.has_ended = False
 
@@ -743,12 +744,14 @@ class Session:
                 if rc := self._options.get("read_concern"):
                     command["readConcern"] = getattr(rc, "document", rc)
                 self._state = "open"
+                self._sent = True
 
     def start_transaction(self, read_concern: Any = None, write_concern: WriteConcern | None = None, read_preference: Any = None, max_commit_time_ms: int | None = None) -> _Transaction:
         if self.in_transaction:
             raise InvalidOperation("Transaction already in progress")
         self._number += 1
         self._state = "starting"
+        self._sent = False
         self._options = {"read_concern": read_concern, "write_concern": write_concern or self.client.write_concern, "most": max_commit_time_ms}
         return _Transaction(self)
 
@@ -758,13 +761,16 @@ class Session:
             c["writeConcern"] = w
         if command == "commitTransaction" and self._options["most"]:
             c["maxTimeMS"] = self._options["most"]
-        self.client._run("admin", c)
+        r = self.client._run("admin", c)
+        if command == "commitTransaction" and (e := r.get("writeConcernError")):
+            labels = [*r.get("errorLabels", []), *([] if e.get("code") in (79, 100) else ["UnknownTransactionCommitResult"])]
+            raise WriteConcernError(e.get("errmsg", ""), e.get("code"), {**e, "errorLabels": labels})
 
     def commit_transaction(self) -> None:
         if self._state in ("", "aborted"):
             raise InvalidOperation("No transaction started" if not self._state else "Cannot call commitTransaction after calling abortTransaction")
-        was, self._state = self._state, "committed"
-        if was != "starting":
+        self._state = "committed"
+        if self._sent:
             self._end("commitTransaction")
 
     def abort_transaction(self) -> None:
@@ -792,12 +798,19 @@ class Session:
                 raise
             if not self.in_transaction:
                 return r
-            try:
-                self.commit_transaction()
-                return r
-            except PyMongoError as e:
-                if not e.has_error_label("TransientTransactionError") or time.monotonic() >= end:
-                    raise
+            while True:
+                try:
+                    self.commit_transaction()
+                    return r
+                except PyMongoError as e:
+                    if time.monotonic() >= end:
+                        raise
+                    if e.has_error_label("TransientTransactionError"):
+                        break
+                    # it may have been done: to ask again is the only way to know
+                    if not e.has_error_label("UnknownTransactionCommitResult") or getattr(e, "code", None) == 50:
+                        raise
+                    time.sleep(0.02)
 
     def end_session(self) -> None:
         if not self.has_ended:

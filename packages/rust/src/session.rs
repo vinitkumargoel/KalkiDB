@@ -8,6 +8,8 @@ enum State {
     /// Its first command has yet to come.
     Starting,
     Open,
+    /// It is over, and may be committed once more. Was anything in it?
+    Committed(bool),
 }
 /// For transactions: what is done with it either all happens, or none of it.
 ///
@@ -33,7 +35,7 @@ impl Session {
         Session { client, id: doc! { "id": Uuid::new() }, number: 0, state: State::None, used: false }
     }
     pub fn in_transaction(&self) -> bool {
-        self.state != State::None
+        matches!(self.state, State::Starting | State::Open)
     }
     /// What each command of the session says.
     pub(crate) fn marks(&self) -> Document {
@@ -65,9 +67,14 @@ impl Session {
         Ok(())
     }
     fn end(&mut self, command: &str) -> Result<()> {
-        let was = std::mem::replace(&mut self.state, State::None);
-        if was != State::Open {
-            return if was == State::Starting { Ok(()) } else { Err(Error::Usage("there is no transaction".into())) };
+        let (commits, was) = (command == "commitTransaction", self.state);
+        self.state = if commits && was != State::None { State::Committed(matches!(was, State::Open | State::Committed(true))) } else { State::None };
+        match was {
+            State::Open => {}
+            State::Committed(true) if commits => {}
+            State::Starting => return Ok(()),
+            State::Committed(false) if commits => return Ok(()),
+            _ => return Err(Error::Usage("there is no transaction".into())),
         }
         let mut c = doc! { command: 1, "lsid": &self.id, "txnNumber": self.number, "autocommit": false };
         if self.client.0.durable {

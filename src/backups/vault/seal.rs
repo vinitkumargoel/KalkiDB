@@ -36,7 +36,7 @@ impl Key {
         Key { objects, names, file: None }
     }
     pub fn read(file: &str) -> Result<Key, String> {
-        let b = std::fs::read(file).map_err(|e| format!("--backupKey {file}: {e}"))?;
+        let b = zeroize::Zeroizing::new(std::fs::read(file).map_err(|e| format!("--backupKey {file}: {e}"))?);
         crate::base::flags::look_at(file, "the secret that the backups are encrypted with");
         let b = b.trim_ascii();
         if b.len() < Key::LEAST {

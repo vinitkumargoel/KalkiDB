@@ -97,6 +97,10 @@ pub(super) struct Piece {
     pub(super) look: u64,
 }
 impl Piece {
+    /// Is the name one that this program gives (vault/seal.rs)? The list may be made up.
+    fn is_named(&self) -> bool {
+        self.name.len() >= 3 && self.name.bytes().all(|c| c.is_ascii_alphanumeric())
+    }
     fn read(d: &[u8]) -> Piece {
         let (text, number) = (|k| opt_str(d, k).unwrap_or("").to_string(), |k| opt_int(d, k, 0) as u64);
         Piece { file: text("file"), name: text("name"), bytes: number("bytes"), look: number("look") }
@@ -221,7 +225,7 @@ impl Archive {
     /// Fetches a file of a full backup, and sees that it is what was saved.
     pub(super) fn bring(&self, p: &Piece, to: &Path) -> io::Result<()> {
         // names come from a file that someone may have made up
-        if !belongs(Path::new(&p.file)) || p.file.contains('/') || p.name.len() < 3 {
+        if !belongs(Path::new(&p.file)) || p.file.contains('/') || !p.is_named() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is no file of a database", p.file)));
         }
         let to = to.join(&p.file);
@@ -234,13 +238,21 @@ impl Archive {
     /// A small file of a full backup, which has to be what was saved.
     pub(super) fn bytes(&self, p: &Piece) -> io::Result<Vec<u8>> {
         let mut b = vec![];
-        if p.name.len() >= 3 {
+        if p.is_named() {
             self.vault.get(&object_of(&p.name))?.read_to_end(&mut b)?;
         }
         if self.vault.name_of(&mut &b[..])? != p.name {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is not what was saved as {}", p.name, p.file)));
         }
         Ok(b)
+    }
+    /// The last change that was saved, as its writer says: whatever lies before it has to be here. Ask for it before the list of the changes,
+    /// since more of them may come meanwhile. None: nobody has written yet.
+    pub(super) fn saved_to(&self, line: &str) -> io::Result<Option<Stamp>> {
+        match self.vault.get_doc(&writer_of(line)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            r => r.map(|d| Some(get_stamp(&d, "end"))),
+        }
     }
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub(super) fn told(&self, line: &str) -> i64 {
@@ -297,6 +309,12 @@ pub(super) struct Span {
     pub(super) to: Stamp,
 }
 /// Those of a line, in order.
+/// After the last moment that can be brought back: the change up to which there should be more. `said` is what the writer says.
+pub(super) fn cut_off(spans: &[Span], parts: &[Part], said: Option<Stamp>) -> Option<Stamp> {
+    let end = spans.last()?.to.ts;
+    let last = parts.iter().map(|p| p.to).chain(said).max_by_key(|s| s.ts)?;
+    (last.ts > end).then_some(last)
+}
 pub(super) fn spans(fulls: &[Full], parts: &[Part]) -> Vec<Span> {
     let mut v: Vec<Span> = vec![];
     for f in fulls.iter().filter(|f| f.end.ts > 0) {

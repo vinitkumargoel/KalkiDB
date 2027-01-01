@@ -65,7 +65,7 @@ fn open(name: &str) -> SocketAddr {
     let _ = std::fs::remove_dir_all(&dir);
     let db = Db::open(dir.to_str().unwrap(), false, None).unwrap();
     let srv = Arc::new(Server::new(db, None, false, 0, None, 1, None));
-    let at = start(&srv, listen("127.0.0.1:0", false).unwrap(), "test", Files, |_, _| {}).unwrap();
+    let at = start(&srv, listen("127.0.0.1:0", false, "HTTP").unwrap(), "test", Files, |_, _| {}).unwrap();
     let _ = std::fs::remove_dir_all(&dir); // (what is open stays, and nothing is written)
     at
 }

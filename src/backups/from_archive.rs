@@ -108,11 +108,17 @@ impl Wanted {
         let db = Db::open(text(stage)?, logged, None).or_else(|e| failed_at(Path::new(&f.name), e))?;
         let mut done = Done::new(Some(l.name.clone()).filter(|n| !n.is_empty()), notes);
         if logged {
+            let said = a.saved_to(&l.id);
             let parts = a.parts(&l.id)?;
             let (chain, end) = chain(&parts, db.log.last());
             make_changes(a, &db, &chain, self.before, &mut done)?;
             if done.left.is_none() {
-                let missing = parts.iter().find(|p| p.from.ts > end.ts);
+                let behind = parts.iter().find(|p| p.from.ts > end.ts).map(|p| p.from);
+                // (the writer knows of more: the last of them are gone)
+                let missing = behind.or(said.as_ref().ok().copied().flatten().filter(|s| s.ts > end.ts));
+                if said.is_err() {
+                    done.notes.push("WARNING: what says how far this backup goes is damaged. If its newest changes are missing, nothing else tells".into());
+                }
                 done.notes.extend(self.what_lacks(a, l, &db.log.last(), &end, missing)?);
             }
         }
@@ -138,24 +144,25 @@ impl Wanted {
     }
     /// All changes there are have been made, and none was from the moment asked for or later. What does that mean? `last` is the
     /// last one made, `end` where the changes without a gap end, and `missing` what comes behind the gap.
-    fn what_lacks(&self, a: &Archive, l: &Line, last: &Stamp, end: &Stamp, missing: Option<&Part>) -> Res<Option<String>> {
+    fn what_lacks(&self, a: &Archive, l: &Line, last: &Stamp, end: &Stamp, missing: Option<Stamp>) -> Res<Option<String>> {
         Ok(match (missing, self.before) {
+            // that is just what there is
+            (_, Some(Before::Optime(ts))) if end.ts + 1 >= ts => None,
             (Some(m), Some(b)) => {
                 return err(
                     INTERNAL_ERROR,
                     format!(
                         "changes between {} and {} are missing from the backup, so {b} can't be restored. --before {}:{} brings back everything up to there",
                         when(last),
-                        when(&m.from),
+                        when(&m),
                         last.ts >> 32,
                         last.ts as u32 + 1
                     ),
                 );
             }
-            (Some(m), None) => Some(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(last), when(&m.from))),
+            (Some(m), None) => Some(format!("WARNING: this is not the newest data. Changes between {} and {} are missing from the backup, and no full backup has been made since", when(last), when(&m))),
             // nothing happened between the last change and that moment
             (None, Some(Before::Time(ms))) if a.told(&l.id) >= ms => None,
-            (None, Some(Before::Optime(ts))) if end.ts + 1 >= ts => None,
             (None, Some(b)) => Some(format!("WARNING: the backup holds no change from {b} or later. If there were more changes before that moment, they had not been saved")),
             (None, None) => None,
         })

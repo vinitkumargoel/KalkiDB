@@ -200,7 +200,7 @@ pub struct Options {
     /// None without --backupTo.
     pub backup: Option<keeper::Plan>,
     /// The names of all options that were given.
-    given: HashSet<String>,
+    pub(super) given: HashSet<String>,
 }
 impl Options {
     /// Reads the command line and the environment. Ends the process when they can't be used, or only ask for help.

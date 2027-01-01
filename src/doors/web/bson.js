@@ -21,12 +21,15 @@ const double = v => Number.isInteger(v) && !Object.is(v, -0) ? new Double(v) : v
 function decode(bytes, asMaps = []) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
-  const cstring = () => { const from = at; while (bytes[at]) at++; return text8.decode(bytes.subarray(from, at++)) };
+  // (a name that is no UTF-8 can be shown, but not written back as it was: like a name that is there twice, it makes the document one to look at)
+  let odd = false;
+  const cstring = () => { const from = at; while (bytes[at]) at++; const b = bytes.subarray(from, at++); try { return text8.decode(b) } catch { odd = true; return new TextDecoder("utf-8", { ignoreBOM: true }).decode(b) } };
   const doc = (kind, maps) => {
     const end = at + view.getInt32(at, true) - 1, out = kind === 4 ? [] : maps ? new Map() : {};
     at += 4;
     while (at < end) {
-      const t = bytes[at++], key = cstring(), v = value(t, maps || asMaps.includes(key));
+      const t = bytes[at++], key = cstring(), strange = odd, v = (odd = false, value(t, maps || asMaps.includes(key)));
+      if ((maps || kind === 4) && (strange || (v instanceof Map || Array.isArray(v)) && v.twice)) out.twice = true;
       if (kind === 4) out.push(v);
       else if (maps) { if (out.has(key)) out.twice = true; out.set(key, v) }
       else Object.defineProperty(out, key, { value: v, enumerable: true, writable: true, configurable: true });
@@ -165,20 +168,29 @@ const regex = (pattern, flags = "") => {
   if ((pattern + flags).includes("\0")) throw Error("A regular expression can't have a zero character in it");
   return new Raw(11, utf8.encode(`${pattern}\0${[...flags].sort().join("")}\0`));
 };
-const long = v => { const n = BigInt(typeof v === "object" ? v.v : v); if (BigInt.asIntN(64, n) !== n) throw Error(`${n} doesn't fit into a long`); return n };
+/** Nothing at all is no number, though JavaScript takes it for 0. */
+const given = v => { if (v === undefined || v === null || typeof v === "string" && !v.trim()) throw Error("A number is missing"); return v };
+const long = v => { let n; given(v); try { n = BigInt(typeof v === "object" ? v.v : v) } catch { throw Error(`${v} is not a whole number`) } if (BigInt.asIntN(64, n) !== n) throw Error(`${n} doesn't fit into a long`); return n };
 /** What can be called by name in the text. */
 const CALLS = {
   ObjectId: s => { if (!/^[0-9a-f]{24}$/i.test(s)) throw Error("An ObjectId needs 24 hex digits"); return new Id(s.toLowerCase()) },
   Date: s => { const d = s === undefined ? new Date() : new Date(typeof s === "bigint" ? Number(s) : s); if (isNaN(d)) throw Error("That is not a date"); return d },
   // as in the shell, a time without a zone is UTC here, where JavaScript takes it as local
-  ISODate: s => CALLS.Date(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s) ? `${s}Z` : s),
+  ISODate: s => {
+    const day = /^(\d{4})-(\d\d)-(\d\d)(?!\d)/.exec(s), last = day && new Date(Date.UTC(2000 + day[1] % 400, +day[2], 0)).getUTCDate();
+    if (day && +day[3] > last) throw Error("There is no such day");
+    return CALLS.Date(/^\d{4}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s) ? `${s}Z` : s);
+  },
   Long: long,
-  Int32: v => { if (Number(v) !== (Number(v) | 0)) throw Error(`${v} doesn't fit into an int`); return Number(v) },
-  Double: v => double(Number(v)),
+  Int32: v => { if (Number(given(v)) !== (Number(v) | 0)) throw Error(`${v} doesn't fit into an int`); return Number(v) },
+  Double: v => { const n = Number(given(v)); if (isNaN(n) && !/^(NaN|)$/.test(typeof v === "string" ? v.trim() : "")) throw Error(`${v} is not a number`); return double(n) },
   Decimal128: s => { const d = new Decimal(typeof s === "string" ? s : String(s)); decimalBytes(d.text); return d },
   UUID: s => { const h = String(s).replaceAll("-", ""); if (!/^[0-9a-f]{32}$/i.test(h)) throw Error("A UUID needs 32 hex digits"); return new Raw(5, joined(words32(16), [4], unhex(h))) },
-  BinData: (kind, s) => { const b = unbase64(s); return new Raw(5, joined(words32(b.length), [kind], b)) },
-  Timestamp: (t, i) => new Raw(17, words32(Number(i), Number(t))),
+  BinData: (kind, s) => { if (!(Number.isInteger(kind) && kind >= 0 && kind < 256)) throw Error("The kind of binary data is a number from 0 to 255"); const b = unbase64(s); return new Raw(5, joined(words32(b.length), [kind], b)) },
+  Timestamp: (t, i) => {
+    if (![t, i].every(n => Number.isInteger(Number(given(n))) && n >= 0 && n < 2 ** 32)) throw Error("The two numbers of a Timestamp go from 0 to 4294967295");
+    return new Raw(17, words32(Number(i), Number(t)));
+  },
   RegExp: regex,
   MinKey: () => new Raw(255, new Uint8Array()),
   MaxKey: () => new Raw(127, new Uint8Array()),
@@ -211,7 +223,7 @@ function parse(s) {
   const number = () => {
     const m = match(/[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/iy);
     if (!m) return;
-    if (/[.e]/i.test(m[0])) return double(+m[0]);
+    if (/[.e]/i.test(m[0])) { if (!isFinite(m[0])) { i -= m[0].length; bad(`${m[0]} is too large for a double`) } return double(+m[0]) }
     const n = BigInt(m[0].replace("+", ""));
     return m[0] === "-0" ? -0 : BigInt.asIntN(32, n) === n ? Number(n) : BigInt.asIntN(64, n) === n ? n : new Double(Number(n));
   };
