@@ -91,7 +91,7 @@ who may make the first user. Make that one [before the tunnel](tunnels.md#make-t
 
 ### Two-step sign-in
 
-Each user can turn it on for themselves, under their name at the bottom of the sidebar, **Two-step sign-in**. Signing in then takes the
+Each user can turn it on for themselves, under their name at the right of the bar on top, **Two-step sign-in**. Signing in then takes the
 password and a code from an authenticator app (Google Authenticator, 1Password and the like: TOTP, RFC 6238). Turning it on shows ten spare
 codes, each good for one sign-in without the phone. It is off for everyone until they turn it on.
 

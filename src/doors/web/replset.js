@@ -179,7 +179,7 @@ const ABOUT_SETS = "The same data on several servers, so that one can fail.";
 function page() {
   if (!ME.set && D.router) return head("Replication", ABOUT_SETS) + empty("replication", "This server is a router", 'It keeps no data. Each shard is a replica set of its own, managed in its own dashboard. The shards are on the page <a href="#sharding">Sharding</a>.');
   if (!ME.set) return head("Replication", ABOUT_SETS) + blank("replication", "This server stands alone", "In a replica set, another member takes over when one fails. Transactions, change streams and continuous backup need a set too, if only of one member.", "", [["Start the server with a name for the set", "Add this to the options that it is started with now.", "--replSet rs0"], ["Begin the set", "Open this page again, and choose Begin the set. The data stays.", ""], ["Add the others", "Start each with the same name, and add it here. It gets the data from this one.", ""]]);
-  const name = `Replica set <b>${esc(ME.set)}</b>`, again_ = btn("reload", sign("refresh") + "Refresh");
+  const name = `Replica set <b>${esc(ME.set)}</b>`, again_ = btn("reload", "Refresh");
   if (!D.set) return head("Replication", name, again_) + (D.fresh ? empty("replication", "The set has not begun", `This server knows the name ${esc(ME.set)}, but not yet its members. Begin the set here on one server, then add the others.`, btn("rsbegin", "Begin the set", "main")) : "");
   return head("Replication", `${name} · ${many(D.set.members.length, "member")}`, again_ + (manages() ? btn("rsadd", sign("plus") + "Add member", "main") : "")) + `<div id="rs" class="y-stack">${body()}</div>`;
 }

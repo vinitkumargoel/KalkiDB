@@ -95,7 +95,7 @@ function settingsTab() {
 V.server = {
   load: loadServer,
   crumbs: () => tab() === "general" ? [] : [SERVER_TABS[tab()]],
-  html: () => head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, btn("reload", sign("refresh") + "Refresh"))
+  html: () => head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, btn("reload", "Refresh"))
     + `<div class="tabs" role="tablist">${Object.entries(SERVER_TABS).map(([k, t]) => `<button type="button" role="tab" data-act="servertab" data-arg="${k}" aria-selected="${k === tab()}">${t}</button>`).join("")}</div>`
     + { general: generalTab, network: networkTab, security: securityTab, settings: settingsTab, drives: DRIVES.tab }[tab()](),
   tick: n => tab() === "drives" ? DRIVES.tick(n) : tab() === "general" && D.mayNow ? [pollNow()] : [],

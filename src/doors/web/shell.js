@@ -3,8 +3,8 @@
 
 // ---- the pages ----
 /** Name of each page. One is in the sidebar once V has it. */
-const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", targets: "Event targets", users: "Users", "api-keys": "API keys", agents: "Agents", changes: "Change log", replication: "Replication", sharding: "Sharding", server: "Server" };
-const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets", "targets"], Access: ["users", "api-keys", "agents", "changes"], System: ["replication", "sharding", "server"] };
+const NAV = { overview: "Overview", metrics: "Metrics", logs: "Logs", alerts: "Alerts", databases: "Databases", collections: "Collections", "slow-queries": "Slow queries", console: "Console", connections: "Connections", buckets: "Buckets", files: "Files", targets: "Event targets", users: "Users", "api-keys": "API keys", agents: "Agents", changes: "Change log", replication: "Replication", sharding: "Sharding", backups: "Backups", server: "Server", account: "Your account" };
+const GROUPS = { Monitor: ["overview", "metrics", "logs", "alerts"], Database: ["databases", "collections", "console", "slow-queries", "connections"], Storage: ["buckets", "targets"], Access: ["users", "api-keys", "agents", "changes"], System: ["replication", "sharding", "backups", "server"] };
 /** The pages that a phone has at the bottom, with names that fit there. */
 const THUMB = { overview: "Overview", collections: "Data", buckets: "Buckets", metrics: "Metrics" };
 const waitCount = () => D.waits4me?.length ? num(D.waits4me.length) : "";
@@ -27,26 +27,26 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if
 
 // ---- the frame ----
 const KEY = /Mac|iP/.test(navigator.platform) ? "⌘" : "Ctrl ";
-const seekBtn = cls => `<button type="button" class="${cls}" data-act="search" aria-label="Search">${sign("search")}<span>Search</span><kbd>${KEY}K</kbd></button>`;
+const seekBtn = () => `<button type="button" class="seek" data-act="search" aria-label="Search">${sign("search")}<span>Search</span><kbd>${KEY}K</kbd></button>`;
 function navLinks() {
   const now = homeOf(where()), count = { "slow-queries": missing().length || "", agents: waitCount() };
   return Object.entries(GROUPS).map(([g, all]) => `<div><h2>${g}</h2>${all.filter(k => V[k]).map(k => `<a href="#${k}" data-name="${NAV[k]}" ${k === now ? 'aria-current="page"' : ""}>${sign(k)}<span>${NAV[k]}</span>${k in count ? `<b ${k === "agents" ? 'id="nwaits"' : ""}>${count[k]}</b>` : ""}</a>`).join("")}</div>`).join("");
 }
 function thumbLinks() {
   const now = homeOf(where());
-  return Object.entries(THUMB).map(([k, t]) => `<a href="#${k}" ${k === now ? 'aria-current="page"' : ""}>${sign(k)}<span>${t}</span></a>`).join("") + `<button type="button" id="menu" data-act="menu" aria-expanded="false" aria-controls="nav" ${now in THUMB ? "" : 'class="now"'}>${sign("menu")}<span>Menu</span></button>`;
+  return Object.entries(THUMB).map(([k, t]) => `<a href="#${k}" ${k === now ? 'aria-current="page"' : ""}>${sign(k)}<span>${t}</span></a>`).join("") + `<button type="button" id="menu" data-act="menu" aria-expanded="false" aria-controls="nav" ${now in THUMB || !Object.values(GROUPS).flat().includes(now) ? "" : 'class="now"'}>${sign("menu")}<span>Menu</span></button>`;
 }
 /** Where one is. A page may add to it with crumbs(): a list of texts, or of [text, address] for those that lead somewhere. */
 function crumbLine() {
-  const w = where(), home = homeOf(w), more = D.shown === w && !D.fail && V[w].crumbs?.() || [], group = Object.keys(GROUPS).find(g => GROUPS[g].includes(home));
-  const all = [group, more.length ? [NAV[home], "#" + home] : NAV[home], ...more];
-  return all.map((c, i) => { const [t, to] = [].concat(c), text = esc(plain(String(t))); return i === all.length - 1 ? `<b aria-current="page">${text}</b>` : (to ? `<a href="${esc(to)}">${text}</a>` : `<span>${text}</span>`) + sign("next") }).join("");
+  const w = where(), home = homeOf(w), more = D.shown === w && !D.fail && V[w].crumbs?.() || [];
+  const all = [more.length ? [NAV[home], "#" + home] : NAV[home], ...more];
+  return all.map((c, i) => { const [t, to] = [].concat(c), text = `<span>${esc(plain(String(t)))}</span>`; return i === all.length - 1 ? `<b aria-current="page">${text}</b>` : to ? `<a href="${esc(to)}">${text}</a>` : `<i>${text}</i>` }).join("");
 }
-const brand = () => `<button type="button" class="brand" data-act="aboutserver" aria-haspopup="menu" aria-expanded="false" aria-label="KalkiDB, ${esc(address())}"><img src="icon.svg" alt=""><span><b>KalkiDB</b><span class="${D.fail?.code === "gone" ? "gone" : ""}">${D.fail?.code === "gone" ? "Can't be reached" : esc(address())}</span></span>${sign("both")}</button>`;
-const account = () => ME.auth ? `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false">${face(ME.user)}<span><b>${esc(ME.user)}</b><span>${ME.db && ME.db !== "admin" ? `User of ${esc(ME.db)}` : "Signed in"}</span></span>${sign("both")}</button>`
-  : `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false"><i class="face" aria-hidden="true">${sign("lock")}</i><span><b>No sign-in</b><span>Page only on this machine</span></span>${sign("both")}</button>`;
-const frame = () => `<div class="shell"><header class="nav" id="nav"><div id="brand"></div>${seekBtn("seek")}<nav class="links" id="links" aria-label="Main"></nav><div id="who"></div></header>
-<div class="page"><div class="top"><a class="home" href="#overview" aria-label="KalkiDB, to the overview"><img src="icon.svg" alt=""></a>${signBtn("fold", "panel", `Fold the sidebar (${KEY}B)`, "", "ghost fold")}<nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>${seekBtn("only ghost seek-small")}<span id="light"></span>${btn("connect", `${sign("connections")}<span>Connect</span>`, "to-connect")}</div><main tabindex="-1"></main></div><nav class="thumb" id="thumb" aria-label="Quick"></nav></div>`;
+const brand = () => { const gone = D.fail?.code === "gone"; return `<button type="button" class="brand" data-act="aboutserver" aria-haspopup="menu" aria-expanded="false" aria-label="Server ${esc(address())}"><span class="${gone ? "gone" : ""}">${gone ? "Can't be reached" : esc(address())}</span>${sign("both")}</button>` };
+const account = () => `<button type="button" class="who" data-act="account" aria-haspopup="menu" aria-expanded="false" aria-label="${ME.auth ? `Account of ${esc(ME.user)}` : "Theme and sign-in"}">${ME.auth ? face(ME.user) : `<i class="face" aria-hidden="true">${sign("lock")}</i>`}</button>`;
+const frame = () => `<div class="shell"><header class="top"><a class="home" href="#overview" aria-label="KalkiDB, to the overview"><img src="icon.svg" alt=""><span>KalkiDB</span></a><div id="brand"></div><nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>${seekBtn()}${btn("connect", `${sign("connections")}<span>Connect</span>`, "to-connect")}<span id="light"></span><div id="who"></div></header>
+<div class="nav" id="nav"><nav class="links" id="links" aria-label="Main"></nav><div class="nav-foot"><button type="button" class="ghost fold" data-act="fold" aria-label="Fold the sidebar (${KEY}B)">${sign("panel")}<span>Fold sidebar</span></button></div></div>
+<div class="page"><main tabindex="-1"></main></div><nav class="thumb" id="thumb" aria-label="Quick"></nav></div>`;
 
 // ---- drawing ----
 let turn = 0;
@@ -60,7 +60,7 @@ function draw(keep = true) {
   put("light", signBtn("theme", themeNow() === "dark" ? "sun" : "moon", "Change between light and dark", "", "ghost"));
   const main = $("main", app);
   main.className = D.shown === w && V[w].cls || "";
-  main.innerHTML = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
+  main.innerHTML = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + soon();
   finish(main); linksEdge(); if (!keep) $(".links a[aria-current]")?.scrollIntoView({ block: "nearest" });
   scrollTo(0, keep ? y : 0);
 }
@@ -80,8 +80,8 @@ const linksEdge = () => { const e = $("#links"); if (e) e.dataset.more = `${e.sc
 document.addEventListener("scroll", e => { if (e.target.id === "links") linksEdge() }, true); addEventListener("resize", linksEdge);
 /** The sheet with all pages, on a phone. What is behind it can't be reached meanwhile. */
 function showNav(on) {
-  $(".shell").classList.toggle("open", on); $(".page").inert = $(".thumb").inert = on; $("#menu").setAttribute("aria-expanded", on);
-  if (on) { linksEdge(); ($(".links a[aria-current]") || $(".brand")).focus() }
+  $(".shell").classList.toggle("open", on); $(".top").inert = $(".page").inert = $(".thumb").inert = on; $("#menu").setAttribute("aria-expanded", on);
+  if (on) { linksEdge(); ($(".links a[aria-current]") || $(".links a")).focus() }
 }
 const closeNav = focus => { if ($(".shell.open")) { showNav(false); if (focus) $("#menu").focus() } };
 Object.assign(ACT, {
@@ -91,7 +91,7 @@ Object.assign(ACT, {
   /** To the other of light and dark, or to the one that is asked for: light, dark or system. */
   theme: a => { const t = a || (themeNow() === "dark" ? "light" : "dark"); if (t === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; kept("theme", t === "system" ? null : t); draw() },
   aboutserver: (_, b) => openMenu(b, [`KalkiDB ${esc(ME.version || "")}`, { text: "Copy address", act: "copy", arg: uri("<password>"), sign: "copy" }, { text: "Connect a program", act: "connect", sign: "connections" }, "-", V.server && { text: "Server settings", href: "#server", sign: "server" }, V.replication && { text: ME.set ? `Replica set ${esc(ME.set)}` : "Replication", href: "#replication", sign: "replication" }]),
-  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, ["Theme", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "System", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...ME.auth ? ["-", { text: "Users and passwords", href: "#users", sign: "users" }, { text: "Two-step sign-in", act: "twostep", sign: "shield" }, { text: "Sign out", act: "signout", sign: "out" }] : []]) },
+  account: (_, b) => { const t = document.documentElement.dataset.theme || "system"; openMenu(b, [ME.auth ? `Signed in as ${esc(ME.user)}${ME.db && ME.db !== "admin" ? `, a user of ${esc(ME.db)}` : ""}` : "No sign-in: the page is only for this machine", "-", "Theme", ...[["light", "Light", "sun"], ["dark", "Dark", "moon"], ["system", "System", "system"]].map(([k, text, sign]) => ({ text, act: "theme", arg: k, sign, on: k === t })), ...V.account ? ["-", { text: ME.auth ? NAV.account : "Settings", href: "#account", sign: "account" }] : ME.auth ? ["-", { text: "Two-step sign-in", act: "twostep", sign: "shield" }] : [], ...ME.auth ? [{ text: "Users", href: "#users", sign: "users" }, { text: "Sign out", act: "signout", sign: "out" }] : []], { right: true }) },
 });
 /** The folded sidebar has signs only, so each shows its name. */
-document.addEventListener("pointerover", e => { const a = e.target.closest?.(".links a,.nav .seek"); if (!a) return; if (document.documentElement.dataset.nav === "folded" && innerWidth > 860) { a.dataset.tip = a.dataset.name || "Search"; a.dataset.side = "right" } else delete a.dataset.tip }, true);
+document.addEventListener("pointerover", e => { const a = e.target.closest?.(".links a,.fold"); if (!a) return; if (document.documentElement.dataset.nav === "folded" && innerWidth > 760) { a.dataset.tip = a.dataset.name || `Unfold the sidebar (${KEY}B)`; a.dataset.side = "right" } else delete a.dataset.tip }, true);
