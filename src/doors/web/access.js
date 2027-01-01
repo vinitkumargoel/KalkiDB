@@ -1,5 +1,5 @@
 "use strict";
-// Who gets in, and what the server is: the sign-in, and the pages Users, API keys, Agents, Connections, Replication and Server. ui.js has
+// Who gets in: the sign-in, and the pages Users, API keys, Agents and Connections. Replication is in replset.js, Server in server.js. ui.js has
 // the pieces that all pages are made of, and app.js what asks the server.
 
 /** Only these are for other scripts; all else has its names for itself, so that no other script can take one of them. */
@@ -380,109 +380,11 @@ ${manageRow(btn("editagent", "Edit", "", i), btn("stopagent", a.stopped ? "Resum
 <section><h3>Details</h3>${facts([["Expires", a.expires ? day(a.expires) : "Never"], ["For a call", `${many(a.limits.seconds, "second")}, ${many(a.limits.docs, "document")} and ${num(a.limits.kb)} KB`], ["Pace", `${many(a.limits.minute, "call")} a minute, ${num(a.limits.once)} at a time`], writesOf(a).some(m => m !== "off") && ["Changes at once", many(a.limits.writes, "document")], a.scans && ["Large collections", "May be read from end to end"], ["Addresses", a.from.length ? esc(a.from.join(", ")) : "Any"], ["Created", `${day(a.created)} by ${esc(a.owner)}`]])}</section>`, b.closest(".a-card"));
 }
 
-// ---- replication ----
-async function loadReplication() {
-  D.set = null; D.oplog = null; D.conf = null; D.router = false;
-  if (!ME.set) { D.router = (await may(look("admin", { hello: 1 })))?.msg === "isdbgrid"; return }
-  D.fresh = false;
-  D.set = await look("admin", { replSetGetStatus: 1 }).catch(e => { if (!(D.fresh = e.code === 94)) throw e; return null });
-  if (D.fresh) return;
-  D.conf = (await may(look("admin", { replSetGetConfig: 1 })))?.config;
-  const end = d => may(list("local", { find: "oplog.rs", sort: { $natural: d }, limit: 1, projection: { ts: 1 }, singleBatch: true }));
-  const [first, last, stats] = await Promise.all([end(1), end(-1), may(look("local", { collStats: "oplog.rs" }))]), secs = x => new DataView(x[0].ts.bytes.buffer).getUint32(4, true);
-  if (first?.length && last?.length) D.oplog = { secs: secs(last) - secs(first), stats };
-}
-const reached = m => m.health === 1 || m.self, stateName = s => s === "PRIMARY" ? "Primary" : s === "SECONDARY" ? "Secondary" : s[0] + s.slice(1).toLowerCase();
-const behind = (m, first) => m === first || !first || !m.optimeDate || !reached(m) ? null : Math.max(0, (first.optimeDate - m.optimeDate) / 1000);
-function memberCard(m, first) {
-  const late = behind(m, first);
-  return `<article class="a-member ${m === first ? "first" : ""} ${reached(m) ? "" : "ill"}"><div class="head"><span class="a-role">${reached(m) ? esc(stateName(m.stateStr)) : "Away"}</span>${reached(m) ? state("ok", "Healthy") : state("bad", "Can't be reached")}${REPL.menu(m)}</div><div class="row"><b class="cut" title="${esc(m.name)}">${esc(m.name)}</b>${m.self ? '<span class="tag">You are here</span>' : ""}</div>
-${facts([late != null && ["Lag", late > 10 ? state("warn", span(late)) : `${num(late)} s`], !m.self && ["Last heard", m.lastHeartbeatRecv > 0 ? since(m.lastHeartbeatRecv) : "Never"], m.uptime && reached(m) && ["Running for", span(Number(m.uptime))]])}</article>`;
-}
-function replication() {
-  if (!ME.set && D.router) return head("Replication", "The same data on several servers, so that one can fail.") + empty("replication", "This server is a router", 'It keeps no data. Each shard is a replica set of its own, managed in its own dashboard. The shards are on the page <a href="#sharding">Sharding</a>.');
-  if (!ME.set) return head("Replication", "The same data on several servers, so that one can fail.") + blank("replication", "This server stands alone", "In a replica set, another member takes over when one fails. Transactions and change streams need a set too, if only of one member.", "", [["Start the server with a name for the set", "Add this to the options that it is started with now.", "--replSet rs0"], ["Begin the set", "Run this once in mongosh. The data stays.", "rs.initiate()"], ["Add the others", "Each is started with the same name, and gets the data from this one.", 'rs.add("other-machine:27017")']]);
-  const r = D.set;
-  if (!r) return head("Replication", `Replica set ${esc(ME.set)}`, btn("reload", "Refresh")) + (D.fresh ? blank("replication", "The set has not begun", `This server knows the name ${esc(ME.set)}, but not yet its members.`, REPL.begin(), [["Begin the set", "Run this once in mongosh, on one member.", "rs.initiate()"]]) : "");
-  const first = r.members.find(m => m.stateStr === "PRIMARY"), rest = r.members.filter(m => m !== first), ill = r.members.filter(m => !reached(m)).length, votes = r.members.length, spare = first ? Math.max(0, Math.ceil(votes / 2) - 1 - ill) : 0, lags = rest.map(m => behind(m, first)).filter(x => x != null);
-  return head("Replication", `Replica set ${esc(r.set)}`, btn("reload", "Refresh") + REPL.tools())
-    + (!first ? alert("<b>There is no primary, so nothing can be written.</b> More than half of the members have to reach each other to choose one.") : ill ? alert(`<b>${ill} of ${votes} members can't be reached.</b> The others go on without ${ill === 1 ? "it" : "them"}.`, "warn") : "")
-    + numberRow([["Members", num(votes), ill ? `${num(ill)} away` : votes === 1 ? "healthy" : "all healthy"], ["Can lose", many(spare, "member"), spare ? "and still accept writes" : !first ? "writes are stopped now" : votes < 3 ? "it takes three to survive one" : "losing one more stops writes"], rest.length && ["Highest lag", lags.length ? `${num(Math.max(...lags))} s` : "–", "of the members that answer"], D.oplog && ["Oplog window", D.oplog.secs < 60 ? "Just begun" : span(D.oplog.secs), D.oplog.secs < 60 ? "grows as changes come in" : "how long a member can be away"]])
-    + `<div class="a-members"><h2>Members</h2>${REPL.note()}<div class="a-tree">${first ? memberCard(first, first) : ""}${rest.length ? `<div class="a-rest ${first ? "" : "loose"}">${rest.map(m => memberCard(m, first)).join("")}</div>` : ""}</div>${votes === 1 ? `<p class="help">With one member, nothing takes over when it fails. Add two more.</p>` : ""}</div>`
-    + (D.oplog || first?.electionDate ? `<section><h2>Oplog and elections</h2><p class="help">The other members copy changes from the oplog. One that is away for longer than its window has to copy everything again.</p>${facts([D.oplog?.stats && ["Oplog size", `${size(D.oplog.stats.size)}${D.oplog.stats.maxSize ? ` of ${size(D.oplog.stats.maxSize)}` : ""}`], first?.electionDate && ["Last election", `${since(first.electionDate)}, won by ${esc(first.name)}`]])}</section>` : "");
-}
-
-// ---- the server ----
-const SERVER_TABS = [["general", "General"], ["security", "Security"], ["settings", "Settings"], ["drives", "Drives"], ["backup", "Backup"]];
-/** What can be set while the server runs: name, title, help, unit. */
-const TUNE = [
-  ["Documents that expire", [["ttlMonitorEnabled", "Delete expired documents", "Off keeps them, for example while you look into a wrong clock."], ["ttlMonitorSleepSecs", "Check for expired documents every", "A shorter time deletes them closer to the moment.", "seconds"]]],
-  ["Queries", [["notablescan", "Refuse queries without an index", "A program gets an error instead of a slow answer. Meant for tests."], ["cursorTimeoutMillis", "Close unused cursors after", "Results that a program began to read and left.", "seconds", 1000]]],
-  ["Transactions", [["transactionLifetimeLimitSeconds", "Longest transaction", "One that takes longer is undone.", "seconds"], ["maxTransactionLockRequestTimeoutMillis", "Wait for a locked document", "How long one transaction waits for another before it is undone.", "ms"], ["maxConcurrentMultiDocumentTransactions", "Maximum open transactions", "More are refused."], ["minSnapshotHistoryWindowInSeconds", "Keep older states for", "So long can a program read the data as it was.", "seconds"]]],
-  ["Passwords", [["scramSHA256IterationCount", "Hash rounds for new passwords", "More make guessing harder, and each sign-in slower. Holds for passwords that are set from now on."]]],
-];
-async function loadServer() {
-  // dbStats tells of the disk, and needs the name of a database that this user may read
-  const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
-  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, may(loadBackups())]);
-  D.kept = await may(own("settings"));
-  Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
-}
-const memoryOf = () => Number(D.now.all[MEMORY]) * 1024;
-const resource = (picture, name, value, share, help) => `<section class="a-res"><div class="row">${sign(picture)}<h2>${name}</h2></div><div class="amount"><b>${value}</b></div>${share == null ? "" : meter(share)}<p class="help">${help}</p></section>`;
-function resources() {
-  const o = [], v = D.live.at(-1)?.v;
-  if (D.disk) o.push(resource("disk", "Disk", `${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} free`, 100 * Number(D.disk.fsUsedSize) / Number(D.disk.fsTotalSize), `of ${size(D.disk.fsTotalSize)}${D.used != null ? `. ${size(D.used)} used by the database` : ""}`));
-  if (D.mayNow && D.host) { const all = Number(D.host.system.memLimitMB) * 1048576; o.push(resource("memory", "Memory", size(memoryOf()), 100 * memoryOf() / all, `of ${size(all)}, without the file cache`)) }
-  if (D.mayNow && v) o.push(resource("cpu", "Processor", percent(processor(v)), processor(v), `of ${many(D.now.cores, "core")}`));
-  return o.length ? `<div class="a-three">${o.join("")}</div>` : "";
-}
-const certificate = () => D.tls?.SSLServerCertificateExpirationDate;
-const generalTab = () => `<div id="res">${resources()}</div><section><h2>This server</h2>${facts([["Address", `<span class="mono">${esc(address())}</span>`], ["Version", `${esc(ME.version)}, speaks the MongoDB 9.0 protocol`], D.mayNow && ["Running for", span(Number(D.now.up) / 1000)], ["Kind", ME.set ? `Member of the replica set ${esc(ME.set)}. <a href="#replication">Members</a>` : 'Single server. <a href="#replication">About replica sets</a>'], D.opts && ["Data folder", `<span class="mono">${esc(D.opts.parsed.storage?.dbPath || "")}</span>`], D.host && ["Machine", `${many(D.host.system.numCores, "core")}, ${size(Number(D.host.system.memLimitMB) * 1048576)} of memory, ${esc(D.host.os.name)} ${esc(D.host.os.version)}`], O.d?.buckets.length && ["Files", storedFact()], D.maySave && ["Backup", savedFact()], ["Log", '<a href="#logs">Open the logs</a>']])}${D.host ? "" : '<p class="help">Your user may see no more than this.</p>'}</section>`;
-/** The address that the dashboard was given: without one, it is this machine. */
-const dashboardAt = () => { const all = D.opts?.argv || [], i = all.findIndex(a => /^--dashboard(=|$)/.test(a)), v = i < 0 ? "" : all[i].split("=")[1] ?? all[i + 1] ?? ""; return v.includes(":") ? v.replace(/:\d+$/, "").replace(/^\[|\]$/g, "") : here() ? "127.0.0.1" : "0.0.0.0" };
-/** The doors of this server: what listens where. */
-const doors = () => { const at = ip => onlyHere(ip) ? "This machine only" : `Other machines (${/^(0\.0\.0\.0|::)$/.test(ip) ? "every address" : esc(ip)})`, bind = D.opts?.parsed.net?.bindIp; return [["databases", "MongoDB protocol", ME.port, bind == null ? "Unknown" : bind.split(",").every(onlyHere) ? at("127.0.0.1") : at(bind.split(",").find(b => !onlyHere(b))), ""], ["overview", "Dashboard", location.port || (location.protocol === "https:" ? 443 : 80), at(dashboardAt()), ""], ["buckets", "S3 protocol", ME.s3Port, at(ME.s3At), "--s3"], ["folder", "Files over SFTP", ME.sftpPort, at(ME.sftpAt), "--sftp"], ["metrics", "Numbers for Prometheus", ME.metricsPort, at(ME.metricsAt), "--metrics"], ["api-keys", "Commands over HTTP", ME.httpPort, at(ME.httpAt), "--http"], ["agents", "Agents, over MCP", ME.agentsPort, at(ME.agentsAt), "--mcp"]] };
-function audit() {
-  const till = certificate(), left = till && Math.floor((till - Date.now()) / 86400000), o = [];
-  o.push(ME.auth ? ["ok", "Everyone has to sign in", "Programs and people need a user or a key."] : ["warn", "Nobody has to sign in", "Whoever reaches the port may do everything. Create a user, then start the server with <code>--auth</code>."]);
-  o.push(!ME.tls ? [doors().some(d => d[2] && /^Other/.test(d[3])) ? "warn" : "info", "Connections are not encrypted", "Fine while only this machine connects. Across a network, start the server with <code>--tlsMode requireTLS</code> and <code>--tlsCertificateKeyFile</code>."] : till && left < 30 ? ["warn", `The certificate ends ${left < 0 ? "too early: it is no longer valid" : `in ${many(left, "day")}`}`, "Put a new one in the place of the file, then load it again here. No connection is lost."] : ["ok", "Connections can be encrypted", till ? `The certificate is valid until ${day(till)}.` : "The server has a certificate."]);
-  if (ME.auth && D.full != null) o.push(D.full > 2 ? ["info", `${num(D.full)} users have full access`, 'Programs rarely need that. <a href="#users">Look through the users</a>'] : ["ok", D.full === 1 ? "One user has full access" : `${num(D.full)} users have full access`, 'Everyone else is limited. <a href="#users">Users</a>']);
-  if (D.maySave) o.push(!D.saved ? ["warn", "There is no continuous backup", `If this machine's disk fails, the data is gone. ${btn("servertab", "Turn on backup", "link", "backup")}`] : late() || D.saved.state === "failing" ? ["bad", "The backup is behind", esc(D.saved.message || "It doesn't get what is new.")] : ["ok", "Every change is backed up", `In ${esc(D.saved.to)}${D.saved.encrypted ? ", encrypted" : ", not encrypted"}.`]);
-  return o.sort((a, b) => WORST.indexOf(a[0]) - WORST.indexOf(b[0]));
-}
-const WORST = ["bad", "warn", "info", "ok"];
-const securityTab = () => { const all = audit(), open = all.filter(c => /bad|warn/.test(c[0])).length; return `<section><div class="head"><h2>Security checks</h2><span class="help">${open ? `${num(open)} to look at` : "Nothing to look at"}</span></div>${checks(all.map(([kind, title, help]) => ({ kind, title, help })))}${ME.tls && D.host ? `<div>${btn("certs", "Reload certificate")}</div>` : ""}</section>
-<section><h2>Ports</h2>${table(["Service", "Port", "Reachable from"], doors().map(([p, t, port, from, option]) => `<tr><td><span class="named">${sign(p)}<b>${t}</b></span></td><td class="mono">${port || '<span class="help">Off</span>'}</td><td>${port ? from : `<span class="help">Turn it on with <code>${option}</code></span>`}</td></tr>`))}</section>` };
-const flat = (d, at = "") => Object.entries(d || {}).flatMap(([k, v]) => v && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype ? flat(v, `${at}${k}.`) : [[at + k, v]]);
-const worth = v => typeof v === "boolean" ? v ? "On" : "Off" : typeof v === "number" || typeof v === "bigint" ? num(v) : Array.isArray(v) ? v.map(worth).join(", ") : String(v?.valueOf() ?? "");
-/** What is known of a setting that was changed here: whether it is saved, and whether the command line wins over it. */
-function keptNote(k) {
-  if (!D.kept?.saved.includes(k)) return "";
-  return `<span class="a-kept">${D.kept.fixed.includes(k) ? badge("The command line wins on restart", "warn") : badge("Saved")}${btn("unkeep", "Reset", "link", k)}</span>`;
-}
-function settingsTab() {
-  const p = D.params, options = flat(D.opts?.parsed);
-  if (!p) return alert(explained({ code: 13 }), "info");
-  return `<p class="help">Changes apply immediately and are kept through restarts. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>` + TUNE.map(([t, all]) => `<section><h2>${t}</h2><div class="settings-list">${all.filter(([k]) => p[k] != null).map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>${keptNote(k)}`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row"><span class="n">${asTime(Number(p[k]) / times, unit)}</span>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div></section>`).join("")
-    + (options.length ? `<section><h2>Startup options</h2><p class="help">Changing one needs a restart.</p>${table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`))}</section>` : "");
-}
-const SERVER_PAGE = {
-  load: loadServer,
-  html: () => { const tab = S.servertab || "general"; return head("Server", `<span class="mono">${esc(address())}</span>${D.mayNow ? ` · ${up()}` : ""}`, tab === "general" ? btn("reload", "Refresh") : "") + tabsFor("servertab", SERVER_TABS, tab) + { general: generalTab, security: securityTab, settings: settingsTab, drives: DRIVES.tab, backup: backupPage }[tab]() },
-  tick: n => S.servertab === "backup" ? backupTick() : S.servertab === "drives" ? DRIVES.tick(n) : D.mayNow && (S.servertab || "general") === "general" ? [pollNow()] : [],
-  show: () => S.servertab === "backup" ? backupShow() : S.servertab === "drives" ? DRIVES.show() : put("res", resources()),
-};
-const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v % 60 ? `${num(v)} ${unit}` : v % 3600 ? many(v / 60, "minute") : many(v / 3600, "hour");
-const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);
-
 // ---- the pages, and what their buttons and forms do ----
 Object.assign(V, {
   users: { load: loadUsers, html: usersPage },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentCards()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth || !D.keys?.length ? [] : [loadKeys()], show: () => { if (D.keys?.length) { put("keynums", keyNumbers()); put("keys", keyTable()) } } },
-  replication: { load: loadReplication, html: replication },
-  server: SERVER_PAGE,
 });
 Object.assign(FORMS, { signin: f => enter("signin", f), first: f => enter("first", f) });
 Object.assign(ACT, {
@@ -557,12 +459,6 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
     try { const r = await askAgents("approve", { write: id }); await again(); say(Number(r.done) || Number(r.skipped) ? `Approved. ${many(r.done, "document")} changed.` : "Approved and done.") } catch (e) { await again(); throw e }
   },
   refuse: id => ask("Refuse this change?", `<label>Reason<input name="why" maxlength="500" autocomplete="off" placeholder="Not needed"><span class="help">The agent reads it, so it can tell it what to do instead.</span></label>`, "Refuse", async f => { await askAgents("refuse", { write: id, why: f.get("why") }); await again(); say("Refused. Nothing was changed.") }),
-
-  servertab: k => { S.servertab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
-  flip: async k => { const to = !D.params[k]; try { await own("setting", { set: { [k]: to } }) } finally { await again() } $(`[role=switch][name=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
-  tune: k => { const [, name, help, unit, times = 1] = tuned(k); ask(name, `<label>${unit ? `In ${unit === "ms" ? "milliseconds" : unit}` : "How many"}<input name="n" inputmode="numeric" value="${Number(D.params[k]) / times}" autocomplete="off"></label><p class="help">${help} Applies immediately, and is kept through restarts.</p>`, "Save", async f => { if (!/^\d{1,9}$/.test(f.get("n").trim())) throw Error("Give a whole number."); await own("setting", { set: { [k]: +f.get("n") * times } }); await again(); say("Saved.") }) },
-  unkeep: async k => { try { await own("setting", { reset: k }) } finally { await again() } say(`${tuned(k)[1]}: back to what the server started with.`) },
-  certs: async () => { await cmd("admin", { rotateCertificates: 1 }); await again(); say("The certificate was read again.") },
 });
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));
 
