@@ -37,6 +37,8 @@ the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the m
 
 The page **Console** runs the same language as [`kalkidb shell`](shell.md): `show dbs`, `use shop`, `db.orders.find({ paid: false })`, loops, variables and functions.
 `Enter` runs a line, `Shift Enter` starts a new one, `Tab` completes names, and the arrows bring back earlier lines.
+Each answer says how long it took, and can be copied. The panel at the right has the collections of the database, the lines you ran, and examples with your own
+collection's name; selecting one puts it in the field. On a phone or a small tablet a button opens that panel, and keys for brackets and quotes stand under the field.
 
 - **Rights:** every command runs as the user who has signed in, so the console can do what that user can do with a driver, and nothing more.
 - **The machine is out of reach:** there is no `load()`, no environment, no `connect()` to another server and no signing in as another user.
