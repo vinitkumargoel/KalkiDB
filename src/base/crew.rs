@@ -103,14 +103,18 @@ pub fn beside<T: Send>(helpers: usize, f: &(dyn Fn(&mut Pace) -> T + Sync), own:
             let work = move || {
                 let _vital = Vital("helper");
                 crate::base::own::enter(db);
-                f(&mut Pace::helper())
+                (f(&mut Pace::helper()), crate::base::work::hurt())
             };
             // without it the others do its part
             crate::base::work::room_for_thread().then(|| crate::base::sys::quiet(|| Builder::new().name("helper".into()).stack_size(STACK).spawn_scoped(s, work)).ok()).flatten()
         };
         let all: Vec<_> = (0..helpers).filter_map(help).collect();
         let mut done = vec![own()];
-        done.extend(all.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))));
+        for t in all {
+            let (made, hurt) = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            hurt.into_iter().for_each(crate::base::work::met_hurt);
+            done.push(made);
+        }
         done
     })
 }

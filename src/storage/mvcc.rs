@@ -383,7 +383,7 @@ impl<'a> Seen<'a> {
         }
         if let Some(old) = self.d.extra.as_ref().and_then(|x| x.past.get(&rid)).and_then(|v| v.iter().find(|o| o.until > self.ts)) {
             return (old.off != 0).then(|| match old.patch {
-                0 => self.log.rec(old.off).data,
+                0 => self.log.data(old.off),
                 p => old.made.get_or_init(|| {
                     let d = self.log.version(old.off, p).into_owned().into_boxed_slice();
                     let mut made = self.d.extra.as_ref().unwrap().made.lock().unwrap();

@@ -30,7 +30,9 @@ function strict(v) {
   return v.type === 255 ? '{"$minKey":1}' : v.type === 127 ? '{"$maxKey":1}' : JSON.stringify(show(v));
 }
 /** A value as it stands in a cell of CSV. */
-const cellOf = v => v == null ? "" : typeof v === "string" ? v : v instanceof Id ? v.hex : v instanceof Date ? v.toISOString() : v instanceof Decimal ? v.text : typeof v === "bigint" || typeof v === "boolean" ? String(v) : show(v);
+const cellOf = v => v == null ? "" : typeof v === "string" ? harmless(v) : v instanceof Id ? v.hex : v instanceof Date ? v.toISOString() : v instanceof Decimal ? v.text : typeof v === "bigint" || typeof v === "boolean" ? String(v) : show(v);
+/** A text that a spreadsheet would take for a formula gets a ' before it, which makes it a text there too. An import takes it away again. */
+const harmless = s => /^'*[=+\-@\t\r]/.test(s) ? `'${s}` : s, asItWas = s => /^'+[=+\-@\t\r]/.test(s) ? s.slice(1) : s;
 const quoted = s => /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
 /** Takes documents, batch by batch, and makes the file of them. Each batch becomes a Blob, which the browser may keep on the disk. */
 function writer(form) {
@@ -50,7 +52,7 @@ function writer(form) {
     },
     async file() {
       if (form === "json") return new Blob(["[\n", ...parts, "\n]\n"], { type: "application/json" });
-      const n = columns.size, out = [[...columns.keys()].map(quoted).join(",") + "\n"];
+      const n = columns.size, out = [[...columns.keys()].map(k => quoted(harmless(k))).join(",") + "\n"];
       for (const part of parts) out.push(new Blob([JSON.parse(await part.text()).map(row => row.join(",") + ",".repeat(n - row.length) + "\n").join("")]));
       return new Blob(out, { type: "text/csv" });
     },
@@ -209,6 +211,9 @@ const numberOf = s => {
 };
 /** What a cell means. Automatic leaves whatever it isn't sure of as text, such as 007 or a number too long to keep. */
 function valueOf(s, as, name) {
+  const was = asItWas(s);
+  if (was !== s && as === "auto") return was;
+  s = was;
   if (as === "string") return s;
   if (as === "number") { const n = numberOf(s.trim()) ?? (s.trim() && !isNaN(s) ? double(+s) : undefined); if (n === undefined) throw Error(`${s} is no number`); return n }
   if (as === "bool") { if (!/^(true|false)$/i.test(s.trim())) throw Error(`${s} is neither true nor false`); return /true/i.test(s) }
@@ -227,7 +232,7 @@ async function* csvDocs(file, read, between, as) {
   let names, paths, n = 0;
   for await (const row of csvRows(file, read, between)) {
     if (!names) {
-      names = row;
+      names = row.map(asItWas);
       paths = names.map(k => k.split("."));
       if (names.some(k => !k)) throw Error("The first line has to name every column, and one name is empty.");
       const inner = new Set(names.flatMap(k => k.split(".").slice(1).map((_, i, all) => k.split(".").slice(0, i + 1).join("."))));
@@ -265,7 +270,7 @@ const preview = first => `<p class="t-label">The first ${first.length === 1 ? "d
 /** The columns of a CSV file, each with how it is read. */
 async function columns(F) {
   let names, sample;
-  for await (const row of csvRows(F.file, { bytes: 0 }, F.between)) { if (!names) names = row; else { sample = row; break } }
+  for await (const row of csvRows(F.file, { bytes: 0 }, F.between)) { if (!names) names = row.map(asItWas); else { sample = row; break } }
   return `<div class="t-columns">${names.map((k, i) => `<label><span class="cut" title="${esc(k)}">${esc(plain(k))}</span><span class="help cut">${esc(plain((sample?.[i] || "").slice(0, 60)))}</span><select data-column="${i}">${Object.entries(AS).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>`).join("")}</div>`;
 }
 /** Reads the whole file and, with `write`, puts its documents into the collection. */

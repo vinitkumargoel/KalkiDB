@@ -1,7 +1,7 @@
 //! Users who show their name and password to a door at each visit, as programs do that know no other way.
 use super::run::{self, Known};
 use super::web_server::Peer;
-use crate::commands::admin::guesses;
+use crate::commands::admin::{guesses, refused};
 use crate::commands::auth::{self, Check, Mech};
 use crate::commands::cmd::{Server, Session};
 use crate::commands::status;
@@ -14,10 +14,18 @@ pub struct Person {
     pub user: Known,
     password: Vec<u8>,
 }
+/// Why someone is not let in.
+pub enum No {
+    Wrong,
+    /// Too many wrong passwords came from there: it can be tried again after this.
+    Wait(Duration),
+}
 impl Person {
     /// The one with this name and password. A name is that of a user of `admin`, or else it says the database behind an @, as bob@shop. It takes
-    /// some milliseconds. An error: how long the answer has to wait, since many wrong passwords came from there.
-    pub fn sign_in(srv: &Server, door: &str, peer: &Peer, name: &str, pw: &str) -> Result<Person, Duration> {
+    /// some milliseconds. An error: nobody, or many wrong passwords came from there, and it has not been looked at.
+    pub fn sign_in(srv: &Server, door: &str, peer: &Peer, name: &str, pw: &str) -> Result<Person, No> {
+        let asked = name;
+        guesses::arrives(peer.client, asked).map_err(No::Wait)?;
         let find = || {
             let cat = srv.db.catalog().ok()?;
             let there = |db: &str, name: &str| cat.users.iter().any(|u| u.db == db && u.name == name);
@@ -34,7 +42,12 @@ impl Person {
             let u = cat.users.iter().find(|u| known && sess.ids == [u.id])?;
             Some(Person { user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u) })
         };
-        find().ok_or_else(|| guesses::wrong(peer.client))
+        let found = find();
+        guesses::judged(peer.client, asked, found.is_some());
+        found.ok_or_else(|| {
+            refused::note(asked, &peer.addr, door, "the name or the password is wrong");
+            No::Wrong
+        })
     }
     /// Is this user still there, with the same password, and welcome from there?
     pub fn is_there(&self, srv: &Server, peer: &Peer) -> bool {

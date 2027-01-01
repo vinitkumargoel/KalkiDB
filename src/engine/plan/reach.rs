@@ -93,7 +93,7 @@ pub(super) fn met(c: &Cand, all: &[M], n: usize) -> usize {
 /// that make the ranges, and those that ranges never settle, such as most regular expressions.
 pub(super) fn on_keys(b: &Cand, all: &[M]) -> Option<Box<M>> {
     let (i, key) = (b.i, &b.i.def.key);
-    if b.key_doc.is_some() || i.cut || i.def.rule.is_some() || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
+    if b.key_doc.is_some() || i.cut || i.def.rule.is_some() || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) || i.def.overlaps() {
         return None;
     }
     let field = |f: &String| key.iter().position(|(p, _)| p.s == *f && !p.numbered());
@@ -130,7 +130,7 @@ pub(super) fn reach(b: Cand, w: &Want, all: &[M]) -> Access {
 }
 pub(super) fn covers(i: &Index, w: &Want) -> bool {
     let Some(f) = w.fields else { return false };
-    if i.multikey || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) {
+    if i.multikey || !matches!(i.def.kind, Kind::Plain | Kind::Hashed) || i.def.overlaps() {
         return false;
     }
     let mut need = f.to_vec();

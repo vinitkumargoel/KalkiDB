@@ -55,6 +55,7 @@ pub use sums::crc32;
 use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::Server;
+use crate::commands::history::Change;
 use crate::doors::files::Files;
 use crate::doors::files::copies::REPLICA;
 use crate::doors::proxies::Proxies;
@@ -343,6 +344,23 @@ impl Door {
             needs.extend(copy::from(&c));
             c.only_while(needs);
         }
-        work(&mut c)
+        let a = work(&mut c)?;
+        // what changes a bucket, and not only the files in it, belongs into the change log wherever it was done
+        if asks.is_some() && c.key.is_empty() && !matches!(act, Act::PutObject | Act::DeleteObject | Act::DeleteObjectVersion) {
+            c.note();
+        }
+        Ok(a)
+    }
+}
+impl Call<'_> {
+    fn note(&self) {
+        let Some(h) = self.v.server().history.get() else { return };
+        let does = match self.r.method {
+            Method::Put => "put",
+            Method::Delete => "delete",
+            _ => "change",
+        };
+        let did = if self.about.is_empty() { format!("bucket: {does}") } else { format!("bucket: {does} {}", self.about) };
+        h.add(&Change { by: self.signed.key.label(), from: &self.peer.client.to_string(), via: "S3", did: &did, on: &self.bucket, what: &self.signed.key.id, n: None });
     }
 }

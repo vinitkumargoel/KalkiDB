@@ -138,7 +138,7 @@ impl<'a> Val<'a> {
             _ => None,
         }
     }
-    fn is_number(&self) -> bool {
+    pub fn is_number(&self) -> bool {
         matches!(self, Int(_) | Float(_) | Val::Dec(_) | Num(_))
     }
     /// The text of it, as a CSV file would have it. Nothing for what is not there.
@@ -263,7 +263,7 @@ pub fn cast<'a>(v: Val<'a>, to: Kind) -> Done<Val<'a>> {
         // (a text has to be a whole number itself; a number loses what is behind its point)
         (Kind::Int, Str(s)) => s.trim().parse().ok().map(Int),
         (Kind::Int, _) => v.number().and_then(Number::whole).map(Int),
-        (Kind::Float, _) => v.number().map(|n| Float(n.float())),
+        (Kind::Float, _) => v.number().map(Number::float).filter(|f| f.is_finite() || !v.text().bytes().any(|c| c.is_ascii_digit())).map(Float),
         (Kind::Dec(None), _) => v.number().map(|n| Val::Dec(n.dec())),
         (Kind::Dec(Some(p)), _) => v.number().map(|n| Val::Dec(n.dec().round(p, Round::Even))),
     };

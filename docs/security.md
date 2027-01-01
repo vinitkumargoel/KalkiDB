@@ -18,7 +18,7 @@ What a server needs before other machines may reach it, the most important first
   `KALKIDB_ROOT_PASSWORD_FILE` does it at the start. If they are misspelled, incomplete or empty, the server doesn't start.
 - **Few rights:** `{ role: "readWrite", db: "shop" }` is enough for most applications. `root` is for people. Whoever has `userAdmin` on `admin`, or `userAdminAnyDatabase`,
   can give themselves everything.
-- **Wrong passwords** are slowed down: after 10 from one address within a minute, answers to more of them wait for 1 to 30 seconds. That stops guessing, but not a password that others know, so
+- **Wrong passwords** are slowed down: after 10 for a name from one address within a minute, or 2 when the address has sent many for other names, each further one waits for 1 to 5 seconds before it is looked at. That stops guessing, but not a password that others know, so
   use long random ones (`openssl rand -hex 24`).
 - **Passwords don't belong on a command line**, where others on the machine can read them. The tools ask, or take `--passwordFile`. The server takes files too: `KALKIDB_ROOT_PASSWORD_FILE`,
   `--tlsCertificateKeyFilePasswordFile` and `--tlsClusterPasswordFile`.
@@ -31,6 +31,7 @@ What a server needs before other machines may reach it, the most important first
 - **TLS:** `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`. Without it, passwords are never sent as they are, but whoever is in between reads the data and can act
   in the name of who is signed in. `preferTLS` and `allowTLS` still take plain connections. Clients have to check the certificate: `--tlsAllowInvalidCertificates` gives up most of what TLS is for.
 - **Certificates of clients:** a server with a `--tlsCAFile` asks each client for one, unless `--tlsAllowConnectionsWithoutCertificates` is there. The dashboard can't ask for it, so it needs `--auth` as well.
+  Nor do the other doors (`--http`, `--s3`, `--mcp`, `--metrics`, `--sftp`): there a password or a key is enough, and the server says so when it starts.
 - **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, or for [one folder with only what it does](files.md#folders-single-actions-and-conditions), and use TLS here too: whoever reads a signed link on its way can use it until it ends.
   [More about keys](files.md#keys-from-a-script)
 - **Files over SFTP:** the port of `--sftp` takes the same keys as `--s3`, and users with their password, who may do no more there than elsewhere. It gives no shell. The file `sftp_host_key` in the data folder is what programs know the server by, so keep it to yourself.

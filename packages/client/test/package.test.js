@@ -242,6 +242,70 @@ test("transactions", async (t) => {
   assert.equal(await b.countDocuments(), 2);
 });
 
+test("sessions that have ended leave their names to later ones", async (t) => {
+  const x = await open(t, set.url), b = x.db("shore").collection("names"), names = new Set();
+  await b.deleteMany({});
+  for (let i = 0; i < 30; i++) {
+    await x.withSession(async (s) => {
+      names.add(s.id.id.toString());
+      const add = () => b.insertOne({ i }, { session: s });
+      if (i % 3) return s.withTransaction(add);
+      s.startTransaction();
+      await add();
+      await s.abortTransaction();
+    });
+  }
+  assert.equal(names.size, 1);
+  assert.equal(await b.countDocuments(), 20);
+  const two = [x.startSession(), x.startSession()];
+  assert.notEqual(two[0].id.id.toString(), two[1].id.id.toString());
+  // one whose commit got no answer may still be at it
+  const run = x.run, name = two[0].id.id.toString();
+  two[0].startTransaction();
+  await b.insertOne({ i: 99 }, { session: two[0] });
+  x.run = () => Promise.reject(new Error("lost"));
+  await assert.rejects(two[0].commitTransaction());
+  x.run = run;
+  await Promise.all(two.map((s) => s.endSession()));
+  assert.ok(Array.from({ length: 3 }, () => x.startSession().id.id.toString()).every((n) => n !== name));
+});
+
+test("a commit says so when it was not confirmed, and is asked for again", async (t) => {
+  const x = await open(t, set.url), b = x.db("shore").collection("commits"), run = x.run;
+  await b.deleteMany({});
+  let answers = [], sent = [];
+  x.run = async function (db, c, ...more) {
+    if (!c.commitTransaction) return run.call(this, db, c, ...more);
+    sent.push(c);
+    const a = answers.shift();
+    if (a instanceof Error) throw a;
+    return { ...(await run.call(this, db, c, ...more)), ...a };
+  };
+  const late = { writeConcernError: { code: 64, errmsg: "waiting for replication timed out" } };
+  const unknown = Object.assign(new MongoServerError({ code: 91, errmsg: "shutting down", errorLabels: ["UnknownTransactionCommitResult"] }));
+  await x.withSession(async (s) => {
+    answers = [late];
+    s.startTransaction({ writeConcern: { w: 1, wtimeoutMS: 1000 } });
+    await b.insertOne({ _id: 1 }, { session: s });
+    await assert.rejects(s.commitTransaction(), (e) => e.code === 64 && e.hasErrorLabel("UnknownTransactionCommitResult"));
+    assert.deepEqual(sent.at(-1).writeConcern, { w: 1, wtimeout: 1000 });
+    await s.commitTransaction();
+    assert.equal(sent.at(-1).writeConcern.w, "majority");
+    for (const a of [[late], [unknown, unknown]]) {
+      answers = [...a];
+      let runs = 0;
+      await s.withTransaction(async () => { runs++; await b.updateOne({ _id: 2 }, { $inc: { n: 1 } }, { session: s, upsert: true }) });
+      assert.deepEqual([runs, answers.length], [1, 0]);
+    }
+    sent = [];
+    s.startTransaction();
+    await s.commitTransaction();
+    await s.commitTransaction(); // nothing was in it, and nothing is sent
+    assert.equal(sent.length, 0);
+  });
+  assert.deepEqual(await b.find().sort({ _id: 1 }).toArray(), [{ _id: 1 }, { _id: 2, n: 2 }]);
+});
+
 test("a lost answer: reads are sent again, writes to a single server are not", async (t) => {
   const r = await between(t, alone);
   const x = (await open(t, r.url)).db("shore").collection("birds");

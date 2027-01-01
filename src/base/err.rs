@@ -40,6 +40,11 @@ impl Err {
         self
     }
 }
+/// The beginning of what somebody has sent, for an error that repeats it: that may be megabytes.
+pub fn short(s: &str) -> std::borrow::Cow<'_, str> {
+    const MOST: usize = 2000;
+    if s.len() <= MOST { s.into() } else { format!("{}...", &s[..s.floor_char_boundary(MOST)]).into() }
+}
 pub type Res<T> = Result<T, Err>;
 pub fn err<T>(code: i32, msg: impl Into<String>) -> Res<T> {
     Err(fault(code, msg))
@@ -158,6 +163,7 @@ pub const CONFIGURATION_IN_PROGRESS: i32 = 109;
 pub const NOT_EXACT_VALUE_FIELD: i32 = 111;
 pub const WRITE_CONFLICT: i32 = 112;
 pub const COMMAND_NOT_SUPPORTED: i32 = 115;
+pub const DOC_TOO_LARGE_FOR_CAPPED: i32 = 116;
 pub const CONFLICTING_OPERATION_IN_PROGRESS: i32 = 117;
 pub const NAMESPACE_NOT_SHARDED: i32 = 118;
 pub const DOCUMENT_VALIDATION_FAILURE: i32 = 121;

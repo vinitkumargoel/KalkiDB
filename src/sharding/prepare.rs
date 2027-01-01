@@ -106,18 +106,26 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     };
     let r = promise(db, &part, &open, by, term);
+    // (what ends a transaction may wait, which nobody does with the session locked)
+    if r.is_err() {
+        txn::abort(db, &open);
+    }
     let mut s = state.lock().unwrap();
     let doomed = std::mem::take(&mut s.doomed);
+    if doomed && r.as_ref().is_ok_and(|p| *p > 0) {
+        drop(s);
+        forget(db, &part);
+        txn::let_go(db, &part, &open);
+        s = state.lock().unwrap();
+        s.doomed = false;
+    }
     let r = match r {
         Ok(0) => {
             s.kind = Kind::Committed(db.log.last().ts);
             Ok(0)
         }
-        Ok(p) if doomed => {
-            forget(db, &part);
-            txn::let_go(db, &part, &open);
+        Ok(_) if doomed => {
             s.kind = Kind::Aborted;
-            _ = p;
             gone(&part)
         }
         Ok(p) => {
@@ -125,7 +133,6 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             Ok(p)
         }
         Err(e) => {
-            txn::abort(db, &open);
             s.kind = Kind::Aborted;
             Err(e)
         }
@@ -245,9 +252,15 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
                 break x;
             }
             Kind::Open(x) if at.is_none() => {
+                s.busy = true;
+                drop(s);
                 txn::abort(db, &x);
+                let mut s = state.lock().unwrap();
                 s.kind = Kind::Aborted;
+                s.doomed = false;
                 s.done();
+                drop(s);
+                db.one_ended();
                 return Ok(());
             }
             k => {

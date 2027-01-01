@@ -83,6 +83,7 @@ const isUpdate = (u) => Array.isArray(u) || (u && Object.keys(u).length > 0 && O
 const concernOf = (o) => {
   let c = o?.writeConcern;
   if (o && (o.w !== undefined || o.j !== undefined || o.journal !== undefined)) c = { ...c, ...pick(o, ["w", "j"]), ...(o.journal === undefined ? {} : { j: o.journal }) };
+  if (c?.wtimeoutMS !== undefined) c = { ...without(c, ["wtimeoutMS"]), wtimeout: c.wtimeoutMS }; // the server knows it by its older name
   return c && Object.keys(c).length ? c : undefined;
 };
 
@@ -96,6 +97,7 @@ class BaseClient extends EventEmitter {
     this.write = { ignoreUndefined: false, ...pick(options, SERIALIZE) }; // as in the driver: undefined is stored as null
     this.read = pick(options, DESERIALIZE);
     this.writeConcern = concernOf(options);
+    this.idle = []; // what sessions that have ended leave to the next ones: the database remembers each name that it has seen for a while
   }
   /** A command as BSON, once it knows its database and session. */
   encode(db, command, options) {
@@ -604,14 +606,26 @@ for (const stage of ["match", "group", "sort", "limit", "skip", "project", "unwi
   };
 }
 
+/** Names of sessions that a client keeps at most. */
+const IDLE = 1000;
+const UNSURE = "UnknownTransactionCommitResult";
+/** A commit that was made, but not confirmed as it was asked for. (79 and 100: it never can be.) */
+const unsure = (e) => {
+  if (!e.hasErrorLabel(UNSURE) && e.code !== 79 && e.code !== 100) e.errorLabels.push(UNSURE);
+  return e;
+};
 /** For transactions: what is done with it either all happens, or none of it. */
 class ClientSession {
   #number = 0n;
   #state = "none"; // or starting, open, committed, aborted
+  #sent = false; // has the database heard of this transaction?
   #options = {};
+  #sure = true; // is it known how its last transaction ended?
   constructor(client, options = {}) {
     this.client = client;
-    this.id = { id: new UUID(randomUUID()) };
+    const { id, number } = client.idle.pop() ?? { id: { id: new UUID(randomUUID()) }, number: 0n };
+    this.id = id;
+    this.#number = number; // a later transaction needs a higher one
     this.hasEnded = false;
     this.defaults = options.defaultTransactionOptions;
   }
@@ -630,32 +644,39 @@ class ClientSession {
       command.startTransaction = true;
       if (this.#options.readConcern) levelled(Object.assign(command, { readConcern: this.#options.readConcern }));
       this.#state = "open";
+      this.#sent = true;
     }
   }
   startTransaction(options) {
     if (this.inTransaction()) throw new MongoAPIError("Transaction already in progress");
     this.#number++;
     this.#state = "starting";
+    this.#sent = false;
     this.#options = { ...this.defaults, ...options };
   }
-  async #end(name) {
+  async #end(name, again) {
     const c = { [name]: 1, lsid: this.id, txnNumber: this.#number, autocommit: false };
     const w = concernOf(this.#options) ?? this.client.writeConcern;
     if (w) c.writeConcern = w;
-    await this.client.run("admin", c);
+    // (a commit that is sent again has to be that of a majority, or it could be taken for lost by the next primary)
+    if (again) c.writeConcern = { wtimeout: 10_000, ...w, w: "majority" };
+    this.#sure = false;
+    const r = await this.client.run("admin", c);
+    this.#sure = true;
+    if (name === "commitTransaction" && r.writeConcernError) throw unsure(new MongoServerError({ ...r.writeConcernError, errorLabels: r.errorLabels }));
   }
   async commitTransaction() {
     const was = this.#state;
     if (was === "none") throw new MongoAPIError("No transaction started");
     if (was === "aborted") throw new MongoAPIError("Cannot call commitTransaction after calling abortTransaction");
     this.#state = "committed";
-    if (was !== "starting") await this.#end("commitTransaction");
+    if (this.#sent) await this.#end("commitTransaction", was === "committed");
   }
   async abortTransaction() {
     const was = this.#state;
     if (!this.inTransaction()) throw new MongoAPIError(was === "none" ? "No transaction started" : `Cannot call abortTransaction after it was ${was}`);
     this.#state = "aborted";
-    if (was === "open") await this.#end("abortTransaction").catch(() => {}); // it is over already
+    if (was === "open") await this.#end("abortTransaction").catch((e) => { this.#sure = e instanceof MongoServerError; }); // it is over already
   }
   /** Runs f in a transaction, again if it came into conflict with another one. f must wait for all that it starts. */
   async withTransaction(f, options) {
@@ -672,11 +693,16 @@ class ClientSession {
         throw e;
       }
       if (!this.inTransaction()) return r;
-      try {
-        await this.commitTransaction();
-        return r;
-      } catch (e) {
-        if (!again(e)) throw e;
+      for (;;) {
+        try {
+          await this.commitTransaction();
+          return r;
+        } catch (e) {
+          if (again(e)) break;
+          // it may have been done: to ask again is the only way to know
+          if (!(e instanceof MongoError && e.hasErrorLabel(UNSURE)) || e.code === 50 || Date.now() >= end) throw e;
+          await new Promise((go) => setTimeout(go, 20));
+        }
       }
     }
   }
@@ -685,6 +711,7 @@ class ClientSession {
     if (this.inTransaction()) await this.abortTransaction();
     this.hasEnded = true;
     await this.client.run("admin", { endSessions: [this.id] }, undefined, undefined, false).catch(() => {});
+    if (this.#sure && this.client.idle.length < IDLE) this.client.idle.push({ id: this.id, number: this.#number });
   }
   async [Symbol.asyncDispose ?? Symbol.for("Symbol.asyncDispose")]() { await this.endSession(); }
 }

@@ -168,12 +168,12 @@ impl Data {
     #[inline]
     pub fn at<'a>(&self, log: &'a Log, rid: u32, off: u64) -> &'a [u8] {
         if self.grown.is_empty() {
-            return log.rec(off).data;
+            return log.data(off);
         }
         match self.grown.get(&rid) {
             // SAFETY: as in Log::rec(), whoever reads a document holds the lock of its collection, and is done with it when it changes it.
             Some(d) => unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
-            None => log.rec(off).data,
+            None => log.data(off),
         }
     }
     /// The usual size of a document here.

@@ -52,6 +52,8 @@ pub struct Request {
     pub waits: bool,
     /// The addresses that it has come by, as the servers which passed it on say.
     pub via: String,
+    /// What the last of them says that it came over: https or http.
+    pub over: String,
     auth: String,
     /// The key of a program that was written for the Atlas Data API.
     pub key: String,
@@ -171,11 +173,13 @@ impl Seen {
                 r.last |= r.closes;
             }
             // (what another server sends on one connection may come from many people)
-            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "via" => {
+            "forwarded" | "x-forwarded-for" | "x-real-ip" | "x-forwarded-host" | "x-forwarded-proto" | "via" => {
                 (r.passed, r.last) = (true, true);
                 if name.eq_ignore_ascii_case("x-forwarded-for") {
                     // several of these are one list
                     r.via = if r.via.is_empty() { v.into() } else { format!("{},{v}", r.via) };
+                } else if name.eq_ignore_ascii_case("x-forwarded-proto") {
+                    r.over = v.rsplit(',').next().unwrap_or("").trim().to_ascii_lowercase();
                 }
             }
             _ => {}

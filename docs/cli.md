@@ -65,7 +65,8 @@ A collection is written `<database>.<collection>`. With `--db`, or with a databa
   ```
 
 - **`batch`** takes an array of such commands, or one on each line. With `--transaction` they all happen or none does, which needs a [replica set](docker.md#transactions-and-change-streams), if only of one member.
-  A transaction that comes into conflict with another one is tried again, up to five times in all.
+  A transaction that comes into conflict with another one is tried again, up to five times in all. `"committed": null` means that the server's answer to the commit was lost and it is not known whether
+  the transaction took place.
 - **`watch`** ends after some seconds, because an agent can't read what never ends. Its `resumeToken` goes on where it stopped, so nothing is missed in between:
 
   ```bash

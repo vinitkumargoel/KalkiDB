@@ -1,5 +1,6 @@
 //! A record: how it lies in a segment, and the checksum that covers it.
 use crate::base::err::{INTERNAL_ERROR, Res, err};
+use crate::base::work;
 use crate::types::bson::{get, hash_bytes, rd32, rd64, validate};
 use super::{DEL, Log, OP, PART, PATCH, PUT, RHDR, SEG, STAMP, SegInfo, splice};
 use std::sync::atomic::Ordering::*;
@@ -131,7 +132,7 @@ impl Log {
         if a == 0 || pos + size > len || a >> 28 & OP != 0 && (a & 0xFFF_FFFF) < 4 {
             return None;
         }
-        let r = self.rec(slot as u64 * SEG + pos);
+        let r = self.rec_as_is(slot as u64 * SEG + pos);
         (a >> 28 & OP == 0 || r.tail.len() >= STAMP).then_some(r)
     }
     /// The record at pos when it is whole and its checksum holds.
@@ -184,8 +185,33 @@ impl Log {
     pub(super) fn sum(&self, off: u64) -> u32 {
         rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
     }
+    /// The document at off, for whoever shows it to someone. A damaged one makes the command fail, see work::hurt().
+    #[inline]
+    pub fn data(&self, off: u64) -> &[u8] {
+        if self.info(off).unsure.load(Relaxed) && !self.intact(off) {
+            work::met_hurt(off);
+        } else if self.info(off).unsure.load(Relaxed) {
+            self.info(off).asked.store(true, Relaxed);
+        }
+        self.rec(off).data
+    }
+    /// The record at off. One in a file that nobody has checked since the start is empty when its length can't be right.
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
+        if self.info(off).unsure.load(Relaxed) && !self.ends_in_time(off) {
+            work::met_hurt(off);
+            return Rec { kind: PUT, coll: 0, rid: 0, data: &[5, 0, 0, 0, 0], size: RHDR as u64, tail: &[], part: false };
+        }
+        self.rec_as_is(off)
+    }
+    /// Does the record at off end before the segment does?
+    fn ends_in_time(&self, off: u64) -> bool {
+        let (slot, pos) = ((off / SEG) as usize, off % SEG);
+        let n = rd32(self.bytes(slot, pos, pos + 4)) & 0xFFF_FFFF;
+        pos + rec_size(n as usize) <= self.segs[slot].used.load(Acquire) as u64
+    }
+    #[inline]
+    fn rec_as_is(&self, off: u64) -> Rec<'_> {
         let p = self.at(off, RHDR as u64);
         // SAFETY: off came from a record written by put() or accepted by valid(). Segments are unmapped only once no
         // index points into them, and index entries are read and followed under the collection's lock.

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC, MAGIC_1, MARK, SEG, SHDR, SLOTS, shrink};
 use super::history::{Point, Points};
-use super::list::{read_list, slot_of};
+use super::list::{drop_reached, read_list, read_reached, slot_of};
 use super::memory::{COLD, PIECE};
 use super::patch::{RESIZED, UNDOING};
 use super::record::{NEVER, Rec, Stamp, chained, sum_before};
@@ -79,7 +79,7 @@ pub fn readable(dir: &Path) -> io::Result<()> {
 /// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
 /// behind the place up to which the log was certainly on disk is written once more.
 pub fn settle(dir: &std::path::Path) -> io::Result<()> {
-    let sure = read_list(dir)?.map_or(0, |l| l.0.0);
+    let sure = read_list(dir)?.map_or(0, |l| l.0.0); // ("reached" may speak of the flush that failed after all)
     let mut b = vec![0; 1 << 20];
     for e in std::fs::read_dir(dir)? {
         let path = e?.path();
@@ -140,8 +140,9 @@ struct Unread {
     len: u64,
     head: Head,
 }
-/// The segments of a directory by their numbers, and which slots have a file.
-fn unread(dir: &Path, only: bool) -> io::Result<(BTreeMap<u64, Unread>, Vec<bool>)> {
+/// The segments of a directory by their numbers, which slots have a file, and files that were created just before a crash and never used.
+fn unread(dir: &Path, only: bool) -> io::Result<(BTreeMap<u64, Unread>, Vec<bool>, Vec<PathBuf>)> {
+    let mut unused = vec![];
     let mut found = BTreeMap::new();
     let mut taken = vec![false; SLOTS];
     for (slot, path) in segments(dir)? {
@@ -154,12 +155,10 @@ fn unread(dir: &Path, only: bool) -> io::Result<(BTreeMap<u64, Unread>, Vec<bool
         let mut len = file.metadata()?.len().min(SEG);
         let h = header(&file)?;
         let Some(head) = Head::read(&h) else {
-            if len > SHDR && h.iter().any(|&b| b != 0) {
+            if len > SHDR && !blank(&file, file.metadata()?.len())? {
                 return Err(io::Error::other(format!("{} is not a KalkiDB segment, or its beginning is damaged. {RESTORE}", path.display())));
             }
-            if !only {
-                std::fs::remove_file(&path)?; // created just before a crash, never used
-            }
+            unused.push(path);
             continue;
         };
         if let Some(p) = Pack::of(&file, &h).map_err(|e| io::Error::other(format!("{}: {e}. {RESTORE}", path.display())))? {
@@ -168,7 +167,20 @@ fn unread(dir: &Path, only: bool) -> io::Result<(BTreeMap<u64, Unread>, Vec<bool
         taken[slot] = true;
         found.insert(head.seq, Unread { slot, file, len, head });
     }
-    Ok((found, taken))
+    Ok((found, taken, unused))
+}
+/// Is there nothing but zeros in a file?
+fn blank(file: &File, len: u64) -> io::Result<bool> {
+    let (mut b, mut at) = (vec![0; 1 << 16], 0);
+    while at < len {
+        let part = &mut b[..(len - at).min(1 << 16) as usize];
+        file.read_exact_at(part, at)?;
+        if part.iter().any(|&x| x != 0) {
+            return Ok(false);
+        }
+        at += part.len() as u64;
+    }
+    Ok(true)
 }
 /// The log while it is read from its files, oldest segment first.
 struct Recovery {
@@ -204,7 +216,7 @@ struct Recovery {
 }
 impl Recovery {
     fn new(dir: PathBuf, only: bool, cut: Option<u64>, points: &[Points]) -> io::Result<Recovery> {
-        let (found, taken) = unread(&dir, only)?;
+        let (found, taken, unused) = unread(&dir, only)?;
         let mut log = Log::blank(dir)?;
         if let Some(f) = found.values().find(|f| f.slot >= log.slots) {
             return Err(log.beyond(&log.path(f.slot)));
@@ -220,6 +232,14 @@ impl Recovery {
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
             return Err(io::Error::other(format!("a data file, segment number {seq}, is missing or cut short. {RESTORE}")));
+        }
+        // a flush had got here: whatever is missing before that is damage, and no write cut short
+        let end = read_reached(&log.dir).map_or(end, |r| r.max(end));
+        if found.last_key_value().map_or(0, |f| *f.0) < end.0 {
+            return Err(io::Error::other(format!("a data file, segment number {}, is missing or cut short. {RESTORE}", end.0)));
+        }
+        if !only {
+            unused.iter().try_for_each(std::fs::remove_file)?;
         }
         let surplus = found.values().map(|f| f.len as i64).sum::<i64>() - log.roomy as i64;
         let mut asked: BTreeMap<u64, BTreeSet<(u32, u64)>> = BTreeMap::new();
@@ -402,6 +422,8 @@ impl Recovery {
         }
         // the list of what must be there comes first: a log longer than it says is fine, a shorter one is not
         if self.end > (rest[0].1, pos) {
+            drop_reached(&log.dir)?;
+            sys::sync_dir(&log.dir)?;
             *log.listed.lock().unwrap() = (rest[0].1, pos);
             log.write_list(None)?;
         }

@@ -127,6 +127,12 @@ fn transactions() {
         }
     });
     assert_eq!(c.find_one(doc! {}).unwrap().unwrap().get_i32("n").unwrap(), 200);
+    // the next sessions go on with the names of those that have ended
+    for i in 0..20 {
+        client.start_session().with_transaction(|s| c.update_with(doc! { "_id": 1 }, doc! { "$set": { "n": i } }, false, doc! {}, Some(s))).unwrap();
+    }
+    let r = client.database("admin").run_command(doc! { "serverStatus": 1 }).unwrap();
+    assert!(r.get_document("logicalSessionRecordCache").unwrap().get_i32("sessionCatalogSize").unwrap() <= 5, "{r}");
 }
 #[test]
 fn changes() {

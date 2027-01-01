@@ -9,7 +9,7 @@ use crate::storage::store::Db;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 mod commit;
@@ -298,10 +298,8 @@ impl Sessions {
             }
             if num > s.num {
                 // the client has gone on, elsewhere
-                if let Kind::Open(o) = std::mem::take(&mut s.kind) {
-                    abort(db, &o);
-                }
-                s.num = num;
+                s = end_open(db, &st, s);
+                (s.num, s.kind) = (num, Kind::None);
                 s.done();
             }
             if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || s.kind.find(stmt).is_some() {
@@ -468,9 +466,21 @@ impl State {
         self.began.is_some() || matches!(self.kind, Kind::Prepared(_))
     }
 }
+/// May wait, for a lock or until writes may go on: whoever calls it must not hold the lock of a session, which others only take for a moment.
 pub fn abort(db: &Db, o: &Open) {
     o.view.txn.as_ref().unwrap().settle(db);
     db.sessions.aborted.fetch_add(1, Relaxed);
+}
+/// Ends the open transaction of a session that no command has. The session is free for others to look at meanwhile, but not to take.
+fn end_open<'a>(db: &Db, state: &'a Shared, mut s: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    let Some(o) = s.take_open() else { return s };
+    s.busy = true;
+    drop(s);
+    abort(db, &o);
+    let mut s = state.lock().unwrap();
+    s.busy = false;
+    db.one_ended();
+    s
 }
 
 /// The user that members of a cluster sign in as. No other user may be called that.

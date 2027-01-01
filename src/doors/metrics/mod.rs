@@ -4,11 +4,10 @@
 //! /health asks for no sign-in, as load balancers have none, and says nothing but yes or no.
 mod page;
 
-use super::passwords::Person;
+use super::passwords::{No, Person};
 use super::web_server::{self, Answer, Method, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::base::base64::unbase64;
 use crate::base::report;
-use crate::commands::admin::guesses;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::run;
 use crate::replication::files;
@@ -104,11 +103,9 @@ fn sign_in(srv: &Server, v: &Visit, r: &Request) -> Result<Session, Answer> {
         a.more = format!("Retry-After: {}\r\n", d.as_secs() + 1);
         a
     };
-    if let Some(d) = guesses::waits(peer.client) {
-        return Err(late(d));
-    }
     match Person::sign_in(srv, NAME, peer, name, pw) {
         Ok(p) => Ok(p.session(srv, NAME, peer)),
-        Err(_) => Err(no("The name or the password is wrong.")),
+        Err(No::Wait(d)) => Err(late(d)),
+        Err(No::Wrong) => Err(no("The name or the password is wrong.")),
     }
 }

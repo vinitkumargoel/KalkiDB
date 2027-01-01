@@ -259,6 +259,7 @@ fn cut_entries_are_not_counted() {
     let path = log.path(slot);
     drop(log);
     std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
+    std::fs::remove_file(dir.join("reached")).unwrap(); // (the flush of these never ended)
     assert_eq!(open(None).entries(), 3);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -291,6 +292,7 @@ fn groups_without_a_set() {
     let (path, used) = (log.path(log.active_slot()), log.segs[log.active_slot()].used.load(Relaxed) as u64);
     drop(log);
     std::fs::File::options().write(true).open(path).unwrap().set_len(used - 8).unwrap();
+    std::fs::remove_file(dir.join("reached")).unwrap(); // (the flush of these never ended)
     assert_eq!(open().1, all);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -120,7 +120,7 @@ fn level(f: &[u8], top: bool) -> Res<M> {
             "$where" => v.push(M::Where(where_of(&e)?)),
             "$text" => v.push(M::Text(std::sync::Arc::new(Find::parse(&e)?))),
             "$not" => return bad("unknown top level operator: $not. If you are trying to negate an entire expression, use $nor."),
-            _ => return bad(format!("unknown top level operator: {k}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.")),
+            _ => return bad(format!("unknown top level operator: {}. If you have a field name that starts with a '$' symbol, consider using $getField or $setField.", short(k))),
         }
     }
     Ok(match v.len() {
@@ -279,7 +279,7 @@ fn field(path: Path, e: &El, v: &mut Vec<M>) -> Res<()> {
                 return Ok(());
             }
             "$where" => return bad("$where cannot be applied to a field"),
-            _ => return bad(format!("unknown operator: {k}")),
+            _ => return bad(format!("unknown operator: {}", short(k))),
         };
         v.push(m);
     }

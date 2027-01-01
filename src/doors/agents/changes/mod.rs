@@ -319,7 +319,10 @@ fn settle(c: &mut Call, mode: Mode, p: Plan) -> Res<String> {
     ended?;
     match r.why {
         None => Ok(said(p.act, &r)),
-        Some(why) => err(if why.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done)),
+        Some(why) => {
+            c.refusal = Some(why.msg.clone());
+            err(if why.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done))
+        }
     }
 }
 fn waiting(id: &str) -> String {
@@ -360,6 +363,7 @@ pub fn check_approval(c: &mut Call) -> Res<String> {
         "refused" => quoted_data("Refused by a person. Nothing was changed. Don't ask for the same again. The reason:", why.as_bytes(), ""),
         "expired" => "Nobody has decided in 24 hours, so this was given up. Nothing was changed.".into(),
         "interrupted" => "The server stopped while this change was being made, so some of it may be done. Read the documents to see.".into(),
-        _ => format!("Approved, but it failed after {} document(s): {why}", m.done),
+        // (what the database says of an error can hold values of documents)
+        _ => quoted_data(&format!("Approved, but it failed after {} document(s). The error:", m.done), why.as_bytes(), ""),
     })
 }

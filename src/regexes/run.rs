@@ -7,6 +7,7 @@ use crate::regexes::{Regex, Tries, scripts};
 use crate::types::bson::memchr;
 use crate::types::search;
 use crate::types::unicode as uni;
+use std::collections::HashSet;
 
 /// What the stack holds: ways to go on after a failure, and old values to put back on the way there.
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +46,7 @@ pub(super) struct Machine<'a> {
     steps: usize,
     /// Steps already reported to the command's account.
     told: usize,
+    seen: Seen,
     /// How the last attempt ended: a verb may forbid further ones or name their start.
     then: Option<usize>,
 }
@@ -52,6 +54,31 @@ pub(super) const MAX_STEPS: usize = 30_000_000;
 /// Entries of 16 bytes.
 pub(super) const MAX_STACK: usize = 4_000_000;
 pub(super) const NONE: u32 = u32::MAX;
+
+/// Where a long search went back to already. The same place at the same character leads to the same end, so nobody has to go there twice:
+/// without this, a repeat inside a repeat tries every way to share out the characters, and there are 2^n of them.
+#[derive(Default)]
+struct Seen {
+    on: Option<bool>,
+    /// The registers of the loops, and the counts from which on one is as good as another.
+    loops: Vec<(u32, u32)>,
+    all: HashSet<(u32, u32, u64)>,
+}
+/// A search of fewer steps does without, and no more places than this are kept.
+const SHORT: usize = 50_000;
+const MOST_SEEN: usize = 2_000_000;
+impl Seen {
+    /// Only for a pattern where nothing but the place, the character and the loops' counts matters for what follows: no look around, no
+    /// reference to a group, no call and no verb.
+    fn begin(re: &Regex) -> Seen {
+        let simple = |i: &Inst| {
+            use Inst::*;
+            matches!(i, Byte(_) | Two(..) | Lit(_) | One(_) | Star(_) | Is(_) | Newline | Cluster | Jump(_) | Split(..) | Or(_) | Alts(_) | Set(..) | Here(_) | Close(..) | Loop { .. } | Again { .. } | Verb(self::Verb::Fail) | Done)
+        };
+        let loops = re.prog.iter().filter_map(|i| if let Inst::Loop { r, min, max, .. } = i { Some((*r, if *max == u32::MAX { *min } else { u32::MAX })) } else { None });
+        Seen { on: Some(!re.not_empty && re.prog.iter().all(simple)), loops: loops.collect(), all: HashSet::new() }
+    }
+}
 
 /// The character at i.
 #[inline]
@@ -543,6 +570,9 @@ impl Machine<'_> {
             if !ok {
                 loop {
                     (pc, i) = self.back()?;
+                    if self.steps > SHORT && self.was_at(pc, i) {
+                        continue;
+                    }
                     if pc < LAZY {
                         break;
                     }
@@ -557,6 +587,23 @@ impl Machine<'_> {
                 }
             }
         }
+    }
+    /// Has the search gone back to this place before, in the same state? It was no good then.
+    #[cold]
+    fn was_at(&mut self, pc: u32, i: usize) -> bool {
+        if self.seen.on.is_none() {
+            self.seen = Seen::begin(self.re);
+        }
+        if self.seen.on != Some(true) {
+            return false;
+        }
+        // (of a loop's count, and whether its round has taken anything yet)
+        let state = self.seen.loops.iter().fold(0u64, |h, (r, most)| {
+            let (n, at) = (self.regs[*r as usize], self.regs[*r as usize + 1]);
+            (h.rotate_left(5) ^ ((n.min(*most) as u64) << 1 | (at == i as u32) as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        let here = (pc, i as u32, state);
+        if self.seen.all.len() >= MOST_SEEN { self.seen.all.contains(&here) } else { !self.seen.all.insert(here) }
     }
     /// Runs a repeated character at i, the instruction `at`. Gives where it stopped, and whether there were enough and what follows can be there.
     /// The ways to repeat are apart because one loop for all of them took 3 to 7 % longer.
@@ -685,7 +732,7 @@ impl Regex {
         stack.clear();
         regs.clear();
         regs.resize(self.regs, NONE);
-        let mut m = Machine { re: self, s: b, from, regs, stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, then: None };
+        let mut m = Machine { re: self, s: b, from, regs, stack, calls: vec![], call: NONE, kept: 0, steps: 0, told: 0, seen: Seen::default(), then: None };
         let mut i = from;
         let mut found = None;
         while i + self.least <= b.len() {

@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 /// For a body to arrive. An answer has as long, and a second more for each SLOWEST bytes.
 pub(super) const BODY_TIME: Duration = Duration::from_secs(60);
 const SLOWEST: usize = 256 << 10;
+/// A body of up to this has to be there before its request gets a place.
+const EARLY: usize = 64 << 10;
 /// For a body that nobody reads.
 const WASTE_TIME: Duration = Duration::from_secs(1);
 /// So long is read on, all in all and without a byte, when the connection ends while the other side may still send a file.
@@ -496,14 +498,39 @@ impl Visit {
             return Ok(a);
         }
         let bare = r.method == super::Method::Head;
-        if (r.chunked || bare) && self.site.service.rules().programs.is_none() {
-            return Ok(not_understood());
-        }
         self.bare = bare;
+        if self.site.service.rules().programs.is_none() {
+            if r.chunked {
+                return Ok(not_understood());
+            }
+            // (only now: a place costs a thread that works, and whoever sends half a head must not keep one)
+            // (and whoever sends only a head, or the body bit by bit, still works for nobody)
+            // (a page needs none, and a longer one is for those who have signed in: others are told so at once)
+            if r.method == super::Method::Post && self.input.len() < r.len && r.len <= EARLY {
+                if r.waits && !r.old {
+                    self.put(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                }
+                let until = Instant::now() + BODY_TIME;
+                while self.input.len() < r.len {
+                    self.more(until)?;
+                }
+            }
+            let who = self.site.asks(self.peer.client);
+            if !self.known_as(who)? {
+                return Ok(refuse("503 Service Unavailable", "The server has too many requests at the moment. Try again in a few seconds."));
+            }
+        }
         self.old = r.old;
         self.last = r.closes || !self.site.service.takes_files();
         let site = self.site.clone();
-        site.service.answer(self, &r)
+        match site.service.answer(self, &r) {
+            // (its body was no body)
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                self.unread = true;
+                Ok(not_understood())
+            }
+            a => a,
+        }
     }
     /// Begins the connection, with TLS if that is what comes.
     fn greet(&mut self, time: Duration) -> io::Result<()> {
@@ -522,10 +549,11 @@ impl Visit {
     /// The head of the next request, or the answer if it is none.
     fn head(&mut self, until: Instant) -> io::Result<Result<Request, Answer>> {
         let end = loop {
-            if let Some(i) = self.input.windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = self.input.windows(4).position(|w| w == b"\r\n\r\n");
+            if let Some(i) = end.filter(|i| *i <= MAX_HEAD) {
                 break i;
             }
-            if self.input.len() > MAX_HEAD {
+            if end.is_some() || self.input.len() > MAX_HEAD {
                 return Ok(Err(refuse("431 Request Header Fields Too Large", "The request has too long a head.")));
             }
             self.more(until)?;

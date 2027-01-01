@@ -4,7 +4,7 @@ use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::ab
 use crate::language::{meta, query::M};
 use crate::storage::store::Coll;
 use crate::types::{bson::*, show};
-use std::sync::Arc;
+use std::{sync::Arc, time::{Duration, Instant}};
 use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, LATE_TEXT, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::{self, GeoNear}, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
@@ -14,6 +14,10 @@ pub struct Agg {
     feed: Option<Box<dyn Feed>>,
     /// The log had no more to give for now.
     pub dry: bool,
+    /// When the running command began to read from there.
+    since: Option<Instant>,
+    /// It stopped because its turn was over. There may be more at once.
+    pub more: bool,
     /// The point in the change stream that the client has reached.
     token: Option<Token>,
     /// That of the event which `next` showed and nobody took yet.
@@ -44,12 +48,14 @@ pub(super) fn nothing(_: &str, _: &El) -> Res<Vec<u8>> {
 pub(super) const ALL: usize = usize::MAX;
 /// How much a change stream reads ahead at once.
 pub(super) const STEP: usize = 1 << 20;
+/// How long a change stream reads in one turn. Most of what it reads may be of no concern to it, and others wait for the thread.
+const TURN: Duration = Duration::from_millis(20);
 /// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
 pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
     /// These stages, with nothing to read.
     fn new(stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, feed: None, dry: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, feed: None, dry: false, since: None, more: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Runs stages over what comes from there.
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -222,14 +228,20 @@ impl Agg {
     }
     /// True at the end.
     fn fill_from_feed(&mut self, env: &mut Env, goal: &Goal) -> Res<bool> {
-        let Agg { feed: Some(source), pipe, dry, .. } = self else { return Ok(true) };
+        let Agg { feed: Some(source), pipe, dry, since, .. } = self else { return Ok(true) };
+        let since = *since.get_or_insert_with(Instant::now);
         let mut end = pipe.closed;
         while !end && goal.wants(&pipe.out) {
             let mut part = vec![];
             let step = source.fill(env, &mut part)?;
             push(pipe, &part, source.tagged(), env)?;
             match step {
-                Fed::More => end = pipe.closed,
+                Fed::More => {
+                    end = pipe.closed;
+                    if source.waits() && since.elapsed() > TURN {
+                        break;
+                    }
+                }
                 Fed::End => end = true,
                 Fed::Dry => {
                     *dry = true;
@@ -247,6 +259,7 @@ impl Agg {
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
         self.pipe.ops.iter().for_each(|o| o.s.rest());
+        self.since = None;
         if let Some(f) = &mut self.feed {
             f.rest();
         }
@@ -262,9 +275,12 @@ impl Agg {
     }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
-        self.dry = false;
+        (self.dry, self.more) = (false, false);
         self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
+            if !self.done && !self.dry && self.tails() && self.since.is_some_and(|t| t.elapsed() > TURN) {
+                (self.dry, self.more) = (true, true);
+            }
             if self.done || self.dry {
                 // the end of the oplog may be the last event's own time, which stands before the event
                 self.token = self.feed.as_ref().and_then(|f| f.token()).max(self.token.take());

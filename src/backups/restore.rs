@@ -14,7 +14,8 @@ use crate::base::sys::{self, DirBuilderExt};
 use crate::storage::blobs::DIR;
 use crate::storage::log::Stamp;
 use crate::storage::store::{Db, RESTORING as STAGE};
-use std::io::{self, ErrorKind};
+use std::fs::{File, TryLockError};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -114,35 +115,41 @@ pub fn command(args: impl Iterator<Item = String>) {
         std::process::exit(3);
     }
 }
+/// Prints a line. Whoever has stopped reading, as behind `| head`, does not make a failure of what is done.
+macro_rules! put {
+    ($($t:tt)*) => {
+        _ = writeln!(io::stdout(), $($t)*)
+    };
+}
 /// Says what has been made and what to do with it.
 fn tell(ask: &Ask, done: Done) {
     let to = ask.to.display();
     match ask.before() {
-        Some(b) => println!("Restored to {to}: the data as it was just before {b}."),
-        None => println!("Restored to {to}: the newest data in the backup."),
+        Some(b) => put!("Restored to {to}: the data as it was just before {b}."),
+        None => put!("Restored to {to}: the newest data in the backup."),
     }
     if done.last.ts > 0 {
-        println!("  entries of the oplog applied:  {}", done.entries);
-        println!("  the last one:                  {}", when(&done.last));
+        put!("  entries of the oplog applied:  {}", done.entries);
+        put!("  the last one:                  {}", when(&done.last));
     }
     if let Some(l) = &done.left {
-        println!("  the first one left out:        {l}");
+        put!("  the first one left out:        {l}");
     }
-    done.notes.iter().for_each(|n| println!("{n}"));
+    done.notes.iter().for_each(|n| put!("{n}"));
     if done.last.ts == 0 {
-        return println!("Start a server on it:  kalkidb --dbpath {to}");
+        return put!("Start a server on it:  kalkidb --dbpath {to}");
     }
     let set = done.set.unwrap_or("rs0".into());
     if let Some(p) = done.part {
         let own = if p == "config" { ", configsvr: true" } else { "" };
-        return println!(
+        return put!(
             "Start a server on it:  kalkidb --{p}svr --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate({{_id: '{set}'{own}, members: [{{_id: 0, host: '<host>:<port>'}}]}}) there, then add empty members.\nWhen all sets of the cluster run, start the routers."
         );
     }
     if ask.before().is_none() {
-        return println!("Start a server on it:  kalkidb --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there, then add empty members.");
+        return put!("Start a server on it:  kalkidb --dbpath {to} --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there, then add empty members.");
     }
-    println!(
+    put!(
         "Look at it with a server of its own:  kalkidb --dbpath {to} --port 27117 --replSet {set}\nIt belongs to no replica set yet: run rs.initiate() there. Do not add it to the old set, whose members would bring the mistake back."
     );
 }
@@ -228,7 +235,7 @@ fn run(ask: &Ask) -> Res<Done> {
         From::Copies(c) => c.hold()?,
         From::Archive(_) => vec![],
     };
-    let made = make_dir(&ask.to)?;
+    let (made, _mine) = make_dir(&ask.to)?;
     let stage = ask.to.join(STAGE);
     let r = match &ask.from {
         From::Copies(c) => c.restore(&ask.hosts, &stage),
@@ -246,16 +253,22 @@ fn run(ask: &Ask) -> Res<Done> {
     }
     r
 }
-/// Makes the directory, or sees that it is empty. Was it made?
-fn make_dir(to: &Path) -> Res<bool> {
+/// Makes the directory, or sees that it is empty. Was it made? As long as the file returned is open, no other restore takes it.
+fn make_dir(to: &Path) -> Res<(bool, Option<File>)> {
+    let made = match std::fs::DirBuilder::new().mode(0o700).create(to) {
+        Ok(()) => true,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
+        Err(e) => return failed_at(to, e),
+    };
+    // (not every system opens directories)
+    let mine = File::open(to).ok();
+    if let Some(Err(TryLockError::WouldBlock)) = mine.as_ref().map(File::try_lock) {
+        return err(INTERNAL_ERROR, format!("another restore is writing to {}", to.display()));
+    }
     match std::fs::read_dir(to).map(|mut d| d.next().is_none()) {
-        Ok(true) => Ok(false),
+        Ok(true) => Ok((made, mine)),
         Ok(false) if to.join(STAGE).exists() => err(INTERNAL_ERROR, format!("{} is left over from a restore that was cut short: delete it first", to.display())),
         Ok(false) => err(INTERNAL_ERROR, format!("{} is not empty: give a new directory", to.display())),
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            std::fs::DirBuilder::new().mode(0o700).create(to).or_else(|e| failed_at(to, e))?;
-            Ok(true)
-        }
         Err(e) => failed_at(to, e),
     }
 }

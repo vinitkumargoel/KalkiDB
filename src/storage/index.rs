@@ -78,6 +78,12 @@ impl Def {
         let flag = |k| opt_bool(d, k, false);
         Ok(Def { name, key, key_doc, unique: flag("unique"), prepare: flag("prepareUnique"), sparse, partial, ttl, hidden: flag("hidden"), rule, kind, v: opt_int(d, "v", 2) as i32, extra: spec::extras(d, text) })
     }
+    /// Is one of its fields inside another, as a.b is inside a? A document can't be put together from such a key: the parts would stand in
+    /// for the whole.
+    pub fn overlaps(&self) -> bool {
+        let inside = |a: &str, b: &str| b.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
+        self.key.iter().any(|(a, _)| self.key.iter().any(|(b, _)| inside(&a.s, &b.s)))
+    }
     /// Another one that is the same.
     pub fn again(&self) -> Res<Def> {
         Def::parse(&self.to_doc())

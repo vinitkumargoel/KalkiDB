@@ -1,5 +1,5 @@
 //! A session in the hands of a running command: taking it, what the command finds and leaves there, and how a transaction ends.
-use super::{About, Counts, Done, Key, Kind, MOST_OPEN, Open, Shared, State, Stmts, abort};
+use super::{About, Counts, Done, Key, Kind, MOST_OPEN, Open, Shared, State, Stmts, abort, end_open};
 use crate::base::err::*;
 use crate::base::hash::uuid_text;
 use crate::storage::log::Snap;
@@ -48,7 +48,11 @@ impl Drop for Held {
         if std::mem::take(&mut s.doomed)
             && let Some(o) = self.kind.take_open()
         {
+            // ending it may wait, and nobody who looks at the session has to wait for that. It stays busy meanwhile
+            s.began = None;
+            drop(s);
             abort(&self.db, &o);
+            s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         }
         s.began = if let Kind::Open(o) = &self.kind { Some(o.started) } else { None };
         if s.began.is_some() {
@@ -111,9 +115,7 @@ impl Held {
                 return err(CONFLICTING_OPERATION_IN_PROGRESS, "Only servers in a sharded cluster can start a new transaction at the active transaction number");
             }
             let was = (s.num, matches!(s.kind, Kind::None));
-            if let Some(o) = s.take_open() {
-                abort(db, &o); // a new transaction ends the one before it
-            }
+            s = end_open(db, &state, s); // a new transaction ends the one before it
             let most = MOST_OPEN.load(Relaxed);
             let Some(counts) = Counts::one(&db.sessions.open, most) else {
                 return err(RESOURCE_EXHAUSTED, format!("There are {most} open transactions, which is as many as maxConcurrentMultiDocumentTransactions allows"));
@@ -134,9 +136,7 @@ impl Held {
                 }
                 Kind::Open(o) => {
                     if let Err(e) = makes(command, &o.level) {
-                        if let Some(o) = s.take_open() {
-                            abort(db, &o);
-                        }
+                        drop(end_open(db, &state, s));
                         return Err(e);
                     }
                 }
@@ -149,9 +149,7 @@ impl Held {
         }
         // a retryable write
         if num > s.num {
-            if let Some(o) = s.take_open() {
-                abort(db, &o);
-            }
+            s = end_open(db, &state, s);
             (s.num, s.kind) = (num, Kind::Writes(Stmts::default()));
         }
         match std::mem::take(&mut s.kind) {

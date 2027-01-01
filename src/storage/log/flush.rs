@@ -228,6 +228,8 @@ impl Log {
             fail::leave(format_args!("flushing to disk failed: {e}"));
             return at;
         }
+        // (the list was written above when the server stops)
+        if stopping { self.forget_reached() } else { self.note_reached(at) }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
         self.synced.store(upto, SeqCst);

@@ -82,6 +82,12 @@ pub fn ready<'d>(d: &'d [u8], how: How, buf: &'d mut Vec<u8>) -> Res<&'d [u8]> {
 }
 /// The document as this collection keeps it, after its validator has seen it. `old` is what it replaces.
 pub fn fit<'d>(c: &Coll, doc: &'d [u8], old: Option<&[u8]>, unchecked: bool) -> Res<Cow<'d, [u8]>> {
+    // (or it would push out all others, and still be too large)
+    if old.is_none()
+        && let Some((size, _)) = c.capped.filter(|(size, _)| doc.len() as i64 > *size)
+    {
+        return err(DOC_TOO_LARGE_FOR_CAPPED, format!("document is larger than capped size {} > {size}", doc.len()));
+    }
     if !c.is_choosy() {
         return Ok(Cow::Borrowed(doc));
     }

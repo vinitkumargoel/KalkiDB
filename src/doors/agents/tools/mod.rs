@@ -18,6 +18,7 @@ use crate::base::hash::hex;
 use crate::base::work;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::run::ask;
+use crate::storage::options::View;
 use crate::types::ejson;
 use crate::types::bson::*;
 use crate::types::json_text;
@@ -42,6 +43,8 @@ pub struct Call<'a> {
     /// The change that this call is about, in the trail, and whether it waits for a person.
     pub write: Option<String>,
     pub asks: bool,
+    /// What the database itself said when it refused something. It can hold parts of documents.
+    pub refusal: Option<String>,
 }
 /// None: this agent has no such tool.
 pub fn known(a: &Agent, name: &str) -> bool {
@@ -49,7 +52,7 @@ pub fn known(a: &Agent, name: &str) -> bool {
 }
 impl<'a> Call<'a> {
     pub fn new(srv: &'a Server, agent: &'a Agent, sess: Session) -> Call<'a> {
-        Call { srv, agent, sess, args: EMPTY.to_vec(), place: None, docs: 0, shape: String::new(), client: String::new(), from: String::new(), write: None, asks: false }
+        Call { srv, agent, sess, args: EMPTY.to_vec(), place: None, docs: 0, shape: String::new(), client: String::new(), from: String::new(), write: None, asks: false, refusal: None }
     }
     /// Uses the tool. `args`: as they came, as plain JSON.
     pub fn run(&mut self, name: &str, args: Option<El>) -> Res<String> {
@@ -112,16 +115,42 @@ impl<'a> Call<'a> {
     }
     fn reads(&self, db: &str, coll: &str) -> Res<Vec<String>> {
         match self.agent.sees(db, coll) {
+            // (whoever lets it read this very view has looked at it)
+            Some(_) if !self.agent.access.iter().any(|a| a.db == db && a.coll.as_deref() == Some(coll)) && self.shows_hidden(db, coll, 0)? => {
+                not_allowed(format!("{db}.{coll} is a view of a collection with fields that are hidden from you, so you may not read it. Read that collection itself, or ask for access to this view"))
+            }
             Some(h) => Ok(h.into_iter().map(str::to_string).collect()),
             // the same words whether or not it exists
             None => not_allowed(format!("You may not read {db}.{coll}. list_collections shows what you may read.")),
         }
     }
 
+    /// Is this a view that reads, by itself or through others, a collection with hidden fields? What it makes of them nobody can tell.
+    fn shows_hidden(&self, db: &str, coll: &str, deep: usize) -> Res<bool> {
+        const DEEPEST: usize = 32;
+        if deep > DEEPEST {
+            return Ok(true);
+        }
+        let Some(c) = self.srv.db.any(&format!("{db}.{coll}"))? else { return Ok(false) };
+        let View { on, pipeline } = match &c.options().view {
+            Some(v) => v.clone(),
+            None => return Ok(false),
+        };
+        drop(c);
+        let mut all = vec![on.strip_prefix(&format!("{db}.")).unwrap_or(&on).to_string()];
+        sources(&pipeline, &mut all);
+        for from in all {
+            if self.agent.sees(db, &from).is_some_and(|h| !h.is_empty()) || self.shows_hidden(db, &from, deep + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // ---- commands ----
 
     fn ask(&mut self, body: &[u8]) -> Res<Vec<u8>> {
-        ask(self.srv, &mut self.sess, body)
+        ask(self.srv, &mut self.sess, body).inspect_err(|e| self.refusal = Some(e.msg.clone()))
     }
     fn command(&mut self, db: &str, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let ms = self.agent.seconds() * 1000;
@@ -157,6 +186,21 @@ impl<'a> Call<'a> {
     /// Documents of this collection. None: there is none, or it is a view.
     fn size(&self, db: &str, coll: &str) -> Option<usize> {
         self.srv.db.any(&format!("{db}.{coll}")).ok()?.filter(|c| !c.is_view()).map(|c| c.read().ids.count)
+    }
+}
+/// The other collections that the stages of a view read, at any depth.
+fn sources(pipeline: &[u8], all: &mut Vec<String>) {
+    for e in iter(pipeline) {
+        let name = match e.key {
+            b"$lookup" | b"$graphLookup" if e.t == DOC => opt_str(e.v, "from"),
+            b"$unionWith" if e.t == DOC => opt_str(e.v, "coll"),
+            b"$unionWith" => e.as_str(),
+            _ => None,
+        };
+        all.extend(name.map(str::to_string));
+        if matches!(e.t, DOC | ARRAY) {
+            sources(e.v, all);
+        }
     }
 }
 fn not_allowed<T>(why: impl Into<String>) -> Res<T> {

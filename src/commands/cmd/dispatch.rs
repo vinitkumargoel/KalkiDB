@@ -89,7 +89,12 @@ pub(super) fn run(srv: &Server, sess: &mut Session, stats: &Stats, sent: &Sent, 
         Err(e) if e.code == OFFLOAD => return Ran::Moves,
         Err(e) if e.code == LATER => {
             waits::over();
-            return Ran::Waits(cx.wait.until.unwrap(), if matches!(cx.name, "hello" | "isMaster" | "saslContinue") { News::Set } else { cx.wait.news.take().map_or(News::Any, News::Of) });
+            let news = match (cx.wait.again, cx.name) {
+                (Some(t), _) => News::At(t),
+                (_, "hello" | "isMaster") => News::Set,
+                _ => cx.wait.news.take().map_or(News::Any, News::Of),
+            };
+            return Ran::Waits(cx.wait.until.unwrap(), news);
         }
         Err(e) => End::Failed(reply::failed(&turn, &mut cx, e, o)),
         Ok(()) => reply::succeeded(&turn, &mut cx, o),
@@ -169,7 +174,10 @@ impl<'a> Asked<'a> {
         if let Some(e) = &named {
             check::db_name(alias, e)?;
         }
-        let db = named.and_then(|e| e.as_str()).unwrap_or("admin");
+        let db = match &named {
+            None => "admin",
+            Some(e) => e.as_str().map_or_else(|| err(INVALID_NAMESPACE, format!("Invalid database name: '{}'", e.str_bytes().iter().take(80).copied().collect::<Vec<u8>>().escape_ascii())), Ok)?,
+        };
         // a dot here would name another database's collections, past the rights check
         if !crate::storage::store::valid_db(db) {
             let end = (0..=db.len().min(80)).rev().find(|&i| db.is_char_boundary(i)).unwrap();

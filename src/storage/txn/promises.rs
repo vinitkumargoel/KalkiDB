@@ -88,9 +88,17 @@ pub fn let_go(db: &Db, part: &SessionPart, o: &Open) {
 /// This member is not primary any more: the promises stay in the data, but what they keep others from is for the primary to say.
 pub fn put_by(db: &Db) {
     for (k, s) in db.sessions.pick(|s| matches!(s.kind, Kind::Prepared(_))) {
-        let mut s = s.lock().unwrap();
-        if let Kind::Prepared(o) = std::mem::take(&mut s.kind) {
-            let_go(db, &session_part(&k, s.num), &o);
+        let mut g = s.lock().unwrap();
+        if g.busy || !matches!(g.kind, Kind::Prepared(_)) {
+            continue;
+        }
+        if let Kind::Prepared(o) = std::mem::take(&mut g.kind) {
+            // (busy instead of locked: it may wait)
+            g.busy = true;
+            let part = session_part(&k, g.num);
+            drop(g);
+            let_go(db, &part, &o);
+            s.lock().unwrap().done();
         }
     }
     db.one_ended();

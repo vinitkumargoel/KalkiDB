@@ -92,6 +92,18 @@ Put this into `/etc/kalkidb/kalkidb.conf`, restart the service, and run `kalkidb
 KALKIDB_OPTIONS="--replSet rs0 --backupTo /mnt/backup/shop --backupKey /etc/kalkidb/backup.key"
 ```
 
+If you have let other machines in as above, keep those options and add a key file, which a set with a sign-in needs, also if it is a set of one:
+
+```bash
+head -c 48 /dev/urandom | base64 -w0 | sudo install -o kalkidb -g kalkidb -m 600 /dev/stdin /etc/kalkidb/set.key
+```
+
+```bash
+KALKIDB_OPTIONS="--auth --bind_ip 0.0.0.0 --keyFile /etc/kalkidb/set.key --replSet rs0 --backupTo /mnt/backup/shop --backupKey /etc/kalkidb/backup.key"
+```
+
+Then `rs.initiate()` takes a sign-in: `kalkidb shell mongodb://admin@localhost:27017 --eval 'rs.initiate()'`.
+
 For S3, the `AWS_…` variables go into the same file, one on a line. To restore, stop the service, empty its data directory (or move what is in it
 elsewhere), and restore as the service's user:
 

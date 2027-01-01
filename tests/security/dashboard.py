@@ -218,8 +218,8 @@ def guessing_passwords(b):
     same((all.count(403), all.count(429)), (5, 35))
     start = time.time()
     same(w.sign_in(), 429)   # the right one has to wait too
-    same(w.sign_in("another"), 429)
-    status, h, text = w.send("/api/signin", bson.encode({}))
+    same(w.sign_in("another"), 403)   # nobody else has to
+    status, h, text = w.send("/api/signin", bson.encode({"user": "boss", "pwd": PW}))
     assert 50 <= int(h["Retry-After"]) <= 60, h["Retry-After"]
     assert Wire(s.port, ("boss", PW))   # drivers are not affected
     while w.sign_in() == 429:
@@ -234,7 +234,7 @@ def names_cannot_be_tried_out(b):
     for i in range(24):
         for name, all in took.items():
             t = time.perf_counter()
-            same(Web(port).sign_in(name, "wrong"), 403)
+            same(Web(port).sign_in(name if name == "boss" else f"nobody{i}", "wrong"), 403)   # (five for each name, and thirty in all)
             all.append(time.perf_counter() - t)
         if i % 2:
             same(Web(port).sign_in(), "ok")   # ends the count
@@ -503,7 +503,7 @@ def waiting_connections_take_no_place_from_others(b):
             far = u.getsockname()[0]
         except OSError:
             far = None
-    for at, most in (("127.0.0.1", 32), (far, 24)):
+    for at, most in (("127.0.0.1", 32), (far, 16)):
         if not at:
             continue
         idle = [Link(port, at=at) for _ in range(4)]
@@ -514,6 +514,8 @@ def waiting_connections_take_no_place_from_others(b):
         time.sleep(.3)
         same((at, idle[0].ask()), (at, None))   # all places are taken: one that waited gets none, as a new one wouldn't
         same((at, Link(port, at=at).ended()), (at, True))
+        if at == far:
+            same(Link(port).ask(), (200, True))   # one address never takes all
         for c in busy:
             c.sock.sendall(c.head()[20:])
         same((at, [c.get()[0] for c in busy]), (at, [200] * most))

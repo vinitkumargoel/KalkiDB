@@ -414,6 +414,8 @@ fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
                     o.str("insert", &c.name);
                     o.raw(ARRAY, b"documents", first.v);
                     o.bool("bypassDocumentValidation", true);
+                    // an empty timestamp is what the document had, and not a wish for the time
+                    o.bool("bypassEmptyTsReplacement", true);
                     o.str("$db", &c.into);
                 }))?;
                 note(|s| s.documents += count);

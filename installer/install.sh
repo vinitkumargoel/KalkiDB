@@ -23,6 +23,11 @@ data=/var/lib/kalkidb
 [ "$(uname -s)" = Linux ] || fail "this download is for Linux"
 [ -f "$here/kalkidb" ] || fail "there is no program beside this script: unpack the whole download"
 
+# One service can't come from both: updates of the package would change files that nobody uses any more
+if [ -e /usr/lib/systemd/system/kalkidb.service ] || [ -e /lib/systemd/system/kalkidb.service ]; then
+    fail "KalkiDB is here already, from its package. Update that, or remove it first, which keeps data and settings: sudo apt remove kalkidb, or sudo dnf remove kalkidb"
+fi
+
 # before anything is changed: does it run here?
 if ! version=$("$here/kalkidb" --version 2>&1); then
     echo "$version" >&2

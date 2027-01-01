@@ -25,7 +25,7 @@ pub(super) fn list_collections(c: &mut Call) -> Res<String> {
         let mut all: Vec<_> = get_path(&r, b"cursor.firstBatch").iter().flat_map(|b| b.items()).filter_map(|e| Some((opt_str(e.v, "name")?.to_string(), opt_str(e.v, "type")?.to_string()))).collect();
         all.sort();
         for (name, kind) in all {
-            let Some(hide) = c.agent.sees(db, &name) else { continue };
+            let Ok(hide) = c.reads(db, &name) else { continue };
             o.push(doc(|o| {
                 o.str("database", db);
                 o.str("collection", &name);

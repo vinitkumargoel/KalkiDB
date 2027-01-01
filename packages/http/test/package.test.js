@@ -22,7 +22,7 @@ async function serve(set) {
   const [port, dash, door] = [await freePort(), await freePort(), await freePort()];
   let process_;
   const start = async (...more) => {
-    process_ = spawn(binary, ["--dbpath", `${dir}/db`, "--port", port, "--dashboard", `127.0.0.1:${dash}`, "--http", `127.0.0.1:${door}`, "--auth", ...more], { env: { ...process.env, KALKIDB_ROOT_USERNAME: more.length ? "" : "admin", KALKIDB_ROOT_PASSWORD: more.length ? "" : PW }, stdio: ["ignore", "ignore", "pipe"] });
+    process_ = spawn(binary, ["--dbpath", `${dir}/db`, "--port", port, "--dashboard", `127.0.0.1:${dash}`, "--http", `127.0.0.1:${door}`, "--auth", ...more], { env: { ...process.env, ...(more.length ? {} : { KALKIDB_ROOT_USERNAME: "admin", KALKIDB_ROOT_PASSWORD: PW }) }, stdio: ["ignore", "ignore", "pipe"] });
     let log = "";
     process_.stderr.on("data", (d) => (log += d));
     for (let i = 0; i < 500 && !log.includes("dashboard on"); i++) await sleep(20);

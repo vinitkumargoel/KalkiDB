@@ -39,8 +39,8 @@ connectors of claude.ai, can't connect yet.
 An agent only hears of the tools it may use.
 
 - **Hidden fields** are taken out of each document before the agent's query sees it, so it can't search, sort or count by them either. A
-  collection with hidden fields can't be joined to another one, nor searched by text or distance. A path such as `card.number` hides that part only. A view can show a hidden
-  field under another name, so look at the views too before you give a whole database.
+  collection with hidden fields can't be joined to another one, nor searched by text or distance. A path such as `card.number` hides that part only. A view of such a
+  collection can't be read either, as it could show a hidden field under another name, unless you name the view itself among what the agent may read.
 - **Slow queries** come without the values that people searched for, unless you allow those. The names of all collections and fields can stand in them.
 - **The log** can hold names, addresses and parts of documents, in any of its lines. Give it only to agents that may see them.
 - **Everything else is refused**: other collections, the databases `admin`, `config` and `local`, stages that write (`$out`, `$merge`), and server-side JavaScript.

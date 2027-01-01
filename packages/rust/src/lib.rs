@@ -53,6 +53,13 @@ pub struct Options {
 struct Inner {
     db: embed::Database,
     durable: bool,
+    /// Names and last numbers of sessions that have ended, for the next ones: the database remembers each for a while.
+    idle: std::sync::Mutex<Vec<(Document, i64)>>,
+}
+impl Inner {
+    fn idle(&self) -> std::sync::MutexGuard<'_, Vec<(Document, i64)>> {
+        self.idle.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 /// A database in a directory. It closes when the last clone is gone.
 #[derive(Clone)]
@@ -65,7 +72,7 @@ impl Client {
     }
     pub fn open_with(dir: impl AsRef<Path>, options: Options) -> Result<Client> {
         let db = embed::Database::open(dir, embed::Options { transactions: options.transactions })?;
-        Ok(Client(Arc::new(Inner { db, durable: options.durable })))
+        Ok(Client(Arc::new(Inner { db, durable: options.durable, idle: Default::default() })))
     }
     pub fn database(&self, name: &str) -> Database {
         Database { client: self.clone(), name: name.into() }

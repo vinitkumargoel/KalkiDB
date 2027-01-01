@@ -2,7 +2,7 @@
 use super::RESTORE;
 use crate::base::{fail, sys};
 use crate::base::err::FILE_STREAM_FAILED;
-use crate::base::sys::private;
+use crate::base::sys::{FileExt, private};
 use crate::types::bson::{hash_bytes, rd64};
 use std::io;
 use std::fs::File;
@@ -33,6 +33,19 @@ pub(super) fn read_list(dir: &std::path::Path) -> io::Result<Option<((u64, u64),
         return Err(io::Error::other(format!("the file \"list\" is damaged, and others may be too. {RESTORE}")));
     }
     Ok(Some(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect())))
+}
+const REACHED: &str = "reached";
+/// How far the log in a directory had certainly got by the file "reached". None: there is none, or only a part of one.
+pub(super) fn read_reached(dir: &Path) -> Option<(u64, u64)> {
+    let b = std::fs::read(dir.join(REACHED)).ok()?;
+    (b.len() == 24 && hash_bytes(5, &b[..16]) == rd64(&b[16..])).then(|| (rd64(&b), rd64(&b[8..])))
+}
+/// Takes the file "reached" away: "list" says all there is to say, or the log is about to end earlier.
+pub(super) fn drop_reached(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(REACHED)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 /// Puts the file "list" into a directory, in the place of the one there.
 fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -> io::Result<()> {
@@ -129,6 +142,26 @@ impl Log {
     pub fn close(&self) {
         self.stop.store(true, Relaxed);
         self.sync();
+    }
+    /// Notes that everything before `end` (sequence number, position) is on disk. Nothing depends on it, so a failure is none.
+    pub(super) fn note_reached(&self, end: (u64, u64)) {
+        let mut f = self.reached.lock().unwrap();
+        if f.is_none() {
+            *f = private(&self.dir.join(REACHED)).ok();
+        }
+        let mut b = [0; 24];
+        b[..8].copy_from_slice(&end.0.to_le_bytes());
+        b[8..16].copy_from_slice(&end.1.to_le_bytes());
+        let sum = hash_bytes(5, &b[..16]);
+        b[16..].copy_from_slice(&sum.to_le_bytes());
+        if f.as_ref().is_some_and(|f| f.write_all_at(&b, 0).is_err()) {
+            *f = None;
+        }
+    }
+    /// The server stops in good order, and "list" is up to date.
+    pub(super) fn forget_reached(&self) {
+        *self.reached.lock().unwrap() = None;
+        _ = drop_reached(&self.dir);
     }
     /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
     pub(super) fn write_list(&self, end: Option<(u64, u64)>) -> io::Result<()> {

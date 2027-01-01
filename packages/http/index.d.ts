@@ -17,7 +17,7 @@ export type IndexDirection = 1 | -1 | "2d" | "2dsphere" | "text" | "hashed" | nu
 export type IndexSpecification = string | string[] | [string, IndexDirection][] | { [field: string]: IndexDirection } | Map<string, IndexDirection>;
 export type Hint = string | { [field: string]: IndexDirection };
 
-export interface WriteConcern { w?: number | "majority"; j?: boolean; wtimeout?: number }
+export interface WriteConcern { w?: number | "majority"; j?: boolean; wtimeout?: number; wtimeoutMS?: number }
 export interface ReadConcern { level?: "local" | "available" | "majority" | "linearizable" | "snapshot"; atClusterTime?: BSON.Timestamp; afterClusterTime?: BSON.Timestamp }
 /** How documents are turned into BSON and back. */
 export interface FormatOptions {

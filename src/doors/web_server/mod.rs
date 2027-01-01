@@ -22,7 +22,7 @@ use crate::commands::cmd::Server;
 use crowd::{Crowd, Flow};
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ const ENOUGH: Duration = Duration::from_secs(1);
 
 /// What a service wants of the web server.
 pub struct Rules {
-    /// Requests at a time. A quarter is left for those at the machine itself.
+    /// Requests at a time, once their heads have been read. A quarter is left for those at the machine itself.
     pub most: usize,
     /// Connections that wait for another request, all together, and how long each does. They are not among those of `most`, and one that
     /// would be too many ends with its answer. Clients are told a second less, so that they don't ask just as it ends.
@@ -47,7 +47,7 @@ pub struct Rules {
     pub programs: Option<Programs>,
 }
 /// Who comes to such a service has a place among `most` only once Visit::known has been called: before that, there are places for
-/// strangers. A connection may stay after any answer, and requests may ask for the head alone, or have a body that comes in pieces.
+/// strangers. With other services the web server sees to that as soon as it has the head of a request. A connection may stay after any answer, and requests may ask for the head alone, or have a body that comes in pieces.
 pub struct Programs {
     /// The whole answer, head and body, for a request that finds no place. Nothing of it has been read.
     pub full: &'static [u8],
@@ -118,11 +118,12 @@ fn late() -> io::Error {
 }
 
 /// Takes the addresses. `at`: an address with a port, or a port alone.
-pub fn listen(at: &str, auth: bool) -> io::Result<Vec<TcpListener>> {
+/// `what`: the name of the door.
+pub fn listen(at: &str, auth: bool, what: &str) -> io::Result<Vec<TcpListener>> {
     let at = if at.parse::<u16>().is_ok() { format!("127.0.0.1:{at}") } else { at.into() };
     let all: Vec<SocketAddr> = at.to_socket_addrs()?.collect();
     if !auth && all.iter().any(|a| !a.ip().is_loopback()) {
-        return Err(io::Error::other("without --auth, the dashboard can only be opened on this machine: anyone could change everything"));
+        return Err(io::Error::other(format!("without --auth, {what} can only be opened on this machine: anyone could use it")));
     }
     let mut o = vec![];
     for a in all {
@@ -172,7 +173,7 @@ impl Site {
         let whole = self.service.rules().most;
         let most = if from.is_loopback() { whole } else { whole / 4 * 3 };
         let guests = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
-        let known = matches!(who, Who::Known | Who::Key(_));
+        let known = matches!(who, Who::Known | Who::Asks(_) | Who::Key(_));
         let (n, flow) = Some(()).filter(|_| !self.quits()).and_then(|_| self.crowd.enter(sock, who, most, whole, guests))?;
         Some((Place::Busy(n, known), flow))
     }
@@ -181,9 +182,12 @@ impl Site {
         if self.quits() {
             return None;
         }
+        // (each costs a thread, so a service with few places has few for strangers too)
+        let rules = self.service.rules();
+        let (most, most_each) = if rules.programs.is_some() { (MOST_NEW, MOST_NEW_EACH) } else { (rules.most.min(MOST_NEW), (rules.most / 2).min(MOST_NEW_EACH)) };
         let mut all = lock(&self.strangers);
-        let each = all.len() >= MOST_NEW_EACH && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= MOST_NEW_EACH;
-        if each || all.len() >= MOST_NEW {
+        let each = all.len() >= most_each && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= most_each;
+        if each || all.len() >= most {
             let old = all.iter().find(|n| !each || n.1.from == from).filter(|n| n.1.since.elapsed() >= ENOUGH).map(|n| *n.0)?;
             // (its own thread sees that and goes)
             let _ = all.remove(&old)?.sock.shutdown(std::net::Shutdown::Both);
@@ -194,10 +198,11 @@ impl Site {
     }
     /// The place of one more request, if it may come in.
     fn take(&self, sock: &Arc<TcpStream>, from: IpAddr) -> Option<Place> {
-        match self.service.rules().programs {
-            Some(_) => self.knock(sock, from).map(Place::Stranger),
-            None => self.admit(sock, Who::Known, from).map(|p| p.0),
-        }
+        self.knock(sock, from).map(Place::Stranger)
+    }
+    /// As whom someone at this address asks a service without programs. One that passes on the requests of others has no limit of its own.
+    fn asks(&self, from: IpAddr) -> Who {
+        Who::Asks(if self.service.trusts(from) { Ipv4Addr::LOCALHOST.into() } else { from })
     }
     /// A place to wait at for another request, if there is one left. Half of them are kept for those who had a place as `was` one of `most`.
     fn rest(&self, was: &Place) -> Option<Place> {

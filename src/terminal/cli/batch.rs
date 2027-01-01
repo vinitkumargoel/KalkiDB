@@ -3,7 +3,7 @@ use crate::terminal::cli::manage::plain;
 use crate::terminal::cli::output::{documents, json, list, show};
 use crate::terminal::cli::wire::Wire;
 use crate::terminal::cli::write::wrong;
-use crate::terminal::cli::{Asked, Done, Fail, REFUSED, TRIES, usage};
+use crate::terminal::cli::{Asked, Done, Fail, REFUSED, TRIES, UNREACHABLE, usage};
 use crate::types::bson::*;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ pub(super) fn batch(a: &Asked, w: &mut Wire) -> Done<Option<Fail>> {
     let whole = a.has("--transaction");
     let lsid = whole.then(|| doc(|o| o.bin("id", 4, &new_uuid())));
     let mut tries = 0;
-    let (done, bad) = loop {
+    let (done, mut bad) = loop {
         tries += 1;
         let (done, bad) = one_try(w, &all, &Mode { txn: lsid.as_deref().map(|s| (s, tries)), unordered: a.has("--unordered") });
         if whole && tries < TRIES && bad.as_ref().is_some_and(|f| f.labelled("TransientTransactionError")) {
@@ -41,12 +41,17 @@ pub(super) fn batch(a: &Asked, w: &mut Wire) -> Done<Option<Fail>> {
         }
         break (done, bad);
     };
+    // the commit was sent, and nobody said what became of it
+    let unknown = bad.as_ref().is_some_and(|f| f.unsure);
+    if unknown && let Some(f) = &mut bad {
+        f.msg = format!("it is not known whether the transaction was committed: look at the data before you send it again. {}", f.msg);
+    }
     show(&doc(|o| {
         o.i32("ok", bad.is_none() as i32);
         if whole {
-            o.bool("committed", bad.is_none());
+            if unknown { o.raw(NULL, b"committed", &[]) } else { o.bool("committed", bad.is_none()) }
         }
-        if bad.is_some() {
+        if bad.is_some() && !unknown {
             o.int("stoppedAt", done.len().saturating_sub(1) as i64);
         }
         list(o, "results", done.into_iter());
@@ -129,12 +134,15 @@ fn end(w: &mut Wire, mode: &Mode, bad: Option<Fail>) -> Option<Fail> {
     }
     // a commit may be sent again: it happens once
     let mut r = w.call("admin", &command("commitTransaction"));
-    if r.as_ref().is_err_and(|f| f.labelled("UnknownTransactionCommitResult")) {
+    let lost = |r: &Done<Vec<u8>>| r.as_ref().is_err_and(|f| f.exit == UNREACHABLE || f.labelled("UnknownTransactionCommitResult"));
+    if lost(&r) {
+        w.afresh();
         r = w.call("admin", &command("commitTransaction"));
     }
+    let unsure = lost(&r);
     match r {
         Ok(d) => wrong(&d),
-        Err(f) => Some(f),
+        Err(f) => Some(Fail { unsure, ..f }),
     }
 }
 impl Fail {

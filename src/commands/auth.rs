@@ -294,6 +294,8 @@ pub struct Scram {
     short: bool,
     /// The proof was right; the empty message is still to come.
     ok: bool,
+    /// How long the proof waits for its turn at most, if it has to.
+    pub patience: Option<Instant>,
 }
 pub fn auth_failed<T>() -> Res<T> {
     err(AUTHENTICATION_FAILED, "Authentication failed.")
@@ -358,7 +360,7 @@ impl Scram {
         let cred = cred.unwrap_or_else(|| made_up(cat, db, &user, mech));
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
-        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), who, began: Instant::now(), user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false };
+        let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), who, began: Instant::now(), user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false, patience: None };
         o.i32("conversationId", 1);
         o.bool("done", false);
         o.raw(BIN, b"payload", &payload(first.as_bytes()));
@@ -403,6 +405,10 @@ impl Scram {
         o.raw(BIN, b"payload", &payload(format!("v={}", base64(&self.mech.hmac(&cred.server, all.as_bytes()))).as_bytes()));
         self.ok = true;
         Ok(self.short)
+    }
+    /// Is the next message the proof?
+    pub fn proves(&self) -> bool {
+        !self.ok
     }
     pub fn who(&self) -> (String, String) {
         (self.user.clone(), self.db.clone())

@@ -81,8 +81,13 @@ You sign in as a user of the database, and may do there what that user may do an
 
   `KALKIDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
 
-A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords, that
-address waits a minute. A user who was made in another database than `admin` gives its name under "Another authentication database".
+A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords for
+one user, that address waits a minute before it can try this user again, and after thirty for any users, before it can try at all. A user who was made in another database than `admin` gives its name under "Another authentication database".
+
+**Behind a web server or a tunnel,** all browsers seem to have its address. Name it with `--dashboardProxy 127.0.0.1`: then the server believes its headers
+`X-Forwarded-For` and `X-Forwarded-Proto`, and nobody else's. Wrong passwords are then counted for the right address, and behind `https` the cookie is marked for it.
+The web server has to send `X-Forwarded-For`, or pass on the name that the browser asked for: if it asks for `localhost` and says nothing of whom it asks for, strangers look like someone on this machine,
+who may make the first user.
 
 ### Two-step sign-in
 
@@ -90,7 +95,9 @@ Each user can turn it on for themselves, under their name at the bottom of the s
 password and a code from an authenticator app (Google Authenticator, 1Password and the like: TOTP, RFC 6238). Turning it on shows ten spare
 codes, each good for one sign-in without the phone. It is off for everyone until they turn it on.
 
-- **It protects the dashboard only.** Drivers and `mongosh` can't ask for a code, and sign in with the password alone, as before.
+- **It protects the dashboard only.** Drivers and `mongosh` can't ask for a code, and sign in with the password alone, as before. So do [SFTP](sftp.md) and
+  [`/metrics`](metrics.md), if a user signs in there and not a key.
+- Turning it on signs the user out of all other browsers, which have not shown a code.
 - **A lost phone and no spare code:** someone who may change that user's password turns it off, on the page Users or with
   `db.getSiblingDB("admin").runCommand({ twoStep: "bob", off: true })`. It can't be turned on from a program.
 - Ten wrong codes, and the user has to wait 15 minutes.
@@ -128,7 +135,8 @@ has its own.
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
-  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, and that restore a backup.
+  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, that make or restore a backup, and that
+  stop the server; and what programs change over S3 about a bucket itself, such as who may read it.
 - **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
   which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
 - Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.

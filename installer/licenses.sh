@@ -10,3 +10,13 @@ cargo tree --locked --target "$1" -e normal --prefix none -f '{p}' | sed -n 's/^
         done
     done
 done
+# Some crates only name their license. All of these can be had under Apache 2.0, whose text others bring
+text=$(grep -l "Version 2.0, January 2004" "$2"/*LICENSE-APACHE* | head -n 1)
+cargo tree --locked --target "$1" -e normal --prefix none -f '{p}|{l}|{r}' | sed -n 's/^\([^ ]*\) v\([^ |]*\)[^|]*|\(.*\)$/\1-\2|\3/p' | sort -u | grep -v '^kalkidb' | while IFS='|' read -r crate license home; do
+    set -- "$1" "$2" "$2/$crate"-*
+    [ ! -e "$3" ] || continue
+    case "$license" in
+        *Apache-2.0*) { echo "$crate, $home"; echo "License: $license"; echo; cat "$text"; } >"$2/$crate-LICENSE.txt" ;;
+        *) echo "licenses.sh: $crate ($license) brings no text of its license" >&2; exit 1 ;;
+    esac
+done
