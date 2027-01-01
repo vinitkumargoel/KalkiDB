@@ -375,7 +375,10 @@ impl Op<'_> {
     }
     /// Commits, with nobody reading or writing meanwhile. `v`: the version that the shards which gave something away had last.
     fn commit(mut self, writes: &[Edit], v: Option<u64>) -> Res<()> {
+        // a shard may have kept this waiting for longer than who asked has waited
+        work::look()?;
         self.still()?;
+        work::look()?;
         self.boss.commit(Some((&self.ns, &self.id)), writes)?;
         self.committed = true;
         self.end(v);
@@ -493,14 +496,22 @@ impl Op<'_> {
 }
 impl Drop for Op<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if self.committed {
+            return;
+        }
+        let undo = || {
             let q = doc(|o| {
                 o.str("_id", &self.ns);
                 o.str("id", &self.id);
             });
             let _ = self.boss.write(&unset("pending", &q));
             self.end(None);
+        };
+        if work::look().is_ok() {
+            return undo();
         }
+        // in a thread of its own, as nothing that a command asks is sent once it has been ended
+        std::thread::scope(|s| _ = std::thread::Builder::new().spawn_scoped(s, undo).map(|t| t.join()));
     }
 }
 /// Data that one shard fetches from another.

@@ -39,7 +39,16 @@ pub fn read(e: &El, dims: usize, out: &mut Vec<f64>) -> bool {
 pub fn score(a: &[f64], b: &[f64], similarity: Similarity) -> Option<f64> {
     match similarity {
         Similarity::Euclidean => Some(1.0 / (1.0 + a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>().sqrt())),
-        Similarity::Dot => Some((1.0 + a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>()) / 2.0),
+        Similarity::Dot => {
+            let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            if dot.is_finite() && dot.abs() < MOST {
+                return Some((1.0 + dot) / 2.0);
+            }
+            // too large for a number on the way, if not at the end
+            let ((a, m), (b, n)) = (scaled(a), scaled(b));
+            let dot = a.iter().zip(&b).map(|(x, y)| x * y).sum::<f64>() * m * n;
+            Some((1.0 + if dot.is_nan() { 0.0 } else { dot.clamp(-MOST, MOST) }) / 2.0)
+        }
         Similarity::Cosine => {
             let (mut dot, mut aa, mut bb) = (0.0, 0.0, 0.0);
             for (x, y) in a.iter().zip(b) {
@@ -47,9 +56,21 @@ pub fn score(a: &[f64], b: &[f64], similarity: Similarity) -> Option<f64> {
                 aa += x * x;
                 bb += y * y;
             }
+            if !(aa.is_normal() && bb.is_normal()) {
+                let ((a, m), (b, n)) = (scaled(a), scaled(b));
+                // now the largest number of each is 1
+                return if m == 0.0 || n == 0.0 { None } else { score(&a, &b, similarity) };
+            }
             (aa > 0.0 && bb > 0.0).then(|| (1.0 + dot / (aa.sqrt() * bb.sqrt())) / 2.0)
         }
     }
+}
+/// No score is larger, so that the difference of two is still a number.
+const MOST: f64 = f64::MAX / 4.0;
+/// A vector divided by its largest number, and that.
+fn scaled(v: &[f64]) -> (Vec<f64>, f64) {
+    let m = v.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+    (v.iter().map(|x| if m == 0.0 { 0.0 } else { x / m }).collect(), m)
 }
 /// The query vector, checked.
 pub fn query(e: &El, dims: usize, similarity: Similarity) -> Res<Vec<f64>> {
@@ -73,5 +94,10 @@ mod tests {
         assert_eq!(score(&[1.0, 0.0], &[-1.0, 0.0], Similarity::Cosine), Some(0.0));
         assert_eq!(score(&[0.0, 0.0], &[3.0, 4.0], Similarity::Euclidean), Some(1.0 / 6.0));
         assert_eq!(score(&[1.0, 0.0], &[1.0, 0.0], Similarity::Dot), Some(1.0));
+        assert_eq!(score(&[1e308, 1e308], &[1.0, 1.0], Similarity::Cosine).map(|s| (s * 1e9).round() / 1e9), Some(1.0));
+        assert_eq!(score(&[5e-324, 0.0], &[1.0, 0.0], Similarity::Cosine), Some(1.0));
+        assert!(score(&[1e308, 1e308], &[1e308, 1e308], Similarity::Dot).unwrap().is_finite());
+        assert!(score(&[1e308, 1e308], &[1e308, -1e308], Similarity::Dot).unwrap().is_finite());
+        assert_eq!(score(&[1e308], &[-1e308], Similarity::Euclidean), Some(0.0));
     }
 }

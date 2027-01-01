@@ -60,5 +60,5 @@ pub const COMMANDS: &[Command] = &[
     row("_commonRecord", serve::common, Need::Cluster("internal")).pooled(),
     row("_copyData", serve::copy, Need::Cluster("internal")).pooled().with(QUIET),
     row("appendOplogNote", commands::note, Need::Cluster("appendOplogNote")).pooled().with(WRITES).secondary(OnSecondary::Refuses),
-    row("_isSelf", commands::is_self, Need::None),
+    row("_isSelf", commands::is_self, Need::Cluster("internal")),
 ];

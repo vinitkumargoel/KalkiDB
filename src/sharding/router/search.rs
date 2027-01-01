@@ -4,9 +4,10 @@ use crate::base::work;
 use crate::commands::cmd::{self, Cx};
 use crate::language::sort_key::sort_key;
 use crate::language::expr;
+use crate::language::query::M;
 use crate::language::update::Update;
 use crate::sharding::mesh::{self, Mesh};
-use crate::sharding::route::{Key, Route};
+use crate::sharding::route::{Key, Route, Table};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::send::{Asked, answers, start};
@@ -65,6 +66,20 @@ pub(super) fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32, meanwhil
 }
 /// Asks the shards for the document that a statement for one of them is about.
 pub(super) fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> Asked {
+    seek_at(cx, m, r, ns, shards, q, how, None)
+}
+/// Is there really no such document? One that goes from one shard to another while they are asked may be missed on both, but not when all of them
+/// tell what there was at the same moment.
+pub(super) fn missed(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> bool {
+    let now = m.clock().now();
+    if shards.len() < 2 || now == 0 || get(cx.body, b"autocommit").is_some() {
+        return false;
+    }
+    // where a shard can't tell that any more, the first answer stands
+    found(shards, how, seek_at(cx, m, r, ns, shards, q, how, Some(now))).is_ok_and(|f| f.is_some())
+}
+#[allow(clippy::too_many_arguments)]
+fn seek_at(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8], at: Option<u64>) -> Asked {
     let (db, coll) = ns.split_once('.').unwrap();
     let b = doc(|o| {
         o.str("find", coll);
@@ -75,6 +90,12 @@ pub(super) fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q:
         }
         for e in iter(cx.body).filter(|e| matches!(e.key, b"let" | b"lsid" | b"comment") || get(cx.body, b"autocommit").is_some() && matches!(e.key, b"txnNumber" | b"autocommit" | b"startTransaction" | b"readConcern")) {
             o.el(&e);
+        }
+        if let Some(t) = at {
+            let c = o.begin_el(DOC, b"readConcern");
+            o.str("level", "snapshot");
+            o.raw(TS, b"atClusterTime", &t.to_le_bytes());
+            o.end(c);
         }
         r.stamp(o);
         m.put_common(o, db);
@@ -139,6 +160,9 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
+            if missed(cx, m, r, ns, shards, q, s) {
+                continue;
+            }
             if !up {
                 return Ok(());
             }
@@ -165,6 +189,17 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
         }
         // someone else changed it first
     }
+}
+/// Does what an upsert makes have the shard key that its filter names, one value for each field? Otherwise only the document itself says
+/// where it belongs, and whether it can be stored at all.
+pub(super) fn keeps_key(t: &Table, m: &M, u: Option<El>) -> bool {
+    let Some(u) = u.filter(|u| t.pinned(m) && u.t == DOC) else { return false };
+    if !crate::language::query::is_ops(&u) {
+        return t.key.ranges(m).as_deref().and_then(|r| r.first()).is_some_and(|r| t.key.of(u.v).is_ok_and(|k| k == r.0));
+    }
+    let meets = |a: &str, b: &str| a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('.')) || b.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
+    let is_key = |f: &str| t.key.fields.iter().any(|(p, _)| meets(f, &p.s));
+    !u.items().any(|op| op.items().any(|f| is_key(&String::from_utf8_lossy(f.key)) || op.key == b"$rename" && f.as_str().is_some_and(is_key)))
 }
 /// The document that an upsert makes, of the one that came along if there is one.
 pub(super) fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {

@@ -7,7 +7,7 @@ use crate::sharding::{across, mesh};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::rehome::re_home;
-use super::search::{and_this, did_before, found, keep_sort, made_of, seek};
+use super::search::{and_this, did_before, found, keep_sort, keeps_key, made_of, missed, seek};
 use super::send::{R, have_db, pass_on, repeat};
 use super::write::labelled;
 
@@ -33,7 +33,7 @@ impl<'a> R<'a, '_> {
         }
         let Some(t) = r.sharded() else { return self.one(r.seat(), self.body(&r, &[], |_| ()), false) };
         let to: Vec<String> = t.aim(&m).iter().map(|s| s.to_string()).collect();
-        if to.len() == 1 && (!up || t.pinned(&m)) {
+        if to.len() == 1 && (!up || keeps_key(t, &m, get(b, b"update"))) {
             return self.one(&to[0], self.body(&r, &[], |_| ()), false);
         }
         self.modify_found(ns, &r, t, &to)
@@ -50,6 +50,9 @@ impl<'a> R<'a, '_> {
         loop {
             work::look()?;
             let Some((at, d)) = found(to, b, early.take().unwrap_or_else(search))? else {
+                if missed(self.cx, self.m, r, ns, to, q, b) {
+                    continue;
+                }
                 return if opt_bool(b, "upsert", false) { self.modify_new(r, t) } else { self.modify_none(r, &to[0]) };
             };
             let body = self.body(r, if keep_sort() { &["query", "upsert"] } else { &["query", "upsert", "sort"] }, |o| o.doc("query", &and_this(q, &t.key, &d)));

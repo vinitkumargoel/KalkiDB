@@ -5,6 +5,7 @@ use crate::base::hash::uuid_text;
 use crate::storage::options::Options;
 use crate::storage::store::{Coll, Db};
 use crate::types::bson::*;
+use std::collections::HashSet;
 
 pub const KEPT: &str = "config.searchIndexes";
 
@@ -63,6 +64,19 @@ pub fn save(db: &Db, c: &Coll, all: &[Info]) -> Res<()> {
     keep(db, &id, Some(&d))
 }
 
+/// Takes away the definitions whose collection is no longer there. Called after collections have been dropped.
+pub fn tidy(db: &Db) -> Res<()> {
+    let Some(c) = db.coll(KEPT)? else { return Ok(()) };
+    let all: Vec<String> = {
+        let d = c.look()?;
+        d.ids.all().filter_map(|rid| d.doc(&db.log, rid)).filter_map(|d| opt_str(d, "_id").map(Into::into)).collect()
+    };
+    if all.is_empty() {
+        return Ok(());
+    }
+    let there: HashSet<String> = db.colls().iter().map(|c| uuid_text(&c.uuid)).collect();
+    all.iter().filter(|id| !there.contains(*id)).try_for_each(|id| keep(db, id, None))
+}
 fn one(db: &Db, id: &str) -> Res<Option<Vec<u8>>> {
     let Some(c) = db.coll(KEPT)? else { return Ok(None) };
     let d = c.look()?;

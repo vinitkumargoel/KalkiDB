@@ -48,7 +48,23 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
         if opt_int(&d, "n", 0) != 1 {
             return err(WRITE_CONFLICT, "the document was changed by somebody else while it moved to another shard");
         }
-        send(&t.at(&t.key.of(post)?).shard, "insert", "documents", post, &|_| ()).map_err(|e| if e.code == DUP { e.inside("Failed to update document's shard key value") } else { e })?;
+        let to = &t.at(&t.key.of(post)?).shard;
+        if let Err(e) = send(to, "insert", "documents", post, &|_| ()) {
+            if e.code != DUP {
+                return Err(e);
+            }
+            // it may have been there before, and what it left behind is in the way
+            let id = get(post, b"_id").unwrap_or(El::MISSING);
+            let clear = doc(|o| {
+                o.str("_clear", ns);
+                o.raw(ARRAY, b"ids", &V::array([V::new(id.t, id.v)]).b);
+                o.str("$db", "admin");
+            });
+            if m.set(to)?.ask(&clear, mesh::PATIENCE).is_ok_and(|d| opt_bool(&d, "yes", false)) {
+                return err(WRITE_CONFLICT, "what the document had left on its new shard was in the way. Please retry the transaction.");
+            }
+            return Err(e.inside("Failed to update document's shard key value"));
+        }
         across::note_homed();
         return Ok(vec![]);
     }

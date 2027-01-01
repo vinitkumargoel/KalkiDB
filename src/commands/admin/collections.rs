@@ -7,6 +7,7 @@ use crate::types::show::json;
 use crate::storage::index::Def;
 use crate::storage::options::{self, Options, invalid};
 use crate::commands::rights::On;
+use crate::storage::search_defs;
 use crate::storage::store::Coll;
 use crate::commands::users;
 use std::sync::Arc;
@@ -104,6 +105,7 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.int("nIndexesWas", if own { 0 } else { n as i64 });
         }
         o.str("ns", &ns);
+        search_defs::tidy(&cx.srv.db)?;
     }
     Ok(())
 }
@@ -117,6 +119,7 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     cx.srv.db.drop_db(cx.db)?;
     cx.srv.profiles.forget(cx.db);
+    search_defs::tidy(&cx.srv.db)?;
     Ok(())
 }
 pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -137,7 +140,9 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     cx.meant("collectionUUID", from)?;
     cx.meant("dropTarget", to)?;
-    cx.srv.db.rename(from, to, opt_bool(cx.body, "dropTarget", false))
+    let over = opt_bool(cx.body, "dropTarget", false);
+    cx.srv.db.rename(from, to, over)?;
+    if over { search_defs::tidy(&cx.srv.db) } else { Ok(()) }
 }
 /// Refuses names that a collection cannot be renamed from or to.
 fn renamable(from: &str, to: &str) -> Res<()> {

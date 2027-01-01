@@ -4,7 +4,7 @@ use crate::base::work;
 use crate::scripts::compile::{self, compile};
 use crate::scripts::library::Class;
 use crate::scripts::parse::tree::{Expr, StmtKind};
-use crate::scripts::parse::{Bad, Parser};
+use crate::scripts::parse::{Bad, MOST_TOKENS, Parser, TOKEN, TOO_LONG};
 use crate::scripts::vm::value::DATA;
 use crate::scripts::vm::value::Val::{self, *};
 use crate::scripts::vm::{Js, R, Stop};
@@ -46,11 +46,24 @@ pub fn stored(doc: &[u8], scope: &mut Vec<u8>) -> Res<()> {
 /// Throws what is wrong with a program, if it was read to there and not given up.
 fn mistake<T>(js: &mut Js, b: Bad) -> R<T> {
     work::check()?;
+    if b.msg == TOO_LONG {
+        return Err(js.vm.full());
+    }
     js.throw(Class::SyntaxError, b.msg)
+}
+/// Sees to it that there is memory to read so much text with. What the program then keeps is counted when it is loaded.
+fn room(js: &mut Js, len: usize) -> R<()> {
+    let most = len.min(MOST_TOKENS) * TOKEN;
+    if most > 1 << 20 {
+        js.vm.fits(len)?;
+        js.vm.mem.set(js.vm.bytes + most)?;
+    }
+    Ok(())
 }
 /// The value of an expression in text.
 pub fn value_of(js: &mut Js, src: &str) -> R<Val> {
     js.work(src.len())?;
+    room(js, src.len())?;
     match compile(src, false) {
         Ok((m, plain)) => {
             let m = js.load_module(&Arc::new(m))?;
@@ -71,6 +84,7 @@ pub fn code_value(js: &mut Js, src: &str) -> R<Val> {
 /// expression.
 pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     let text = src.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    room(js, text.len())?;
     let parsed = Parser::new(text).and_then(|mut p| p.program().map(|f| (f, p.solid)));
     let (body, solid) = match parsed {
         Ok((f, solid)) => (f.body, solid),
@@ -79,7 +93,9 @@ pub fn eval(js: &mut Js, this: Val, src: &str) -> R<Val> {
     let Some(last) = body.last() else { return Ok(Undef) };
     let at = last.pos as usize;
     let text = if matches!(last.s, StmtKind::Expr(_)) { format!("(function() {{ {}\nreturn (\n{}\n) }})", &text[..at], &text[at..solid]) } else { format!("(function() {{ {text}\n }})") };
+    drop(body); // it may be large, and what runs now can come here again
     let f = value_of(js, &text)?;
+    drop(text);
     js.call(f, this, &[])
 }
 

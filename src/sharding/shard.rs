@@ -20,13 +20,14 @@ mod clean;
 mod hold;
 mod moved;
 mod place;
-pub use clean::{delete_range, orphans, own_set, put_range};
+pub use clean::{clear, delete_range, orphans, own_set, put_range};
 #[cfg(not(feature = "embed"))]
 pub use clean::run;
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
 pub use place::{all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};
 
+use clean::clear_for;
 use hold::{be_shard, block, sharding_state, unblock};
 use moved::carried_out;
 
@@ -51,6 +52,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_unblock", unblock, &["id", "v"]),
     for_members("_take", crate::sharding::moving::take, &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"]).pooled(),
     for_members("_taken", crate::sharding::moving::taken, &["upto", "most", "stop", "into"]).pooled(),
+    for_members("_clear", clear_for, &["ids"]).pooled(),
     for_members("_carriedOut", carried_out, &["session", "number"]),
     row("_pace", crate::commands::follow::pace, Need::Cluster("internal")).with(WRITES).only_at(SHARD | CONFIG),
     for_members("_records", crate::sharding::moving::records, &["after", "ranges", "key"]),
@@ -224,7 +226,7 @@ impl Shard {
         let mut used = false;
         for (same, slot) in slots {
             let mine = |r: &Arc<Route>| match &r.table {
-                Some(t) => t.uuid == uuid && t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.bound(&c.max) > *lo),
+                Some(t) => t.uuid == uuid && t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.below(&c.max) > *lo),
                 None => same && r.home.as_ref().is_some_and(|h| h.primary == me),
             };
             let mut s = slot.st.lock().unwrap();

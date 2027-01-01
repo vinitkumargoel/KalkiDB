@@ -194,12 +194,34 @@ pub fn explained(cx: &Cx, mut e: Err) -> Err {
     e
 }
 
+/// A database that each shard has for itself.
+fn own_db(db: &str) -> bool {
+    matches!(db, "admin" | "config" | "local")
+}
+/// Does a command that is sent to one of those name a collection of another database?
+fn reaches_out(body: &[u8]) -> bool {
+    let other = |ns: &str| ns.split_once('.').is_some_and(|(db, _)| !own_db(db));
+    fn names_db(d: &[u8]) -> bool {
+        iter(d).any(|e| e.key == b"db" && e.as_str().is_some_and(|db| !own_db(db)) || matches!(e.t, DOC | ARRAY) && names_db(e.v))
+    }
+    let Some(first) = iter(body).next() else { return false };
+    let inner = if first.t == DOC { first.v } else { EMPTY };
+    match first.key {
+        b"explain" => opt_str(inner, "$db").is_some_and(|db| !own_db(db)) || reaches_out(inner),
+        b"bulkWrite" => get(body, b"nsInfo").iter().flat_map(|a| a.items()).any(|n| opt_str(n.v, "ns").is_some_and(other)),
+        b"renameCollection" => [first.as_str(), opt_str(body, "to")].into_iter().flatten().any(other),
+        b"aggregate" | b"mapReduce" | b"mapreduce" => iter(body).any(|e| matches!(e.key, b"pipeline" | b"out") && matches!(e.t, DOC | ARRAY) && names_db(e.v)),
+        b"applyOps" => get(body, b"applyOps").iter().flat_map(|a| a.items()).any(|n| opt_str(n.v, "ns").is_some_and(other)),
+        b"dataSize" | b"datasize" => first.as_str().is_some_and(other),
+        _ => false,
+    }
+}
 /// Refuses what a user asks of a shard directly. The data here is only a part of the cluster's: what is written past the routers may belong
 /// elsewhere and go when the shard is tidied up, and what is read may be out of date. Whoever keeps the cluster going may do it with the
 /// right that MongoDB has for that.
 fn past_the_router(cx: &Cx) -> Res<()> {
     const HARMLESS: [&str; 20] = ["getMore", "killCursors", "commitTransaction", "abortTransaction", "refreshSessions", "startSession", "endSessions", "killSessions", "logout", "whatsmyuri", "currentOp", "killOp", "buildInfo", "features", "listDatabases", "usersInfo", "rolesInfo", "validateDBMetadata", "profile", "manageApiKeys"];
-    if !cx.srv.auth || cx.own_server() || cx.sess.acts || matches!(cx.db, "admin" | "config" | "local") || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
+    if !cx.srv.auth || cx.own_server() || cx.sess.acts || own_db(cx.db) && !reaches_out(cx.body) || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
         return Ok(());
     }
     if cx.srv.cluster().config().is_err() || cx.may(&On::Cluster, "issueDirectShardOperations") {
@@ -224,7 +246,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     };
     if let Some(r) = get(b, b"_range").filter(|e| e.t == DOC) {
         let k = Key::parse(opt_doc(r.v, "key"));
-        let all = get(r.v, b"ranges").iter().flat_map(|a| a.items()).map(|x| (k.bound(opt_doc(x.v, "min")), k.bound(opt_doc(x.v, "max")))).collect();
+        let all = get(r.v, b"ranges").iter().flat_map(|a| a.items()).map(|x| (k.bound(opt_doc(x.v, "min")), k.below(opt_doc(x.v, "max")))).collect();
         let m = &cx.srv.cluster().shard;
         let own = if opt_bool(r.v, "own", false) && m.mixed(cx.srv, &ns)? {
             // what came here last may not have been noticed yet, so what is known will not do

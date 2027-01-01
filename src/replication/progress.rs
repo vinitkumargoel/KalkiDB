@@ -48,6 +48,12 @@ impl Repl {
         let end = srv.db.log.last().ts;
         Reached(st.others.iter().enumerate().map(at).map(|s| if s.term == term && (first..=end).contains(&s.ts) { s.ts } else { 0 }).collect())
     }
+    /// Has a majority of those who vote now got all that was once confirmed as being on a majority? When members went, those that are left need
+    /// not have it, and then another change could make them enough to choose a primary without it.
+    pub(super) fn has_all(&self, srv: &Server, st: &State) -> bool {
+        let Some(c) = &st.kept.config else { return true };
+        c.members.len() < 2 || self.reached(srv, st, c.journal).by_majority(c).is_some_and(|ts| ts > 0 && ts >= srv.db.committed())
+    }
     /// Moves the commit point on when a majority has got further.
     pub(super) fn advance(&self, srv: &Server, st: &State) {
         let Some(c) = st.kept.config.as_ref().filter(|_| st.role == Role::Primary && srv.db.log.can_write()) else { return };

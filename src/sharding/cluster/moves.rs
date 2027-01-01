@@ -669,7 +669,7 @@ pub(super) fn sampled(boss: &Boss, ns: &str, owners: &[String], key: &Key, n: us
     seen.sort_by_key(|b| key.bound(b));
     let mut at: Vec<Vec<u8>> = (1..n).filter_map(|i| seen.get(i * seen.len() / n).cloned()).collect();
     at.dedup();
-    at.retain(|b| key.bound(b) != key.bound(&key.end(false)));
+    at.retain(|b| ![false, true].iter().any(|max| key.bound(b) == key.bound(&key.end(*max))));
     let mut min = key.end(false);
     let mut out: Vec<_> = at.into_iter().map(|b| (std::mem::replace(&mut min, b.clone()), b)).collect();
     out.push((min, key.end(true)));

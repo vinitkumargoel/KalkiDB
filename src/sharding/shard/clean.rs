@@ -1,7 +1,7 @@
 //! Removes what moves have left behind.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::cmd::Server;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::{params, state};
 use crate::sharding::mesh::{self, Set, no_write_error};
 use crate::sharding::route::Key;
@@ -92,11 +92,11 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
         }
         return state::keep(&srv.db, RANGES, id, None);
     };
-    let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.bound(opt_doc(d, "max")));
-    let foreign: Vec<&crate::sharding::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo).collect();
+    let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.below(opt_doc(d, "max")));
+    let foreign: Vec<&crate::sharding::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.below(&c.max) > lo).collect();
     if !foreign.is_empty() {
         // queries that began before the move may still read these
-        if foreign.iter().any(|c| m.shard.in_use(ns, uuid, &me, &c.lo, &t.key.bound(&c.max))) {
+        if foreign.iter().any(|c| m.shard.in_use(ns, uuid, &me, &c.lo, &t.key.below(&c.max))) {
             return Ok(());
         }
         let from = *since.entry(id.into()).or_insert_with(Instant::now);
@@ -106,7 +106,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
         let own = own_set(srv)?;
         for c in foreign {
             let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
-            let max = if t.key.bound(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
+            let max = if t.key.below(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
             delete_range(&own, ns, &t.key, min, max)?;
         }
     }
@@ -114,6 +114,48 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     m.shard.slot(ns).cleaned.fetch_max(srv.db.log.clock(), AcqRel);
     m.shard.stale(ns);
     state::keep(&srv.db, RANGES, id, None)
+}
+/// Removes what moves have left here of documents with one of these _ids, which are somewhere else now and come back, perhaps with another
+/// shard key. Nothing goes that is this shard's, is on its way here, or may still be read. Says whether any went.
+pub fn clear(srv: &Server, ns: &str, ids: &[V]) -> Res<bool> {
+    let m = srv.cluster();
+    let Some(c) = srv.db.coll(ns)? else { return Ok(false) };
+    if ranges(srv, ns)?.next().is_none() {
+        return Ok(false);
+    }
+    let _one = m.shard.cleaning.lock().unwrap();
+    let (r, me) = (m.shard.ask(srv, ns, None, Ends::Nothing)?.0, m.shard.name(srv)?);
+    let Some(t) = r.sharded() else { return Ok(false) };
+    let uuid = &binary(4, &c.uuid)[..];
+    let coming: Vec<_> = m.shard.takes.lock().unwrap().values().filter(|t| t.fills(ns)).cloned().collect();
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let (own, mut any) = (own_set(srv)?, false);
+    for id in ids {
+        let q = doc(|o| o.raw(id.t, b"_id", &id.b));
+        let d = own.ask(
+            &doc(|o| {
+                o.str("find", coll);
+                o.doc("filter", &q);
+                o.i32("limit", 1);
+                o.str("$db", db);
+            }),
+            Duration::from_secs(60),
+        )?;
+        let Some(k) = mesh::batch(&d).next().filter(|d| !coming.iter().any(|t| t.brings(d))).and_then(|d| t.key.of(d).ok()) else { continue };
+        let at = t.at(&k);
+        if *at.shard == *me || m.shard.in_use(ns, uuid, &me, &at.lo, &t.key.below(&at.max)) {
+            continue;
+        }
+        delete_in(&own, ns, &t.key, &at.min, &at.max, &q)?;
+        any = true;
+    }
+    Ok(any)
+}
+/// The same, for a router that brings a document here.
+pub(super) fn clear_for(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let ids: Vec<V> = get(cx.body, b"ids").iter().flat_map(|a| a.items()).map(|e| V::own(e.t, e.v.to_vec())).collect();
+    o.bool("yes", clear(cx.srv, cx.arg.as_str().unwrap_or(""), &ids)?);
+    Ok(())
 }
 /// How many documents of the collection are here that belong to other shards, whether or not they are yet to come or to go.
 pub fn orphans(srv: &Server, ns: &str) -> Res<i64> {
@@ -125,10 +167,10 @@ pub fn orphans(srv: &Server, ns: &str) -> Res<i64> {
     let Some(t) = r.sharded() else { return Ok(0) };
     let mut all: Vec<(Vec<u8>, Vec<u8>)> = vec![];
     for d in &some {
-        let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.bound(opt_doc(d, "max")));
-        for c in t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.bound(&c.max) > lo) {
+        let (lo, hi) = (t.key.bound(opt_doc(d, "min")), t.key.below(opt_doc(d, "max")));
+        for c in t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.below(&c.max) > lo) {
             let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
-            let max = if t.key.bound(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
+            let max = if t.key.below(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
             all.push((min.to_vec(), max.to_vec()));
         }
     }
@@ -165,13 +207,17 @@ fn put_ranges(o: &mut Vec<u8>, key: &Key, all: &[(Vec<u8>, Vec<u8>)]) {
     o.end(r);
 }
 pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
+    delete_in(own, ns, key, min, max, EMPTY)
+}
+/// Deletes those that match, without a word to change streams.
+fn delete_in(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8], q: &[u8]) -> Res<()> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     own.ask(
         &doc(|o| {
             o.str("delete", coll);
             let a = o.begin_el(ARRAY, b"deletes");
             let d = o.begin_el(DOC, b"0");
-            o.doc("q", EMPTY);
+            o.doc("q", q);
             o.i32("limit", 0);
             o.end(d);
             o.end(a);

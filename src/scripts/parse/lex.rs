@@ -1,6 +1,6 @@
 //! Reads the text of scripts as tokens.
 use crate::scripts::parse::tree::{Name, Text};
-use crate::scripts::parse::{Parser, R};
+use crate::scripts::parse::{MOST_TOKENS, Parser, R, TOO_LONG};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Token {
@@ -83,6 +83,12 @@ impl Parser<'_> {
         // a long script takes a while: who reads one looks at why it was refused before telling of a mistake in it
         if !self.hidden && !crate::base::work::more(8 + (self.i - self.end as usize) / 8) {
             return self.fail("interrupted");
+        }
+        if self.i >= self.far {
+            (self.far, self.count) = (self.i + 1, self.count + 1);
+            if self.count > MOST_TOKENS && !self.hidden {
+                return self.fail(TOO_LONG);
+            }
         }
         let t = self.token()?;
         Ok(std::mem::replace(&mut self.t, t))
