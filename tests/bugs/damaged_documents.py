@@ -1,4 +1,5 @@
 """A byte that goes bad in a data file is told of, and nothing more: no wrong value is shown or written anew, no query over columns counts it, an _id is not taken twice, the server goes on, and the log of changes is kept."""
+import glob
 from lab import *
 
 bad = []
@@ -15,11 +16,13 @@ def flip(s, name, where):
 
 
 def flip_all(s, what, where):
-    """The same in each data file that has this: one of them may be an old copy that nobody reads."""
+    """The same in each data file that has this: one of them may be an old copy that nobody reads. Compressed copies of whole files, which
+    the server makes beside them when it has time and reads from, go: they would have the right values."""
+    for f in glob.glob(f"{s.dir}/*.pak"):
+        os.remove(f)
     files = [f for f in sorted(os.listdir(s.dir)) if f.endswith(".seg") and what in open(f"{s.dir}/{f}", "rb").read()]
     if not files:
         setup(f"{what} is in no data file")
-    print(what, "is in", files)
     for f in files:
         flip(s, f, where)
 
