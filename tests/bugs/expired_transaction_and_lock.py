@@ -2,7 +2,7 @@
 from lab import *
 
 s, = replset(1)
-s.ok({"insert": "c", "documents": [{"_id": i} for i in range(3000)]}, "r")
+s.ok({"insert": "c", "documents": [{"_id": i} for i in range(30000)]}, "r")
 s.ok({"setParameter": 1, "transactionLifetimeLimitSeconds": 1})
 t = {"lsid": lsid(), "txnNumber": Int64(1), "autocommit": False}
 a = Wire(s.port, 40)
@@ -12,12 +12,13 @@ a.send({"aggregate": "c", "cursor": {}, **t, "pipeline": [{"$sort": {"_id": -1}}
 time.sleep(1.5)
 b = Wire(s.port, 15)
 b.ok({"fsync": 1, "lock": True})
-time.sleep(5)
+time.sleep(6)
 waits = []
 for cmd, db in [({"serverStatus": 1}, "admin")] + [({"insert": "other", "documents": [{"a": 1}], "lsid": lsid(), "txnNumber": Int64(1)}, "r") for _ in range(8)]:
     w = Wire(s.port)
     w.send({**cmd, "$db": db})
     waits.append(w)
+    time.sleep(.5 if "serverStatus" in cmd else 0)
 time.sleep(1)
 bad = []
 for cmd in ("fsyncUnlock", "ping"):

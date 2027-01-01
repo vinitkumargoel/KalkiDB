@@ -92,8 +92,8 @@ With Cloudflare Access, strangers don't even reach the server:
 It works in Cloudflare Workers, Node.js, Deno and Bun. It isn't on npm yet, so make a file of it in this repository, and install that in your own project:
 
 ```bash
-cd packages/http && npm install && npm pack        # makes kalkidb-http-0.1.0.tgz
-cd ~/my-project && npm install ~/KalkiDB/packages/http/kalkidb-http-0.1.0.tgz
+cd packages/http && npm install && npm pack        # makes kalkidb-http-<version>.tgz
+cd ~/my-project && npm install ~/KalkiDB/packages/http/kalkidb-http-*.tgz
 ```
 
 Copy the file into your project if others build it too. [The package's own page](../packages/http/README.md) tells its options and errors.

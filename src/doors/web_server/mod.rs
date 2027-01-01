@@ -182,9 +182,12 @@ impl Site {
         if self.quits() {
             return None;
         }
+        // (each costs a thread, so a service with few places has few for strangers too)
+        let rules = self.service.rules();
+        let (most, most_each) = if rules.programs.is_some() { (MOST_NEW, MOST_NEW_EACH) } else { (rules.most.min(MOST_NEW), (rules.most / 2).min(MOST_NEW_EACH)) };
         let mut all = lock(&self.strangers);
-        let each = all.len() >= MOST_NEW_EACH && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= MOST_NEW_EACH;
-        if each || all.len() >= MOST_NEW {
+        let each = all.len() >= most_each && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= most_each;
+        if each || all.len() >= most {
             let old = all.iter().find(|n| !each || n.1.from == from).filter(|n| n.1.since.elapsed() >= ENOUGH).map(|n| *n.0)?;
             // (its own thread sees that and goes)
             let _ = all.remove(&old)?.sock.shutdown(std::net::Shutdown::Both);

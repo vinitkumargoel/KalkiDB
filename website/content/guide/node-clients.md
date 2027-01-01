@@ -27,8 +27,8 @@ With MongoDB's driver on both, KalkiDB is only a little faster, because the driv
 They need Node.js 20.19 or later, and aren't on npm yet. Make files of them in a copy of the repository:
 
 ```bash
-cd packages/client && npm install && npm pack      # kalkidb-client-0.1.0.tgz
-cd ../mongoose && npm pack                         # kalkidb-mongoose-0.1.0.tgz
+cd packages/client && npm install && npm pack      # kalkidb-client-<version>.tgz
+cd ../mongoose && npm pack                         # kalkidb-mongoose-<version>.tgz
 ```
 
 Then, in your own project, install the files with `npm install <path to the file>`. For Mongoose, install both at once.

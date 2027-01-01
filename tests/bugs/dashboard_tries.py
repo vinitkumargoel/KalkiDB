@@ -45,7 +45,9 @@ if isinstance(r, dict) and r.get("secret"):
 else:
     setup(f"two-step: {r}")
 # behind a proxy
-q = Server("--auth", "--dashboard", f"127.0.0.1:{behind}", "--dashboardProxy", "127.0.0.1")
+q = Server("--auth", "--dashboard", f"127.0.0.1:{behind}", "--dashboardProxy", "127.0.0.1", start=False)
+if not q.start(20):
+    verdict(True, f"{bad}, and no proxy can be named", dead_ok=True)
 q.c.admin.command("createUser", "boss", pwd="pw", roles=["root"])
 H = lambda ip: {"X-Forwarded-For": ip, "X-Forwarded-Proto": "https", "Origin": f"https://localhost:{behind}"}
 until(lambda: W(behind).sign_in("boss", "pw") == "ok")

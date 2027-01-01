@@ -503,7 +503,7 @@ def waiting_connections_take_no_place_from_others(b):
             far = u.getsockname()[0]
         except OSError:
             far = None
-    for at, most in (("127.0.0.1", 32), (far, 24)):
+    for at, most in (("127.0.0.1", 32), (far, 16)):
         if not at:
             continue
         idle = [Link(port, at=at) for _ in range(4)]
@@ -514,6 +514,8 @@ def waiting_connections_take_no_place_from_others(b):
         time.sleep(.3)
         same((at, idle[0].ask()), (at, None))   # all places are taken: one that waited gets none, as a new one wouldn't
         same((at, Link(port, at=at).ended()), (at, True))
+        if at == far:
+            same(Link(port).ask(), (200, True))   # one address never takes all
         for c in busy:
             c.sock.sendall(c.head()[20:])
         same((at, [c.get()[0] for c in busy]), (at, [200] * most))

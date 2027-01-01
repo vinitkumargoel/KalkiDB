@@ -9,7 +9,7 @@ for path in ("a.b", "a.0", "a.b.c"):
         for values in (ROWS[:5] + ROWS[7:], ROWS):   # with arrays, the index is another kind
             c = s.c.db[f"c{n}{path.replace('.', '')}{len(values)}"]
             c.insert_many(values)
-            if isinstance(attempt(c.create_index, keys), str):
+            if " " in attempt(c.create_index, keys):   # (two arrays in one key are refused)
                 continue
             def both(what, f):
                 got = [sorted(map(repr, f({"hint": h}))) for h in (None, [("$natural", 1)], keys)]

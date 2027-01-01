@@ -3,15 +3,21 @@ HEAD is answered as GET is, and a broken request gets an answer."""
 import http.client
 from lab import *
 
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:   # this machine's address in a network counts as another machine
+    try:
+        u.connect(("192.0.2.1", 9))
+        far = u.getsockname()[0]
+    except OSError:
+        skip("this machine is in no network")
 at = {n: port() for n in ("dashboard", "metrics", "mcp")}
-s = Server("--auth", *[x for n, p in at.items() for x in ("--" + n, f"127.0.0.1:{p}")])
+s = Server("--auth", *[x for n, p in at.items() for x in ("--" + n, f"0.0.0.0:{p}")])
 s.c.admin.command("createUser", "boss", pwd="pw", roles=["root"])
 bad = []
 
-def get(p, path, source="127.0.0.1", method="GET", headers={}):
-    h = http.client.HTTPConnection("127.0.0.1", p, timeout=5, source_address=(source, 0))
+def get(p, path, method="GET"):
+    h = http.client.HTTPConnection(far, p, timeout=5)
     try:
-        h.request(method, path, headers={"Host": f"localhost:{p}", **headers})
+        h.request(method, path, headers={"Host": f"localhost:{p}"})
         r = h.getresponse()
         return r.status, r.read()
     except (OSError, http.client.HTTPException) as e:
@@ -19,21 +25,19 @@ def get(p, path, source="127.0.0.1", method="GET", headers={}):
     finally:
         h.close()
 
-if get(at["metrics"], "/health", "127.0.0.2")[0] != 200:
-    skip("this machine has no second address")
 for name, path in (("dashboard", "/"), ("metrics", "/health"), ("mcp", "/mcp")):
     p, held = at[name], []
     for _ in range(160):
         x = socket.socket()
         x.settimeout(5)
-        x.bind(("127.0.0.2", 0))
         try:
-            x.connect(("127.0.0.1", p))
+            x.connect((far, p))
             x.sendall(b"G")
             held.append(x)
         except OSError:
             pass
-    got = [get(p, path)[0] for _ in range(20)]
+    time.sleep(1.5)   # (who says nothing for a second makes room)
+    got = [get(p, path)[0] for _ in range(10)]
     print(name, got)
     if any(not isinstance(g, int) or g == 503 for g in got):
         bad.append(f"others were kept from {name}")
