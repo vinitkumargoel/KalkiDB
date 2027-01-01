@@ -1,6 +1,6 @@
 //! Wildcard indexes: one way for each path that a filter names.
 use crate::storage::index::bounds::{Iv, alone, bounds, needs_if};
-use crate::engine::plan::candidate::{Cand, candidate, merge};
+use crate::engine::plan::candidate::{Cand, candidate, lacks, merge};
 use crate::engine::plan::conditions::Pred;
 use crate::language::query::{Cmp, M, P, Path};
 use crate::storage::index::Index;
@@ -10,6 +10,9 @@ use crate::types::bson::*;
 /// One way for each path with a condition, as if there were an index on just that path.
 pub(super) fn wild_candidates<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Vec<Cand<'a>> {
     let mut out: Vec<Cand> = vec![];
+    if lacks(i, all) {
+        return out;
+    }
     let (before, after) = (&i.def.key[..w.at], &i.def.key[w.at + 1..]);
     let has_array = |path: &str| i.paths.iter().any(|a| path == &**a || path.strip_prefix(&**a).is_some_and(|r| r.starts_with('.')));
     let mut tried: Vec<&str> = vec![];
@@ -146,8 +149,8 @@ fn has_key(p: &P) -> bool {
 }
 /// For a hint: a path with numbers in it, which in arrays are places that the keys do not hold. All that is under the
 /// path without such numbers is then looked at.
-pub(super) fn numbered<'a>(i: &'a Index, w: &Wild, ps: &[Pred]) -> Option<Cand<'a>> {
-    if w.at > 0 {
+pub(super) fn numbered<'a>(i: &'a Index, w: &Wild, all: &[M], ps: &[Pred]) -> Option<Cand<'a>> {
+    if w.at > 0 || lacks(i, all) {
         return None;
     }
     let number = |s: &str| crate::language::query::seg_index(s.as_bytes()).is_some();

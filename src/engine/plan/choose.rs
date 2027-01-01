@@ -128,7 +128,7 @@ fn pick(d: &Data, w: &Want) -> Res<Choice> {
     }
     t.drop_broad(&mut c);
     if let (Some((i, x)), true) = (wild, c.is_empty()) {
-        c.extend(numbered(i, x, &ps));
+        c.extend(numbered(i, x, &told, &ps));
     }
     let either = wild.is_some() && c.is_empty() && all.iter().any(|m| matches!(m, M::Or(_)));
     t.drop_idle(&mut c, wild.is_some(), either)?;
