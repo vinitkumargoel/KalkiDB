@@ -437,6 +437,9 @@ impl Finding<'_> {
             Some(s) => s.id.clone(),
             None => own_id(self.srv)?,
         };
+        // (asked for first: what another member begins from now on has the number that this one would take)
+        let vault = &self.archive.vault;
+        let there = vault.place.groups("lines/")?;
         let lines = self.archive.lines()?;
         let mine: Vec<&Line> = lines.iter().filter(|l| l.set == own).collect();
         if let Some(l) = mine.last() {
@@ -449,9 +452,17 @@ impl Finding<'_> {
         }
         // (one that can't be read has its number all the same, and nothing may be written into it)
         let name = format!("{}-", crate::base::hash::hex(&own));
-        let last = self.archive.vault.place.groups("lines/")?.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
+        let last = there.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
         let id = format!("{name}{}", last + 1);
-        self.archive.vault.put_doc(&format!("lines/{id}/about"), &self.about(&own, set.map_or("", |s| &s.name)))?;
+        let (file, about) = (format!("lines/{id}/about"), self.about(&own, set.map_or("", |s| &s.name)));
+        let first = vault.place.put_new(&file, &vault.sealed(&file, &about)?)?;
+        if self.srv.repl.as_ref().is_some_and(|r| r.several()) {
+            // where the place can't tell whether it was there already, the last one has it
+            std::thread::sleep(crate::backups::writer::SURE);
+            if !first || vault.get_doc(&file)? != about {
+                return Err(Halt::Waits("another member has just begun to save this replica set".into()));
+            }
+        }
         let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
         say('I', "BACKUP", &format!("begins to save this database in {}", self.keeper.plan.to));
         Ok(self.at(id, done, next))

@@ -227,9 +227,11 @@ impl Dashboard {
 }
 
 /// The answer of a member that may not have heard yet who was dropped and what was closed. Whoever looks after the server still sees what is
-/// wrong with it (`state`), but no data: they may be among those who were dropped.
+/// wrong with it (`state`), but no data: they may be among those who were dropped. Before its set is started nobody knows more than this member,
+/// and they start it here.
 fn behind(srv: &Arc<Server>, sess: &mut Session, state: bool) -> Option<Answer> {
-    if !srv.auth || !crate::replication::files::too_old(srv) || state && run::with_rights(srv, sess, EMPTY, "admin", |cx| cx.need(On::Cluster, "replSetGetStatus")).is_ok() {
+    let begun = srv.repl.as_ref().is_some_and(|r| r.standing().is_some());
+    if !srv.auth || !crate::replication::files::too_old(srv) || (state || !begun) && run::with_rights(srv, sess, EMPTY, "admin", |cx| cx.need(On::Cluster, "replSetGetStatus")).is_ok() {
         return None;
     }
     Some(refuse("503 Service Unavailable", "This member of the replica set has not had the newest data for a while. Ask another one."))

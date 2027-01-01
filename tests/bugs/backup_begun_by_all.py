@@ -51,6 +51,8 @@ for n in range(4):
         bad.append(f"round {n}: a part of the backup is another's: {said[-300:]}")
         break
 
+if not bad and len(l := os.listdir(f"{to}/lines")) != 1:
+    bad.append(f"one replica set has begun several backups at once: {l}")
 if not bad:
     # all have the same secret now, and what says who writes goes bad
     until(lambda: any(state(x).get("state") == "saves" or "ok" in str(state(x).get("state")) for x in s), 5)

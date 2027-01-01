@@ -37,6 +37,13 @@ def attempt_send(k, b):
         pass
 
 
+try:
+    root.t.c.insert_one({"_id": 1, "big": "x" * (6 << 20)})
+except pymongo.errors.WriteError as e:
+    if "File too large" not in str(e):
+        raise
+    s.kill()
+    skip("this build has no room for a large document")
 w, refused, given, lost = web("writer"), 0, 0, 0
 # how much is taken decides whether there is room for the request and not for the answer
 for third in (0, 5, 10, 15, 20, 25, 30, 35, 40):

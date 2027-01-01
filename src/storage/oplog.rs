@@ -465,7 +465,7 @@ pub fn only_drops(note: &[u8]) -> bool {
 /// Finds the record with this optime.
 pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
     let _still = log.reading.read().unwrap();
-    let mut at = log.seek(ts - 1);
+    let mut at = log.seek(ts.saturating_sub(1));
     let mut hit = None;
     log.walk(&mut at, &mut |off, r| match r.stamp() {
         Some(s) if s.ts == ts => {

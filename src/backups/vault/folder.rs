@@ -10,6 +10,26 @@ pub(super) struct Folder {
     pub(super) root: PathBuf,
 }
 impl Folder {
+    /// Is the folder there? What begins an archive lies at its top, and doesn't ask.
+    fn there_for(&self, name: &str) -> io::Result<()> {
+        if name.contains('/') { self.there() } else { Ok(()) }
+    }
+    /// Where an object goes, and where it is until all of it is written. The folders for it are made.
+    fn places(&self, name: &str) -> io::Result<(PathBuf, PathBuf)> {
+        let to = self.root.join(name);
+        self.there_for(name)?;
+        let (dir, last) = (to.parent().unwrap(), to.file_name().unwrap().to_string_lossy());
+        if !dir.is_dir() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            let mut d = dir;
+            while d != self.root {
+                d = d.parent().unwrap();
+                sys::sync_dir(d)?;
+            }
+        }
+        let part = dir.join(format!(".{last}.{}.part", crate::base::hash::hex(&crate::types::bson::random_bytes::<6>())));
+        Ok((to, part))
+    }
     /// A disk that goes away leaves an empty directory behind, which must not be written to: only what holds an archive is one.
     fn there(&self) -> io::Result<()> {
         match self.root.join("archive").metadata() {
@@ -60,27 +80,15 @@ impl Folder {
 }
 impl Place for Folder {
     fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()> {
-        let to = self.root.join(name);
-        // (what begins an archive lies at its top)
-        let there = || if name.contains('/') { self.there() } else { Ok(()) };
-        there()?;
-        let (dir, last) = (to.parent().unwrap(), to.file_name().unwrap().to_string_lossy());
-        if !dir.is_dir() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-            let mut d = dir;
-            while d != self.root {
-                d = d.parent().unwrap();
-                sys::sync_dir(d)?;
-            }
-        }
-        let part = dir.join(format!(".{last}.{}.part", crate::base::hash::hex(&crate::types::bson::random_bytes::<6>())));
+        let there = || self.there_for(name);
+        let (to, part) = self.places(name)?;
         let r = (|| {
             let mut f = File::options().write(true).create_new(true).mode(0o600).open(&part)?;
             io::copy(from, &mut f)?;
             f.sync_all()?;
             there()?;
             sys::replace(&part, &to)?;
-            sys::sync_dir(dir)
+            sys::sync_dir(to.parent().unwrap())
         })();
         if r.is_err() {
             let _ = std::fs::remove_file(&part);
@@ -88,7 +96,7 @@ impl Place for Folder {
         r
     }
     fn put_new(&self, name: &str, b: &[u8]) -> io::Result<bool> {
-        let (to, part) = (self.root.join(name), self.root.join(format!(".{name}.{}.part", crate::base::hash::hex(&crate::types::bson::random_bytes::<6>()))));
+        let (to, part) = self.places(name)?;
         let write = |at: &Path| {
             let mut f = File::options().write(true).create_new(true).mode(0o600).open(at)?;
             io::Write::write_all(&mut f, b)?;
@@ -102,7 +110,7 @@ impl Place for Folder {
         _ = std::fs::remove_file(&part);
         match r {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-            r => r.and_then(|_| sys::sync_dir(&self.root)).map(|_| true),
+            r => r.and_then(|_| sys::sync_dir(to.parent().unwrap())).map(|_| true),
         }
     }
     fn get(&self, name: &str) -> io::Result<Box<dyn Read>> {

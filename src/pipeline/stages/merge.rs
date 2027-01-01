@@ -4,7 +4,7 @@ use crate::types::{bson::*, collation::{self, Rule}};
 use crate::storage::{admit::{How, fit, ready}, index::Index, log::Log, oplog, options::Options, store::{Coll, Data, valid_db}};
 use crate::base::{err::*, work::{self, Mem}};
 use crate::language::{args::{choice, fields, path, variables}, expr::{self, Ex}, query::{M, Path}, rewrite::Rewrite, update::{Changed, Update}};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 
 const NAME: &str = "$merge";
@@ -211,9 +211,10 @@ impl Merge {
         }
     }
 }
-/// Does a pipeline refer to this variable?
-fn uses(e: &El, var: &str) -> bool {
-    e.as_str().and_then(|s| s.strip_prefix(var)).is_some_and(|s| s.is_empty() || s.starts_with('.')) || e.items().any(|x| uses(&x, var))
+/// The first of these variables that a pipeline refers to, by its number.
+fn uses(e: &El, of: &HashMap<&str, usize>) -> Option<usize> {
+    let own = e.as_str().and_then(|s| s.strip_prefix("$$")).and_then(|s| of.get(s.split('.').next().unwrap_or(s)).copied());
+    own.into_iter().chain(e.items().filter_map(|x| uses(&x, of))).min()
 }
 impl Rules {
     /// Looks at the target through the router: what names its documents, and whether an index keeps the fields unique.
@@ -437,12 +438,25 @@ impl Rules {
     /// Has the pipeline all variables that it uses?
     fn known(&self, vars: Option<&[u8]>) -> Res<()> {
         let Matched::Pipe(p) = &self.matched else { return Ok(()) };
-        work::spend(self.lets.len() * self.lets.len() / 8)?;
-        let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
-        match self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
-            Some((n, _)) => err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}")),
+        work::spend(self.lets.len())?;
+        let mut none = HashMap::new();
+        for (i, (n, _)) in self.given(vars).enumerate().filter(|(_, (_, v))| v.is_none()) {
+            none.entry(n).or_insert(i);
+        }
+        if none.is_empty() {
+            return Ok(());
+        }
+        work::spend(p.len() / 8)?;
+        match uses(&El { t: ARRAY, key: b"", v: p }, &none) {
+            Some(i) => err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {}", self.lets[i].0)),
             None => Ok(()),
         }
+    }
+    /// The variables with what they are for one document. Those that are nothing were left out as it was written, and the
+    /// others are in their order: so one way through both is enough, however many there are.
+    fn given<'a>(&'a self, vars: Option<&'a [u8]>) -> impl Iterator<Item = (&'a str, Option<El<'a>>)> {
+        let mut there = vars.into_iter().flat_map(iter).peekable();
+        self.lets.iter().map(move |(n, _)| (&n[..], there.next_if(|e| e.key == n.as_bytes())))
     }
     /// The same for all documents that are waiting, each with its variables behind it.
     fn all_known(&self, batch: &[u8]) -> Res<()> {
@@ -487,7 +501,7 @@ impl Rules {
             (Matched::Pipe(_), p) => {
                 let mut p = p.unwrap_or_default().to_vec();
                 let mut all = vec![("new".to_string(), V::new(DOC, doc))];
-                all.extend(self.lets.iter().map(|(n, _)| (n.clone(), vars.and_then(|d| get(d, n.as_bytes())).map_or(V::new(MISSING, b""), |e| V::new(e.t, e.v)))));
+                all.extend(self.given(vars).map(|(n, v)| (n.to_string(), v.map_or(V::new(MISSING, b""), |e| V::new(e.t, e.v)))));
                 p.iter_mut().for_each(|r| r.bind(&all));
                 Update::Pipe(p)
             }

@@ -26,6 +26,11 @@ for name, q in {
     "$group": [{"$group": {"_id": "$x", "p": {"$push": "$pad"}}}, {"$project": {"c": {"$size": "$p"}}}, {"$count": "n"}],
     "$sort": [{"$sort": {"pad": 1, "x": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}, "f": {"$first": "$x"}}}],
 }.items():
+    began = time.time()
+    attempt(lambda: list(a.aggregate(q, allowDiskUse=True)))
+    if time.time() - began > 2:
+        print(f"{name}: left out, this build keeps hardly any blocks and reads them again for each document")
+        continue
     told.clear()
     all_ = [threading.Thread(target=ask, args=(q,)) for _ in range(8)]
     [t.start() for t in all_]

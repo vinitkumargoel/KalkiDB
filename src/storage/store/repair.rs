@@ -404,12 +404,7 @@ fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Re
 /// Saves the content of stored files, and says which files it is missing of. Their cards are documents, in collections of this name.
 fn files(from: &Path, to: &Path, old: &Old, colls: &Colls, notes: &mut Vec<String>, lost: &mut Vec<String>) -> Res<()> {
     let saved = crate::storage::blobs::repair(from, to)?;
-    if !saved.away.is_empty() {
-        lost.push(format!(
-            "stored files: these drives could not be read: {}. What is lost below may be whole there. See to it that they can be reached, for drives of other machines with the --keyFile and the --tls options of the server, and repair once more into another directory before you delete anything",
-            saved.away.join("; ")
-        ));
-    }
+    let before = lost.len();
     let (what, then) = if saved.away.is_empty() { ("is damaged and was not saved", ["Delete this version", "Store it again, or delete it"]) } else { ("could not be read and was not saved", ["It may be on a drive that is missing"; 2]) };
     for (c, _) in colls.values() {
         let (part, earlier) = (c.ns == "kalkidb_files.parts", c.ns == "kalkidb_files.versions");
@@ -430,6 +425,17 @@ fn files(from: &Path, to: &Path, old: &Old, colls: &Colls, notes: &mut Vec<Strin
                 (false, Some(b), Some(k)) => format!("the file {k} in the bucket {b}: its content {what}. {}", then[1]),
                 _ => format!("{}, _id {}: its content {what}", c.ns, text(&id_of(card).unwrap_or_default())),
             });
+        }
+    }
+    // (with enough of the others, nothing is missing without them)
+    if !saved.away.is_empty() {
+        let all = saved.away.join("; ");
+        if lost.len() > before {
+            lost.insert(before, format!(
+                "stored files: these drives could not be read: {all}. What is lost below may be whole there. See to it that they can be reached, for drives of other machines with the --keyFile and the --tls options of the server, and repair once more into another directory before you delete anything"
+            ));
+        } else {
+            notes.push(format!("these drives with stored files could not be read, and nothing is missing without them: {all}"));
         }
     }
     notes.extend(saved.bad.into_iter().map(|b| format!("{b} are damaged, or were being written when the server stopped. If a file needed them, it is listed as lost")));
