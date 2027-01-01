@@ -65,7 +65,7 @@ pub const COMMANDS: &[Command] = &[
         .options(&["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"])
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksConfig),
-    change("twoStep", two_step::run, Need::Signed, &["off", "set", "used"]).with(SECRET),
+    change("twoStep", two_step::run, Need::Signed, &["off", "set", "used", "back"]).with(SECRET),
     row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
     row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES).secondary(OnSecondary::Refuses),
 ];

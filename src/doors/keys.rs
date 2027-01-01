@@ -243,8 +243,10 @@ impl Key {
         let body = doc(|o| {
             o.str("dropUser", &self.name());
             o.str("$db", "$external");
+            // (who has confirmed what comes next has this too, and without waiting here the role goes in any case)
+            o.doc("writeConcern", &doc(|o| o.i32("w", 1)));
         });
-        ask_surely(srv, sess, &body)?;
+        ask(srv, sess, &body)?;
         self.drop_role(srv, sess)
     }
 }

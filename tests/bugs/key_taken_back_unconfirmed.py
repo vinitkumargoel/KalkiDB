@@ -14,7 +14,7 @@ bad, said = [], {}
 
 
 def stop(command, k):
-    said[command] = attempt(sign(s[0]).admin.command, command, "update", id=k["id"], stopped=True)
+    said[command] = attempt(sign(s[0]).admin.command, command, "update" if "S3" in command else "stop", id=k["id"], **({"stopped": True} if "S3" in command else {}))
 
 
 ts = [threading.Thread(target=stop, args=x, daemon=True) for x in made.items()]

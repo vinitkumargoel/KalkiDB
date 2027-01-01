@@ -1,5 +1,6 @@
 //! Commands that look after collections: checking, measuring, converting and rebuilding them.
 use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, READS, WRITES};
+use crate::pipeline::stages::out::Live;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
@@ -169,7 +170,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if crate::commands::admin::colls(db, cx.db)?.is_empty() {
         return err(NS_NOT_FOUND, format!("database {} not found", cx.db));
     }
-    // as if copied to a collection with this name first
+    // (MongoDB copies to a collection with this name first, which has to be a valid one)
     let between = format!("{}.tmp00000.convertToCapped.{name}", cx.db);
     if between.len() > 255 {
         return err(INVALID_NAMESPACE, format!("Fully qualified namespace is too long. Namespace: {between} Max: 255"));
@@ -190,7 +191,7 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         check_live(&c)?;
         let keep = newest(&db.log, &d, size, max, &mut || cx.run.tick(0))?;
         if !keep.is_sorted_by_key(|r| d.ids.from_start(*r)) {
-            return in_order(cx, &c, d, &keep, &between, (size, max));
+            return in_order(cx, &c, d, &keep, (size, max));
         }
     }
     crate::storage::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
@@ -240,13 +241,17 @@ fn newest(log: &Log, d: &Data, size: i64, max: i64, tick: &mut dyn FnMut() -> Re
     Ok(all[all.len() - n..].iter().map(|x| d.ids.at(x.1 as i64)).collect())
 }
 /// Makes a collection capped whose places are in another order than its documents came in: these go to a new one that takes its place.
-fn in_order(cx: &mut Cx, c: &Arc<Coll>, d: Changing, keep: &[u32], between: &str, capped: (i64, i64)) -> Res<()> {
+fn in_order(cx: &mut Cx, c: &Arc<Coll>, d: Changing, keep: &[u32], capped: (i64, i64)) -> Res<()> {
     let db = &cx.srv.db;
     let mut options = Options::clone(&c.options());
     options.capped = Some(capped);
-    let new = db.create(between, options)?;
+    let between = Live::new(c.db_name());
+    let new = db.create_new(&between.0, options)?;
     let r = (|| {
         let mut n = db.take(&new)?;
+        if n.ids.count > 0 || !n.idx.is_empty() {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{} was changed by somebody else", new.ns));
+        }
         for rid in keep {
             cx.run.tick(0)?;
             if let Some(doc) = d.doc(&db.log, *rid) {
@@ -257,7 +262,7 @@ fn in_order(cx: &mut Cx, c: &Arc<Coll>, d: Changing, keep: &[u32], between: &str
     })();
     drop(d);
     if r.is_err() {
-        _ = db.drop_coll(between);
+        _ = db.drop_coll(&between.0);
     }
     r
 }
@@ -295,7 +300,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     // only the newest documents have room in the new collection
     let max = from.capped.map_or(0, |l| l.1);
     let keep = newest(&db.log, &from.read(), size, max, &mut || cx.run.tick(0))?;
-    let c = db.create(&new, Options { capped: Some((size, max)), ..Options::default() })?;
+    let c = db.create_new(&new, Options { capped: Some((size, max)), ..Options::default() })?;
     let mut keep = &keep[..];
     while !keep.is_empty() {
         cx.run.tick(0)?;

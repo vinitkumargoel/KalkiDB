@@ -61,7 +61,10 @@ pub fn ask(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
 }
 /// The same for a change that must not be lost again: what too few members have confirmed has not gone well.
 pub fn ask_surely(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
-    let r = ask(srv, sess, body)?;
+    ask(srv, sess, body).and_then(sure)
+}
+/// What a command has said, if enough members have confirmed it.
+pub fn sure(r: Vec<u8>) -> Res<Vec<u8>> {
     match get(&r, b"writeConcernError") {
         Some(e) => err(opt_int(e.v, "code", 1) as i32, format!("This is done here, but not confirmed by enough members of the set, so it may be undone. Try again. ({})", opt_str(e.v, "errmsg").unwrap_or(""))),
         None => Ok(r),
