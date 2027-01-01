@@ -5,24 +5,25 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 
 | Screen | What it shows and does |
 | --- | --- |
-| Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to a day (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
-| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak and how it changed; the one you select is drawn large. Below it are charts of all that the server counts, and the disk. [How to use it](#metrics) |
-| Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, and whole databases deleted. The forms show the same as a command for the shell |
-| Collections | documents as a table or as JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; update or delete all that a filter finds, after it says how many; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines, with the documents after each stage; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes, also those for [search and vector search](search.md); the rules that documents have to follow (a validator or $jsonSchema), with what they apply to and a count of stored documents that break them; sizes. Each collection and tab has its own address. Deleting a collection or a database needs its name typed |
+| Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to 30 days (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
+| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak or how it changed; the one you select is drawn large beside them. Below are charts of all else that the server counts, and the disk. [How to use it](#metrics) |
+| Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. The arrow beside a database shows its collections in the list. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, files imported and exported, and whole databases deleted. The forms show the same as a command for the shell; the one for an index also says which queries it helps, and whether another index does so already |
+| Collections | documents as a table, a list (usual on a phone) or JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; see how a query ran and what it read; update or delete all that a filter finds, with a form or as text, after it says how many and shows some of them before and after; search by words or for similar documents where there is an index for it; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines built of stages that can be moved, switched off and looked behind, or written as text, which ask before they write into a collection; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes, also those for [search and vector search](search.md); the rules that documents have to follow (a validator or $jsonSchema), with what they apply to and a count of stored documents that break them; sizes. Each collection and tab has its own address. Deleting a collection or a database needs its name typed |
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Event targets | [queues, databases and web addresses](event-targets.md) that are told when files change: how each is doing, a test, and a pause |
 | Console | a shell like mongosh in the browser: [what it can do](#console) |
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
-| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search and [a file of a time frame](logs.md) |
+| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search, filters by kind and by part of the server, and [a file of a time frame](logs.md) |
 | Alerts | who is told by email, Slack or webhook when something is wrong, what is looked at, and [what has happened](alerts.md) |
 | Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
 | Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
 | Change log | [who changed what, and when](#change-log) |
-| Replication | the members of a replica set, how far behind they are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
-| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones |
-| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed; [the backup](backups.md), a button to back up now, [restoring from it](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
+| Replication | the members of a replica set, which of them is the primary, how far behind the others are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
+| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones; how much data and which part of each collection every shard has |
+| Backups | [the backup](backups.md) that is made all the time and the moments it can bring back, a button to back up now, copies in folders, [restoring](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
+| Server | processor, memory and disk; which ports are open to whom; what to look at for its safety; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
@@ -31,12 +32,14 @@ collection", leads to a tab ("orders indexes"), shows a collection's size and la
 [AI agents](mcp.md). A password that you type there stays in the browser. While the window is open, it says when a new connection or the first request arrives.
 
 The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
-the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
+the same choice, and signs you out; its **Your account** has your password, two-step sign-in and this choice on one page. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
 
 ## Console
 
 The page **Console** runs the same language as [`kalkidb shell`](shell.md): `show dbs`, `use shop`, `db.orders.find({ paid: false })`, loops, variables and functions.
 `Enter` runs a line, `Shift Enter` starts a new one, `Tab` completes names, and the arrows bring back earlier lines.
+Each answer says how long it took, and can be copied. The panel at the right has the collections of the database, the lines you ran, and examples with your own
+collection's name; selecting one puts it in the field. On a phone or a small tablet a button opens that panel, and keys for brackets and quotes stand under the field.
 
 - **Rights:** every command runs as the user who has signed in, so the console can do what that user can do with a driver, and nothing more.
 - **The machine is out of reach:** there is no `load()`, no environment, no `connect()` to another server and no signing in as another user.
@@ -48,7 +51,7 @@ The page **Console** runs the same language as [`kalkidb shell`](shell.md): `sho
 
 - **Choose a time:** live, the last 15 minutes, hour, 6 hours, day, 7 days or 30 days. Or drag over any chart, or on the strip with the last day (the last month, when a week or more is chosen): all charts then show that
   time. `Esc` or a double click goes back. On the strip, the arrow keys move the time and change its length.
-- **Compare** draws the same length of time before as a dotted line. The arrows in the numbers on top compare the averages of the two.
+- **Compare** draws the same length of time before as a dotted line. The arrows in the list of numbers compare the averages of the two.
 - **Point at a chart** to read it, and the same moment in all others. With the keyboard, the arrow keys do that. A name in a legend shows its line alone,
   and the button at the right of a chart enlarges it and lists all its values.
 - **Short spikes stay visible.** In a long time each point is the mean of several, and a pale band goes from the lowest to the highest of them.
@@ -91,7 +94,7 @@ who may make the first user. Make that one [before the tunnel](tunnels.md#make-t
 
 ### Two-step sign-in
 
-Each user can turn it on for themselves, under their name at the bottom of the sidebar, **Two-step sign-in**. Signing in then takes the
+Each user can turn it on for themselves, on **Your account**, which the menu at the right of the bar on top opens. Signing in then takes the
 password and a code from an authenticator app (Google Authenticator, 1Password and the like: TOTP, RFC 6238). Turning it on shows ten spare
 codes, each good for one sign-in without the phone. It is off for everyone until they turn it on.
 
@@ -134,6 +137,7 @@ has its own.
 ## Change log
 
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
+It is sorted by day, newest first, and has a search for a user, an action or a collection.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
   roles, collections, indexes, settings, query settings, certificates, drives, alerts, shards and the replica set, that make or end keys, that make or restore a
@@ -185,7 +189,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   only" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
-- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list, or press
+- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list (the large view has the files around it in a strip), or press
   `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
   The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
 - **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include

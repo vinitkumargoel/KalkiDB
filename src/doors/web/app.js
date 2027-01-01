@@ -24,15 +24,17 @@ async function api(path, doc = {}, asMaps) {
   throw new Refused(new TextDecoder().decode(body), r.status);
 }
 const answered = r => { if (r.ok) return r; throw new Refused(r.errmsg, r.code) };
+/** A member of a replica set answers what only reads also while it is a secondary: one looks at this server, not at its primary. */
+const READS = new Set(["find", "aggregate", "count", "distinct", "explain"]), fromHere = () => ME.set ? { $readPreference: { mode: "secondaryPreferred" } } : {};
 /** Runs a command that a person asked for. Documents in a cursor's batch come back as Maps. */
 const cmd = async (db, command) => {
-  const r = answered(await api("command", { ...command, $db: db }, ["firstBatch"]));
+  const r = answered(await api("command", { ...command, $db: db, ...READS.has(Object.keys(command)[0]) && fromHere() }, ["firstBatch"]));
   if (r.writeErrors?.length) throw new Refused(r.writeErrors[0].errmsg, r.writeErrors[0].code);
   if (r.writeConcernError) throw new Refused(r.writeConcernError.errmsg, r.writeConcernError.code);
   return r;
 };
 /** The same for what the page itself wants to know. The server doesn't count these, so that watching it leaves no trace in the numbers. */
-const look = async (db, command) => answered(await api("look", { ...command, $db: db }));
+const look = async (db, command) => answered(await api("look", { ...command, $db: db, ...fromHere() }));
 const list = async (db, command) => (await look(db, command)).cursor.firstBatch;
 const own = async (path, doc) => answered(await api(path, doc));
 const may = p => p.catch(e => { if (e.code === "gone" || e.code === 401) throw e; return null });

@@ -27,7 +27,6 @@ const role = () => ME.set ? D.hello?.isWritablePrimary ? ` · primary of ${esc(M
 // what the server says of --backupTo
 const loadSaved = async () => { D.saved = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb?.backup };
 const late = () => D.saved && (D.saved.state === "failing" || D.saved.state === "ok" && !D.saved.message && Number(D.saved.secondsBehind) > 300);
-const savedFact = () => { const b = D.saved; return !b ? state("info", "Off: start with --backupTo to save every change on another disk") : `${b.state === "failing" ? state("bad", esc(b.message)) : b.state === "waiting" ? state("info", esc(b.message)) : state("ok", `Everything up to ${since(b.savedUpTo)}`)}<br><span class="help">In ${esc(b.to)}${b.encrypted ? ", encrypted" : ""}. ${b.fullBackupSince ? "A full backup is being made." : b.lastFullBackup ? `Last full backup ${since(b.lastFullBackup)}.` : "No full backup yet."}</span>` };
 
 // ---- what it needs ----
 async function loadOverview() {
@@ -57,8 +56,8 @@ async function pollTop() {
 
 // ---- how to reach it ----
 /** What stands there is short, without what follows the port; what is copied is whole. */
-const ovAddress = (name, text) => `<div class="ov-address"><span>${name}</span><code class="cut" title="${esc(text)}">${esc(text.replace(/\/(\?.*)?$/, "")).replace("mongodb://", "<span>mongodb://</span>")}</code><button type="button" class="link" data-act="copy" data-arg="${esc(text)}" aria-label="Copy the address for ${name}">Copy</button></div>`;
-const ovAddresses = () => `<div class="ov-addresses">${ovAddress("MongoDB", uri(""))}${ME.s3Port ? ovAddress("S3", s3Url()) : `<div class="ov-address"><span>S3</span><span>Off</span>${btn("s3use", "Turn on", "link")}</div>`}</div>`;
+const ovAddress = (name, text) => `<div class="ov-address"><span>${name}</span><code class="cut" title="${esc(text)}">${esc(text.replace(/\/(\?.*)?$/, "")).replace("mongodb://", "<span>mongodb://</span>")}</code>${signBtn("copy", "copy", `Copy the address for ${name}`, text, "ghost small")}</div>`;
+const ovAddresses = () => `<div class="ov-addresses">${ovAddress("MongoDB", uri(""))}${ME.s3Port ? ovAddress("S3", s3Url()) : `<div class="ov-address"><span>S3</span><span>Off</span>${btn("s3use", "Turn on", "ghost small")}</div>`}</div>`;
 
 // ---- the numbers and their chart ----
 const ovRange = k => CHARTS[k].data ? "live" : S.range;
@@ -85,40 +84,73 @@ function ovNote() {
 const ovChart = () => { const c = CHARTS[OV.chart]; return `<div class="chart" data-chart="${OV.chart}"><div class="ov-legend"><div class="legend"></div><span class="help" id="ovnote">${ovNote()}</span><a class="more" href="#metrics">All metrics</a></div><div class="draw"><svg role="img" aria-label="${c.title}: ${c.names.join(", ").toLowerCase()}"></svg><div class="tip" hidden></div></div></div>` };
 
 // ---- is all well? ----
-/** Each as [kind, name, what is so, where it leads, how full]. Kinds "bad" and "warn" ask for something, "off" is a choice. An action begins with "!". */
+/** Each as { kind, name, what, to }: how it is, what is so, and where it leads; an action begins with "!". Kinds "bad" and "warn" ask for
+ *  something and have `why`, what comes of it, and `go`, what one does about it; "off" is a choice. `full`: how full it is, in percent. */
 function ovChecks() {
-  const all = [], slow = missing(), disk = D.disk, full = disk && 100 * Number(disk.fsUsedSize) / Number(disk.fsTotalSize), n = D.waits4me?.length, holds = ownDbs().length || O.d?.buckets.length;
-  if (n) all.push(["warn", "Agents", n === 1 ? "A change waits for your approval" : `${num(n)} changes wait for your approval`, "#agents"]);
-  all.push(slow.length ? ["warn", "Queries", `${many(slow.length, "slow query")} would be faster with an index`, "#slow-queries"] : ["ok", "Queries", D.slow.length ? "All slow queries have an index" : "No slow queries", "#slow-queries"]);
-  if (D.now && D.now.all[CONNS] > 0.8 * Number(D.now.most)) all.push(["warn", "Connections", `${num(D.now.all[CONNS])} of ${num(D.now.most)} allowed are open`, "#connections"]);
-  if (disk) all.push([full >= 95 ? "bad" : full >= 85 ? "warn" : "ok", "Disk", `${size(disk.fsTotalSize - disk.fsUsedSize)} free of ${size(disk.fsTotalSize)}`, "#server", full]);
-  if (O.d?.buckets.length) { const [ill, ...more] = storeIlls(); all.push(ill ? [ill[1], "File storage", `${ill[0]}: ${ill[2][0].toLowerCase() + ill[2].slice(1)}${more.length ? `, and ${num(more.length)} more` : ""}`, "!storage"] : ["ok", "File storage", "No damage found", "!storage"]) }
-  if (D.maySave) { const b = D.saved; all.push(!b ? ["off", "Backup", holds ? "Off, so nothing is backed up" : "Off", "#server"] : late() || b.state === "failing" ? ["bad", "Backup", b.savedUpTo ? `Behind, last saved ${since(b.savedUpTo)}` : "Holds nothing yet", "#server"] : b.state === "waiting" ? ["off", "Backup", "Waiting", "#server"] : ["ok", "Backup", `Everything up to ${since(b.savedUpTo)}`, "#server"]) }
-  if (ME.set) { const m = OV.set?.members, ill = m?.filter(x => x.health !== 1 && !x.self).length; all.push(!m ? ["warn", "Replication", "The set has not been started, or can't be seen", "#replication"] : !m.some(x => x.stateStr === "PRIMARY") ? ["bad", "Replication", "No primary: nothing can be written", "#replication"] : ill ? ["warn", "Replication", `${num(ill)} of ${many(m.length, "member")} can't be reached`, "#replication"] : ["ok", "Replication", m.length === 1 ? "The one member is healthy" : `All ${num(m.length)} members are healthy`, "#replication"]) }
-  else all.push(["off", "Replication", "Off, this is a single server", "#replication"]);
-  all.push(!ME.auth ? ["warn", "Security", "Sign-in is off: whoever can connect may change everything", "#users"] : [ME.tls ? "ok" : "off", "Security", ME.tls ? "Sign-in and encryption are on" : "Sign-in is on, encryption is off", "#server"]);
+  const all = [], add = (kind, name, what, to, more) => all.push({ kind, name, what, to, ...more });
+  const slow = missing(), disk = D.disk, full = disk && 100 * Number(disk.fsUsedSize) / Number(disk.fsTotalSize), n = D.waits4me?.length;
+  if (n) add("warn", "Agents", n === 1 ? "A change waits for your approval" : `${num(n)} changes wait for your approval`, "#agents", { why: `${n === 1 ? "An agent asked for it" : "Agents asked for them"}, and nothing is changed until you decide.`, go: "Review" });
+  if (slow.length) add("warn", "Slow queries", `${many(slow.length, "slow query")} would be faster with an index`, "#slow-queries", { why: "They read more documents than they return.", go: "See indexes" });
+  else add("ok", "Slow queries", D.slow.length ? "All have an index" : "None", "#slow-queries");
+  if (D.now && D.now.all[CONNS] > 0.8 * Number(D.now.most)) add("warn", "Connections", `${num(D.now.all[CONNS])} of ${num(D.now.most)} allowed connections are open`, "#connections", { why: "Programs are refused once all are taken.", go: "See programs" });
+  if (disk) {
+    const kind = full >= 95 ? "bad" : full >= 85 ? "warn" : "ok", left = size(disk.fsTotalSize - disk.fsUsedSize);
+    add(kind, "Disk", kind === "ok" ? `${left} free` : `The disk is ${num(full)}% full`, "#server", { full, why: `${left} of ${size(disk.fsTotalSize)} are free. Writes fail when nothing is left.`, go: "See disk" });
+  }
+  if (O.d?.buckets.length) {
+    const [ill, ...more] = storeIlls();
+    if (ill) add(ill[1], "File storage", `${ill[0]}: ${ill[2][0].toLowerCase() + ill[2].slice(1)}`, "!storage", { why: more.length ? `And ${many(more.length, "more thing")} to look at.` : "The details say what to do about it.", go: "See details" });
+    else add("ok", "File storage", "No damage found", "!storage");
+  }
+  if (D.maySave) {
+    const b = D.saved, backups = V.backups ? "#backups" : "#server";
+    if (!b || b.state === "waiting") add("off", "Backup", b ? "Waiting" : "Off", backups);
+    else if (late() || b.state === "failing") add("bad", "Backup", b.savedUpTo ? `The backup is behind, last saved ${since(b.savedUpTo)}` : "The backup holds nothing yet", backups, { why: "What changed since is lost if this disk fails.", go: "See backup" });
+    else add("ok", "Backup", `Saved ${since(b.savedUpTo)}`, backups);
+  }
+  if (ME.set) {
+    const m = OV.set?.members, ill = m?.filter(x => x.health !== 1 && !x.self).length, go = "See members";
+    if (!m) add("warn", "Replication", "The replica set can't be seen", "#replication", { why: "It has not been started, or your user may not see it.", go });
+    else if (!m.some(x => x.stateStr === "PRIMARY")) add("bad", "Replication", "The replica set has no primary", "#replication", { why: "Nothing can be written until the members elect one.", go });
+    else if (ill) add("warn", "Replication", `${num(ill)} of ${many(m.length, "member")} can't be reached`, "#replication", { why: "Too few members left, and nothing can be written.", go });
+    else add("ok", "Replication", m.length === 1 ? "1 healthy member" : `${num(m.length)} healthy members`, "#replication");
+  } else add("off", "Replication", "Off, single server", "#replication");
+  if (!ME.auth) add("warn", "Security", "Sign-in is off", "#users", { why: "Whoever can connect may read and change everything.", go: "See users" });
+  else add(ME.tls ? "ok" : "off", "Security", ME.tls ? "Sign-in and encryption on" : "Encryption off", "#server");
   const rank = k => ["bad", "warn", "ok", "off"].indexOf(k);
-  return all.sort((a, b) => rank(a[0]) - rank(b[0]));
+  return all.sort((a, b) => rank(a.kind) - rank(b.kind));
 }
-const ovIlls = () => ovChecks().filter(c => c[0] === "bad" || c[0] === "warn");
-const ovState = () => { const n = ovIlls(); return n.length ? state(n[0][0], n.length === 1 ? "1 needs attention" : `${num(n.length)} need attention`) : state("ok", "No problems") };
-const ovHealth = () => `<div class="head"><h2>Health</h2>${ovState()}</div><div class="ov-checks">${ovChecks().map(([kind, name, what, to, full]) => { const act = to[0] === "!", tag = act ? "button" : "a"; return `<${tag} class="ov-check" ${act ? `type="button" data-act="${to.slice(1)}"` : `href="${to}"`}><span class="ov-mark ${kind}">${icon(kind === "off" ? "info" : kind)}</span><span><b>${name}</b><span>${what}</span>${full == null ? "" : meter(full)}</span>${sign("next")}</${tag}>` }).join("")}</div>`;
+const ovIll = c => c.kind === "bad" || c.kind === "warn";
+const ovLink = (c, cls, html) => c.to[0] === "!" ? `<button type="button" class="${cls}" data-act="${c.to.slice(1)}">${html}</button>` : `<a class="${cls}" href="${c.to}">${html}</a>`;
+/** What needs someone, each with what to do about it. */
+const ovWarning = c => ovLink(c, "ov-check ov-warning", `<span class="ov-mark ${c.kind}">${icon(c.kind)}</span><span class="ov-what"><b>${c.what}</b><span><em>${c.name}</em>${c.why}</span></span><span class="ov-go">${c.go}${sign("next")}</span>`);
+/** What is well or only switched off. */
+const ovFine = c => ovLink(c, "ov-check ov-fine", `<span>${c.kind === "ok" ? `<span class="ok">${icon("ok")}</span>` : '<i class="ov-off"></i>'}${c.name}</span><b>${c.what}</b>${c.full == null ? "" : meter(c.full)}`);
+function ovHealth() {
+  const all = ovChecks(), ills = all.filter(ovIll), fine = all.filter(c => !ovIll(c));
+  return `<h2 class="${ills.length ? "" : "hidden"}">${ills.length ? `Needs attention <span class="ov-count ${ills[0].kind}">${ills.length}</span>` : "Health: no problems"}</h2>${ills.map(ovWarning).join("")}<div class="ov-fines">${fine.map(ovFine).join("")}</div>`;
+}
 
 // ---- what is stored ----
 const ovSize = (bytes, sum) => `<div class="ov-size" title="${num(100 * bytes / sum)}% of all"><span class="ov-track">${bytes ? bar(100 * bytes / sum) : ""}</span><span>${size(bytes)}</span></div>`;
 const ovRow = (act, name, kind, cells) => `<tr data-act="${act}" data-arg="${esc(name)}" tabindex="0"><td class="cut"><span class="named">${sign(kind)}<b class="cut">${esc(name)}</b></span></td>${cells.map(c => `<td class="n">${c}</td>`).join("")}</tr>`;
 function ovDatabases() {
   const all = ownDbs(), sum = all.reduce((n, d) => n + Number(d.sizeOnDisk), 0) || 1;
-  return `<section><div class="head"><div><h2>Databases</h2>${all.length ? `<p><a class="more" href="#databases">${many(all.length, "database")}, ${size(sum)}</a></p>` : ""}</div>${all.length ? btn("newcoll", sign("plus") + "New collection") : ""}</div>${D.sizes === null ? '<p class="help">Your user may not see the sizes of the databases. <a href="#collections">Collections</a></p>'
+  return `<section><div class="head"><div><h2>Databases</h2>${all.length ? `<p><a class="more" href="#databases">${many(all.length, "database")}, ${size(sum)}</a></p>` : ""}</div>${all.length ? btn("newcoll", sign("plus") + "New collection", "small") : ""}</div>${D.sizes === null ? '<p class="help">Your user may not see the sizes of the databases. <a href="#collections">Collections</a></p>'
     : all.length ? table(["Name", ">Collections", ">Documents", ">Size"], OV.dbs.map(d => ovRow("ovdb", d.name, "databases", [d.stats ? num(d.stats.collections) : "", d.stats ? num(d.stats.objects) : "", ovSize(Number(d.sizeOnDisk), sum)])), "", "wideonly ov-table")
-    : empty("databases", "No databases yet", "A database appears with its first collection of documents. Make one here, or let a program do it.", btn("newcoll", sign("plus") + "New collection", "main"))}</section>`;
+    : empty("databases", "No databases yet", "A database appears with its first collection.", btn("newcoll", sign("plus") + "New collection"))}</section>`;
 }
 function ovBuckets() {
   const all = [...O.d?.buckets || []].sort((a, b) => Number(b.bytes || 0) - Number(a.bytes || 0)), sum = all.reduce((n, b) => n + Number(b.bytes || 0), 0) || 1;
-  return `<section id="stored"><div class="head"><div><h2>Buckets</h2>${all.length ? `<p><a class="more" href="#buckets">${many(all.length, "bucket")}, ${storeCounts() ? size(storedBytes()) : "counting"}</a></p>` : ""}</div>${all.length && F.writes ? btn("newbucket", sign("plus") + "New bucket") : ""}</div>${!O.d ? '<p class="help">Your user may not see stored files.</p>'
+  return `<section id="stored"><div class="head"><div><h2>Buckets</h2>${all.length ? `<p><a class="more" href="#buckets">${many(all.length, "bucket")}, ${storeCounts() ? size(storedBytes()) : "counting"}</a></p>` : ""}</div>${all.length && F.makes ? btn("newbucket", sign("plus") + "New bucket", "small") : ""}</div>${!O.d ? '<p class="help">Your user may not see stored files.</p>'
     : all.length ? table(["Name", ">Files", ">Size"], all.slice(0, OV_MOST).map(b => ovRow("storebucket", b.name, "buckets", [b.files == null ? "Counting" : num(b.files), ovSize(Number(b.bytes || 0), sum)])), "", "wideonly ov-table")
-    : empty("buckets", "No buckets yet", `A bucket holds files, such as images, videos and backups. ${ME.s3Port ? "Programs store them with S3's protocol." : "You can store them here now, and programs can once S3 is on."}`, F.writes ? btn("newbucket", sign("plus") + "New bucket") : "")}</section>`;
+    : empty("buckets", "No buckets yet", "A bucket holds files, such as images, videos and backups.", F.makes ? btn("newbucket", sign("plus") + "New bucket") : "")}</section>`;
 }
+
+// ---- a server with nothing in it ----
+const ovFresh = () => D.sizes && !ownDbs().length && O.d && !O.d.buckets.length;
+const ovStep = (k, title, text, button) => `<div>${sign(k)}<h3>${title}</h3><p class="help">${text}</p>${button}</div>`;
+const ovStart = () => `<section class="ov-start"><div class="head"><div><h2>Your server is ready</h2><p>It is empty so far. Begin with any of these.</p></div></div><div class="ov-steps">${ovStep("connections", "Connect a program", "Drivers for MongoDB work as they are. Get the code for your language.", btn("connect", "Show the code", "main"))}${ovStep("databases", "Store documents", "A database appears with its first collection. Make one here, or let a program do it.", btn("newcoll", sign("plus") + "New collection"))}${ovStep("buckets", "Store files", `A bucket holds images, videos and backups. ${ME.s3Port ? "Programs store them with S3's protocol." : "Store them here now, and from programs once S3 is on."}`, F.makes ? btn("newbucket", sign("plus") + "New bucket") : "")}</div></section>`;
 
 // ---- what is busy ----
 const ovSecs = () => `By the time the server spent on them${OV.hot ? ` in the last ${span(OV.secs)}` : ""}`;
@@ -134,13 +166,13 @@ function ovPut(id, html) {
   put(id, html);
   if (had && !at.isConnected) $(had, e)?.focus({ preventScroll: true });
 }
-const ovFresh = () => D.sizes && !ownDbs().length && O.d && !O.d.buckets.length;
 V.overview = {
   load: loadOverview,
   html: () => {
-    const now = `<section class="ov-now${ovIlls().length ? " ill" : ""}">${ovStrip()}<div class="ov-chart" id="ovchart">${ovChart()}</div><div class="ov-health" id="health">${ovHealth()}</div></section>`, stored = `<div class="ov-half">${ovDatabases()}${ovBuckets()}</div>`;
-    return `<div class="ov-head">${head("Overview", `KalkiDB ${esc(ME.version)}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ranges())}${ovAddresses()}</div>` + (ovFresh() ? stored + now : now + stored)
-      + `<div id="ops">${ovRunning()}</div><section><div class="head"><div><h2>Busiest collections</h2><p id="ovsecs">${ovSecs()}</p></div></div><div id="hot">${ovHot()}</div></section>`;
+    const health = `<section class="ov-health" id="health">${ovHealth()}</section>`, activity = `<section class="ov-activity"><div class="head"><h2>Activity</h2><div class="row">${ranges()}</div></div><div class="ov-both">${ovStrip()}<div class="ov-chart" id="ovchart">${ovChart()}</div></div></section>`;
+    return head("Overview", `KalkiDB ${esc(ME.version)}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ovAddresses())
+      + (ovFresh() ? ovStart() + health + activity : `${health}${activity}<div class="ov-half">${ovDatabases()}${ovBuckets()}</div>`)
+      + `<div id="ops">${ovRunning()}</div>${ovFresh() ? "" : `<section><div class="head"><div><h2>Busiest collections</h2><p id="ovsecs">${ovSecs()}</p></div></div><div id="hot">${ovHot()}</div></section>`}`;
   },
   tick: n => {
     const p = S.paused ? [] : [pollNow()];
@@ -153,7 +185,7 @@ V.overview = {
   },
   show: () => {
     OV.stopped = S.paused ? OV.stopped || D.live.at(-1)?.t : null;
-    put("up", up()); put("nwaits", waitCount()); ovPut("health", ovHealth()); $(".ov-now").classList.toggle("ill", !!ovIlls().length);
+    put("up", up()); put("nwaits", waitCount()); ovPut("health", ovHealth());
     ovPut("hot", ovHot()); ovPut("ops", ovRunning()); put("ovsecs", ovSecs()); put("ovnote", ovNote());
     if (!S.paused || S.range !== "live") showNumbers();
     drawCharts();
