@@ -98,7 +98,7 @@ impl Repl {
                 self.stream(srv, &src, &mut p)
             });
             if let Err(e) = r {
-                let msg = format!("copying from {}: {}", src.host, e.msg);
+                let msg = format!("copying from {}: {}", src.host, e.in_log());
                 if said != msg {
                     eprintln!("replication: {msg}");
                     said = msg;

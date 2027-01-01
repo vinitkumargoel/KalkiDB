@@ -768,7 +768,7 @@ pub fn run(srv: &Arc<Server>) {
                 }
             }
             if let Err(e) = Boss::new(srv).and_then(|b| carry_out(&b, &d)) {
-                crate::base::report::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.msg));
+                crate::base::report::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.in_log()));
             }
         }
     }

@@ -99,6 +99,11 @@ pub(super) fn fold(h: u64) -> u32 {
 pub(super) fn fold_1(h: u64) -> u32 {
     (h ^ h >> 32) as u32
 }
+/// The checksum of a record with this data, and with its trailer if it has one.
+fn whole_sum(fold: Fold, a: u32, r: &Rec, data: &[u8]) -> u32 {
+    let sum = checksum(fold, a, r.coll, r.rid, data);
+    r.stamp().map_or(sum, |s| sum ^ sum_extras(fold, r.extras()) ^ sum_stamp(fold, &s.bytes()))
+}
 /// The chain of a segment with one more record.
 pub(super) fn chained(chain: u64, sum: u32) -> u64 {
     let h = (chain ^ sum as u64).wrapping_add(1).wrapping_mul(K);
@@ -146,22 +151,18 @@ impl Log {
         };
         if old { fold_1 } else { fold }
     }
-    /// Is this copy of a document what the record at off was written with? Only for one without a stamp.
+    /// Is this copy of a document what the record at off was written with?
     pub(super) fn as_written(&self, off: u64, r: &Rec, copy: &[u8]) -> bool {
         let slot = (off / SEG) as usize;
         let h = self.bytes(slot, off % SEG, off % SEG + RHDR as u64);
-        checksum(self.fold_of(slot), rd32(h), r.coll, r.rid, copy) == rd32(&h[12..])
+        whole_sum(self.fold_of(slot), rd32(h), r, copy) == rd32(&h[12..])
     }
     pub(super) fn valid_by(&self, fold: Fold, slot: usize, pos: u64, len: u64) -> Option<Rec<'_>> {
         let r = self.shaped(slot, pos, len)?;
         // SAFETY: inside the file, as shaped() found.
         let h = unsafe { std::slice::from_raw_parts(self.addr(slot as u64 * SEG + pos), RHDR) };
         let a = rd32(h);
-        let mut sum = checksum(fold, a, r.coll, r.rid, r.data);
-        if let Some(s) = r.stamp() {
-            sum ^= sum_extras(fold, r.extras()) ^ sum_stamp(fold, &s.bytes());
-        }
-        (sum == rd32(&h[12..])).then_some(r)
+        (whole_sum(fold, a, &r, r.data) == rd32(&h[12..])).then_some(r)
     }
     /// Is the record at off as it was written? For whoever makes a copy, which gets a checksum of its own.
     pub fn intact(&self, off: u64) -> bool {

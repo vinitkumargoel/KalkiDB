@@ -144,7 +144,12 @@ impl Tending {
             if Instant::now() >= self.next {
                 self.next = Instant::now() + self.times.every;
                 blobs.look_again();
-                let r = self.pass();
+                let r = self.pass().map(|done| {
+                    // (this member was not ready to know what is needed, and soon may be. An hour later it may have been started anew)
+                    if !done {
+                        self.next = Instant::now() + self.times.every / 12;
+                    }
+                });
                 self.tell("looking for files that nobody needs", r);
                 // (that took its time, which is not the clock's fault)
                 clock = (Instant::now(), now_ms());
@@ -162,14 +167,15 @@ impl Tending {
         }
     }
     /// Lets all blobs go that no card names, and gives up old uploads.
-    fn pass(&mut self) -> Res<()> {
+    /// False: this member can't tell yet which ones those are.
+    fn pass(&mut self) -> Res<bool> {
         let mut files = Files::lasting(&self.srv);
         let (began, clock) = (Instant::now(), now_ms());
-        let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(()) };
+        let Some((primary, second)) = self.may_sweep(&mut files)? else { return Ok(false) };
         let before = collections(&mut files)?;
         let there = |coll: &str| before.iter().any(|c| c.0 == coll);
         if files.blobs().count() == 0 && !there(OBJECTS) {
-            return Ok(()); // (no file was ever stored)
+            return Ok(true); // (no file was ever stored)
         }
         if !there(OBJECTS) || !there(PARTS) {
             return bad(format!("{DB} lacks its collections {OBJECTS} and {PARTS}, so nobody knows which files are needed, and none is deleted"));
@@ -188,7 +194,7 @@ impl Tending {
         }
         let set = (now_ms() - clock - began.elapsed().as_millis() as i64).abs() > 2000;
         if set || self.srv.quit.load(Acquire) || gate::shut() || self.may_sweep(&mut files)?.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         self.note_lost(&mut files, lacking)?;
         let kept = files.blobs().keep(&|id| named.has(id), second);
@@ -203,7 +209,7 @@ impl Tending {
             }
         }
         self.told.clear();
-        Ok(())
+        Ok(true)
     }
     /// Cards name these blobs, which are not here: the volumes that they were in are damaged or gone. Those who have files there should know,
     /// before a backup is too old to help. In a replica set the other members have them, and they are fetched (replication/files.rs).

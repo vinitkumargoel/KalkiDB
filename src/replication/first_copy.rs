@@ -52,7 +52,7 @@ impl Repl {
         let end = match copy.everything(catalog, begin) {
             Ok(end) => end,
             Err(e) => {
-                let why = format!("the first copy from {} failed: {}", src.host, e.msg);
+                let why = format!("the first copy from {} failed: {}", src.host, e.in_log());
                 self.rest(srv, &why, rest_after(tries))?;
                 start_over(srv, &why)
             }
@@ -191,7 +191,7 @@ impl FirstCopy<'_> {
     }
     fn connect_again(&mut self, e: Err) -> Res<()> {
         let since = Instant::now();
-        eprintln!("replication: the first copy waits for {}: {}", self.src.host, e.msg);
+        eprintln!("replication: the first copy waits for {}: {}", self.src.host, e.in_log());
         // no longer than the copy has taken so far, as another member may be there to begin again with
         let most = self.began.elapsed().clamp(PATIENT.0, PATIENT.1);
         while since.elapsed() < most && !self.srv.quit.load(Acquire) {

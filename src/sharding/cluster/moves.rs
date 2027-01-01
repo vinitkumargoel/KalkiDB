@@ -432,7 +432,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
             o.str("$db", db);
         });
         if let Err(e) = boss.ask(to, &d, left()) {
-            crate::base::report::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.in_log()));
         }
     };
     for v in views {

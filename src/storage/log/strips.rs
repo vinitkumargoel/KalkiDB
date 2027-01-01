@@ -625,8 +625,8 @@ impl Log {
                             }
                             let m = all.entry(r.coll).or_insert_with(|| Making { coll: r.coll, rids: vec![], places: vec![], fields: vec![], next: vec![], whole: true });
                             // A large document may just get a patch, which goes over it in memory. The file has it as it was written, or not at all:
-                            // a power cut may take the patch away again.
-                            if r.data.len() < LEAST_PATCHED || r.stamp().is_some() {
+                            // a power cut may take the patch away again. (none gets one in a replica set)
+                            if r.data.len() < LEAST_PATCHED || self.replicated() {
                                 m.add(r.rid, off % SEG, r.data);
                             } else {
                                 copy.clear();

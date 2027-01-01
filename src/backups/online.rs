@@ -329,7 +329,7 @@ impl Live<'_> {
                 o.str("$db", &db);
             }));
             if let Err(e) = r {
-                crate::base::report::say('W', "COMMAND", &format!("restore: {db}.{name} is left over, delete it: {}", e.msg));
+                crate::base::report::say('W', "COMMAND", &format!("restore: {db}.{name} is left over, delete it: {}", e.in_log()));
             }
         }
     }
