@@ -24,8 +24,17 @@ for _ in range(130):
 if 200 not in codes:
     setup(f"{codes} {said}")
 check(list(codes) == [200], f"many transactions one after the other need no more sessions: {codes}")
-said = attempt(lambda: db.orders.insert_one({"_id": "other"}).inserted_id)
+# and ending transactions that nobody has begun needs none at all
+codes = {}
+for _ in range(70):
+    said = a.send(json.dumps({"$db": "admin", "abortTransaction": 1, "lsid": {"id": {"$uuid": str(uuid.uuid4())}}, "txnNumber": {"$numberLong": "1"}, "autocommit": False}).encode())
+    codes[said[0]] = codes.get(said[0], 0) + 1
+print("  ", codes)
+fresh = pymongo.MongoClient("127.0.0.1", d.s.port, username="boss", password="pw", directConnection=True)   # (it has no session from before)
+said = attempt(lambda: fresh.shop.orders.insert_one({"_id": "other"}).inserted_id)
 check(said == "other", f"others still get a session: {said[:120]}")
+if bad:
+    done()
 
 # a key that is stopped while its request is on its way
 body = json.dumps({"$db": "shop", "insert": "orders", "documents": [{"_id": "late"}]}).encode()

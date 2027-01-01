@@ -14,7 +14,7 @@ use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
-use crate::commands::admin::refused;
+use crate::commands::admin::{guesses, refused};
 use crate::commands::{history, kept, params, recent, status};
 use crate::doors::http::apps;
 use crate::doors::proxies::Proxies;
@@ -66,6 +66,12 @@ pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, others: Others, proxies: P
     let port = all[0].local_addr()?.port();
     let (logins, sso) = (Logins::new(port), Sso::from_environment(port).filter(|_| srv.auth));
     web_server::start(srv, all, "dashboard", Dashboard { others, logins, second: Second::default(), sso, proxies }, |_, url| crate::base::report::say('I', "CONTROL", &format!("dashboard on {url}")))
+}
+/// Lets a password be tried for this user, if the address has tries left. Once very many came from there, it may have to wait a little for that.
+/// An error: the seconds until it may try again.
+fn in_turn(logins: &Logins, peer: &Peer, user: &str, db: &str) -> Result<(), u64> {
+    guesses::here(peer.client, &format!("{user}@{db}"), false).map_err(|d| d.as_secs() + 1)?;
+    logins.may_try(peer.client, user, db)
 }
 fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
     answer(BSON, doc(f))
@@ -163,7 +169,7 @@ impl Dashboard {
         if r.path == "/sso/start" {
             return sso.start(r, encrypted);
         }
-        let name = match sso.finish(r, encrypted) {
+        let name = match sso.finish(r, self.peer(v, r).client, encrypted) {
             Ok(n) => n,
             Err(a) => {
                 refused::note("", &self.peer(v, r).client.to_string(), "single sign-on", "the sign-in at the provider gave no name");
@@ -332,13 +338,15 @@ impl Ask<'_> {
     fn sign_in(&self) -> Answer {
         let (srv, logins, peer) = (self.srv, &self.board.logins, &self.peer);
         let (user, db, pw) = (opt_str(self.body, "user").unwrap_or(""), opt_str(self.body, "db").unwrap_or("admin"), opt_str(self.body, "pwd").unwrap_or(""));
-        if let Err(secs) = logins.may_try(peer.client, user, db) {
+        let asked = format!("{user}@{db}");
+        if let Err(secs) = in_turn(logins, peer, user, db) {
             let mut a = refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
             a.more = format!("Retry-After: {secs}\r\n");
             return a;
         }
         let wrong = || {
-            refused::note(&format!("{user}@{db}"), &peer.client.to_string(), "dashboard", "the name or the password is wrong");
+            guesses::judged_there(peer.client, &asked, false);
+            refused::note(&asked, &peer.client.to_string(), "dashboard", "the name or the password is wrong");
             refuse("403 Forbidden", "The username or password is wrong.")
         };
         let Ok(check) = srv.db.catalog().map(|c| Check::of(&c, db, user)) else { return wrong() };
@@ -356,6 +364,7 @@ impl Ask<'_> {
             return a;
         }
         logins.forgive(peer.client, user, db);
+        guesses::judged_there(peer.client, &asked, true);
         let mut a = reply(|_| {});
         a.more = logins.open(&u, self.safe);
         a
@@ -429,10 +438,11 @@ impl Ask<'_> {
         // all else takes the password again, so that whoever finds a browser signed in can't lock its owner out
         let (logins, peer) = (&self.board.logins, &self.peer);
         if what != "on" {
-            if let Err(secs) = logins.may_try(peer.client, name, db) {
+            if let Err(secs) = in_turn(logins, peer, name, db) {
                 return refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
             }
             if !second::password_holds(self.srv, name, db, text("pwd")) {
+                guesses::judged_there(peer.client, &format!("{name}@{db}"), false);
                 return refuse("403 Forbidden", "The password is wrong.");
             }
             logins.forgive(peer.client, name, db);

@@ -18,7 +18,7 @@ What a server needs before other machines may reach it, the most important first
   `KALKIDB_ROOT_PASSWORD_FILE` does it at the start. If they are misspelled, incomplete or empty, the server doesn't start.
 - **Few rights:** `{ role: "readWrite", db: "shop" }` is enough for most applications. `root` is for people. Whoever has `userAdmin` on `admin`, or `userAdminAnyDatabase`,
   can give themselves everything.
-- **Wrong passwords** are slowed down: after 10 for a name from one address within a minute, or 2 when the address has sent many for other names, each further one waits for 1 to 5 seconds before it is looked at. That stops guessing, but not a password that others know, so
+- **Wrong passwords** are slowed down: after 10 for a name from one address within a minute, or 2 when the address has sent many for other names, each further one waits for 1 to 2 seconds before it is looked at. An address that sends very many for different names gets 10 tries a second for all that have not signed in there within a day. That stops guessing, but not a password that others know, so
   use long random ones (`openssl rand -hex 24`).
 - **Passwords don't belong on a command line**, where others on the machine can read them. The tools ask, or take `--passwordFile`. The server takes files too: `KALKIDB_ROOT_PASSWORD_FILE`,
   `--tlsCertificateKeyFilePasswordFile` and `--tlsClusterPasswordFile`.

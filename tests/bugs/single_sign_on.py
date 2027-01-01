@@ -36,6 +36,9 @@ class Provider:
                 self.give({"keys": keys} if self.path == "/keys" else {"issuer": me.url, "authorization_endpoint": me.url + "/in", "token_endpoint": me.url + "/token", "jwks_uri": me.url + "/keys"})
             def do_POST(self):
                 form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+                if form["code"] == "made up":
+                    time.sleep(8)
+                    return self.send_error(400)
                 self.give({"id_token": me.codes.pop(form["code"]), "access_token": "x"})
             def log_message(self, *_):
                 pass
@@ -60,8 +63,8 @@ class Door:
             setup(self.s.log())
         pymongo.MongoClient("127.0.0.1", self.s.port, username="boss", password="pw-pw-pw-1", directConnection=True)["$external"].command("createUser", "ann@example.com", roles=[{"role": "readWrite", "db": "shop"}])
 
-    def ask(self, path, body=None, cookie="", at=None, kind="application/bson", timeout=40):
-        l = http.client.HTTPConnection("127.0.0.1", at or self.dash, timeout=timeout)
+    def ask(self, path, body=None, cookie="", at=None, kind="application/bson", timeout=40, by="127.0.0.1"):
+        l = http.client.HTTPConnection("127.0.0.1", at or self.dash, timeout=timeout, source_address=(by, 0))
         head = {"Host": f"localhost:{at or self.dash}", "Cookie": cookie}
         if body is not None:
             head |= {"Content-Type": kind} | ({} if at else {"Origin": f"http://localhost:{self.dash}"})
@@ -150,6 +153,21 @@ t.start()
 time.sleep(1.5)
 said = [d.password() for _ in range(3)]
 check(all(s == 200 and w < 5 for s, w in said), f"a password still works while the provider does not answer: {said}")
+d.s.kill()
+
+d = Door()
+if not d.sign_in():   # (the server knows the provider's addresses then)
+    setup("nobody can sign in")
+def made_up():
+    status, head, said = d.ask("/sso/start", by="127.0.0.2")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(head["Location"]).query))
+    return d.ask("/sso/callback?" + urllib.parse.urlencode({"code": "made up", "state": q["state"]}), cookie=head["Set-Cookie"].split(";")[0], by="127.0.0.2")[0]
+t = threading.Thread(target=lambda: d.many(40, made_up, 12))
+t.start()
+time.sleep(2)
+said = [attempt(d.sign_in) for _ in range(5)]
+check(all(s and "ann" in str(s) for s in said), f"who makes up codes at one address keeps nobody else out: {said}")
+t.join()
 d.s.kill()
 
 d = Door(KALKIDB_SSO_CLAIM="preferred_username")
