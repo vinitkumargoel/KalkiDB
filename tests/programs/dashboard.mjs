@@ -822,7 +822,7 @@ const tests = {
     for (const s of ["overview", "users"]) { await p.screen(s); same([s, /Your user may not see this/.test(await p.innerText("main"))], [s, true]) }
     await p.screen("server");
     const shown = await p.innerText("main");
-    same([/Your user may see no more than this/.test(shown), /free/.test(shown)], [true, true]);
+    same([/Your user may not see more of this server/.test(shown), /free/.test(shown)], [true, true]);
     await p.screen("collections");
     await p.waitForSelector("tr[data-row]");
     await p.click("[role=tab]:text('Indexes')");
