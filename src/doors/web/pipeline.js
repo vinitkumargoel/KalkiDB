@@ -31,7 +31,11 @@ X.stageNames = Object.keys(STAGES);
  *  `counts`: how many documents each of them hands on. */
 const P = { way: "stages", list: null, from: null, after: null, counts: null, place: "" };
 try { if (localStorage.getItem("explorer.pipeline") === "text") P.way = "text" } catch { }
-const bodyText = v => { const one = show(v); return one.length < 44 ? one : show(v, true) };
+/** A value as one would write it: what is short stays on one line. */
+function bodyText(v, by = "") {
+  const one = show(v), box = Array.isArray(v) ? [v.map(x => ["", x]), "[]"] : v instanceof Map ? [[...v].map(([k, x]) => [`${plainName.test(k) ? k : JSON.stringify(k)}: `, x]), "{}"] : null;
+  return !box || one.length + by.length < 46 ? one : `${box[1][0]}\n${box[0].map(([k, x]) => `${by}  ${k}${bodyText(x, by + "  ")}`).join(",\n")}\n${by}${box[1][1]}`;
+}
 const indent = (t, by) => t.replace(/\n/g, "\n" + by);
 /** Comments would be lost in the list of stages, so a text with some stays text. */
 const commented = t => /\/\/|\/\*/.test(t.replace(/"(?:[^"\\\n]|\\[^])*"|'(?:[^'\\\n]|\\[^])*'/g, ""));
@@ -57,7 +61,7 @@ const countOf = k => P.counts?.[k] == null ? "" : `<span class="pl-n">${P.counts
 const look1 = (k, name) => { const on = (P.after ?? P.list.length) === k; return `<button type="button" class="only ghost small pl-eye" data-act="plafter" data-arg="${k}" aria-pressed="${on}" aria-label="${name}" data-tip="${name}">${sign("eye")}</button>` };
 function stageCard(s, i) {
   const bad = wrongStage(i), n = P.list.length, told = STAGES[s.op]?.[0] || (/^\$(out|merge)$/.test(s.op) ? "Writes the result into a collection" : "");
-  return `<li class="pl-stage ${s.on ? "" : "off"} ${bad || blamed() === i ? "wrong" : ""} ${(P.after ?? n) === i + 1 ? "seen" : ""}" data-at="${i}"><div class="pl-top"><span class="pl-no">${i + 1}</span><button type="button" class="pl-op" data-act="plkind" data-arg="${i}" aria-haspopup="menu" aria-label="Kind of stage ${i + 1}: ${esc(s.op)}">${esc(s.op)}${sign("down")}</button><span class="help cut pl-told">${told}</span>${look1(i + 1, "Show what comes out here")}<input type="checkbox" role="switch" class="pl-on" data-plon="${i}" ${s.on ? "checked" : ""} aria-label="Use stage ${i + 1}" data-tip="${s.on ? "Leave this stage out" : "Use this stage"}">${signBtn("plmore", "more", `More for stage ${i + 1}`, i, "ghost small")}</div>
+  return `<li class="pl-stage ${s.on ? "" : "off"} ${bad || blamed() === i ? "wrong" : ""} ${(P.after ?? n) === i + 1 ? "seen" : ""}" data-at="${i}"><div class="pl-top"><span class="pl-no">${i + 1}</span><button type="button" class="pl-op" data-act="plkind" data-arg="${i}" aria-haspopup="menu" aria-label="Kind of stage ${i + 1}: ${esc(s.op)}">${esc(s.op)}${sign("down")}</button><span class="help cut pl-told">${told}</span>${look1(i + 1, "Show what comes out here")}<span class="switch pl-sw"><input type="checkbox" role="switch" class="pl-on" data-plon="${i}" ${s.on ? "checked" : ""} aria-label="Use stage ${i + 1}" data-tip="${s.on ? "Leave this stage out" : "Use this stage"}"></span>${signBtn("plmore", "more", `More for stage ${i + 1}`, i, "ghost small")}</div>
 <div class="pl-body">${V.collections.editor("stage", s.text, { label: `${s.op}, stage ${i + 1}` })}</div><p class="err" ${bad ? "" : "hidden"}>${esc(bad)}</p></li>${s.on ? `<li class="pl-flow" aria-hidden="${!P.counts}">${countOf(i + 1)}</li>` : ""}`;
 }
 function builder() {

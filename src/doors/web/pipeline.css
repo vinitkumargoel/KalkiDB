@@ -1,7 +1,7 @@
 /* The tab Pipeline of the page Collections (pipeline.js): stages at the left, what comes out at the right. */
 .pl{display:grid;grid-template:minmax(0,1fr)/minmax(340px,5fr) minmax(0,7fr);height:100%}
 .pl>*{display:grid;grid-template-rows:auto minmax(0,1fr);height:100%;overflow:hidden}
-main .pl>.pl-out{border-left:1px solid var(--line)}.pl .x-bar h2{font-size:14px}.pl .x-bar>.only.small{width:28px}
+main .pl>.pl-out{border-left:1px solid var(--line);gap:0;align-content:stretch}.pl .x-bar h2{font-size:14px}.pl .x-bar>.only.small{width:28px}
 .pl-scroll{overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;background:var(--tint)}
 .pl-text{display:flex;min-height:100%;padding:12px 16px 12px 6px;background:var(--card)}
 .pl-list{list-style:none;margin:0;padding:16px 16px 0}
@@ -12,7 +12,7 @@ main .pl>.pl-out{border-left:1px solid var(--line)}.pl .x-bar h2{font-size:14px}
 .pl-n{font-size:12px;color:var(--muted);padding:5px 0 5px 14px;font-variant-numeric:tabular-nums}
 .pl-top{display:flex;gap:6px;align-items:center;padding:4px 6px 4px 10px;min-height:40px}
 .pl-op{height:28px;padding:0 6px;border:0;background:none;box-shadow:none;font:600 13px var(--mono);border-radius:6px}.pl-op:is(:hover,[aria-expanded=true]){background:var(--panel)}.pl-op svg.s{width:13px;height:13px;color:var(--muted)}
-.pl-told{flex:1;font-size:13px}.pl-on{transform:scale(.86);flex:none;margin:0 2px!important}
+.pl-told{flex:1;font-size:13px}.pl-sw{flex:none;display:inline-flex;padding:0;margin:0 2px}
 .pl-eye[aria-pressed=true]{color:var(--info);background:color-mix(in srgb,var(--info) 10%,var(--card))}
 .pl-body{display:flex;padding:8px 14px 10px;border-top:1px solid var(--line)}
 .pl-stage>.err{padding:0 14px 10px;font-size:13px}.pl-stage:focus-within{border-color:var(--field)}
@@ -23,8 +23,9 @@ main .pl>.pl-out{border-left:1px solid var(--line)}.pl .x-bar h2{font-size:14px}
 #piped{position:relative;display:grid;grid-template-rows:minmax(0,1fr) auto;overflow:hidden}#piped[aria-busy=true]::before{content:"";position:absolute;inset:0 0 auto;height:2px;background:var(--accent);z-index:4;transform-origin:0 0;animation:xload 1.2s ease-in-out infinite}
 .pl-foot{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;min-height:45px;padding:8px 16px;font-size:13px;border-top:1px solid var(--line)}
 #pop.pl-kinds{max-height:min(440px,60vh);width:min(380px,calc(100vw - 16px));scrollbar-width:thin}#pop.pl-kinds button{height:auto;min-height:44px;padding-block:6px}.pl-item{display:grid;line-height:1.4;text-align:left;white-space:normal}.pl-item b{font:600 13px var(--mono)}.pl-item span{font-size:13px;color:var(--muted)}
-@media(max-width:1080px){.xt-pipeline.x-body{overflow:auto}.pl{grid-template:auto auto/minmax(0,1fr);height:auto}.pl>*{height:auto;overflow:visible}.pl-form>.x-bar{position:sticky;top:0;z-index:4;background:var(--card)}main .pl>.pl-out{border-left:0;border-top:1px solid var(--line);overflow:visible}.pl-scroll{overflow:visible}.pl-text{min-height:220px}#piped{min-height:300px;overflow:visible}#piped .x-grid,#piped .x-cards{height:auto}}
+@media(max-width:1080px){.pl{grid-template:auto auto/minmax(0,1fr);height:auto}.pl>*{height:auto;overflow:visible}.pl-form>.x-bar{position:sticky;top:0;z-index:4;background:var(--card)}main .pl>.pl-out{border-left:0;border-top:1px solid var(--line);overflow:visible}.pl-scroll{overflow:visible}.pl-text{min-height:220px}#piped{min-height:300px;overflow:visible}#piped .x-grid,#piped .x-cards{height:auto}}
+@media(min-width:761px) and (max-width:1080px){.xt-pipeline.x-body{overflow:auto}}
 @media(max-width:760px){.pl-form>.x-bar{top:var(--bar)}.pl-list{padding:12px 12px 0}.pl-add{width:calc(100% - 24px);margin-inline:12px}}
 @media(max-width:620px){.pl-told{visibility:hidden}}
-@media(pointer:coarse){.pl-op{height:40px}.pl-top,.pl-from{min-height:48px}.pl-add{height:46px}.pl-on{transform:none}}
+@media(pointer:coarse){.pl-op{height:40px}.pl-top,.pl-from{min-height:48px}.pl-add{height:46px}}
 @media(prefers-reduced-motion:reduce){#piped[aria-busy=true]::before{animation:none}}

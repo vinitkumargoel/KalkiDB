@@ -12,3 +12,4 @@
 /* On a narrow page the toolbar has signs only for two of its buttons, whose words are still read out; a long name in the order is cut off.
    Hidden columns colour the border of their button, as their number has no room. */
 @container left (max-width:540px){#xbar>.x-tools>*{flex:none}#xbar>.x-tools>[data-act=xsorts]{flex:0 1 auto;min-width:0}#xbar>.x-tools>[data-act=xsorts]>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#xbar>.x-tools>.bulk-open>span,#xbar>.x-tools>[data-act=xcolumns]>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}#xbar>.x-tools>[data-act=xcolumns]:has(.x-n){border-color:color-mix(in srgb,var(--c0) 45%,var(--card))}}
+@media(max-width:400px){dialog:has(.bulk-what) form>.end>:first-child{flex:0 1 auto}}

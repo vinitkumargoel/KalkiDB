@@ -52,7 +52,7 @@ function changeFrom(text) {
 /** What a row of the form does: its operator, and what the second field holds. */
 const DOES = { $set: ["Set", "to"], $unset: ["Remove", ""], $inc: ["Add to", "the number"], $rename: ["Rename", "to"] };
 const PLAIN_KINDS = ["string", "int", "double", "long", "decimal", "bool", "date", "id", "null"];
-let B = null; // the update that the dialog is about: { rows: [{ does, field, kind, value }], text: null while it is a form, … }
+let B = null; // the update that the dialog is about: { rows: [{ does, field, kind, value }], raw: the text, or null while it is a form, … }
 const rowKind = r => r.kind || (k => PLAIN_KINDS.includes(k) ? k : "string")(X.knownFields().get(r.field)?.kind);
 /** The change that the form stands for, as far as it is filled in. */
 function changeOfRows(strict = true) {
@@ -94,7 +94,7 @@ function applied(d, u) {
 const valueOrNone = v => v === undefined ? '<span class="x-none">not there</span>' : X.brief(v, 60);
 function preview() {
   let u, why = "";
-  try { u = B.text == null ? changeOfRows(false) : changeFrom(B.text) } catch (e) { why = e.message }
+  try { u = B.raw == null ? changeOfRows(false) : changeFrom(B.raw) } catch (e) { why = e.message }
   const none = why || (u instanceof Map && !u.size ? "Fill in a change to see what it does." : "");
   return `<p class="x-label">${B.some.length < B.n ? `What changes in ${B.some.length} of them` : "What changes"}</p>${none ? `<p class="help bulk-none">${esc(none)}</p>` : B.some.map(d => {
     const all = applied(d, u);
@@ -102,19 +102,19 @@ function preview() {
   }).join("")}`;
 }
 const row = (r, i) => `<div class="bulk-row" data-at="${i}"><select name="does" aria-label="What to do">${Object.entries(DOES).map(([k, [t]]) => `<option value="${k}" ${k === r.does ? "selected" : ""}>${t}</option>`).join("")}</select><input name="field" value="${esc(r.field)}" list="bulk-fields" placeholder="field" aria-label="Field" autocomplete="off" spellcheck="false">${r.does === "$unset" ? "" : `<span class="help">${DOES[r.does][1]}</span>${r.does === "$set" ? rowKind(r) === "bool" ? `<select name="value" aria-label="Value"><option ${r.value === "true" ? "selected" : ""}>true</option><option ${r.value === "true" ? "" : "selected"}>false</option></select>` : `<input name="value" value="${esc(r.value)}" placeholder="${rowKind(r) === "null" ? "null" : "value"}" ${rowKind(r) === "null" ? "disabled" : ""} aria-label="Value" autocomplete="off" spellcheck="false">` : `<input name="value" value="${esc(r.value)}" placeholder="${r.does === "$inc" ? "1" : "new name"}" aria-label="${r.does === "$inc" ? "Number" : "New name"}" autocomplete="off" spellcheck="false">`}${r.does === "$set" ? `<select name="kind" class="bulk-kind" aria-label="Type">${PLAIN_KINDS.map(k => `<option value="${k}" ${k === rowKind(r) ? "selected" : ""}>${X.KINDS[k]}</option>`).join("")}</select>` : ""}`}${B.rows.length > 1 ? signBtn("bulkdrop", "close", "Remove this change", i, "ghost small") : ""}</div>`;
-const form = () => B.text == null ? `<div class="bulk-rows">${B.rows.map(row).join("")}</div><datalist id="bulk-fields">${[...X.knownFields().keys()].filter(k => k !== "_id").slice(0, 200).map(k => `<option value="${esc(k)}"></option>`).join("")}</datalist><div>${btn("bulkadd", sign("plus") + "Another change", "small")}</div>`
-  : `<textarea name="change" class="bulk-change" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Change" placeholder='{ $set: { status: "shipped" } }'>${esc(B.text)}</textarea><p class="help">$set writes a field, $unset removes one, $inc adds to a number, $rename renames. A list in [ ] is a pipeline.</p>`;
-const redraw = () => { $("#bulkform").innerHTML = form(); $("#bulkseen").innerHTML = preview(); $$("#bulkway button").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === (B.text == null ? "form" : "text"))) };
+const form = () => B.raw == null ? `<div class="bulk-rows">${B.rows.map(row).join("")}</div><datalist id="bulk-fields">${[...X.knownFields().keys()].filter(k => k !== "_id").slice(0, 200).map(k => `<option value="${esc(k)}"></option>`).join("")}</datalist><div>${btn("bulkadd", sign("plus") + "Another change", "small")}</div>`
+  : `<textarea name="change" class="bulk-change" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Change" placeholder='{ $set: { status: "shipped" } }'>${esc(B.raw)}</textarea><p class="help">$set writes a field, $unset removes one, $inc adds to a number, $rename renames. A list in [ ] is a pipeline.</p>`;
+const redraw = () => { $("#bulkform").innerHTML = form(); $("#bulkseen").innerHTML = preview(); $$("#bulkway button").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === (B.raw == null ? "form" : "text"))) };
 /** Takes over what stands in the form. */
-const noteRows = () => { if (B.text != null) B.text = $("[name=change]", dlg).value; else $$(".bulk-row", dlg).forEach((e, i) => { const r = B.rows[i], g = k => $(`[name=${k}]`, e)?.value; r.does = g("does"); r.field = g("field"); r.value = g("value") ?? r.value }) };
+const noteRows = () => { if (B.raw != null) B.raw = $("[name=change]", dlg).value; else $$(".bulk-row", dlg).forEach((e, i) => { const r = B.rows[i], g = k => $(`[name=${k}]`, e)?.value; r.does = g("does"); r.field = g("field"); r.value = g("value") ?? r.value }) };
 
 function askUpdate(b) {
-  B = b; b.rows = [{ does: "$set", field: "", value: "" }]; b.text = null;
+  B = b; b.rows = [{ does: "$set", field: "", value: "" }]; b.raw = null;
   b.title = () => `Update ${documents(b.n)}`;
   ask(b.title(), `${shown(b)}<div class="bulk-top"><h3>Change</h3><span id="bulkway">${seg("Write the change as", "bulkway", { form: "Form", text: "Text" }, "form")}</span></div><div id="bulkform">${form()}</div><div class="bulk-some" id="bulkseen">${preview()}</div>`, b.title(), () => {
     noteRows();
     let u;
-    try { u = B.text == null ? changeOfRows() : changeFrom(B.text) } catch (e) { if (e.row != null) $(`.bulk-row[data-at="${e.row}"] [name=${/^(Name|The _id)|twice/.test(e.message) ? "field" : "value"}]`, dlg)?.focus(); throw e }
+    try { u = B.raw == null ? changeOfRows() : changeFrom(B.raw) } catch (e) { if (e.row != null) $(`.bulk-row[data-at="${e.row}"] [name=${/^(Name|The _id)|twice/.test(e.message) ? "field" : "value"}]`, dlg)?.focus(); throw e }
     return write(b, { update: b.coll, updates: [{ q: b.filter, u, multi: true }] }, r => `${documents(r.nModified)} changed${Number(r.n) > Number(r.nModified) ? `. ${documents(Number(r.n) - Number(r.nModified))} had these values already` : ""}.`);
   }, "main", { shape: "sheet", help: "This can't be undone." });
   $(".bulk-row [name=field]", dlg).focus();
@@ -154,14 +154,14 @@ Object.assign(ACT, {
   bulkdelete: () => begin(askDelete),
   bulkway: a => {
     noteRows();
-    if (a === "text" && B.text == null) { const u = changeOfRows(false); B.text = u.size ? show(u, true) : "" }
-    else if (a === "form" && B.text != null) {
+    if (a === "text" && B.raw == null) { const u = changeOfRows(false); B.raw = u.size ? show(u, true) : "" }
+    else if (a === "form" && B.raw != null) {
       // only what the form can show goes back into it
       let u = new Map();
-      try { u = B.text.trim() ? changeFrom(B.text) : u } catch (e) { return say(e.message) }
+      try { u = B.raw.trim() ? changeFrom(B.raw) : u } catch (e) { return say(e.message) }
       const rows = u instanceof Map ? [...u].flatMap(([does, all]) => [...all].map(([field, v]) => ({ does, field, kind: does === "$set" ? X.kindOfValue(v) : "", value: does === "$unset" ? "" : X.textOf(v) }))) : null;
       if (!rows || rows.some(r => !DOES[r.does] || r.kind && !PLAIN_KINDS.includes(r.kind))) return say("This change says more than the form can show.");
-      B.rows = rows.length ? rows : [{ does: "$set", field: "", value: "" }]; B.text = null;
+      B.rows = rows.length ? rows : [{ does: "$set", field: "", value: "" }]; B.raw = null;
     }
     redraw(); $("#bulkform :is(textarea,[name=field])").focus();
   },

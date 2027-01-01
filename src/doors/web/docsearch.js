@@ -20,7 +20,7 @@ async function load() {
   if (Q.place !== ns()) Q = fresh(ns());
   D.rows = null;
   await siLoad();
-  if (!indexes(Q.kind).length) Q.kind = indexes("search").length ? "search" : indexes()[0]?.type || "";
+  if (!Q.kind || !indexes(Q.kind).length) Q.kind = indexes("search").length ? "search" : indexes()[0]?.type || "";
   if (!X.knownFields().size) X.learn(await siSample());
   if (Q.asked) await ask1();
 }
@@ -105,7 +105,7 @@ const keepWords = f => { if (!f) return; const q = f.elements.q.value.trim(); if
 const bar2 = () => { const f = $(".ds-bar"); if (f) { f.outerHTML = bar1(); finish($(".ds")) } };
 /** The results go when something else is asked for; what was changed in the panel isn't lost without a word. */
 const anew = then => X.leave(() => { X.closeDoc(); return then() });
-FORMS.dsfind = f => { keepWords(f); if (!(Q.kind === "search" ? Q.text : Q.like)) return f.elements.q.focus(); return anew(seek) };
+FORMS.dsfind = () => { const f = $(".ds-bar"); keepWords(f); if (!(Q.kind === "search" ? Q.text : Q.like)) return f.elements.q.focus(); return anew(seek) };
 Object.assign(ACT, {
   dskind: k => anew(() => { keepWords($(".ds-bar")); ++turn; Q.kind = k; Q.index = ""; Q.hits = Q.asked = null; Q.wrong = ""; D.rows = null; bar2(); redraw(); $(".ds-bar [name=q]").focus() }),
   dslike: i => anew(() => { const id = Q.hits[i].doc.get("_id"); Q.kind = "vectorSearch"; Q.index = ""; Q.like = id instanceof Id ? id.hex : typeof id === "string" ? id : show(id); bar2(); return seek() }),
@@ -116,7 +116,7 @@ document.addEventListener("change", e => {
   const t = e.target, f = t.form;
   if (!f?.matches(".ds-bar") || t.name === "q") return;
   if (t.name === "index") { const to = t.value; keepWords(f); Q.index = to; Q.path = Q.filter = ""; bar2() }
-  if ($(".ds-bar [name=q]").value.trim()) FORMS.dsfind($(".ds-bar"));
+  if ($(".ds-bar [name=q]").value.trim()) FORMS.dsfind();
 });
 X.redrawHits = () => { if (S.tab === "search" && Q.hits) { Q.hits.forEach((h, i) => h.doc = D.rows[i] || h.doc); redraw() } };
 Object.assign(LOAD, { search: load });

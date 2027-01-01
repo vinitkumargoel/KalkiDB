@@ -51,7 +51,6 @@ for (const [k, v] of Object.entries(X_SIGNS)) SIGNS[k] ??= v;
 const X = { pane: true, size: 50, raw: false, marked: new Set(), at: null, doc: null, cols: {}, known: {}, total: null, ms: 0, cond: null, tags: {}, last: null, shift: false, before: null, wrongIn: "", viewOn: "", field: "", fieldq: "", fieldpick: "all", undo: null, place: "", drafts: {}, missing: "", going: false };
 /** On a phone, documents begin as a list: a table shows two of its columns there. */
 const keepShape = () => { try { localStorage.setItem("explorer.shape", S.shape) } catch { } };
-try { const k = localStorage.getItem("explorer.shape"); S.shape = ["table", "list", "json"].includes(k) ? k : innerWidth <= 620 ? "list" : "table" } catch { }
 try { X.pane = localStorage.getItem("explorer.pane") !== "closed"; X.cols = JSON.parse(localStorage.getItem("explorer.cols")) || {} } catch { }
 
 // ---- values ----
@@ -286,7 +285,7 @@ const headNumbers = () => {
 /** `popped`: the same list in a popover, for windows without room for it beside the documents. */
 function treeOf(popped = false) {
   const line = (d, c) => `<button type="button" data-act="xopen" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(plain(c.name))}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`;
-  return `<nav class="tree" aria-label="Collections"><div class="x-find"><label class="with">${sign("search")}<input ${popped ? "data-sift" : 'id="treeq"'} type="search" placeholder="Find a collection" aria-label="Find a collection" value="${esc(D.sift || "")}" autocomplete="off" spellcheck="false"></label>${iconBtn("newcoll", "plus", "New collection")}${popped ? "" : iconBtn("xpane", "panel", "Hide the list")}</div>${D.dbs.map(d => `<div data-db="${esc(d)}"><h3><button type="button" data-act="${popped ? "xpickdb" : "db"}" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}">${sign("next")}<span>${esc(plain(d))}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => line(d, c)).join("") : ""}</div>`).join("")}</nav>`;
+  return `<nav class="tree" aria-label="Collections"><div class="x-find"><label class="with">${sign("search")}<input ${popped ? "data-sift" : 'id="treeq"'} type="search" placeholder="Find" aria-label="Find a collection" value="${esc(D.sift || "")}" autocomplete="off" spellcheck="false"></label>${iconBtn("newcoll", "plus", "New collection")}${popped ? "" : iconBtn("xpane", "panel", "Hide the list")}</div>${D.dbs.map(d => `<div data-db="${esc(d)}"><h3><button type="button" data-act="${popped ? "xpickdb" : "db"}" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}">${sign("next")}<span>${esc(plain(d))}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => line(d, c)).join("") : ""}</div>`).join("")}</nav>`;
 }
 function explorer() {
   settle();
@@ -353,7 +352,9 @@ function titleOf(d) {
   return text ? one(...text) : d.has("_id") ? { name: "_id", html: `<span class="mono">${esc(plain(textOf(d.get("_id")).slice(0, 80)))}</span>` } : one("", "A document");
 }
 /** The first `n` values of a document beside their names, without those in `but`. `all`: names and values, if not those of the document. */
-const factsOf = (d, but = [], n = 4, all = [...d]) => all.filter(([k, v]) => !but.includes(k) && v != null && v !== "" && !(v instanceof Map && !v.size)).sort(([, a], [, b]) => (a instanceof Map || Array.isArray(a)) - (b instanceof Map || Array.isArray(b))).slice(0, n).map(([k, v]) => `<span class="x-fact"><span class="help">${esc(plain(k))}</span> <span class="cut">${brief(v, 60)}</span></span>`).join("");
+const factsOf = (d, but = [], n = 4, all = [...d]) => all.filter(([k, v]) => !but.includes(k) && v != null && v !== "" && !(v instanceof Map && !v.size)).sort(([, a], [, b]) => (a instanceof Map || Array.isArray(a)) - (b instanceof Map || Array.isArray(b))).slice(0, n).map(([k, v]) => `<span class="x-fact"><span class="help">${esc(plain(k))}</span> <span class="cut">${inWords(v)}</span></span>`).join("");
+/** A value for a line of them: an object by its name, a list by its length. */
+const inWords = v => Array.isArray(v) ? many(v.length, "item") : v instanceof Map ? (t => NAMES.includes(t.name) ? t.html : brief(v, 60))(titleOf(v)) : brief(v, 60);
 function listItem(d, i) {
   const t = titleOf(d), tags = X.columns.filter(c => c.few && typeof getAt(d, c.path) === "string" && c.name !== t.name).slice(0, 2), but = [t.name, "_id", ...tags.map(c => c.name)];
   return `<article class="x-item ${X.marked.has(i) ? "marked" : ""} ${X.doc?.at === i ? "now" : ""}" data-row="${i}"><label><input type="checkbox" data-mark="${i}" ${X.marked.has(i) ? "checked" : ""} aria-label="Choose this document"></label><div><div class="x-itop"><button type="button" class="cut" data-act="doc" data-arg="${i}">${t.html}</button>${tags.map(c => `<span class="x-tag">${esc(plain(getAt(d, c.path)))}</span>`).join("")}</div><p class="x-facts1">${factsOf(d, but, 5, X.columns.map(c => [c.name, getAt(d, c.path)]))}</p></div>${sign("next")}</article>`;
@@ -378,6 +379,7 @@ async function showHow(b) {
   if (!e) return say("The server didn't say how it ran this.");
   const waste = seen > 1000 && seen > 20 * Math.max(1, gave);
   openPop(b, `<div class="x-run"><h3>How the server ran this</h3><dl class="x-facts"><div><dt>Documents read</dt><dd>${num(seen)}</dd></div><div><dt>Index entries read</dt><dd>${num(Number(e.totalKeysExamined ?? 0))}</dd></div><div><dt>Documents found</dt><dd>${num(gave)}</dd></div></dl><ol>${[...plan].reverse().map(p => `<li><b>${STEPS[p.stage] || esc(p.stage)}</b>${p.indexName ? ` <code>${esc(p.indexName)}</code>` : ""}</li>`).join("")}</ol>${waste ? `<p class="help">It read ${num(seen / Math.max(1, gave))} documents for each one that it found.${key ? " An index would find them directly." : ""}</p>` : ""}${key && canWrite() && plan.some(p => p.stage === "COLLSCAN") ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "small", show(key)) : ""}</div>`, { name: "How the server ran this" });
+  pop.classList.add("x-runpop");
 }
 function footer() {
   if (!D.rows) return "";
@@ -593,6 +595,7 @@ function siftFields() {
   const q = X.fieldq.trim().toLowerCase(), of = FIELD_PICKS[X.fieldpick][1];
   let n = 0;
   for (const r of $$(".x-ft tbody tr[data-arg]")) { const f = D.fields.all[r.dataset.i]; r.hidden = !(f.name.toLowerCase().includes(q) && of(f)); n += !r.hidden }
+  $(".x-ft")?.classList.toggle("sought", !!q || X.fieldpick !== "all");
   const e = $("#xnofield"); if (e) e.hidden = n > 0;
 }
 function fieldsTab() {
@@ -603,7 +606,7 @@ function fieldsTab() {
   if (!picks.some(([k]) => k === X.fieldpick)) X.fieldpick = "all";
   const q = X.fieldq.trim().toLowerCase(), hid = f => !(f.name.toLowerCase().includes(q) && FIELD_PICKS[X.fieldpick][1](f));
   const one = (f, i) => `<tr data-act="xfield" data-arg="${esc(f.name)}" data-i="${i}" tabindex="0" ${hid(f) ? "hidden" : ""} class="${f.name === X.field ? "now" : ""}" aria-selected="${f.name === X.field}"><td class="d${Math.min(f.deep, 4)}">${kindSign(f.main)}<span class="x-fname" title="${esc(f.name)}">${f.deep ? `<span class="help">${esc(plain(f.name.slice(0, -f.short.length)))}</span>` : ""}${esc(plain(f.short))}</span>${f.index ? `<span class="x-ix" title="Index ${esc(f.index)}">${sign("index")}</span>` : ""}</td><td>${f.mixed ? `<span title="${esc(Object.entries(f.kinds).map(([k, c]) => `${KINDS[k]} ${num(100 * c / f.n)}%`).join(", "))}">${state("warn", "Mixed")}</span>` : kindShares(f)}</td><td><div class="share"><span>${num(100 * f.n / n)}%</span><span class="meter">${bar(100 * f.n / n)}</span></div></td><td>${sketch(f)}</td></tr>`;
-  return `<div class="x-schema"><div class="x-list"><div class="x-bar">${searchBox("xfieldq", "Find a field", X.fieldq)}${picks.length > 1 ? `<div class="seg x-picks" role="group" aria-label="Which fields">${picks.map(([k, t, c]) => `<button type="button" data-act="xfieldpick" data-arg="${k}" aria-pressed="${k === X.fieldpick}">${t} <span>${num(c)}</span></button>`).join("")}</div>` : ""}<span class="x-gap"></span><p title="Taken at random">From <b>${num(n)}</b> of ${many(total, "document")}</p>${signBtn("xresample", "refresh", "Take another sample", "", "small")}</div><div class="x-grid"><table class="x-ft"><thead><tr><th>Field</th><th>Type</th><th>In documents</th><th>Values</th></tr></thead><tbody>${all.map(one).join("")}</tbody></table><p class="help x-pad" id="xnofield" ${all.every(hid) ? "" : "hidden"}>No field like that.</p></div></div><aside class="x-field" id="xfield" aria-label="Field" ${X.field ? "" : "hidden"}>${fieldPanel()}</aside></div>`;
+  return `<div class="x-schema"><div class="x-list"><div class="x-bar">${searchBox("xfieldq", "Find a field", X.fieldq)}${picks.length > 1 ? `<div class="seg x-picks" role="group" aria-label="Which fields">${picks.map(([k, t, c]) => `<button type="button" data-act="xfieldpick" data-arg="${k}" aria-pressed="${k === X.fieldpick}">${t} <span>${num(c)}</span></button>`).join("")}</div>` : ""}<span class="x-gap"></span><p class="nowrap x-from" title="Taken at random">From <b>${num(n)}</b> of ${many(total, "document")}</p>${signBtn("xresample", "refresh", "Take another sample", "", "small")}</div><div class="x-grid"><table class="x-ft ${q || X.fieldpick !== "all" ? "sought" : ""}"><thead><tr><th>Field</th><th>Type</th><th>In documents</th><th>Values</th></tr></thead><tbody>${all.map(one).join("")}</tbody></table><p class="help x-pad" id="xnofield" ${all.every(hid) ? "" : "hidden"}>No field like that.</p></div></div><aside class="x-field" id="xfield" aria-label="Field" ${X.field ? "" : "hidden"}>${fieldPanel()}</aside></div>`;
 }
 function fieldPanel() {
   const { n, all } = D.fields, f = all.find(f => f.name === X.field);
@@ -667,6 +670,7 @@ const inPlace = f => { f(prefs()); keepPrefs(); redraw() };
 /** X.going: another page has opened a collection, and may have chosen a tab for it in S.tab. The address says which collection and which tab: #collections/shop/orders/fields. When it has changed, it decides; else what was selected
  *  does, and the address follows. */
 async function loadPage() {
+  if (!X.shaped) { X.shaped = true; let k; try { k = localStorage.getItem("explorer.shape") } catch { } S.shape = ["table", "list", "json"].includes(k) ? k : innerWidth <= 620 ? "list" : "table" }
   const [db, coll, tab] = rest(), asked = (location.hash !== X.address || X.missing && !S.coll) && db && coll;
   if (asked) { if (db !== S.db || coll !== S.coll) turnTo(db, coll); if (T[tab] || !X.going) S.tab = T[tab] ? tab : "documents"; D.open.add(db) }
   X.going = false;
