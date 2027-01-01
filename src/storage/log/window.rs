@@ -1,14 +1,16 @@
 //! The memory of the log's window, used again and again. The system clears each new page, and that takes longer than filling it.
 use super::{CHUNK, SEG};
-use crate::base::sys;
+use crate::base::{sys, work};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 
-/// So much is kept at most while nothing is in it.
-const KEPT: usize = (16 << 20) / CHUNK as usize;
+/// So much is kept at most while nothing is in it: 16 MB, and less on a small machine.
+fn kept() -> usize {
+    ((work::machine() / 32).min(16 << 20) / CHUNK).max(1) as usize
+}
 
 #[derive(Default)]
 pub struct Window {
@@ -45,16 +47,22 @@ impl Frames {
         let from = i as u64 * CHUNK;
         // Its memory is there from now on: finding out later that there is none would end the process.
         let r = sys::reserve_room(self.file.as_ref().unwrap(), from, from + CHUNK);
-        r.map(|()| i).inspect_err(|_| self.bare.push(i))
+        r.map(|()| work::window(CHUNK as isize)).map(|()| i).inspect_err(|_| self.bare.push(i))
     }
     fn give(&mut self, i: u32) {
-        if self.free.len() < KEPT { self.free.push(i) } else { self.empty(i) }
+        if self.free.len() < kept() { self.free.push(i) } else { self.empty(i) }
     }
     fn empty(&mut self, i: u32) {
         if let Some(f) = &self.file {
             sys::punch(f, i as u64 * CHUNK, CHUNK);
+            work::window(-(CHUNK as isize));
         }
         self.bare.push(i);
+    }
+}
+impl Drop for Frames {
+    fn drop(&mut self) {
+        work::window(-((self.laid.len() + self.free.len()) as isize * CHUNK as isize));
     }
 }
 impl Window {

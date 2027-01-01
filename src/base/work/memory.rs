@@ -132,7 +132,11 @@ pub fn machine() -> u64 {
 }
 /// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
 fn own() -> u64 {
-    sys::own_memory() + UNPACKED.load(Relaxed) as u64
+    beside_unpacked() + UNPACKED.load(Relaxed) as u64
+}
+/// The same without the unpacked blocks of compressed data files.
+pub fn beside_unpacked() -> u64 {
+    sys::own_memory() + WINDOW.load(Relaxed) as u64
 }
 /// Is there room for n bytes that are needed at once, going by what the process really has?
 pub fn fits(n: usize) -> Res<()> {
@@ -160,6 +164,12 @@ static UNPACKED: AtomicUsize = AtomicUsize::new(0);
 /// Counts them as they come and go.
 pub fn unpacked(more: isize) {
     count(&UNPACKED, more);
+}
+/// Bytes of the log's window, which the system counts as a file's too, though there is no disk that they could go to.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// Counts them as they come and go.
+pub fn window(more: isize) {
+    count(&WINDOW, more);
 }
 /// What all columns hold.
 static COLUMNS: AtomicUsize = AtomicUsize::new(0);

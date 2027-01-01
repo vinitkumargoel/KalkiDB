@@ -139,6 +139,10 @@ impl Group<'_> {
         }
     }
 }
+/// May the record use the spare space? Without it nobody could make room on a full disk.
+fn makes_room(kind: u32, data: &[u8]) -> bool {
+    kind == DEL || kind == NOTE && crate::storage::oplog::only_drops(data)
+}
 impl Log {
     /// Appends a record. It is visible to every thread at once and on disk after the next sync. On a member of a replica set
     /// it gets a trailer with what oplog::note() said about the write.
@@ -168,7 +172,7 @@ impl Log {
         let mut t = self.tail.lock().unwrap();
         let s = t.next(1)?;
         new.stamp(s);
-        let p = self.append(&mut t, &new, sum, kind == DEL)?;
+        let p = self.append(&mut t, &new, sum, makes_room(kind, data))?;
         crate::storage::oplog::wrote(p.ts, flags);
         Ok(p)
     }
@@ -191,7 +195,7 @@ impl Log {
         self.append(&mut self.tail.lock().unwrap(), &new, sum, true).map(|p| p.off)
     }
     /// Starts a group of records of `size` bytes in all, which will make `entries` oplog entries. Nobody else can write until it ends.
-    /// `deletes`: there is nothing but deletes in it, so it may use the spare space.
+    /// `deletes`: there is nothing but deletes and drops in it, so it may use the spare space.
     pub fn group(&self, size: u64, entries: u32, deletes: bool) -> Res<Group<'_>> {
         let mut t = self.tail.lock().unwrap();
         self.fits(&mut t, size, deletes)?;
@@ -227,12 +231,12 @@ impl Log {
     /// Appends a record as another member wrote it, trailer and all. Its optime must be newer than any here.
     pub fn copy(&self, r: &Rec) -> Res<Place> {
         let mut t = self.tail.lock().unwrap();
-        self.copy_to(&mut t, r, false, r.kind == DEL)
+        self.copy_to(&mut t, r, false, makes_room(r.kind, r.data))
     }
     /// The same for a group of records, which gets here as a whole or not at all.
     pub fn copy_all(&self, g: &[Rec]) -> Res<Vec<Place>> {
         let mut t = self.tail.lock().unwrap();
-        let deletes = g.iter().all(|r| r.kind == DEL);
+        let deletes = g.iter().all(|r| makes_room(r.kind, r.data));
         self.fits(&mut t, g.iter().map(|r| r.size).sum(), deletes)?;
         let last = g.last().and_then(|r| r.stamp()).map_or(0, |s| s.ts);
         let mut out = Vec::with_capacity(g.len());
