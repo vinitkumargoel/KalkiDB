@@ -178,6 +178,10 @@ impl Db {
         Ok(true)
     }
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
+        self.rename_when(from, to, replace, &|_| Ok(()))
+    }
+    /// The same where the collection that is replaced has to be what `may` expects. Nothing changes it meanwhile.
+    pub fn rename_when(&self, from: &str, to: &str, replace: bool, may: &dyn Fn(Option<(&Coll, &Data)>) -> Res<()>) -> Res<()> {
         for (what, n) in [("source", from), ("target", to)] {
             if n.split_once('.').is_none_or(|(_, c)| c.is_empty() || c.starts_with('.')) {
                 return err(INVALID_NAMESPACE, format!("Invalid {what} namespace: {n}"));
@@ -216,6 +220,7 @@ impl Db {
                 drop(d);
                 self.wait()?;
             } else if !c.is_dropped() {
+                may(old.as_deref().zip(lock.as_deref()))?;
                 match self.move_to(&c, &mut d, to, None, replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
                     Err(e) if e.code == crate::base::err::MOVED => {} // the target is another one by now
                     r => return r,

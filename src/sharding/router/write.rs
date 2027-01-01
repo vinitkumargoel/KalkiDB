@@ -10,7 +10,7 @@ use crate::types::bson::*;
 use crate::types::collation;
 use super::LONG;
 use super::rehome::re_home;
-use super::search::one_of;
+use super::search::{keeps_key, one_of};
 use super::send::{R, again, have_db, route, start};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
@@ -66,7 +66,11 @@ pub(super) fn goal(t: &Table, act: Act, s: &[u8], m: impl Fn(&[u8]) -> Res<M>) -
         if up && many && !t.pinned(&m) {
             return err(SHARD_KEY_NOT_FOUND, "An upsert on a sharded collection must contain the shard key and have the simple collation when {multi: true}");
         }
-        Ok(if to.len() == 1 && (!up || t.pinned(&m)) {
+        let known = !up || keeps_key(t, &m, get(s, b"u"));
+        if many && !known {
+            return err(INVALID_OPTIONS, "Multi-update operations are not allowed when updating the shard key field.");
+        }
+        Ok(if to.len() == 1 && known {
             Goal::One(to.into_iter().next().unwrap())
         } else if many {
             Goal::Each(to)

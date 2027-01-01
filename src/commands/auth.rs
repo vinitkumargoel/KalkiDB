@@ -454,14 +454,18 @@ pub fn ranges_valid(list: &[u8]) -> Res<()> {
 /// May this user be signed in on this connection? One entry of the user's own list has to fit, and one of each of
 /// their roles' lists.
 pub fn admits(cat: &Catalog, u: &User, client: IpAddr, server: IpAddr) -> bool {
-    let fits = |list: &[u8]| {
-        list.is_empty()
-            || iter(list).any(|r| {
-                let side = |k: &[u8], ip| get(r.v, k).is_none_or(|e| e.items().any(|s| within(ip, s.as_str().unwrap_or(""))));
-                side(b"clientSource", client) && side(b"serverAddress", server)
-            })
-    };
-    fits(&u.limits) && rights::closure(cat, &u.roles).iter().all(|r| rights::role(cat, r).is_none_or(|r| fits(&r.limits)))
+    fits(&u.limits, client, server) && roles_admit(cat, &u.roles, client, server)
+}
+fn fits(list: &[u8], client: IpAddr, server: IpAddr) -> bool {
+    list.is_empty()
+        || iter(list).any(|r| {
+            let side = |k: &[u8], ip| get(r.v, k).is_none_or(|e| e.items().any(|s| within(ip, s.as_str().unwrap_or(""))));
+            side(b"clientSource", client) && side(b"serverAddress", server)
+        })
+}
+/// The same for the roles alone, which a certificate can name too.
+fn roles_admit(cat: &Catalog, roles: &[(String, String)], client: IpAddr, server: IpAddr) -> bool {
+    rights::closure(cat, roles).iter().all(|r| rights::role(cat, r).is_none_or(|r| fits(&r.limits, client, server)))
 }
 /// Makes a connection one of a member again.
 pub fn be_member(s: &mut Session) {
@@ -486,8 +490,9 @@ pub fn certificate(cat: &Catalog, sess: &mut Session, db: &str, asked: Option<&s
     let Some(c) = sess.cert.as_ref().filter(|c| db == "$external" && params::admits(X509) && asked.is_none_or(|a| a.is_empty() || a == c.name)) else { return auth_failed() };
     let name = c.name.clone();
     if !c.roles.is_empty() {
-        if sess.ids.iter().any(|id| *id != BY_CERT) {
-            return auth_failed(); // a connection has one user at a time
+        // (a connection has one user at a time)
+        if sess.ids.iter().any(|id| *id != BY_CERT) || !roles_admit(cat, &c.roles, sess.client, sess.server) {
+            return auth_failed();
         }
         (sess.users, sess.ids, sess.ver) = (vec![(name.clone(), db.into())], vec![BY_CERT], 0);
         return Ok(name);

@@ -4,7 +4,7 @@ use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::ab
 use crate::language::{meta, query::M};
 use crate::storage::store::Coll;
 use crate::types::{bson::*, show};
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{cell::Cell, sync::Arc, time::{Duration, Instant}};
 use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, LATE_TEXT, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::{self, GeoNear}, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
@@ -16,6 +16,8 @@ pub struct Agg {
     pub dry: bool,
     /// When the running command began to read from there.
     since: Option<Instant>,
+    /// How long it may do so.
+    turn: Duration,
     /// It stopped because its turn was over. There may be more at once.
     pub more: bool,
     /// The point in the change stream that the client has reached.
@@ -50,12 +52,34 @@ pub(super) const ALL: usize = usize::MAX;
 pub(super) const STEP: usize = 1 << 20;
 /// How long a change stream reads in one turn. Most of what it reads may be of no concern to it, and others wait for the thread.
 const TURN: Duration = Duration::from_millis(20);
+/// Where streams have read for longer than `OFTEN` of the last `LATELY`, each gets a shorter turn: with many that have much to read, the other
+/// clients of the thread would wait for all of them.
+const SHORT: Duration = Duration::from_millis(1);
+const OFTEN: Duration = Duration::from_millis(40);
+const LATELY: Duration = Duration::from_millis(200);
+thread_local! {
+    /// Since when, and how long streams have read on this thread since then.
+    static READ: Cell<(Option<Instant>, Duration)> = const { Cell::new((None, Duration::ZERO)) };
+}
+/// How long a stream may read now.
+fn turn() -> Duration {
+    let (since, all) = READ.get();
+    if since.is_some_and(|s| s.elapsed() < LATELY) && all > OFTEN { SHORT } else { TURN }
+}
+fn have_read(n: Duration) {
+    let (since, all) = READ.get();
+    READ.set(match since {
+        Some(s) if s.elapsed() < LATELY => (since, all + n),
+        // what was too much still counts for a while
+        _ => (Some(Instant::now()), all.saturating_sub(OFTEN).min(OFTEN) + n),
+    });
+}
 /// What a waiting cursor may keep of the memory for its results without a look at how much of it is in use.
 pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
     /// These stages, with nothing to read.
     fn new(stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, feed: None, dry: false, since: None, more: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, feed: None, dry: false, since: None, turn: TURN, more: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Runs stages over what comes from there.
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -228,9 +252,13 @@ impl Agg {
     }
     /// True at the end.
     fn fill_from_feed(&mut self, env: &mut Env, goal: &Goal) -> Res<bool> {
-        let Agg { feed: Some(source), pipe, dry, since, .. } = self else { return Ok(true) };
-        let since = *since.get_or_insert_with(Instant::now);
+        if self.since.is_none() {
+            (self.since, self.turn) = (Some(Instant::now()), turn());
+        }
+        let most = self.turn;
+        let Agg { feed: Some(source), pipe, dry, since: Some(since), .. } = self else { return Ok(true) };
         let mut end = pipe.closed;
+        source.want(goal.docs.saturating_sub(pipe.out.n));
         while !end && goal.wants(&pipe.out) {
             let mut part = vec![];
             let step = source.fill(env, &mut part)?;
@@ -238,7 +266,7 @@ impl Agg {
             match step {
                 Fed::More => {
                     end = pipe.closed;
-                    if source.waits() && since.elapsed() > TURN {
+                    if source.waits() && since.elapsed() > most {
                         break;
                     }
                 }
@@ -259,7 +287,9 @@ impl Agg {
     /// Gives back what the results so far took, before the cursor waits for its client.
     pub fn rest(&mut self) {
         self.pipe.ops.iter().for_each(|o| o.s.rest());
-        self.since = None;
+        if let Some(t) = self.since.take() {
+            have_read(t.elapsed());
+        }
         if let Some(f) = &mut self.feed {
             f.rest();
         }
@@ -272,13 +302,26 @@ impl Agg {
             self.pos = 0;
             let _ = out.mem.set(out.buf.len()); // it only gets less
         }
+        // a stream waits for as long as its client likes, and there can be very many of them
+        if let Some(f) = self.feed.as_ref().filter(|f| f.waits()) {
+            if out.buf.capacity() > 2 * (out.buf.len() - self.pos) {
+                out.buf = out.buf.split_off(self.pos);
+                out.buf.shrink_to_fit();
+                self.pos = 0;
+            }
+            let _ = out.mem.set(out.buf.capacity() + f.holds());
+        }
+    }
+    /// What it holds while it waits for its client, if it is a stream.
+    pub fn holds(&self) -> usize {
+        if self.tails() { self.pipe.out.mem.held() } else { 0 }
     }
     /// The next result, or None at the end.
     pub fn next(&mut self, env: &mut Env, ahead: usize) -> Res<Option<&[u8]>> {
         (self.dry, self.more) = (false, false);
         self.pipe.out.meta = self.tells;
         while self.pos >= self.pipe.out.buf.len() {
-            if !self.done && !self.dry && self.tails() && self.since.is_some_and(|t| t.elapsed() > TURN) {
+            if !self.done && !self.dry && self.tails() && self.since.is_some_and(|t| t.elapsed() > self.turn) {
                 (self.dry, self.more) = (true, true);
             }
             if self.done || self.dry {

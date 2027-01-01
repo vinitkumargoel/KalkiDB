@@ -18,9 +18,10 @@ pub use request::{Method, Request};
 pub use visit::{MAX_WASTE, Sent, Visit};
 
 use crate::base::report;
+use crate::commands::admin::guesses::household;
 use crate::commands::cmd::Server;
 use crowd::{Crowd, Flow};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -28,10 +29,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Connections of strangers: how many there may be, and from one address, unless it passes on those of others. When there are more, the
-/// oldest ends, once it had time enough to say something.
+/// oldest of the address that has most of them ends, once it had time enough to say something. That is less if the new one's has fewer.
 const MOST_NEW: usize = 512;
 const MOST_NEW_EACH: usize = 128;
 const ENOUGH: Duration = Duration::from_secs(1);
+const ENOUGH_OF_MANY: Duration = Duration::from_millis(100);
 
 /// What a service wants of the web server.
 pub struct Rules {
@@ -46,7 +48,7 @@ pub struct Rules {
     /// Only for a service that programs use, each with a key.
     pub programs: Option<Programs>,
 }
-/// Who comes to such a service has a place among `most` only once Visit::known has been called: before that, there are places for
+/// Who comes to such a service has a place among `most` only once Visit::known_as has been called: before that, there are places for
 /// strangers. With other services the web server sees to that as soon as it has the head of a request. A connection may stay after any answer, and requests may ask for the head alone, or have a body that comes in pieces.
 pub struct Programs {
     /// The whole answer, head and body, for a request that finds no place. Nothing of it has been read.
@@ -173,7 +175,7 @@ impl Site {
         let whole = self.service.rules().most;
         let most = if from.is_loopback() { whole } else { whole / 4 * 3 };
         let guests = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
-        let known = matches!(who, Who::Known | Who::Asks(_) | Who::Key(_));
+        let known = matches!(who, Who::Asks(_) | Who::Key(_));
         let (n, flow) = Some(()).filter(|_| !self.quits()).and_then(|_| self.crowd.enter(sock, who, most, whole, guests))?;
         Some((Place::Busy(n, known), flow))
     }
@@ -185,10 +187,17 @@ impl Site {
         // (each costs a thread, so a service with few places has few for strangers too)
         let rules = self.service.rules();
         let (most, most_each) = if rules.programs.is_some() { (MOST_NEW, MOST_NEW_EACH) } else { (rules.most.min(MOST_NEW), (rules.most / 2).min(MOST_NEW_EACH)) };
+        let free = from.is_loopback() || self.service.trusts(from);
+        let from = household(from);
         let mut all = lock(&self.strangers);
-        let each = all.len() >= most_each && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= most_each;
+        let each = all.len() >= most_each && !free && all.values().filter(|n| n.from == from).count() >= most_each;
         if each || all.len() >= most {
-            let old = all.iter().find(|n| !each || n.1.from == from).filter(|n| n.1.since.elapsed() >= ENOUGH).map(|n| *n.0)?;
+            let mut of: HashMap<IpAddr, usize> = HashMap::new();
+            all.values().for_each(|n| *of.entry(n.from).or_default() += 1);
+            let mine = of.get(&from).copied().unwrap_or(0);
+            let (busy, n) = if each { (from, mine) } else { of.into_iter().max_by_key(|o| o.1)? };
+            let enough = if n > mine + 1 { ENOUGH_OF_MANY } else { ENOUGH };
+            let old = all.iter().find(|n| n.1.from == busy).filter(|n| n.1.since.elapsed() >= enough).map(|n| *n.0)?;
             // (its own thread sees that and goes)
             let _ = all.remove(&old)?.sock.shutdown(std::net::Shutdown::Both);
         }

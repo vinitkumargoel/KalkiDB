@@ -49,6 +49,9 @@ pub(super) struct Status {
     pub(super) making: i64,
     /// Up to when everything is saved, by this server's clock.
     pub(super) upto: i64,
+    /// Up to when everything can be brought back, and since when that is known, where changes after it are missing. Only a full backup that
+    /// begins later ends this.
+    pub(super) gap: Option<(i64, i64)>,
     /// The same for the changes alone, without the content of files that they name.
     pub(super) changes: i64,
     /// Bytes of stored files that are still to be looked at, or sent.
@@ -80,6 +83,8 @@ pub(super) struct Keeper {
     /// The thread that sends stored files looks which of them the archive has, and will name the volumes that hold them. Held while
     /// volumes are deleted.
     reusing: Mutex<bool>,
+    /// Held while what is too old is deleted.
+    pub(super) trimming: Mutex<()>,
     over: AtomicBool,
     /// When the server can't wait for the backup any longer.
     end: Mutex<Option<Instant>>,
@@ -234,7 +239,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
         Told::default().failed(&plan, e);
     }
     let status = Mutex::new(Status { error, ..Status::default() });
-    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), reusing: Mutex::new(false), over: AtomicBool::new(false), end: Mutex::default() });
+    let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), reusing: Mutex::new(false), trimming: Mutex::default(), over: AtomicBool::new(false), end: Mutex::default() });
     let _ = srv.saving.set(keeper.clone());
     let changes: fn(&Keeper, &Server) = |k, srv| Follower::new(k, srv).run();
     let mut threads = vec![];

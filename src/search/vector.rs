@@ -214,13 +214,34 @@ impl Asked {
     pub fn score(&self, b: &[f64]) -> Option<f64> {
         match self.similarity {
             Similarity::Euclidean => Some(1.0 / (1.0 + apart(&self.v, b).sqrt())),
-            Similarity::Dot => Some((1.0 + dot(&self.v, b)) / 2.0),
+            Similarity::Dot => {
+                let sum = dot(&self.v, b);
+                if sum.is_finite() && sum.abs() < MOST {
+                    return Some((1.0 + sum) / 2.0);
+                }
+                // too large for a number on the way, if not at the end
+                let ((a, m), (b, n)) = (scaled(&self.v), scaled(b));
+                let sum = dot(&a, &b) * m * n;
+                Some((1.0 + if sum.is_nan() { 0.0 } else { sum.clamp(-MOST, MOST) }) / 2.0)
+            }
             Similarity::Cosine => {
                 let square = dot(b, b);
+                if !(self.square.is_normal() && square.is_normal()) {
+                    let ((a, m), (b, n)) = (scaled(&self.v), scaled(b));
+                    // now the largest number of each is 1
+                    return if m == 0.0 || n == 0.0 { None } else { Asked::new(a, self.similarity).score(&b) };
+                }
                 (self.square > 0.0 && square > 0.0).then(|| (1.0 + dot(&self.v, b) / (self.square.sqrt() * square.sqrt())) / 2.0)
             }
         }
     }
+}
+/// No score is larger, so that the difference of two is still a number.
+const MOST: f64 = f64::MAX / 4.0;
+/// A vector divided by its largest number, and that.
+fn scaled(v: &[f64]) -> (Vec<f64>, f64) {
+    let m = v.iter().fold(0.0, |m: f64, x| m.max(x.abs()));
+    (v.iter().map(|x| if m == 0.0 { 0.0 } else { x / m }).collect(), m)
 }
 /// The query vector, checked.
 pub fn query(e: &El, dims: usize, similarity: Similarity) -> Res<Vec<f64>> {
@@ -244,6 +265,11 @@ mod tests {
         assert_eq!(score(&[1.0, 0.0], &[-1.0, 0.0], Similarity::Cosine), Some(0.0));
         assert_eq!(score(&[0.0, 0.0], &[3.0, 4.0], Similarity::Euclidean), Some(1.0 / 6.0));
         assert_eq!(score(&[1.0, 0.0], &[1.0, 0.0], Similarity::Dot), Some(1.0));
+        assert_eq!(score(&[1e308, 1e308], &[1.0, 1.0], Similarity::Cosine).map(|s| (s * 1e9).round() / 1e9), Some(1.0));
+        assert_eq!(score(&[5e-324, 0.0], &[1.0, 0.0], Similarity::Cosine), Some(1.0));
+        assert!(score(&[1e308, 1e308], &[1e308, 1e308], Similarity::Dot).unwrap().is_finite());
+        assert!(score(&[1e308, 1e308], &[1e308, -1e308], Similarity::Dot).unwrap().is_finite());
+        assert_eq!(score(&[1e308], &[-1e308], Similarity::Euclidean), Some(0.0));
     }
     /// Arrays are read the same way whether they are as drivers write them or not, and so is binary data.
     #[test]

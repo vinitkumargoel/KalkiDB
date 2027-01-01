@@ -158,6 +158,14 @@ impl Take {
         s.stop = true;
         s.done || s.failed.is_some()
     }
+    /// Does it bring documents into this very collection?
+    pub fn fills(&self, ns: &str) -> bool {
+        self.into == ns
+    }
+    /// Would this document be one of those?
+    pub fn brings(&self, d: &[u8]) -> bool {
+        in_ranges(&self.range_here)(d)
+    }
     fn stopped(&self) -> Res<()> {
         if self.st.lock().unwrap().stop || crate::base::stop::stopped() { err(INTERRUPTED, "the move was called off") } else { Ok(()) }
     }
@@ -200,7 +208,7 @@ impl Take {
         shard.coming(&self.ns);
         // a query that saw neither has its snapshot by now
         std::thread::sleep(Duration::from_millis(50));
-        let (lo, hi) = (key.bound(min), key.bound(max));
+        let (lo, hi) = (key.bound(min), key.below(max));
         // when they were here before, somebody may still be reading them
         let me = shard.name(srv)?;
         let end = Instant::now() + Duration::from_secs(10);
@@ -215,7 +223,7 @@ impl Take {
         shard::delete_range(own, &self.ns, &key, min, max)?;
         // older marks go; this one stays, so queries go on looking at whose a document is
         for d in state::rows(srv, RANGES, vec![])? {
-            let within = key.bound(opt_doc(&d, "min")) >= lo && key.bound(opt_doc(&d, "max")) <= hi;
+            let within = key.bound(opt_doc(&d, "min")) >= lo && key.below(opt_doc(&d, "max")) <= hi;
             let same = get(&d, b"uuid").is_some_and(|u| u.v == self.uuid);
             if same && within && opt_str(&d, "_id") != Some(&self.id) {
                 remove(own, opt_str(&d, "_id").unwrap_or(""))?;
@@ -497,34 +505,42 @@ impl Copy<'_> {
         for s in self.t.donors.iter().filter(|s| s.id != self.t.from.id) {
             read(s, &s.primary(Instant::now() + mesh::PATIENCE)?)?;
         }
-        self.own.ask(
-            &doc(|o| {
-                o.str("delete", coll);
-                let a = o.begin_el(ARRAY, b"deletes");
-                let x = o.begin_el(DOC, b"0");
-                among(o, "q");
-                o.i32("limit", 0);
-                o.end(x);
-                o.end(a);
-                o.doc("_range", &self.t.range_here);
-                o.bool("_quiet", true);
-                let w = o.begin_el(DOC, b"writeConcern");
-                o.i32("w", 1);
-                o.end(w);
-                o.str("$db", db);
-            }),
-            LONG,
-        )
-        .and_then(mesh::no_write_error)?;
-        let twice = self.store(&docs)?;
-        if twice.is_empty() { Ok(()) } else { err(DUP, format!("two shards have a document of {} with the _id {}", self.t.ns, crate::types::show::json(&twice[0].el()))) }
+        loop {
+            self.own.ask(
+                &doc(|o| {
+                    o.str("delete", coll);
+                    let a = o.begin_el(ARRAY, b"deletes");
+                    let x = o.begin_el(DOC, b"0");
+                    among(o, "q");
+                    o.i32("limit", 0);
+                    o.end(x);
+                    o.end(a);
+                    o.doc("_range", &self.t.range_here);
+                    o.bool("_quiet", true);
+                    let w = o.begin_el(DOC, b"writeConcern");
+                    o.i32("w", 1);
+                    o.end(w);
+                    o.str("$db", db);
+                }),
+                LONG,
+            )
+            .and_then(mesh::no_write_error)?;
+            let twice = self.store(&docs)?;
+            if twice.is_empty() {
+                return Ok(());
+            }
+            // it may only be what the document left here when it got another shard key and went
+            if self.t.into != self.t.ns || !shard::clear(self.srv, &self.t.ns, &twice)? {
+                return err(DUP, format!("two shards have a document of {} with the _id {}", self.t.ns, crate::types::show::json(&twice[0].el())));
+            }
+        }
     }
 }
 /// Does a document lie in one of these `ranges` of this `key`? In doubt it does, and without ranges everything does.
 fn in_ranges(d: &[u8]) -> impl Fn(&[u8]) -> bool {
     let key = Key::parse(opt_doc(d, "key"));
     let none = get(d, b"ranges").is_none();
-    let all: Vec<_> = get(d, b"ranges").iter().flat_map(|a| a.items()).map(|x| (key.bound(opt_doc(x.v, "min")), key.bound(opt_doc(x.v, "max")))).collect();
+    let all: Vec<_> = get(d, b"ranges").iter().flat_map(|a| a.items()).map(|x| (key.bound(opt_doc(x.v, "min")), key.below(opt_doc(x.v, "max")))).collect();
     move |d| {
         let whole = iter(&key.names(d)).filter(|e| e.key != b"_id").count() >= key.fields.iter().filter(|f| *f.0.s != *"_id").count();
         none || !whole || key.of(d).is_ok_and(|k| all.iter().any(|(lo, hi)| k >= *lo && k < *hi))

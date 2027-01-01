@@ -403,6 +403,10 @@ impl Db {
             }
         }
         write_doc(&file, &o)?;
+        if !self.log.replicated() {
+            // Room for the next one: a collection can be dropped on a full disk then. (A set's log has the change, which will do.)
+            _ = crate::base::sys::private_to_write(&self.dir.join("catalog.new")).and_then(|mut f| io::Write::write_all(&mut f, &vec![0; o.len() + 8]));
+        }
         cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);

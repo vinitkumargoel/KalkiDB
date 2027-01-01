@@ -55,7 +55,7 @@ Wrong passwords are slowed down as at the other doors, and after a few on one co
 ## What is different from a disk
 
 - **A file is there once it is whole.** Until the program closes it, everybody sees the old one. A connection that breaks leaves nothing, and the old file stays.
-- **Files are written from beginning to end.** Adding to a file, going on with a part of one, and cutting one all work, and store it anew. Going back to change what was just written is refused.
+- **Files are written from beginning to end.** Adding to a file, going on with a part of one, and cutting one all work, and store it anew. Going back to change what was just written is refused, and so are gaps of more than 64 MB in all beside what was sent.
 - **Renaming a folder** moves its files one after the other. If that breaks off, some are in the old folder and some in the new one, and none is lost. In a bucket with versions, or from one bucket into another, a rename copies the file.
 - **A folder** is only there with a file in it, or if it was made with `mkdir`.
 - **Permissions and owners** are taken without an error and not kept. Times are, as `mtime` in the file's own words, where rclone has them over S3 too.

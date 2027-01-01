@@ -225,11 +225,12 @@ impl Log {
             return at;
         }
         if let Err(e) = r {
+            _ = std::fs::File::create(self.dir.join(super::list::UNSURE)); // for the next start, see settle()
             fail::leave(format_args!("flushing to disk failed: {e}"));
             return at;
         }
         // (the list was written above when the server stops)
-        if stopping { self.forget_reached() } else { self.note_reached(at) }
+        if stopping && self.owed.lock().unwrap().is_none() { self.forget_reached() } else { self.note_reached(at) }
         self.fsyncs.fetch_add(1, Relaxed);
         self.safe_ts.fetch_max(ts, Release);
         self.synced.store(upto, SeqCst);
@@ -247,6 +248,7 @@ impl Log {
             // the data has its room
             Err(e) if sys::no_space(&e) => {
                 eprintln!("the disk is full: the list of data files is not up to date");
+                self.owed.lock().unwrap().get_or_insert(at);
                 Ok(())
             }
             r => r,
@@ -377,7 +379,8 @@ impl Log {
                 if !fail::over()
                     && let Err(e) = self.owe()
                 {
-                    fail::leave(format_args!("flushing to disk failed: {e}"));
+                    _ = std::fs::File::create(self.dir.join(super::list::UNSURE)); // for the next start, see settle()
+            fail::leave(format_args!("flushing to disk failed: {e}"));
                 }
                 self.second.fetch_add(1, Relaxed);
                 _ = self.cold.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));

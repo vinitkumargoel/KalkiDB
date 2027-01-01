@@ -127,10 +127,14 @@ def web_pages_get_nothing(b):
 @test
 def guessing_is_slow(b):
     _, _, port = lab(b)
-    seen = [ask(port, user=("prometheus", f"guess {i}"))[0] for i in range(14)]
-    assert seen[:10] == [401] * 10 and 429 in seen, seen
-    status, head, _ = ask(port, user=WATCHER)
-    assert status == 429 and int(head["Retry-After"]) >= 1, (status, head)
+    begun = time.monotonic()
+    same([ask(port, user=("prometheus", f"guess {i}"))[0] for i in range(14)], [401] * 14)
+    took = time.monotonic() - begun
+    assert took > 4, took   # (1, 2 and 2 seconds; ten are free)
+    # the right one has to wait as well, and gets in
+    begun = time.monotonic()
+    same(ask(port, user=WATCHER)[0], 200)
+    assert .5 < time.monotonic() - begun < 5
     same(ask(port, "/health")[0], 200)   # a load balancer goes on
 
 

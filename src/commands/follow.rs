@@ -211,6 +211,8 @@ pub struct Stream {
     sought: bool,
     /// Records read and not yet looked at, and the optime of their group.
     todo: VecDeque<(At, u64, i64, u32)>,
+    /// How many of them to look at next.
+    step: usize,
     /// The optime of the last record looked at, and how many events there have been at it.
     count: (u64, u32),
     /// Up to here everything has been given or passed over.
@@ -258,7 +260,7 @@ impl Stream {
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
         let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), step: AHEAD, count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
     }
     /// Drops the event begun at `d` when the filter behind the stream doesn't let it through anyway.
     fn passed_over(&self, out: &mut Vec<u8>, d: usize) -> bool {
@@ -296,11 +298,15 @@ impl Stream {
     fn meets(&mut self, ts: u64, wanted: bool) -> Res<()> {
         if self.sought && ts == self.from.ts && self.count.1 == self.from.n {
             if !wanted {
-                return err(CHANGE_STREAM_FATAL_ERROR, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\", _typeBits: BinData(0, \"828000\")}}", self.from.hex()));
+                return self.unknown();
             }
             self.sought = false;
         }
         Ok(())
+    }
+    /// The event that it is to go on after is none of its own.
+    fn unknown<T>(&self) -> Res<T> {
+        err(CHANGE_STREAM_FATAL_ERROR, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\", _typeBits: BinData(0, \"828000\")}}", self.from.hex()))
     }
     /// The events that one record stands for.
     fn record(&mut self, db: &Db, r: &Rec, (ts, wall, which): (u64, i64, u32), out: &mut Vec<u8>, looks: &mut Vec<Look>) -> Res<()> {
@@ -547,11 +553,19 @@ impl Feed for Stream {
         {
             let log = &env.db.log;
             let _still = log.reading.read().unwrap();
-            for _ in 0..AHEAD {
+            let some = self.step;
+            self.step = (2 * some).min(AHEAD);
+            for _ in 0..some {
                 if out.len() - start > AHEAD_BYTES || self.ended {
                     break;
                 }
                 let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
+                if self.sought && ts > self.from.ts {
+                    if self.count.0 != self.from.ts || self.count.1 < self.from.n {
+                        return self.unknown(); // there were fewer at that time
+                    }
+                    self.sought = false;
+                }
                 if log.info(a.off).seq.load(Acquire) != a.seq {
                     return overtaken();
                 }
@@ -570,6 +584,17 @@ impl Feed for Stream {
             self.token = self.token.max(Token::before(next));
         }
         Ok(if self.ended { Fed::End } else { Fed::More })
+    }
+    fn want(&mut self, n: usize) {
+        self.step = n.clamp(16, AHEAD);
+    }
+    fn rest(&mut self) {
+        if self.todo.capacity() > 2 * self.todo.len() {
+            self.todo.shrink_to_fit();
+        }
+    }
+    fn holds(&self) -> usize {
+        size_of::<Stream>() + self.todo.capacity() * size_of::<(At, u64, i64, u32)>()
     }
     fn waits(&self) -> bool {
         true

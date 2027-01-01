@@ -8,7 +8,7 @@ use crate::types::dec::Dec;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A record, as an expression sees it.
 pub enum Row<'a> {
@@ -22,19 +22,31 @@ pub struct Eval<'a> {
     pub sums: &'a [Val<'static>],
     pub clock: &'a Clock,
 }
+/// One record may take so long.
+const RECORD: Duration = Duration::from_secs(20);
 /// The time that a query may take. Comparing long texts with patterns can take long within one record.
 pub struct Clock {
     pub until: Instant,
     /// The moment for UTCNOW: the same for all records.
     now: i64,
     steps: Cell<u32>,
+    /// When the record that is looked at has had its time.
+    record: Cell<Instant>,
 }
 impl Clock {
     pub fn new(until: Instant) -> Clock {
-        Clock { until, now: now_ms(), steps: Cell::new(0) }
+        Clock { until, now: now_ms(), steps: Cell::new(0), record: Cell::new(until) }
+    }
+    /// Another record comes. Only between two of them is it seen whether anybody still waits for the answer, so none may take for ever.
+    pub fn next(&self) {
+        self.record.set(Instant::now() + RECORD);
     }
     pub fn look(&self) -> Done<()> {
-        if Instant::now() < self.until { Ok(()) } else { bad("Busy", "The query took too long and was stopped. Look at less with a scan range, or at a smaller file.") }
+        let now = Instant::now();
+        if now >= self.record.get() && self.record.get() < self.until {
+            return bad("Busy", "The query took too long for one line or document of the file, and was stopped. A simpler pattern for LIKE helps.");
+        }
+        if now < self.until { Ok(()) } else { bad("Busy", "The query took too long and was stopped. Look at less with a scan range, or at a smaller file.") }
     }
     fn spend(&self, n: usize) -> Done<()> {
         let all = self.steps.get().saturating_add(n.min(1 << 30) as u32);

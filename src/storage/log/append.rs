@@ -361,7 +361,15 @@ impl Log {
             t.rushed = want < SEG;
             want = SEG;
         }
-        self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
+        if let Err(e) = self.while_held(|| sys::reserve_room(&t.file, t.alloc, want)) {
+            // on a full disk there may still be enough for this one, which perhaps makes room
+            let least = (t.pos + size).next_multiple_of(sys::GRAIN).min(SEG);
+            if !sys::no_space(&e) || least >= want {
+                return Err(e);
+            }
+            want = least;
+            self.while_held(|| sys::reserve_room(&t.file, t.alloc, want))?;
+        }
         if sys::DIRECT {
             self.map_to_write(t.slot, &t.file, t.alloc, want)?;
         }

@@ -7,7 +7,7 @@ use std::io;
 use std::fs::File;
 use std::path::PathBuf;
 use super::{DEL, Log, OP, PUT, RHDR, SEG, SHDR, SLOTS, STAMP};
-use super::list::{read_list, slot_of};
+use super::list::{read_list, read_reached, slot_of};
 use super::record::{Rec, fold, fold_1, rec_size};
 use super::recover::{Head, header};
 use std::sync::atomic::Ordering::*;
@@ -57,6 +57,11 @@ impl Salvage {
         let missing = list.is_none() && s.said.is_empty();
         let (end, listed) = list.unwrap_or_default();
         let segs = s.segments(&listed)?;
+        // a flush may have got further than the list says
+        let end = read_reached(&s.log.dir).map_or(end, |r| r.max(end));
+        if end.0 > 0 && !listed.contains(&end.0) && !segs.iter().any(|g| g.seq.is_none_or(|q| q >= end.0)) {
+            s.said.push(format!("a data file, segment number {}, is missing, which held {} bytes", end.0, end.1));
+        }
         // older versions wrote it when the first segment was full, at the latest
         if missing && segs.iter().any(|g| g.seq != Some(1) || g.head.as_ref().is_some_and(|h| h.listed)) {
             s.said.push("list: the file is missing, so another missing data file would go unnoticed".into());

@@ -200,7 +200,7 @@ impl Repl {
         let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return };
         let limit = st.timeout();
         let ready = |i: usize| c.members[i].fresh && st.others[i].up(limit) && st.others[i].role == Role::Secondary && st.others[i].applied.ts > 0;
-        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| self.spread(st)) else { return };
+        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| self.spread(st) && self.has_all(srv, st)) else { return };
         let mut c = c.clone();
         c.members[i].fresh = false;
         (c.version, c.term) = (c.version + 1, st.kept.term);
@@ -210,7 +210,7 @@ impl Repl {
             Err(e) => eprintln!("replication: cannot store that the vote of {host} counts: {}", e.msg),
         }
     }
-    /// Is the configuration in force, and everything written before it, on a majority?
+    /// Is the configuration in force on a majority?
     fn spread(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return true };
         let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.vote() && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
@@ -277,8 +277,11 @@ pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let force = opt_bool(cx.body, "force", false);
-    if !force && r.primary() && !r.wait_for(cx, |st| r.spread(st))? {
-        return err(CURRENT_CONFIG_NOT_COMMITTED_YET, "Cannot run replSetReconfig because the current config is not majority committed.");
+    if !force && r.primary() && !r.wait_for(cx, |st| r.spread(st) && (st.role != Role::Primary || r.has_all(cx.srv, st)))? {
+        return err(
+            CURRENT_CONFIG_NOT_COMMITTED_YET,
+            "Cannot run replSetReconfig because the current config is not majority committed, or a majority of its members does not have all writes that were confirmed before it.",
+        );
     }
     let (old, term) = {
         let st = r.lock();

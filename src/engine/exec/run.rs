@@ -27,6 +27,7 @@ pub struct Run {
     pub view: Option<View>,
     /// Query settings that hold for the command.
     pub settings: Option<Arc<dyn Settings>>,
+    pub apart: Option<Arc<super::rules::Apart>>,
     /// Whether what does not fit in memory may go to disk.
     pub on_disk: bool,
     /// How well the document being given matches a $text.
@@ -36,7 +37,7 @@ pub struct Run {
 }
 impl Default for Run {
     fn default() -> Run {
-        Run { limits: Limits::default(), count: Count::default(), writes: Writes::default(), planned: Planned::default(), columns: cols::Asking::default(), view: None, settings: None, on_disk: true, score: None, reads: None }
+        Run { limits: Limits::default(), count: Count::default(), writes: Writes::default(), planned: Planned::default(), columns: cols::Asking::default(), view: None, settings: None, apart: None, on_disk: true, score: None, reads: None }
     }
 }
 /// How long it may go on, and in which thread. `Run::tick` looks at these.

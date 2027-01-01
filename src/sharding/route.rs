@@ -136,6 +136,15 @@ impl Key {
             o
         })
     }
+    /// The same for an upper bound, which documents stay below. The highest one of all has nothing above it, so that a document with a
+    /// MaxKey in each field is still below it.
+    pub fn below(&self, d: &[u8]) -> Vec<u8> {
+        let mut b = self.bound(d);
+        if iter(d).count() == self.fields.len() && iter(d).all(|e| e.t == MAXKEY) {
+            b.push(0xff);
+        }
+        b
+    }
     /// The bound of a chunk that begins with this document's key.
     pub fn bound_of(&self, d: &[u8]) -> Res<Vec<u8>> {
         let v = self.values(d)?;

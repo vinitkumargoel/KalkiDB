@@ -26,7 +26,7 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
 | --- | --- |
 | `--backupEvery <seconds>` | how often changes are sent (default: 10). So much can be lost with the machine |
 | `--backupFull <hours>` | how often a full backup is made (default: 24). The more often, the faster a restore |
-| `--backupKeep <days>` | any moment of so many days can be brought back (default: 7). What is older is deleted |
+| `--backupKeep <days>` | any moment of so many days can be brought back (default: 7). What is older is deleted, also when there is no room for a new one |
 | `--backupKey <file>` | encrypt everything with the secret in this file. **Without that file nobody can read the backup, you included** |
 
 - **It needs `--replSet`,** if only as a set of one member (then `rs.initiate()` once). Without it there is no log of changes, and only the full backups are made.

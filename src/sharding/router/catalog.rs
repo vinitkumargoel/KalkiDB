@@ -189,6 +189,8 @@ impl<'a> R<'a, '_> {
         let d = doc(|o| {
             f(o);
             put_majority(o);
+            // what this command gives up must not be decided later, when others have gone on
+            mesh::put_left(o);
             o.str("$db", "admin");
         });
         let set = self.m.config()?;
@@ -387,8 +389,7 @@ impl<'a> R<'a, '_> {
             for s in docs {
                 let k = opt_doc(s, "key");
                 if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::prefixes(&t.key.doc, k) {
-                    let j = |d: &[u8]| show::json(&El { t: DOC, key: b"", v: d });
-                    return err(CANNOT_CREATE_INDEX, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(k), j(&t.key.doc)));
+                    return not_unique(k, t);
                 }
             }
             Ok(())
@@ -405,23 +406,30 @@ impl<'a> R<'a, '_> {
         self.everywhere(o, false, |me, r, t| {
             let x = opt_doc(me.cx.body, "index");
             let which = get(x, b"name").or_else(|| get(x, b"keyPattern")).unwrap_or(El::MISSING);
+            if opt_bool(x, "unique", false) || opt_bool(x, "prepareUnique", false) {
+                for list in me.indexes(r, t)? {
+                    if let Some(i) = mesh::batch(&list).find(|i| named(i, &which) && !cluster::prefixes(&t.key.doc, opt_doc(i, "key"))) {
+                        return not_unique(opt_doc(i, "key"), t);
+                    }
+                }
+            }
             if opt_bool(x, "hidden", false) && me.loses(r, t, |i| named(i, &which))? { err(INVALID_OPTIONS, "Can't hide the only compatible index for this collection's shard key") } else { Ok(()) }
         })
     }
-    /// Would some shard have no index for the shard key without those that go? The shards need not have the same ones: a unique index
-    /// may have failed on some.
-    fn loses(&self, r: &Route, t: &Table, goes: impl Fn(&[u8]) -> bool) -> Res<bool> {
+    /// What each shard that has the collection says to listIndexes.
+    fn indexes(&self, r: &Route, t: &Table) -> Res<Vec<Vec<u8>>> {
         let bare = doc(|o| {
             o.str("listIndexes", self.cx.arg.as_str().unwrap_or(""));
             r.stamp(o);
             self.m.put_common(o, self.cx.db);
         });
-        for at in t.owners() {
-            // to take a failure for an empty list would let anything pass
-            let list = match self.one(at, bare.clone(), false) {
-                Err(e) if e.code == NS_NOT_FOUND => continue,
-                r => r?,
-            };
+        // to take a failure for an empty list would let anything pass
+        t.owners().iter().map(|at| self.one(at, bare.clone(), false)).filter(|d| !matches!(d, Err(e) if e.code == NS_NOT_FOUND)).collect()
+    }
+    /// Would some shard have no index for the shard key without those that go? The shards need not have the same ones: a unique index
+    /// may have failed on some.
+    fn loses(&self, r: &Route, t: &Table, goes: impl Fn(&[u8]) -> bool) -> Res<bool> {
+        for list in self.indexes(r, t)? {
             let mut good = mesh::batch(&list).filter(|i| cluster::serves(i, &t.key.doc) && !opt_bool(i, "hidden", false)).peekable();
             if good.peek().is_some() && good.all(|i| opt_str(i, "name") != Some("_id_") && goes(i)) {
                 return Ok(true);
@@ -433,14 +441,12 @@ impl<'a> R<'a, '_> {
         let db = self.cx.db.to_string();
         // before any answer that tells whether there is such a database
         let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
-        let r = self.route(&db)?;
-        if r.home.is_none() {
-            return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o);
-        }
-        let mut g = repeat(self.m, &[&db], true, || {
+        // (it may be dropped between two tries)
+        let g = repeat(self.m, &[&db], true, || {
             let r = self.route(&db)?;
-            open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)
+            r.home.as_ref().map(|_| open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)).transpose()
         })?;
+        let Some(mut g) = g else { return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o) };
         let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
         let kind = if own {
             let mut v = vec![];
@@ -693,6 +699,11 @@ impl<'a> R<'a, '_> {
     }
 }
 /// Is this index, as listIndexes tells of it, the one with this name or key?
+/// Equal keys may be on different shards, and none of them would notice.
+fn not_unique<T>(key: &[u8], t: &Table) -> Res<T> {
+    let j = |d: &[u8]| show::json(&El { t: DOC, key: b"", v: d });
+    err(CANNOT_CREATE_INDEX, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(key), j(&t.key.doc)))
+}
 fn named(i: &[u8], e: &El) -> bool {
     if e.t == DOC { opt_doc(i, "key") == e.v } else { opt_str(i, "name") == e.as_str() }
 }

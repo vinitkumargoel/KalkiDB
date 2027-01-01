@@ -255,7 +255,7 @@ impl Sizes {
 }
 /// Nobody else can open the directory for as long as the file is.
 pub(super) fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
-    let f = std::fs::File::options().write(true).create(true).truncate(false).open(Path::new(dir).join("lock"))?;
+    let f = crate::base::sys::private_kept(&Path::new(dir).join("lock"))?;
     f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
     Ok(f)
 }
@@ -471,8 +471,9 @@ impl Db {
         crate::base::sys::private_dirs(dir.as_ref())?;
         let lock = lock_dir(dir)?;
         let at = Path::new(dir);
+        let unsure = fail::again() || crate::storage::log::unsure(at);
         // Nothing has changed since the server stopped? Then the files need not be read.
-        let mut fast = if cut.is_none() && !fail::again() { crate::storage::saved::fast(at) } else { None };
+        let mut fast = if cut.is_none() && !unsure { crate::storage::saved::fast(at) } else { None };
         if fast.is_none() {
             crate::storage::log::readable(at)?; // before anything else is read
         }
@@ -481,7 +482,7 @@ impl Db {
         if let Some((_, what)) = half.iter().find(|h| at.join(h.0).exists() && !at.join("catalog").exists()) {
             return Err(io::Error::other(format!("a {what} into this directory was cut short, and its data is not complete. Delete the directory and run the {what} again")));
         }
-        if fail::again() {
+        if unsure {
             crate::storage::log::settle(at)?;
         }
         let old = older_catalogs(dir)?;

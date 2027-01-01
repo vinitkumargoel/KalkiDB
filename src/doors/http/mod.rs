@@ -16,7 +16,7 @@ use crate::commands::recent;
 use crate::doors::keys::Barred;
 use crate::doors::limits::Unknown;
 use crate::doors::proxies::Proxies;
-use crate::doors::web_server::{self, Answer, MAX_WASTE, Method, Peer, Programs, Request, Rules, Service, Visit};
+use crate::doors::web_server::{self, Answer, MAX_WASTE, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::types::bson::*;
 use apps::App;
 use places::{MAX_BODY, Places, Room, Running};
@@ -145,7 +145,7 @@ impl Programming {
             Ok(a) => a,
             Err(no) => return Ok(Err(no.into())),
         };
-        if !v.known()? {
+        if !v.known_as(Who::Key(app.key.id.clone()))? {
             return Ok(Err(busy(r).into()));
         }
         if !reads(r) {
@@ -158,14 +158,18 @@ impl Programming {
         })
     }
     fn command(&self, v: &mut Visit, r: &Request, peer: &Peer, app: &App, mut place: Running) -> io::Result<Answer> {
-        let mut room = self.0.places.room();
-        let a = match v.body_within(r, MAX_BODY, &mut |n| room.more(n))? {
+        let (mut room, mut full) = (self.0.places.room(app), false);
+        let has = &mut |n| {
+            full = !room.more(n);
+            !full
+        };
+        let a = match v.body_within(r, MAX_BODY, has)? {
             Some(body) => {
                 v.stay(!r.closes);
                 let c = Caller { places: &self.0.places, srv: v.server(), app, r, peer, there: &|| !v.gone() };
                 answer(&c, &mut place, body, &mut room)
             }
-            None if r.len > MAX_BODY || r.chunked => refuse(r, "413 Content Too Large", BSON_OBJECT_TOO_LARGE, "A request can have 24 MB. Send large amounts in several."),
+            None if !full => refuse(r, "413 Content Too Large", BSON_OBJECT_TOO_LARGE, "A request can have 24 MB. Send large amounts in several."),
             None => busy(r),
         };
         v.hold((place, room));
@@ -216,7 +220,8 @@ fn answer(c: &Caller, place: &mut Running, body: Vec<u8>, room: &mut Room) -> An
     });
     let a = done.unwrap_or_else(|no| no.answer(c.r));
     if !room.more(a.body.len()) && a.body.len() > SMALL {
-        return refuse(c.r, "500 Internal Server Error", EXCEEDED_MEMORY_LIMIT, "The command ran, but the server has no room for so large an answer now. Ask for less, or later.");
+        run.end_cursors();
+        return refuse(c.r, "500 Internal Server Error", EXCEEDED_MEMORY_LIMIT, "The command ran, but the server has no room for so large an answer now. A cursor that it read from has ended. Ask for less, or later.");
     }
     a
 }

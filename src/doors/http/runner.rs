@@ -5,6 +5,7 @@ use super::replies::{BAD, LIMIT, No};
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{Server, Session};
+use crate::commands::transactions::most_sessions;
 use crate::doors::run;
 use crate::doors::web_server::{Peer, Request};
 use crate::types::bson::*;
@@ -106,11 +107,35 @@ pub(super) struct Runner<'a> {
     c: &'a Caller<'a>,
     sess: Session,
     until: Instant,
+    /// The cursors that its commands have read from and left open.
+    left: Vec<i64>,
+    /// The session of the door that its transaction has.
+    pub own: Option<[u8; 16]>,
 }
 impl<'a> Runner<'a> {
     pub fn new(c: &'a Caller<'a>) -> Runner<'a> {
         let sess = run::session(c.srv, &format!("KalkiDB HTTP {}", c.app.key.label), c.peer, Some(&c.app.key.known()));
-        Runner { c, sess, until: Instant::now() + Duration::from_secs(c.app.seconds() as u64) }
+        Runner { c, sess, until: Instant::now() + Duration::from_secs(c.app.seconds() as u64), left: vec![], own: None }
+    }
+    /// The key may have been stopped or replaced since it was shown: a body can take its time, and so can the commands before this one.
+    fn may(&self) -> Result<(), No> {
+        let (c, k) = (self.c, &self.c.app.key);
+        let Ok(cat) = c.srv.db.catalog() else { return Ok(()) };
+        if k.now(&cat).is_some_and(|k| k.barred(&cat, c.peer.client, c.peer.server).is_none()) {
+            return Ok(());
+        }
+        Err(No::new("403 Forbidden", UNAUTHORIZED, "This key has been stopped, replaced or changed, or has expired, since the request began."))
+    }
+    /// What these gave won't arrive, so nobody may go on behind it as if it had.
+    pub fn end_cursors(&mut self) {
+        let all = std::mem::take(&mut self.left);
+        if !all.is_empty() {
+            self.finish(&doc(|o| {
+                o.str("killCursors", "$cmd.aggregate");
+                o.raw(ARRAY, b"cursors", &V::array(all.into_iter().map(V::i64)).b);
+                o.str("$db", "admin");
+            }));
+        }
     }
     /// The milliseconds that are left of it.
     pub fn left(&self) -> i64 {
@@ -127,7 +152,16 @@ impl<'a> Runner<'a> {
         if left == 0 {
             return Err(late());
         }
+        self.may()?;
         let (places, a) = (self.c.places, self.c.app);
+        if get(body, b"txnNumber").is_some()
+            && let Some(id) = get(body, b"lsid").filter(|l| l.t == DOC).and_then(|l| get(l.v, b"id"))
+            && name_of(body) != "abortTransaction"
+            && self.own.is_none()
+            && !places.names(a, id.v, most_sessions())
+        {
+            return Err(No::new(LIMIT, TOO_MANY_LOGICAL_SESSIONS, "This key has used too many sessions in the last half hour. Use a session again once its transaction is over."));
+        }
         let old = (name_of(body) == "getMore").then(|| opt_int(body, "getMore", 0));
         old.iter().for_each(|id| places.cursor_wanted(a, *id));
         let was = work::mine();
@@ -136,6 +170,7 @@ impl<'a> Runner<'a> {
         old.iter().for_each(|id| places.cursor_left(a, *id));
         // (once it has ended, `cursor_opened` finds out when it matters)
         if let Some(id) = o.as_ref().and_then(|o| get(get(o, b"cursor")?.v, b"id")?.as_i64()).filter(|i| *i != 0) {
+            self.left.push(id);
             self.keep(body, id, more)?;
         }
         o.ok_or_else(late)

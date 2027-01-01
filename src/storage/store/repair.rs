@@ -476,7 +476,6 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
         put_list(o, "roles", old.stored.roles.iter().cloned());
     });
     write_doc(&to.join("catalog"), &o)?;
-    std::fs::remove_file(to.join(STAGE))?;
 
     tell("opening the copy to check it");
     drop(own);
@@ -487,6 +486,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     if got != docs {
         return no(format!("the copy opens, but has {got} documents instead of {docs}"));
     }
+    std::fs::remove_file(to.join(STAGE))?;
     Ok(Outcome { docs, colls: n, lost, notes })
 }
 

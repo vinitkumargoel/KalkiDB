@@ -50,7 +50,16 @@ pub struct Parser<'a> {
     captured: Vec<Name>,
     /// Where the last token that is not a semicolon ended.
     pub solid: usize,
+    /// How many tokens there have been, and where the furthest of them starts: some are read again.
+    count: usize,
+    far: usize,
 }
+/// How many tokens a program may have, and what each can take as a tree and as instructions. All of them together stay within what a
+/// script may hold.
+pub const MOST_TOKENS: usize = crate::scripts::vm::MAX_HEAP / TOKEN;
+pub const TOKEN: usize = 200;
+/// What is wrong with a program that has more.
+pub const TOO_LONG: &str = "out of memory";
 #[derive(Default)]
 struct Ctx {
     vars: Vec<Name>,
@@ -109,7 +118,26 @@ impl<'a> Parser<'a> {
         Parser::of(src, false)
     }
     pub fn of(src: &'a str, hidden: bool) -> R<Parser<'a>> {
-        let mut p = Parser { s: src.as_bytes(), src, i: 0, t: Token::Eof, at: 0, end: 0, nl: false, names: vec![], find: HashMap::new(), funs: vec![], captured: vec![], solid: 0, depth: 0, low: 0, hidden, shell: false };
+        let mut p = Parser {
+            s: src.as_bytes(),
+            src,
+            i: 0,
+            t: Token::Eof,
+            at: 0,
+            end: 0,
+            nl: false,
+            names: vec![],
+            find: HashMap::new(),
+            funs: vec![],
+            captured: vec![],
+            solid: 0,
+            depth: 0,
+            low: 0,
+            hidden,
+            shell: false,
+            count: 0,
+            far: 0,
+        };
         for n in NAMES {
             p.name(n);
         }

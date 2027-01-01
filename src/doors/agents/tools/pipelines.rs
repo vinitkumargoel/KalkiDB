@@ -154,12 +154,19 @@ pub(super) fn bounded(stages: &[Vec<u8>]) -> bool {
     let before = ["$project", "$set", "$addFields", "$unset", "$replaceRoot", "$replaceWith", "$unwind", "$lookup"];
     let small = |e: &El| e.as_i64().is_some_and(|n| n <= LARGE as i64 / 10);
     let next = stages.iter().filter_map(|s| iter(s).next()).find(|e| !(before.iter().any(|b| b.as_bytes() == e.key) || e.key == b"$skip" && small(e)));
-    next.is_some_and(|e| e.key == b"$limit" && small(&e) || e.key == b"$sample")
+    next.is_some_and(|e| e.key == b"$limit" && small(&e) || e.key == b"$sample" && (e.t != DOC || get(e.v, b"size").is_none_or(|n| small(&n))))
 }
 /// Refuses to read all of a large collection, and says what would help.
 pub fn guard(c: &mut Call, db: &str, coll: &str, stages: &[Vec<u8>]) -> Res<()> {
-    if c.agent.scans || bounded(stages) || c.size(db, coll).is_some_and(|n| n <= LARGE) {
+    if c.agent.scans {
         return Ok(());
+    }
+    joins(c, db, stages)?;
+    if bounded(stages) || c.size(db, coll).is_some_and(|n| n <= LARGE) {
+        return Ok(());
+    }
+    if stages.iter().any(|s| iter(s).next().is_some_and(|e| e.key == b"$sample")) && !stages.iter().any(|s| iter(s).next().is_some_and(|e| e.key == b"$match")) {
+        return not_allowed(format!("This would read most of {db}.{coll}, and you may not do that. Ask for a smaller sample"));
     }
     let r = explained(c, db, coll, stages, false)?;
     let plan = Plan::of(&r);
@@ -168,6 +175,38 @@ pub fn guard(c: &mut Call, db: &str, coll: &str, stages: &[Vec<u8>]) -> Res<()> 
     not_allowed(format!(
         "This would read all {n} documents of {db}.{coll}, because no index fits, and you may not do that. Filter on an indexed field (describe_collection lists the indexes), put a $limit before $sort or $group, or tell the person you work for which index is missing"
     ))
+}
+
+/// The same for the collections that stages read besides.
+fn joins(c: &mut Call, db: &str, stages: &[Vec<u8>]) -> Res<()> {
+    let list = |e: Option<El>| -> Vec<Vec<u8>> { e.filter(|p| p.t == ARRAY).iter().flat_map(|p| p.items()).filter(|s| s.t == DOC).map(|s| s.v.to_vec()).collect() };
+    for s in stages {
+        let Some(e) = iter(s).next() else { continue };
+        let inner = list(if e.t == DOC { get(e.v, b"pipeline") } else { None });
+        let (from, by) = match e.key {
+            b"$facet" if e.t == DOC => {
+                for p in iter(e.v) {
+                    joins(c, db, &list(Some(p)))?;
+                }
+                continue;
+            }
+            b"$unionWith" => {
+                let from = if e.t == DOC { opt_str(e.v, "coll") } else { e.as_str() };
+                guard(c, db, from.unwrap_or(""), &inner)?;
+                continue;
+            }
+            b"$lookup" => (opt_str(e.v, "from"), opt_str(e.v, "foreignField")),
+            b"$graphLookup" => (opt_str(e.v, "from"), opt_str(e.v, "connectToField")),
+            _ => continue,
+        };
+        joins(c, db, &inner)?;
+        let from = from.unwrap_or("");
+        let Some(n) = c.size_below(db, from).filter(|n| *n > LARGE) else { continue };
+        if !by.is_some_and(|f| c.finds_by(db, from, f)) && !(by.is_none() && bounded(&inner)) {
+            return not_allowed(format!("This would read all {n} documents of {db}.{from} again and again, and you may not do that. Join by a field that has an index there (foreignField or connectToField), or tell the person you work for which index is missing"));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

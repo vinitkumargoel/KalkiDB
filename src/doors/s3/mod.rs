@@ -55,7 +55,7 @@ pub use sums::crc32;
 use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::cmd::Server;
-use crate::commands::history::Change;
+use crate::commands::history::{Change, History};
 use crate::doors::files::Files;
 use crate::doors::files::copies::REPLICA;
 use crate::doors::proxies::Proxies;
@@ -324,7 +324,11 @@ impl Door {
         c.files.replica = r.header(REPLICA).is_some() && r.header("authorization").is_some();
         c.facts = Facts::of(&c, proxied);
         if batch::is_one(&c) {
-            return batch::answer(&mut c);
+            let a = batch::answer(&mut c)?;
+            if c.r.method != Method::Get {
+                c.note();
+            }
+            return Ok(a);
         }
         let (work, act, asks) = work(&c)?;
         let mut needs = needs(&c, act);
@@ -360,7 +364,14 @@ impl Call<'_> {
             Method::Delete => "delete",
             _ => "change",
         };
+        if batch::is_one(self) {
+            // (each has an address of its own, and what it does is in the list of jobs)
+            return self.note_as(h, format!("batch job: {}", self.key.trim_end_matches('/').rsplit("jobs").next().filter(|r| !r.is_empty()).map_or("create".into(), |r| format!("change {}", r.trim_matches('/')))));
+        }
         let did = if self.about.is_empty() { format!("bucket: {does}") } else { format!("bucket: {does} {}", self.about) };
+        self.note_as(h, did)
+    }
+    fn note_as(&self, h: &History, did: String) {
         h.add(&Change { by: self.signed.key.label(), from: &self.peer.client.to_string(), via: "S3", did: &did, on: &self.bucket, what: &self.signed.key.id, n: None });
     }
 }

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 /// Longer than this, or more often, it waits on a pool thread.
 const PATIENCE: Duration = Duration::from_millis(4);
 const READS: u32 = 3;
+/// How long streams that have more to read may keep the thread in one round.
+const ROUND: Duration = Duration::from_millis(25);
 impl Loop {
     /// Lets a command wait for news. `seen`: the count of news before it looked, if it was to be told of any since.
     pub(super) fn sleep(&mut self, fd: usize, mut s: Box<Sleep>, seen: Option<u64>) {
@@ -132,8 +134,15 @@ impl Loop {
             go
         });
         drop(heard);
+        // streams that have much to read come last, and not all in one round: the other clients of this thread are waiting
+        list.sort_by_key(|&fd| self.conns[fd].as_ref().is_some_and(|c| c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::At(_)))));
+        let (mut began, mut put_off) = (None::<Instant>, vec![]);
         for fd in list {
             let Some(c) = &mut self.conns[fd] else { continue };
+            if c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::At(_))) && began.get_or_insert_with(Instant::now).elapsed() > ROUND {
+                put_off.push(fd);
+                continue;
+            }
             let Some(mut s) = c.sleeps.take() else { continue }; // it counts as waiting until the command sleeps again
             let (m, until, held) = (std::mem::take(&mut s.msg), s.until, s.held);
             waits::resume(&held);
@@ -185,6 +194,11 @@ impl Loop {
             {
                 self.drain(fd);
             }
+        }
+        if !put_off.is_empty() {
+            // it is their turn first the next time
+            put_off.append(&mut self.asleep);
+            (self.asleep, self.next) = (put_off, now);
         }
     }
     /// Adds the reply of a command that has got through, and says what it waits for next.

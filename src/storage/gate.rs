@@ -65,10 +65,10 @@ pub fn shut() -> bool {
     own().shut.load(SeqCst)
 }
 /// May this thread, which has just taken a lock to change something, go ahead? Who already holds another lock must not wait.
-/// `command`: it can do as `wait` says.
+/// `command`: it can do as `wait` says. Others go ahead once the server stops, which would wait for them.
 #[inline]
 pub fn pass(command: bool) -> bool {
-    !shut() || fail::failed() || lock::holding() > 1 || FREE.get() && !(command && work::movable())
+    !shut() || fail::failed() || !command && crate::base::stop::stopped() || lock::holding() > 1 || FREE.get() && !(command && work::movable())
 }
 /// Waits for the gate to open. A command stops waiting when it is given up, and leaves a network thread at once.
 #[cold]
@@ -86,12 +86,28 @@ pub fn wait(command: bool) -> Res<()> {
         }
         n = own().count.lock().unwrap();
     }
+    if r.is_ok() && command && shut() && crate::base::stop::stopped() {
+        // it would try again at once, and the server waits for it to end
+        return err(INTERRUPTED_AT_SHUTDOWN, "the server is stopping");
+    }
     r
 }
 /// Shuts the gate, or counts one more who wants it shut, and waits until no write is under way.
 pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
     let until = most.map(|m| Instant::now() + m);
-    let _one = own().taking.lock().unwrap();
+    let mut look = || {
+        work::look()?;
+        if until.is_some_and(|u| Instant::now() >= u) { err(LOCK_TIMEOUT, "Timed out waiting for the writes under way to end") } else { Ok(()) }
+    };
+    // somebody else may be waiting for those writes already
+    let _one = loop {
+        match own().taking.try_lock() {
+            Ok(one) => break one,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => look()?,
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     {
         let mut n = own().count.lock().unwrap();
         if *n > 0 {
@@ -100,10 +116,6 @@ pub fn close(db: &Db, most: Option<Duration>) -> Res<u32> {
         }
     }
     own().shut.store(true, SeqCst);
-    let mut look = || {
-        work::look()?;
-        if until.is_some_and(|u| Instant::now() >= u) { err(LOCK_TIMEOUT, "Timed out waiting for the writes under way to end") } else { Ok(()) }
-    };
     let loops = own().loops.lock().unwrap().clone();
     let r = loops.iter().try_for_each(|l| {
         let seen = l.load(SeqCst);

@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 pub use std::os::fd::RawFd as Sock;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 pub use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
@@ -113,6 +113,15 @@ pub fn private_to_add(p: &Path) -> io::Result<File> {
 /// The same for one that may be there.
 pub fn private_to_append(p: &Path) -> io::Result<File> {
     File::options().append(true).create(true).mode(0o600).open(p)
+}
+/// Opens a file, which is made if it isn't there, and sees to it that only this user can read it. What it holds stays.
+pub fn private_kept(p: &Path) -> io::Result<File> {
+    let f = File::options().write(true).create(true).truncate(false).mode(0o600).open(p)?;
+    // one of an older version may be open to everyone. (it can be somebody else's, where the whole directory is)
+    if f.metadata()?.mode() & 0o077 != 0 {
+        _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(f)
 }
 /// Makes a directory only this user can look into, and those above it.
 pub fn private_dirs(p: &Path) -> io::Result<()> {
@@ -419,6 +428,12 @@ pub type Ear = io::PipeReader;
 pub type Horn = io::PipeWriter;
 pub fn horn() -> io::Result<(Ear, Horn)> {
     io::pipe()
+}
+/// Has something come that nobody has read yet?
+pub fn unread(sock: Sock) -> bool {
+    let mut b = 0u8;
+    // SAFETY: b has room for the one byte. The callers see to it that the descriptor is still that of the connection.
+    unsafe { libc::recv(sock, (&raw mut b).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) == 1 }
 }
 /// Ends a connection that another thread may be using.
 pub fn shut(sock: Sock) {

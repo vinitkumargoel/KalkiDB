@@ -276,7 +276,7 @@ impl<'a> Subject<'a> {
         }
         search::absent(&q.filter, self.coll.as_ref(), &self.ns)?;
         let Some(c) = self.coll.clone() else { return Ok(()) };
-        let mut r = Run { limits: Limits { deadline: cx.run.limits.deadline, killed: cx.run.limits.killed.clone(), ..Limits::default() }, settings: cx.run.settings.clone(), ..Default::default() };
+        let mut r = Run { limits: Limits { deadline: cx.run.limits.deadline, killed: cx.run.limits.killed.clone(), ..Limits::default() }, settings: cx.run.settings.clone(), apart: cx.run.apart.clone(), ..Default::default() };
         if self.quick {
             self.found = c.look()?.ids.count as i64;
         } else {

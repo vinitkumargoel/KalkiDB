@@ -174,6 +174,7 @@ impl Run {
                 break;
             }
             let at = o.len();
+            self.clock.next();
             // (nothing of a record is given out if something is wrong in it)
             let more = self.step(o).inspect_err(|_| o.truncate(at))?;
             if !more {

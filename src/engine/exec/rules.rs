@@ -3,7 +3,7 @@
 use crate::engine::exec::query::Query;
 use crate::engine::exec::run::Run;
 use crate::storage::store::Coll;
-use crate::types::bson::V;
+use crate::types::bson::{V, iter};
 use std::sync::{Arc, OnceLock};
 
 /// Indexes, by their names or keys.
@@ -23,6 +23,25 @@ pub trait Settings: Send + Sync {
     fn indexes(&self, ns: &str) -> Option<Listed>;
     /// As explain shows them.
     fn doc(&self) -> Vec<u8>;
+}
+/// Fields of a collection that whoever runs a command may learn nothing of. An index that has one of them gives its documents in an order that
+/// tells of it, so none of those is used.
+pub struct Apart {
+    pub fields: Vec<String>,
+    /// The names are those of a view, which may have others than its collection: only the index on _id is known to tell nothing.
+    pub renamed: bool,
+}
+impl Apart {
+    fn fits(&self, i: &crate::storage::index::Index) -> bool {
+        let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        // (the key of one for texts or for all fields does not name them)
+        let plain = |k: &str| !k.starts_with("_fts") && !k.contains('$');
+        // (a number behind a dot may be a position in an array, and the field is hidden in all items)
+        let bare = |k: &str| k.split('.').enumerate().filter(|(n, p)| *n == 0 || !p.bytes().all(|c| c.is_ascii_digit())).map(|p| p.1).collect::<Vec<_>>().join(".");
+        let hidden: Vec<String> = self.fields.iter().map(|f| bare(f)).collect();
+        let names = || iter(&i.def.key_doc).map(|e| bare(&String::from_utf8_lossy(e.key)));
+        i.def.name == "_id_" || !self.renamed && names().all(|k| plain(&k) && !hidden.iter().any(|f| within(f, &k) || within(&k, f)))
+    }
 }
 /// Set once, when the first server is made. It is one for all databases of a process, because it holds nothing: each answer is about the
 /// database that the thread works for.
@@ -44,6 +63,12 @@ pub(super) struct Allowed {
 }
 /// None: it may use any.
 pub(super) fn allowed(c: &Coll, q: &Query, run: &mut Run) -> Option<Allowed> {
+    if let Some(a) = run.apart.clone() {
+        let Ok(d) = c.look() else { return Some(Allowed { indexes: Arc::default(), or_any: false }) };
+        let mut names: Vec<V<'static>> = d.idx.iter().filter(|i| a.fits(i)).map(|i| V::str(&i.def.name).owned()).collect();
+        names.push(V::str("_id_").owned());
+        return Some(Allowed { indexes: Arc::new(names), or_any: false });
+    }
     if let Some(indexes) = run.settings.as_ref().and_then(|s| s.indexes(&c.ns)) {
         return Some(Allowed { indexes, or_any: true });
     }

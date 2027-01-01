@@ -279,7 +279,8 @@ fn away() -> No {
 /// GET and HEAD /bucket/key
 pub fn get(c: &mut Call) -> Result<Answer, No> {
     let bucket = c.files.bucket(&c.bucket)?.ok_or_else(no_bucket)?;
-    let site = Public::of(&bucket).index.is_some();
+    // (a page of a website is opened as anybody can open it. Through a link or with a key it is a file like any other)
+    let site = Public::of(&bucket).index.is_some() && c.signed.key.id.is_empty();
     // (only websites have scripts)
     if !site && c.r.header("service-worker").is_some() {
         return Err(denied("A service worker can only come from a bucket that is a website."));

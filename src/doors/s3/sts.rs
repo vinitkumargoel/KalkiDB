@@ -10,6 +10,7 @@ use super::no::{No, busy, denied, no};
 use super::temp::{self, Made, Parent, Wish};
 use super::xml::put;
 use super::{Query, keys, plain, sign};
+use crate::commands::admin::refused;
 use crate::base::cluster_part::{Part, part};
 use crate::doors::dashboard::sso::{Refused, Sso};
 use crate::doors::web_server::{Answer, Method, Peer, Request, Visit, Who};
@@ -135,7 +136,14 @@ fn with_token(v: &Visit, f: &Query, peer: &Peer) -> Result<Answer, No> {
         return Err(bad("InvalidIdentityToken", "This server knows no provider of sign-ins. KALKIDB_SSO_ISSUER and KALKIDB_SSO_CLIENT_ID set one, for the dashboard and for this."));
     };
     let token = f.get("WebIdentityToken").filter(|t| !t.is_empty()).ok_or_else(|| bad("MissingParameter", "WebIdentityToken is missing."))?;
+    let from = peer.client.to_string();
+    let note = |who: &str, why: &str| refused::note(who, &from, "s3, with a token", why);
     let who = sso.bearer(token).map_err(|e| {
+        match &e {
+            Refused::Ended => note("", "the token has expired"),
+            Refused::Wrong(why) => note("", why),
+            Refused::Away => {}
+        }
         let no = match e {
             Refused::Ended => bad("ExpiredTokenException", "The token of the provider has expired. Get a new one there."),
             Refused::Wrong(why) => bad("InvalidIdentityToken", why),
@@ -145,8 +153,12 @@ fn with_token(v: &Visit, f: &Query, peer: &Peer) -> Result<Answer, No> {
     })?;
     // (what is locked is let go before the secret is written, if there is none yet)
     let user = sso.user(&*srv.db.catalog()?, &who).cloned();
-    let user = user.ok_or_else(|| denied(format!("There is no user {} in this database. Ask your administrator to create one.", who.name)))?;
+    let user = user.ok_or_else(|| {
+        note(&who.name, "there is no such user");
+        denied(format!("There is no user {} in this database. Ask your administrator to create one.", who.name))
+    })?;
     if !crate::commands::auth::admits(&*srv.db.catalog()?, &user, peer.client, peer.server) {
+        note(&who.name, "not from this address");
         return Err(denied("This user may not sign in from this address."));
     }
     let usual: String = who.name.chars().map(|c| if c.is_ascii_alphanumeric() || "_+=,.@-".contains(c) { c } else { '-' }).take(64).collect();

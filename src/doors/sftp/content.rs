@@ -99,6 +99,8 @@ pub struct Writing {
     /// What has come too early, by its place.
     early: BTreeMap<u64, Vec<u8>>,
     waiting: usize,
+    /// How many zeros stand where nothing was sent.
+    zeros: u64,
     /// Something is different from the old file.
     changed: bool,
     room: Coming,
@@ -211,9 +213,16 @@ impl Writing {
                 self.add(&b)?;
                 continue;
             }
-            if to - at > ZEROS {
+            // all gaps of a file count together, beside what was really sent for it
+            if (self.zeros + to - at).saturating_sub(self.came) > ZEROS {
                 return failure("A file is written from its beginning to its end here, without large gaps.");
             }
+            if to > self.taken {
+                // (none are written if the bucket has no room for all of them)
+                self.taken = to + MORE;
+                self.files.came(&mut self.room, &self.bucket, What::File(&self.key), to)?;
+            }
+            self.zeros += (to - at).min(MOST_DATA as u64);
             self.add(&vec![0; (to - at).min(MOST_DATA as u64) as usize])?;
         }
         Ok(())
@@ -434,6 +443,7 @@ impl Talk {
             md5: Md5::new(),
             early: BTreeMap::new(),
             waiting: 0,
+            zeros: 0,
             changed: false,
             room: Coming::default(),
             taken: 0,

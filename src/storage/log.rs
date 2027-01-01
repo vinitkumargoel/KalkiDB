@@ -70,7 +70,7 @@ pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced,
 pub use packed::alone;
 pub use patch::{LEAST, Patched, Tells, over_any};
 pub use record::{Place, Rec, Stamp, rec_size};
-pub use recover::{readable, settle};
+pub use recover::{readable, settle, unsure};
 pub use salvage::{Bad, Found, Salvage};
 pub use shrink::Which;
 pub use splice::Edit;
@@ -246,6 +246,9 @@ pub struct Log {
     has_list: AtomicBool,
     /// The file "reached", once something has been flushed.
     reached: Mutex<Option<File>>,
+    /// What it says, and the checksum of the file "list" that it belongs to.
+    reached_at: Mutex<(u64, u64)>,
+    list_sum: AtomicU64,
     /// Someone has deleted the files under the running server. What is in them can still be read, but nothing new would last.
     gone: AtomicBool,
     /// No other member of a replica set has the data.
@@ -357,6 +360,8 @@ impl Log {
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
             reached: Mutex::new(None),
+            reached_at: Mutex::default(),
+            list_sum: AtomicU64::new(0),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
             spare: Mutex::new(sys::no_file().ok()),

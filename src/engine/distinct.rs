@@ -7,9 +7,9 @@
 use crate::types::bson::*;
 use crate::base::err::*;
 use crate::engine::exec::Run;
-use crate::storage::index::{Index, KEPT, MAX_KEY};
+use crate::storage::index::{Index, KEPT, MAX_KEY, bounds};
 use crate::engine::plan::{self, Access, Plan, Range};
-use crate::language::query::M;
+use crate::language::query::{M, P};
 use crate::storage::spec::Kind;
 use crate::storage::mvcc::Seen;
 use crate::storage::store::{Coll, Data, Db};
@@ -68,7 +68,8 @@ pub fn leap(db: &Db, c: &Coll, plan: &Plan, (filter, hinted): (&M, bool), bare: 
     };
     let Some((i, ranges)) = found else { return Ok(None) };
     let Some(n) = i.def.key.iter().position(|(p, _)| p.s == key) else { return Ok(None) };
-    let first = |m: &M| matches!(m, M::Path(p, _) if p.s == i.def.key[0].0.s);
+    // (of NaN a key's place does not say which conditions it meets)
+    let first = |m: &M| matches!(m, M::Path(p, t) if p.s == i.def.key[0].0.s && !matches!(t, P::Cmp(_, v) if bounds::is_nan(&v.el())));
     let l = Leap { name: i.def.name.clone(), born: i.born, ranges: ranges.clone(), n, exact: filter.conjuncts().iter().all(first) };
     let access = Access::Index { name: l.name.clone(), ranges, skip: 0, back: false, dedup: false, covered: true, on_key: None, seek: None, key_doc: i.def.key_doc.clone() };
     run.planned.summary = access.summary().replacen("IXSCAN", "DISTINCT_SCAN", 1);

@@ -315,7 +315,7 @@ fn write() {
         if let Err(e) = done {
             if said.is_none_or(|t| t.elapsed().as_secs() >= 600) {
                 said = Some(Instant::now());
-                std::eprintln!("WARNING: the log files can't be written: {e}. The database goes on without them");
+                _ = writeln!(std::io::stderr(), "WARNING: the log files can't be written: {e}. The database goes on without them");
             }
             std::thread::sleep(Duration::from_secs(1));
         }

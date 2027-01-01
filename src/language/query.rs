@@ -92,6 +92,13 @@ impl Path {
             false
         });
     }
+    /// The same, and whether a value that is an array stands for its items too, as a filter takes it.
+    pub fn reach(&self, doc: &[u8], f: &mut dyn FnMut(&El, bool)) {
+        walk(&El { t: DOC, key: b"", v: doc }, &self.segs, None, &mut |e, items, _| {
+            f(e, items);
+            false
+        });
+    }
     /// Is some part of it a number, which may be a place in an array?
     pub fn numbered(&self) -> bool {
         self.segs.iter().any(|s| seg_index(s).is_some())

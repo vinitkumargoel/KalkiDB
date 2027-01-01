@@ -140,6 +140,10 @@ pub(super) fn covers(i: &Index, w: &Want) -> bool {
         return false;
     }
     need.extend(w.sort.iter().map(|s| s.0.s.clone()));
+    // such a key does not say whether its value is an array's item or a field of that name
+    if i.def.key.iter().any(|(p, _)| p.numbered() && need.contains(&p.s)) {
+        return false;
+    }
     // For find it is the plan alone that decides, as a missing field then shows as null.
     // What a key can't give back is taken from its document, also when it was cut short: that must not change what is shown.
     if w.nulls && matches!(i.def.kind, Kind::Plain) {

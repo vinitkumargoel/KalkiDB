@@ -1,5 +1,5 @@
 //! $out: puts the documents into a new collection, which then takes the place of the one named.
-use crate::storage::{admit::{How, fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Db, TEMP, internal_db, valid_db}};
+use crate::storage::{admit::{How, fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Data, Db, TEMP, internal_db, valid_db}};
 use crate::pipeline::{docs::{docs, fits}, elsewhere, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
 use crate::types::bson::*;
 use crate::base::{err::*, own::own, work::{self, Mem}};
@@ -27,6 +27,16 @@ struct Temp {
     db: Arc<Db>,
     c: Arc<Coll>,
     _live: Live,
+    /// What the one it replaces was like, if there was one.
+    old: Option<Look>,
+}
+/// The options and indexes of a collection.
+#[derive(PartialEq)]
+struct Look(Vec<u8>, Vec<Vec<u8>>);
+impl Look {
+    fn of(c: &Coll, d: &Data) -> Look {
+        Look(c.options().to_doc(), d.ready().map(|i| i.def.to_doc()).collect())
+    }
 }
 struct Live(String);
 impl Drop for Live {
@@ -128,17 +138,18 @@ impl Out {
             }
         }
         let first = if old.is_none() { options.series.as_ref().and_then(Series::index) } else { None };
+        let look = old.as_ref().map(|c| c.look().map(|d| Look::of(c, &d))).transpose()?;
         let hex = crate::base::hash::hex(&new_uuid());
         let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
         let live = Live(name.clone());
         own().filling.lock().unwrap().push(name);
         let c = db.create(&live.0, options)?;
         env.run.writes.changes += 1;
-        self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live });
+        let defs = look.as_ref().map_or(vec![], |l| l.1.clone());
+        self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live, old: look });
         if let Some(d) = first {
             c.build_index(&db.log, Def::parse(&d)?, |_, _| Ok(false), &mut || Ok(()))?;
         }
-        let defs: Vec<Vec<u8>> = old.iter().map(|old| Ok(old.look()?.ready().map(|i| i.def.to_doc()).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?.concat();
         for d in &defs {
             c.build_index(&db.log, Def::parse(d)?, |_, _| Ok(false), &mut || Ok(()))?;
         }
@@ -209,7 +220,12 @@ impl Step for Out {
         let to = self.ns();
         env.run.free(&to)?;
         if let Some(t) = &self.temp {
-            t.db.rename(&t.c.ns, &to, true).map_err(|e| e.inside("Failed to rename temporary $out collection"))?;
+            // whoever changed the collection meanwhile was told that it is done
+            let same = |now: Option<(&Coll, &Data)>| {
+                let now = now.map(|(c, d)| Look::of(c, d));
+                if now == t.old { Ok(()) } else { elsewhere::changed(&to) }
+            };
+            t.db.rename_when(&t.c.ns, &to, true, &same).map_err(|e| e.inside("Failed to rename temporary $out collection"))?;
         }
         self.temp = None; // there is nothing under its name any more
         Ok(())

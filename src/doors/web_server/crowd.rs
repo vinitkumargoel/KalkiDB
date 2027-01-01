@@ -19,8 +19,6 @@ const SLOW: u64 = 64 << 10;
 /// Whose request it is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Who {
-    /// Someone that the service has limits of its own for, or none.
-    Known,
     /// Someone at this address, who asks for something and may get it or not.
     Asks(IpAddr),
     /// Someone at this address without a key, who gets what is for everyone.
@@ -128,7 +126,7 @@ impl Crowd {
         for (of, most) in limits(&who, most, whole, guests) {
             let mine = || all.iter().filter(|(n, o)| of(&o.who) && !go.contains(n));
             if mine().count() >= most {
-                let slowest = mine().filter(|(_, o)| o.who != Who::Known).filter_map(|(n, o)| Some((o.flow.slow()?, *n))).min()?;
+                let slowest = mine().filter_map(|(n, o)| Some((o.flow.slow()?, *n))).min()?;
                 go.push(slowest.1);
             }
         }

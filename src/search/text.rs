@@ -416,8 +416,13 @@ struct Seen {
     phrase: Option<f64>,
     marks: Marks,
 }
+/// Counts what it takes to compare a word of a document with one of the query, so that a long text and a long query together end in time.
+fn compares(word: &str, wanted: &str, fuzzy: Option<Fuzzy>) -> Res<()> {
+    let near = fuzzy.is_some_and(|f| word.len().abs_diff(wanted.len()) <= 4 * (f.edits + 1) && word.len() <= 400);
+    work::spend(1 + word.len() / 64 + if near { word.len() * wanted.len() / 8 } else { 0 })
+}
 /// The words that a leaf looks for in a document. None: it is no leaf that scores words.
-fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen>> {
+fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<Seen>>> {
     let mut out: Vec<Seen> = vec![];
     match &node.kind {
         Kind::Text { paths, queries, fuzzy } => {
@@ -436,6 +441,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                     .map(|w| {
                         let mut freq = 0.0;
                         for (n, t) in &field.tokens {
+                            compares(&t.word, &w, *fuzzy)?;
                             let a = alike(&t.word, &w, *fuzzy);
                             if a > 0.0 {
                                 freq += a;
@@ -444,9 +450,9 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                                 }
                             }
                         }
-                        (w, freq)
+                        Ok((w, freq))
                     })
-                    .collect();
+                    .collect::<Res<_>>()?;
                 out.push(Seen { len: field.tokens.len(), path: key(&path, spec), found, phrase: None, marks });
             }
         }
@@ -458,6 +464,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                     continue;
                 }
                 let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+                work::spend(field.tokens.len() / 4)?;
                 field.tokens.iter().enumerate().for_each(|(i, (_, t))| places.entry(&t.word).or_default().push(i));
                 for q in queries {
                     let wanted = search.tokens(q);
@@ -467,9 +474,10 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                         let origin = field.tokens[start].1.place as i64 - first.place as i64;
                         let (mut off, mut hits) = (0u64, vec![start]);
                         for t in wanted.iter().skip(1) {
+                            work::spend(1 + hits.len() / 8)?;
                             let at = origin + t.place as i64;
-                            let best = places.get(t.word.as_str()).into_iter().flatten().filter(|i| !hits.contains(i)).map(|&i| ((field.tokens[i].1.place as i64 - at).unsigned_abs(), i)).min();
-                            match best {
+                            let all = places.get(t.word.as_str()).map_or(&[][..], |v| v);
+                            match nearest(all, at, |i| field.tokens[i].1.place as i64, &hits) {
                                 Some((d, i)) => {
                                     off += d;
                                     hits.push(i);
@@ -508,16 +516,17 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                     if wanted.iter().all(|w| w.chars().count() < least) {
                         continue;
                     }
-                    let begins = |word: &str, w: &str| {
+                    let begins = |word: &str, w: &str| -> Res<f64> {
+                        compares(word, w, *fuzzy)?;
                         let w: String = w.chars().take(most).collect();
                         if if nth { word.contains(&w) } else { word.starts_with(&w) } {
-                            return 1.0;
+                            return Ok(1.0);
                         }
                         let n = w.chars().count();
-                        match fuzzy {
+                        Ok(match fuzzy {
                             Some(f) => (n.saturating_sub(f.edits)..=n + f.edits).map(|n| alike(&word.chars().take(n).collect::<String>(), &w, Some(*f))).fold(0.0, f64::max),
                             None => 0.0,
-                        }
+                        })
                     };
                     let mut marks = vec![];
                     let found: Vec<(String, f64)> = wanted
@@ -525,7 +534,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                         .map(|w| {
                             let mut freq = 0.0;
                             for (n, t) in &field.tokens {
-                                let a = begins(&t.word, w);
+                                let a = begins(&t.word, w)?;
                                 if a > 0.0 {
                                     freq += a;
                                     if mark {
@@ -533,11 +542,23 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                                     }
                                 }
                             }
-                            (w.clone(), freq)
+                            Ok((w.clone(), freq))
                         })
-                        .collect();
+                        .collect::<Res<_>>()?;
                     // every word has to be there, and in this order when that was asked for
-                    let all = found.iter().all(|f| f.1 > 0.0) && (!*ordered || field.tokens.windows(wanted.len().max(1)).any(|run| run.iter().zip(&wanted).all(|(t, w)| begins(&t.1.word, w) > 0.0)));
+                    let mut all = found.iter().all(|f| f.1 > 0.0);
+                    if all && *ordered {
+                        all = false;
+                        'runs: for run in field.tokens.windows(wanted.len().max(1)) {
+                            for (t, w) in run.iter().zip(&wanted) {
+                                if begins(&t.1.word, w)? <= 0.0 {
+                                    continue 'runs;
+                                }
+                            }
+                            all = true;
+                            break;
+                        }
+                    }
                     if all {
                         out.push(Seen { len: field.tokens.len(), path: key(&path, spec), found, phrase: None, marks });
                     } else {
@@ -547,9 +568,27 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Option<Vec<Seen
                 }
             }
         }
-        _ => return None,
+        _ => return Ok(None),
     }
-    Some(out)
+    Ok(Some(out))
+}
+/// Which of these tokens, in the order of their places, stands nearest to a place and is not taken? With how far away it is.
+fn nearest(all: &[usize], at: i64, place: impl Fn(usize) -> i64, taken: &[usize]) -> Option<(u64, usize)> {
+    let mut right = all.partition_point(|&i| place(i) < at);
+    let mut left = right;
+    loop {
+        let off = |k: Option<&usize>| k.map(|&i| ((place(i) - at).unsigned_abs(), i));
+        let (a, b) = (off(left.checked_sub(1).and_then(|k| all.get(k))), off(all.get(right)));
+        let first = match (a, b) {
+            (Some(a), Some(b)) => a.0 <= b.0,
+            (a, b) => a.is_some() && b.is_none(),
+        };
+        let best = if first { a? } else { b? };
+        if !taken.contains(&best.1) {
+            return Some(best);
+        }
+        if first { left -= 1 } else { right += 1 }
+    }
 }
 /// The name the counts of a path go by, which the analyzer of a multi changes.
 fn key(path: &str, spec: &PathSpec) -> String {
@@ -564,7 +603,7 @@ pub fn count(def: &SearchDef, node: &Node, doc: &[u8], stats: &mut Stats) -> Res
         // filters and mustNot don't score
         return must.iter().chain(should).try_for_each(|n| count(def, n, doc, stats));
     }
-    let Some(all) = look(def, node, doc, false) else { return Ok(()) };
+    let Some(all) = look(def, node, doc, false)? else { return Ok(()) };
     work::spend(all.iter().map(|s| 1 + s.len / 8).sum())?;
     for s in all {
         let f = stats.fields.entry(s.path.clone()).or_default();
@@ -613,7 +652,7 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
     let raw = match &node.kind {
         Kind::Text { .. } | Kind::Phrase { .. } | Kind::Auto { .. } => {
             let mut sum = None;
-            for s in look(def, node, doc, marks.is_some()).unwrap_or_default() {
+            for s in look(def, node, doc, marks.is_some())?.unwrap_or_default() {
                 let part = match s.phrase {
                     Some(freq) if freq > 0.0 => s.found.iter().map(|f| stats.idf(&s.path, &f.0)).sum::<f64>() * stats.weigh(&s.path, freq, s.len),
                     Some(_) => continue,

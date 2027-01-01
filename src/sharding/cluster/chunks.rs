@@ -97,6 +97,10 @@ pub(super) fn split(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 }
 /// The bound in the middle of a chunk's documents, or behind the first `after`: none, when it has hardly more.
 pub fn middle(boss: &Boss, t: &Table, ns: &str, c: &crate::sharding::route::Chunk, after: Option<i64>) -> Res<Option<Vec<u8>>> {
+    // nothing is above the highest bound, so what has it as its key stays with what comes before
+    Ok(half(boss, t, ns, c, after)?.filter(|m| t.key.bound(m) != t.key.bound(&t.key.end(true))))
+}
+fn half(boss: &Boss, t: &Table, ns: &str, c: &crate::sharding::route::Chunk, after: Option<i64>) -> Res<Option<Vec<u8>>> {
     let (db, coll) = ns.split_once('.').unwrap();
     let ask = |f: &dyn Fn(&mut Vec<u8>)| {
         boss.ask(
