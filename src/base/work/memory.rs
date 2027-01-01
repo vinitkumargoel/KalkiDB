@@ -536,7 +536,8 @@ impl Mem {
             if grew { SHARED.fetch_add(n - self.0, Relaxed) } else { SHARED.fetch_sub(self.0 - n, Relaxed) };
         }
         self.0 = n;
-        if grew && n > MUCH {
+        // (a command may hold much in many small parts)
+        if grew && (n > MUCH || HERE.get() > MUCH as isize) {
             WAS_BIG.store(true, Relaxed);
         }
         if grew {

@@ -96,7 +96,12 @@ impl Pipe {
                 (Stage::Group(Key::Ex(Ex::Const(_)), _), _) => {}
                 (_, Work::Sort(_) | Work::Groups(_)) => o.mem.share(),
                 (Stage::Step(s), _) if s.spills() => o.mem.share(),
-                (_, Work::Facet(p)) => p.iter_mut().for_each(Pipe::may_spill),
+                (_, Work::Facet(p)) => {
+                    // A stage counts what it holds in steps of this size, and each pipeline has such a stage. (If that is too much already, the first
+                    // of them that grows is refused.)
+                    _ = o.mem.set(p.len() << 16);
+                    p.iter_mut().for_each(Pipe::may_spill);
+                }
                 _ => {}
             }
         }

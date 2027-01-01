@@ -21,7 +21,7 @@ initiate([s])
 bad = []
 c = lambda: pymongo.MongoClient("127.0.0.1", s.port, directConnection=True, retryWrites=False, socketTimeoutMS=100000)
 db = s.c.t
-db.small.insert_many([{"u": (i * 7919) % 20011, "p": "x" * 1000} for i in range(20000)])
+db.small.insert_many([{"u": (i * 7919) % 20011, "p": "x" * 1000} for i in range(8000)])
 
 
 def now():
@@ -39,8 +39,8 @@ def watch():
         time.sleep(.01)
 threading.Thread(target=watch, daemon=True).start()
 before = now()
-said = attempt(lambda: list(db.small.aggregate([{"$facet": {f"f{i}": [{"$sort": {"u": 1}}, {"$count": "n"}] for i in range(100)}}, {"$count": "n"}], maxTimeMS=60000)))
-print(f"100 branches: {before} MB before, {most[0]} MB at most:", str(said)[:150])
+said = attempt(lambda: list(db.small.aggregate([{"$facet": {f"f{i}": [{"$sort": {"u": 1}}, {"$count": "n"}] for i in range(1000)}}, {"$count": "n"}], maxTimeMS=60000)))
+print(f"1000 branches: {before} MB before, {most[0]} MB at most:", str(said)[:150])
 if s.p.poll() is not None:
     verdict(True, "the system ended the server during a $facet")
 most[0] = 0
@@ -58,14 +58,16 @@ def much(i, out):
         out.append("refused: too little memory" if code == 292 else f"{type(e).__name__} {code}: {str(e)[:80]}")
 
 
-for i in range(16):
+for i in range(32):
     db.create_collection(f"c{i}")
+if not until(lambda: now() < 120, 20, .2):   # what the branches had goes back to the system
+    bad.append(f"{now()} MB stay with a server that has nothing to do")
 before, out = now(), []
-ts = [threading.Thread(target=much, args=(i, out)) for i in range(16)]
+ts = [threading.Thread(target=much, args=(i, out)) for i in range(32)]
 [t.start() for t in ts]
 [t.join() for t in ts]
 over.set()
-print(f"16 transactions: {before} MB before, {most[0]} MB at most:", {x: out.count(x) for x in out})
+print(f"32 transactions: {before} MB before, {most[0]} MB at most:", {x: out.count(x) for x in out})
 if s.p.poll() is not None:
     bad.append("the system ended the server during the transactions")
 for x in out:
