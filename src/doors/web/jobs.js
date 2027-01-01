@@ -24,7 +24,7 @@ function jobsPage() {
   if (BJ.wrong) return alert(esc(BJ.wrong));
   if (!BJ.all) return "";
   if (!BJ.all.length) return `<section class="st-none">${blank("clock", "No jobs yet", "A job copies or deletes many files on the server, and goes on when you close this page.", bjMay() ? btn("bjnew", sign("plus") + "New job", "main") : "", [["Choose the files", "By bucket, folder, age, size or tags."], ["See how many they are", "They are counted first. Nothing happens before you say so."], ["Let it run", "This page shows how far it is, and what failed and why."]])}</section>`;
-  return `<div id="bjnumbers">${bjNumbers()}</div><div class="toolbar" id="bjsee">${bjSeeing()}</div><div id="bjlist">${bjTable()}</div><p class="help">Jobs that have ended stay in this list for 90 days.</p>`;
+  return `<div id="bjnumbers">${bjNumbers()}</div><section class="st-list"><div class="toolbar" id="bjsee">${bjSeeing()}</div><div id="bjlist">${bjTable()}</div></section><p class="help">Jobs that have ended stay in this list for 90 days.</p>`;
 }
 function bjNumbers() {
   const sum = (k, kind) => BJ.all.reduce((n, j) => n + (!kind || j.kind === kind ? Number(j[k]) : 0), 0), now = BJ.all.filter(j => !bjOver(j)).length, failed = sum("failed");
@@ -33,7 +33,7 @@ function bjNumbers() {
 const bjSeeing = () => seg("Which jobs", "bjsee", Object.fromEntries(Object.entries(BJ_SEE).map(([k, [t, fits]]) => [k, `${t} <span class="help">${num(BJ.all.filter(fits).length)}</span>`])), BJ.see);
 const bjPlace = j => j.kind === "copy" ? `${bjText(bjFrom(j))} <span aria-label="to">→</span> ${bjText(bjTo(j))}` : `In ${bjText(bjFrom(j))}`;
 const bjMeter = j => `<span class="meter ${bjOver(j) ? "st-over" : ""}">${bar(bjShare(j))}</span>`;
-const bjTable = () => table(["Job", "State", "Progress", '<th class="n st-less">Size</th>', "Started"], BJ.all.filter(BJ_SEE[BJ.see][1]).map(j => `<tr data-act="bjjob" data-arg="${esc(j.id)}" class="${BJ.open === j.id && !side.hidden ? "on" : ""}"><td>${stName(j.kind === "copy" ? "copy" : "trash", bkOpener(bjTitle(j)), bjPlace(j))}</td><td class="nowrap">${bjState(j)}</td><td class="wide"><div class="bj-far"><span>${bjFar(j)}${Number(j.failed) ? `, <span class="bk-err nowrap">${num(j.failed)} failed</span>` : ""}</span>${j.files == null ? "" : bjMeter(j)}</div></td><td class="n st-less">${size(j.bytes)}</td><td class="nowrap">${since(j.at)}</td></tr>`), "No job is like that.", "st-table");
+const bjTable = () => table(["Job", "State", "Progress", '<th class="n st-less">Size</th>', "Started"], BJ.all.filter(BJ_SEE[BJ.see][1]).map(j => `<tr data-act="bjjob" data-arg="${esc(j.id)}" class="${BJ.open === j.id && !side.hidden ? "on" : ""}"><td>${stName(j.kind === "copy" ? "copy" : "trash", bkOpener(bjTitle(j)), bjPlace(j))}</td><td class="nowrap">${bjState(j)}</td><td class="wide"><div class="bj-far"><span>${bjFar(j)}${Number(j.failed) ? `, <span class="bk-err nowrap">${num(j.failed)} failed</span>` : ""}</span>${j.files == null || bjOver(j) ? "" : bjMeter(j)}</div></td><td class="n st-less">${size(j.bytes)}</td><td class="nowrap">${since(j.at)}</td></tr>`), "No job is like that.", "st-table");
 const jobsTick = n => BJ.all?.some(j => !bjOver(j)) ? n % 2 ? [] : [loadJobs(), ...BJ.open && !side.hidden ? [bjSee()] : []] : n % 10 ? [] : [loadJobs()];
 function jobsShow() { if (!$("#bjlist") !== !BJ.all?.length) return draw(); put("bjnumbers", bjNumbers()); put("bjsee", bjSeeing()); put("bjlist", bjTable()) }
 

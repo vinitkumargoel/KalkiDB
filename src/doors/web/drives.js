@@ -58,7 +58,7 @@ ${x.leaves ? '<p class="help dr-more">What is on it is brought to the others. Th
   show() { if (!DRIVES.now() !== !$("#drives")) draw(); else if (DRIVES.now()) put("drives", DRIVES.body()) },
 };
 Object.assign(ACT, {
-  drives: () => { S.servertab = "drives"; if (where() === "server") draw(); else location.hash = "server" },
+  drives: () => { location.hash = "server/drives" },
   drivenew: id => {
     const x = DRIVES.now().list.find(x => x.id === id);
     ask(`Replace drive ${num(x.drive)}`, `<label>Folder on the new drive<input name="place" value="${esc(x.place)}" autocomplete="off" spellcheck="false"></label><p class="help">It must be empty. If the new disk is mounted where the old one was, leave this as it is. The server makes again there what the old drive had, from the pieces on the others.</p>`, "Replace", async f => {

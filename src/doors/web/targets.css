@@ -1,3 +1,3 @@
 /* The page Event targets. Its names begin with tg-. What it shares with the other pages of storage is in tiers.css. */
-.tg-to{max-width:320px}@media(max-width:1080px){.tg-to{max-width:205px}}.tg-to>span{display:block}.tg-to .err{white-space:normal;font-weight:400;font-size:13px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+.tg-to{max-width:320px}@media(max-width:1080px){.tg-to{max-width:205px}}@media(max-width:900px){.tg-to{max-width:150px}}.tg-to>span{display:block}.tg-to .err{white-space:normal;font-weight:400;font-size:13px;line-height:1.4;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 @media(max-width:560px){.tg-to{max-width:none}.tg-to .cut{white-space:normal;overflow-wrap:anywhere}}
