@@ -492,7 +492,7 @@ class Cursor {
         this.id = undefined;
         this.closed = true;
         // (the server keeps it, unless it says otherwise or is gone itself. The user hears of the error without waiting for this)
-        if (e?.code !== 43 && !e?.resumable) this.kill(id);
+        if (id !== undefined && e?.code !== 43 && !e?.resumable) this.kill(id); // (else close() has done it meanwhile)
         throw e;
       }
     } else return false;

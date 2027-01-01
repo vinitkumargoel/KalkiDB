@@ -14,11 +14,14 @@ def flip(s, name, where):
     os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
-def holding(s, what):
-    for f in sorted(os.listdir(s.dir)):
-        if f.endswith(".seg") and what in open(f"{s.dir}/{f}", "rb").read():
-            return f
-    setup(f"{what} is in no data file")
+def flip_all(s, what, where):
+    """The same in each data file that has this: one of them may be an old copy that nobody reads."""
+    files = [f for f in sorted(os.listdir(s.dir)) if f.endswith(".seg") and what in open(f"{s.dir}/{f}", "rb").read()]
+    if not files:
+        setup(f"{what} is in no data file")
+    print(what, "is in", files)
+    for f in files:
+        flip(s, f, where)
 
 
 def again(s):
@@ -39,9 +42,10 @@ for k in range(0, 60000, 10000):
     t.pay.insert_many([{"_id": i, "amount": 1000, "pad": "x" * 100} for i in range(k, k + 10000)])
 s.stop()
 iban = b"DE%020d" % 7
-flip(s, holding(s, iban), lambda b: b.find(iban) + 21)
-flip(s, holding(s, b"\x02name\0\x03\0\0\0n7\0"), lambda b: b.rfind(b"\x10_id\0\x07\0\0\0", 0, b.find(b"\x02name\0\x03\0\0\0n7\0")) + 5)
-flip(s, holding(s, b"\x10amount\0"), lambda b: b.find(b"\x10amount\0", b.find(b"\x10amount\0") + 5000) + 11)
+for k in range(max(open(f"{s.dir}/{f}", "rb").read().count(iban) for f in os.listdir(s.dir) if f.endswith(".seg"))):
+    flip_all(s, iban, lambda b: b.find(iban) + 21)   # (which makes it another one, so the next copy comes up)
+flip_all(s, b"\x02name\0\x03\0\0\0n7\0", lambda b: b.rfind(b"\x10_id\0\x07\0\0\0", 0, b.find(b"\x02name\0\x03\0\0\0n7\0")) + 5)
+flip_all(s, b"\x10amount\0", lambda b: max(b.find(b"\x10amount\0", b.find(b"\x10amount\0") + 5000), b.find(b"\x10amount\0")) + 11)
 again(s)
 t = s.c.t
 r = attempt(lambda: t.c.find_one({"_id": 7}))
