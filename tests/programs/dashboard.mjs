@@ -581,6 +581,7 @@ const tests = {
     await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("unknown"));
     await click("[data-act=clear]");
     await click("[role=tab]:text('Pipeline')");
+    await click("[data-act=plway][data-arg=text]");
     await p.fill("[name=pipe]", "[{ $group: { _id: null, n: { $sum: '$legs' } } }]");
     await click("button.main:text('Run')");
     await p.waitForFunction(() => /n: 3/.test(document.querySelector("#piped td:nth-child(3)") && [...document.querySelectorAll("#piped tbody tr")].map(r => "n: " + r.cells[2].textContent).join()));
@@ -873,6 +874,7 @@ const tests = {
     await p.keyboard.press("Escape");
     // a pipeline: loading it doesn't run it, and there is a way back
     await p.screen("collections/shop/orders/pipeline");
+    await p.click("[data-act=plway][data-arg=text]");
     await p.fill("[name=pipe]", '[\n  { $group: { _id: "$status" } }\n]');
     await p.click("[data-arg=pipe][data-act=xsaved]");
     await p.click("#pop [data-act=xsavednew]");
@@ -912,6 +914,17 @@ const tests = {
     await menu("Update all");
     await p.waitForSelector("dialog h2:text('Update 100 documents')");
     await p.shot("bulk-update");
+    // the form shows what it makes of some of them
+    await p.fill(".bulk-row [name=field]", "total");
+    await p.selectOption(".bulk-row [name=does]", "$inc");
+    await p.fill(".bulk-row [name=value]", "5");
+    await p.waitForSelector("#bulkseen li:has-text('total'):has-text('5')");
+    await p.fill(".bulk-row [name=value]", "many");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('This has to be a number')");
+    await p.fill(".bulk-row [name=value]", "5");
+    await p.click("[data-act=bulkway][data-arg=text]");
+    same((await p.inputValue("dialog [name=change]")).replace(/\s+/g, " "), "{ $inc: { total: 5 } }");
     await p.fill("dialog [name=change]", '{ status: "shipped" }');
     await p.click("dialog button.main");
     await p.waitForSelector("dialog .err:has-text('operators')");
@@ -1055,6 +1068,105 @@ const tests = {
     await p.evaluate(() => location.hash = "#collections/shop/none");
     await p.waitForSelector("text=There is no collection shop.none");
     await ended(p);
+  },
+
+  async "a pipeline is built of stages, and a collection is searched"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 90 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i} }`)}] }`, "shop");
+    await p.screen("collections/shop/orders/pipeline");
+    const stage = i => `.pl-stage[data-at="${i}"]`, run = () => p.click("button.main:text('Run')"), rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n);
+    await p.fill(`${stage(0)} textarea`, '{ status: "paid" }');
+    // another kind of stage for the second one, and one after it
+    await p.click(`${stage(1)} .pl-op`);
+    await p.click("#pop [data-arg='$group']");
+    await p.fill(`${stage(1)} textarea`, '{ _id: "$status", n: { $sum: 1 } }');
+    await p.click("[data-act=pladd]");
+    await p.click("#pop [data-arg='$addFields']");
+    await p.fill(`${stage(2)} textarea`, "{ twice: { $multiply: ['$n', 2] } }");
+    await run(); await rows(1);
+    await p.waitForSelector("#piped td:text-is('60')");
+    await p.click("[data-act=plcount]");
+    await p.waitForSelector(".pl-n:text('30 documents')");
+    await p.shot("pipeline-stages");
+    // one that is off is left out, and the eye shows what an earlier one hands on
+    await p.click(`${stage(0)} [role=switch]`);
+    await run(); await rows(3);
+    same(await p.evaluate(() => S.pipe.includes("$match")), false);
+    await p.click(`${stage(0)} [role=switch]`);
+    await p.click(`${stage(0)} .pl-eye`); await rows(20);
+    await p.waitForSelector("h2:text('After stage 1, $match')");
+    // a mistake is told at its stage, and nothing runs
+    await p.fill(`${stage(1)} textarea`, "{ _id: }");
+    await run();
+    await p.waitForSelector(`${stage(1)}.wrong .err:visible`);
+    await p.waitForSelector("#piped .say.bad:has-text('Stage 2')");
+    await p.click(`${stage(1)} [data-act=plmore]`);
+    await p.click("#pop [data-act=pldrop]");
+    same(await p.locator(".pl-stage").count(), 2);
+    await p.click("#toast [data-act=xundo]");
+    same(await p.locator(".pl-stage").count(), 3);
+    // a text with a comment stays text
+    await p.evaluate(() => ACT.xpipeline('[\n  // only these\n  { $match: { total: { $lt: 5 } } }\n]'));
+    await p.waitForSelector("[name=pipe]");
+    await run(); await rows(5);
+    // what writes asks first
+    await p.fill("[name=pipe]", '[{ $match: { total: 1 } }, { $out: "copy" }]');
+    await run();
+    await p.waitForSelector("dialog:has-text('copy')");
+    await p.click("dialog [data-act=cancel]");
+    same(await p.evaluate(async () => Number((await cmd("shop", { count: "copy" })).n)), 0);
+    await run(); await p.click("dialog .end button.danger");
+    await p.waitForSelector("dialog", { state: "hidden" });
+    same(await p.evaluate(async () => Number((await cmd("shop", { count: "copy" })).n)), 1);
+
+    // the search: no index, then one made from there
+    await p.run(`{ insert: "products", documents: [{ _id: "a", name: "Rain jacket", text: "Keeps <b>rain</b> out", v: [1.0, 0.0, 0.1] }, { _id: "b", name: "Wool coat", text: "For cold days", v: [0.9, 0.1, 0.1] }, { _id: "c", name: "Desk lamp", text: "Warm light", v: [0.0, 1.0, 0.9] }] }`, "shop");
+    await p.screen("collections/shop/products/search");
+    await p.click(".x-empty [data-act=sinew]");
+    await p.click("dialog .end button.main");
+    await p.fill(".ds-bar [name=q]", "rian");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".x-empty:has-text('Nothing found'), .ds-hit");
+    await p.fill(".ds-bar [name=q]", "rain");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit mark:text('rain')");
+    same([await p.locator(".ds-hit").count(), await p.locator(".ds-hit b:not(.ds-score b)").count()], [1, 0]);
+    await p.run(`{ createSearchIndexes: "products", indexes: [{ name: "near", type: "vectorSearch", definition: { fields: [{ type: "vector", path: "v", numDimensions: 3, similarity: "cosine" }] } }] }`, "shop");
+    await p.reload();
+    await p.waitForSelector(".ds-bar");
+    await p.click("[data-act=dskind][data-arg=vectorSearch]");
+    await p.fill(".ds-bar [name=q]", "a");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=1");
+    same(await p.evaluate(() => D.rows.map(d => d.get("_id"))), ["b", "c"]);
+    await p.fill(".ds-bar [name=q]", "nobody");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".say.bad:has-text('no document with the _id nobody')");
+    await p.fill(".ds-bar [name=q]", "[0, 1, 1]");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=2");
+    // a found document is changed in the panel
+    await p.click(".ds-hit >> nth=0");
+    await p.fill(`#xdoc [data-value='["name"]']`, "Lamp for a desk");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector(".ds-hit h3:has-text('Lamp for a desk')");
+    await p.click("[data-act=dspipe]");
+    await p.waitForSelector(".pl-op:has-text('$vectorSearch')");
+    await ended(p);
+
+    // a phone begins with a list, and finds another collection
+    const q = await open(server, { width: 390, hash: "#collections/shop/orders" });
+    await q.waitForSelector(".x-item[data-row]");
+    await q.click(".x-item >> nth=0");
+    await q.waitForSelector("#xdoc:visible");
+    await q.click("[data-act=xclosedoc]");
+    await q.click("[data-act=xpick1]");
+    await q.fill("[data-sift]", "prod");
+    await q.click("#pop [data-act=xopen]:visible");
+    await q.waitForSelector(".x-other:has-text('products')");
+    await q.waitForSelector(".x-item:has-text('Rain jacket')");
+    await ended(q);
   },
 
   async "documents come in from JSON and CSV files, and all of them go out again"() {
@@ -3133,11 +3245,16 @@ const tests = {
       const p = await open(server, { width, theme });
       for (const s of SCREENS) {
         await p.screen(s);
-        if (s === "collections" && await p.locator("tr[data-row]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-row]") }
+        if (s === "collections") await p.waitForSelector(width > 620 ? "tr[data-row]" : ".x-item[data-row]");
         same([s, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [s, theme, width, "too wide by", 0]);
         const faint = await p.evaluate(contrast);
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
+        if (s === "collections") for (const t of ["search", "pipeline", "fields", "details"]) {
+          await p.evaluate(t => ACT.xtab(t), t);
+          await wait(150);
+          same([t, theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [t, theme, width, 0, []]);
+        }
       }
       await bucketsTab(p, "Monitoring");
       await p.waitForSelector("#storetiles");
@@ -3576,7 +3693,7 @@ function contrast() {
   const light = c => c.slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
   const found = new Set();
   for (const e of document.querySelectorAll("body *")) {
-    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true]")) continue;
+    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true], .x-code textarea")) continue;   // (an editor's own text is clear, above the same text in colours)
     const up = []; for (let x = e; x; x = x.parentElement) up.push(x);
     const back = up.reverse().reduce((under, x) => over(rgba(getComputedStyle(x).backgroundColor), under), [255, 255, 255, 1]);
     const s = getComputedStyle(e), [a, b] = [light(over(rgba(s.color), back)), light(back)].sort((x, y) => y - x), ratio = (a + .05) / (b + .05), px = parseFloat(s.fontSize);

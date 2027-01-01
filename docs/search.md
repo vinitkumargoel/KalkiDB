@@ -2,7 +2,7 @@
 
 `$search` finds documents by their words and `$vectorSearch` by their meaning, with the commands, stages and definitions of
 [Atlas Search](https://www.mongodb.com/docs/atlas/atlas-search/) and [Vector Search](https://www.mongodb.com/docs/atlas/atlas-vector-search/).
-Drivers need nothing new. The dashboard manages the indexes on the tab Indexes of a collection.
+Drivers need nothing new. The dashboard manages the indexes on the tab Indexes of a collection. Its tab Search tries them: by words, with what was found marked, or for documents similar to one.
 
 ## Search by words
 
