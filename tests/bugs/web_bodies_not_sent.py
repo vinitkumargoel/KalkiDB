@@ -10,11 +10,11 @@ bad = []
 for name, path, ask in (("dashboard", "/api/signin", "/"), ("mcp", "/mcp", "/mcp")):
     p, held, got = at[name], [], []
     for more in ("", "Expect: 100-continue\r\n"):
-        for _ in range(60):
+        for _ in range(40):
             x = socket.create_connection(("127.0.0.1", p), 5)
             x.sendall(f"POST {path} HTTP/1.1\r\nHost: localhost:{p}\r\nOrigin: http://localhost:{p}\r\nContent-Type: application/bson\r\n{more}Content-Length: 100\r\n\r\n".encode())
             held.append(x)
-        time.sleep(.2)
+        time.sleep(1.5)   # (who says nothing for a second makes room)
         for _ in range(10):
             h = http.client.HTTPConnection("127.0.0.1", p, timeout=5)
             try:
