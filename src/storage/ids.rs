@@ -88,6 +88,8 @@ pub struct Ids {
     next: usize,
     /// The second of the newest removal.
     last: u32,
+    /// A new document got the place of an old one since the start.
+    pub reused: bool,
     /// How many places there were when the collection was last empty.
     low: usize,
     /// Every record id that the log may tell of is below this.
@@ -234,7 +236,10 @@ impl Ids {
                 self.look();
             }
             match self.free.front() {
-                Some(&(r, gone)) if gone < second => return Some(r),
+                Some(&(r, gone)) if gone < second => {
+                    self.reused = true;
+                    return Some(r);
+                }
                 _ => {}
             }
         }
@@ -558,7 +563,7 @@ impl Ids {
         let pages = Table::open(from, lazy::get_list(b)?, PAGES, pages)?;
         let pool = Pool { slabs: Table::open(from, lazy::get_list(b)?, 1, slabs)?, free: idle, made, upto, high };
         let sound = (skip + len).div_ceil(CHUNK) == chunks && made as usize <= slabs * SLAB && depth <= DEEPEST && (dir.is_empty() || dir.len() == 1 << depth) && dir.iter().all(|p| (*p as usize) < pages.len());
-        let mut d = Ids {
+        let mut d = Ids { reused: false,
             loc,
             base: base as u32,
             skip: front,

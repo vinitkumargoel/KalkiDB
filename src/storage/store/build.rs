@@ -198,16 +198,16 @@ pub(super) type Pick = for<'a> fn(&'a mut Data, &str) -> Option<&'a mut Index>;
 impl Coll {
     /// Makes the tree of an index that is in place and still empty, from the documents there are now, on all cores that are free. Reads
     /// and writes go on; what these change in the index is noted there and put right in the end.
-    fn gather(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
-        let (def, born, end) = {
+    fn gather(&self, log: &Log, name: &str, born: u64, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
+        let (def, end) = {
             let mut d = self.write();
             let end = d.ids.len() as u32;
             if d.ids.up {
                 return Ok(()); // the front of a capped collection may go, and places with it: see fill()
             }
-            let Some(i) = pick(&mut d, name) else { return Err(dropped(name)) };
+            let Some(i) = pick(&mut d, name).filter(|i| i.born == born) else { return Err(dropped(name)) };
             (i.upto, i.late) = (end, Some(vec![]));
-            (i.def.again()?, i.born, end)
+            (i.def.again()?, end)
         };
         let makers = Makers::new();
         // with data that does not fit in memory the disk is what takes time, and two that read in different places slow it down
@@ -271,7 +271,9 @@ impl Coll {
     }
     /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
     pub(super) fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
-        self.gather(log, name, pick, tick)?;
+        // (if it is dropped, another of that name may be built meanwhile)
+        let Some(born) = pick(&mut self.write(), name).map(|i| i.born) else { return Err(dropped(name)) };
+        self.gather(log, name, born, pick, tick)?;
         let mut seen = u32::MAX;
         let (mut asked, mut want) = (crate::storage::log::Asked::default(), vec![]);
         loop {
@@ -291,7 +293,7 @@ impl Coll {
             crate::storage::log::fetch(&mut want);
             let mut d = self.write();
             let end = d.ids.len() as u32;
-            let Some(i) = pick(&mut d, name) else { return Err(dropped(name)) };
+            let Some(i) = pick(&mut d, name).filter(|i| i.born == born && !self.is_dropped()) else { return Err(dropped(name)) };
             let from = i.upto;
             let def = std::mem::replace(&mut i.def, id_def());
             // twice what was added since the last round, at least: whoever is let in may add more, and the end has to come
@@ -364,20 +366,25 @@ impl Coll {
             note(Event::BuildFailed, (e.code == DUP) as u64);
             e
         };
-        let _work;
+        let (_work, born);
         loop {
             let mut d = self.write();
             if self.is_dropped() {
                 return err(crate::base::err::MOVED, "");
             }
-            let mut wait = self.has_promised();
+            let (mut wait, mut known) = (self.has_promised(), None);
             for i in &d.idx {
                 if compare(&i.def, &def)? {
                     if i.done() {
-                        return Ok(false);
+                        known = Some(i.born);
+                        break;
                     }
                     wait = true; // someone else is building it
                 }
+            }
+            if let Some(born) = known {
+                d.0.idx.iter_mut().filter(|i| i.born == born).for_each(|i| i.told = true);
+                return Ok(false);
             }
             if !wait {
                 note(Event::Build, 1);
@@ -391,7 +398,9 @@ impl Coll {
                     self.note(&d);
                     return Ok(true);
                 }
-                d.0.idx.push(Index { upto: 0, ..Index::new(def) });
+                let i = Index { upto: 0, ..Index::new(def) };
+                born = i.born;
+                d.0.idx.push(i);
                 break;
             }
             drop(d);
@@ -401,7 +410,7 @@ impl Coll {
         let pick: Pick = |d, n| d.0.idx.iter_mut().find(|i| i.def.name == n);
         let r = self.fill(log, &name, pick, tick).map_err(failed);
         if r.is_err() {
-            self.write().0.idx.retain(|i| i.def.name != name || i.done());
+            self.write().0.idx.retain(|i| i.born != born);
         }
         r.map(|_| true)
     }

@@ -496,6 +496,9 @@ impl Db {
         let mut stored = newest(at, cut, &old)?;
         let base = stored.ts;
         let sessions = Sessions::default();
+        if repl {
+            sessions.recall(at, cut)?;
+        }
         let mut kept = if repl { kept_before(at) } else { vec![] };
         if !kept.is_empty() {
             fast = None; // they need what was replaced since

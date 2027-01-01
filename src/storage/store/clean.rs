@@ -437,6 +437,7 @@ impl Db {
         if self.log.replicated() {
             // what is left belongs to dropped collections, which a snapshot from before may still read. It goes with that snapshot,
             // not with those that begin until then.
+            self.sessions.keep(&self.dir, |ts| self.log.seek(ts - 1).0 <= seq)?;
             self.log.retire(slot);
             self.log.drop_retired(self.settled_to())?;
         } else {

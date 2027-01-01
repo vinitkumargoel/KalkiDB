@@ -179,7 +179,10 @@ fn build_all(cx: &mut Cx, c: &Arc<Coll>, new: Vec<Def>, in_txn: bool) -> Res<()>
     }) else {
         return Ok(());
     };
-    c.take_back(&built);
+    let stay = c.take_back(&built);
+    if !in_txn {
+        stay.iter().for_each(|d| oplog::indexed(c, d));
+    }
     if !in_txn && !built.is_empty() && !db.has_filed(c) {
         // another command has told everyone of them meanwhile
         db.save(&db.change_catalog())?;
@@ -255,7 +258,7 @@ pub(super) fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             // of a sharded collection the index for the shard key stays, if _id's is not that one
             let key = get(cx.body, b"_key").filter(|k| k.t == DOC);
             let stays = key.and_then(|k| d.ready().find(|i| crate::storage::spec::serves(&i.def.to_doc(), k.v))).map(|i| i.def.name.clone());
-            gone.extend(d.ready().map(|i| i.def.name.clone()).filter(|n| Some(n) != stays.as_ref()));
+            gone.extend(d.idx.iter().map(|i| i.def.name.clone()).filter(|n| Some(n) != stays.as_ref()));
         } else {
             for e in list {
                 if let Some(name) = &d.clustered
@@ -266,7 +269,7 @@ pub(super) fn drop_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 if e.as_str() == Some("_id_") || !c.series && e.t == DOC && e.same(&El { t: DOC, key: b"", v: &id_key() }) {
                     return err(INVALID_OPTIONS, "cannot drop _id index");
                 }
-                let same: Vec<&Def> = d.ready().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
+                let same: Vec<&Def> = d.idx.iter().map(|i| &i.def).filter(|i| if e.t == DOC { e.same(&El { t: DOC, key: b"", v: &i.key_doc }) } else { e.as_str() == Some(&i.name) }).collect();
                 if same.len() > 1 {
                     let list: Vec<String> = same.iter().take(2).map(|i| json(&El { t: DOC, key: b"", v: &i.to_doc() })).collect();
                     return err(AMBIGUOUS_INDEX_KEY_PATTERN, format!("{} indexes found for key: {}, identify by name instead. Conflicting indexes: {}", same.len(), json(&e), list.join(", ")));

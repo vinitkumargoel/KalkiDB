@@ -8,7 +8,8 @@ use crate::base::hash::{Md5, hex};
 use crate::storage::index::Index;
 use crate::storage::options::{Action, Check, Level, Options};
 use crate::commands::rights::On;
-use crate::storage::store::{Coll, Data, valid_ns};
+use crate::storage::log::Log;
+use crate::storage::store::{Changing, Coll, Data, valid_ns};
 use std::sync::Arc;
 
 pub const COMMANDS: &[Command] = &[
@@ -182,12 +183,83 @@ fn convert(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let c = the(cx, NS_NOT_FOUND, |n| format!("source collection {n} does not exist"))?;
     check_live(&c)?;
     no_series(&c)?;
+    let max = c.capped.map_or(0, |l| l.1);
+    cx.run.heavy()?;
+    {
+        let d = db.take(&c)?;
+        check_live(&c)?;
+        let keep = newest(&db.log, &d, size, max, &mut || cx.run.tick(0))?;
+        if !keep.is_sorted_by_key(|r| d.ids.from_start(*r)) {
+            return in_order(cx, &c, d, &keep, &between, (size, max));
+        }
+    }
     crate::storage::oplog::altered(&c, "convertToCapped", EMPTY.to_vec(), |o| o.int("size", size));
     db.limit(&c, (size, c.capped.map_or(0, |l| l.1)), false)?;
     let Some(c) = db.coll(&ns)? else { return Ok(()) };
     let mut d = c.write();
     check_live(&c)?;
     d.evict(&db.log, &c, false)
+}
+/// The documents that a capped collection of this size keeps of these: the newest ones, in the order in which they came.
+///
+/// A new document can get the place of one that was deleted, so the places alone don't tell. What does is when it was inserted, where the
+/// log says so, or else the time in its _id. One that says neither, or was replaced since, came no later than the next one that does.
+/// Where none says anything, and places were used again since the start, it is where in the log they are.
+fn newest(log: &Log, d: &Data, size: i64, max: i64, tick: &mut dyn FnMut() -> Res<()>) -> Res<Vec<u32>> {
+    let mut all: Vec<(u64, u32, u32)> = Vec::with_capacity(d.ids.count as usize);
+    let mut next = u64::MAX;
+    for at in (0..d.ids.len() as i64).rev() {
+        if at % 4096 == 0 {
+            tick()?;
+        }
+        let rid = d.ids.at(at);
+        let (Some(off), Some(doc)) = (d.ids.off(rid), d.doc(log, rid)) else { continue };
+        let stamp = log.rec(off).stamp().filter(|s| s.ts > 0);
+        let in_id = || get(doc, b"_id").filter(|e| e.t == OID).map(|e| (u32::from_be_bytes(e.v[..4].try_into().unwrap()) as u64) << 32);
+        let came = match stamp {
+            Some(s) if s.flags as u8 == crate::storage::oplog::INSERT => Some(s.ts),
+            Some(s) => in_id().filter(|t| *t <= s.ts),
+            None => in_id(),
+        };
+        next = came.unwrap_or_else(|| stamp.map_or(next, |s| next.min(s.ts)));
+        all.push((next, at as u32, doc.len() as u32));
+    }
+    if d.ids.reused && all.iter().all(|x| x.0 == u64::MAX) {
+        all.iter_mut().for_each(|x| x.0 = d.ids.off(d.ids.at(x.1 as i64)).unwrap_or(0));
+    }
+    all.sort_unstable();
+    // (the newest one always has room)
+    let (mut left, mut n) = (size, 0);
+    for (_, _, len) in all.iter().rev() {
+        left -= *len as i64;
+        if n > 0 && (left < 0 || max > 0 && n as i64 >= max) {
+            break;
+        }
+        n += 1;
+    }
+    Ok(all[all.len() - n..].iter().map(|x| d.ids.at(x.1 as i64)).collect())
+}
+/// Makes a collection capped whose places are in another order than its documents came in: these go to a new one that takes its place.
+fn in_order(cx: &mut Cx, c: &Arc<Coll>, d: Changing, keep: &[u32], between: &str, capped: (i64, i64)) -> Res<()> {
+    let db = &cx.srv.db;
+    let mut options = Options::clone(&c.options());
+    options.capped = Some(capped);
+    let new = db.create(between, options)?;
+    let r = (|| {
+        let mut n = db.take(&new)?;
+        for rid in keep {
+            cx.run.tick(0)?;
+            if let Some(doc) = d.doc(&db.log, *rid) {
+                n.insert(&db.log, &new, doc)?;
+            }
+        }
+        db.take_place((&new, &mut n), (c, &d))
+    })();
+    drop(d);
+    if r.is_err() {
+        _ = db.drop_coll(between);
+    }
+    r
 }
 fn no_series(c: &Coll) -> Res<()> {
     if c.series { err(ILLEGAL_OPERATION, "Cannot convert a timeseries collection to a capped collection") } else { Ok(()) }
@@ -221,30 +293,22 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(NAMESPACE_EXISTS, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
     }
     // only the newest documents have room in the new collection
-    let (mut rid, end) = {
-        let d = from.read();
-        let (mut left, mut at) = (size, d.ids.len() as i64);
-        while at > 0 && left >= 0 {
-            at -= 1;
-            left -= d.doc(&db.log, d.ids.at(at)).map_or(0, |x| x.len() as i64);
-        }
-        // the newest one always has
-        (d.ids.at(if left < 0 && at + 1 < d.ids.len() as i64 { at + 1 } else { at }), d.ids.at(d.ids.len() as i64))
-    };
-    let c = db.create(&new, Options { capped: Some((size, from.capped.map_or(0, |l| l.1))), ..Options::default() })?;
-    while rid != end {
+    let max = from.capped.map_or(0, |l| l.1);
+    let keep = newest(&db.log, &from.read(), size, max, &mut || cx.run.tick(0))?;
+    let c = db.create(&new, Options { capped: Some((size, max)), ..Options::default() })?;
+    let mut keep = &keep[..];
+    while !keep.is_empty() {
         cx.run.tick(0)?;
         let mut part: Vec<Vec<u8>> = vec![];
         {
             let d = from.read();
-            let (mut n, last) = (0, d.ids.from_start(end));
-            let mut at = d.ids.from_start(rid).max(0); // the first ones may have gone meanwhile
-            while at < last && n < 1 << 20 {
-                part.extend(d.doc(&db.log, d.ids.at(at)).map(<[u8]>::to_vec));
+            let mut n = 0;
+            while let Some((rid, more)) = keep.split_first().filter(|_| n < 1 << 20) {
+                // (some may have gone meanwhile)
+                part.extend(d.doc(&db.log, *rid).map(<[u8]>::to_vec));
                 n += part.last().map_or(0, |x| x.len() + 24);
-                at += 1;
+                keep = more;
             }
-            rid = if at < last { d.ids.at(at) } else { end };
         }
         let mut d = c.write();
         check_live(&c)?;

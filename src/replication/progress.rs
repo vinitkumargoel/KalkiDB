@@ -54,6 +54,18 @@ impl Repl {
         let Some(c) = &st.kept.config else { return true };
         c.members.len() < 2 || self.reached(srv, st, c.journal).by_majority(c).is_some_and(|ts| ts > 0 && ts >= srv.db.committed())
     }
+    /// The same for what a change to `new` leaves of those who vote, if it only takes votes away: all of them that have data have everything,
+    /// so whoever they choose has it too. Without this, nobody could take the vote of a member that is gone for good when a majority
+    /// needs it.
+    pub(super) fn left_have_all(&self, srv: &Server, st: &State, new: &Config) -> bool {
+        let Some(c) = &st.kept.config else { return true };
+        let at = self.reached(srv, st, c.journal).0;
+        let least = srv.db.committed().max(1);
+        new.members.iter().filter(|m| m.vote()).all(|m| {
+            let was = c.members.iter().position(|o| (o.id, &o.host, o.arbiter) == (m.id, &m.host, m.arbiter) && o.vote());
+            was.is_some_and(|i| m.arbiter || at[i] >= least)
+        })
+    }
     /// Moves the commit point on when a majority has got further.
     pub(super) fn advance(&self, srv: &Server, st: &State) {
         let Some(c) = st.kept.config.as_ref().filter(|_| st.role == Role::Primary && srv.db.log.can_write()) else { return };
