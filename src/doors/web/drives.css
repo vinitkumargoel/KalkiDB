@@ -1,5 +1,12 @@
 /* The tab "Drives" of the page "Server": drives.js. Colours and what all pages share are in app.css. */
-.dr{display:grid;gap:16px}.dr-all{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
-.dr-one{display:grid;gap:8px;align-content:start;min-width:0;border:1px solid var(--line);border-radius:10px;padding:14px 16px}.dr-one.ill{border-color:var(--error)}
-.dr-one h3{margin:0;font-size:15px;font-weight:600}.dr-one .head{flex-wrap:wrap;gap:4px 12px}.dr-one .help{font-size:13px;margin:0}.dr-room{display:grid;gap:5px}
-.dr>.say.ok{border-color:var(--line);background:var(--card)}.dr>.say.ok svg{color:var(--ok)}
+.dr{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}.dr>.say.ok{border-color:color-mix(in srgb,var(--ok) 30%,var(--card));background:color-mix(in srgb,var(--ok) 6%,var(--card))}.dr>.say.ok svg{color:var(--ok)}
+/* one file: a field for each piece */
+.dr-file{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px 24px;align-items:center;padding:14px 16px;border-radius:var(--r);border:1px solid var(--line);background:var(--thead)}.dr-file b{color:var(--ink);font-weight:500}
+.dr-cells{display:flex;gap:4px}.dr-cells span{flex:1;max-width:64px;height:34px;display:grid;place-items:center;border-radius:4px;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ok);background:color-mix(in srgb,var(--ok) 15%,var(--card));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ok) 35%,var(--card))}
+.dr-cells .less{color:var(--warn);background:color-mix(in srgb,var(--warn) 12%,var(--card));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--warn) 40%,var(--card))}.dr-cells .gone{color:var(--error);background:var(--card);box-shadow:none;border:1px dashed var(--error);text-decoration:line-through}
+/* the drives, as in a rack */
+.dr-all{display:grid;margin:0 calc(-1*var(--in)) calc(-1*var(--in))}.dr-file+.dr-all{border-top:1px solid var(--line)}.dr-all:has(+.foot){margin-bottom:0}.dr-all+.foot{margin-top:0}.dr-all+.foot .warn{align-items:start}
+.dr-one{display:grid;grid-template-columns:36px minmax(0,1.4fr) minmax(0,1fr) 150px 84px;gap:6px 16px;align-items:center;padding:12px var(--in);border-top:1px solid var(--line)}.dr-one:first-child{border-top:0}.dr-one.ill{background:color-mix(in srgb,var(--error) 4%,var(--card))}
+.dr-one h3{margin:0;font-size:14px;font-weight:500}.dr-name{display:grid}.dr-name .mono{color:var(--muted);font-size:13px}.dr-room{display:grid;gap:4px;font-size:13px}.dr-act{justify-self:end}.dr-act:empty{display:none}.dr-more{grid-column:2/-1;font-size:13px;margin:0;max-width:76ch}
+@media(max-width:900px){.dr-file{grid-template-columns:minmax(0,1fr)}.dr-one{grid-template-columns:36px minmax(0,1fr) auto}.dr-room,.dr-more{grid-column:2/-1}.dr-how{grid-column:3;grid-row:1}.dr-act{grid-column:2/-1;justify-self:start;order:9}.dr-room:empty{display:none}}
+@media(max-width:560px){.dr-one{column-gap:12px}}

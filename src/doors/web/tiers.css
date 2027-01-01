@@ -1,7 +1,30 @@
-/* The tabs "Cheaper storage" and "Jobs" of the page Buckets: tiers.js and jobs.js. */
+/* What the pages around storage share (st-): cheaper storage, jobs, copies, functions, event targets. Then the tabs "Cheaper storage" and "Jobs" of
+   the page Buckets: tiers.js and jobs.js. */
+.st-page{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+.st-pic{display:inline-grid;place-items:center;width:36px;height:36px;flex:none;border-radius:var(--r);background:var(--panel);color:var(--muted);box-shadow:inset 0 0 0 1px var(--line)}.st-pic svg.s{width:18px;height:18px}
+.st-pic.ok{color:var(--ok)}.st-pic.warn{color:var(--warn)}.st-pic.bad{color:var(--error)}:is(.st-pic.ok,.st-pic.warn,.st-pic.bad){background:color-mix(in srgb,currentColor 9%,var(--card));box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 22%,var(--card))}
+.st-name{display:flex;gap:12px;align-items:center;max-width:380px}.st-name>span:last-child{display:grid;min-width:104px}.st-name .help{font-size:13px;font-weight:400;overflow:hidden;text-overflow:ellipsis}.st-table td{height:56px}.st-list>.toolbar{padding-block:10px}.st-list>div>.scroll{margin-top:-12px}.st-table td:last-child:has(.has-menu){width:52px}
+@media(min-width:561px) and (max-width:960px){.st-less{display:none}.st-name>span:last-child{min-width:150px}}
+#side .a-strip:has(>:nth-child(3):last-child){grid-auto-flow:row;grid-template-columns:repeat(3,minmax(0,1fr))}#side .a-strip:has(>:nth-child(3):last-child)>.tile{grid-column:auto}
+/* the way that files take */
+.st-way{list-style:none;margin:0;padding:14px 16px;display:flex;border-radius:var(--r);border:1px solid var(--line);background:var(--thead)}.st-way li{display:flex;gap:10px;align-items:center;flex:0 1 auto;max-width:44%}.st-way .st-pic{background:var(--card)}.st-way li>div{display:grid;font-size:13px;line-height:1.4}.st-way b{font-weight:500;font-size:14px}.st-way :is(b,.help){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-way li+li{flex:1 1 0;max-width:none}.st-way li+li::before{content:"";flex:1 1 24px;min-width:20px;height:0;margin:0 6px;border-top:2px dashed var(--edge)}.st-way.off li+li::before{border-top:2px dotted var(--error);opacity:.6}.st-way.still li+li::before{border-top-style:solid}
+/* the end of a panel */
+.st-end{display:flex;gap:12px 24px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px;margin-top:4px}.st-end b{font-weight:500}.st-end .help{font-size:13px}.st-end button{flex:none}
+.st-switches{display:grid;gap:14px}.st-over .bar{background:color-mix(in srgb,var(--muted) 55%,var(--card))}
+/* rows in a card */
+.st-rows{margin:-12px calc(-1*var(--in)) calc(-1*var(--in))}.st-row{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:12px;align-items:center;padding:12px var(--in);border-top:1px solid var(--line);cursor:pointer}.st-row:first-child{border-top:0}.st-row:is(:hover,.on){background:var(--hover)}.st-row:hover .bk-opener b{text-decoration:underline;text-decoration-color:var(--edge)}.st-row .help{font-size:13px;overflow-wrap:anywhere}.st-row .err{font-weight:400;font-size:13px;overflow-wrap:anywhere}
+.st-how>*{font-size:13px;line-height:22px;padding:0 9px 0 7px;border-radius:4px;white-space:nowrap;background:color-mix(in srgb,currentColor 10%,var(--card))}
+/* parts of a long form */
+.st-group{display:grid;gap:14px;border:0;border-top:1px solid var(--line);margin:4px 0 0;padding:0}.st-group legend{float:left;width:100%;padding:16px 0 0;font-weight:600;font-size:14px}.st-group legend+*{clear:both}:is(form .ask-body,.fields)>.st-group:first-child{border-top:0;margin:0}.st-group:first-child legend{padding-top:0}
 .bt-held .link{margin-block:-10px}.bt-long{overflow-wrap:anywhere}
-.bt-tag{display:inline-flex;flex:none;align-items:center;gap:4px;margin-left:8px;padding:0 6px;border:1px solid var(--line);border-radius:6px;font-size:12px;line-height:20px;color:var(--muted);max-width:120px}.bt-tag svg.s{width:13px;height:13px;flex:none}.bt-tag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bj-what{max-width:340px;overflow-wrap:anywhere}.bj-far>span:first-child{display:block;font-size:13px;margin-bottom:5px}.bj-far .meter .bar{height:4px}
+.bt-tag{display:inline-flex;flex:none;align-items:center;gap:4px;margin-left:8px;padding:0 6px;border:1px solid var(--line);border-radius:4px;font-size:12px;line-height:20px;color:var(--muted);max-width:120px}.bt-tag svg.s{width:13px;height:13px;flex:none}.bt-tag span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bj-far{min-width:150px}@media(max-width:960px){.bj-far{min-width:120px}}@media(max-width:560px){.bj-far{min-width:0;width:55%;text-align:right}}.bj-far>span:first-child{display:block;font-size:13px;margin-bottom:5px}:is(.bj-far,.bj-now) .meter .bar{height:5px}
+.bj-now{display:grid;gap:10px}.bj-now>div{display:flex;gap:10px;align-items:baseline}.bj-now>div>b{font-size:26px;line-height:1.2;font-weight:600;letter-spacing:-.025em;font-variant-numeric:tabular-nums}.bj-now>div>:last-child{margin-left:auto}
 .bj-bad{list-style:none;margin:0;padding:0;display:grid;gap:8px}.bj-bad li>*{display:block;overflow-wrap:anywhere}.bj-bad b{font-weight:500}
 #bjone{display:grid;gap:18px;grid-template-columns:minmax(0,1fr)}.bj-copy[hidden]{display:none}
-@media(max-width:560px){.bj-what{max-width:none}}
+@media(max-width:560px){.st-name{max-width:none}.st-row .st-how{grid-column:2}}
+@media(max-width:560px){.st-way{display:grid;gap:0}.st-way :is(li,li+li){max-width:none}.st-way li+li{display:grid;grid-template-columns:36px minmax(0,1fr)}.st-way li+li::before{grid-column:1/-1;justify-self:start;width:0;min-width:0;height:14px;margin:3px 0 3px 17px;border-top:0;border-left:2px dashed var(--edge)}.st-way.off li+li::before{border-top:0;border-left:2px dotted var(--error)}.st-way.still li+li::before{border-left-style:solid}}
+#side .st-way.long{display:grid;gap:0}#side .st-way.long :is(li,li+li){max-width:none}#side .st-way.long li+li{display:grid;grid-template-columns:36px minmax(0,1fr)}#side .st-way.long li+li::before{grid-column:1/-1;justify-self:start;width:0;min-width:0;height:14px;margin:3px 0 3px 17px;border-top:0;border-left:2px dashed var(--edge)}#side .st-way.long.off li+li::before{border-top:0;border-left:2px dotted var(--error)}#side .st-way.long.still li+li::before{border-left-style:solid}
+/* in the panel nothing shrinks when it is full, and long names break */
+#side>:is(.a-strip,.st-way,.st-end,.say){min-height:max-content}#side:has(.st-way) :is(h2,.say){overflow-wrap:anywhere}

@@ -88,7 +88,7 @@ label.search{width:240px}label.search>input{margin:0}form .help{font-weight:400}
 .links a b{font-size:12px;font-weight:600;line-height:18px;min-width:18px;padding:0 5px;text-align:center;border-radius:4px;background:color-mix(in srgb,var(--warn) 16%,var(--card));color:var(--warn)}.links a b:empty{display:none}.links :focus-visible{outline-offset:-2px}
 .nav-foot{border-top:1px solid var(--line);padding:8px}.nav-foot .fold{width:100%;justify-content:start;gap:10px;padding:0 10px;font-weight:400}
 @media(min-width:761px){[data-nav=folded] .links a>span,[data-nav=folded] .fold span{display:none}[data-nav=folded] .links a,[data-nav=folded] .nav-foot .fold{padding:0;justify-content:center}
-[data-nav=folded] .links h2{padding:0;height:1px;margin:8px 6px;background:var(--line);color:transparent;overflow:hidden}[data-nav=folded] .links>div:first-child h2{display:none}[data-nav=folded] .links a b{position:absolute;right:4px;top:4px;width:8px;height:8px;min-width:0;padding:0;font-size:0;border-radius:50%;background:var(--warn)}}
+[data-nav=folded] .links h2{padding:0;height:1px;margin:8px 6px;background:var(--line);font-size:0;overflow:hidden}[data-nav=folded] .links>div:first-child h2{display:none}[data-nav=folded] .links a b{position:absolute;right:4px;top:4px;width:8px;height:8px;min-width:0;padding:0;font-size:0;border-radius:50%;background:var(--warn)}}
 .page{overflow-x:clip}
 .thumb{display:none}
 main{padding:0 var(--pad) 64px;max-width:1504px;width:100%;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere;gap:20px;align-content:start}main:not(.full,:has(>.head:first-child)){padding-top:24px}
@@ -98,6 +98,7 @@ main.wide,main.full{max-width:none}main.full{height:calc(100vh - var(--bar));pad
 .head{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between}
 /* the head of a page, and the tabs that come right after it, lie on a band over the whole width */
 main>.head:first-child{padding:18px 0;min-height:72px;border-image:linear-gradient(to top,var(--line) 1px,var(--band) 0) fill 0//0 100vw}main>.head:first-child:has(+.tabs){padding-bottom:8px;border-image:conic-gradient(var(--band) 0 0) fill 0//0 100vw}
+main>.head:first-child>div:first-child{flex:1 1 240px}
 main>.head:first-child+.tabs{margin-top:-20px;border-bottom:0;border-image:linear-gradient(to top,var(--line) 1px,var(--band) 0) fill 0//0 100vw}
 .head p{color:var(--muted);margin-top:2px}h1 .cut{display:block}h2.group{font-size:16px;margin:12px 0 -6px;scroll-margin-top:calc(var(--bar) + 16px)}.settings h2.group{margin:10px 0 -4px}
 section{display:grid;gap:12px;align-content:start}
@@ -167,7 +168,7 @@ pre{margin:0;background:light-dark(#f8f9fa,#0f1215);box-shadow:inset 0 0 0 1px v
 
 /* ---- what floats ---- */
 #shade{display:none}
-#side{position:fixed;inset:var(--bar) 0 0 auto;width:min(520px,100vw);background:var(--float);border:solid var(--line);border-width:0 0 0 1px;box-shadow:var(--high);padding:0 24px 24px;overflow:auto;overscroll-behavior:contain;z-index:6;display:grid;gap:16px;align-content:start}#side:focus{outline:0}#side>.head{position:sticky;top:0;z-index:2;background:var(--float);padding:14px 0 12px;margin:0 -24px;padding-inline:24px 14px;border-bottom:1px solid var(--line);flex-wrap:nowrap}#side>.head h2{font-size:16px}#side>.head .row{flex-wrap:nowrap}
+#side{position:fixed;inset:var(--bar) 0 0 auto;width:min(520px,100vw);background:var(--float);border:solid var(--line);border-width:0 0 0 1px;box-shadow:var(--high);padding:0 24px 24px;overflow:auto;overscroll-behavior:contain;z-index:6;display:grid;gap:16px;align-content:start}#side:focus{outline:0}#side>.head{position:sticky;top:0;z-index:2;background:var(--float);padding:14px 0 12px;margin:0 -24px;padding-inline:24px 14px;border-bottom:1px solid var(--line);flex-wrap:nowrap}#side>.head h2{font-size:16px}#side>.head>.row{flex:none;flex-wrap:nowrap}#side{grid-auto-rows:max-content}
 /* what one does with what the panel shows stays at its lower edge */
 #side>.end{position:sticky;bottom:-24px;margin:0 -24px -24px;padding:14px 24px;background:var(--float);border-top:1px solid var(--line);z-index:2}.end>.danger:first-child:not(:only-child){margin-right:auto}
 dialog{border:1px solid var(--line);border-radius:10px;background:var(--float);color:var(--ink);padding:0;width:min(500px,calc(100vw - 32px));max-height:calc(100dvh - 48px);box-shadow:var(--high)}dialog h2{font-size:16px}

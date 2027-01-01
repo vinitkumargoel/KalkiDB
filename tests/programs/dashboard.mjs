@@ -363,7 +363,7 @@ const tests = {
     await p.screen("server"); await p.click("[role=tab]:text('Drives')");
     await said("All files are safe.");
     same(await p.locator("#drives h2").textContent(), "6 drives, 2 may fail");
-    same(await p.locator(".dr-one .ok").count(), 6);
+    same(await p.locator(".dr-how .ok").count(), 6);
     same((await p.locator("#drives .a-strip").textContent()).includes("150 GB"), true);
     await p.shot("drives-well");
     gone(2); gone(5);
@@ -2328,7 +2328,7 @@ const tests = {
       await p.toast("Off");
       same((await get(link))[0], 404);
       await p.click("tr[data-act=fnshow]");
-      await p.click("#side >> text=Delete");
+      await p.click("#side [data-act=fndelete]");
       await p.click("dialog button.danger");
       await p.toast("Function deleted");
       await p.waitForSelector("text=No functions yet");
@@ -2902,7 +2902,7 @@ const tests = {
     const at = await new Promise(r => redis.listen(0, "127.0.0.1", () => r(redis.address().port)));
     const server = await serve("--auth", "--fileEventsTo", "127.0.0.1"), p = await begin(server, "targets");
     const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
-    const add = async kind => { await p.click("main >> text=Add target"); await p.click(`#pop [data-act=tgadd][data-arg=${kind}]`) }, more = async (name, act) => { await p.click(`#tg-list li:has-text("${name}") [aria-haspopup]`); await p.click(`#pop [data-act=${act}]`) };
+    const add = async kind => { await p.click("main >> text=Add target"); await p.click(`#pop [data-act=tgadd][data-arg=${kind}]`) }, more = async (name, act) => { await p.click(`#tg-list tr:has-text("${name}") [aria-haspopup]`); await p.click(`#pop [data-act=${act}]`) };
     await p.waitForSelector("text=No targets yet");
     // a bucket has nowhere to send yet, and says where to make one
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
@@ -2912,7 +2912,7 @@ const tests = {
     await add("redis");
     await p.fill("dialog [name=name]", "queue"); await p.fill("dialog [name=host]", "10.0.0.1:6379"); await p.fill("dialog [name=key]", "changes"); await wrong("--fileEventsTo");
     await p.fill("dialog [name=host]", `127.0.0.1:${at}`); await p.fill("dialog [name=password]", "not to be seen"); await yes("Target added");
-    await p.click("#tg-list >> text=Send test"); await p.toast("The test message was taken");
+    await p.click("#tg-list tr[data-act=tgshow] .bk-opener"); await p.waitForSelector("#side:has-text('None sends to it yet')"); await p.click("#side >> text=Send test"); await p.toast("The test message was taken"); await p.click("#side [data-act=close]");
     same([got.length, JSON.parse(got[0]).Event], [1, "s3:TestEvent"]);
     // its form knows that there is a password, but not which
     await more("queue", "tgedit");
@@ -2923,12 +2923,12 @@ const tests = {
     for (const [kind, name, fields] of [["kafka", "stream", { host: "kafka.example.com", topic: "files" }], ["postgresql", "table", { host: "db.example.com", database: "shop", table: "file_events", user: "shop" }], ["amqp", "rabbit", { host: "rabbit.example.com", routingKey: "files" }]]) {
       await add(kind); await p.fill("dialog [name=name]", name);
       for (const [k, v] of Object.entries(fields)) await p.fill(`dialog [name=${k}]`, v);
-      await yes("Target added"); await p.waitForSelector(`#tg-list li:has-text("${fields.host}")`);
+      await yes("Target added"); await p.waitForSelector(`#tg-list tr:has-text("${fields.host}")`);
     }
     await add("webhook"); await p.fill("dialog [name=name]", "hook"); await p.fill("dialog [name=url]", "https://shop.example/<b>x"); await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the secret now')"); same(/^[0-9a-f]{64}$/.test((await p.textContent("dialog .copy code")).trim()), true);
     await p.click("text=I have the secret");
-    same(await p.locator("#tg-list li").count(), 5);
+    same(await p.locator("#tg-list tbody tr").count(), 5);
     // a rule of the bucket: only copies and what is deleted
     await settingsTab(p);
     await p.click("[data-act=bsnewgoal]"); await p.selectOption("dialog [name=target]", "queue");
@@ -2946,7 +2946,7 @@ const tests = {
     await p.screen("targets");
     await more("queue", "tgon"); await p.toast("Paused");
     await p.evaluate(() => { F.bucket = "photos"; return fetch(fileUrl("images/b.png", "&type=image/png"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }) });
-    await p.waitForSelector("#tg-list >> text=1 message waiting"); same(got.length, 2);
+    await p.waitForSelector("#tg-list tr:has-text('queue') td.n b:text-is('1')"); same(got.length, 2);
     await p.shot("targets");
     await more("queue", "tgon"); await p.toast("Resumed");
     for (let i = 0; i < 100 && got.length < 3; i++) await wait(50);
@@ -2955,7 +2955,7 @@ const tests = {
     await more("queue", "tgdelete"); await wrong("still used by the bucket photos"); await p.click("dialog >> text=Cancel");
     await settingsTab(p); await p.click("[data-act=bsgoal]"); await p.click("#side >> text=Delete"); await yes("Rule deleted", true);
     await p.screen("targets"); await more("queue", "tgdelete"); await yes("Target deleted", true);
-    same(await p.locator("#tg-list li").count(), 4);
+    same(await p.locator("#tg-list tbody tr").count(), 4);
     // and all of it fits, in both themes
     await p.evaluate(() => askTells("create", { bucket: "photos", target: "hook" }));
     const cookies = await p.context().cookies();
@@ -3180,7 +3180,7 @@ const tests = {
     const near = await keyOf(p, [{ bucket: null, level: "manage" }]);
     const store = async (name, text = "x") => same((await s3(ports[0], near, "PUT", `/photos/${name}`, "", text)).status, 200);
     const gets = async name => (await s3(ports[1], far, "GET", `/photos-copy/${name}`)).status;
-    const row = text => p.waitForSelector(`#bcrows .bs-rule:has-text("${text}")`), wrong = t => p.waitForSelector(`dialog .err:has-text(${JSON.stringify(t)})`), press = () => p.click("dialog .end button:last-child");
+    const row = text => p.waitForSelector(`#bcrows .st-row:has-text("${text}")`), wrong = t => p.waitForSelector(`dialog .err:has-text(${JSON.stringify(t)})`), press = () => p.click("dialog .end button:last-child");
     for (let i = 0; i < 12; i++) await store(`2026/${i}.jpg`);
     await settingsTab(p);
     await p.waitForSelector("text=No copies on other servers");
@@ -3225,7 +3225,7 @@ const tests = {
     const xml = (id, n, prefix, more) => `<Rule><ID>${id}</ID><Priority>${n}</Priority><Status>Enabled</Status><Filter><Prefix>${prefix}</Prefix></Filter><DeleteMarkerReplication><Status>${more}</Status></DeleteMarkerReplication><Destination><Bucket>arn:aws:s3:::photos-copy</Bucket></Destination></Rule>`;
     same((await s3(ports[0], near, "PUT", "/photos", "replication=", `<ReplicationConfiguration><Role>x</Role>${xml("one", 1, "a/", "Enabled")}${xml("two", 2, "b/", "Disabled")}</ReplicationConfiguration>`)).status, 200);
     await row("By 2 rules"); await p.click("#bcrows [data-act=bccopy]"); await p.waitForSelector("#bcside tr:has-text('two'):has-text('Not copied')"); same(await p.locator("#bcside [name=deletes]").count(), 0);
-    await p.click("#side >> text=Delete"); await press(); await p.toast("The copy is deleted here"); await p.waitForSelector("text=No copies on other servers");
+    await p.click("#side [data-act=bcdrop]"); await press(); await p.toast("The copy is deleted here"); await p.waitForSelector("text=No copies on other servers");
     await p.screen("changes"); await p.waitForSelector("text=Changed the copies of a bucket");
     q.wrong = []; await ended(q); await ended(p);
   },
