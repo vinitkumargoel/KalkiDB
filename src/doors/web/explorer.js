@@ -1,5 +1,6 @@
 "use strict";
-// The page Collections: one collection, its documents as a grid or as JSON, filters, the panel that edits a document, pipelines, fields, indexes and details.
+// The page Collections: one collection, its documents as a grid, a list or JSON, filters, the panel that edits a document, fields, indexes and details. The tabs
+// Pipeline and Search are in pipeline.js and docsearch.js, and get what they need of this from V.collections.parts.
 
 const kindOf = () => D.colls[S.db]?.find(c => c.name === S.coll)?.type || "collection";
 const planOf = (p, o = []) => { if (p && typeof p === "object") { if (p.stage) o.push(p); Object.values(p).forEach(x => planOf(x, o)) } return o };
@@ -11,14 +12,14 @@ const LOAD = {
 async function loadColl() {
   const mine = ++asking;
   if (!S.coll) return;
-  if (kindOf() === "view" && S.tab === "indexes") S.tab = "documents";
+  if (kindOf() === "view" && S.tab === "indexes" || kindOf() !== "collection" && S.tab === "search") S.tab = "documents";
   // the documents are asked for along with the sizes; the other tabs come after them, as Indexes shows them
   const at = ns(), sizes = kindOf() === "view" ? null : may(look(S.db, { collStats: S.coll })), docs = S.tab === "documents" ? LOAD.documents(mine, sizes) : null;
   const [stats] = await Promise.all([sizes, docs]);
   if (mine !== asking || at !== ns()) return;
   D.stats = stats;
   const c = D.colls[S.db]?.find(c => c.name === S.coll);
-  if (c && stats && c.type === "collection") c.count = stats.count;
+  if (c && stats && c.type === "collection") { c.count = stats.count; const n = $(".x>.tree [aria-current] span:last-child"); if (n) n.textContent = short(Number(c.count)) }
   if (!docs) await LOAD[S.tab]();
 }
 
@@ -28,7 +29,8 @@ const T = {
 };
 /** The index that this filter and order would need. */
 const suggested = () => { try { const o = x => Object.fromEntries([...x].map(([k, v]) => [k, v instanceof Map ? o(v) : v])); return indexFor({ op: "query", planSummary: "COLLSCAN", docsExamined: 1e9, command: { filter: o(parseDoc(S.filter)), sort: o(parseDoc(S.sort)) } }) } catch { return null } };
-function sift(e) { D.sift = e.value; for (const b of $$(".tree > div > button")) b.hidden = !b.textContent.toLowerCase().includes(e.value.toLowerCase()) }
+/** Leaves the collections in the list whose name has this in it, and the databases with any of them. */
+function sift(e) { D.sift = e.value; const q = e.value.toLowerCase(); for (const d of $$(".tree > div[data-db]")) { const all = $$(":scope > button", d); all.forEach(b => b.hidden = !b.firstChild.textContent.toLowerCase().includes(q)); d.hidden = !!q && all.every(b => b.hidden) } }
 
 // Everything below stands in a block, so that its many short names are its own.
 {
@@ -40,12 +42,15 @@ const X_SIGNS = {
   open: '<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>', left: '<path d="M15 6l-6 6 6 6"/>', asc: '<path d="M12 19V5M6 11l6-6 6 6"/>', desc: '<path d="M12 5v14M6 13l6 6 6-6"/>',
   
   code: '<path d="M8.5 7l-5 5 5 5M15.5 7l5 5-5 5"/>', past: '<path d="M4 4v5h5M4.5 9A8.5 8.5 0 1 1 3.5 13M12 8v4.5l3 2"/>', hide: '<path d="M4 4l16 16M9.9 5.300A9.6 9.6 0 0 1 12 5c5.5 0 9 7 9 7a16 16 0 0 1-2.7 3.5M6.2 7A15.5 15.5 0 0 0 3 12s3.5 7 9 7a9 9 0 0 0 4-.9"/>', split: '<path d="M12 4v16M4 8h4M4 12h4M4 16h4M16 8h4M16 12h4M16 16h4"/>',
+  list: '<path d="M9 6h12M9 12h12M9 18h12M4 6v.01M4 12v.01M4 18v.01"/>', gauge2: '<path d="M4.500 18a9 9 0 1 1 15 0M12 14l4-5"/>',
   run: '<path d="M7 4.5v15l12-7.5z"/>', index: '<path d="M13 3L5 13.5h6L10 21l8.5-11H12z"/>', undo: '<path d="M8 5L4 9l4 4M4 9h10a6 6 0 0 1 0 12h-3"/>',
 };
 for (const [k, v] of Object.entries(X_SIGNS)) SIGNS[k] ??= v;
 
 /** What this section remembers. `cols` and `known` hold, for each collection, the choice of columns and the fields seen so far. */
-const X = { pane: true, size: 50, raw: false, marked: new Set(), at: null, doc: null, cols: {}, known: {}, total: null, ms: 0, cond: null, tags: {}, last: null, shift: false, before: null, wrongIn: "", viewOn: "", field: "", stage: null, undo: null, place: "", drafts: {}, missing: "", going: false };
+const X = { pane: true, size: 50, raw: false, marked: new Set(), at: null, doc: null, cols: {}, known: {}, total: null, ms: 0, cond: null, tags: {}, last: null, shift: false, before: null, wrongIn: "", viewOn: "", field: "", fieldq: "", fieldpick: "all", undo: null, place: "", drafts: {}, missing: "", going: false };
+/** On a phone, documents begin as a list: a table shows two of its columns there. */
+const keepShape = () => { try { localStorage.setItem("explorer.shape", S.shape) } catch { } };
 try { X.pane = localStorage.getItem("explorer.pane") !== "closed"; X.cols = JSON.parse(localStorage.getItem("explorer.cols")) || {} } catch { }
 
 // ---- values ----
@@ -129,14 +134,13 @@ const coloured = (text, lines) => lines ? text.split("\n").map(l => `<div>${pain
 const recolour = t => { const b = t.closest(".x-code"); $("pre", b).innerHTML = coloured(t.value, b.classList.contains("lines")) };
 function setText(t, text) { t.value = text; recolour(t); t.dispatchEvent(new Event("input", { bubbles: true })) }
 const OPERATORS = ["$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$regex", "$and", "$or", "$nor", "$not", "$all", "$elemMatch", "$size", "$type", "$expr", "$mod"];
-const STAGES = { $match: "{\n    status: \"paid\"\n  }", $group: "{\n    _id: \"$status\",\n    count: { $sum: 1 }\n  }", $sort: "{ count: -1 }", $project: "{\n    name: 1\n  }", $limit: "20", $unwind: "\"$items\"", $lookup: "{\n    from: \"other\",\n    localField: \"other_id\",\n    foreignField: \"_id\",\n    as: \"found\"\n  }", $addFields: "{\n    year: { $year: \"$at\" }\n  }", $count: "\"n\"", $facet: "{\n    all: [{ $count: \"n\" }]\n  }", $bucketAuto: "{ groupBy: \"$total\", buckets: 5 }", $sample: "{ size: 20 }", $skip: "20", $unset: "\"field\"", $replaceRoot: "{ newRoot: \"$customer\" }", $sortByCount: "\"$status\"" };
 /** Names of fields and operators that begin with what stands before the cursor. */
 function suggest(t) {
   const box = t.closest(".x-code"), word = /[$\w.]+$/.exec(t.value.slice(0, t.selectionStart))?.[0] || "";
   $(".x-hints", box)?.remove();
   if (!word || t.selectionStart !== t.selectionEnd || (t.value.slice(0, t.selectionStart).split('"').length % 2 === 0 && word[0] !== "$")) return;
-  const inPipe = t.name === "pipe", fields = [...knownFields()].map(([k, f]) => [k, f.kind]), quoted = word[0] === "$" && inPipe ? fields.map(([k, s]) => ["$" + k, s]) : [];
-  const all = word[0] === "$" ? [...(inPipe ? Object.keys(STAGES) : []).concat(OPERATORS).map(o => [o, ""]), ...quoted] : fields;
+  const inPipe = t.name === "pipe" || t.name === "stage", fields = [...knownFields()].map(([k, f]) => [k, f.kind]), quoted = word[0] === "$" && inPipe ? fields.map(([k, s]) => ["$" + k, s]) : [];
+  const all = word[0] === "$" ? [...(t.name === "pipe" ? PARTS.stageNames : []).concat(OPERATORS).map(o => [o, ""]), ...quoted] : fields;
   const hits = all.filter(([k]) => k.toLowerCase().startsWith(word.toLowerCase()) && k !== word).slice(0, 7);
   if (!hits.length) return;
   box.insertAdjacentHTML("beforeend", `<div class="x-hints" role="listbox">${hits.map(([k, s], i) => `<button type="button" role="option" tabindex="-1" data-hint="${esc(k)}" aria-selected="${!i}">${s ? kindSign(s) : sign("code")}<span>${esc(k)}</span></button>`).join("")}<p><kbd>Tab</kbd> to take it</p></div>`);
@@ -219,7 +223,7 @@ function settle() {
   if (X.place === ns()) return;
   if (X.doc && !cleanDoc()) X.drafts[X.place] = X.doc;
   X.place = ns(); X.doc = X.drafts[X.place] || null; delete X.drafts[X.place];
-  X.stage = null; X.raw = false;
+  X.raw = false;
 }
 async function loadDocuments(mine, sizes) {
   settle();
@@ -276,31 +280,32 @@ function redraw(top = false) {
 const canWrite = () => kindOf() === "collection";
 const headNumbers = () => {
   const s = D.stats, one = (n, t) => `<span><b>${n}</b> ${t}</span>`;
-  return kindOf() === "view" ? `<span>A view${D.info?.name === S.coll && D.info.options?.viewOn ? ` of <b>${esc(plain(`${S.db}.${D.info.options.viewOn}`))}</b>` : ""}</span>` : !s ? "" : one(num(s.count ?? 0), Number(s.count) === 1 ? "document" : "documents") + one(size(s.size), "of data") + (Number(s.avgObjSize) ? one(size(s.avgObjSize), "on average") : "") + one(size(s.totalIndexSize), `in ${many(s.nindexes, "index").replace("indexs", "indexes")}`);
+  return kindOf() === "view" ? `<span>A view${D.info?.name === S.coll && D.info.options?.viewOn ? ` of <b>${esc(plain(`${S.db}.${D.info.options.viewOn}`))}</b>` : ""}</span>` : !s ? "" : (kindOf() === "timeseries" ? "" : one(num(s.count ?? 0), Number(s.count) === 1 ? "document" : "documents")) + one(size(s.size), "of data") + (Number(s.avgObjSize) ? one(size(s.avgObjSize), "on average") : "") + one(size(s.totalIndexSize), `in ${many(s.nindexes, "index").replace("indexs", "indexes")}`);
 };
-function treeOf() {
+/** `popped`: the same list in a popover, for windows without room for it beside the documents. */
+function treeOf(popped = false) {
   const line = (d, c) => `<button type="button" data-act="xopen" data-arg="${esc(d + "." + c.name)}" title="${esc(c.name)}" ${d + "." + c.name === ns() ? 'aria-current="true"' : ""}><span>${esc(plain(c.name))}</span><span>${c.type === "view" ? "view" : c.count != null ? short(Number(c.count)) : ""}</span></button>`;
-  return `<nav class="tree" aria-label="Collections"><div class="x-find"><label class="with">${sign("search")}<input id="treeq" placeholder="Find" aria-label="Find a collection" value="${esc(D.sift || "")}" autocomplete="off" spellcheck="false"></label>${iconBtn("newcoll", "plus", "New collection")}${iconBtn("xpane", "panel", "Hide the list")}</div>${D.dbs.map(d => `<div><h3><button type="button" data-act="db" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}"><span>${esc(plain(d))}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => line(d, c)).join("") : ""}</div>`).join("")}</nav>`;
+  return `<nav class="tree" aria-label="Collections"><div class="x-find"><label class="with">${sign("search")}<input ${popped ? "data-sift" : 'id="treeq"'} type="search" placeholder="Find" aria-label="Find a collection" value="${esc(D.sift || "")}" autocomplete="off" spellcheck="false"></label>${iconBtn("newcoll", "plus", "New collection")}${popped ? "" : iconBtn("xpane", "panel", "Hide the list")}</div>${D.dbs.map(d => `<div data-db="${esc(d)}"><h3><button type="button" data-act="${popped ? "xpickdb" : "db"}" data-arg="${esc(d)}" aria-expanded="${D.open.has(d)}">${sign("next")}<span>${esc(plain(d))}</span></button></h3>${D.open.has(d) ? (D.colls[d] || []).map(c => line(d, c)).join("") : ""}</div>`).join("")}</nav>`;
 }
 function explorer() {
   settle();
   noteAddress();
-  if (!S.db) return head("Collections", "Programs create collections by adding documents, or add one here.", btn("newcoll", "New collection", "main"));
+  if (!S.db) return head("Collections", "Programs create collections by adding documents, or add one here.", btn("newcoll", sign("plus") + "New collection", "main"));
   const s = D.stats, view = kindOf() === "view", kind = view ? "View" : kindOf() === "timeseries" ? "Time series" : s?.capped ? "Capped" : "";
-  const tabs = { documents: "Documents", pipeline: "Pipeline", fields: "Fields", ...view ? {} : { indexes: "Indexes" }, details: "Details" };
-  const pick = `<label class="pick"><span class="hidden">Collection</span><select data-pick>${D.dbs.map(d => `<optgroup label="${esc(d)}">${(D.colls[d] || []).map(c => `<option value="${esc(d + "." + c.name)}" ${d + "." + c.name === ns() ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</optgroup>`).join("")}</select></label>`;
-  return `<div class="x ${X.pane ? "" : "closed"}">${treeOf()}<div class="x-main"><div class="head x-head"><div class="x-title">${iconBtn("xpane", "panel", "Show the list of collections", "", "x-side x-line")}<div><h1><span class="cut">${esc(plain(S.coll)) || "Collections"}</span>${kind ? `<span class="x-badge">${kind}</span>` : ""}${pick}</h1><p id="xnums">${headNumbers()}</p></div></div><div class="row">${S.coll ? `${canWrite() ? `<button type="button" class="main x-with" data-act="insert">${sign("plus")}Add document</button>` : ""}${iconBtn("xmore", "more", "More about this collection", "", "x-line")}` : btn("newcoll", "New collection", "main")}</div></div>
+  const tabs = { documents: "Documents", ...canWrite() ? { search: "Search" } : {}, pipeline: "Pipeline", fields: "Fields", ...view ? {} : { indexes: "Indexes" }, details: "Details" }, name = esc(plain(S.coll)) || "Collections";
+  return `<div class="x ${X.pane ? "" : "closed"}">${treeOf()}<div class="x-main"><div class="head x-head"><div class="x-title">${iconBtn("xpane", "panel", "Show the list of collections", "", "x-side x-line")}<div><h1><span class="cut x-name1">${name}</span><button type="button" class="x-other" data-act="xpick1" aria-haspopup="dialog" aria-label="Choose another collection"><span class="cut">${name}</span>${sign("both")}</button>${kind ? `<span class="x-badge">${kind}</span>` : ""}</h1><p id="xnums">${headNumbers()}</p></div></div><div class="row">${S.coll ? `${canWrite() ? `<button type="button" class="main x-with" data-act="insert" aria-label="Add document">${sign("plus")}<span>Add document</span></button>` : ""}${iconBtn("xmore", "more", "More about this collection", "", "x-line")}` : btn("newcoll", sign("plus") + "New collection", "main")}</div></div>
 ${S.coll ? `<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t]) => `<button type="button" role="tab" data-act="xtab" data-arg="${k}" aria-selected="${S.tab === k}">${t}${k === "indexes" && s ? `<span class="x-n">${s.nindexes}</span>` : ""}</button>`).join("")}</div><div class="x-body xt-${S.tab}">${T[S.tab](s)}</div>` : X.missing ? empty("collections", `There is no collection ${esc(plain(X.missing))}`, "It may have been deleted or renamed, or your user may not see it. Select another one.") : `<p class="help x-pad">${esc(S.db)} has no collection that your user may see.</p>`}</div></div>`;
 }
 
 // ---- the tab Documents ----
-const documentsTab = () => { if (!cleanDoc()) rehome(); return `<div class="x-docs"><div class="x-left"><div id="xbar">${queryBar()}</div><div id="xresults">${results()}</div><div id="xfoot">${footer()}</div></div><aside id="xdoc" aria-label="Document" ${X.doc ? "" : "hidden"}>${X.doc ? docPanel() : ""}</aside></div>`; };
+const documentsTab = () => { if (!cleanDoc()) rehome(); return `<div class="x-docs"><div class="x-left"><div id="xbar">${queryBar()}</div><div id="xresults">${results()}</div><div id="xfoot">${footer()}</div></div>${docAside()}</div>`; };
+const docAside = () => `<aside id="xdoc" aria-label="Document" ${X.doc ? "" : "hidden"}>${X.doc ? docPanel() : ""}</aside>`;
 const chipValue = c => c.op === "yes" || c.op === "no" ? "" : c.op === "in" || c.op === "nin" ? c.value.slice(0, 3).map(v => textOf(v)).join(", ") + (c.value.length > 3 ? ` and ${c.value.length - 3} more` : "") : c.value instanceof Date ? c.value.toISOString().replace(/T00:00:00\.000Z$/, "").replace(/\.000Z$/, "Z") : c.value === "" ? '""' : textOf(c.value);
 function queryBar() {
   const all = nowConditions(), raw = X.raw || !all, sorts = nowSort(), wrong = D.wrong && X.wrongIn ? alert(esc(D.wrong)) : "";
   const tools = `<div class="x-tools">${canWrite() ? bulkButton() : ""}${raw ? "" : `<button type="button" class="x-with ${sorts.length ? "set" : ""}" data-act="xsorts" aria-haspopup="menu">${sign("sort")}<span>${sorts.length ? `${esc(plain(sorts[0][0]))}${sorts.length > 1 ? ` and ${sorts.length - 1} more` : ""}` : "Sort"}</span>${sorts.length ? sign(sorts[0][1] > 0 ? "asc" : "desc") : ""}</button>`}
-${S.shape === "table" ? `<button type="button" class="x-with" data-act="xcolumns" aria-haspopup="dialog">${sign("columns")}<span>Columns</span>${hiddenCount() ? `<span class="x-n">${hiddenCount()} hidden</span>` : ""}</button>` : ""}
-<div class="seg" role="group" aria-label="Show documents as">${[["table", "Table", "grid"], ["json", "JSON", "object"]].map(([k, t, s]) => `<button type="button" class="x-with" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}">${sign(s)}${t}</button>`).join("")}</div>${iconBtn("xreload", "refresh", "Refresh", "", "x-line x-again")}</div>`;
+${S.shape !== "json" ? `<button type="button" class="x-with" data-act="xcolumns" aria-haspopup="dialog">${sign("columns")}<span>Columns</span>${hiddenCount() ? `<span class="x-n">${hiddenCount()} hidden</span>` : ""}</button>` : ""}
+<div class="seg" role="group" aria-label="Show documents as">${[["table", "Table", "grid"], ["list", "List", "list"], ["json", "JSON", "object"]].map(([k, t, s]) => `<button type="button" class="x-with" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}" aria-label="${t}" data-tip="${t}">${sign(s)}<span>${t}</span></button>`).join("")}</div>${iconBtn("xreload", "refresh", "Refresh", "", "x-line x-again")}</div>`;
   const ends = `${recentOf().length ? iconBtn("xrecent", "past", "Recent filters") : ""}${savedButton("filter")}<button type="button" class="x-icon ${raw ? "on" : ""}" data-act="xraw" aria-pressed="${raw}" aria-label="Write the filter as text" data-tip="Write the filter as text">${sign("code")}</button>`;
   if (raw) return `<form class="x-query raw ${X.wrongIn ? "bad1" : ""}" data-form="find"><div class="x-line1"><span class="x-word">Filter</span>${editor("filter", S.filter, { hint: '{ status: "paid", total: { $gt: 100 } }', label: "Filter" })}</div><div class="x-line1 x-order"><span class="x-word">Sort</span>${editor("sort", S.sort, { hint: "{ at: -1 }", label: "Sort" })}</div><div class="x-ends"><button class="main small">Find</button>${S.filter || S.sort ? btn("clear", "Clear", "small") : ""}${ends}</div></form>${tools}${wrong}`;
   return `<div class="x-query"><div class="x-chips">${all.map((c, i) => `<span class="x-chip"><button type="button" data-act="xchip" data-arg="${i}" aria-haspopup="dialog"><b>${esc(plain(c.field))}</b> ${opWord(c.op, c.value instanceof Date ? "date" : "")} <span class="v">${esc(plain(chipValue(c)))}</span></button><button type="button" data-act="xunchip" data-arg="${i}" aria-label="Remove this condition">${sign("close")}</button></span>`).join("")}<button type="button" class="x-add" data-act="xaddfilter" aria-haspopup="dialog">${sign(all.length ? "plus" : "filter")}${all.length ? "Add" : "Filter documents"}</button></div><div class="x-ends">${all.length ? btn("xclear", "Clear", "link small") : ""}${ends}</div></div>${tools}${wrong}`;
@@ -337,21 +342,50 @@ function grid(docs, cols, live, first = 1) {
   return `<table class="x-t" role="grid" width="${sum}" aria-rowcount="${docs.length}"><colgroup><col width="${live ? 78 : 48}">${cols.map(c => `<col width="${c.width}">`).join("")}<col></colgroup><thead><tr><th class="x-pin">${live ? `<label><input type="checkbox" data-all aria-label="Choose all on this page" ${docs.length && X.marked.size === docs.length ? "checked" : ""}></label>` : ""}</th>${cols.map((c, i) => { const s = sorts.find(s => s[0] === c.name), at = `${kindSign(c.kind, c.mixed ? "Values of different types" : "")}<span class="cut" title="${esc(c.name)}">${esc(plain(c.name))}</span>${s ? sign(s[1] > 0 ? "asc" : "desc") : ""}`; return `<th class="${c.right ? "r" : ""}" ${s ? `aria-sort="${s[1] > 0 ? "ascending" : "descending"}"` : ""}>${live ? `<button type="button" data-act="xcolmenu" data-arg="${i}" aria-haspopup="menu">${at}${sign("down")}</button><i class="x-size" data-size="${i}"></i>` : `<div>${at}</div>`}</th>` }).join("")}<th></th></tr></thead>
 <tbody>${docs.map((d, i) => `<tr ${live ? `data-row="${i}" class="${X.marked.has(i) ? "marked" : ""} ${X.doc?.at === i ? "now" : ""}"` : ""}>${live ? mark(i, first + i) : `<td class="x-pin"><span>${i + 1}</span></td>`}${cols.map((c, j) => { const v = getAt(d, c.path); return `<td ${live ? `data-c="${j}" tabindex="${i || j ? -1 : 0}"` : ""} class="${(v == null ? c.right : NUMBERS.includes(kindOfValue(v))) ? "r" : ""} k-${v === undefined ? "none" : kindOfValue(v)}">${gridCell(v, c)}</td>` }).join("")}<td></td></tr>`).join("")}</tbody></table>`;
 }
+// ---- documents as a list ----
+const NAMES = ["name", "title", "subject", "headline", "label", "full_name", "fullName", "email", "username", "slug", "sku", "code", "number"];
+/** What a person would call this document: the field that seems to name it, or its _id. `html` is for the page. */
+function titleOf(d) {
+  const one = (name, v) => ({ name, html: esc(plain(String(v).slice(0, 160))) }), word = v => typeof v === "string" && v.trim() || typeof v === "number";
+  for (const k of NAMES) if (word(d.get(k))) return one(k, k === "number" ? `#${d.get(k)}` : d.get(k));
+  const text = [...d].find(([k, v]) => k !== "_id" && typeof v === "string" && v.length > 8 && /\s/.test(v));
+  return text ? one(...text) : d.has("_id") ? { name: "_id", html: `<span class="mono">${esc(plain(textOf(d.get("_id")).slice(0, 80)))}</span>` } : one("", "A document");
+}
+/** The first `n` values of a document beside their names, without those in `but`. `all`: names and values, if not those of the document. */
+const factsOf = (d, but = [], n = 4, all = [...d]) => all.filter(([k, v]) => !but.includes(k) && v != null && v !== "" && !(v instanceof Map && !v.size)).sort(([, a], [, b]) => (a instanceof Map || Array.isArray(a)) - (b instanceof Map || Array.isArray(b))).slice(0, n).map(([k, v]) => `<span class="x-fact"><span class="help">${esc(plain(k))}</span> <span class="cut">${inWords(v)}</span></span>`).join("");
+/** A value for a line of them: an object by its name, a list by its length. */
+const inWords = v => Array.isArray(v) ? many(v.length, "item") : v instanceof Map ? (t => NAMES.includes(t.name) ? t.html : brief(v, 60))(titleOf(v)) : brief(v, 60);
+function listItem(d, i) {
+  const t = titleOf(d), tags = X.columns.filter(c => c.few && typeof getAt(d, c.path) === "string" && c.name !== t.name).slice(0, 2), but = [t.name, "_id", ...tags.map(c => c.name)];
+  return `<article class="x-item ${X.marked.has(i) ? "marked" : ""} ${X.doc?.at === i ? "now" : ""}" data-row="${i}"><label><input type="checkbox" data-mark="${i}" ${X.marked.has(i) ? "checked" : ""} aria-label="Choose this document"></label><div><div class="x-itop"><button type="button" class="cut" data-act="doc" data-arg="${i}">${t.html}</button>${tags.map(c => `<span class="x-tag">${esc(plain(getAt(d, c.path)))}</span>`).join("")}</div><p class="x-facts1">${factsOf(d, but, 5, X.columns.map(c => [c.name, getAt(d, c.path)]))}</p></div>${sign("next")}</article>`;
+}
 function results() {
-  if (D.wrong) return !X.wrongIn ? `<div class="x-pad">${alert(esc(D.wrong))}</div>` : X.before?.place === ns() ? `<div class="x-grid x-dim" id="xgrid" inert>${grid(X.before.rows, columnsOf(X.before.rows, prefs()), false)}</div>` : "";
+  if (D.wrong) return !X.wrongIn ? `<div class="x-pad">${alert(esc(D.wrong))}</div>` : X.before?.place === ns() ? S.shape === "list" ? `<div class="x-list2 x-dim" inert>${X.before.rows.map(listItem).join("")}</div>` : `<div class="x-grid x-dim" id="xgrid" inert>${grid(X.before.rows, columnsOf(X.before.rows, prefs()), false)}</div>` : "";
   if (!D.rows) return '<div class="x-pad help">Loading.</div>';
   if (!D.rows.length) {
     const [t, help, b] = S.from.length ? ["No more documents", "This was the last page.", btn("page", "Back", "", -1)] : S.filter ? ["No document matches", "Change a condition, or remove the filter to see everything.", btn("xclear", "Remove the filter")] : ["No documents yet", canWrite() ? "Programs add documents through a driver. You can add the first one here." : "", canWrite() ? `<div class="row">${btn("insert", "Add document", "main")}${btn("ximport", "Import a file")}</div>` : ""];
-    return `<div class="x-empty">${sign(S.filter ? "search" : "collections")}<h2>${t}</h2><p class="help">${help}</p>${b}</div>`;
+    return `<div class="x-empty"><span class="mark">${sign(S.filter ? "search" : "collections")}</span><h2>${t}</h2><p class="help">${help}</p>${b}</div>`;
   }
   X.columns = columnsOf(D.rows, prefs());
-  return S.shape === "json" ? `<div class="x-cards" id="xgrid">${D.rows.map((d, i) => docCard(d, i, true)).join("")}</div>` : `<div class="x-grid" id="xgrid">${grid(D.rows, X.columns, true, (S.from.at(-1) || 0) + 1)}</div>`;
+  return S.shape === "list" ? `<div class="x-list2" id="xgrid">${D.rows.map(listItem).join("")}</div>` : S.shape === "json" ? `<div class="x-cards" id="xgrid">${D.rows.map((d, i) => docCard(d, i, true)).join("")}</div>` : `<div class="x-grid" id="xgrid">${grid(D.rows, X.columns, true, (S.from.at(-1) || 0) + 1)}</div>`;
+}
+/** What the server did for these documents. The button opens the numbers. */
+const howBtn = html => `<button type="button" class="x-howbtn" data-act="xhow" aria-haspopup="dialog">${html}${sign("down")}</button>`;
+const STEPS = { COLLSCAN: "Read the whole collection", IXSCAN: "Went through an index", FETCH: "Got the documents", SORT: "Sorted them in memory", LIMIT: "Kept one page of them", SKIP: "Left some out", PROJECTION_SIMPLE: "Chose fields", IDHACK: "Found by _id", OR: "Put several results together", SORT_MERGE: "Merged results in order", SHARD_MERGE: "Asked several shards" };
+async function showHow(b) {
+  const from = S.from.at(-1) || 0, r = await may(look(S.db, { explain: { find: S.coll, filter: parseDoc(S.filter), sort: parseDoc(S.sort), skip: from, limit: X.size + 1, maxTimeMS: READ_TIME }, verbosity: "executionStats" }));
+  if (!b.isConnected) return;
+  const e = r?.executionStats, plan = planOf(r?.queryPlanner?.winningPlan), key = suggested(), seen = Number(e?.totalDocsExamined ?? 0), gave = Number(e?.nReturned ?? 0);
+  if (!e) return say("The server didn't say how it ran this.");
+  const waste = seen > 1000 && seen > 20 * Math.max(1, gave);
+  openPop(b, `<div class="x-run"><h3>How the server ran this</h3><dl class="x-facts"><div><dt>Documents read</dt><dd>${num(seen)}</dd></div><div><dt>Index entries read</dt><dd>${num(Number(e.totalKeysExamined ?? 0))}</dd></div><div><dt>Documents found</dt><dd>${num(gave)}</dd></div></dl><ol>${[...plan].reverse().map(p => `<li><b>${STEPS[p.stage] || esc(p.stage)}</b>${p.indexName ? ` <code>${esc(p.indexName)}</code>` : ""}</li>`).join("")}</ol>${waste ? `<p class="help">It read ${num(seen / Math.max(1, gave))} documents for each one that it found.${key ? " An index would find them directly." : ""}</p>` : ""}${key && canWrite() && plan.some(p => p.stage === "COLLSCAN") ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "small", show(key)) : ""}</div>`, { name: "How the server ran this" });
+  pop.classList.add("x-runpop");
 }
 function footer() {
   if (!D.rows) return "";
   if (X.marked.size) return `<div class="x-marked"><b>${many(X.marked.size, "document")} chosen</b>${btn("xcopymarked", "Copy", "small")}<button type="button" class="small x-with" data-act="xexport" aria-haspopup="menu">Export</button>${canWrite() ? btn("xdelmarked", "Delete", "small danger") : ""}${btn("xunmark", "Clear", "link small")}</div>`;
   const plan = D.plan || [], ix = plan.filter(p => p.indexName), key = suggested(), c = D.stats, from = S.from.at(-1) || 0, total = S.filter || kindOf() === "view" ? X.total : c?.count;
-  const how = !plan.length ? "" : ix.length ? state("ok", `Used index ${esc(ix[0].indexName)}`) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? state("ok", "Found by _id") : plan.some(p => p.stage === "COLLSCAN") ? `${state("warn", c ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection")}${key && canWrite() ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
+  const how = !plan.length ? "" : ix.length ? howBtn(state("ok", `Used index ${esc(ix[0].indexName)}`)) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? howBtn(state("ok", "Found by _id")) : plan.some(p => p.stage === "COLLSCAN") ? `${howBtn(state("warn", c?.count != null ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection"))}${key && canWrite() ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
   return `<div class="x-how">${D.rows.length ? `<span class="help x-range">Documents ${num(from + 1)} to ${num(from + D.rows.length)}</span>${total != null ? `<span class="help">of ${num(total)}</span>` : ""}` : ""}<span class="help x-ms">${num(Math.max(1, X.ms))} ms</span>${how}</div><div class="x-pages"><label class="x-size-of"><span class="help">Rows</span><select data-change="xsize" aria-label="Rows on a page">${[20, 50, 100, 200].map(n => `<option ${n === X.size ? "selected" : ""}>${n}</option>`).join("")}</select></label><button type="button" class="small" data-act="page" data-arg="-1" ${S.from.length ? "" : "disabled"}>Previous</button><button type="button" class="small" data-act="page" data-arg="1" ${D.next ? "" : "disabled"}>Next</button></div>`;
 }
 
@@ -395,7 +429,7 @@ function showDoc(keep = false) {
   $$(".now[data-row]").forEach(r => r.classList.remove("now"));
   if (!X.doc) return;
   if (X.doc.at >= 0) $(`[data-row="${X.doc.at}"]`)?.classList.add("now");
-  if (keep) $(".x-pbody", e).scrollTop = y; else if (innerWidth > 860 || X.doc.at == null) ($("#doc", e) && X.doc.at == null ? $("#doc", e) : $("[data-act=xclosedoc]", e)).focus({ preventScroll: true });
+  if (keep) $(".x-pbody", e).scrollTop = y; else if (innerWidth > 760 || X.doc.at == null) ($("#doc", e) && X.doc.at == null ? $("#doc", e) : $("[data-act=xclosedoc]", e)).focus({ preventScroll: true });
 }
 /** Where two documents differ: the path, what was there and what is. */
 function changesIn(a, b, path = []) {
@@ -437,7 +471,7 @@ async function replace(old, d) {
   if (!r.n) throw Error("Someone else has changed or deleted this document meanwhile. Copy your text, close this and look again.");
 }
 /** The same among the rows on the page, wherever it stands by now. */
-const swap = (old, d) => { const i = D.rows?.indexOf(old) ?? -1; if (i >= 0) D.rows[i] = d };
+const swap = (old, d) => { const i = D.rows?.indexOf(old) ?? -1; if (i >= 0) D.rows[i] = d; PARTS.redrawHits?.() };
 /** Says something, with a way back. */
 function sayUndo(text, undo) { X.undo = undo; say(text); $("#toast").insertAdjacentHTML("beforeend", btn("xundo", "Undo", "small")) }
 async function saveDoc() {
@@ -502,39 +536,12 @@ function gridKey(e, td) {
 }
 function markRow(i, on) {
   if (on) X.marked.add(i); else X.marked.delete(i);
-  const r = $(`#xgrid tr[data-row="${i}"]`); r?.classList.toggle("marked", on); if (r) $("[data-mark]", r).checked = on;
+  const r = $(`#xgrid [data-row="${i}"]`); r?.classList.toggle("marked", on); if (r) $("[data-mark]", r).checked = on;
   const all = $("[data-all]"); if (all) { all.checked = X.marked.size === D.rows.length; all.indeterminate = X.marked.size > 0 && !all.checked }
   $("#xgrid")?.classList.toggle("marking", X.marked.size > 0);
   fill("xfoot", footer());
 }
 const markedDocs = () => X.marked.size ? [...X.marked].sort((a, b) => a - b).map(i => D.rows[i]) : D.rows;
-
-// ---- the tab Pipeline ----
-/** The stages in the text, each with where it ends, or null if it can't be read. */
-const stagesNow = () => { try { const p = parse(S.pipe); return Array.isArray(p) && p.every(s => s instanceof Map && s.size) ? p : null } catch { return null } };
-const stageStrip = () => { const all = stagesNow(); return !all ? '<span class="help">Not a list of stages yet</span>' : `<button type="button" class="x-step" data-act="xstage" data-arg="0" aria-pressed="${X.stage === 0}">${esc(S.coll)}</button>${all.map((s, i) => `${sign("next")}<button type="button" class="x-step" data-act="xstage" data-arg="${i + 1}" aria-pressed="${(X.stage ?? all.length) === i + 1}" ${D.piped?.err?.includes(`${[...s.keys()][0]}'`) || D.piped?.err?.includes(`${[...s.keys()][0]} `) ? 'aria-invalid="true"' : ""} title="Show the documents after this stage">${esc([...s.keys()][0])}</button>`).join("")}` };
-const pipelineTab = () => `<div class="x-pipe"><form data-form="pipe"><div class="x-bar"><button type="button" class="small x-with" data-act="xaddstage" aria-haspopup="menu">${sign("plus")}Add stage</button><button type="button" class="small" data-act="xformat">Format</button>${savedButton("pipe")}<span class="x-gap"></span><kbd>${/Mac|iP/.test(navigator.platform) ? "Cmd" : "Ctrl"} Enter</kbd><button class="main small x-with">${sign("run")}Run</button></div>${editor("pipe", S.pipe, { lines: true, label: "Stages" })}</form><div class="x-out"><div class="x-bar"><div class="x-steps" id="xsteps">${stageStrip()}</div><div class="seg" role="group" aria-label="Show results as">${[["table", "Table"], ["json", "JSON"]].map(([k, t]) => `<button type="button" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}">${t}</button>`).join("")}</div></div><div id="piped">${piped()}</div></div></div>`;
-function piped() {
-  const p = D.piped;
-  return !p ? `<div class="x-empty">${sign("run")}<h2>Run the pipeline to see what comes out</h2><p class="help">The first 20 documents are shown. It stops after ${READ_TIME / 1000} seconds. Select a stage above to see what it hands on.</p></div>` : p.err ? `<div class="x-pad">${alert(esc(p.err))}</div>` : !p.docs.length ? `<div class="x-empty">${sign("search")}<h2>No results</h2><p class="help">${p.after ? `Nothing comes out of ${esc(p.after)}.` : "The pipeline gives no documents."}</p></div>`
-    : `${S.shape === "json" ? `<div class="x-cards">${p.docs.map((d, i) => docCard(d, i, false)).join("")}</div>` : `<div class="x-grid">${grid(p.docs, columnsOf(p.docs), false)}</div>`}<p class="help x-note">${p.more ? `The first ${p.docs.length} documents` : many(p.docs.length, "document")}${p.after ? ` after ${esc(p.after)}` : ""} · ${num(Math.max(1, p.ms))} ms</p>`;
-}
-async function runPipe(text) {
-  S.pipe = text;
-  const from = performance.now();
-  try {
-    let pipeline = parse(S.pipe), after = "";
-    if (!Array.isArray(pipeline)) throw Error("A pipeline starts with [.");
-    if (X.stage != null && X.stage < pipeline.length) { after = X.stage ? `stage ${X.stage}, ${[...pipeline[X.stage - 1].keys()][0]}` : ""; pipeline = [...pipeline.slice(0, X.stage), { $limit: 20 }] } else X.stage = null;
-    put("piped", '<div class="x-pad help">Running.</div>');
-    const { cursor } = await cmd(S.db, { aggregate: S.coll, pipeline, cursor: { batchSize: 20 }, maxTimeMS: READ_TIME });
-    D.piped = { docs: cursor.firstBatch, more: Number(cursor.id) > 0, after, ms: performance.now() - from };
-    if (/\$(out|merge)\b/.test(S.pipe)) D.stale = true;
-    if (Number(cursor.id)) may(cmd(S.db, { killCursors: S.coll, cursors: [cursor.id] }));
-  } catch (e) { D.piped = { err: e.code === 50 ? `This took longer than ${READ_TIME / 1000} seconds and was stopped.` : e.message } }
-  const e = $("#piped"); if (e) { e.last = null; put("piped", piped()); fill("xsteps", stageStrip()); showStage() }
-}
-const showStage = () => { const b = $("#xsteps [aria-pressed=true]"); if (b) b.parentNode.scrollLeft = b.offsetLeft - b.parentNode.offsetLeft + b.offsetWidth - b.parentNode.clientWidth + 8 };
 
 // ---- the tab Fields ----
 const SAMPLE = 500, BINS = 24;
@@ -566,7 +573,7 @@ async function loadFields() {
     f.form = !f.mixed && f.all.length && f.all[0] < f.all.at(-1) && !(f.often.length && f.often.length <= 6 && f.main !== "date") ? "bins" : f.often.length && share > 1 && f.main !== "array" ? "values" : "";
   }
   D.fields = { n: docs.length, all: order };
-  if (!fields.has(X.field)) X.field = (order.find(f => f.form && f.name !== "_id") || order[0])?.name || "";
+  if (!fields.has(X.field)) X.field = innerWidth > 1080 ? (order.find(f => f.form && f.name !== "_id") || order[0])?.name || "" : "";
 }
 const edge = (f, x) => f.main === "date" ? day(new Date(x)) : num(x, x % 1 && Math.abs(x) < 1000 ? 2 : 0);
 function binsOf(f, n = BINS) {
@@ -582,13 +589,24 @@ function sketch(f) {
   return f.all.length ? `<span class="help">${edge(f, f.all[0])}${f.all[0] < f.all.at(-1) ? ` to ${edge(f, f.all.at(-1))}` : ""}</span>` : f.often.length ? '<span class="help">All different</span>' : "";
 }
 const kindShares = f => Object.entries(f.kinds).sort((a, b) => b[1] - a[1]).map(([k, n]) => `<span class="x-kinds">${kindSign(k)}${KINDS[k]}${n < f.n ? ` <span class="help">${num(100 * n / f.n)}%</span>` : ""}</span>`).join("");
+/** Which fields the list can be kept to. */
+const FIELD_PICKS = { all: ["All", () => true], mixed: ["Mixed types", f => f.mixed], some: ["Not in all", f => f.n < D.fields.n], index: ["Indexed", f => f.index] };
+function siftFields() {
+  const q = X.fieldq.trim().toLowerCase(), of = FIELD_PICKS[X.fieldpick][1];
+  let n = 0;
+  for (const r of $$(".x-ft tbody tr[data-arg]")) { const f = D.fields.all[r.dataset.i]; r.hidden = !(f.name.toLowerCase().includes(q) && of(f)); n += !r.hidden }
+  $(".x-ft")?.classList.toggle("sought", !!q || X.fieldpick !== "all");
+  const e = $("#xnofield"); if (e) e.hidden = n > 0;
+}
 function fieldsTab() {
   if (D.wrongFields) return `<div class="x-pad">${alert(esc(D.wrongFields))}</div>`;
   const { n, all } = D.fields || { n: 0, all: [] };
-  if (!n) return `<div class="x-empty">${sign("collections")}<h2>No documents yet</h2><p class="help">The fields show up here once there are documents.</p></div>`;
-  const total = Number(D.stats?.count || n);
-  const one = f => `<tr data-act="xfield" data-arg="${esc(f.name)}" tabindex="0" class="${f.name === X.field ? "now" : ""}" aria-selected="${f.name === X.field}"><td class="d${Math.min(f.deep, 4)}"><span class="x-fname" title="${esc(f.name)}">${f.deep ? `<span class="help">${esc(plain(f.name.slice(0, -f.short.length)))}</span>` : ""}${esc(plain(f.short))}</span>${f.index ? `<span class="x-ix" title="Index ${esc(f.index)}">${sign("index")}</span>` : ""}</td><td>${f.mixed ? `<span title="${esc(Object.entries(f.kinds).map(([k, c]) => `${KINDS[k]} ${num(100 * c / f.n)}%`).join(", "))}">${state("warn", "Mixed")}</span>` : kindShares(f)}</td><td><div class="share"><span>${num(100 * f.n / n)}%</span><span class="meter">${bar(100 * f.n / n)}</span></div></td><td>${sketch(f)}</td></tr>`;
-  return `<div class="x-schema"><div class="x-list"><div class="x-bar"><p><b>${num(all.length)}</b> fields in <b>${num(n)}</b> of ${many(total, "document")}</p><span class="x-gap"></span><button type="button" class="small x-with" data-act="xresample">${sign("refresh")}Sample again</button></div><div class="x-grid"><table class="x-ft"><thead><tr><th>Field</th><th>Type</th><th>In documents</th><th>Values</th></tr></thead><tbody>${all.map(one).join("")}</tbody></table></div></div><aside class="x-field" id="xfield">${fieldPanel()}</aside></div>`;
+  if (!n) return `<div class="x-empty"><span class="mark">${sign("collections")}</span><h2>No documents yet</h2><p class="help">The fields show up here once there are documents.</p></div>`;
+  const total = Number(D.stats?.count || n), picks = Object.entries(FIELD_PICKS).map(([k, [t, of]]) => [k, t, all.filter(of).length]).filter(([k, , c]) => k === "all" || c && c < all.length);
+  if (!picks.some(([k]) => k === X.fieldpick)) X.fieldpick = "all";
+  const q = X.fieldq.trim().toLowerCase(), hid = f => !(f.name.toLowerCase().includes(q) && FIELD_PICKS[X.fieldpick][1](f));
+  const one = (f, i) => `<tr data-act="xfield" data-arg="${esc(f.name)}" data-i="${i}" tabindex="0" ${hid(f) ? "hidden" : ""} class="${f.name === X.field ? "now" : ""}" aria-selected="${f.name === X.field}"><td class="d${Math.min(f.deep, 4)}">${kindSign(f.main)}<span class="x-fname" title="${esc(f.name)}">${f.deep ? `<span class="help">${esc(plain(f.name.slice(0, -f.short.length)))}</span>` : ""}${esc(plain(f.short))}</span>${f.index ? `<span class="x-ix" title="Index ${esc(f.index)}">${sign("index")}</span>` : ""}</td><td>${f.mixed ? `<span title="${esc(Object.entries(f.kinds).map(([k, c]) => `${KINDS[k]} ${num(100 * c / f.n)}%`).join(", "))}">${state("warn", "Mixed")}</span>` : kindShares(f)}</td><td><div class="share"><span>${num(100 * f.n / n)}%</span><span class="meter">${bar(100 * f.n / n)}</span></div></td><td>${sketch(f)}</td></tr>`;
+  return `<div class="x-schema"><div class="x-list"><div class="x-bar">${searchBox("xfieldq", "Find a field", X.fieldq)}${picks.length > 1 ? `<div class="seg x-picks" role="group" aria-label="Which fields">${picks.map(([k, t, c]) => `<button type="button" data-act="xfieldpick" data-arg="${k}" aria-pressed="${k === X.fieldpick}">${t} <span>${num(c)}</span></button>`).join("")}</div>` : ""}<span class="x-gap"></span><p class="nowrap x-from" title="Taken at random">From <b>${num(n)}</b> of ${many(total, "document")}</p>${signBtn("xresample", "refresh", "Take another sample", "", "small")}</div><div class="x-grid"><table class="x-ft ${q || X.fieldpick !== "all" ? "sought" : ""}"><thead><tr><th>Field</th><th>Type</th><th>In documents</th><th>Values</th></tr></thead><tbody>${all.map(one).join("")}</tbody></table><p class="help x-pad" id="xnofield" ${all.every(hid) ? "" : "hidden"}>No field like that.</p></div></div><aside class="x-field" id="xfield" aria-label="Field" ${X.field ? "" : "hidden"}>${fieldPanel()}</aside></div>`;
 }
 function fieldPanel() {
   const { n, all } = D.fields, f = all.find(f => f.name === X.field);
@@ -605,7 +623,7 @@ function fieldPanel() {
     const top = f.often.slice(0, 12), most = top[0].n;
     chart1 = `<section><h3>Most frequent values</h3><div class="x-top">${top.map((e, i) => `<button type="button" ${canFind ? `data-act="xvalue" data-arg="${i}"` : "disabled"} title="${num(e.n)} of ${num(f.n)}"><span class="cut">${esc(plain(textOf(e.v).slice(0, 80))) || '<span class="x-none">empty</span>'}</span><span class="n">${num(100 * e.n / f.n, e.n / f.n < .1 ? 1 : 0)}%</span>${bar(100 * e.n / most)}</button>`).join("")}</div>${f.often.length > 12 ? `<p class="help">and ${num(f.often.length - 12)} more</p>` : ""}</section>`;
   } else if (f.often.length) chart1 = `<section><h3>Some of the values</h3><div class="x-some">${f.often.slice(0, 6).map(e => `<span class="mono">${esc(plain(textOf(e.v).slice(0, 120)))}</span>`).join("")}</div></section>`;
-  return `<div class="x-phead"><h2 class="cut" title="${esc(f.name)}">${kindSign(f.main)} ${esc(plain(f.name))}</h2></div><div class="x-pbody"><div class="row">${canFind ? `<button type="button" class="small x-with" data-act="xfilteron" data-arg="${esc(f.name)}" aria-haspopup="dialog">${sign("filter")}Filter</button>` : ""}${f.index ? `<span class="ok">${icon("ok")}Index ${esc(plain(f.index))}</span>` : canWrite() && canFind && f.main !== "object" ? `<button type="button" class="small x-with" data-act="newindex" data-arg="${esc(show(new Map([[f.name, 1]])))}">${sign("index")}Create index</button>` : ""}</div>
+  return `<div class="x-phead"><h2 class="cut" title="${esc(f.name)}">${kindSign(f.main)} ${esc(plain(f.name))}</h2>${iconBtn("xnofield", "close", "Close", "", "x-fclose")}</div><div class="x-pbody"><div class="row">${canFind ? `<button type="button" class="small x-with" data-act="xfilteron" data-arg="${esc(f.name)}" aria-haspopup="dialog">${sign("filter")}Filter</button>` : ""}${f.index ? `<span class="ok">${icon("ok")}Index ${esc(plain(f.index))}</span>` : canWrite() && canFind && f.main !== "object" ? `<button type="button" class="small x-with" data-act="newindex" data-arg="${esc(show(new Map([[f.name, 1]])))}">${sign("index")}Create index</button>` : ""}</div>
 ${f.mixed ? alert(`<b>This field has values of different types.</b> A filter for one of them doesn't find the others. ${Object.entries(f.kinds).map(([k, c]) => `${KINDS[k]} ${num(100 * c / f.n, 1)}%`).join(", ")}.`, "warn") : ""}
 <dl class="x-facts">${facts1.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>${chart1}</div>`;
 }
@@ -613,7 +631,7 @@ ${f.mixed ? alert(`<b>This field has values of different types.</b> A filter for
 // ---- the tab Details ----
 function detailsTab(c) {
   const o = D.info?.options || {}, view = kindOf() === "view";
-  return `<div class="x-details"><section><h2>About</h2>${facts([["Name", `<span class="mono">${esc(ns())}</span>`], ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], c && ["Documents", num(c.count ?? 0)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`]])}</section>
+  return `<div class="x-details"><section><h2>About</h2>${facts([["Name", `<span class="mono">${esc(ns())}</span>`], ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], c?.count != null && ["Documents", num(c.count)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`]])}</section>
 ${view ? `<section><h2>Pipeline</h2><pre>${paint(show(o.pipeline, true))}</pre></section>` : kindOf() === "timeseries" ? "" : vrSection(o)}
 <section class="x-danger"><div><h2>Delete this ${view ? "view" : "collection"}</h2><p class="help">${view ? "The documents that it shows stay where they are." : `Deletes ${c ? `all ${many(c.count ?? 0, "document")}` : "all documents"} and the indexes. This can't be undone.`}</p></div>${btn("dropcoll", view ? "Delete view" : "Delete collection", "danger")}</section></div>`;
 }
@@ -652,6 +670,7 @@ const inPlace = f => { f(prefs()); keepPrefs(); redraw() };
 /** X.going: another page has opened a collection, and may have chosen a tab for it in S.tab. The address says which collection and which tab: #collections/shop/orders/fields. When it has changed, it decides; else what was selected
  *  does, and the address follows. */
 async function loadPage() {
+  if (!X.shaped) { X.shaped = true; let k; try { k = localStorage.getItem("explorer.shape") } catch { } S.shape = ["table", "list", "json"].includes(k) ? k : innerWidth <= 620 ? "list" : "table" }
   const [db, coll, tab] = rest(), asked = (location.hash !== X.address || X.missing && !S.coll) && db && coll;
   if (asked) { if (db !== S.db || coll !== S.coll) turnTo(db, coll); if (T[tab] || !X.going) S.tab = T[tab] ? tab : "documents"; D.open.add(db) }
   X.going = false;
@@ -663,10 +682,14 @@ async function loadPage() {
 }
 const noteAddress = (add = false) => { if (X.missing && !S.coll) return void (X.address = location.hash); const to = S.coll ? hrefTo("collections", S.db, S.coll, ...S.tab === "documents" ? [] : [S.tab]) : "#collections"; if (where() === "collections" && location.hash !== to) history[add ? "pushState" : "replaceState"](null, "", to); X.address = location.hash };
 const turnTo = (db, coll) => { select(db, coll); settle() };
+/** What pipeline.js, docsearch.js and bulk.js use of this. They add to it what is asked of them from here. */
+const PARTS = { grid, columnsOf, docCard, knownFields, learn, titleOf, factsOf, kindSign, kindOfValue, valueFrom, textOf, brief, cloneOf, getAt, changesIn, KINDS, KINDS_TO_CHOOSE, sayUndo, leave, docAside, openAt: () => X.doc?.at, closeDoc: () => { if (X.doc) { X.doc = null; showDoc() } } };
 /** `conditions` and `filterOf` are for the tests, which ask them directly, `editor` is for validate.js. */
-V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf, editor };
+V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf, editor, parts: PARTS };
 Object.assign(LOAD, { documents: loadDocuments, fields: loadFields, pipeline: async () => {}, details: async () => { D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0] } });
-Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), pipeline: () => pipelineTab(), details: c => detailsTab(c) });
+/** The tabs that other files draw put themselves in here. */
+V.collections.tabs = T;
+Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), details: c => detailsTab(c) });
 /** What a view looks at. */
 const loadView = async () => { if (kindOf() === "view" && D.info?.name !== S.coll) D.info = (await may(list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} })))?.[0] };
 Object.assign(ACT, {
@@ -681,6 +704,9 @@ Object.assign(ACT, {
   xtab: a => leave(async () => { X.doc = null; S.tab = a; noteAddress(true); await part(); $("[role=tab][aria-selected=true]")?.focus() }),
   tab: a => ACT.xtab(a),
   xpane: () => { X.pane = !X.pane; try { localStorage.setItem("explorer.pane", X.pane ? "open" : "closed") } catch { } $(".x").classList.toggle("closed", !X.pane); hideTip(); $(X.pane ? ".tree [data-act=xpane]" : ".x-side").focus() },
+  xhow: (_, b) => showHow(b),
+  xpick1: (_, b) => { openPop(b, treeOf(true), { name: "Collections" }); pop.classList.add("x-treepop"); sift({ value: D.sift || "" }); $("[aria-current]", pop)?.scrollIntoView({ block: "nearest" }) },
+  xpickdb: async a => { if (!D.open.delete(a)) { D.open.add(a); if (!D.colls[a]) await loadColls(a) } if (pop.classList.contains("x-treepop")) { pop.innerHTML = treeOf(true); $$("[data-act=xpickdb]", pop).find(b => b.dataset.arg === a)?.focus() } },
   xmore: (_, b) => float(b, (S.tab === "documents" ? item("xreload", "", "Refresh", "refresh") : "") + item("copy", ns(), "Copy the name", "copy") + (canWrite() ? item("ximport", "", "Import documents", "upload") : "") + item("xexportmenu", "", "Export documents", "download") + (kindOf() === "view" ? "" : item("newindex", "", "Create an index", "index")) + item("newcoll", "", "New collection", "plus") + RULE + item("dropcoll", "", kindOf() === "view" ? "Delete this view" : "Delete this collection", "trash", "danger")),
   xexportmenu: async () => { if (S.tab !== "documents") await ACT.xtab("documents"); setTimeout(() => ACT.xexport("", $("[data-act=xmore]"))) }, // after the menu that this was chosen from has closed
   xexport: (_, b) => { const n = X.marked.size, all = S.filter ? X.total : Number(D.stats?.count ?? 0), most = S.filter ? "all that match" : "all"; float(b, `<p class="x-label">${n ? many(n, "chosen document") : "This page"}</p>${item("xsaveas", "json", "As JSON", "object")}${item("xsaveas", "csv", "As CSV", "grid")}${n ? "" : `<p class="x-label">Everything: ${most}</p>${item("xsaveas", "json all", "As JSON", "object")}${item("xsaveas", "csv all", "As CSV", "grid")}`}`) },
@@ -689,7 +715,7 @@ Object.assign(ACT, {
   xreload: () => refresh(),
   page: a => leave(() => { if (X.doc) { X.doc = null; showDoc() } if (+a < 0) S.from.pop(); else if (D.next) S.from.push(D.next); else return; D.next = 0; return refresh(true) }), // a second click before the answer does nothing
   xsize: n => { X.size = +n; S.from = []; return refresh(true) },
-  xshape: a => { S.shape = a; if (S.tab === "documents") redraw(true); else { draw(); showStage() } },
+  xshape: a => { S.shape = a; keepShape(); if (S.tab === "documents") redraw(true); else draw() },
   clear: () => { X.raw = true; return find("", "") },
   xclear: () => find("", S.sort),
   xraw: () => {
@@ -707,9 +733,9 @@ Object.assign(ACT, {
   // for saved.js: a saved filter is applied at once; a saved pipeline waits for Run, as it may write
   xquery: (filter, sort) => find(filter, sort),
   xpipeline: text => {
-    const was = S.pipe, put1 = t => { S.pipe = t; X.stage = null; D.piped = null; if (S.tab === "pipeline") { draw(); showStage() } };
-    put1(text);
-    if (was !== text) sayUndo("Pipeline replaced.", () => put1(was));
+    const was = S.pipe;
+    PARTS.pipeTools.use(text);
+    if (was !== text) sayUndo("Pipeline replaced.", () => PARTS.pipeTools.use(was));
   },
   xaddfilter: (_, b) => float(b, fieldPicker("xpick"), "x-form"),
   xpick: a => { const k = knownFields().get(a)?.kind; X.cond = { field: a, op: k === "date" ? "gte" : k === "object" || k === "array" ? "yes" : "eq" }; conditionForm(popFrom) },
@@ -738,7 +764,7 @@ Object.assign(ACT, {
   xdelmarked: () => { const docs = markedDocs(); ask(`Delete ${many(docs.length, "document")}?`, "<p>This can't be undone.</p>", `Delete ${many(docs.length, "document")}`, async () => { const r = await cmd(S.db, { delete: S.coll, deletes: [{ q: { _id: { $in: docs.map(d => d.get("_id")) } }, limit: 0 }] }); if (docs.includes(X.doc?.old)) { X.doc = null; showDoc() } await refresh(); say(`${many(r.n, "document")} deleted.`) }, "danger") },
 
   doc: a => leave(() => openDoc(+a)),
-  xclosedoc: () => leave(() => { const at = X.doc?.at; X.doc = null; showDoc(); focusCell($(`#xgrid tr[data-row="${at}"] [data-c="${X.at?.[1] || 0}"]`)) }),
+  xclosedoc: () => leave(() => { const at = X.doc?.at; X.doc = null; showDoc(); const cell = $(`#xgrid tr[data-row="${at}"] [data-c="${X.at?.[1] || 0}"]`); if (cell) focusCell(cell); else $(`.x-body [data-row="${at}"] [data-act=doc]`)?.focus({ preventScroll: true }) }),
   xstep: a => { const to = X.doc.at + +a; if (D.rows[to]) return leave(() => { openDoc(to); $(`[data-row="${to}"]`)?.scrollIntoView({ block: "nearest" }); $(`#xdoc [data-act=xstep][data-arg="${a}"]`)?.focus() }) },
   xform: a => {
     const o = X.doc;
@@ -768,19 +794,15 @@ Object.assign(ACT, {
   insert: () => leave(async () => { if (S.tab !== "documents") await ACT.xtab("documents"); X.doc = { at: null, old: new Map(), now: new Map(), form: "json", text: "{\n  \n}", first: "{\n  \n}" }; showDoc(); const t = $("#doc"); t.setSelectionRange(4, 4) }),
   xskeleton: () => { const d = new Map(); for (const [k, f] of knownFields()) if (!k.includes(".") && k !== "_id") d.set(k, turnInto("", f.kind)); setText($("#doc"), show(d, true)) },
 
-  xstage: i => { X.stage = +i; return runPipe($("[name=pipe]").value) },
-  xaddstage: (_, b) => float(b, Object.keys(STAGES).map(k => item("xputstage", k, k)).join(""), "x-menu tall"),
-  xputstage: k => { const t = $("[name=pipe]"), end = t.value.lastIndexOf("]"), before = (end < 0 ? "[" : t.value.slice(0, end)).trimEnd(), one = `  { ${k}: ${STAGES[k]} }`; setText(t, `${before}${/[[,]$/.test(before) ? "" : ","}\n${one}\n]`); t.focus(); const at = t.value.lastIndexOf(one) + one.length - 2; t.setSelectionRange(at, at) },
-  xformat: () => { const t = $("[name=pipe]"); try { const p = parse(t.value); setText(t, !Array.isArray(p) || !p.length ? show(p) : `[\n${p.map(s => { const one = show(s); return "  " + (one.length < 70 ? one : show(s, true, "  ")) }).join(",\n")}\n]`) } catch (e) { say(e.message) } },
-
   xresample: () => part(),
-  xfield: a => { X.field = a; $$(".x-ft tr.now").forEach(r => { r.classList.remove("now"); r.setAttribute("aria-selected", "false") }); const r = $$(".x-ft tr[data-arg]").find(r => r.dataset.arg === a); r?.classList.add("now"); r?.setAttribute("aria-selected", "true"); fill("xfield", fieldPanel()); if (innerWidth <= 1080) $("#xfield").scrollIntoView({ block: "start" }) },
+  xfield: a => { X.field = a; $$(".x-ft tr.now").forEach(r => { r.classList.remove("now"); r.setAttribute("aria-selected", "false") }); const r = $$(".x-ft tr[data-arg]").find(r => r.dataset.arg === a); r?.classList.add("now"); r?.setAttribute("aria-selected", "true"); fill("xfield", fieldPanel()); $("#xfield").hidden = false; if (innerWidth <= 1080) $(".x-fclose").focus({ preventScroll: true }) },
+  xnofield: () => { const r = $(".x-ft tr.now"); X.field = ""; r?.classList.remove("now"); r?.setAttribute("aria-selected", "false"); $("#xfield").hidden = true; r?.focus({ preventScroll: true }) },
+  xfieldpick: k => { X.fieldpick = k; $$(".x-picks button").forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === k)); siftFields() },
   xvalue: async i => { const f = D.fields.all.find(f => f.name === X.field), value = f.often[i].v; S.tab = "documents"; X.raw = false; noteAddress(true); S.from = []; S.filter = show(filterOf([{ field: f.name, op: "eq", value }])); await part() },
   xbin: async i => { const f = D.fields.all.find(f => f.name === X.field), all = binsOf(f), b = all[i], to = x => f.main === "date" ? new Date(Math.floor(x)) : f.main === "int" || f.main === "long" ? Math.ceil(x) : x; S.tab = "documents"; X.raw = false; noteAddress(true); S.from = []; S.filter = show(filterOf([{ field: f.name, op: "gte", value: to(b.from) }, +i === all.length - 1 && f.main !== "int" && f.main !== "long" ? { field: f.name, op: "lte", value: to(f.all.at(-1)) } : { field: f.name, op: "lt", value: to(b.to) }])); await part() },
 });
 Object.assign(FORMS, {
   find: f => find(f.get("filter").trim(), f.get("sort").trim()),
-  pipe: f => { X.stage = null; return runPipe(f.get("pipe")) },
   xcond: async f => { const c = conditionFrom(f), at = X.cond.at, all = nowConditions() || []; if (at == null) all.push(c); else all[at] = c; closePop(); await setConditions(all) },
 });
 
@@ -790,6 +812,8 @@ document.addEventListener("click", e => {
   const hint = e.target.closest("[data-hint]"), often = e.target.closest("[data-often]"), td = e.target.closest(".x-t td[data-c]");
   if (hint) return takeHint($("textarea", hint.closest(".x-code")), hint.dataset.hint);
   if (often) { const f = $("#pop [name=value]"), many1 = /^n?in$/.test($("#pop [name=op]").value); f.value = many1 && f.value.trim() ? `${f.value}, ${often.dataset.often}` : often.dataset.often; return many1 ? f.focus() : f.form.requestSubmit() }
+  const row = !td && e.target.closest(".x-item[data-row],.ds-hit[data-row]");
+  if (row && !e.target.closest("button,label,a") && !String(getSelection())) return act("doc", row.dataset.row);
   if (!td || td.classList.contains("edits")) return;
   focusCell(td);
   // a finger has no second click to spare; and with the panel open, it goes along
@@ -818,7 +842,7 @@ document.addEventListener("keydown", e => {
   if (t.matches?.(".x-t td[data-c]")) return gridKey(e, t);
   if (t.matches?.(".x-code textarea")) {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && t.id === "doc") { e.preventDefault(); return act("save") }
-    if (e.key === "Enter" && t.form && (e.ctrlKey || e.metaKey || !e.shiftKey && !["pipe", "rules"].includes(t.name))) { e.preventDefault(); return t.form.requestSubmit() }
+    if (e.key === "Enter" && t.form && (e.ctrlKey || e.metaKey || !e.shiftKey && !["pipe", "stage", "rules"].includes(t.name))) { e.preventDefault(); return t.form.requestSubmit() }
     if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); const lead = /[^\n]*$/.exec(t.value.slice(0, t.selectionStart))[0], deep = /^ */.exec(lead)[0] + (/[{[]\s*$/.test(lead) ? "  " : ""); t.setRangeText("\n" + deep, t.selectionStart, t.selectionEnd, "end"); t.dispatchEvent(new Event("input", { bubbles: true })) }
     return;
   }
@@ -829,6 +853,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "Enter" && t.dataset?.fieldq) { e.preventDefault(); $("#xfound button")?.click() }
   if (e.key === "Enter" && t.closest?.(".x-hist g")) { e.preventDefault(); act("xbin", t.dataset.arg) }
   if (e.key === "Escape" && X.doc && t.closest?.("#xdoc") && !dlg.open) act("xclosedoc");
+  if (e.key === "Escape" && innerWidth <= 1080 && t.closest?.("#xfield")) act("xnofield");
 });
 document.addEventListener("input", e => {
   const t = e.target;
@@ -836,8 +861,9 @@ document.addEventListener("input", e => {
     recolour(t);
     if (e.isTrusted && t.id !== "doc") suggest(t);
     if (t.id === "doc") { const o = X.doc, was = cleanDoc() && !o.bad; o.text = t.value; o.bad = ""; if (was !== cleanDoc() || $("#xsave .err:not([hidden])")) fill("xsave", saveBar()) }
-    if (t.name === "pipe") { S.pipe = t.value; X.stage = null; fill("xsteps", stageStrip()) }
   }
+  if (t.dataset.sift != null) sift(t);
+  if (t.id === "xfieldq") { X.fieldq = t.value; siftFields() }
   if (t.dataset.fieldq) $("#xfound").innerHTML = fieldList(t.dataset.fieldq, t.value.trim());
   if (t.dataset.value) {
     const path = JSON.parse(t.dataset.value), err = $(".err", t.closest(".x-f"));

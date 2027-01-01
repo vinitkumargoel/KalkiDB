@@ -18,7 +18,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -48,7 +48,7 @@ async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
   p.toast = t => p.waitForFunction(t => document.querySelector("#toast.on")?.textContent.includes(t), t);
   p.screen = async s => {
     await p.goto(server.base + "/#" + s);
-    await p.waitForFunction(() => document.querySelector("main .head h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
+    await p.waitForFunction(() => document.querySelector("main h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
     await wait(150);
   };
   /** Runs a command, or asks something else, as the page does. */
@@ -178,7 +178,7 @@ function standIn() {
 const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
 /** The page of all buckets, at one of its tabs. */
 const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
-const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Incomplete multipart uploads')") };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h3:text('Incomplete multipart uploads')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -250,65 +250,84 @@ const tests = {
   },
 
   async "the backup"() {
-    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#backups" });
     await p.waitForSelector("text=run rs.initiate()");
     same(p.wrong, []);
     await p.shot("backup");
-    const off = await serve(), q = await open(off, { hash: "#server" });
-    await q.waitForSelector("text=start with --backupTo");
+    const off = await serve(), q = await open(off, { hash: "#backups" });
+    await q.waitForSelector("h2:text('Continuous backup is off')");
+    await q.waitForSelector("pre:text('--backupTo /mnt/other-disk')");
     same(q.wrong, []);
   },
   async "a backup now, to a folder"() {
     const server = await serve(), p = await open(server);
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
-    await p.waitForSelector("text=The server's log tells of none");
-    const name = await p.inputValue("[name=dir]");
-    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.screen("backups");
+    await p.waitForSelector("text=No copies yet");
     await p.click("button:text('Back up now')");
-    await p.toast("Backup made");
+    const name = await p.inputValue("dialog [name=dir]");
+    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.click("dialog button.main");
+    await p.toast("Copy made");
     same(existsSync(`${server.home}/${name}/catalog`), true);
     await p.waitForSelector(`td:text-matches("${name}$")`);
     // one that can't be made says why, and keeps what was typed
-    await p.fill("[name=dir]", "somewhere");
     await p.click("button:text('Back up now')");
-    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("absolute path"));
-    same(await p.inputValue("[name=dir]"), "somewhere");
+    await p.fill("dialog [name=dir]", "somewhere");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('absolute path')");
+    same(await p.inputValue("dialog [name=dir]"), "somewhere");
+    await p.click("dialog .end [data-act=cancel]");
     await ended(p);
-    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
-      const q = await open(server, { width, theme, hash: "#server" });
-      await q.waitForSelector("[role=tab]:text('Backup')");
-      await q.click("[role=tab]:text('Backup')");
-      await q.waitForSelector("[name=dir]");
+    for (const theme of ["light", "dark"]) for (const width of [1360, 820, 390, 360]) {
+      const q = await open(server, { width, theme, hash: "#backups" });
+      await q.waitForSelector("#folders td");
       same([theme, width, "too wide by", await q.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [theme, width, "too wide by", 0]);
-      same([theme, width, await q.evaluate(contrast)], [theme, width, []]);
+      if (width !== 820) same([theme, width, await q.evaluate(contrast)], [theme, width, []]); // (there the sidebar has lines in place of the names of its groups)
       await q.shot(`backup-folder-${theme}-${width}`);
       await ended(q);
     }
   },
-  async "a full backup now, where the server saves all the time"() {
-    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+  async "a full backup now, where the server saves all the time, and a moment of it restored"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#backups" });
     await p.waitForSelector(".head h1");
     await p.run("{ replSetInitiate: {} }");
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop").catch(async () => { await wait(2000); await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop") });
     await until(p, async () => (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup.state === "ok", 30000);
     await p.reload();
-    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("h2:text('Every change is backed up')");
     const before = await p.evaluate(() => +D.saved.lastFullBackup);
     await p.click("button:text('Back up now')");
     await p.toast("Full backup made");
     same(await p.evaluate(() => +D.saved.lastFullBackup) > before, true);
     await p.shot("backup-full");
+    // the line of time opens the form with the moment that was chosen
+    await p.reload();
+    await p.waitForSelector("#rail .some");
+    const box = await p.locator("#rail").boundingBox();
+    await p.mouse.click(box.x + box.width - 1, box.y + 10);
+    same(/^\d{4}-\d\d-\d\dT/.test(await p.inputValue("dialog [name=before]")), true);
+    await p.click("dialog [data-act=rstago][data-arg='']");
+    same(await p.inputValue("dialog [name=before]"), "");
+    await p.check("dialog [name=what][value=coll]");
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("dialog .err:has-text('Name the database')");
+    await p.fill("dialog [name=database]", "shop");
+    await p.fill("dialog [name=collection]", "birds");
+    await p.fill("dialog [name=suffix]", "_then");
+    same((await p.textContent("#rst-name")).includes("shop_then"), true);
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("#rst-state :text('1 document')", { timeout: 20000 });
+    same(await p.evaluate(async () => (await list("shop_then", { find: "birds" })).length), 1);
     await ended(p);
   },
   async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
     const server = await serve("--auth"), p = await begin(server);
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }, { _id: 2 }] }", "shop");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
+    await p.screen("backups");
     await p.click("button:text('Back up now')");
-    await p.toast("Backup made");
+    await p.click("dialog button.main");
+    await p.toast("Copy made");
     await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
     await p.click("[data-act=restorecopy]");
     await p.fill("dialog [name=suffix]", "_back");
@@ -344,7 +363,7 @@ const tests = {
     await p.screen("server"); await p.click("[role=tab]:text('Drives')");
     await said("All files are safe.");
     same(await p.locator("#drives h2").textContent(), "6 drives, 2 may fail");
-    same(await p.locator(".dr-one .ok").count(), 6);
+    same(await p.locator(".dr-how .ok").count(), 6);
     same((await p.locator("#drives .a-strip").textContent()).includes("150 GB"), true);
     await p.shot("drives-well");
     gone(2); gone(5);
@@ -389,11 +408,11 @@ const tests = {
     await p.fill("[name=pwd]", say);
     await p.click("form button.main");
     await p.waitForSelector("main .head h1");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
+    await p.screen("backups");
     await p.waitForSelector("text=may not read the server's log");
-    await p.click("button:text('Back up now')");
-    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("may not make backups"));
+    await p.click("[data-act=foldercopy]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('may not make backups')");
     same(p.wrong.filter(w => !/40[13]/.test(w)), []);
     await p.context().close();
   },
@@ -424,7 +443,7 @@ const tests = {
     await p.waitForSelector("h1:has-text('shop')");
     // each kind of collection
     await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
-    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await p.waitForSelector(".db-type:has-text('Time series by at, kept for 3 days')");
     await make("capped", "last", () => p.fill("[name=max]", "10"));
     await make("clustered", "ordered");
     await make("view", "seen", () => p.fill("[name=on]", "first"));
@@ -456,6 +475,7 @@ const tests = {
     await p.click("main [data-act=newindex]");
     await p.selectOption("dialog [name=at]", "shop.birds");
     await p.fill("dialog [name=field]", "c");
+    await p.waitForSelector("#db-index-tells:has-text('Finds by c'):has-text('c_1_a.b_1 begins with these fields')");
     await p.click("dialog summary");
     await p.fill("dialog [name=ttl]", "2");
     await p.click("dialog button.main");
@@ -482,6 +502,22 @@ const tests = {
     await p.waitForSelector("text=No collection matches");
     await p.click("[data-act=dbclear]");
     same(await row("").count(), 5);
+    // a file into a collection and out of it, from its menu
+    const [picker] = await Promise.all([p.waitForEvent("filechooser"), pick("birds", "Import a file")]);
+    await picker.setFiles({ name: "b.csv", mimeType: "text/csv", buffer: Buffer.from("name,c\nheron,2\nstork,3\n") });
+    await p.click("dialog button.main:text('Import')");
+    await p.toast("2 documents imported");
+    await p.waitForSelector("tr:has-text('birds') td[data-name=Documents] span:text-is('3')");
+    const [file] = await Promise.all([p.waitForEvent("download"), pick("birds", "Export as JSON")]);
+    same([file.suggestedFilename(), JSON.parse(readFileSync(await file.path(), "utf8")).map(d => d.name)], ["shop.birds.json", [null, "heron", "stork"].map(n => n ?? undefined)]);
+    // the collections of a database, in the list of all
+    await p.screen("databases");
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside:has-text('heat')");
+    same(await p.locator(".db-inside").count(), 5);
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside", { state: "detached" });
+    await p.screen("databases/shop");
     // nothing goes without its name
     await pick("last", "Delete collection");
     same(await p.isDisabled("dialog button.danger"), true);
@@ -517,6 +553,11 @@ const tests = {
     await p.click(line);
     await p.click("[data-act=lsame]");
     same(await p.locator(line).count(), 3);
+    // the lines of one part of the server, which stands in the address too
+    await p.click("[data-act=larea]:has-text('Commands')");
+    await p.waitForFunction(() => location.hash.includes("area=Commands"));
+    same(await p.locator(line).count(), 3);
+    await p.click("[data-act=larea]:has-text('Commands')");
     await p.fill("#ltext", "no such words");
     await p.waitForSelector("text=No line fits this.");
     await ended(p);
@@ -559,6 +600,7 @@ const tests = {
     await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("unknown"));
     await click("[data-act=clear]");
     await click("[role=tab]:text('Pipeline')");
+    await click("[data-act=plway][data-arg=text]");
     await p.fill("[name=pipe]", "[{ $group: { _id: null, n: { $sum: '$legs' } } }]");
     await click("button.main:text('Run')");
     await p.waitForFunction(() => /n: 3/.test(document.querySelector("#piped td:nth-child(3)") && [...document.querySelectorAll("#piped tbody tr")].map(r => "n: " + r.cells[2].textContent).join()));
@@ -643,7 +685,7 @@ const tests = {
     same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
     await click("[role=switch][name=notablescan]");
     await p.toast("off");
-    for (const t of ["Security", "Backup", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
+    for (const t of ["Security", "Network", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
     await click(".who"); await click("#pop >> text=Sign out");
@@ -655,10 +697,77 @@ const tests = {
     await p.shot("wrong-password");
     await p.fill("[name=pwd]", "another password");
     await click("form button.main");
-    await p.waitForSelector(".who:has-text('reader')");
+    await p.waitForSelector(".who[aria-label*=reader]");
     await p.goto(server.base + "/");
     await p.waitForFunction(() => location.hash.startsWith("#collections"));   // the rest isn't for them
     for (const s of SCREENS) { await p.screen(s); same([s, /undefined|NaN|\[object/.test(await p.innerText("main"))], [s, false]) }
+    await ended(p);
+  },
+
+  async "one's own account: the password, two-step sign-in and the theme"() {
+    const server = await serve("--auth"), p = await open(server), click = t => p.click(t), say = "a long password", later = "a longer password";
+    /** The six digits that an authenticator app shows for a key. */
+    const digits = key => {
+      const bits = [...key.replace(/\s/g, "")].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
+      const time = Buffer.alloc(8); time.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+      const h = createHmac("sha1", Buffer.from(bits.match(/.{8}/g).map(b => parseInt(b, 2)))).update(time).digest();
+      return String((h.readUInt32BE(h[19] & 15) & 0x7fffffff) % 1e6).padStart(6, "0");
+    };
+    const signIn = async pwd => { await p.waitForSelector("form"); await p.fill("[name=user]", "admin"); await p.fill("[name=pwd]", pwd); await click("form button.main") };
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", say);
+    await click("form button.main");
+    await p.waitForSelector(".who");
+    p.refused = true;
+    await p.screen("account");
+    await p.waitForSelector("main h2:text-is('admin')");
+    await click("main [data-act=theme][data-arg=dark]");
+    same(await p.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await click("main [data-act=mypassword]");
+    await p.fill("dialog [name=pwd]", later);
+    await click("dialog button.main");
+    await p.toast("changed");
+    // a wrong password turns nothing on
+    await click("main [data-act=twostep]");
+    await p.fill("dialog [name=pwd]", say);
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:not([hidden])");
+    await p.fill("dialog [name=pwd]", later);
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .t-qr");
+    await click("dialog summary");
+    await p.fill("dialog [name=code]", digits(await p.innerText("dialog details code")));
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .t-codes");
+    const spare = (await p.innerText("dialog .t-codes")).split("\n").filter(Boolean);
+    same(spare.length, 10);
+    await click("dialog button.main");
+    await p.waitForSelector("main >> text=10 spare codes left");
+    // the sign-in asks for the code as its second step, and can go back
+    await click("main [data-act=signout]");
+    await signIn(later);
+    await p.waitForSelector("[name=code]:visible");
+    same(await p.isVisible("[name=pwd]"), false);
+    await click("[data-act=codeback]");
+    same([await p.isVisible("[name=pwd]"), await p.isVisible("[name=code]")], [true, false]);
+    await click("form button.main");
+    await p.waitForSelector("[name=code]:visible");
+    await p.fill("[name=code]", "abcdef");
+    await click("form button.main");
+    await p.waitForSelector(".err:not([hidden])");
+    await click("[data-act=codekind]");
+    await p.waitForSelector("label:has-text('Spare code') [name=code]");
+    await p.fill("[name=code]", spare[0]);
+    await click("form button.main");
+    await p.waitForSelector(".who");
+    await p.screen("account");
+    await p.waitForSelector("main >> text=9 spare codes left");
+    await click("main [data-act=twostepstop]");
+    await p.fill("dialog [name=pwd]", later);
+    await p.fill("dialog [name=code]", spare[1]);
+    await click("dialog .end button.danger");
+    await p.toast("off");
+    await p.waitForSelector("main [data-act=twostep]");
     await ended(p);
   },
 
@@ -676,11 +785,11 @@ const tests = {
     await boss.screen("connections");
     await boss.reload();   // a page that has no history yet
     await boss.screen("connections");
-    await boss.route("**/api/past", async r => { await wait(400); await r.continue() });
+    await boss.route(/\/api\/past\?/, async r => { await wait(400); await r.continue() });
     await boss.screen("overview");
     const history = await boss.evaluate(() => D.live.length);
     if (history < 2) throw Error(`only ${history} points of history: the past was lost`);   // the past, and what happened since Connections
-    await boss.unroute("**/api/past");
+    await boss.unrouteAll();
     // the names are remembered, and read anew once a database has been made
     await boss.screen("users");
     await boss.screen("databases");
@@ -697,12 +806,13 @@ const tests = {
     // any one of the four that is refused is the screen's error
     const { encode } = require("../../src/doors/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
     boss.refused = true;
+    // (who is signed in stands behind the address, as ?as=…)
     for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
-      await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
+      await boss.route(u => u.pathname === "/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
       await boss.screen("connections");
       await boss.screen("overview");
       same([path, holds, await boss.locator("main .say.bad").count(), await boss.locator(".tiles").count()], [path, holds, 1, 0]);
-      await boss.unroute("**/api/" + path);
+      await boss.unrouteAll();
     }
     await ended(boss);
     // one who may see little sees the same refusals as ever, and Collections loads after Users has read the names
@@ -712,7 +822,7 @@ const tests = {
     for (const s of ["overview", "users"]) { await p.screen(s); same([s, /Your user may not see this/.test(await p.innerText("main"))], [s, true]) }
     await p.screen("server");
     const shown = await p.innerText("main");
-    same([/Your user may see no more than this/.test(shown), /free/.test(shown)], [true, true]);
+    same([/Your user may not see more of this server/.test(shown), /free/.test(shown)], [true, true]);
     await p.screen("collections");
     await p.waitForSelector("tr[data-row]");
     await p.click("[role=tab]:text('Indexes')");
@@ -850,6 +960,7 @@ const tests = {
     await p.keyboard.press("Escape");
     // a pipeline: loading it doesn't run it, and there is a way back
     await p.screen("collections/shop/orders/pipeline");
+    await p.click("[data-act=plway][data-arg=text]");
     await p.fill("[name=pipe]", '[\n  { $group: { _id: "$status" } }\n]');
     await p.click("[data-arg=pipe][data-act=xsaved]");
     await p.click("#pop [data-act=xsavednew]");
@@ -889,6 +1000,17 @@ const tests = {
     await menu("Update all");
     await p.waitForSelector("dialog h2:text('Update 100 documents')");
     await p.shot("bulk-update");
+    // the form shows what it makes of some of them
+    await p.fill(".bulk-row [name=field]", "total");
+    await p.selectOption(".bulk-row [name=does]", "$inc");
+    await p.fill(".bulk-row [name=value]", "5");
+    await p.waitForSelector("#bulkseen li:has-text('total'):has-text('5')");
+    await p.fill(".bulk-row [name=value]", "many");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('This has to be a number')");
+    await p.fill(".bulk-row [name=value]", "5");
+    await p.click("[data-act=bulkway][data-arg=text]");
+    same((await p.inputValue("dialog [name=change]")).replace(/\s+/g, " "), "{ $inc: { total: 5 } }");
     await p.fill("dialog [name=change]", '{ status: "shipped" }');
     await p.click("dialog button.main");
     await p.waitForSelector("dialog .err:has-text('operators')");
@@ -1032,6 +1154,105 @@ const tests = {
     await p.evaluate(() => location.hash = "#collections/shop/none");
     await p.waitForSelector("text=There is no collection shop.none");
     await ended(p);
+  },
+
+  async "a pipeline is built of stages, and a collection is searched"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 90 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i} }`)}] }`, "shop");
+    await p.screen("collections/shop/orders/pipeline");
+    const stage = i => `.pl-stage[data-at="${i}"]`, run = () => p.click("button.main:text('Run')"), rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n);
+    await p.fill(`${stage(0)} textarea`, '{ status: "paid" }');
+    // another kind of stage for the second one, and one after it
+    await p.click(`${stage(1)} .pl-op`);
+    await p.click("#pop [data-arg='$group']");
+    await p.fill(`${stage(1)} textarea`, '{ _id: "$status", n: { $sum: 1 } }');
+    await p.click("[data-act=pladd]");
+    await p.click("#pop [data-arg='$addFields']");
+    await p.fill(`${stage(2)} textarea`, "{ twice: { $multiply: ['$n', 2] } }");
+    await run(); await rows(1);
+    await p.waitForSelector("#piped td:text-is('60')");
+    await p.click("[data-act=plcount]");
+    await p.waitForSelector(".pl-n:text('30 documents')");
+    await p.shot("pipeline-stages");
+    // one that is off is left out, and the eye shows what an earlier one hands on
+    await p.click(`${stage(0)} [role=switch]`);
+    await run(); await rows(3);
+    same(await p.evaluate(() => S.pipe.includes("$match")), false);
+    await p.click(`${stage(0)} [role=switch]`);
+    await p.click(`${stage(0)} .pl-eye`); await rows(20);
+    await p.waitForSelector("h2:text('After stage 1, $match')");
+    // a mistake is told at its stage, and nothing runs
+    await p.fill(`${stage(1)} textarea`, "{ _id: }");
+    await run();
+    await p.waitForSelector(`${stage(1)}.wrong .err:visible`);
+    await p.waitForSelector("#piped .say.bad:has-text('Stage 2')");
+    await p.click(`${stage(1)} [data-act=plmore]`);
+    await p.click("#pop [data-act=pldrop]");
+    same(await p.locator(".pl-stage").count(), 2);
+    await p.click("#toast [data-act=xundo]");
+    same(await p.locator(".pl-stage").count(), 3);
+    // a text with a comment stays text
+    await p.evaluate(() => ACT.xpipeline('[\n  // only these\n  { $match: { total: { $lt: 5 } } }\n]'));
+    await p.waitForSelector("[name=pipe]");
+    await run(); await rows(5);
+    // what writes asks first
+    await p.fill("[name=pipe]", '[{ $match: { total: 1 } }, { $out: "copy" }]');
+    await run();
+    await p.waitForSelector("dialog:has-text('copy')");
+    await p.click("dialog [data-act=cancel]");
+    same(await p.evaluate(async () => Number((await cmd("shop", { count: "copy" })).n)), 0);
+    await run(); await p.click("dialog .end button.danger");
+    await p.waitForSelector("dialog", { state: "hidden" });
+    same(await p.evaluate(async () => Number((await cmd("shop", { count: "copy" })).n)), 1);
+
+    // the search: no index, then one made from there
+    await p.run(`{ insert: "products", documents: [{ _id: "a", name: "Rain jacket", text: "Keeps <b>rain</b> out", v: [1.0, 0.0, 0.1] }, { _id: "b", name: "Wool coat", text: "For cold days", v: [0.9, 0.1, 0.1] }, { _id: "c", name: "Desk lamp", text: "Warm light", v: [0.0, 1.0, 0.9] }] }`, "shop");
+    await p.screen("collections/shop/products/search");
+    await p.click(".x-empty [data-act=sinew]");
+    await p.click("dialog .end button.main");
+    await p.fill(".ds-bar [name=q]", "rian");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".x-empty:has-text('Nothing found'), .ds-hit");
+    await p.fill(".ds-bar [name=q]", "rain");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit mark:text('rain')");
+    same([await p.locator(".ds-hit").count(), await p.locator(".ds-hit b:not(.ds-score b)").count()], [1, 0]);
+    await p.run(`{ createSearchIndexes: "products", indexes: [{ name: "near", type: "vectorSearch", definition: { fields: [{ type: "vector", path: "v", numDimensions: 3, similarity: "cosine" }] } }] }`, "shop");
+    await p.reload();
+    await p.waitForSelector(".ds-bar");
+    await p.click("[data-act=dskind][data-arg=vectorSearch]");
+    await p.fill(".ds-bar [name=q]", "a");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=1");
+    same(await p.evaluate(() => D.rows.map(d => d.get("_id"))), ["b", "c"]);
+    await p.fill(".ds-bar [name=q]", "nobody");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".say.bad:has-text('no document with the _id nobody')");
+    await p.fill(".ds-bar [name=q]", "[0, 1, 1]");
+    await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=2");
+    // a found document is changed in the panel
+    await p.click(".ds-hit >> nth=0");
+    await p.fill(`#xdoc [data-value='["name"]']`, "Lamp for a desk");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector(".ds-hit h3:has-text('Lamp for a desk')");
+    await p.click("[data-act=dspipe]");
+    await p.waitForSelector(".pl-op:has-text('$vectorSearch')");
+    await ended(p);
+
+    // a phone begins with a list, and finds another collection
+    const q = await open(server, { width: 390, hash: "#collections/shop/orders" });
+    await q.waitForSelector(".x-item[data-row]");
+    await q.click(".x-item >> nth=0");
+    await q.waitForSelector("#xdoc:visible");
+    await q.click("[data-act=xclosedoc]");
+    await q.click("[data-act=xpick1]");
+    await q.fill("[data-sift]", "prod");
+    await q.click("#pop [data-act=xopen]:visible");
+    await q.waitForSelector(".x-other:has-text('products')");
+    await q.waitForSelector(".x-item:has-text('Rain jacket')");
+    await ended(q);
   },
 
   async "documents come in from JSON and CSV files, and all of them go out again"() {
@@ -2309,7 +2530,7 @@ const tests = {
       await p.toast("Off");
       same((await get(link))[0], 404);
       await p.click("tr[data-act=fnshow]");
-      await p.click("#side >> text=Delete");
+      await p.click("#side [data-act=fndelete]");
       await p.click("dialog button.danger");
       await p.toast("Function deleted");
       await p.waitForSelector("text=No functions yet");
@@ -2455,7 +2676,7 @@ const tests = {
     await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
     const seen = [await now()];
     await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("s"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
-    same(seen, ["Light", "Dark", "System", "Light"]);
+    same(seen, ["Light", "Dark", "System", "Settings"]);
     await p.keyboard.press("Escape");
     same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
     await p.click(".who"); await p.click("#pop >> text=Dark");
@@ -2604,7 +2825,7 @@ const tests = {
     await p.waitForSelector("dialog:has-text('Copy the secret now')");
     const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
     await p.click("text=I have the secret");
-    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This bucket')");
     // a website: the browser's question is answered with yes from now on, and only for it
     const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
     same(await asks("https://shop.example"), 403);
@@ -2883,7 +3104,7 @@ const tests = {
     const at = await new Promise(r => redis.listen(0, "127.0.0.1", () => r(redis.address().port)));
     const server = await serve("--auth", "--fileEventsTo", "127.0.0.1"), p = await begin(server, "targets");
     const yes = async (toast, danger) => { await p.click(`dialog button.${danger ? "danger" : "main"}`); await p.toast(toast) }, wrong = async t => { await p.click("dialog form .end button:last-child"); await p.waitForSelector(`dialog .err:has-text("${t}")`) };
-    const add = async kind => { await p.click("main >> text=Add target"); await p.click(`#pop [data-act=tgadd][data-arg=${kind}]`) }, more = async (name, act) => { await p.click(`#tg-list li:has-text("${name}") [aria-haspopup]`); await p.click(`#pop [data-act=${act}]`) };
+    const add = async kind => { await p.click("main >> text=Add target"); await p.click(`#pop [data-act=tgadd][data-arg=${kind}]`) }, more = async (name, act) => { await p.click(`#tg-list tr:has-text("${name}") [aria-haspopup]`); await p.click(`#pop [data-act=${act}]`) };
     await p.waitForSelector("text=No targets yet");
     // a bucket has nowhere to send yet, and says where to make one
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
@@ -2893,7 +3114,7 @@ const tests = {
     await add("redis");
     await p.fill("dialog [name=name]", "queue"); await p.fill("dialog [name=host]", "10.0.0.1:6379"); await p.fill("dialog [name=key]", "changes"); await wrong("--fileEventsTo");
     await p.fill("dialog [name=host]", `127.0.0.1:${at}`); await p.fill("dialog [name=password]", "not to be seen"); await yes("Target added");
-    await p.click("#tg-list >> text=Send test"); await p.toast("The test message was taken");
+    await p.click("#tg-list tr[data-act=tgshow] .bk-opener"); await p.waitForSelector("#side:has-text('None sends to it yet')"); await p.click("#side >> text=Send test"); await p.toast("The test message was taken"); await p.click("#side [data-act=close]");
     same([got.length, JSON.parse(got[0]).Event], [1, "s3:TestEvent"]);
     // its form knows that there is a password, but not which
     await more("queue", "tgedit");
@@ -2904,12 +3125,12 @@ const tests = {
     for (const [kind, name, fields] of [["kafka", "stream", { host: "kafka.example.com", topic: "files" }], ["postgresql", "table", { host: "db.example.com", database: "shop", table: "file_events", user: "shop" }], ["amqp", "rabbit", { host: "rabbit.example.com", routingKey: "files" }]]) {
       await add(kind); await p.fill("dialog [name=name]", name);
       for (const [k, v] of Object.entries(fields)) await p.fill(`dialog [name=${k}]`, v);
-      await yes("Target added"); await p.waitForSelector(`#tg-list li:has-text("${fields.host}")`);
+      await yes("Target added"); await p.waitForSelector(`#tg-list tr:has-text("${fields.host}")`);
     }
     await add("webhook"); await p.fill("dialog [name=name]", "hook"); await p.fill("dialog [name=url]", "https://shop.example/<b>x"); await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the secret now')"); same(/^[0-9a-f]{64}$/.test((await p.textContent("dialog .copy code")).trim()), true);
     await p.click("text=I have the secret");
-    same(await p.locator("#tg-list li").count(), 5);
+    same(await p.locator("#tg-list tbody tr").count(), 5);
     // a rule of the bucket: only copies and what is deleted
     await settingsTab(p);
     await p.click("[data-act=bsnewgoal]"); await p.selectOption("dialog [name=target]", "queue");
@@ -2927,7 +3148,7 @@ const tests = {
     await p.screen("targets");
     await more("queue", "tgon"); await p.toast("Paused");
     await p.evaluate(() => { F.bucket = "photos"; return fetch(fileUrl("images/b.png", "&type=image/png"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x" }) });
-    await p.waitForSelector("#tg-list >> text=1 message waiting"); same(got.length, 2);
+    await p.waitForSelector("#tg-list tr:has-text('queue') td.n b:text-is('1')"); same(got.length, 2);
     await p.shot("targets");
     await more("queue", "tgon"); await p.toast("Resumed");
     for (let i = 0; i < 100 && got.length < 3; i++) await wait(50);
@@ -2936,7 +3157,7 @@ const tests = {
     await more("queue", "tgdelete"); await wrong("still used by the bucket photos"); await p.click("dialog >> text=Cancel");
     await settingsTab(p); await p.click("[data-act=bsgoal]"); await p.click("#side >> text=Delete"); await yes("Rule deleted", true);
     await p.screen("targets"); await more("queue", "tgdelete"); await yes("Target deleted", true);
-    same(await p.locator("#tg-list li").count(), 4);
+    same(await p.locator("#tg-list tbody tr").count(), 4);
     // and all of it fits, in both themes
     await p.evaluate(() => askTells("create", { bucket: "photos", target: "hook" }));
     const cookies = await p.context().cookies();
@@ -3110,11 +3331,16 @@ const tests = {
       const p = await open(server, { width, theme });
       for (const s of SCREENS) {
         await p.screen(s);
-        if (s === "collections" && await p.locator("tr[data-row]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-row]") }
+        if (s === "collections") await p.waitForSelector(width > 620 ? "tr[data-row]" : ".x-item[data-row]");
         same([s, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [s, theme, width, "too wide by", 0]);
         const faint = await p.evaluate(contrast);
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
+        if (s === "collections") for (const t of ["search", "pipeline", "fields", "details"]) {
+          await p.evaluate(t => ACT.xtab(t), t);
+          await wait(150);
+          same([t, theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [t, theme, width, 0, []]);
+        }
       }
       await bucketsTab(p, "Monitoring");
       await p.waitForSelector("#storetiles");
@@ -3161,7 +3387,7 @@ const tests = {
     const near = await keyOf(p, [{ bucket: null, level: "manage" }]);
     const store = async (name, text = "x") => same((await s3(ports[0], near, "PUT", `/photos/${name}`, "", text)).status, 200);
     const gets = async name => (await s3(ports[1], far, "GET", `/photos-copy/${name}`)).status;
-    const row = text => p.waitForSelector(`#bcrows .bs-rule:has-text("${text}")`), wrong = t => p.waitForSelector(`dialog .err:has-text(${JSON.stringify(t)})`), press = () => p.click("dialog .end button:last-child");
+    const row = text => p.waitForSelector(`#bcrows .st-row:has-text("${text}")`), wrong = t => p.waitForSelector(`dialog .err:has-text(${JSON.stringify(t)})`), press = () => p.click("dialog .end button:last-child");
     for (let i = 0; i < 12; i++) await store(`2026/${i}.jpg`);
     await settingsTab(p);
     await p.waitForSelector("text=No copies on other servers");
@@ -3206,7 +3432,7 @@ const tests = {
     const xml = (id, n, prefix, more) => `<Rule><ID>${id}</ID><Priority>${n}</Priority><Status>Enabled</Status><Filter><Prefix>${prefix}</Prefix></Filter><DeleteMarkerReplication><Status>${more}</Status></DeleteMarkerReplication><Destination><Bucket>arn:aws:s3:::photos-copy</Bucket></Destination></Rule>`;
     same((await s3(ports[0], near, "PUT", "/photos", "replication=", `<ReplicationConfiguration><Role>x</Role>${xml("one", 1, "a/", "Enabled")}${xml("two", 2, "b/", "Disabled")}</ReplicationConfiguration>`)).status, 200);
     await row("By 2 rules"); await p.click("#bcrows [data-act=bccopy]"); await p.waitForSelector("#bcside tr:has-text('two'):has-text('Not copied')"); same(await p.locator("#bcside [name=deletes]").count(), 0);
-    await p.click("#side >> text=Delete"); await press(); await p.toast("The copy is deleted here"); await p.waitForSelector("text=No copies on other servers");
+    await p.click("#side [data-act=bcdrop]"); await press(); await p.toast("The copy is deleted here"); await p.waitForSelector("text=No copies on other servers");
     await p.screen("changes"); await p.waitForSelector("text=Changed the copies of a bucket");
     q.wrong = []; await ended(q); await ended(p);
   },
@@ -3302,13 +3528,15 @@ const tests = {
 
   async "the overview: numbers that open charts, health, and what is stored"() {
     const server = await serve(), p = await open(server);
-    await p.waitForSelector("#app h2:text('No databases yet')");
-    await p.waitForSelector("#app h2:text('No buckets yet')");
+    // with nothing stored yet, it says how to begin
+    await p.waitForSelector(".ov-start h2:text('Your server is ready')");
+    same(await p.locator(".ov-start button").allInnerTexts(), ["Show the code", "New collection", "New bucket"]);
     same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
     await p.shot("overview-empty");
     await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
     await p.screen("users"); await p.screen("overview");
+    same(await p.locator(".ov-start").count(), 0);
     same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
     // each number opens its chart
     for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
@@ -3386,6 +3614,33 @@ const tests = {
     await ended(p);
   },
 
+  async "alerts: what is looked at, and who is told"() {
+    const server = await serve("--auth"), p = await begin(server, "alerts");
+    await p.waitForSelector(".empty:has-text('Nobody is told yet')");
+    await p.fill("[name=value_disk]", "1");
+    await p.uncheck("[name=on_backup]");
+    await p.waitForSelector("#al-saved:has-text('Not saved yet')");
+    await p.click("[data-form=alrules] button.main");
+    await p.toast("Saved");
+    await p.waitForSelector("[data-almark=backup]:has-text('Off')");
+    same(await p.locator("#al-saved:has-text('Not saved')").count(), 0);
+    await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aladd][data-arg=webhook]");
+    await p.fill("dialog [name=name]", "Desk");
+    await p.fill("dialog [name=url]", "http://127.0.0.1:9/alerts");
+    await p.click("dialog button.main");
+    await p.click("dialog:has-text('Signing secret') button.main");
+    // nobody listens there: the channel says so, and its menu changes it
+    await p.click("[data-act=altest]");
+    await p.waitForSelector(".al-went:has-text('Not delivered')");
+    await p.shot("alerts");
+    await p.click(".al-list [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aldelete]");
+    await p.click("dialog button.danger");
+    await p.waitForSelector(".empty:has-text('Nobody is told yet')");
+    await ended(p);
+  },
+
   async "what slow operations waited for"() {
     const server = await serve(), p = await open(server);
     await p.waitForSelector(".tiles");
@@ -3411,7 +3666,7 @@ const tests = {
     await p.waitForSelector("main .head h1");
     p.refused = true;   // the set has no members yet
     await p.screen("replication");
-    await p.waitForSelector("text=rs.initiate()");
+    await p.waitForSelector("text=The set has not begun");
     await p.shot("replica-set-new");
     await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${server.port}" }] } }`);
     await wait(1500);
@@ -3432,14 +3687,17 @@ const tests = {
     await p.click("[data-act=rsadd]", { timeout: 20000 });
     await p.fill("dialog [name=host]", at(second));
     await p.click("dialog button.main");
-    await p.waitForSelector(`.a-member:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
+    await p.waitForSelector(`.y-node:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
     await p.shot("replica-set-two");
+    await p.click(`[data-act=rsmember][data-arg="${at(second)}"]`);
+    await p.waitForSelector("#side h3:text('Role in the set')");
+    await p.click("#side [aria-label=Close]");
     await p.click(`[aria-label="Actions for ${at(second)}"]`);
     await p.click("#pop >> text=Remove from set");
     await p.fill("dialog [name=name]", at(second));
     await p.click("dialog button.danger");
     await p.toast("removed");
-    same(await p.locator(".a-member").count(), 1);
+    same(await p.locator(".y-node").count(), 1);
     await ended(p);
   },
 
@@ -3524,7 +3782,7 @@ function contrast() {
   const light = c => c.slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
   const found = new Set();
   for (const e of document.querySelectorAll("body *")) {
-    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true]")) continue;
+    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true], .x-code textarea")) continue;   // (an editor's own text is clear, above the same text in colours)
     const up = []; for (let x = e; x; x = x.parentElement) up.push(x);
     const back = up.reverse().reduce((under, x) => over(rgba(getComputedStyle(x).backgroundColor), under), [255, 255, 255, 1]);
     const s = getComputedStyle(e), [a, b] = [light(over(rgba(s.color), back)), light(back)].sort((x, y) => y - x), ratio = (a + .05) / (b + .05), px = parseFloat(s.fontSize);

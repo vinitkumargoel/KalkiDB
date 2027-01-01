@@ -1,44 +1,64 @@
 /* databases, the collections in them, and their indexes */
-main section.db-card{padding:0;gap:0;overflow:clip}main section.db-card>div>.scroll.db-list:last-child{margin:0;border:0;border-radius:0;box-shadow:none}
-main section.db-card>.toolbar{padding:12px 16px;border-bottom:1px solid var(--line);gap:10px 12px}main .db-card>.toolbar>label.with{flex:0 1 280px;min-width:180px}@container (min-width:640px){main .db-card>.toolbar{flex-wrap:nowrap}.db-card>.toolbar>:not(label.with){flex:none}}
+.db-panel{display:grid;gap:20px}
+main section.db-card{padding:0;gap:0;overflow:clip;container-type:inline-size}main section.db-card>div>.scroll.db-list:last-child{margin:0;border:0}
+main section.db-card>.toolbar{border-bottom:1px solid var(--line);gap:10px 12px}main .db-card>.toolbar>label.with{flex:1 1 180px;max-width:280px}
 .db-legend{display:inline-flex;gap:14px;color:var(--muted);font-size:13px}.db-legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px}
-.db-count{margin-left:6px;color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums}.tabs .db-count{font-size:13px;line-height:20px;padding:0 7px;border-radius:10px;background:var(--panel);display:inline-block}
-.db-tile{display:inline-grid;place-items:center;width:32px;height:32px;flex:none;border-radius:8px;background:var(--panel);color:var(--muted)}.db-tile.db-large{width:44px;height:44px;border-radius:10px;background:var(--card);border:1px solid var(--line)}.db-large svg.s{width:21px;height:21px}
-.db-title{display:flex;gap:14px;align-items:center}
-.db-name{display:flex;gap:12px;align-items:center}.db-name>span:not(.badge){display:grid;gap:1px}.db-name :is(a,b,button.link){font-weight:500;text-decoration:none;white-space:nowrap}.db-name :is(a,button.link):hover{text-decoration:underline}.db-name .help{font-size:13px;white-space:nowrap}
-.db-list td{height:56px}.db-list :is(td,th):first-child{min-width:240px}.db-of-colls td:first-child{max-width:0;width:38%}.db-name{min-width:0}.db-name>span:not(.badge){min-width:0}.db-panel{display:grid;gap:20px}.db-list tbody tr{transition:background .1s}
-.db-list th.n button{flex-direction:row-reverse}.db-size{width:170px}.db-size>span:first-child{display:block;line-height:18px}.db-split{display:flex;gap:1px;height:4px;margin-top:5px;border-radius:2px;background:var(--panel);overflow:hidden}.db-split i{display:block;width:0}.db-split i:only-child{min-width:4px;border-radius:2px}
-.db-traits{display:flex;flex-wrap:wrap;gap:4px}
-.db-dim :is(b,code){color:var(--muted)}
-.db-chips{display:flex;flex-wrap:wrap;gap:4px}.db-chips code{font-weight:400;color:var(--muted);font-size:13px;white-space:nowrap}.db-chips code+code::before{content:"·";margin-right:4px}.db-chips code b{color:var(--ink);font-weight:500}
-.db-list td[colspan]{text-align:center;color:var(--muted);height:140px;max-width:none}.db-list td[colspan] p{margin-bottom:10px}
-.db-name .db-brief{display:none}.db-name .help{font-weight:400}
-/* the storage of all */
-.db-store-top{display:flex;justify-content:space-between;align-items:end;gap:16px}.db-store-top>div{display:grid}.db-big{font-size:32px;line-height:1.25;font-weight:600;letter-spacing:-.025em}
+.db-count{margin-left:6px;color:var(--muted);font-weight:400;font-variant-numeric:tabular-nums}.tabs .db-count{font-size:12px;line-height:18px;padding:0 6px;border-radius:4px;background:var(--panel);display:inline-block}
+.db-note{font-size:13px}
+/* ---- the rows ---- */
+.db-name{display:flex;gap:10px;align-items:center;min-width:0}.db-name>svg.s{color:var(--muted)}.db-name>span:not(.badge){display:grid;gap:1px;min-width:0}
+.db-name :is(a,button.link){font-weight:500;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.db-name :is(a,button.link):hover{text-decoration:underline}.db-name :is(a,button.link):focus-visible{outline-offset:-2px}.db-name .help{white-space:nowrap}
+.db-list td{height:44px}.db-list :is(td,th):first-child{min-width:220px}.db-list td:first-child{max-width:0;width:34%}.db-of-colls td:first-child{width:24%}.db-of-indexes td:first-child{width:46%}.db-list th.n button{flex-direction:row-reverse}
+.db-type{max-width:230px}.db-type .cut{display:block}
+.db-size{width:200px;min-width:170px}.db-size>span{display:grid;grid-template-columns:minmax(40px,1fr) 62px;gap:10px;align-items:center}.db-size>span>span:last-child{grid-column:2}.db-split{display:flex;gap:1px;height:6px;border-radius:2px;background:var(--panel);overflow:hidden}.db-split i{display:block;width:0}.db-split i:only-child{min-width:4px;border-radius:2px}
+.db-end{width:52px;text-align:right}.db-list td.db-end{position:sticky;right:0;background:var(--card)}.db-list tr:hover td.db-end{background:color-mix(in srgb,var(--ink) 4%,var(--card))}
+.db-list td[colspan]{max-width:none}.db-list tr:not(.db-group,.db-rest)>td[colspan]{text-align:center;color:var(--muted);height:140px}.db-list td[colspan] p{margin-bottom:10px}
+.db-name .db-brief{display:none}
+/* a database that is opened in the list, with its collections under it */
+.db-name .db-peek{width:24px;height:24px;min-height:0;margin:0 -4px 0 -6px}.db-peek svg{transition:transform .12s}.db-peek[aria-expanded=true] svg{transform:rotate(90deg)}
+.db-inside td{background:var(--thead);height:38px}.db-inside:hover td{background:color-mix(in srgb,var(--ink) 4%,var(--thead))}.db-inside .db-name{padding-left:46px}.db-inside .db-name button.link{font-weight:400}.db-rest td:first-child{padding-left:82px;color:var(--muted)}
+/* ---- indexes ---- */
+.db-group td:first-child{background:var(--thead);height:38px;padding-block:3px}.db-group td>span{display:flex;gap:10px;align-items:center;min-width:0}.db-group button.link{font-weight:600;text-decoration:none;overflow:hidden;text-overflow:ellipsis}.db-group button.link:hover{text-decoration:underline}.db-group button.small{margin-left:auto}
+.db-of-indexes td{height:52px;padding-block:7px}.db-chips{display:flex;flex-wrap:wrap;gap:4px}.db-chips code{line-height:20px;padding:0 6px;border-radius:4px;background:var(--panel);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}.db-chips code b{color:var(--muted);font-weight:400}
+b.db-iname{font-weight:400;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.db-traits{display:flex;flex-wrap:wrap;gap:4px}.db-name .db-traits:empty{display:none!important}.db-dim code{color:var(--muted)}
+.db-panel>.say{align-items:center;flex-wrap:wrap}.db-panel>.say>svg{margin:0}.db-panel>.say>div{flex:1 1 240px}
+/* ---- what takes the room ---- */
+main section.db-store{grid-template-columns:minmax(190px,auto) minmax(0,1fr);gap:16px 40px;align-items:center}.db-store-sum{display:grid}.db-store-sum b{font-size:22px;line-height:1.4;font-weight:600;letter-spacing:-.02em}.db-store-sum .help{font-size:13px}.db-store-sum .help>span{display:block}
 /* shades of one colour, as below the colours tell data from indexes */
 .db-store .c0{background:var(--c0)}.db-store .c1{background:color-mix(in oklab,var(--c0) 74%,var(--card))}.db-store .c2{background:color-mix(in oklab,var(--c0) 54%,var(--card))}.db-store .c3{background:color-mix(in oklab,var(--c0) 38%,var(--card))}.db-store .c4{background:color-mix(in srgb,var(--muted) 45%,var(--card))}
 .db-store a{text-decoration:none;color:var(--ink)}.db-store a:hover{text-decoration:underline}.db-store .split b .help{font-weight:400}
-main dl.db-sums{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 24px;margin-top:6px;padding-top:14px;border-top:1px solid var(--line)}.db-sums dt{font-size:13px}.db-sums dd{font-weight:600;font-size:17px;font-variant-numeric:tabular-nums}.db-sums dd .help{font-weight:400;font-size:13px}
-.tiles.db-figures{grid-template-columns:repeat(30,minmax(0,1fr))}.db-figures>.tile{grid-column:span 6}
-.db-end{width:56px;text-align:right}.db-list td.db-end{position:sticky;right:0;background:var(--card)}.db-list tr:hover td.db-end{background:color-mix(in srgb,var(--ink) 4%,var(--card))}
-/* forms */
-dialog .err:empty{display:none}label>.db-wrong{display:block;margin-top:5px;font-size:13px}.db-field .db-wrong{font-size:13px;margin-top:-3px}dialog [aria-invalid]{border-color:var(--error)}.db-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}.db-whole{grid-column:1/-1}input[readonly]{background:var(--panel);color:var(--muted);box-shadow:none}
-dialog fieldset{border:0;margin:0;padding:0}dialog legend{font-weight:500;padding:0;margin-bottom:6px}.db-kinds>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:8px}.db-kinds .help{margin-top:8px;font-size:13px}
-.db-kinds label{position:relative;display:grid;gap:6px;justify-items:center;padding:12px 6px 10px;border:1px solid var(--line);border-radius:8px;cursor:pointer;font-size:13px;white-space:nowrap}.db-kinds label:hover{border-color:var(--edge)}.db-kinds label:has(:checked){border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}.db-kinds label:has(:focus-visible){outline:2px solid var(--accent);outline-offset:2px}.db-kinds input{position:absolute;opacity:0;min-height:0}.db-kinds svg.s{width:18px;height:18px;color:var(--muted)}.db-kinds label:has(:checked) svg{color:var(--ink)}
+main section.db-over{display:grid;grid-template-columns:minmax(0,2.2fr) repeat(3,minmax(0,1fr));gap:0;padding:0}.db-over>div{padding:12px var(--in) 14px;font-size:13px;color:var(--muted)}.db-over>div+div{border-left:1px solid var(--line)}.db-over>div>span{display:block}.db-over>div>b{display:block;font-size:22px;line-height:1.45;font-weight:600;letter-spacing:-.02em;color:var(--ink);font-variant-numeric:tabular-nums}
+.db-over-store .split{margin-top:2px}.db-over-store .split>div{height:6px;border-radius:2px}.db-over-store .split ul{margin-top:6px}
+/* ---- forms: what one fills in at the left, what it comes to at the right ---- */
+dialog .err:empty{display:none}label>.db-wrong{display:block;margin-top:5px;font-size:13px}.db-field .db-wrong{font-size:13px;margin-top:-3px}dialog [aria-invalid]{border-color:var(--error)}
+dialog.sheet.db-wide{width:min(920px,100vw)}dialog.db-wide .ask-body{padding:0;gap:0;grid-template-rows:minmax(0,1fr);align-content:stretch}dialog.db-wide .ask-body>.err{padding:0 24px 16px}
+.db-two{display:grid;grid-template-columns:minmax(0,1fr) 340px;min-height:100%}.db-two>*{display:grid;gap:18px;align-content:start;padding:20px 24px 24px}.db-two>aside{background:var(--thead);border-left:1px solid var(--line)}
+.db-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px 12px}.db-whole{grid-column:1/-1}
+dialog fieldset{border:0;margin:0;padding:0}dialog legend{font-weight:500;padding:0;margin-bottom:6px}
+.db-kinds>div{border:1px solid var(--line);border-radius:var(--r);overflow:hidden}.db-kinds label{display:flex;gap:12px;align-items:center;padding:9px 14px;cursor:pointer}.db-kinds label+label{border-top:1px solid var(--line)}.db-kinds label>span{flex:1}.db-kinds b{display:block;font-weight:500}.db-kinds .help{display:block;margin:0;font-size:13px}.db-kinds svg.s{color:var(--muted)}.db-kinds label:hover{background:var(--hover)}.db-kinds label:has(:checked){background:var(--panel)}.db-kinds label:has(:checked) svg{color:var(--ink)}
 .db-pair{display:grid;grid-template-columns:minmax(0,1fr) 110px;gap:8px;margin-top:6px;font-weight:400}
-.db-fieldset,.db-fieldset>#db-rows{display:grid;gap:8px}.db-fieldset .help{font-size:13px}.db-field{display:grid;grid-template-columns:minmax(0,1fr) 150px 34px 34px;gap:8px}.db-field button{border-color:transparent;background:none;box-shadow:none;color:var(--muted)}.db-field button:hover{background:var(--panel);color:var(--ink)}.db-field:first-child [data-act=fieldup]{opacity:.35;pointer-events:none}.db-field:only-child{grid-template-columns:minmax(0,1fr) 150px}.db-field:only-child button{display:none}.db-field .db-wrong{grid-column:1/-1}
-.db-more-options{display:grid;gap:14px;margin-top:12px}.db-shell{display:grid;gap:6px}.db-shell .help{font-size:13px}.db-shell pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:140px;overflow:auto}
-/* what a list leaves out when its card gets narrow; the numbers are the places of the columns */
-main section.db-card{container-type:inline-size}
-@container (max-width:920px){.db-of-colls :is(th,td):nth-child(3){display:none}}
-@container (max-width:830px){.db-of-colls :is(th,td):nth-child(5),.db-of-dbs :is(th,td):nth-child(2){display:none}.db-of-indexes :is(th,td):nth-last-child(4):not(:first-child){display:none}.db-name .db-badges.db-badges{display:flex;margin-top:4px}.db-of-indexes td{padding-block:8px}}
-@container (max-width:730px){.db-of-colls :is(th,td):is(:nth-child(6),:nth-child(7)),.db-of-dbs :is(th,td):is(:nth-child(5),:nth-child(6)){display:none}.db-list :is(td,th):first-child{min-width:180px}}
-@container (max-width:560px){.db-of-indexes :is(th,td):nth-last-child(2):not(:first-child){display:none}}
-@media(max-width:1060px){.db-figures>.tile{grid-column:span 10}.db-figures>.tile:nth-child(n+4){grid-column:span 15}}
-@media(max-width:860px){main dl.db-sums{grid-template-columns:repeat(2,minmax(0,1fr))}.db-card>.toolbar .grow{display:none}main .db-card>.toolbar>label.with{flex:1 1 0}.db-card>.toolbar>button{order:1}.db-card>.toolbar>.seg{order:2;flex-wrap:wrap}.db-card>.toolbar>:is(.check,.db-legend){order:3;flex:1 0 100%}}
-@media(max-width:560px){.db-second{order:1}main .head:has(.db-second)>.row{flex:1 0 100%}.head:has(.db-second)>.row>.main{flex:1}.db-figures>.tile b{font-size:19px}main .db-card>.toolbar:has(.seg):not(:has(>button))>label.with{flex:1 0 100%}.db-form{grid-template-columns:minmax(0,1fr)}.db-list :is(td,th):first-child{min-width:0}main .db-list.scroll:not(.wideonly) td:first-child{max-width:none;width:auto}.db-kinds>div{grid-template-columns:repeat(3,minmax(0,1fr))}.db-field{grid-template-columns:minmax(0,1fr) 34px 34px}.db-field:only-child{grid-template-columns:minmax(0,1fr)}.db-field select{grid-column:1/-1;grid-row:2}
-main .db-list.scroll:not(.wideonly) tr{padding:14px 16px}main .db-list.scroll:not(.wideonly) td.db-end{position:absolute;top:8px;right:8px;width:auto;padding:0;min-height:0}main .db-list.scroll:not(.wideonly) td:not(:first-child,.db-end){display:none}main .db-list.scroll:not(.wideonly) td:first-child{padding-right:40px}.db-name .db-brief{display:block}.db-name .db-traits.db-brief{display:flex;margin-top:4px}.db-card .db-legend{display:none}.db-name>*{min-width:0}.db-name .help{white-space:normal}main .db-list.scroll:not(.wideonly) td[colspan]{display:block;text-align:center;padding:32px 0}}
-@media(pointer:coarse){.db-field{grid-template-columns:minmax(0,1fr) 44px 44px}.db-field select{grid-column:1/-1;grid-row:2}}
-.db-name .db-traits:empty{display:none!important}
-@media(max-width:760px){main .db-card>.toolbar:has(.seg):has(>button)>label.with{flex:1 0 calc(100% - 140px)}}
+.db-tells{display:grid;gap:10px}.db-tells h3{display:flex;gap:8px;align-items:center}.db-tells h3 svg{color:var(--muted)}.db-tells ul{list-style:none;margin:0;padding:0;display:grid;gap:8px;font-size:13px}.db-tells li{display:flex;gap:8px;align-items:start}.db-tells li svg{margin-top:2px;color:var(--ok)}.db-tells .help,.db-tells .say{font-size:13px}.db-tells code{overflow-wrap:anywhere}
+.db-two .code pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:220px;overflow:auto}
+.db-fieldset,.db-fieldset>#db-rows{display:grid;gap:8px}.db-fieldset .help{font-size:13px}.db-field{display:grid;grid-template-columns:minmax(0,1fr) 150px 32px 32px;gap:8px}.db-field button{border-color:transparent;background:none;box-shadow:none;color:var(--muted)}.db-field button:hover{background:var(--panel);color:var(--ink)}.db-field:first-child [data-act=fieldup]{opacity:.35;pointer-events:none}.db-field:only-child{grid-template-columns:minmax(0,1fr) 150px}.db-field:only-child button{display:none}.db-field .db-wrong{grid-column:1/-1}
+.db-more-options{display:grid;gap:14px;margin-top:12px}
 main h1:focus{outline:0}
+/* ---- what a list leaves out when its card gets narrow; the numbers are the places of the columns ---- */
+@container (max-width:1120px){.db-of-colls :is(th,td):nth-child(4){display:none}}
+@container (max-width:1040px){.db-of-colls :is(th,td):nth-child(2){display:none}.db-of-colls td:first-child{width:40%}.db-of-colls .db-what{display:block;font-size:12px}.db-of-colls td{height:50px}}
+@container (max-width:830px){.db-of-dbs :is(th,td):nth-child(2){display:none}.db-of-indexes :is(th,td):nth-last-child(4):not(:first-child){display:none}.db-name .db-badges.db-badges{display:flex;margin-top:3px}}
+@container (max-width:800px){.db-of-colls :is(th,td):is(:nth-child(6),:nth-child(7),:nth-child(8)),.db-of-dbs :is(th,td):is(:nth-child(5),:nth-child(6)){display:none}.db-list :is(td,th):first-child{min-width:180px}}
+@container (max-width:560px){.db-of-indexes :is(th,td):nth-last-child(2):not(:first-child){display:none}}
+@media(max-width:1080px){main section.db-over{grid-template-columns:repeat(3,minmax(0,1fr))}.db-over>.db-over-store{grid-column:1/-1;border-bottom:1px solid var(--line)}.db-over>div:nth-child(2){border-left:0}}
+@media(max-width:860px){.db-two{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}.db-two>aside{border-left:0;border-top:1px solid var(--line)}}
+@media(max-width:760px){.db-card>.toolbar .grow{display:none}main .db-card>.toolbar>label.with{flex:1 1 0;max-width:none}.db-card>.toolbar>button{order:1}.db-card>.toolbar>.seg{order:2;overflow-x:auto;scrollbar-width:none}.db-card>.toolbar>.seg button{flex:none}.db-card>.toolbar>:is(.check,.db-legend){order:3;flex:1 0 100%}main .db-card>.toolbar:has(.seg):has(>button)>label.with{flex:1 0 calc(100% - 140px)}.db-two{min-height:0}}
+@media(max-width:560px){main section.db-store{grid-template-columns:minmax(0,1fr)}main section.db-over>div{padding-inline:12px}.db-over>div>b{font-size:19px}
+main .db-card>.toolbar:has(.seg):not(:has(>button))>label.with{flex:1 0 100%}.db-form{grid-template-columns:minmax(0,1fr)}.db-two>*{padding:16px 18px 18px}
+.db-field{grid-template-columns:minmax(0,1fr) 34px 34px}.db-field:only-child{grid-template-columns:minmax(0,1fr)}.db-field select{grid-column:1/-1;grid-row:2}
+/* a row is the name with a line of its numbers, and its menu */
+.db-list :is(td,th):first-child{min-width:0}main .db-list.scroll:not(.wideonly) td:first-child{max-width:none;width:auto;padding-right:40px;font-weight:400}main .db-list.scroll:not(.wideonly) tr{padding:11px 16px}main .db-list.scroll:not(.wideonly) td.db-end{position:absolute;top:6px;right:6px;width:auto;padding:0;min-height:0;background:none}main .db-list.scroll:not(.wideonly) td:not(:first-child,.db-end){display:none}.db-name{width:100%}.db-name>span:not(.badge){flex:1}.db-name .db-brief{display:block;font-size:13px}.db-name .db-traits.db-brief{display:flex;margin-top:4px}.db-name .help{white-space:normal}.db-card .db-legend{display:none}
+main .db-list.scroll:not(.wideonly) tr:not(.db-group,.db-rest)>td[colspan]{display:block;text-align:center;padding:32px 0}
+main .db-list.scroll:not(.wideonly) tr.db-group{background:var(--thead);padding-block:5px}main .db-list.scroll:not(.wideonly) .db-group td[colspan]{padding:0;background:none}.db-group td>span{width:100%}
+main .db-list.scroll:not(.wideonly) tr.db-inside{background:var(--thead);padding-left:46px}.db-inside .db-name{padding:0}.db-inside td,.db-inside:hover td{background:none}.db-rest td:first-child.db-rest td{padding:0}}
+@media(pointer:coarse){.db-name .db-peek{width:32px;min-width:32px;height:44px;margin-block:-8px}.db-name button.link,.db-group button.link{padding-block:4px}.db-field{grid-template-columns:minmax(0,1fr) 150px 44px 44px}}
+@media(pointer:coarse) and (max-width:560px){.db-field{grid-template-columns:minmax(0,1fr) 44px 44px}.db-field:only-child{grid-template-columns:minmax(0,1fr)}}

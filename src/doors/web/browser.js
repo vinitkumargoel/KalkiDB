@@ -60,8 +60,7 @@ const fileOf = key => F.list?.files.find(f => f.key === key);
 const filesRight = () => F.writes ? btn("newfolder", `${sign("newfolder")}New folder`, "signed") + `<span class="join">${btn("upload", `${sign("upload")}Upload files`, "main signed")}<button type="button" class="main only" data-act="upmenu" aria-haspopup="menu" aria-label="More ways to upload">${sign("down")}</button></span>` : "";
 function bucketPage() {
   return `${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}<div class="fb" id="fb" data-bucket="${esc(F.bucket)}">
-<div id="fbtools" class="fbtools">${fileTools()}</div>
-<section class="fbcard" aria-label="Files"><div class="fbtop"><nav class="f-path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
+<section class="fbcard" aria-label="Files"><div id="fbtools" class="fbtools">${fileTools()}</div><div class="fbtop"><nav class="f-path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
 }
 const dropNote = () => `<div>${sign("upload")}<b>Drop to upload</b><span>to ${esc(plain(`${F.bucket}/${F.folder}`))}</span></div>`;
 /** What is listed, in numbers. */

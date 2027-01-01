@@ -76,11 +76,15 @@ fn one_key(a: Option<(*const M, usize)>, b: Option<(*const M, usize)>, arrays: u
         _ => false,
     }
 }
+/// May a partial index lack documents that meet all of this? Every way to use an index has to ask.
+pub(super) fn lacks(i: &Index, all: &[M]) -> bool {
+    i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m) || !collation::same(i.def.rule, collation::current()) && wordy(m))
+}
 /// `wild`: the paths to look under in a wildcard index, and whether arrays are on them. They stand in for the first field
 /// of `key` named $_path. `skip`: as in Access.
 pub(super) fn candidate<'a>(i: &'a Index, key: &[(Path, bool)], wild: Option<(Vec<Iv>, bool)>, skip: usize, all: &[M], ps: &[Pred], sort: &[(Path, bool)]) -> Option<Cand<'a>> {
     let same = collation::same(i.def.rule, collation::current());
-    if i.def.partial.as_ref().is_some_and(|(_, m)| !implies(all, m) || !same && wordy(m)) {
+    if lacks(i, all) {
         return None;
     }
     let on_path = wild.as_ref().and_then(|_| key.iter().position(|(p, _)| p.s == "$_path"));

@@ -17,13 +17,14 @@ async function loadSharding() {
     return;
   }
   const all = (find, more = {}) => rows("config", { find, batchSize: 10000, singleBatch: true, ...more });
-  const [shards, balancer, colls, dbs, counts, sizes] = await Promise.all([look("admin", { listShards: 1 }).then(r => r.shards), may(look("admin", { balancerStatus: 1 })), may(all("collections", { sort: { _id: 1 } })), may(all("databases", { sort: { _id: 1 } })),
-    may(rows("config", { aggregate: "chunks", pipeline: [{ $group: { _id: { u: "$uuid", s: "$shard" }, n: { $sum: 1 } } }], cursor: { batchSize: 10000 } })), may(rows("admin", { aggregate: 1, pipeline: [{ $shardedDataDistribution: {} }], cursor: { batchSize: 10000 } }))]);
+  const [shards, balancer, colls, dbs, counts, sizes, disk, zones] = await Promise.all([look("admin", { listShards: 1 }).then(r => r.shards), may(look("admin", { balancerStatus: 1 })), may(all("collections", { sort: { _id: 1 } })), may(all("databases", { sort: { _id: 1 } })),
+    may(rows("config", { aggregate: "chunks", pipeline: [{ $group: { _id: { u: "$uuid", s: "$shard" }, n: { $sum: 1 } } }], cursor: { batchSize: 10000 } })), may(rows("admin", { aggregate: 1, pipeline: [{ $shardedDataDistribution: {} }], cursor: { batchSize: 10000 } })), may(look("admin", { listDatabases: 1 })), may(all("tags", { sort: { ns: 1, min: 1 } }))]);
   const chunks = new Map();
   for (const c of counts || []) { const u = key(c.get("_id").get("u")); chunks.set(u, (chunks.get(u) || new Map()).set(c.get("_id").get("s"), Number(c.get("n")))) }
+  const own = (disk?.databases || []).filter(d => !["admin", "config", "local"].includes(d.name));
   const docs = new Map((sizes || []).map(s => [s.get("ns"), new Map(s.get("shards").map(x => [x.get("shardName"), Number(x.get("numOwnedDocuments"))]))]));
   Object.assign(D.sh, {
-    shards, balancer, dbs: (dbs || []).filter(d => d.get("_id") !== "config"),
+    shards, balancer, zones: zones || [], sizes: disk ? own : null, dbs: (dbs || []).filter(d => d.get("_id") !== "config"),
     colls: (colls || []).filter(c => !c.get("unsplittable") && !c.get("_id").startsWith("config.")).map(c => ({ ns: c.get("_id"), uuid: c.get("uuid"), key: c.get("key"), unique: c.get("unique"), balanced: !c.get("noBalance"), chunks: chunks.get(key(c.get("uuid"))) || new Map(), docs: docs.get(c.get("_id")) })),
   });
 }
@@ -38,36 +39,57 @@ function elsewhere() {
   const argv = D.sh.argv, shard = argv.includes("--shardsvr"), config = argv.includes("--configsvr");
   const title = head("Sharding", "Spreads collections over several replica sets.");
   if (shard || config) return title + empty("sharding", shard ? "This server is a shard" : "This server keeps the cluster's settings", "A sharded cluster is managed at a router. Open the dashboard of one of its routers, the servers started with --configdb.");
-  return title + `<div class="empty"><span class="mark">${sign("sharding")}</span><h2>This server is not part of a sharded cluster</h2><p class="help">Shard when one replica set can no longer hold the data or take the writes. A cluster has config servers, two or more shards, and routers that programs connect to.</p><ol class="a-steps">${[
-    ["Start the config servers", "A replica set of their own.", "kalkidb --configsvr --replSet config --port 27019 --dbpath /data/config"],
-    ["Start each shard", "One replica set for each.", "kalkidb --shardsvr --replSet a --port 27018 --dbpath /data/a"],
-    ["Start a router", "Then open its dashboard, at this page, and add the shards there.", "kalkidb --configdb config/localhost:27019 --port 27017"],
-  ].map(([t, text, command]) => `<li><div><h3>${t}</h3><p class="help">${text}</p>${copy(command)}</div></li>`).join("")}</ol><p class="help">Begin each replica set with <code>rs.initiate()</code> before the router uses it.</p></div>`;
+  return title + blank("sharding", "This server is not part of a sharded cluster", "Shard when one replica set can no longer hold the data or take the writes. A cluster has config servers, two or more shards, and routers that programs connect to.", "", [
+    ["Start the config servers", "A replica set of their own. Begin it with <code>rs.initiate()</code>.", "kalkidb --configsvr --replSet config --port 27019 --dbpath /data/config"],
+    ["Start each shard", "One replica set for each. Begin it in the same way.", "kalkidb --shardsvr --replSet a --port 27018 --dbpath /data/a"],
+    ["Start a router", "Then open its dashboard, at this page, and add the shards there.", "kalkidb --configdb config/localhost:27019 --port 27017"]]);
+}
+/** The colour of a shard is the same wherever it is shown. Those after the fifth share one. */
+const hue = id => { const i = names().indexOf(id); return i >= 0 && i < 5 ? i : 5 };
+const dot = id => `<i class="y-dot c${hue(id)}" aria-hidden="true"></i>`;
+/** Bytes on a shard, of all databases. null: this user may not see it. */
+const bytesAt = id => D.sh.sizes && D.sh.sizes.reduce((n, d) => n + Number(d.shards?.[id] || 0), 0);
+/** What each shard has of something, as one bar: `of` is shard to number. */
+function spreadBar(of, unit) {
+  const all = names().map(s => [s, of?.get(s) || 0]), sum = all.reduce((n, [, x]) => n + x, 0);
+  if (!sum) return '<span class="help">–</span>';
+  return `<span class="y-spread" role="img" aria-label="${all.map(([s, x]) => `${esc(s)}: ${num(x)} ${unit}`).join(", ")}">${all.filter(([, x]) => x).map(([s, x]) => `<span class="c${hue(s)}" data-width="${100 * x / sum}" data-tip="${esc(s)}: ${num(x)} ${unit}"></span>`).join("")}</span>`;
 }
 function shardTable() {
-  return table(["Shard", "Members", "State", ">Chunks", "Zones", ""], D.sh.shards.map(s => {
-    const [set, hosts = ""] = s.host.split("/");
-    return `<tr><td><b>${esc(s._id)}</b>${set !== s._id ? ` <span class="help">${esc(set)}</span>` : ""}</td><td class="mono">${esc(hosts.split(",").join(", "))}</td><td>${s.draining ? state("warn", "Draining") : state("ok", "In use")}</td><td class="n">${num(chunksAt(s._id))}</td><td>${(s.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join(" ") || '<span class="help">None</span>'}</td><td>${menuBtn([
+  const most = Math.max(1, ...names().map(s => bytesAt(s) || 0)), all = names().reduce((n, s) => n + (bytesAt(s) || 0), 0);
+  return table(["Shard", "State", ...D.sh.sizes ? ["Data"] : [], ">Chunks", "Zones", ""], D.sh.shards.map(s => {
+    const [set, hosts = ""] = s.host.split("/"), bytes = bytesAt(s._id);
+    return `<tr><td><span class="y-name">${dot(s._id)}<span><b>${esc(s._id)}</b><span class="help mono">${set !== s._id ? esc(set) + ": " : ""}${esc(hosts.split(",").join(", "))}</span></span></span></td><td>${s.draining ? state("warn", "Draining") : state("ok", "In use")}</td>${bytes == null ? "" : `<td><span class="y-share"><span><b>${size(bytes)}</b> <span class="help">${percent(all ? 100 * bytes / all : 0)}</span></span><span class="y-track"><span class="c${hue(s._id)}" data-width="${100 * bytes / most}"></span></span></span></td>`}<td class="n">${num(chunksAt(s._id))}</td><td>${(s.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join(" ") || '<span class="help">None</span>'}</td><td class="y-end">${menuBtn([
       s.draining && { text: "Check or finish removal", act: "shfinish", arg: s._id, sign: "refresh" }, { text: "Add to a zone", act: "shzone", arg: s._id, sign: "plus" }, ...(s.tags || []).map(t => ({ text: `Take out of zone ${esc(t)}`, act: "shunzone", arg: `${s._id}\n${t}`, sign: "close" })),
-      !s.draining && { text: "Remove shard", act: "shdrain", arg: s._id, sign: "trash", danger: true }], { name: `Actions for ${esc(s._id)}` })}</td></tr>`;
+      ...s.draining ? [] : ["-", { text: "Remove shard", act: "shdrain", arg: s._id, sign: "trash", danger: true }]], { name: `Actions for ${esc(s._id)}` })}</td></tr>`;
   }), "No shards yet. Add one, and collections can be spread over it.");
 }
-const spread = (c, of) => [...of?.entries() || []].filter(([, n]) => n).sort().map(([s, n]) => `<span class="tag">${esc(s)} ${short(n)}</span>`).join(" ") || '<span class="help">–</span>';
 function collTable() {
-  return table(["Collection", "Shard key", "Chunks per shard", "Documents per shard", "Balancing"], D.sh.colls.map((c, i) => `<tr data-act="shcoll" data-arg="${i}" tabindex="0"><td><b>${esc(c.ns)}</b></td><td class="mono">${esc(show(c.key))}${c.unique ? ' <span class="tag">unique</span>' : ""}</td><td>${spread(c, c.chunks)}</td><td>${spread(c, c.docs)}</td><td>${c.balanced ? "On" : state("warn", "Off")}</td></tr>`), "No collection is sharded yet.");
+  return table(["Collection", "Shard key", "Documents per shard", ">Documents", ">Chunks", "Balancing"], D.sh.colls.map((c, i) => `<tr data-act="shcoll" data-arg="${i}" tabindex="0"><td><b>${esc(c.ns)}</b></td><td class="mono">${esc(show(c.key))}${c.unique ? ' <span class="tag">unique</span>' : ""}</td><td class="y-wide">${spreadBar(c.docs, "documents")}</td><td class="n">${c.docs ? num(total(c.docs)) : "–"}</td><td class="n">${num(total(c.chunks))}</td><td>${c.balanced ? state("ok", "On") : state("warn", "Off")}</td></tr>`));
 }
-const dbTable = () => table(["Database", "Shard of its unsharded collections", ""], D.sh.dbs.map(d => `<tr><td><b>${esc(d.get("_id"))}</b></td><td>${esc(d.get("primary"))}</td><td>${names().length > 1 ? menuBtn([{ text: "Move to another shard", act: "shmovedb", arg: d.get("_id"), sign: "arrow" }], { name: `Actions for ${esc(d.get("_id"))}` }) : ""}</td></tr>`), "No database yet.");
+const dbTable = () => table(["Database", "Home shard", ...D.sh.sizes ? [">Data"] : [], ""], D.sh.dbs.map(d => { const id = d.get("_id"), bytes = D.sh.sizes?.find(x => x.name === id)?.sizeOnDisk; return `<tr><td><b>${esc(id)}</b></td><td><span class="named">${dot(d.get("primary"))}${esc(d.get("primary"))}</span></td>${D.sh.sizes ? `<td class="n">${bytes == null ? "–" : size(bytes)}</td>` : ""}<td class="y-end">${names().length > 1 ? menuBtn([{ text: "Move to another shard", act: "shmovedb", arg: id, sign: "arrow" }], { name: `Actions for ${esc(id)}` }) : ""}</td></tr>` }), "No database yet.");
+/** Zones with the shards that are in each, and how many ranges of collections are kept there. */
+function zoneList() {
+  const all = [...new Set([...D.sh.shards.flatMap(s => s.tags || []), ...D.sh.zones.map(z => z.get("tag"))])].sort();
+  if (!all.length) return '<p class="help">None. A zone keeps a range of a collection on the shards that you choose, such as those in one country. Add a shard to one in its menu.</p>';
+  return `<div class="settings-list y-pairs">${all.map(z => { const on = D.sh.shards.filter(s => s.tags?.includes(z)), ranges = D.sh.zones.filter(r => r.get("tag") === z), of = [...new Set(ranges.map(r => r.get("ns")))]; return setting(esc(z), ranges.length ? `${many(ranges.length, "range")} of ${of.map(esc).join(", ")}` : "No range yet. Add one on the page of a collection.", on.map(s => `<span class="named">${dot(s._id)}${esc(s._id)}</span>`).join(" ") || state("warn", "No shard")) }).join("")}</div>`;
+}
+/** How evenly the data lies, in words. Little data is always fine. */
+function evenness() {
+  const all = names().filter(id => !D.sh.shards.find(s => s._id === id).draining).map(id => [id, bytesAt(id) || 0]).sort((a, b) => b[1] - a[1]), sum = all.reduce((n, [, b]) => n + b, 0);
+  return !D.sh.sizes || !sum ? "" : all.length < 2 ? "on one shard" : `${percent(100 * all[0][1] / sum)} of it on ${esc(all[0][0])}`;
+}
 function sharding() {
   const s = D.sh;
   if (!s?.router) return s ? elsewhere() : "";
-  const draining = s.shards.filter(x => x.draining).length, on = balancing();
-  return head("Sharding", "This router spreads collections over the shards.", btn("reload", "Refresh") + btn("shadd", sign("plus") + "Add shard", s.shards.length ? "" : "main"))
-    + (draining && !on ? alert("<b>A shard can't be emptied while the balancer is off.</b> Turn it on.", "warn") : "")
-    + `<div class="tiles strip">${[["Shards", num(s.shards.length), draining ? `${num(draining)} draining` : "in use"], ["Sharded collections", num(s.colls.length), `${many(s.colls.reduce((n, c) => n + total(c.chunks), 0), "chunk")}`], ["Balancer", on ? "On" : "Off", !on ? "chunks stay where they are" : s.balancer?.inBalancerRound ? "moving now" : "evens out the shards"]].map(a => tile(...a)).join("")}</div>`
+  const draining = s.shards.filter(x => x.draining).length, on = balancing(), bytes = s.sizes?.reduce((n, d) => n + Number(d.sizeOnDisk), 0);
+  const title = head("Sharding", "This router spreads collections over the shards.", btn("reload", "Refresh") + btn("shadd", sign("plus") + "Add shard", "main"));
+  if (!s.shards.length) return title + blank("sharding", "No shards yet", "A shard is a replica set that holds a part of the data. Two or more make sharding worth while.", "", [["Start a server as a shard", "One replica set for each shard.", "kalkidb --shardsvr --replSet a --port 27018 --dbpath /data/a"], ["Begin its set", "In mongosh on that server.", "rs.initiate()"], ["Add it here", "Choose Add shard, and give its set and address.", ""]]);
+  return title + (draining && !on ? alert("<b>A shard can't be emptied while the balancer is off.</b> Turn it on.", "warn") : "")
+    + `<div class="tiles strip y-four">${[["Shards", num(s.shards.length), draining ? `${num(draining)} draining` : "all in use"], bytes != null && ["Data", size(bytes), evenness()], ["Sharded collections", num(s.colls.length), `of ${many(s.dbs.length, "database")}`], ["Chunks", num(s.colls.reduce((n, c) => n + total(c.chunks), 0)), on ? s.balancer?.inBalancerRound ? "being moved now" : "kept even by the balancer" : "stay where they are"]].filter(Boolean).map(a => tile(...a)).join("")}</div>`
     + card("Shards", shardTable())
-    + card("Balancer", toggle("balancer", on, "Move chunks by itself", "It evens out the shards, follows zones and empties a shard that is removed. Turning it off waits for the move under way.", 'value="1" data-change="shbalance"'))
-    + card("Sharded collections", collTable(), { right: s.shards.length ? btn("shshard", "Shard a collection", "small") : "" })
-    + card("Databases", dbTable());
+    + card("Sharded collections", s.colls.length ? collTable() : empty("collections", "No collection is sharded yet", "Until then, each lies as a whole on the home shard of its database.", btn("shshard", "Shard a collection")), { right: s.colls.length ? `<span class="y-legend">${names().slice(0, 5).map(n => `<span>${dot(n)}${esc(n)}</span>`).join("")}${names().length > 5 ? `<span><i class="y-dot c5"></i>Others</span>` : ""}</span>${btn("shshard", "Shard a collection", "small")}` : "" })
+    + `<div class="two">${card("Databases", dbTable(), { help: "Collections that aren't sharded lie on the home shard." })}<div class="y-stack">${card("Balancer", toggle("balancer", on, "Move chunks by itself", "It evens out the shards, follows zones and empties a shard that is removed. Turning it off waits for the move under way.", 'value="1" data-change="shbalance"'))}${card("Zones", zoneList())}</div></div>`;
 }
 
 // ---- one collection ----
@@ -79,9 +101,10 @@ async function openColl(i) {
   const [chunks, zones] = await Promise.all([rows("config", { find: "chunks", filter: { uuid: c.uuid }, sort: { min: 1 }, limit: 200, batchSize: 200, singleBatch: true }), rows("config", { find: "tags", filter: { ns: c.ns }, sort: { min: 1 }, batchSize: 200, singleBatch: true })]);
   D.sh.open = { i, c, chunks, zones };
   const n = total(c.chunks);
+  const map = `<div class="y-chunks" aria-hidden="true">${chunks.map(x => `<span class="c${hue(x.get("shard"))}" data-tip="${esc(show(x.get("min")))} on ${esc(x.get("shard"))}"></span>`).join("")}</div><div class="y-legend">${names().filter(s => c.chunks.get(s)).map(s => `<span>${dot(s)}${esc(s)} <b>${num(c.chunks.get(s))}</b></span>`).join("")}</div>`;
   openSide(esc(c.ns), `<p class="help">Shard key <code>${esc(show(c.key))}</code>. A chunk is a range of it, kept on one shard.</p>
 ${toggle("collbalance", c.balanced, "Balance this collection", "Off keeps its chunks where they are.", `value="${i}" data-change="shcollbal"`)}
-<section><h3>${many(n, "chunk")}</h3>${n > chunks.length ? `<p class="help">The first ${num(chunks.length)} are shown.</p>` : ""}<div class="settings-list">${chunks.map((x, j) => range(x, `On shard ${esc(x.get("shard"))}`, menuBtn([names().length > 1 && { text: "Move to another shard", act: "shmove", arg: j, sign: "arrow" }, { text: "Split", act: "shsplit", arg: j, sign: "both" }], { name: "Actions for this chunk" }))).join("")}</div></section>
+<section><h3>${many(n, "chunk")}</h3>${n > chunks.length ? `<p class="help">The first ${num(chunks.length)} are shown.</p>` : ""}${map}<div class="settings-list">${chunks.map((x, j) => range(x, `${dot(x.get("shard"))}On shard ${esc(x.get("shard"))}`, menuBtn([names().length > 1 && { text: "Move to another shard", act: "shmove", arg: j, sign: "arrow" }, { text: "Split", act: "shsplit", arg: j, sign: "both" }], { name: "Actions for this chunk" }))).join("")}</div></section>
 <section><div class="head"><h3>Zone ranges</h3>${btn("shrange", "Add range", "small")}</div>${zones.length ? `<div class="settings-list">${zones.map((z, j) => range(z, `Zone ${esc(z.get("tag"))}`, signBtn("shunrange", "trash", "Remove range", j, "ghost small"))).join("")}</div>` : '<p class="help">None. A range keeps part of the collection on the shards of a zone.</p>'}</section>`);
 }
 /** After a change: what the page and the panel show is loaded again. */

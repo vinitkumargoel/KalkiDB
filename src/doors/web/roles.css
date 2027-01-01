@@ -1,7 +1,10 @@
 /* Users › Roles */
 .r-manage .danger{margin-left:auto}
-.r-line{display:grid;grid-template-columns:16px minmax(0,1fr);gap:0 10px;align-items:center}.r-line svg{color:var(--muted)}.r-line b{font-weight:500;overflow-wrap:anywhere}.r-line .help{grid-column:2}
-.r-privs{display:grid;gap:12px}.r-priv{display:grid;gap:10px;border:1px solid var(--line);border-radius:8px;padding:12px}.r-priv .help.mono{overflow-wrap:anywhere}
-.r-place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px;gap:10px;align-items:end}
-.r-can{display:flex;flex-wrap:wrap;gap:8px 16px}
-@media(max-width:560px){.r-place{grid-template-columns:minmax(0,1fr) 44px}.r-place>label{grid-column:1}.r-place>button.only{grid-column:2;grid-row:1;width:44px}.r-can{display:grid;grid-template-columns:1fr 1fr}}
+.r-lines{list-style:none;margin:0;padding:4px 0;display:grid;gap:3px}.r-lines li:not(.help){display:grid;grid-template-columns:16px minmax(0,190px) minmax(0,1fr);gap:0 9px;align-items:start;line-height:20px}.r-lines svg{color:var(--muted);margin-top:2px}.r-lines b{font-weight:500;overflow-wrap:anywhere}
+.r-faces{display:inline-flex;align-items:center;white-space:nowrap}.r-faces .face{width:24px;height:24px;font-size:12px;margin-right:-6px;box-shadow:0 0 0 1px var(--line),0 0 0 2px var(--card)}.r-faces>span{margin-left:14px}
+.r-users{display:grid;gap:8px;justify-items:start}
+.r-line{display:grid;grid-template-columns:16px minmax(0,1fr);gap:0 10px;align-items:center}.r-line svg{color:var(--muted)}.r-line b{font-weight:500;overflow-wrap:anywhere}.r-line .help{grid-column:2;overflow-wrap:anywhere}
+.r-privs{display:grid;gap:12px}.r-priv{display:grid;gap:12px;border:1px solid var(--line);border-radius:var(--r);padding:12px}.r-priv .help.mono{overflow-wrap:anywhere}
+.r-place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 32px;gap:10px;align-items:end}
+.r-can{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 16px}
+@media(max-width:560px){main .scroll td.r-what.r-what{display:block;text-align:left}td.r-what.r-what::before{content:none!important}.r-lines li:not(.help){grid-template-columns:16px minmax(0,1fr)}.r-lines .help{grid-column:2}.r-place{grid-template-columns:minmax(0,1fr) 44px}.r-place>label{grid-column:1}.r-place>button.only{grid-column:2;grid-row:1;width:44px}.r-can{grid-template-columns:1fr 1fr}}

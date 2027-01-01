@@ -84,13 +84,20 @@ ${[["Tags", f.tags], ["Own words", f.meta], ["Headers", f.headers]].map(([t, all
   if (f.view === "text") loadText(key, version, Number(f.size));
   if (versions) await loadOlds(key, version || "now");
 }
+/** The files before and after the one in the large view, to go to at once: [up to this many on each side]. */
+const BESIDE = 6;
+function fileStrip(key) {
+  const all = listed(), i = all.findIndex(f => f.key === key), near = i < 0 ? [] : all.slice(Math.max(0, i - BESIDE), i + BESIDE + 1);
+  return near.length < 2 ? "" : `<nav class="f-strip" aria-label="Files beside this one">${near.map(f => `<button type="button" data-act="bigfile" data-arg="${esc(f.key)}" title="${esc(plain(fileName(f.key)))}" aria-label="${esc(plain(fileName(f.key)))}" ${f.key === key ? 'aria-current="true"' : ""}>${fileSign(f)}</button>`).join("")}</nav>`;
+}
 /** A file as large as the window allows, with the arrow keys leading to the next. */
 async function openLarge(key) {
   const { file: f } = await askFiles("card", { bucket: F.bucket, key }), [i, n, before, after] = besides(key), was = dlg.open && dlg.className === "f-large";
   if (dlg.open && !was) return;
   const arrow = (to, k, t) => to ? signBtn("bigfile", k, t, to, `go ${k}`) : "";
   dlg.className = "f-large";
-  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("info")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="f-stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>`;
+  dlg.innerHTML = `<div class="head"><div class="named">${fileSign({ ...f, view: "" })}<div><h2 title="${esc(plain(key))}">${esc(plain(fileName(key)))}</h2><p class="help">${esc(plain(kindOfFile(f)[1]))}, ${size(f.size)}${i >= 0 && n > 1 ? `, ${num(i + 1)} of ${num(n)}` : ""}</p></div></div><div class="row"><a class="btn signed" href="${esc(fileUrl(key))}" download aria-label="Download">${sign("download")}<span>Download</span></a><button type="button" class="signed" data-act="largeinfo" data-arg="${esc(key)}" aria-label="Details">${sign("info")}<span>Details</span></button>${signBtn("cancel", "close", "Close")}</div></div><div class="f-stage">${arrow(before, "back", "The file before")}${preview(f, "", "biglook")}${arrow(after, "next", "The next file")}</div>${fileStrip(key)}`;
+  $(".f-strip [aria-current]", dlg)?.scrollIntoView({ block: "nearest", inline: "center" });
   if (!was) dlg.showModal();
   dlg.focus();
   if (f.view === "text") loadText(key, "", Number(f.size), "biglook");
@@ -187,8 +194,8 @@ function askRename(key) {
 function askPlace(keys, folders, moves) {
   const bucket = F.bucket, n = keys.length + folders.length, one = n === 1, key = keys[0] || folders[0], name = one ? fileName(key) : "", base = one ? key : listBase(), from = one ? key.slice(0, key.replace(/\/$/, "").length - name.length) : base;
   const what = one ? esc(plain(name)) : folders.length ? `${num(n)} entries` : many(n, "file");
-  ask(`${moves ? "Move" : "Copy"} ${what}`, `${one ? "" : samples10([...folders, ...keys])}<div class="fields"><label>To folder<input name="name" value="${esc(from)}" placeholder="No folder" autocomplete="off" spellcheck="false"></label><div id="places" class="placed"></div></div>
-<label>In bucket<select name="to" data-change="placebucket">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>${one && !moves ? `<label>Name of the copy<input name="called" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label>` : ""}
+  ask(`${moves ? "Move" : "Copy"} ${what}`, `${one ? "" : samples10([...folders, ...keys])}<label>To bucket<select name="to" data-change="placebucket">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>
+<div class="fields"><label>To folder<input name="name" value="${esc(from)}" placeholder="No folder" autocomplete="off" spellcheck="false"></label><div id="places" class="placed"></div></div>${one && !moves ? `<label>Name of the copy<input name="called" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label>` : ""}
 <p class="help" id="becomes" data-name="${esc(name)}" role="status"></p>
 <label class="check"><input type="checkbox" name="over"><span>Replace files with the same name<span class="help">If this is off, those files are skipped.</span></span></label>${moves ? `<p class="help">Links to the old ${one ? "name" : "names"} stop working.</p>` : ""}`, moves ? "Move" : "Copy", async f => {
     const dir = asFolder(f.get("name")), toBucket = f.get("to"), over = !!f.get("over"), called = (f.get("called") ?? name).trim().replace(/^\/+|\/+$/g, "");

@@ -5,10 +5,14 @@
 const { openConnect, usePage } = (() => {
 /** `kind` and `lang` are what is chosen. `pwd` stays in this page and goes when it closes. `from`: what was connected when it opened. */
 const C = { kind: "db", lang: {}, host: "", db: "", coll: "", bucket: "", pwd: "", env: "", back: "", open: null, from: null, came: null, timer: 0 };
-const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], sftp: ["Files over SFTP", "sftp, FileZilla", "folder"], agents: ["AI agents", "MCP server", "agents"], metrics: ["Monitoring", "Prometheus, health", "metrics"] };
+const WAYS = { db: ["Your application", "MongoDB's drivers", "link"], shell: ["Shell and tools", "mongosh, backups", "terminal"], http: ["HTTP API", "Workers, serverless", "globe"], files: ["Files", "S3 protocol", "buckets"], sftp: ["Files over SFTP", "sftp, FileZilla", "files"], agents: ["AI agents", "MCP server", "agents"], metrics: ["Monitoring", "Prometheus, health", "metrics"] };
 for (const [k, x] of Object.entries({ terminal: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l3 3-3 3M12.5 15H17"/>', globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.7 3.8 5.7 3.8 9s-1.2 6.3-3.8 9c-2.6-2.7-3.8-5.7-3.8-9S9.4 5.7 12 3z"/>' })) SIGNS[k] ??= x;
 /** How each door is: its port if it is open, the option that opens it, and where it listens. */
 const doorOf = k => ({ http: { port: ME.httpPort, at: ME.httpAt, option: "--http", usual: 3000 }, files: { port: ME.s3Port, at: ME.s3At, option: "--s3", usual: 4000 }, sftp: { port: ME.sftpPort, at: ME.sftpAt, option: "--sftp", usual: 6000 }, metrics: { port: ME.metricsPort, at: ME.metricsAt, option: "--metrics", usual: 5000 }, agents: { port: ME.agentsPort, at: ME.agentsAt, option: "--mcp", usual: 2000 } })[k] || { port: ME.port, at: C.open, option: "--bind_ip" };
+/** The ways in groups, as they stand at the left. */
+const WAY_GROUPS = { Database: ["db", "shell", "http"], "Stored files": ["files", "sftp"], "Agents and monitoring": ["agents", "metrics"] };
+/** What one gets with each. */
+const PROMISE = { db: "Any MongoDB driver works, with no change to your code.", shell: "Type commands, browse with Compass, or move data in and out.", http: "For places where no driver runs, such as Workers and edge functions.", files: "Any program that speaks S3 can store files here.", sftp: "Any program for SFTP can open your buckets as folders.", agents: "An agent sees only what you give it, and can ask before it changes something.", metrics: "Numbers for Prometheus, and an address that says whether the server works." };
 const HOLE = "<password>", secret = () => C.pwd ? encodeURIComponent(C.pwd).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase()) : HOLE;
 /** The address with the host and the database that are chosen. */
 function reachUri(password, db = C.db) {
@@ -46,7 +50,7 @@ const STEPS = {
 const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang], whole = reachUri(secret()), u = env => C.env ? env : lang === "php" ? php(whole) : js(whole);
     const set = { "": () => code(whole, "uri", "Connection string"), sh: () => code(`export KALKIDB_URI=${sh(whole)}`, "sh", "macOS and Linux"), ps: () => code(`$env:KALKIDB_URI = '${whole.replaceAll("'", "''")}'`, "text", "Windows PowerShell") }[C.env] || (() => code(whole, "uri", "Connection string"));
     return [
-      ["Copy the connection string", !ME.auth ? "" : C.pwd ? `Special characters in the password are escaped for you.${C.env ? "" : " Don't commit code that has it: a shell variable is safer."}` : "Type the password above, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
+      ["Copy the connection string", !ME.auth ? "" : C.pwd ? `Special characters in the password are escaped for you.${C.env ? "" : " Don't commit code that has it: a shell variable is safer."}` : "Type your password into the fields, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
       ["Get the driver", where, code(install, as, where ? "pom.xml" : "Terminal")],
       ["Read a document", "", code(text(u, C.db, C.coll), kind, file)],
       ...run ? [["Run it", "", code(run, "sh", "Terminal")]] : [],
@@ -147,17 +151,22 @@ const turnOn = () => { const d = doorOf(C.kind); return ["Turn it on", `Add this
 const connSteps = () => `<ol class="connsteps">${[...isOff() ? [turnOn()] : [], ...STEPS[C.kind](langNow())].map(([t, help, c, more]) => `<li><div class="steph"><div><h3>${t}</h3>${help ? `<p class="help">${help}</p>` : ""}</div>${c ? more || "" : ""}</div>${c ? block(c) : more || ""}</li>`).join("")}</ol>`;
 const langNow = () => { const all = LANGS[C.kind](); return C.lang[C.kind] in all ? C.lang[C.kind] : Object.keys(all)[0] };
 const connWatch = () => isOff() || C.kind === "shell" && langNow() !== "mongosh" && langNow() !== "kalkidb" && langNow() !== "compass" || !C.from ? "" : C.came ? `<span class="c-dot on">${icon("ok")}</span><span><b>${C.came}</b></span>` : `<span class="c-dot"></span><span><b>Waiting for ${{ db: "your program", shell: "the shell", http: "the first request", files: "the first request", sftp: "the first sign-in", agents: "the first call" }[C.kind]}</b> <span class="help">This changes by itself once it is there.</span></span>`;
-const connBody = () => `<div class="langs" role="tablist" aria-label="Language or program">${Object.entries(LANGS[C.kind]()).map(([k, t]) => `<button type="button" role="tab" aria-controls="steps-${C.kind}" data-act="connlang" data-arg="${k}" aria-selected="${k === langNow()}" tabindex="${k === langNow() ? 0 : -1}">${t}</button>`).join("")}</div><div class="conndoor">${connState()}</div><div class="connform">${connFields()}</div><div class="connlist" role="tabpanel" id="steps-${C.kind}" aria-label="Steps">${connSteps()}</div>`;
+/** What is filled in, in one line, for a phone, where the fields are folded away. */
+const connSum = () => ({ db: `${C.db}.${C.coll} on ${C.host}`, shell: `${C.db}.${C.coll} on ${C.host}`, http: `${C.db}.${C.coll}`, files: C.bucket, sftp: C.bucket })[C.kind] || "";
+const connBody = () => `<div class="langs" role="tablist" aria-label="Language or program">${Object.entries(LANGS[C.kind]()).map(([k, t]) => `<button type="button" role="tab" aria-controls="steps-${C.kind}" data-act="connlang" data-arg="${k}" aria-selected="${k === langNow()}" tabindex="${k === langNow() ? 0 : -1}">${t}</button>`).join("")}</div>
+<div class="connmain${connFields() ? "" : " bare"}"><div class="connaside">${connFields() ? `<details class="connset" ${innerWidth > 760 ? "open" : ""}><summary><span><b>Filled in for you</b><span class="connsum cut">${esc(plain(connSum()))}</span></span><i>Change</i></summary><div class="connform">${connFields()}</div></details>` : ""}<div class="conndoor">${connState()}</div></div>
+<div class="connlist" role="tabpanel" id="steps-${C.kind}" aria-label="Steps">${connSteps()}</div></div>`;
 /** Does something for one of the ways, whichever is chosen in the dialog. The tab of the page Buckets always shows files. */
 const as = (kind, f) => { const was = C.kind; C.kind = kind; try { return f() } finally { C.kind = was } };
 /** Draws again what is open: all of it, or only what depends on the fields, so that nobody loses the one they type in. */
 function drawConn(whole) {
   for (const e of $$("[data-connbody]")) {
-    as(e.dataset.connbody || C.kind, () => { if (whole) e.innerHTML = connBody(); else $(".connlist", e).innerHTML = connSteps() });
+    as(e.dataset.connbody || C.kind, () => { if (whole) e.innerHTML = connBody(); else { $(".connlist", e).innerHTML = connSteps(); const sum = $(".connsum", e); if (sum) sum.textContent = plain(connSum()) } });
     const w = $(".connwatch", e.closest(".conn")), t = connWatch();
     if (w && w.last !== t) { w.innerHTML = w.last = t; w.hidden = !t }
   }
   $$("[data-act=connway]").forEach(b => b.setAttribute("aria-current", b.dataset.arg === C.kind));
+  const top = $("#connway"); if (top && whole) top.innerHTML = `<h3>${WAYS[C.kind][0]}</h3><p class="help">${PROMISE[C.kind]}</p>`;
 }
 /** Names to begin with: those of the page one comes from, else the first there are. */
 function connNames(more = {}) {
@@ -175,9 +184,12 @@ async function openConnect(kind, more = {}) {
   if (!(kind in WAYS)) kind = C.kind in WAYS ? C.kind : "db";
   Object.assign(C, { kind, pwd: "", host: "", lang: C.lang || {} });
   connNames(more);
-  const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && (ME.auth || k === "metrics") ? "" : '<span class="c-off">Off</span>' };
-  dlg.innerHTML = `<div class="conn"><header><div><h2 id="connt" tabindex="-1">Connect to KalkiDB</h2><p class="help"><code>${esc(address())}</code>${ME.set ? ` · replica set ${esc(ME.set)}` : ""}${ME.tls ? " · encrypted" : ""} · version ${esc(ME.version || "")}</p></div><button type="button" class="only" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
-<label class="waypick"><span class="hidden">Way to connect</span><select data-change="connway">${Object.entries(WAYS).map(([k, [t, sub]]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${t}: ${sub}${port(k) ? " (off)" : ""}</option>`).join("")}</select></label><nav aria-label="Ways to connect">${Object.entries(WAYS).map(([k, [t, sub, s]]) => `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>`).join("")}</nav>
+  const port = k => { const p = doorOf(k).port; return k === "db" || k === "shell" ? "" : p && (ME.auth || k === "metrics") ? "" : '<span class="c-off badge">Off</span>' };
+  const way = k => { const [t, sub, s] = WAYS[k]; return `<button type="button" data-act="connway" data-arg="${k}">${sign(s)}<span><b>${t}</b><span class="help">${sub}</span></span>${port(k)}</button>` };
+  dlg.innerHTML = `<div class="conn"><div class="connrail"><div class="connt"><h2 id="connt" tabindex="-1">Connect</h2><p class="help cut" title="${esc(address())}">${esc(address())}</p></div>
+<nav aria-label="Ways to connect">${Object.entries(WAY_GROUPS).map(([g, all]) => `<div><h3>${g}</h3>${all.map(way).join("")}</div>`).join("")}</nav>
+<p class="connver help">${[`Version ${esc(ME.version || "")}`, ME.set && `Replica set ${esc(ME.set)}`, ME.tls ? "Encrypted" : "Not encrypted"].filter(Boolean).map(t => `<span>${t}</span>`).join("")}</p></div>
+<header><div id="connway"></div><label class="waypick"><span class="hidden">Way to connect</span><select data-change="connway">${Object.entries(WAY_GROUPS).map(([g, all]) => `<optgroup label="${g}">${all.map(k => `<option value="${k}" ${k === kind ? "selected" : ""}>${WAYS[k][0]}${port(k) ? " (off)" : ""}</option>`).join("")}</optgroup>`).join("")}</select></label><button type="button" class="only ghost" data-act="cancel" aria-label="Close">${sign("close")}</button></header>
 <div class="connbody" data-connbody=""></div><footer class="connwatch" role="status" hidden></footer></div>`;
   dlg.className = "connect"; dlg.setAttribute("aria-labelledby", "connt"); dlg.showModal();
   C.open = null; C.from = C.came = null;

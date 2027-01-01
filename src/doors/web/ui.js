@@ -34,6 +34,10 @@ const sortHead = (text, act, by, way = 0, n = false) => `<th class="sorts ${n ? 
 /** A text as one word for a shell, whatever is in it. What a terminal would take for a key has to be spelled out: quotes don't help against that. */
 const sh = s => /[\0-\x1f\x7f-\x9f]/.test(s) ? `$'${s.replace(/['\\]/g, "\\$&").replace(/[\0-\x1f\x7f-\x9f]/g, c => [...new TextEncoder().encode(c)].map(b => "\\x" + b.toString(16).padStart(2, "0")).join(""))}'` : `'${s.replaceAll("'", "'\\''")}'`;
 const copy = t => `<div class="copy"><code>${esc(t)}</code>${btn("copy", "Copy", "small", t)}</div>`;
+/** Code or a command with its title over it, a file name or a program, and a button that copies it. `html`: the same in colours, as paint() gives. */
+const codeBox = (title, text, html = esc(text)) => `<div class="code"><div><span>${title}</span>${btn("copy", sign("copy") + "Copy", "small", text)}</div><pre tabindex="0">${html}</pre></div>`;
+/** What stands where a page or a part of it will be, until the server has answered. */
+const soon = () => '<div class="soon" aria-hidden="true"><i></i><i></i><i></i></div>';
 const head = (t, sub, right = "") => `<div class="head"><div><h1>${t}</h1>${sub ? `<p>${sub}</p>` : ""}</div><div class="row">${right}</div></div>`;
 const facts = all => `<dl>${all.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
 /** A bar gets its width in finish(), because the server lets no style attributes through. */
@@ -73,6 +77,8 @@ const SIGNS = {
   logs: '<path d="M4 5h16M4 10h10M4 15h16M4 20h7"/>', down: '<path d="M6 9l6 6 6-6"/>', up: '<path d="M6 15l6-6 6 6"/>', both: '<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>', more: '<path d="M5 12v.01M12 12v.01M19 12v.01" stroke-width="2.6"/>', plus: '<path d="M12 5v14M5 12h14"/>',
   tick: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/>', trash: '<path d="M4 7h16M9 7V4.5h6V7M6 7l1 12.5a1.5 1.5 0 0 0 1.5 1.5h7a1.5 1.5 0 0 0 1.5-1.5L18 7M10 11v6M14 11v6"/>',
   edit: '<path d="M4 20l1-4.5L16 4.5a2.1 2.1 0 0 1 3 3L8 18.5zM14 6.5l3 3"/>', download: '<path d="M12 4v11M7.5 11l4.5 4.5 4.5-4.5M4 20h16"/>', upload: '<path d="M12 16V5M7.5 9L12 4.5 16.5 9M4 20h16"/>', refresh: '<path d="M20 12a8 8 0 1 1-2.5-5.8M20 4v4.5h-4.5"/>', filter: '<path d="M4 6h16M7 12h10M10 18h4"/>',
+  account: '<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c0-4 3.3-6.5 7.5-6.5s7.5 2.5 7.5 6.5"/>',
+  backups: '<path d="M4 7.5V18a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5M3 4h18v3.5H3zM12 11v5.5M9.5 14l2.5 2.5 2.5-2.5"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/>', system: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8.5 20h7M12 16v4"/>', link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>', lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   pause: '<path d="M8.5 5v14M15.5 5v14"/>', play: '<path d="M7 5l12 7-12 7z"/>', clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>', shield: '<path d="M12 3l7.5 3v5.5c0 4.5-3 7.7-7.5 9.5-4.5-1.8-7.5-5-7.5-9.5V6z"/>', settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>', arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
 };
@@ -124,7 +130,7 @@ const sure = (title, text, name, yes, done) => ask(title, `<p>${text}</p><label>
 /** The panel at the right. `cls`: a class of its own, `right`: buttons beside its title. */
 function openSide(title, body, from, { cls = "", right = "" } = {}) { side.className = cls; back = document.activeElement; $(".on[data-act]")?.classList.remove("on"); from?.classList.add("on"); side.innerHTML = `<div class="head"><h2>${title}</h2><div class="row">${right}${signBtn("close", "close", "Close", "", "ghost")}</div></div>${body}`; side.hidden = false; side.scrollTop = 0; stillBehind(true); side.focus({ preventScroll: true }) }
 /** On a phone the panel covers the page, which can't be reached meanwhile. */
-const stillBehind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 860 };
+const stillBehind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 760 };
 /** The first field of the panel that holds something other than at the start. What only searches doesn't count. */
 const unsaved = () => side.hidden ? null : $$("input:not([type=search]),textarea", side).find(e => !e.readOnly && (/^(checkbox|radio)$/.test(e.type) ? e.checked !== e.defaultChecked : e.value !== e.defaultValue));
 /** Closes the panel for a person, then does `next`. What they have written there isn't lost without a word. */

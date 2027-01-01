@@ -11,6 +11,8 @@ const CAN = [
   ["manage", "Manage indexes", ["createIndex", "dropIndex", "createCollection", "collMod"]],
   ["drop", "Drop collections", ["dropCollection"]],
 ];
+/** The same for the narrow heads of the panel. */
+const SHORT = { read: "Read", insert: "Insert", update: "Update", remove: "Delete", manage: "Indexes", drop: "Drop" };
 /** These make sense for a whole database only. */
 const OF_DATABASE = ["listCollections", "dbStats"];
 const EVERY_DB = "All databases";
@@ -30,21 +32,25 @@ function words(p) {
 /** D.roles: the roles that were made here or in mongosh. Null: this user may not see them. */
 async function loadRoles() {
   const all = await may(list("admin", { find: "system.roles", batchSize: 10000 }));
-  D.roles = all && all.map(r => ({ role: r.role, db: r.db, privileges: r.privileges || [], roles: r.roles || [] })).sort((a, b) => a.role.localeCompare(b.role) || a.db.localeCompare(b.db));
+  /** (each key and each agent has a role of the server's own making, which is managed with the key) */
+  D.roles = all && all.filter(r => !/^(agent|app|s3)\.[0-9a-f]{12}$/.test(r.role)).map(r => ({ role: r.role, db: r.db, privileges: r.privileges || [], roles: r.roles || [] })).sort((a, b) => a.role.localeCompare(b.role) || a.db.localeCompare(b.db));
 }
 /** Users who were given this role themselves. */
 const holders = r => (D.users || []).filter(u => u.roles.some(x => same(x, r)));
 
 // ---- the page ----
 const roleTabs = now => `<div class="tabs" role="tablist">${[["users", "Users"], ["roles", "Roles"]].map(([k, t]) => `<button type="button" role="tab" data-act="usertab" data-arg="${k}" aria-selected="${k === now}">${t}</button>`).join("")}</div>`;
-const tags = all => all.slice(0, 3).map(t => `<span class="tag" title="${esc(t)}">${esc(t)}</span>`).join(" ") + (all.length > 3 ? ` <span class="help">+${all.length - 3}</span>` : "");
+/** What a role allows, a line for each place: where, and what there. */
+const lines = (r, most = 3) => { const all = [...r.privileges.map(p => [p.resource.collection ? "collections" : p.resource.cluster ? "server" : "databases", placeName(p.resource), words(p), p.actions.join(", ")]), ...r.roles.map(x => ["shield", named(x), "All that this role allows", ""])]; return all.length ? `<ul class="r-lines">${all.slice(0, most).map(([k, place, can, title]) => `<li>${sign(k)}<b>${esc(place)}</b><span class="help" title="${esc(title)}">${esc(can)}</span></li>`).join("")}${all.length > most ? `<li class="help">and ${num(all.length - most)} more</li>` : ""}</ul>` : '<span class="help">None</span>' };
+const faces = all => all.length ? `<span class="r-faces" title="${esc(all.map(u => u.user).join(", "))}">${all.slice(0, 3).map(u => face(u.user)).join("")}<span>${many(all.length, "user")}</span></span>` : '<span class="help">Nobody</span>';
+const does = i => [{ text: "Edit", act: "editrole", arg: i, sign: "edit" }, "-", { text: "Delete role", act: "delrole", arg: i, sign: "trash", danger: true }];
 const what = r => [...r.privileges.map(p => `${placeName(p.resource)}: ${words(p).toLowerCase()}`), ...r.roles.map(x => `Includes ${named(x)}`)];
 function rolesPage() {
   const all = D.roles;
-  return head("Roles", "A role is a set of permissions on databases and collections. Make one, then give it to users.", all ? btn("newrole", "New role", "main") : "") + roleTabs("roles")
+  return head("Roles", "A role is a set of permissions on databases and collections. Make one, then give it to users.", all ? btn("newrole", sign("plus") + "New role", "main") : "") + roleTabs("roles")
     + (!all ? alert("Your user may not see the roles. A user with the role root can.", "info")
       : !all.length ? empty("shield", "No roles of your own yet", "Make one to give somebody access to a single collection, or to let them add documents without deleting any.", btn("newrole", "Create a role"))
-        : table(["Role", "Permissions", ">Users"], all.map((r, i) => `<tr data-act="role" data-arg="${i}" tabindex="0"><td><span class="named">${sign("shield")}<b>${esc(r.role)}</b>${r.db === "admin" ? "" : `<span class="help">on ${esc(r.db)}</span>`}</span></td><td>${tags(what(r)) || '<span class="help">None</span>'}</td><td class="n">${num(holders(r).length)}</td></tr>`)));
+        : table(["Role", "Allows", "Given to", ""], all.map((r, i) => `<tr data-act="role" data-arg="${i}" tabindex="0"><td><span class="named">${sign("shield")}<b>${esc(r.role)}</b>${r.db === "admin" ? "" : `<span class="help">on ${esc(r.db)}</span>`}</span></td><td class="r-what">${lines(r)}</td><td>${faces(holders(r))}</td><td class="a-more-cell">${menuBtn(does(i), { name: `Actions for ${esc(r.role)}` })}</td></tr>`)));
 }
 V.roles = { under: "users", load: () => V.users.load(), html: rolesPage };
 
@@ -52,9 +58,9 @@ function openRole(i, tr) {
   const r = D.roles[i], users = holders(r);
   openSide(esc(r.role), `<p class="help">Defined on the database ${esc(r.db)}.</p>
 <div class="row r-manage">${btn("editrole", "Edit", "", i)}${btn("delrole", "Delete", "danger", i)}</div>
-<section><h3>Permissions</h3>${r.privileges.map(p => `<div class="r-line">${sign(p.resource.collection ? "collections" : "databases")}<b>${esc(placeName(p.resource))}</b><span class="help" title="${esc(p.actions.join(", "))}">${words(p)}</span></div>`).join("") || '<p class="help">None of its own.</p>'}</section>
+<section><h3>Allows</h3>${r.privileges.some(editable) ? table(["Where", ...CAN.map(c => SHORT[c[0]])], r.privileges.filter(editable).map(p => `<tr><td><b>${esc(placeName(p.resource))}</b></td>${CAN.map(([, , a]) => `<td>${p.actions.includes(a[0]) ? `<span class="ok">${icon("ok")}<span class="hidden">Yes</span></span>` : '<span class="help">–</span>'}</td>`).join("")}</tr>`), "", "wideonly a-matrix") : ""}${r.privileges.filter(p => !editable(p) || /other/.test(words(p))).map(p => `<div class="r-line">${sign(p.resource.cluster ? "server" : "databases")}<b>${esc(placeName(p.resource))}</b><span class="help mono">${esc(p.actions.join(", "))}</span></div>`).join("")}${r.privileges.length ? "" : '<p class="help">Nothing of its own.</p>'}</section>
 ${r.roles.length ? `<section><h3>Includes</h3><div class="row">${r.roles.map(x => `<span class="tag mono">${esc(named(x))}</span>`).join("")}</div></section>` : ""}
-<section><h3>Users</h3>${users.length ? `<div class="row">${users.map(u => `<span class="tag">${esc(u.user)}</span>`).join("")}</div>` : `<p class="help">Nobody yet. Give it to someone with “Edit access” on the Users tab.</p>`}</section>`, tr);
+<section><h3>Users</h3>${users.length ? `<div class="r-users">${users.map(u => `<span class="named">${face(u.user)}<b>${esc(u.user)}</b></span>`).join("")}</div>` : `<p class="help">Nobody yet. Give it to someone with “Edit access” on the Users tab.</p>`}</section>`, tr.closest("tr"));
 }
 
 // ---- the form ----

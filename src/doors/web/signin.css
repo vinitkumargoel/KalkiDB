@@ -1,3 +1,18 @@
-.t-qr{width:200px;height:200px;justify-self:center;border-radius:var(--r)}.t-qr rect{fill:#fff}.t-qr path{fill:#000}
-.t-codes{margin:0;columns:2;text-align:center;font-size:14px;line-height:1.9;padding:12px;background:var(--panel);border-radius:var(--r)}
-a.t-sso{display:flex;justify-content:center;align-items:center;height:42px;margin-top:-8px}
+/* Your account, two-step sign-in, and the change log. */
+.t-account{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;max-width:820px}
+main .t-me{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px 14px;align-items:center;padding-top:var(--in)}.t-me .face{width:44px;height:44px;font-size:17px}.t-me h2{font-size:16px;overflow-wrap:anywhere}.t-me>.row{justify-content:end;max-width:340px}
+.t-account .setting .badge{margin-left:6px}
+/* a small picture of each theme, in its own colours */
+.t-themes{display:grid;grid-template-columns:repeat(3,minmax(0,200px));gap:14px}.t-themes button{display:grid;gap:8px;height:auto;padding:6px 6px 8px;justify-items:stretch;text-align:center;border-color:var(--line);white-space:normal}.t-themes button[aria-pressed=true]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}.t-themes button:not([aria-pressed=true]){color:var(--muted)}
+.t-look{display:flex;height:84px;border-radius:4px;overflow:hidden;box-shadow:inset 0 0 0 1px var(--line)}.t-look i{flex:1;background:linear-gradient(var(--steel) 14px,transparent 0),linear-gradient(var(--line),var(--line)) 12px 26px/40% 6px no-repeat,linear-gradient(var(--card),var(--card)) 12px 42px/calc(100% - 24px) 28px no-repeat,var(--page)}.t-look.light{color-scheme:light}.t-look.dark{color-scheme:dark}.t-look.system i:first-child{color-scheme:light}.t-look.system i:last-child{color-scheme:dark}.t-look:not(.system) i:last-child{display:none}
+/* turning it on */
+.t-pair{display:grid;grid-template-columns:auto minmax(0,1fr);gap:20px;align-items:center}.t-scan{border:1px solid var(--line);border-radius:var(--r);overflow:hidden}.t-qr{display:block;width:176px;height:176px}.t-qr rect{fill:#fff}.t-qr path{fill:#000}
+.t-steps{margin:0;padding-left:20px;display:grid;gap:10px}.t-steps li::marker{color:var(--muted);font-weight:600}
+.t-codes{margin:0;columns:2;text-align:center;font-size:14px;line-height:1.9;padding:12px}
+/* the change log */
+.c-day.c-day th{position:static;height:30px;font-size:12px;font-weight:600;color:var(--ink);background:var(--thead)}
+td.c-did.c-did{white-space:normal;min-width:240px}.c-did>span:last-child{display:inline-grid;vertical-align:middle;max-width:calc(100% - 42px);line-height:1.4;padding:6px 0}.c-did .help{overflow-wrap:anywhere;font-weight:400}
+.c-sign{display:inline-grid;place-items:center;vertical-align:middle;width:28px;height:28px;margin-right:12px;border-radius:var(--r);background:var(--panel);color:var(--muted)}.c-sign.gone{color:var(--error);background:color-mix(in srgb,var(--error) 9%,var(--card))}
+@media(max-width:560px){main .t-me{grid-template-columns:auto minmax(0,1fr)}.t-me>.row{grid-column:1/-1;justify-content:start}.t-themes{gap:8px}.t-look{height:60px}.t-pair{grid-template-columns:minmax(0,1fr);justify-items:center}
+.c-table.c-table tr.c-day{padding:0;border-bottom:1px solid var(--line)}.c-table .c-day th{display:block;padding:6px 16px;height:auto;border:0}main .c-table.c-table tr:not(.c-day){padding-left:56px}main .c-table.c-table td.c-did{flex-wrap:nowrap;gap:0;margin-left:-40px;text-align:left}.c-table .c-did>span:last-child{padding-bottom:0}
+main .c-table.c-table tr:not(.c-day)>td:not(.c-did){display:inline;padding:0;font:13px/1.5 var(--font);color:var(--muted);white-space:normal}main .c-table.c-table td:not(.c-did)::before{content:none!important}main .c-table.c-table tr:not(.c-day)>td:not(.c-did,:last-child,:empty)::after{content:" · "}}

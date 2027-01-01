@@ -29,13 +29,15 @@ const ABOUT = {
   replication: ["The members of the replica set, and how far behind they are.", "replica set secondary primary"],
   sharding: ["Shards, the balancer, and where each collection and database is.", "shard cluster router chunk zone scale"],
   changes: ["Who changed what, and when.", "audit history trail who changed"],
-  server: ["Settings, disk, certificate, log and backups.", "settings backup version tls restore"],
+  backups: ["Continuous backup, copies to folders, and restoring.", "backup restore snapshot copy dump recovery point in time"],
+  server: ["Settings, disk, certificate and drives.", "settings version tls drives security"],
+  account: ["Password, two-step sign-in and appearance.", "profile settings theme dark light password two-step 2fa sign out"],
 };
 /** Commands: name, what it does, other words for it, its sign, what runs, and whether there is a use for it here. */
 const COMMANDS = [
   ["connect", "Connect a program", "The address, with steps for your language, the shell, files, HTTP and AI agents.", "connection string uri driver mongosh compass code", "link", () => openConnect()],
   ["uri", "Copy the connection string", "The address of this server, for any MongoDB driver.", "uri address url", "copy", () => ACT.copy(uri("<password>"))],
-  ["backup", "Back up now", "A backup of the server, from the tab Backup.", "backup copy dump save snapshot", "download", () => { S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
+  ["backup", "Back up now", "A backup of the server, from the page Backups.", "backup copy dump save snapshot", "download", () => { if (V.backups) return void (location.hash = "backups"); S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
   ["coll", "New collection", "In a database that is there, or in a new one.", "create add database", "plus", () => ACT.newcoll()],
   ["bucket", "New bucket", "A place for files, beside the database.", "create add s3 storage", "plus", () => atPage("buckets", "newbucket", () => F.all = "buckets"), () => F.makes],
   ["policy", "New policy for buckets", "What keys, users and groups may do with files, in the words of S3.", "create add permissions access iam group folder", "shield", () => atPage("buckets", "grnewpol", () => F.all = "access"), () => ME.auth],
@@ -59,13 +61,14 @@ async function atPage(page, act, first) {
 
 /** `all`: everything it can lead to. `seen`: what the right half has learned, by the id of what it is about. `scope`: one kind only. */
 const Q = { all: [], hits: [], now: 0, scope: "", seen: {}, docs: null, turn: 0, wait: 0 };
+const SIGN_OF = { "": "search", command: "enter", page: "panel", coll: "collections", bucket: "buckets" };
 const KINDS_OF = { command: "Commands", page: "Pages", coll: "Collections", bucket: "Buckets" }, MOST_OF = { command: 4, page: 5, coll: 6, bucket: 5 }, MOST_HITS = 100;
 /** Each has: id, kind, name, what stands beside it, sign, other words, and what choosing it does. */
 function places() {
   const colls = Object.entries(D.colls).flatMap(([db, all]) => HIDDEN.has(db) || !D.dbs.includes(db) ? [] : all.map(c => ({ kind: "coll", id: `coll:${db}.${c.name}`, name: c.name, by: db, sign: "collections", words: "", run: () => ACT.open(`${db}.${c.name}`), db, coll: c.name, view: c.type === "view", plain: c.type === "collection", n: c.count })));
   return [
     ...COMMANDS.filter(c => !c[6] || c[6]()).map(([id, name, about, words, sign, run]) => ({ kind: "command", id: `command:${id}`, name, sign, words, about, run })),
-    ...Object.entries(NAV).filter(([k]) => ABOUT[k] && V[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)), sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
+    ...Object.entries(NAV).filter(([k]) => ABOUT[k] && V[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)) || "", sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
     ...colls, ...(F.buckets || []).map(b => ({ kind: "bucket", id: `bucket:${b.name}`, name: b.name, sign: "buckets", words: "", made: b.at, run: () => { openBucket(b.name); return toBucket() } })),
   ];
 }
@@ -111,34 +114,38 @@ function fitting(of, words) {
 }
 const recent = () => { try { return JSON.parse(localStorage.getItem("recent")) || [] } catch { return [] } };
 const keepRecent = p => { if (p.kind !== "doc" && !p.tab) try { localStorage.setItem("recent", JSON.stringify([p.id, ...recent().filter(id => id !== p.id)].slice(0, 6))) } catch { } };
-const wordsOf = q => q.toLowerCase().split(/[\s./]+/).filter(Boolean);
+/** What was typed without the sign in front that asks for commands only. */
+const bare = q => q.replace(/^\s*>/, "");
+const scopeOf = q => /^\s*>/.test(q) ? "command" : Q.scope;
+const wordsOf = q => bare(q).toLowerCase().split(/[\s./]+/).filter(Boolean);
 /** What to show, in groups. The best kind comes first; with nothing typed, what was opened last. */
 function found(q) {
-  const words = wordsOf(q), of = Q.scope ? Q.all.filter(p => p.kind === Q.scope) : Q.all;
+  const words = wordsOf(q), scope = scopeOf(q), of = scope ? Q.all.filter(p => p.kind === scope) : Q.all;
   const groups = [], add = (title, all, most, kind) => { if (all.length) groups.push({ title, all: all.slice(0, most), more: kind && all.length > most ? all.length : 0, kind }) };
-  const docs = Q.docs?.q === q.trim() && !Q.scope ? Q.docs.all : [];
+  const docs = Q.docs?.q === q.trim() && !scope ? Q.docs.all : [];
   if (isId(q)) add("Documents", docs, 5);
-  if (!words.length && !Q.scope) add("Recent", recent().map(id => of.find(p => p.id === id)).filter(Boolean), 4);
+  if (!words.length && !scope) add("Recent", recent().map(id => of.find(p => p.id === id)).filter(Boolean), 4);
   const last = new Set(groups.flatMap(g => g.all.map(p => p.id)));
   const fit = words.length ? fitting(of, words) : of.filter(p => !last.has(p.id));
   const kinds = Object.keys(KINDS_OF).map(k => [k, fit.filter(p => p.kind === k)]);
   if (words.length) kinds.sort((a, b) => (b[1][0]?.score || 0) - (a[1][0]?.score || 0));
-  for (const [k, all] of kinds) add(KINDS_OF[k], all, Q.scope ? MOST_HITS : words.length ? 6 : MOST_OF[k], k);
+  for (const [k, all] of kinds) add(KINDS_OF[k], all, scope ? MOST_HITS : words.length ? 6 : MOST_OF[k], k);
   if (!isId(q)) add("Documents", docs, 5);
   return groups;
 }
 const marked = (name, at) => !at?.size ? esc(plain(name)) : [...name].reduce(([o, i], c) => [o + (at.has(i) ? `<mark>${esc(plain(c))}</mark>` : esc(plain(c))), i + c.length], ["", 0])[0].replaceAll("</mark><mark>", "");
 function drawHits() {
-  const q = $("#q").value, groups = found(q), words = wordsOf(q), counts = {};
+  const q = $("#q").value, groups = found(q), words = wordsOf(q), scope = scopeOf(q), counts = {};
   for (const p of words.length ? fitting(Q.all, words) : Q.all) counts[p.kind] = (counts[p.kind] || 0) + 1;
   const was = Q.hits[Q.now]?.id;
-  for (const g of groups) if (g.more && !Q.scope) g.all.push({ kind: "more", id: `more:${g.kind}`, name: `Show all ${num(g.more)}`, sign: "down", of: g.kind });
+  for (const g of groups) if (g.more && !scope) g.all.push({ kind: "more", id: `more:${g.kind}`, name: `Show all ${num(g.more)}`, sign: "down", of: g.kind });
   Q.hits = groups.flatMap(g => g.all);
   Q.now = Math.max(0, Q.keep ? Q.hits.findIndex(p => p.id === was) : 0); Q.keep = false;
   let i = 0;
-  $("#hits").innerHTML = groups.map(g => `<div role="group" aria-label="${g.title}"><h3 aria-hidden="true">${g.title}</h3>${g.all.map(p => `<div role="option" class="hit${p.kind === "more" ? " more" : ""}" id="hit${i}" data-hit="${i}" aria-selected="${i++ === Q.now}">${sign(p.sign)}<span class="cut" title="${esc(p.name)}">${marked(p.name, p.at)}</span>${p.tab ? `<span class="tab">${sign("next")}${p.tab}</span>` : ""}${p.by ? `<span class="by cut">${esc(plain(p.by))}</span>` : ""}</div>`).join("")}${g.more && Q.scope ? `<p class="help">And ${num(g.more - g.all.length)} more. Type a part of the name.</p>` : ""}</div>`).join("")
-    || `<div class="none">${sign("search")}<b>${Q.docs?.busy ? "Looking for this document" : q.trim() ? `Nothing matches “${esc(plain(q.trim().slice(0, 40)))}”` : "Nothing here yet"}</b><p class="help">${Q.docs?.busy ? "In all collections, by its _id." : "Try a part of a name, or the whole _id of a document."}</p>${Q.scope ? btn("scope", "Search everything", "small") : ""}</div>`;
-  $("#scopes").innerHTML = [["", "All"], ...Object.entries(KINDS_OF)].map(([k, t]) => `<button type="button" data-act="scope" data-arg="${k}" aria-pressed="${Q.scope === k}" >${t}${k ? ` <span>${num(counts[k] || 0)}</span>` : ""}</button>`).join("");
+  const row = p => `<div role="option" class="hit${p.kind === "more" ? " more" : ""}" id="hit${i}" data-hit="${i}" aria-selected="${i++ === Q.now}"><span class="pic">${sign(p.sign)}</span><span class="name"><span class="cut" title="${esc(p.name)}">${marked(p.name, p.at)}</span>${p.tab ? `<span class="tab">${sign("next")}${p.tab}</span>` : ""}${p.by ? `<span class="by cut">${esc(plain(p.by))}</span>` : ""}</span>${p.kind === "coll" && !p.tab ? `<span class="count">${p.view ? "View" : p.n != null ? num(p.n) : ""}</span>` : ""}${stepsOf(p).length ? `<button type="button" class="only ghost peeks" tabindex="-1" data-act="peekhit" data-arg="${i - 1}" aria-label="More about ${esc(plain(p.name))}">${sign("more")}</button>` : ""}<kbd aria-hidden="true">${sign("enter")}</kbd></div>`;
+  $("#hits").innerHTML = groups.map(g => `<div role="group" aria-label="${g.title}"><h3 aria-hidden="true">${g.title}</h3>${g.all.map(row).join("")}${g.more && scope ? `<p class="help">And ${num(g.more - g.all.length)} more. Type a part of the name.</p>` : ""}</div>`).join("")
+    || `<div class="none"><span class="pic">${sign("search")}</span><b>${Q.docs?.busy ? "Looking for this document" : bare(q).trim() ? `Nothing matches “${esc(plain(bare(q).trim().slice(0, 40)))}”` : "Nothing here yet"}</b><p class="help">${Q.docs?.busy ? "In all collections, by its _id." : "Try a part of a name, or the whole _id of a document."}</p>${Q.scope && !Q.docs?.busy ? btn("scope", "Search everything", "small") : ""}</div>`;
+  put("scopes", [["", "Everything"], ...Object.entries(KINDS_OF)].map(([k, t]) => `<button type="button" data-act="scope" data-arg="${k}" aria-pressed="${scope === k}">${sign(SIGN_OF[k])}<b>${t}</b><span>${num(k ? counts[k] || 0 : Object.values(counts).reduce((a, n) => a + n, 0))}</span></button>`).join(""));
   $(".halves", dlg).classList.toggle("alone", !Q.hits.length);
   $("#found").textContent = many(Q.hits.filter(p => p.kind !== "more").length, "result");
   chosen();
@@ -181,7 +188,11 @@ function drawPeek(p) {
   const more = { coll: () => (p.view ? '<p class="help">A view: a pipeline over another collection.</p>' : lines([["Documents", s ? num(s.count ?? 0) : r ? "Not known" : p.n != null ? num(p.n) : null], ["Data", s ? size(s.size) : r ? "Not known" : null], ["Indexes", s ? `${num(s.nindexes)} · ${size(s.totalIndexSize)}` : r ? "Not known" : null]])) + (r?.doc ? `<h4>${p.view ? "A document" : "Last document"}</h4>${code(r.doc)}` : ""),
     bucket: () => lines([["Files", s ? (s.files == null ? "Counting" : num(s.files)) : r ? "Not known" : null], ["Size", s ? (s.bytes == null ? "Counting" : size(s.bytes)) : r ? "Not known" : null], p.made && ["Created", day(p.made)]]),
     doc: () => code(p.doc) }[p.kind]?.() || (/^command:(connect|uri)$/.test(p.id) ? `<p class="help">${p.about}</p><code class="uri">${esc(uri("<password>"))}</code>` : "") || `<p class="help">${p.about}</p>`;
-  e.innerHTML = `<div class="what"><span class="pic">${sign(p.sign)}</span><div><h3 class="cut">${esc(plain(p.name))}</h3><p class="help cut">${p.kind === "coll" ? `${p.view ? "View" : "Collection"} in ${esc(plain(p.db))}` : p.kind === "doc" ? `Document in ${esc(plain(p.by))}` : p.kind === "page" ? `Page · ${p.by}` : { command: "Command", bucket: "Bucket" }[p.kind]}</p></div></div><div class="peekin">${more}</div>${stepsOf(p).length ? `<div class="steps">${stepsOf(p).map((x, i) => `<button type="button" data-step="${i}">${sign(x.s)}<span>${x.t}</span></button>`).join("")}</div>` : ""}`;
+  const kind = p.kind === "coll" ? `${p.view ? "View" : "Collection"} in ${esc(plain(p.db))}` : p.kind === "doc" ? `Document in ${esc(plain(p.by))}` : p.kind === "page" ? p.by ? `Page in ${p.by}` : "Page" : { command: "Command", bucket: "Bucket" }[p.kind], verb = p.kind === "command" ? "Run" : "Open";
+  const all = stepsOf(p).filter(x => x.run !== p.run);
+  e.innerHTML = `<div class="what">${btn("unpeek", sign("next"), "only ghost unpeek")}<span class="pic">${sign(p.sign)}</span><div><h3 class="cut" title="${esc(p.name)}">${esc(plain(p.name))}</h3><p class="help cut">${kind}</p></div></div><div class="peekin">${more}</div>
+<div class="steps"><button type="button" class="main" data-step="open">${verb}<kbd aria-hidden="true">${sign("enter")}</kbd></button>${all.map(x => `<button type="button" data-step="${stepsOf(p).findIndex(y => y.t === x.t)}">${sign(x.s)}<span>${x.t}</span></button>`).join("")}</div>`;
+  $(".unpeek", e).ariaLabel = "Back to the results";
 }
 
 // ---- a document by its _id ----
@@ -208,13 +219,13 @@ async function findDoc(q) {
 
 // ---- opening it, and its keys ----
 async function openSearch() {
-  if (dlg.className === "find-all" && dlg.open) return dlg.close();
+  if (dlg.classList.contains("find-all") && dlg.open) return dlg.close();
   if (!inside() || dlg.open) return;
   Object.assign(Q, { all: places(), hits: [], now: 0, scope: "", seen: {}, docs: null, stored: undefined, keep: false });
   const key = (k, t, cls = "") => `<span class="${cls}">${k.map(s => `<kbd>${SIGNS[s] ? sign(s) : s}</kbd>`).join("")}${t}</span>`;
-  dlg.innerHTML = `<div class="ask-all">${sign("search")}<input id="q" placeholder="Search, or run a command" aria-label="Search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" role="combobox" aria-expanded="true" aria-controls="hits" aria-autocomplete="list"><button type="button" class="esc" data-act="cancel" aria-label="Close"><kbd>Esc</kbd>${sign("close")}</button></div>
-<div id="scopes" role="group" aria-label="Kind"></div><div class="halves"><div id="hits" role="listbox" aria-label="Results"></div><div id="peek" role="group" aria-label="About the chosen result"></div></div>
-<div class="keys" aria-hidden="true">${key(["up", "down"], "Select")}${key(["enter"], "Open")}${key(["right"], "Actions", "what-else")}<span class="tipid">An _id finds its document</span></div><p id="found" class="hidden" role="status"></p>`;
+  dlg.innerHTML = `<div class="ask-all">${sign("search")}<input id="q" placeholder="${innerWidth > 760 ? "Search pages, collections, buckets and commands" : "Search or run a command"}" aria-label="Search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" role="combobox" aria-expanded="true" aria-controls="hits" aria-autocomplete="list"><button type="button" class="only ghost wipe" data-act="wipe" aria-label="Empty the field" hidden>${sign("close")}</button><button type="button" class="esc ghost" data-act="cancel" aria-label="Close"><kbd>Esc</kbd><span>Cancel</span></button></div>
+<div class="halves"><div id="scopes" role="group" aria-label="Kind"></div><div id="hits" role="listbox" aria-label="Results"></div><div id="peek" role="group" aria-label="About the chosen result"></div></div>
+<div class="keys" aria-hidden="true">${key(["up", "down"], "Select")}${key(["enter"], "Open")}${key(["right"], "Actions", "what-else")}<span class="tipid">${key(["&gt;"], "Commands only")}<span>Paste an _id to find its document</span></span></div><p id="found" class="hidden" role="status"></p>`;
   dlg.className = "find-all"; dlg.setAttribute("aria-label", "Search and commands"); dlg.showModal(); drawHits(); $("#q").focus();
   // names that no page has asked for yet
   await Promise.all([formNames().catch(() => {}), F.buckets ? null : may(askFiles("buckets").catch(() => null)).then(r => { if (r) { F.buckets = r.buckets; F.writes = r.writes } })]);
@@ -225,18 +236,23 @@ function searchKey(e) {
   const d = { ArrowDown: 1, ArrowUp: -1, PageDown: 8, PageUp: -8 }[e.key], n = Q.hits.length;
   if (d && n) { e.preventDefault(); Q.now = Math.abs(d) > 1 ? Math.max(0, Math.min(n - 1, Q.now + d)) : (Q.now + d + n) % n; chosen(true) }
   else if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); runHit(Q.hits[Q.now]) }
-  else if (e.key === "ArrowRight" && e.target.selectionStart === e.target.value.length && $("#peek").checkVisibility()) { const to = $(".steps button", dlg); if (to) { e.preventDefault(); to.focus() } }
+  else if (e.key === "ArrowRight" && e.target.selectionStart === e.target.value.length && $("#peek").checkVisibility()) { const to = $(".steps button:not(.main)", dlg) || $(".steps button", dlg); if (to) { e.preventDefault(); to.focus() } }
   else if (e.key === "Backspace" && !e.target.value && Q.scope) SEARCH_ACTS.scope("");
 }
 const SEARCH_ACTS = {
   search: openSearch,
+  wipe: () => { const q = $("#q"); q.value = ""; q.dispatchEvent(new Event("input", { bubbles: true })); q.focus() },
+  /** On a phone, what is known of a result and what can be done with it take the place of the list. */
+  peekhit: i => { Q.now = +i; chosen(); dlg.classList.add("peeking"); $(".steps button", dlg)?.focus() },
+  unpeek: () => { dlg.classList.remove("peeking"); $("#q").focus() },
   run: f => f(),
-  scope: k => { Q.scope = Q.scope === k ? "" : k; Q.now = 0; drawHits(); $("#hits").scrollTop = 0; $("#q").focus() },
+  scope: k => { const q = $("#q"), only = scopeOf(q.value) !== Q.scope; if (only) q.value = bare(q.value); Q.scope = Q.scope === k && !only ? "" : k; dlg.classList.remove("peeking"); Q.now = 0; drawHits(); $("#hits").scrollTop = 0; $("#q").focus() },
 };
 document.addEventListener("click", e => {
-  if (dlg.className !== "find-all") return;
+  if (!dlg.classList.contains("find-all")) return;
+  if (e.target.closest?.("[data-act]")) return;
   const h = e.target.closest?.("[data-hit]"), s = e.target.closest?.("[data-step]"), p = Q.hits[h ? +h.dataset.hit : Q.now];
-  if (h) runHit(p); else if (s) runHit(p, stepsOf(p)[s.dataset.step].run);
+  if (h) runHit(p); else if (s) runHit(p, s.dataset.step === "open" ? p?.run : stepsOf(p)[s.dataset.step].run);
 });
 // (not when the list moves under a pointer that rests)
 document.addEventListener("pointermove", e => { const h = e.pointerType === "mouse" && (e.movementX || e.movementY) && e.target.closest?.("[data-hit]"); if (h && +h.dataset.hit !== Q.now) { Q.now = +h.dataset.hit; chosen() } });
@@ -247,7 +263,7 @@ document.addEventListener("keydown", e => {
   if (e.key === "ArrowLeft") { e.preventDefault(); $("#q").focus() }
   if (e.key !== " " && [...e.key].length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) $("#q").focus(); // who types goes on searching
 });
-document.addEventListener("input", e => { if (e.target.id === "q") { Q.now = 0; findDoc(e.target.value); drawHits(); $("#hits").scrollTop = 0 } });
+document.addEventListener("input", e => { if (e.target.id === "q") { Q.now = 0; dlg.classList.remove("peeking"); $(".wipe", dlg).hidden = !e.target.value; findDoc(e.target.value); drawHits(); $("#hits").scrollTop = 0 } });
 Object.assign(ACT, SEARCH_ACTS);
 return { openSearch, searchKey, atPage };
 })();
