@@ -79,6 +79,9 @@ kalkidb backup list --from /mnt/backup/shop --backupKey backup.key       # which
 kalkidb backup verify --from /mnt/backup/shop --backupKey backup.key     # reads everything. Ends with 0 only if all is well
 ```
 
+`verify` ends with 2 if something is damaged, or if the newest data can't be brought back because changes are missing. A gap with a full backup after it, as when the log went past what
+was saved, is told as a note: only the moments inside it are lost.
+
 Both count [files](files.md) too: `verify` reads the content of all of them.
 
 And restore it now and then: that is the only full proof.

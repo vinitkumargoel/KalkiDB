@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import kalkidb
 from bson import ObjectId, SON
 from bson.codec_options import CodecOptions
-from pymongo.errors import BulkWriteError, CollectionInvalid, DuplicateKeyError, ExecutionTimeout, InvalidOperation, OperationFailure, WriteError
+from pymongo.errors import BulkWriteError, CollectionInvalid, DuplicateKeyError, ExecutionTimeout, InvalidOperation, OperationFailure, WriteConcernError, WriteError
 from kalkidb import Client, DeleteOne, IndexModel, InsertOne, ReplaceOne, ReturnDocument, UpdateMany, UpdateOne, WriteConcern
 
 
@@ -172,6 +172,38 @@ class Transactions(Base):
             self.assertEqual(self.c.find_one(1)["a"], 1)
         with self.assertRaises(InvalidOperation):
             self.c.find_one(session=s)
+
+    def test_a_commit_that_was_not_confirmed(self):
+        run, answers, sent = self.client._run, [], []
+
+        def other(db, c, *a, **k):
+            r = run(db, c, *a, **k)
+            if "commitTransaction" in c:
+                sent.append(c)
+                r = {**r, **(answers.pop(0) if answers else {})}
+            return r
+
+        late = {"writeConcernError": {"code": 64, "errmsg": "waiting for replication timed out"}}
+        self.client._run = other
+        self.addCleanup(delattr, self.client, "_run")
+        with self.client.start_session() as s:
+            answers.append(late)
+            s.start_transaction()
+            self.c.insert_one({"_id": 1}, session=s)
+            with self.assertRaises(WriteConcernError) as e:
+                s.commit_transaction()
+            self.assertTrue(e.exception.has_error_label("UnknownTransactionCommitResult"))
+            s.commit_transaction()
+            answers.append(late)
+            runs = []
+            s.with_transaction(lambda s: runs.append(self.c.insert_one({"_id": 2}, session=s)))
+            self.assertEqual((len(runs), answers), (1, []))
+            sent.clear()
+            s.start_transaction()
+            s.commit_transaction()
+            s.commit_transaction()
+            self.assertEqual(sent, [])
+        self.assertEqual(self.c.count_documents({}), 2)
 
     def test_conflicts(self):
         self.c.insert_one({"_id": 1, "a": 0})

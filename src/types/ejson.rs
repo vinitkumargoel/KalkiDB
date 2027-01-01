@@ -537,3 +537,16 @@ fn any_date(s: &[u8]) -> Option<i64> {
     let local = days(year, month, day) * DAY + secs * 1000 + ms;
     Some(local - offset * 1000)
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_no_value_can_be_is_refused() {
+        for bad in [r#"{"a":{"$date":"2023-02-29T00:00:00Z"}}"#, r#"{"a":{"$date":"2024-04-31T00:00:00Z"}}"#, r#"{"a":{"$timestamp":{"t":-1,"i":1}}}"#, r#"{"a":{"$timestamp":{"t":1,"i":4294967296}}}"#] {
+            assert!(read_document(bad.as_bytes()).is_err(), "{bad}");
+        }
+        for good in [r#"{"a":{"$date":"2024-02-29T00:00:00Z"}}"#, r#"{"a":{"$timestamp":{"t":4294967295,"i":0}}}"#] {
+            assert!(read_document(good.as_bytes()).is_ok(), "{good}");
+        }
+    }
+}

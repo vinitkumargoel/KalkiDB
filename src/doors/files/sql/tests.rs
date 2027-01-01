@@ -43,6 +43,7 @@ fn csv_files() {
         ("SELECT CAST('0.1' AS DECIMAL) + 0.2, CAST(1.99 AS INT), CAST(2.345 AS DECIMAL(5, 2)), CAST(1 AS BOOL) FROM S3Object LIMIT 1", "0.3,1,2.34,true\n"),
         ("SELECT EXTRACT(YEAR FROM DATE_ADD(month, 1, TO_TIMESTAMP('2019-12-31'))) FROM S3Object LIMIT 1", "2020\n"),
         ("SELECT name FROM S3Object LIMIT 0", ""),
+        ("SELECT -(-1), -(-(-2.5)), -(-1) + 1 FROM S3Object WHERE -(-1) = 1 LIMIT 1", "1,-2.5,2\n"),
     ] {
         assert_eq!(q(sql).as_deref(), Ok(is), "{sql}");
     }
@@ -53,6 +54,7 @@ fn csv_files() {
         ("SELECT CAST(name AS INT) FROM S3Object", "CastFailed"),
         ("SELECT TO_TIMESTAMP(name) FROM S3Object", "ValueParseFailure"),
         ("SELECT 1 / 0 FROM S3Object", "ExternalEvalException"),
+        ("SELECT CAST('1e400' AS FLOAT) FROM S3Object", "CastFailed"),
         ("SELECT * FROM S3Object[*].a", "InvalidKeyPath"),
         ("SELECT * FROM S3Object WHERE name LIKE 'a' ESCAPE 'ab'", "EvaluatorLikePatternInvalidEscapeSequence"),
     ] {
@@ -62,6 +64,10 @@ fn csv_files() {
     assert_eq!(run("SELECT s.\"A\" FROM S3Object s", used(), json(), None, "a,A\n1,2\n").as_deref(), Ok("{\"A\":\"2\"}\n"));
     assert_eq!(run("SELECT * FROM S3Object", Input::Csv(Csv::default()), json(), None, "\u{feff}a,A\n1,2,\n").as_deref(), Ok("{\"_1\":\"a\",\"_2\":\"A\"}\n{\"_1\":\"1\",\"_2\":\"2\",\"_3\":\"\"}\n"));
     assert_eq!(run("SELECT _2 FROM S3Object", Input::Csv(Csv { head: Head::Ignore, ..Csv::default() }), json(), None, "a,A\n1\n").as_deref(), Ok("{}\n"));
+    // in whatever order the rows come, and a cell without anything in it is no value
+    for rows in ["9\n10\n5x\n\" \"\n", "5x\n\" \"\n10\n9\n", "\" \"\n10\n5x\n9\n"] {
+        assert_eq!(run("SELECT MIN(v), MAX(v) FROM S3Object", used(), csv(), None, &format!("v\n{rows}")).as_deref(), Ok("9,5x\n"), "{rows}");
+    }
     // (an empty file has nothing, and that is no error)
     assert_eq!(run("SELECT COUNT(*) FROM S3Object", used(), csv(), None, "").as_deref(), Ok("0\n"));
 }

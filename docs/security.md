@@ -31,6 +31,7 @@ What a server needs before other machines may reach it, the most important first
 - **TLS:** `--tlsMode requireTLS --tlsCertificateKeyFile <file> --tlsCAFile <file>`. Without it, passwords are never sent as they are, but whoever is in between reads the data and can act
   in the name of who is signed in. `preferTLS` and `allowTLS` still take plain connections. Clients have to check the certificate: `--tlsAllowInvalidCertificates` gives up most of what TLS is for.
 - **Certificates of clients:** a server with a `--tlsCAFile` asks each client for one, unless `--tlsAllowConnectionsWithoutCertificates` is there. The dashboard can't ask for it, so it needs `--auth` as well.
+  Nor do the other doors (`--http`, `--s3`, `--mcp`, `--metrics`, `--sftp`): there a password or a key is enough, and the server says so when it starts.
 - **Stored files:** the port of `--s3` answers nobody without a key or a signed link, but for files that you [open for everyone](files.md#files-for-everyone). Give each application a key for its own bucket, or for [one folder with only what it does](files.md#folders-single-actions-and-conditions), and use TLS here too: whoever reads a signed link on its way can use it until it ends.
   [More about keys](files.md#keys-from-a-script)
 - **Files over SFTP:** the port of `--sftp` takes the same keys as `--s3`, and users with their password, who may do no more there than elsewhere. It gives no shell. The file `sftp_host_key` in the data folder is what programs know the server by, so keep it to yourself.
