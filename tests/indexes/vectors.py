@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """$vectorSearch by the bits kept of all vectors must find what comparing all documents finds, but for one in a hundred: for each kind of
 similarity, after changes, deletions and growth, in snapshots and transactions, with several vectors in a document, with others that are
-no vectors, beside writers, and after a restart and a kill. And with exact: true, or a filter, just what this program finds itself.
+no vectors, beside writers, and after a restart and a kill. The same with filters, of which only what passes may come. And with exact: true just what this program
+finds itself.
 usage: vectors.py <server binary, built with --features tiny-segments> <free port> [seconds] [seed]"""
 import math, os, random, struct, sys, threading, time
 from bson.binary import Binary
@@ -29,6 +30,7 @@ def stored(r, v):
 
 def doc(r, i):
     d = {"_id": i, "g": r.randrange(5), "e": stored(r, vector(r))}
+    if r.random() < .8: d["n"] = r.random()
     k = r.random()
     if k < .02: d["e"] = r.choice([None, "x", [1.0] * (DIMS - 1), [0.0] * DIMS, [math.nan] * DIMS, []])
     elif k < .03: del d["e"]
@@ -50,10 +52,17 @@ def score(kind, a, b):
     return (1 + dot / n) / 2 if n else None
 
 
-def model(docs, path, kind, q, k, g=None):
+# filters, and what they mean here. Some documents have no "n"
+FILTERS = [lambda r, g: ({"g": g}, lambda d: d["g"] == g), lambda r, g: ({"g": {"$ne": g}}, lambda d: d["g"] != g), lambda r, g: ({"g": {"$in": [g, 0]}}, lambda d: d["g"] in (g, 0)),
+           lambda r, g: ({"n": {"$lt": g / 10}}, lambda d: "n" in d and d["n"] < g / 10), lambda r, g: ({"n": {"$exists": False}, "g": {"$lte": g}}, lambda d: "n" not in d and d["g"] <= g),
+           lambda r, g: ({"$or": [{"g": g}, {"n": {"$gte": .9}}]}, lambda d: d["g"] == g or d.get("n", 0) >= .9), lambda r, g: ({"n": {"$gt": .5, "$lt": .52}}, lambda d: .5 < d.get("n", 0) < .52),
+           lambda r, g: ({"g": 77}, lambda d: False)]
+
+
+def model(docs, path, kind, q, k, passes=lambda d: True):
     all = []
     for d in docs:
-        if g is not None and d["g"] != g: continue
+        if not passes(d): continue
         for x in ([d.get("e")] if path == "e" else [x["v"] for x in d["l"]]):
             v = numbers(x)
             s = score(kind, q, v) if v else None
@@ -75,17 +84,20 @@ def check(what, c, s=None, rounds=4):
     """All ways to ask, against what the documents say."""
     docs = list(c.find(session=s))
     for _ in range(rounds):
-        path, kind, q, k, g = R.choice("eel"), R.choice(KINDS), vector(R), R.choice([1, 5, 10, 50]), R.randrange(5)
+        path, kind, q, k, (f, passes) = R.choice("eel"), R.choice(KINDS), vector(R), R.choice([1, 5, 10, 50]), R.choice(FILTERS)(R, R.randrange(5))
         want = model(docs, path, kind, q, k)
         if not same(ask(c, path, kind, q, k, s, exact=True), want): bad.append(f"{what}: exact {path} {kind} {k}")
-        if not same(ask(c, path, kind, q, k, s, filter={"g": g}), model(docs, path, kind, q, k, g)): bad.append(f"{what}: filter {path} {kind} {k}")
-        got = ask(c, path, kind, q, k, s)
-        if len(got) != len(want) or any(x[0] < y[0] for x, y in zip(got, got[1:])): bad.append(f"{what}: {len(got)} of {len(want)}, or not in order")
-        true = dict((i, 0) for _, i in want)
-        if any(abs(score(kind, q, v) - x[0]) > 1e-9 for x in got for d in docs if d["_id"] == x[1] and path == "e" for v in [numbers(d["e"])]): bad.append(f"{what}: wrong scores")
-        # equals may come in any order, so the scores decide
-        least = want[-1][0] if want else 0
-        found[0] += sum(x[0] >= least - 1e-9 for x in got); wanted[0] += len(want)
+        some = model(docs, path, kind, q, k, passes)
+        if not same(ask(c, path, kind, q, k, s, filter=f, exact=True), some): bad.append(f"{what}: exact {f} {path} {kind} {k}")
+        fit = {d["_id"]: d for d in docs if passes(d)}
+        for want, more in ((want, {}), (some, {"filter": f})):
+            got = ask(c, path, kind, q, k, s, **more)
+            if len(got) != len(want) or any(x[0] < y[0] for x, y in zip(got, got[1:])): bad.append(f"{what}: {more}: {len(got)} of {len(want)}, or not in order")
+            if more and any(i not in fit for _, i in got): bad.append(f"{what}: {f} doesn't let this pass")
+            if any(abs(score(kind, q, numbers(fit[i]["e"])) - x) > 1e-9 for x, i in got if i in fit and path == "e"): bad.append(f"{what}: wrong scores")
+            # equals may come in any order, so the scores decide
+            least = want[-1][0] if want else 0
+            found[0] += sum(x[0] >= least - 1e-9 for x in got); wanted[0] += len(want)
 
 
 def reads(a):
@@ -112,13 +124,15 @@ def client():
 
 def index(c):
     for kind in KINDS:
-        c.create_search_index(SearchIndexModel(name=kind, type="vectorSearch", definition={"fields": [{"type": "vector", "path": p, "numDimensions": DIMS, "similarity": kind} for p in ("e", "l.v")] + [{"type": "filter", "path": "g"}]}))
+        c.create_search_index(SearchIndexModel(name=kind, type="vectorSearch", definition={"fields": [{"type": "vector", "path": p, "numDimensions": DIMS, "similarity": kind} for p in ("e", "l.v")] + [{"type": "filter", "path": p} for p in "gn"]}))
 
 
 try:
     server.initiate(); a = server.client(socketTimeoutMS=60000); c = a.t.c
     c.insert_many([doc(R, i) for i in range(300)]); index(c); ready(a, c); check("new", c)
     c.insert_many([doc(R, i) for i in range(300, 2500)]); check("grown", c); ready(a, c); check("grown", c, rounds=10)
+    time.sleep(1); check("in groups", c, rounds=10); parts = a.admin.command("serverStatus")["kalkidb"]["vectorReadsInPart"]
+    if not parts: bad.append("no search was spared a part of the groups")
     for i in R.sample(range(2500), 200): c.replace_one({"_id": i}, doc(R, i))
     check("replaced", c)
     c.update_many({"g": 1}, {"$set": {"e": stored(R, vector(R))}}); c.delete_many({"g": 2}); check("changed and deleted", c)
@@ -166,7 +180,7 @@ try:
         if g[0] != (1.0, -1) or len(g) != k or p == "e" and len({i for _, i in g}) != k: bad.append(f"beside writers: {g}")
     def remake(x, r):
         x.drop_search_index("dotProduct"); time.sleep(r.random() * .3)
-        x.create_search_index(SearchIndexModel(name="dotProduct", type="vectorSearch", definition={"fields": [{"type": "vector", "path": p, "numDimensions": DIMS, "similarity": "dotProduct"} for p in ("e", "l.v")] + [{"type": "filter", "path": "g"}]})); time.sleep(r.random() * .3)
+        x.create_search_index(SearchIndexModel(name="dotProduct", type="vectorSearch", definition={"fields": [{"type": "vector", "path": p, "numDimensions": DIMS, "similarity": "dotProduct"} for p in ("e", "l.v")] + [{"type": "filter", "path": p} for p in "gn"]})); time.sleep(r.random() * .3)
     ts = [threading.Thread(target=go, args=(n, f, k)) for k, (n, f) in enumerate([("write", write)] * 3 + [("search", search)] * 3 + [("remake", remake)])]
     [t.start() for t in ts]; [t.join() for t in ts]
     if min(done.values(), default=0) == 0 or len(done) != 3: bad.append(f"someone stopped: {done}")
@@ -178,7 +192,7 @@ try:
     if used: bad.append(f"{used} bytes are left without an index")
     share = found[0] / wanted[0]
     if share < .99: bad.append(f"found only {share:.4f}")
-    print("seed", seed, f"found {share:.4f} of {wanted[0]}", "slowest", {k: round(x, 2) for k, x in slow.items()}, "done", done)
+    print("seed", seed, f"found {share:.4f} of {wanted[0]}", "in part", parts, "slowest", {k: round(x, 2) for k, x in slow.items()}, "done", done)
     print("FAILED" if bad else "fine", len(bad), bad[:6])
 except BaseException: print(server.log()[-1500:]); raise
 finally: server.kill()

@@ -1,12 +1,18 @@
 //! `$vectorSearch`. The bits kept of all vectors tell which documents may be among the nearest, and only these are compared. Without
-//! them, for `exact`, and with a filter, all documents are.
+//! them, and for `exact`, all documents are. With a filter, columns tell which documents pass it, and if they can't, a plan finds these.
 use super::{Best, Hit, scan};
 use crate::base::crew::{self, Crew, Slice};
 use crate::base::err::*;
 use crate::base::work::{self, Mem};
 use crate::engine::exec::{Cursor, Limits, Run};
-use crate::pipeline::{env::Env, shared::{SHARED, SLICE}, stage::Sink};
+use crate::language::query::{self, M};
+use crate::pipeline::{
+    env::Env,
+    shared::{SHARED, SLICE},
+    stage::Sink,
+};
 use crate::search::{def::VectorDef, text, vector};
+use crate::storage::cols::{self, Reads};
 use crate::storage::search_defs::Info;
 use crate::storage::store::{Coll, Data};
 use crate::storage::vectors::{self, Lowest, Ready, Spec};
@@ -22,6 +28,7 @@ pub(super) struct Nearest {
     path: String,
     query: Vec<u8>,
     limit: usize,
+    candidates: usize,
     /// Are the nearest wanted for sure? Otherwise one may be passed over now and then.
     exact: bool,
     filter: Option<Vec<u8>>,
@@ -37,7 +44,8 @@ impl Nearest {
         if !(1..=MOST_CANDIDATES).contains(&limit) {
             return bad(format!("$vectorSearch: 'limit' must be from 1 to {MOST_CANDIDATES}"));
         }
-        // how many have to be compared shows on the way, so this only has to make sense
+        // How many have to be compared shows on the way. But with more, a search of a large collection takes more care.
+        let candidates = opt_int(a, "numCandidates", 0).max(0) as usize;
         match get(a, b"numCandidates") {
             Some(n) if !exact && (!n.is_num() || !(limit..=MOST_CANDIDATES).contains(&n.whole())) => return bad(format!("$vectorSearch: 'numCandidates' must be from 'limit' to {MOST_CANDIDATES}")),
             None if !exact => return bad("$vectorSearch needs 'numCandidates', or exact: true"),
@@ -50,7 +58,11 @@ impl Nearest {
             Some(f) if f.t == DOC => Some(f.v.to_vec()),
             Some(_) => return bad("$vectorSearch: 'filter' must be a document"),
         };
-        Ok(Nearest { index: text("index")?, path: text("path")?, query, limit: limit as usize, exact, filter })
+        Ok(Nearest { index: text("index")?, path: text("path")?, query, limit: limit as usize, candidates, exact, filter })
+    }
+    /// The more are wanted, the more groups they are spread over.
+    fn care(&self) -> f64 {
+        (self.candidates as f64 / (20 * self.limit) as f64).sqrt().max(1.0) * (self.limit as f64 / 10.0).powf(0.25).max(1.0)
     }
     pub(super) fn run(&self, env: &mut Env, c: &Arc<Coll>, coll: &str, index: &Info, mem: &mut Mem, sink: &mut Sink) -> Res<()> {
         let def = VectorDef::parse(&index.definition)?;
@@ -62,13 +74,13 @@ impl Nearest {
         if let Some(f) = filter {
             allowed(f, &def.filters)?;
         }
-        let near = Near { asked: vector::Asked::new(q, similarity), path: &self.path, dims };
+        let near = Near { asked: vector::Asked::new(q, similarity), path: &self.path, dims, care: self.care() };
         let mut best = Best::new(self.limit, vec![]);
         let whole = filter.is_none();
-        if !(whole && !self.exact && near.by_bits(env, c, &mut best, mem)? || whole && near.shared(env, c, &mut best, mem)?) {
+        if !(!self.exact && near.by_bits(env, c, filter, &mut best, mem)? || whole && near.shared(env, c, &mut best, mem)?) {
             let (mut at, mut v) = (0, vec![]);
             scan(env, coll, filter, &mut |d| {
-                near.each(d, &mut v, &mut |score| {
+                near.each(d, &mut v, best.floor, &mut |score| {
                     // only what may still be among the best is worth a copy
                     if score > best.floor {
                         best.add(score, at, d, None, mem)?;
@@ -76,6 +88,7 @@ impl Nearest {
                     }
                     Ok(())
                 })
+                .map(drop)
             })?;
         }
         best.give("vectorSearchScore", env, mem, sink)
@@ -86,19 +99,25 @@ struct Near<'a> {
     asked: vector::Asked,
     path: &'a str,
     dims: usize,
+    /// See vectors::Search::of().
+    care: f64,
 }
 impl Near<'_> {
-    /// Gives the score of each vector in a document.
-    fn each(&self, d: &[u8], v: &mut Vec<f64>, f: &mut dyn FnMut(f64) -> Res<()>) -> Res<()> {
+    /// Gives the score of each vector in a document, but for those that are surely below `floor`. Gives whether there are any vectors.
+    fn each(&self, d: &[u8], v: &mut Vec<f64>, floor: f64, f: &mut dyn FnMut(f64) -> Res<()>) -> Res<bool> {
         work::spend(1 + self.dims / 64)?;
+        let mut any = false;
         for x in text::values_of(d, self.path) {
-            if vector::read(&x, self.dims, v)
+            if self.asked.below(&x, floor) {
+                any = true;
+            } else if vector::read(&x, self.dims, v)
                 && let Some(score) = self.asked.score(v)
             {
+                any = true;
                 f(score)?;
             }
         }
-        Ok(())
+        Ok(any)
     }
     /// Compares all documents of a large collection, with several threads. False: that is for one to do, and nothing has been read.
     fn shared(&self, env: &mut Env, c: &Arc<Coll>, best: &mut Best, mem: &mut Mem) -> Res<bool> {
@@ -128,7 +147,7 @@ impl Near<'_> {
                 let least = f64::from_bits(floor.load(Relaxed));
                 let r = cu.each(db, &mut run, &mut |rid, d| {
                     let mut i = (rid as u64) << 16;
-                    self.each(d, &mut v, &mut |score| {
+                    self.each(d, &mut v, some.floor.max(least), &mut |score| {
                         if score > some.floor && score >= least {
                             some.add(score, i, d, None, &mut mem)?;
                         }
@@ -160,7 +179,7 @@ impl Near<'_> {
                 // what went wrong there does so here, or not
                 None if cu.only(n * SLICE, (n + 1) * SLICE)? => cu.each(db, env.run, &mut |rid, d| {
                     let mut i = (rid as u64) << 16;
-                    self.each(d, &mut v, &mut |score| {
+                    self.each(d, &mut v, all.floor, &mut |score| {
                         if score > all.floor {
                             all.add(score, i, d, None, mem)?;
                         }
@@ -174,18 +193,18 @@ impl Near<'_> {
             floor.store(all.floor.to_bits(), Relaxed);
             Ok(true)
         };
-        crew::run(&mut Crew::new(places / SLICE - 1), &stop, &helper, &mut mine, &mut take)?;
+        crew::run(&mut Crew::brief(places / SLICE - 1), &stop, &helper, &mut mine, &mut take)?;
         drop((take, mine));
         *best = all;
         Ok(true)
     }
     /// Has the bits kept of all vectors (storage/vectors.rs) tell which documents may be the ones, and compares only these. False: there
     /// are none that would do, and all documents have to be compared.
-    fn by_bits(&self, env: &mut Env, c: &Arc<Coll>, best: &mut Best, mem: &mut Mem) -> Res<bool> {
+    fn by_bits(&self, env: &mut Env, c: &Arc<Coll>, filter: Option<&[u8]>, best: &mut Best, mem: &mut Mem) -> Res<bool> {
         let spec = Spec { path: self.path.into(), dims: self.dims, similarity: self.asked.similarity };
         let now = |run: &Run, d: &Data| run.view.as_ref().is_none_or(|v| v.is_now(c, d));
         let mut tries = 0;
-        let search = loop {
+        let mut search = loop {
             let d = c.look()?;
             if !now(env.run, &d) || tries > 64 {
                 return Ok(false);
@@ -213,13 +232,34 @@ impl Near<'_> {
             tries += 1;
             env.run.tick(vectors::STEP as i64)?;
         };
-        let Some(list) = candidates(env.run, c, &search, best.most, &now)? else { return Ok(false) };
+        let m = filter.map(query::parse_match).transpose()?;
+        let only = match &m {
+            Some(m) => match wanted(env, c, m)? {
+                Some(w) => Some(w),
+                None => return Ok(false),
+            },
+            None => None,
+        };
+        let many = only.as_ref().map_or(search.rows, |o| o.iter().map(|w| w.count_ones() as usize).sum());
+        match &only {
+            Some(o) if many > FEW => c.look()?.vectors.only(&mut search, o, many, self.care),
+            _ => search.of(many, self.care),
+        }
+        let list = match &only {
+            // these few are compared as fast
+            Some(o) if many <= FEW => bits(o).map(|r| (f32::NEG_INFINITY, r)).collect(),
+            _ => match candidates(env.run, c, &search, only.as_deref(), best.most, &now)? {
+                Some(l) => l,
+                None => return Ok(false),
+            },
+        };
         note(env, "VECTOR_SEARCH");
-        self.compare(env, c, &list, best, mem, &now)
+        self.compare(env, c, &list, m.as_ref(), best, mem, &now)
     }
     /// Compares the documents that may be among the nearest, the most promising first, until no other can be. False: too many have
     /// changed meanwhile.
-    fn compare(&self, env: &mut Env, c: &Coll, list: &[(f32, u32)], best: &mut Best, mem: &mut Mem, now: &dyn Fn(&Run, &Data) -> bool) -> Res<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn compare(&self, env: &mut Env, c: &Coll, list: &[(f32, u32)], m: Option<&M>, best: &mut Best, mem: &mut Mem, now: &dyn Fn(&Run, &Data) -> bool) -> Res<bool> {
         const SOME: usize = 64;
         let (mut lowest, mut limit, mut v, mut gone) = (Lowest::new(best.most), f32::INFINITY, vec![], false);
         let (mut at, mut tries, similarity) = (0, 0, self.asked.similarity);
@@ -242,17 +282,18 @@ impl Near<'_> {
                     break;
                 }
                 let mut i = (*rid as u64) << 16;
-                let first = i;
-                if let Some(doc) = d.doc(&env.db.log, *rid) {
+                let mut any = false;
+                // (it may have changed since the filter was asked)
+                if let Some(doc) = d.doc(&env.db.log, *rid).filter(|doc| m.is_none_or(|m| m.matches(doc))) {
                     env.run.count.docs += 1;
-                    self.each(doc, &mut v, &mut |score| {
+                    any = self.each(doc, &mut v, best.floor, &mut |score| {
                         i += 1;
                         limit = lowest.add(vectors::cost(score, similarity));
                         // (they don't come in the order of the records, which decides between equals)
                         if score >= best.floor { best.add(score, i, doc, None, mem) } else { Ok(()) }
                     })?;
                 }
-                gone |= i == first;
+                gone |= !any;
             }
             drop(d);
             (at, tries) = (at + some.len(), 0);
@@ -268,26 +309,46 @@ impl Near<'_> {
         Ok(true)
     }
 }
+/// With fewer documents that pass a filter, all of them are compared.
+const FEW: usize = if cfg!(feature = "tiny-segments") { 8 } else { 512 };
+/// The places of the bits that are set.
+fn bits(all: &[u64]) -> impl Iterator<Item = u32> {
+    all.iter().enumerate().flat_map(|(i, w)| (0..64).filter(move |b| w >> b & 1 != 0).map(move |b| i as u32 * 64 + b))
+}
 /// What the profiler shows as the plan.
 fn note(env: &mut Env, plan: &str) {
     if env.run.planned.summary.is_empty() {
         env.run.planned.summary = plan.into();
     }
 }
+/// A bit for each record that a filter finds, as far as columns can tell, which the thread that makes the bits keeps for the fields of a
+/// definition. None: they can't, and it is for a plan to find them.
+fn wanted(env: &mut Env, c: &Arc<Coll>, m: &M) -> Res<Option<Vec<u64>>> {
+    let mut names = vec![];
+    cols::fields(m, &mut names);
+    let mut cu = Cursor::over_all(c.clone());
+    cu.q.filter = m.clone();
+    if cols::blind(m) || cu.places(env.run)?.is_none() || !cols::prepare(c, env.db, &names, 0, Reads::All, env.run)? {
+        return Ok(None);
+    }
+    let mut all = vec![];
+    let done = cu.over_columns(env.db, env.run, &names, &mut |p, part, _| p.bits(part.start, part.end, &mut all).map(|_| true))?;
+    Ok(done.then_some(all))
+}
 /// The records that may be among the nearest, the most promising first. None: the bits are not there any more.
-fn candidates(run: &mut Run, c: &Coll, s: &vectors::Search, most: usize, now: &(dyn Fn(&Run, &Data) -> bool + Sync)) -> Res<Option<Vec<(f32, u32)>>> {
+fn candidates(run: &mut Run, c: &Coll, s: &vectors::Search, only: Option<&[u64]>, most: usize, now: &(dyn Fn(&Run, &Data) -> bool + Sync)) -> Res<Option<Vec<(f32, u32)>>> {
     let (next, stop, limit) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicU32::new(f32::INFINITY.to_bits()));
-    let pieces = s.rows.div_ceil(vectors::REGION);
+    let (pieces, seen) = (s.pieces(), AtomicUsize::new(0));
     // Looks at one piece after the other. `go` is asked under each lock whether they still hold.
     let work = |go: &mut dyn FnMut(Option<&Data>) -> Res<bool>| -> Res<Option<Near>> {
         let mut near = Near::new(most);
         while !stop.load(Relaxed) && go(None)? {
             let n = next.fetch_add(1, Relaxed);
-            if n >= pieces {
+            if n >= pieces || seen.load(Relaxed) >= s.enough {
                 return Ok(Some(near));
             }
             let d = c.look()?;
-            if !go(Some(&d))? || !d.vectors.look(s, n * vectors::REGION..s.rows.min((n + 1) * vectors::REGION), &mut near, &limit) {
+            if !go(Some(&d))? || !d.vectors.look(s, n, only, &mut near, &limit, &seen) {
                 stop.store(true, Relaxed);
             }
         }
@@ -306,9 +367,27 @@ fn candidates(run: &mut Run, c: &Coll, s: &vectors::Search, most: usize, now: &(
         r
     };
     // fewer are done before others would have begun
-    let crew = Crew::new(if pieces < 4 { 0 } else { pieces - 1 });
-    let all = if crew.helpers() == 0 { vec![own()] } else { crew::beside(crew.helpers(), &|_| work(&mut |_| Ok(true)), own) };
+    let crew = Crew::brief(if s.rows.min(s.enough) < 4 * vectors::REGION { 0 } else { pieces - 1 });
+    let all = if crew.helpers() == 0 {
+        vec![own()]
+    } else {
+        crew::beside(
+            crew.helpers(),
+            &|pace| {
+                work(&mut |d| {
+                    if d.is_none() {
+                        pace.keep();
+                    }
+                    Ok(true)
+                })
+            },
+            own,
+        )
+    };
     drop(crew);
+    if next.load(Relaxed) < pieces {
+        vectors::PARTS.fetch_add(1, Relaxed);
+    }
     Ok(all.into_iter().collect::<Res<Option<Vec<Near>>>>()?.map(Near::merge))
 }
 /// A filter of a `$vectorSearch` may only look at the fields its index has for that, in a few ways.

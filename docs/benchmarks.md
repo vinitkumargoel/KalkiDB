@@ -220,6 +220,52 @@ Mongoose does more than the other two: it checks documents against a schema, con
 
 `tests/bench/mongoose.js` and `tests/bench/node.js` measure all this.
 
+## Vector search
+
+Searches for the nearest of 100,000 and of 1,000,000 documents, with vectors of 768 dimensions (texts from Wikipedia, `float32`, cosine), on 1 January 2027. The server had 2 cores of a Xeon at 2.1 GHz, and
+the clients the other 2. MongoDB is 9.0.9 with its own search server, `mongot` 1.80.0, in the official Docker images. Each answer was compared with the true nearest documents, and the percentage is how
+many of these it found, as a fast wrong answer is worth nothing.
+
+| ms for a search (found) | MongoDB, 100,000 | KalkiDB, 100,000 | | MongoDB, 1M | KalkiDB, 1M | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Top 10 | 14.0 (99.2%) | 1.6 (99.6%) | 8.9x | 63 (98.6%) | 2.3 (99.1%) | 27.0x |
+| Top 100 | 14.8 (99.4%) | 2.1 (99.6%) | 7.1x | 54 (98.9%) | 3.7 (99.0%) | 14.4x |
+| Top 10, whole documents | 12.9 (99.2%) | 1.7 (99.6%) | 7.6x | 50 (98.6%) | 2.2 (99.1%) | 22.5x |
+| Filter that keeps half | 11.5 (99.3%) | 1.9 (99.9%) | 6.2x | 105 (99.5%) | 4.6 (98.8%) | 22.7x |
+| Filter that keeps 10% | 11.4 (99.8%) | 1.8 (99.4%) | 6.4x | 43 (99.6%) | 7.7 (99.2%) | 5.5x |
+| Filter that keeps 1% | 5.6 (100.0%) | 1.3 (99.7%) | 4.5x | 13.8 (100.0%) | 5.4 (99.7%) | 2.6x |
+| Filter that keeps 0.1% | 5.1 (100.0%) | 0.9 (100.0%) | 5.4x | 5.9 (100.0%) | 2.4 (99.7%) | 2.5x |
+| Within the category that the query is about | 8.2 (99.1%) | 1.6 (99.9%) | 5.1x | 22 (99.8%) | 4.3 (99.6%) | 5.2x |
+| Within one that is about something else | 5.5 (100.0%) | 1.4 (99.6%) | 4.0x | 11.1 (100.0%) | 2.8 (99.3%) | 3.9x |
+| Two filters | 11.5 (99.3%) | 2.0 (99.6%) | 5.7x | 64 (99.6%) | 6.0 (99.2%) | 10.8x |
+| `exact: true` | 33 (100.0%) | 28 (100.0%) | 1.2x | 345 (100.0%) | 272 (100.0%) | 1.3x |
+
+| searches/s | MongoDB, 100,000 | KalkiDB, 100,000 | | MongoDB, 1M | KalkiDB, 1M | |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Top 10, 1 client | 81 | 616 | 8x | 18 | 458 | 26x |
+| Top 10, 8 clients | 130 | 1,915 | 15x | 21 | 1,159 | 55x |
+| Top 10, 32 clients | 142 | 2,070 | 15x | 28 | 1,204 | 43x |
+| Filter that keeps 10%, 1 client | 100 | 563 | 6x | 22 | 128 | 6x |
+| Filter that keeps 10%, 8 clients | 210 | 1,702 | 8x | 30 | 350 | 12x |
+| Filter that keeps 10%, 32 clients | 213 | 1,862 | 9x | 38 | 362 | 9x |
+
+| With 100,000 vectors | MongoDB | KalkiDB |
+| --- | ---: | ---: |
+| Top 10 while another client writes as fast as 2,000 times a second | 18.8 ms | 1.7 ms |
+| Until an inserted document is found | 1,019 ms | 1.7 ms |
+| Top 10 after a third of all vectors were replaced | 30 ms | 1.7 ms |
+| The index is ready after | 58 s (1M: 597 s) | 1 s (1M: 9 s, with groups 75 s) |
+| Own memory (with a million) | 868 MB (492 MB) | 26 MB (172 MB) |
+
+- **MongoDB ran without quantization,** its default, which was its best here. In each situation it got the smallest `numCandidates` with which it found 99%, up to 10,000; with a
+  million vectors it stayed at 98.7% in the first row even so. With fewer candidates it is faster and misses more: 13 ms and 91% with 100 candidates and a million vectors.
+- **Its other settings with 100,000 vectors:** `scalar` never found more than 94% of the top 10, and took 13.7 ms for that. `binary` needed 6,400 candidates and 49 ms for 99%. They were not tried with a million.
+- **A million vectors** took more memory than the machine had while other programs ran, so MongoDB's cache was set to 4 GB for these.
+- **KalkiDB** was a plain build (`--profile quick`) with default settings. `exact: true` is the only row where both do the same work, which is to read all vectors.
+- This is one set of vectors on one machine, each measured once. Differences of a tenth mean nothing.
+
+`tests/bench/vectors.py` measures all this, for either server.
+
 ## Run it yourself
 
 `tests/bench/run.py` runs one round of one server; its first lines say how. `tests/bench/whole.py` does the same for the queries about a whole collection. [`benchmarks.json`](benchmarks.json) has all

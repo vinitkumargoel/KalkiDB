@@ -114,6 +114,14 @@ impl<'a> Pick<'a> {
         })?;
         Ok((n, docs))
     }
+    /// A bit for each record from `from` up to `to` that matches, in `out`, where the bit of record 0 is the first of all.
+    pub fn bits(&self, from: usize, to: usize, out: &mut Vec<u64>) -> Res<u64> {
+        out.resize(out.len().max(to.div_ceil(WORD)), 0);
+        self.matches(from, to, &mut |w, bits| {
+            out[w] |= bits;
+            Ok(())
+        })
+    }
     /// The records that match.
     pub fn list(&self, from: usize, to: usize, out: &mut Vec<u32>) -> Res<u64> {
         self.matches(from, to, &mut |w, bits| {

@@ -8,7 +8,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::time::{Duration, Instant};
-use super::{IDLE, KNOWN, News, STEP};
+use super::{IDLE, KNOWN, LEAST, News, STEP};
+use super::prepare::plain;
 use super::caller::{Alone, Asking, Caller};
 use super::column::Body;
 use super::memory::{FULL, held, seconds};
@@ -192,6 +193,36 @@ impl Maker {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner()).over = true;
         self.bell.notify_all();
     }
+}
+/// Sees to it that there are columns for these fields, for whoever knows that queries will ask for them, and that they don't go for want
+/// of use. In the thread that calls this, which nobody waits for.
+pub fn keep(c: &Coll, log: &Log, names: &[&str], over: &AtomicBool) -> Res<()> {
+    let names: Vec<&str> = names.iter().copied().filter(|p| plain(p)).collect();
+    if names.is_empty() || held().1 == 0 {
+        return Ok(());
+    }
+    {
+        let d = c.look()?;
+        if d.ids.count < LEAST || d.ids.up || !d.ids.plain() || d.ids.count < d.ids.len() / 8 {
+            return Ok(());
+        }
+        let Some(s) = d.cols.read() else { return Ok(()) };
+        s.cols.iter().filter(|c| names.contains(&&*c.path.s)).for_each(|c| c.used.store(seconds(), Relaxed));
+        // others are at it, or a query may do what is left
+        if !s.lost(&d) && (s.cols.iter().any(|c| c.wished) || names.iter().all(|p| s.col(p).is_some()) && s.behind(&d, &names) <= STEP) {
+            return Ok(());
+        }
+        drop(s);
+        let Some(mut s) = d.cols.write() else { return Ok(()) };
+        if s.lost(&d) {
+            s.clear();
+        }
+        let need = d.ids.len() * 3 * names.iter().filter(|p| s.col(p).is_none()).count();
+        if s.resting(&names) || !s.begin(&names, need) {
+            return Ok(());
+        }
+    }
+    make(c, log, &names, 0, true, &mut Alone { over, cold: vec![], asking: Asking::default() }).map(drop)
 }
 /// Has the columns for these fields look at all documents that are new to them. False: they are of no use, or others are at it.
 pub(super) fn make(c: &Coll, log: &Log, names: &[&str], values: usize, waits_its_turn: bool, by: &mut impl Caller) -> Res<bool> {

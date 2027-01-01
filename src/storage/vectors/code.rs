@@ -4,6 +4,7 @@
 //! What is kept of a vector is on which side of each of many planes it lies, seen from the middle of all vectors. The planes are turned
 //! at random, so that no direction is worse off than others. How well the bits stand for the vector is known when they are made, and the
 //! error of what they tell is spread like that of any sum of many chances: it goes down with the root of the number of bits.
+use crate::base::cache::prefetch;
 use crate::search::def::Similarity;
 use crate::search::vector::wide;
 
@@ -87,7 +88,6 @@ impl Turn {
 /// What is kept of a vector beside its bits. A cost, which is lower for what is nearer, is `base - slope * (what the bits tell)`, give or
 /// take `doubt` times the length of the query.
 #[derive(Clone, Copy, PartialEq, Debug)]
-#[repr(C)]
 pub struct Row {
     pub base: f32,
     pub slope: f32,
@@ -98,6 +98,68 @@ impl Row {
     pub const NONE: Row = Row { base: f32::NAN, slope: 0.0, doubt: 0.0 };
     /// The bits don't do for this document, so it always has to be looked at.
     pub const ODD: Row = Row { base: f32::NEG_INFINITY, slope: 0.0, doubt: 0.0 };
+}
+/// Rows that are looked at together. What is kept of them lies in turns: the first byte of each, then the second of each, and so on.
+pub const SIDE: usize = 32;
+/// The rows beside the bits, for as many.
+#[derive(Clone)]
+pub struct Heads {
+    base: [f32; SIDE],
+    slope: [f32; SIDE],
+    doubt: [f32; SIDE],
+}
+impl Heads {
+    /// Bytes on disk.
+    pub const SIZE: usize = 3 * 4 * SIDE;
+    pub const NONE: Heads = Heads { base: [f32::NAN; SIDE], slope: [0.0; SIDE], doubt: [0.0; SIDE] };
+    pub fn is_odd(&self, lane: usize) -> bool {
+        self.base[lane] == f32::NEG_INFINITY
+    }
+    pub fn set(&mut self, lane: usize, r: Row) {
+        (self.base[lane], self.slope[lane], self.doubt[lane]) = (r.base, r.slope, r.doubt);
+    }
+    pub fn at(&self, lane: usize) -> Row {
+        Row { base: self.base[lane], slope: self.slope[lane], doubt: self.doubt[lane] }
+    }
+    pub fn put(&self, o: &mut Vec<u8>) {
+        [&self.base, &self.slope, &self.doubt].into_iter().flatten().for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+    }
+    pub fn get(b: &[u8]) -> Heads {
+        let part = |n: usize| std::array::from_fn(|i| f32::from_le_bytes(b.as_chunks().0[n * SIDE + i]));
+        Heads { base: part(0), slope: part(1), doubt: part(2) }
+    }
+}
+/// Puts the bits of one row where they belong among those of the others.
+pub fn lay(bits: &[u64], lane: usize, block: &mut [u8]) {
+    let bytes = bits.iter().flat_map(|w| w.to_le_bytes());
+    block.as_chunks_mut::<SIDE>().0.iter_mut().zip(bytes).for_each(|(all, b)| all[lane] = b);
+}
+/// Takes them out of there again.
+pub fn pick(block: &[u8], lane: usize, bits: &mut [u64]) {
+    for (w, some) in bits.iter_mut().zip(block.as_chunks::<{ 8 * SIDE }>().0) {
+        *w = u64::from_le_bytes(std::array::from_fn(|i| some[i * SIDE + lane]));
+    }
+}
+/// Sums that a loop has side by side.
+const LANES: usize = 32;
+#[inline(always)]
+fn sum(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32) -> f32 {
+    let mut s = [0.0; LANES];
+    for (a, b) in a.as_chunks::<LANES>().0.iter().zip(b.as_chunks::<LANES>().0) {
+        for i in 0..LANES {
+            s[i] += f(a[i], b[i]);
+        }
+    }
+    s.iter().sum()
+}
+wide! {
+    /// The square of how far two turned vectors are apart.
+    apart(a: &[f32], b: &[f32]) -> f32 {
+        sum(a, b, |a, b| (a - b) * (a - b))
+    }
+    product(a: &[f32], b: &[f32]) -> f32 {
+        sum(a, b, |a, b| a * b)
+    }
 }
 /// Makes the bits of a vector that has been turned, as has the middle. It is changed on the way.
 pub fn encode(v: &mut [f32], middle: &[f32], similarity: Similarity, bits: &mut [u64]) -> Row {
@@ -131,11 +193,10 @@ pub fn encode(v: &mut [f32], middle: &[f32], similarity: Similarity, bits: &mut 
 }
 /// A query, made ready to be compared with bits.
 pub struct Probe {
-    /// The numbers of the query in four bits, the lowest bits of all of them first.
-    planes: Vec<[u64; 4]>,
-    /// What the bits tell is `step * (sum of the numbers where a bit is set) + ones * (bits that are set) + rest`.
+    /// What each value of four bits in a row adds to what the bits tell: whole numbers from 0 to 127.
+    adds: Vec<[u8; 16]>,
+    /// What the bits tell is `step * (sum of these) + rest`.
     step: f32,
-    ones: f32,
     rest: f32,
     /// How long the query is, seen from the middle.
     size: f32,
@@ -148,47 +209,142 @@ impl Probe {
         let along: f32 = v.iter().zip(middle).map(|(x, m)| x * m).sum();
         v.iter_mut().zip(middle).for_each(|(x, m)| *x -= m);
         let square: f32 = v.iter().map(|x| x * x).sum();
-        let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
-        let step = ((hi - lo) / 15.0).max(f32::MIN_POSITIVE);
-        let mut sum = 0;
-        let planes = v
-            .chunks_exact(64)
-            .map(|v| {
-                let mut p = [0; 4];
-                for (i, x) in v.iter().enumerate() {
-                    let q = (((x - lo) / step + 0.5) as u64).min(15);
-                    sum += q;
-                    (0..4).for_each(|b| p[b] |= (q >> b & 1) << i);
-                }
-                p
+        let common = if similarity == Similarity::Dot { -along } else { square };
+        if !(square + common).is_finite() {
+            return None;
+        }
+        // a bit that is set counts as 1, and one that is not as -1
+        let by = 1.0 / (v.len() as f32).sqrt();
+        let fours = v.as_chunks::<4>().0;
+        let size = |x: &[f32; 4]| x.iter().map(|x| x.abs()).sum::<f32>() * by;
+        let step = (fours.iter().map(size).fold(0.0, f32::max) * 2.0 / 126.0).max(f32::MIN_POSITIVE);
+        let adds = fours
+            .iter()
+            .map(|x| {
+                let least = -size(x);
+                std::array::from_fn(|n| {
+                    let sum: f32 = (0..4).map(|i| if n >> i & 1 != 0 { x[i] } else { -x[i] }).sum();
+                    ((sum * by - least) / step + 0.5).clamp(0.0, 127.0) as u8
+                })
             })
             .collect();
-        let root = (v.len() as f32).sqrt();
-        let common = if similarity == Similarity::Dot { -along } else { square };
-        (square + common).is_finite().then(|| Probe { planes, step: 2.0 * step / root, ones: 2.0 * lo / root, rest: -(step * sum as f32 + lo * v.len() as f32) / root, size: square.sqrt(), common })
-    }
-    /// The least and the most that the cost of a row can be, as far as its bits tell.
-    #[inline(always)]
-    fn ends(&self, bits: &[u64], r: &Row) -> (f32, f32) {
-        let (mut sums, mut ones) = ([0u32; 4], 0);
-        for (b, p) in bits.iter().zip(&self.planes) {
-            ones += b.count_ones();
-            for i in 0..4 {
-                sums[i] += (b & p[i]).count_ones();
-            }
-        }
-        let sum = sums[0] + 2 * sums[1] + 4 * sums[2] + 8 * sums[3];
-        let told = self.step * sum as f32 + self.ones * ones as f32 + self.rest;
-        let (cost, off) = (self.common + r.base - r.slope * told, r.doubt * self.size);
-        (cost - off, cost + off)
+        Some(Probe { adds, step, rest: -fours.iter().map(size).sum::<f32>(), size: square.sqrt(), common })
     }
 }
 wide! {
-    /// Works out both ends for a few rows.
-    ends(q: &Probe, bits: &[u64], rows: &[Row], out: &mut [(f32, f32)]) {
-        let n = q.planes.len();
-        for ((b, r), o) in bits.chunks_exact(n).zip(rows).zip(out) {
-            *o = q.ends(b, r);
+    /// Works out the least and the most that the costs of these rows can be, as far as their bits tell.
+    both(q: &Probe, sums: &[u32; SIDE], h: &Heads, least: &mut [f32; SIDE], most: &mut [f32; SIDE]) {
+        for i in 0..SIDE {
+            let told = q.step * sums[i] as f32 + q.rest;
+            let (cost, off) = (q.common + h.base[i] - h.slope[i] * told, h.doubt[i] * q.size);
+            (least[i], most[i]) = (cost - off, cost + off);
+        }
+    }
+    /// A bit for each that is no more than this.
+    upto(all: &[f32; SIDE], most: f32) -> u32 {
+        let mut bits = 0;
+        for (i, x) in all.iter().enumerate() {
+            bits |= ((*x <= most) as u32) << i;
+        }
+        bits
+    }
+}
+/// The ends of the costs of a block of rows. `next`: the block that is asked for next, which the processor fetches meanwhile.
+#[inline]
+pub fn ends(q: &Probe, block: &[u8], h: &Heads, next: Option<(&[u8], &Heads)>, least: &mut [f32; SIDE], most: &mut [f32; SIDE]) {
+    let mut all = [0; SIDE];
+    if let Some((_, h)) = next {
+        (0..Heads::SIZE).step_by(64).for_each(|i| prefetch((h as *const Heads).cast::<u8>().wrapping_add(i)));
+    }
+    sums(&q.adds, block.as_chunks().0, next.map_or(block, |n| n.0), &mut all);
+    both(q, &all, h, least, most);
+}
+/// So many bytes of a row can be added up in 16 bits.
+const SAFE: usize = 256;
+/// Adds up for each row what its bits look up. Each byte of a row looks up two numbers.
+#[inline]
+fn sums(adds: &[[u8; 16]], block: &[[u8; SIDE]], next: &[u8], out: &mut [u32; SIDE]) {
+    debug_assert!(adds.len() == 2 * block.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has these instructions.
+        return unsafe { sums_avx2(adds, block, next, out) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    return sums_neon(adds, block, out);
+    #[allow(unreachable_code)]
+    let _ = next;
+    #[allow(unreachable_code)]
+    sums_plain(adds, block, out)
+}
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn sums_plain(adds: &[[u8; 16]], block: &[[u8; SIDE]], out: &mut [u32; SIDE]) {
+    for (two, bytes) in adds.as_chunks::<2>().0.iter().zip(block) {
+        for (o, b) in out.iter_mut().zip(bytes) {
+            *o += two[0][(b & 15) as usize] as u32 + two[1][(b >> 4) as usize] as u32;
+        }
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn sums_avx2(adds: &[[u8; 16]], block: &[[u8; SIDE]], next: &[u8], out: &mut [u32; SIDE]) {
+    use std::arch::x86_64::*;
+    let low = _mm256_set1_epi8(15);
+    // SAFETY: both arrays have 16 bytes, and none of these asks for a place that is a multiple of something.
+    let table = |t: &[u8; 16]| _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(t.as_ptr().cast()) });
+    for (n, (adds, block)) in adds.chunks(2 * SAFE).zip(block.chunks(SAFE)).enumerate() {
+        let next = next.as_ptr().wrapping_add(n * SAFE * SIDE);
+        // all of the 16 bits, where those of odd rows are in the way, and the odd rows alone
+        let (mut all, mut odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for (i, (two, bytes)) in adds.as_chunks::<2>().0.iter().zip(block).enumerate() {
+            if i % 2 == 0 {
+                prefetch(next.wrapping_add(i * SIDE));
+            }
+            // SAFETY: there are 32 bytes.
+            let b = unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) };
+            let x = _mm256_shuffle_epi8(table(&two[0]), _mm256_and_si256(b, low));
+            let y = _mm256_shuffle_epi8(table(&two[1]), _mm256_and_si256(_mm256_srli_epi16::<4>(b), low));
+            let sum = _mm256_add_epi8(x, y);
+            all = _mm256_add_epi16(all, sum);
+            odd = _mm256_add_epi16(odd, _mm256_srli_epi16::<8>(sum));
+        }
+        let even = _mm256_sub_epi16(all, _mm256_slli_epi16::<8>(odd));
+        let (mut e, mut o) = ([0u16; 16], [0u16; 16]);
+        // SAFETY: there are 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(e.as_mut_ptr().cast(), even);
+            _mm256_storeu_si256(o.as_mut_ptr().cast(), odd);
+        }
+        for (i, two) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            two[0] += e[i] as u32;
+            two[1] += o[i] as u32;
+        }
+    }
+}
+#[cfg(target_arch = "aarch64")]
+fn sums_neon(adds: &[[u8; 16]], block: &[[u8; SIDE]], out: &mut [u32; SIDE]) {
+    use std::arch::aarch64::*;
+    for half in 0..2 {
+        for (adds, block) in adds.chunks(2 * SAFE).zip(block.chunks(SAFE)) {
+            let (mut e, mut o) = ([0u16; 8], [0u16; 8]);
+            // SAFETY: each of these processors has the instructions, and all arrays have 16 bytes from where they are read.
+            unsafe {
+                let (mut even, mut odd, low) = (vdupq_n_u16(0), vdupq_n_u16(0), vdupq_n_u8(15));
+                for (two, bytes) in adds.as_chunks::<2>().0.iter().zip(block) {
+                    let b = vld1q_u8(bytes[16 * half..].as_ptr());
+                    let x = vqtbl1q_u8(vld1q_u8(two[0].as_ptr()), vandq_u8(b, low));
+                    let y = vqtbl1q_u8(vld1q_u8(two[1].as_ptr()), vshrq_n_u8::<4>(b));
+                    let sum = vreinterpretq_u16_u8(vaddq_u8(x, y));
+                    even = vaddq_u16(even, vandq_u16(sum, vdupq_n_u16(255)));
+                    odd = vsraq_n_u16::<8>(odd, sum);
+                }
+                vst1q_u16(e.as_mut_ptr(), even);
+                vst1q_u16(o.as_mut_ptr(), odd);
+            }
+            for i in 0..8 {
+                out[16 * half + 2 * i] += e[i] as u32;
+                out[16 * half + 2 * i + 1] += o[i] as u32;
+            }
         }
     }
 }
@@ -232,12 +388,29 @@ mod tests {
             assert!((want - got).abs() < 1e-3 * want.max(1.0), "{dims}: {want} {got}");
         }
     }
+    /// Wide registers add up the same as a plain loop, also where the sums get large.
+    #[test]
+    fn sums_are_the_same() {
+        let mut seed = 5u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as u8
+        };
+        for bytes in [8, 64, 96, 256, 264, 1024] {
+            let adds: Vec<[u8; 16]> = (0..2 * bytes).map(|i| std::array::from_fn(|_| if i % 3 == 0 { 127 } else { next() % 128 })).collect();
+            let block: Vec<[u8; SIDE]> = (0..bytes).map(|_| std::array::from_fn(|_| next())).collect();
+            let (mut a, mut b) = ([0; SIDE], [0; SIDE]);
+            sums(&adds, &block, &[], &mut a);
+            sums_plain(&adds, &block, &mut b);
+            assert_eq!(a, b, "{bytes}");
+        }
+    }
     /// Nearly all costs lie between the ends that the bits tell, whatever is compared.
     #[test]
     fn costs() {
         for similarity in [Similarity::Cosine, Similarity::Euclidean, Similarity::Dot] {
             for dims in [2, 100, 768] {
-                let (mut seed, turn, n) = (99, Turn::new(dims), 400);
+                let (mut seed, turn, n) = (99, Turn::new(dims), 400usize);
                 let by = |v: &[f64]| if similarity == Similarity::Cosine { 1.0 / vector::dot(v, v).sqrt() } else { 1.0 };
                 let all: Vec<Vec<f64>> = (0..n).map(|_| some(&mut seed, dims)).collect();
                 let mut middle = vec![0.0; bits(dims)];
@@ -246,19 +419,24 @@ mod tests {
                     turn.turn(v, by(v), &mut x);
                     middle.iter_mut().zip(&x).for_each(|(m, x)| *m += x / n as f32);
                 }
-                let words = bits(dims) / 64;
-                let (mut code, mut rows) = (vec![0; n * words], vec![]);
-                for (v, c) in all.iter().zip(code.chunks_exact_mut(words)) {
+                let size = bits(dims) / 8 * SIDE;
+                let (mut code, mut heads, mut one) = (vec![0; n.div_ceil(SIDE) * size], vec![Heads::NONE; n.div_ceil(SIDE)], vec![0; bits(dims) / 64]);
+                for (i, v) in all.iter().enumerate() {
                     turn.turn(v, by(v), &mut x);
-                    rows.push(encode(&mut x, &middle, similarity, c));
+                    heads[i / SIDE].set(i % SIDE, encode(&mut x, &middle, similarity, &mut one));
+                    lay(&one, i % SIDE, &mut code[i / SIDE * size..][..size]);
                 }
                 let mut wrong = 0;
                 for _ in 0..20 {
                     let q = some(&mut seed, dims);
                     turn.turn(&q, by(&q), &mut x);
                     let p = Probe::new(x.clone(), &middle, similarity).unwrap();
-                    let mut out = vec![(0.0, 0.0); n];
-                    ends(&p, &code, &rows, &mut out);
+                    let mut out = vec![];
+                    for (block, h) in code.chunks(size).zip(&heads) {
+                        let (mut least, mut most) = ([0.0; SIDE], [0.0; SIDE]);
+                        ends(&p, block, h, None, &mut least, &mut most);
+                        out.extend(least.into_iter().zip(most));
+                    }
                     for (v, (least, most)) in all.iter().zip(&out) {
                         let c = cost(vector::score(&q, v, similarity).unwrap(), similarity);
                         wrong += (*least > c + 1e-3 || *most < c - 1e-3) as usize;

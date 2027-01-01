@@ -21,24 +21,42 @@ pub fn forked() {
 fn most() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     // tests are to meet every order of events, on any machine
-    *N.get_or_init(|| if cfg!(any(test, feature = "tiny-segments")) { 4 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) / 2 })
+    *N.get_or_init(|| if cfg!(any(test, feature = "tiny-segments")) { 4 } else { cores() / 2 })
+}
+/// All that this process may use.
+fn cores() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| if cfg!(any(test, feature = "tiny-segments")) { 4 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) })
 }
 /// The command's own place among them, for as long as it lives, and how many helpers it may have. Those give up their places
 /// themselves.
-pub struct Crew(usize);
+pub struct Crew {
+    helpers: usize,
+    /// The helpers go when there are more at work than this.
+    most: usize,
+}
 impl Crew {
     pub fn new(want: usize) -> Crew {
         BUSY.fetch_add(1, SeqCst);
-        let helpers = (0..want).take_while(|_| BUSY.try_update(SeqCst, SeqCst, |n| (n < most()).then_some(n + 1)).is_ok()).count();
-        Crew(helpers)
+        Crew::of(want, most())
+    }
+    /// For work that is over soon, and does nothing but to go through memory: on all cores, if nobody else is at work here. As soon as
+    /// somebody is, all helpers go, and they step back for others, see Pace.
+    pub fn brief(want: usize) -> Crew {
+        let alone = BUSY.fetch_add(1, SeqCst) == 0;
+        Crew::of(want, if alone { cores() } else { most() })
+    }
+    fn of(want: usize, most: usize) -> Crew {
+        let helpers = (0..want).take_while(|_| BUSY.try_update(SeqCst, SeqCst, |n| (n < most).then_some(n + 1)).is_ok()).count();
+        Crew { helpers, most }
     }
     pub fn helpers(&self) -> usize {
-        self.0
+        self.helpers
     }
 }
 impl Drop for Crew {
     fn drop(&mut self) {
-        BUSY.fetch_sub(1 + self.0, SeqCst);
+        BUSY.fetch_sub(1 + self.helpers, SeqCst);
     }
 }
 /// Threads that make indexes, those of commands included.
@@ -50,8 +68,7 @@ pub struct Makers(usize);
 impl Makers {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Makers {
-        static CORES: OnceLock<usize> = OnceLock::new();
-        let cores = *CORES.get_or_init(|| if cfg!(any(test, feature = "tiny-segments")) { 4 } else { std::thread::available_parallelism().map_or(1, |n| n.get()) });
+        let cores = cores();
         let mut n = 0;
         MAKERS.update(SeqCst, SeqCst, |all| {
             n = cores.saturating_sub(all).max(1);
@@ -137,6 +154,8 @@ struct Shared<'a, P> {
     stop: &'a AtomicBool,
     /// Slices that may be under way or wait to be taken.
     ahead: usize,
+    /// See Crew.
+    most: usize,
 }
 impl<P> Shared<'_, P> {
     fn put(&self, n: usize, s: Slice<P>) {
@@ -153,7 +172,7 @@ impl<P> Shared<'_, P> {
     fn next(&self) -> Option<usize> {
         let mut d = self.desk.lock().unwrap();
         loop {
-            if self.stop.load(SeqCst) || d.next >= d.end || BUSY.load(SeqCst) > most() {
+            if self.stop.load(SeqCst) || d.next >= d.end || BUSY.load(SeqCst) > self.most {
                 return None;
             }
             if d.next < d.head + self.ahead {
@@ -181,11 +200,17 @@ fn start<'s, 'e>(s: &'s Scope<'s, 'e>, f: impl FnOnce() + Send + 's) -> bool {
 /// Has slices 0, 1, 2 and so on prepared, by `own` here and by what `helper` makes in each helper's thread, and gives them to
 /// `take` in order: None for an odd one. When `take` says false, that was the last one. Gives the number of the first slice
 /// not taken, if there may be more.
-pub fn run<'h, P: Send>(crew: &mut Crew, stop: &AtomicBool, helper: &(dyn Fn() -> Box<dyn FnMut(usize) -> Slice<P> + 'h> + Sync), own: &mut dyn FnMut(usize) -> Slice<P>, take: &mut dyn FnMut(usize, Option<P>) -> Res<bool>) -> Res<Option<usize>> {
-    let shared = Shared { desk: Mutex::new(Desk { next: 0, head: 0, end: usize::MAX, ready: BTreeMap::new() }), bell: Condvar::new(), stop, ahead: 3 * (crew.0 + 1) };
+pub fn run<'h, P: Send>(
+    crew: &mut Crew,
+    stop: &AtomicBool,
+    helper: &(dyn Fn() -> Box<dyn FnMut(usize) -> Slice<P> + 'h> + Sync),
+    own: &mut dyn FnMut(usize) -> Slice<P>,
+    take: &mut dyn FnMut(usize, Option<P>) -> Res<bool>,
+) -> Res<Option<usize>> {
+    let shared = Shared { desk: Mutex::new(Desk { next: 0, head: 0, end: usize::MAX, ready: BTreeMap::new() }), bell: Condvar::new(), stop, ahead: 3 * (crew.helpers + 1), most: crew.most };
     std::thread::scope(|s| {
         let _close = Close(&shared);
-        for _ in 0..std::mem::take(&mut crew.0) {
+        for _ in 0..std::mem::take(&mut crew.helpers) {
             let shared = &shared;
             // whoever has the place gives it up, also if the thread never starts
             let place = Place;
@@ -193,9 +218,12 @@ pub fn run<'h, P: Send>(crew: &mut Crew, stop: &AtomicBool, helper: &(dyn Fn() -
                 let _vital = Vital("helper");
                 let _place = place;
                 let mut f = helper();
+                let mut pace = if shared.most > most() { Pace::helper() } else { Pace::own() };
                 while let Some(n) = shared.next() {
                     let mut owed = Owed(shared, n, Some(Slice::Odd));
                     owed.2 = Some(f(n));
+                    drop(owed);
+                    pace.keep();
                 }
             });
         }
@@ -277,5 +305,10 @@ mod tests {
         }
         let (a, b) = (Crew::new(9), Crew::new(9));
         assert_eq!((a.helpers(), b.helpers()), (3, 0));
+        drop((a, b));
+        let (a, b) = (Crew::brief(9), Crew::brief(9));
+        assert_eq!((a.helpers(), b.helpers()), (3, 0));
+        drop((a, b));
+        assert_eq!(BUSY.load(SeqCst), 0);
     }
 }

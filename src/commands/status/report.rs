@@ -273,6 +273,7 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/columnBytes", cols::used() as u64),
         ("kalkidb/vectorBytes", vectors::used()),
         ("kalkidb/vectorReads", vectors::READS.load(Relaxed)),
+        ("kalkidb/vectorReadsInPart", vectors::PARTS.load(Relaxed)),
         ("kalkidb/columnReads", cols::READS.load(Relaxed)),
         ("kalkidb/columnRowsFromFiles", cols::SEEDED.load(Relaxed)),
     ] {

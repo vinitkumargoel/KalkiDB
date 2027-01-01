@@ -3,6 +3,7 @@
 //! changed since. After a crash the bits are made anew.
 //!
 //! File: MAGIC, the number, the collection's UUID, how many there are, and each of them; at the end a hash of all before.
+use super::groups::{Centers, Groups};
 use super::{BEHIND, Codes, Spec, affords, behind, code, follow, lost};
 use crate::base::sys;
 use crate::search::def::Similarity;
@@ -10,7 +11,7 @@ use crate::storage::lazy::{long, num};
 use crate::storage::log::Log;
 use crate::storage::store::{Coll, Data, Db};
 use crate::types::bson::*;
-use code::{Row, Turn};
+use code::{Heads, SIDE, Turn};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -73,15 +74,6 @@ impl In {
         Ok(all)
     }
 }
-fn put_row(r: &Row) -> [u8; 12] {
-    let mut b = [0; 12];
-    [r.base, r.slope, r.doubt].iter().zip(b.as_chunks_mut().0).for_each(|(x, b)| *b = x.to_le_bytes());
-    b
-}
-fn get_row(b: &[u8; 12]) -> Row {
-    let [base, slope, doubt] = std::array::from_fn(|i| f32::from_le_bytes(b.as_chunks().0[i]));
-    Row { base, slope, doubt }
-}
 /// Leaves the bits of a collection for the next server, which nobody changes any more.
 pub(in crate::storage) fn leave(c: &Coll, d: &Data, log: &Log, dir: &Path, stamp: u64) {
     let Ok(mut all) = d.vectors.all.write() else { return };
@@ -90,7 +82,7 @@ pub(in crate::storage) fn leave(c: &Coll, d: &Data, log: &Log, dir: &Path, stamp
         return;
     }
     while behind(&all, d) > 0 {
-        follow(&mut all, d, log, BEHIND);
+        follow(&mut all, d, log, BEHIND, false);
     }
     if log.tight_for(all.iter().map(|c| c.held as u64).sum()) {
         return;
@@ -110,14 +102,33 @@ fn write(to: &Path, uuid: &[u8; 16], stamp: u64, all: &[Codes]) -> io::Result<()
     o.put(&b)?;
     for c in all {
         let mut b = vec![];
-        for n in [c.spec.dims, c.spec.similarity as usize, c.rows.len(), c.then, c.spec.path.len()] {
+        let groups = c.groups.as_ref().map_or(0, |g| g.centers.len());
+        for n in [c.spec.dims, c.spec.similarity as usize, c.rows, c.then, c.spec.path.len(), groups] {
             b.extend_from_slice(&(n as u64).to_le_bytes());
         }
         o.put(&b)?;
         o.put(c.spec.path.as_bytes())?;
         o.all(&c.middle, |x| x.to_le_bytes())?;
-        o.all(&c.rows, put_row)?;
-        o.all(&c.bits, |x| x.to_le_bytes())?;
+        let Some(g) = &c.groups else {
+            for some in c.heads.chunks(PIECE / Heads::SIZE) {
+                let mut b = Vec::with_capacity(some.len() * Heads::SIZE);
+                some.iter().for_each(|h| h.put(&mut b));
+                o.put(&b)?;
+            }
+            c.bits.chunks(PIECE).try_for_each(|b| o.put(b))?;
+            continue;
+        };
+        // the blocks of each group follow each other then
+        o.all(g.centers.all(), |x| x.to_le_bytes())?;
+        o.all(&g.lists, |l| (l.rows as u64).to_le_bytes())?;
+        let blocks: Vec<usize> = g.lists.iter().flat_map(|l| &l.blocks).map(|b| *b as usize).collect();
+        for some in blocks.chunks(64) {
+            let mut b = vec![];
+            some.iter().for_each(|i| c.heads[*i].put(&mut b));
+            some.iter().for_each(|i| b.extend_from_slice(&c.bits[i * c.size()..][..c.size()]));
+            some.iter().flat_map(|i| &g.rids[i * SIDE..][..SIDE]).for_each(|r| b.extend_from_slice(&r.to_le_bytes()));
+            o.put(&b)?;
+        }
     }
     let sum = o.1;
     o.put(&sum.to_le_bytes())
@@ -142,24 +153,64 @@ impl Waiting {
         }
         let mut all = vec![];
         for _ in 0..num(&mut &b[32..])? {
-            let b = f.get(40).ok()?;
+            let b = f.get(48).ok()?;
             let mut b = &b[..];
             let mut next = || Some(long(&mut b)? as usize);
-            let (dims, kind, rows, then, name) = (next()?, next()?, next()?, next()?, next()?);
-            if [dims, rows, name].iter().any(|n| *n > size) {
+            let (dims, kind, rows, then, name, groups) = (next()?, next()?, next()?, next()?, next()?, next()?);
+            if [dims, rows, name, groups].iter().any(|n| *n > size) {
                 return None;
             }
             let similarity = [Similarity::Cosine, Similarity::Euclidean, Similarity::Dot].into_iter().find(|s| *s as usize == kind)?;
             let path = String::from_utf8(f.get(name).ok()?).ok()?;
             let middle = f.all(code::bits(dims), |b| f32::from_le_bytes(*b)).ok()?;
             let mut c = Codes::of(Spec { path, dims, similarity }, Turn::new(dims), middle, then);
-            c.rows = f.all(rows, get_row).ok()?;
-            c.bits = f.all(rows * c.words, |b| u64::from_le_bytes(*b)).ok()?;
-            c.odd = c.rows.iter().filter(|r| **r == Row::ODD).count();
+            c.rows = rows;
+            if groups > 0 {
+                c.groups = Some(grouped(&mut c, groups, size, &mut f)?);
+                c.made = true;
+                all.push(c);
+                continue;
+            }
+            let blocks = rows.div_ceil(SIDE);
+            while c.heads.len() < blocks {
+                let b = f.get((blocks - c.heads.len()).min(PIECE / Heads::SIZE) * Heads::SIZE).ok()?;
+                c.heads.extend(b.chunks_exact(Heads::SIZE).map(Heads::get));
+            }
+            c.bits.reserve_exact(blocks * c.size());
+            while c.bits.len() < blocks * c.size() {
+                let n = (blocks * c.size() - c.bits.len()).min(PIECE);
+                c.bits.extend(f.get(n).ok()?);
+            }
+            c.odd = c.heads.iter().map(|h| (0..SIDE).filter(|i| h.is_odd(*i)).count()).sum();
             c.made = true;
             all.push(c);
         }
         let sum = f.1;
         (rd64(&f.get(8).ok()?) == sum).then_some(all)
     }
+}
+/// What the file has of bits with groups.
+fn grouped(c: &mut Codes, groups: usize, most: usize, f: &mut In) -> Option<Groups> {
+    let bits = c.middle.len();
+    let centers = Centers::new(bits, f.all(groups.checked_mul(bits).filter(|n| *n < most)?, |b| f32::from_le_bytes(*b)).ok()?);
+    let lists = f.all(groups + 2, |b| u64::from_le_bytes(*b) as usize).ok()?;
+    if lists.iter().any(|n| *n > c.rows) {
+        return None;
+    }
+    let blocks: usize = lists.iter().map(|n| n.div_ceil(SIDE)).sum();
+    let (size, mut rids) = (c.size(), vec![]);
+    c.heads.reserve_exact(blocks);
+    c.bits.reserve_exact(blocks * size);
+    rids.reserve_exact(blocks * SIDE);
+    while c.heads.len() < blocks {
+        let n = (blocks - c.heads.len()).min(64);
+        let b = f.get(n * (Heads::SIZE + size + 4 * SIDE)).ok()?;
+        let (heads, b) = b.split_at(n * Heads::SIZE);
+        let (bits, places) = b.split_at(n * size);
+        c.heads.extend(heads.chunks_exact(Heads::SIZE).map(Heads::get));
+        c.bits.extend_from_slice(bits);
+        rids.extend(places.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)));
+    }
+    c.odd = lists[groups];
+    Groups::from(centers, &lists, rids, c.rows)
 }

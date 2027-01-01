@@ -1,6 +1,7 @@
 //! What a `$vectorSearch` asks before it looks at documents: a few bits for each vector of a collection (`code`), kept in memory by
 //! record id. They tell about how near each vector is, and only those that may be among the nearest are read from the documents and
-//! compared number by number. So what comes out are the nearest ones but for about one in a thousand, in a hundredth of the time.
+//! compared number by number. So what comes out are the nearest ones but for a few in a thousand, in a hundredth of the time. In large
+//! collections a search goes only through a part of the bits (`groups`), and then it is about one in a hundred.
 //!
 //! As with columns (cols.rs), a write only marks its record, and the next search looks at the marked documents again, all under the
 //! collection's lock. The bits hold nothing that the documents don't, and can be made anew at any time.
@@ -9,6 +10,7 @@
 //! for itself. Until they are there a search compares all documents, so an index can be used as soon as it is made.
 mod builder;
 mod code;
+mod groups;
 mod kept;
 
 pub use builder::Builder;
@@ -16,13 +18,14 @@ pub use code::cost;
 pub(super) use kept::{Waiting, leave, waiting};
 
 use crate::base::work::{self, Share};
-use crate::search::def::Similarity;
+use crate::search::def::{MOST_DIMENSIONS, Similarity};
 use crate::search::{text, vector};
 use crate::storage::log::{Log, Want};
 use crate::storage::store::Data;
-use code::{Probe, Row, Turn};
+use code::{Heads, Probe, Row, SIDE, Turn};
+use groups::{Groups, Rows};
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -36,12 +39,12 @@ pub const STEP: usize = if TINY { 16 } else { 256 };
 /// Changed documents that a search looks at again, or a 32nd of all. With more it compares all documents, and leaves these to the thread.
 const BEHIND: usize = if TINY { 48 } else { 4096 };
 /// Rows that a search goes through under one lock: about a millisecond.
-pub const REGION: usize = if TINY { 16 } else { 1 << 15 };
-/// Rows whose costs are worked out together.
-const TOGETHER: usize = 64;
+pub const REGION: usize = if TINY { SIDE } else { 1 << 15 };
 
 /// How often a search was spared to compare all documents.
 pub static READS: AtomicU64 = AtomicU64::new(0);
+/// And how often it had seen enough before it had gone through all bits.
+pub static PARTS: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes that all of them take.
 pub fn used() -> u64 {
@@ -69,10 +72,13 @@ struct Codes {
     middle: Arc<Vec<f32>>,
     /// How many documents there were when that was found.
     then: usize,
-    /// Words for each vector.
-    words: usize,
-    bits: Vec<u64>,
-    rows: Vec<Row>,
+    /// How many documents have been looked at. The rows go by their record ids, unless there are groups.
+    rows: usize,
+    /// In a large collection.
+    groups: Option<Groups>,
+    /// The bits of each block of rows, and what else is kept of them.
+    bits: Vec<u8>,
+    heads: Vec<Heads>,
     /// Rows that say nothing, as with several vectors in one document.
     odd: usize,
     /// Do searches use them? Those that are to take the place of others are not ready before they have looked at everything.
@@ -142,35 +148,99 @@ impl Codes {
     }
     fn of(spec: Spec, turn: Turn, middle: Vec<f32>, then: usize) -> Codes {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Codes { id: NEXT.fetch_add(1, Relaxed), words: middle.len() / 64, spec, turn: turn.into(), middle: middle.into(), then, bits: vec![], rows: vec![], odd: 0, made: false, share: Share::default(), held: 0 }
+        Codes { id: NEXT.fetch_add(1, Relaxed), rows: 0, groups: None, spec, turn: turn.into(), middle: middle.into(), then, bits: vec![], heads: vec![], odd: 0, made: false, share: Share::default(), held: 0 }
     }
     /// Bytes for so many rows.
     fn wants(dims: usize, rows: usize) -> usize {
         rows * (code::bits(dims) / 8 + size_of::<Row>())
     }
-    /// Takes what a document has now, in the row after the last or in one that is there.
-    fn put(&mut self, i: usize, doc: Option<&[u8]>, v: &mut Vec<f64>, x: &mut Vec<f32>) {
-        if i == self.rows.len() {
-            self.rows.push(Row::NONE);
-            self.bits.resize(self.bits.len() + self.words, 0);
+    /// Takes what a document has now, in the row after the last or in one that is there. `sorts`: finds its group at once, which takes
+    /// several times as long.
+    fn put(&mut self, i: usize, sorts: bool, doc: Option<&[u8]>, v: &mut Vec<f64>, x: &mut Vec<f32>) {
+        let (block, lane, size) = (i / SIDE, i % SIDE, self.size());
+        if i == self.rows {
+            self.rows += 1;
+            if let Some(g) = &mut self.groups {
+                g.grow();
+            } else if lane == 0 {
+                self.heads.push(Heads::NONE);
+                self.bits.resize(self.bits.len() + size, 0);
+            }
         }
+        let mut bits = [0; MOST_DIMENSIONS as usize / 64];
+        let bits = &mut bits[..self.middle.len() / 64];
         let new = match doc.map_or(Has::Nothing, |d| turned(&self.spec, &self.turn, d, v, x)) {
             Has::Nothing => Row::NONE,
-            Has::One => code::encode(x, &self.middle, self.spec.similarity, &mut self.bits[i * self.words..][..self.words]),
+            Has::One => code::encode(x, &self.middle, self.spec.similarity, bits),
             Has::More => Row::ODD,
         };
-        let old = std::mem::replace(&mut self.rows[i], new);
-        self.odd = self.odd + (new == Row::ODD) as usize - (old == Row::ODD) as usize;
+        if self.groups.is_some() {
+            return self.put_in_group(i, sorts, bits, new, x);
+        }
+        code::lay(bits, lane, &mut self.bits[block * size..][..size]);
+        let head = &mut self.heads[block];
+        self.odd -= head.is_odd(lane) as usize;
+        head.set(lane, new);
+        self.odd += head.is_odd(lane) as usize;
+    }
+    /// `x`: the vector, seen from the middle, if the bits do for it.
+    fn put_in_group(&mut self, i: usize, sorts: bool, bits: &[u64], row: Row, x: &[f32]) {
+        let size = self.size();
+        let Some(g) = &mut self.groups else { return };
+        let mut rows = Rows { g, bits: &mut self.bits, heads: &mut self.heads, size };
+        // most changes are to other fields
+        if let Some(place) = rows.g.place(i) {
+            let mut old = [0; MOST_DIMENSIONS as usize / 64];
+            rows.bits_at(place, &mut old[..bits.len()]);
+            if rows.heads[place / SIDE].at(place % SIDE) == row && old[..bits.len()] == *bits {
+                return;
+            }
+        }
+        rows.remove(i);
+        if row == Row::ODD {
+            rows.add(rows.g.odd(), i, bits, row);
+        } else if !row.base.is_nan() {
+            let list = if sorts { rows.g.nearest(x) } else { rows.g.fresh() };
+            rows.add(list, i, bits, row);
+        }
+        self.odd = rows.g.lists[rows.g.odd()].rows;
+    }
+    /// Finds the groups of some that were put aside. Gives how many are left.
+    fn sort(&mut self, d: &Data, log: &Log, most: usize) -> usize {
+        let (size, mut v, mut x) = (self.size(), vec![], vec![]);
+        let Some(g) = &mut self.groups else { return 0 };
+        let mut rows = Rows { g, bits: &mut self.bits, heads: &mut self.heads, size };
+        let fresh = rows.g.fresh();
+        for _ in 0..most.min(rows.g.lists[fresh].rows) {
+            let l = &rows.g.lists[fresh];
+            let rid = rows.g.rids[l.blocks[l.blocks.len() - 1] as usize * SIDE + (l.rows - 1) % SIDE] as usize;
+            rows.remove(rid);
+            // (one that has changed again meanwhile is marked, and will be looked at)
+            let mut bits = vec![0; self.middle.len() / 64];
+            if let Some(doc) = d.doc(log, rid as u32)
+                && matches!(turned(&self.spec, &self.turn, doc, &mut v, &mut x), Has::One)
+            {
+                let row = code::encode(&mut x, &self.middle, self.spec.similarity, &mut bits);
+                let list = if row == Row::ODD { rows.g.odd() } else { rows.g.nearest(&x) };
+                rows.add(list, rid, &bits, row);
+            }
+        }
+        self.odd = rows.g.lists[rows.g.odd()].rows;
+        rows.g.lists[fresh].rows
+    }
+    /// Bytes for the bits of a block.
+    fn size(&self) -> usize {
+        self.middle.len() / 8 * SIDE
     }
     fn tally(&mut self) {
-        let n = self.bits.capacity() * 8 + self.rows.capacity() * size_of::<Row>() + self.middle.len() * 4 * (1 + 4);
+        let n = self.bits.capacity() + self.heads.capacity() * size_of::<Heads>() + self.groups.as_ref().map_or(0, Groups::size) + self.middle.len() * 4 * (1 + 4);
         HELD.fetch_add(n as u64, Relaxed);
         HELD.fetch_sub(std::mem::replace(&mut self.held, n) as u64, Relaxed);
         self.share.now(n);
     }
     /// Do so many documents have to be looked at in any case that the rest is not worth it?
     fn vain(&self) -> bool {
-        self.odd > 1024 && self.odd > self.rows.len() / 16
+        self.odd > 1024 && self.odd > self.rows / 16
     }
 }
 
@@ -196,6 +266,28 @@ pub struct Search {
     probe: Probe,
     /// How many rows there are.
     pub rows: usize,
+    /// The groups, the nearest first, if there are any.
+    order: Vec<u32>,
+    /// A bit for each place in a block that is wanted, if these are few.
+    masks: Vec<u32>,
+    /// After so many rows that are wanted it has seen enough.
+    pub enough: usize,
+}
+/// Groups that a search goes through under one lock.
+const TOGETHER: usize = 8;
+/// How many rows a search has to see in groups: so many times the root of all that are wanted. Measured, so that 99 of 100 are found.
+const ROOT: f64 = if TINY { 25.0 } else { 150.0 };
+impl Search {
+    /// It takes so many calls of look() to go through everything.
+    pub fn pieces(&self) -> usize {
+        if self.order.is_empty() { self.rows.div_ceil(REGION) } else { 1 + self.order.len().div_ceil(TOGETHER) }
+    }
+    /// Only so many rows are wanted, and the search is to take `care` times as long as it otherwise would.
+    pub fn of(&mut self, wanted: usize, care: f64) {
+        if !self.order.is_empty() {
+            self.enough = (ROOT * care * (wanted as f64).sqrt()) as usize;
+        }
+    }
 }
 /// What became of a wish to search.
 pub enum Ready {
@@ -207,53 +299,73 @@ pub enum Ready {
 }
 /// Were marks lost, or the collection emptied?
 fn lost(all: &[Codes], d: &Data) -> bool {
-    all.iter().any(|c| c.rows.len() > d.ids.len() || c.rows.len() > d.ids.vectors.upto() as usize)
+    all.iter().any(|c| c.rows > d.ids.len() || c.rows > d.ids.vectors.upto() as usize)
 }
 /// How many documents these have yet to look at.
 fn behind(all: &[Codes], d: &Data) -> usize {
-    if all.is_empty() { 0 } else { d.ids.vectors.len() + all.iter().map(|c| d.ids.len().saturating_sub(c.rows.len())).sum::<usize>() }
+    if all.is_empty() { 0 } else { d.ids.vectors.len() + all.iter().map(|c| d.ids.len().saturating_sub(c.rows)).sum::<usize>() }
 }
 /// The documents that follow() looks at next.
 fn next(all: &[Codes], d: &Data, most: usize) -> Vec<u32> {
     let mut list = d.ids.vectors.next(most);
-    if let Some(c) = all.iter().find(|c| c.rows.len() < d.ids.len()) {
-        list.extend((c.rows.len()..d.ids.len()).take(most - list.len()).map(|r| r as u32));
+    if let Some(c) = all.iter().find(|c| c.rows < d.ids.len()) {
+        list.extend((c.rows..d.ids.len()).take(most - list.len()).map(|r| r as u32));
     }
     list
 }
-/// Has all of them look at up to `most` documents that have changed or are new.
-fn follow(all: &mut Vec<Codes>, d: &Data, log: &Log, mut most: usize) {
+/// Has all of them look at up to `most` documents that have changed or are new. `sorts`: for those in the making it finds the groups at
+/// once.
+fn follow(all: &mut Vec<Codes>, d: &Data, log: &Log, mut most: usize, sorts: bool) {
     if lost(all, d) {
         all.clear();
     }
     let (mut v, mut x) = (vec![], vec![]);
-    while most > 0 && let Some(rid) = d.ids.vectors.take() {
+    while most > 0
+        && let Some(rid) = d.ids.vectors.take()
+    {
         let doc = d.doc(log, rid);
-        all.iter_mut().filter(|c| (rid as usize) < c.rows.len()).for_each(|c| c.put(rid as usize, doc, &mut v, &mut x));
+        all.iter_mut().filter(|c| (rid as usize) < c.rows).for_each(|c| c.put(rid as usize, false, doc, &mut v, &mut x));
         most -= 1;
     }
     let n = d.ids.len();
     for c in all.iter_mut() {
-        let from = c.rows.len();
+        let from = c.rows;
         let to = n.min(from + most);
         // room for a little more than there is, as a collection grows a little at a time
-        if to > c.rows.capacity() {
-            let more = n + n / 16 - from;
-            c.rows.reserve_exact(more);
-            c.bits.reserve_exact(more * c.words);
+        if let Some(g) = &c.groups {
+            if c.heads.capacity() == 0 {
+                let more = (n + n / 16).div_ceil(SIDE) + g.lists.len();
+                c.heads.reserve_exact(more);
+                c.bits.reserve_exact(more * c.size());
+            }
+        } else if to.div_ceil(SIDE) > c.heads.capacity() {
+            let more = (n + n / 16).div_ceil(SIDE) - c.heads.len();
+            c.heads.reserve_exact(more);
+            c.bits.reserve_exact(more * c.size());
         }
         for i in from..to {
             if let Some(o) = d.ids.off((i + 4).min(n - 1) as u32) {
                 log.soon(o);
             }
-            c.put(i, d.doc(log, i as u32), &mut v, &mut x);
+            c.put(i, sorts && !c.made, d.doc(log, i as u32), &mut v, &mut x);
         }
         most -= to - from;
         c.tally();
     }
-    d.ids.vectors.reach(all.iter().map(|c| c.rows.len()).max().unwrap_or(0) as u32);
+    d.ids.vectors.reach(all.iter().map(|c| c.rows).max().unwrap_or(0) as u32);
 }
 impl Vectors {
+    /// Only these records are wanted, so many of them, and the search is to take `care` times as long as it otherwise would.
+    pub fn only(&self, s: &mut Search, only: &[u64], many: usize, care: f64) {
+        s.of(many, care);
+        // (a place may have another record a moment later, but the filter is asked again)
+        if many < s.rows / 8
+            && let Ok(all) = self.all.read()
+            && let Some(g) = all.iter().find(|c| c.id == s.id).and_then(|c| c.groups.as_ref())
+        {
+            s.masks = g.masks(only);
+        }
+    }
     /// Are there bits for this path that searches may use?
     pub fn has(&self, spec: &Spec) -> bool {
         self.all.read().is_ok_and(|all| all.iter().any(|c| c.made && c.spec == *spec))
@@ -263,8 +375,8 @@ impl Vectors {
         let Ok(all) = self.all.read() else { return Ready::No };
         let Some(c) = all.iter().find(|c| c.made && c.spec == *spec) else { return Ready::No };
         // (some that are in the making have yet to look at most of the documents)
-        let behind = d.ids.vectors.len() + d.ids.len().saturating_sub(c.rows.len());
-        if lost(&all, d) || behind > BEHIND.max(c.rows.len() / 32) {
+        let behind = d.ids.vectors.len() + d.ids.len().saturating_sub(c.rows);
+        if lost(&all, d) || behind > BEHIND.max(c.rows / 32) {
             return Ready::No;
         }
         if behind > 0 {
@@ -272,8 +384,14 @@ impl Vectors {
         }
         let (mut x, by) = (vec![], if spec.similarity == Similarity::Cosine { 1.0 / vector::dot(q, q).sqrt() } else { 1.0 });
         c.turn.turn(q, by, &mut x);
+        let order = c.groups.as_ref().map_or(vec![], |g| {
+            let v: Vec<f32> = x.iter().zip(&*c.middle).map(|(x, m)| x - m).collect();
+            g.order(&v, &c.middle, spec.similarity)
+        });
         let Some(probe) = Probe::new(x, &c.middle, spec.similarity) else { return Ready::No };
-        Ready::Yes(Search { id: c.id, probe, rows: c.rows.len() })
+        let mut s = Search { id: c.id, probe, rows: c.rows, order, masks: vec![], enough: usize::MAX };
+        s.of(c.rows, 1.0);
+        Ready::Yes(s)
     }
     /// Looks at some documents that have changed, for a search. False: they are not in memory, and `want` tells what to wait
     /// for. `waited`: that has been tried, and they are read all the same.
@@ -284,27 +402,67 @@ impl Vectors {
         if !waited && d.lacks(log, list.into_iter(), want) {
             return false;
         }
-        follow(&mut all, d, log, STEP);
+        follow(&mut all, d, log, STEP, false);
         true
     }
-    /// Goes through some rows. False: these bits are not there any more.
-    pub fn look(&self, s: &Search, rows: std::ops::Range<usize>, near: &mut Near, shared: &AtomicU32) -> bool {
+    /// Goes through a part of the rows. `only`: a bit for each record that is wanted. `seen` counts the wanted ones, in groups. False: these
+    /// bits are not there any more.
+    pub fn look(&self, s: &Search, piece: usize, only: Option<&[u64]>, near: &mut Near, shared: &AtomicU32, seen: &AtomicUsize) -> bool {
         let Ok(all) = self.all.read() else { return false };
-        let Some(c) = all.iter().find(|c| c.id == s.id && c.rows.len() >= rows.end) else { return false };
-        let mut ends = [(0.0, 0.0); TOGETHER];
-        for from in rows.clone().step_by(TOGETHER) {
-            let n = (rows.end - from).min(TOGETHER);
-            code::ends(&s.probe, &c.bits[from * c.words..(from + n) * c.words], &c.rows[from..from + n], &mut ends[..n]);
-            for (i, (least, most)) in ends[..n].iter().enumerate() {
-                // (that is false for a row with nothing in it)
-                if *least <= near.limit {
-                    near.add((from + i) as u32, *least, *most);
+        let Some(c) = all.iter().find(|c| c.id == s.id) else { return false };
+        match &c.groups {
+            Some(g) => {
+                // what has no group is looked at by all
+                let rest = [g.fresh() as u32, g.odd() as u32];
+                let lists = if piece == 0 { &rest[..] } else { &s.order[(piece - 1) * TOGETHER..s.order.len().min(piece * TOGETHER)] };
+                let mut some = 0;
+                for l in lists.iter().map(|l| &g.lists[*l as usize]) {
+                    if only.is_none() {
+                        some += l.rows;
+                    }
+                    let mut blocks = l.blocks.iter().map(|b| *b as usize).map(|b| (b, only.map_or(!0, |o| s.masks.get(b).copied().unwrap_or_else(|| g.wanted(b, o))))).filter(|b| b.1 != 0).peekable();
+                    while let Some((block, wanted)) = blocks.next() {
+                        if only.is_some() {
+                            some += wanted.count_ones() as usize;
+                        }
+                        c.block(s, block, wanted, blocks.peek().map(|b| b.0), near, shared, |i| g.rids[i]);
+                    }
+                }
+                seen.fetch_add(some, Relaxed);
+            }
+            None => {
+                let (from, to) = (piece * REGION, s.rows.min((piece + 1) * REGION));
+                if c.rows < to {
+                    return false;
+                }
+                for block in from / SIDE..to.div_ceil(SIDE) {
+                    let wanted = only.map_or(!0, |o| o.get(block / 2).map_or(0, |w| (w >> (block % 2 * SIDE)) as u32));
+                    c.block(s, block, wanted, None, near, shared, |i| i as u32);
                 }
             }
-            near.limit = near.limit.min(f32::from_bits(shared.load(Relaxed)));
         }
         shared.fetch_min(near.limit.max(0.0).to_bits(), Relaxed);
         true
+    }
+}
+impl Codes {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn block(&self, s: &Search, block: usize, wanted: u32, next: Option<usize>, near: &mut Near, shared: &AtomicU32, rid: impl Fn(usize) -> u32) {
+        if wanted == 0 {
+            return;
+        }
+        let (mut least, mut most, size) = ([0.0; SIDE], [0.0; SIDE], self.size());
+        let next = next.map(|n| (&self.bits[n * size..][..size], &self.heads[n]));
+        code::ends(&s.probe, &self.bits[block * size..][..size], &self.heads[block], next, &mut least, &mut most);
+        // (not one with nothing in it, whose costs are no numbers)
+        let mut some = code::upto(&least, near.limit) & wanted;
+        while some != 0 {
+            let i = some.trailing_zeros() as usize;
+            some &= some - 1;
+            near.add(rid(block * SIDE + i), least[i], most[i]);
+        }
+        near.limit = near.limit.min(f32::from_bits(shared.load(Relaxed)));
     }
 }
 
@@ -368,10 +526,12 @@ impl Near {
             self.full = (2 * self.list.len()).max(self.full);
         }
     }
-    /// What several have found, the most promising first.
+    /// What several have found, the most promising first, each record once: it may have moved from one group to another meanwhile.
     pub fn merge(all: Vec<Near>) -> Vec<(f32, u32)> {
         let limit = all.iter().map(|n| n.limit).fold(f32::INFINITY, f32::min);
         let mut list: Vec<(f32, u32)> = all.into_iter().flat_map(|n| n.list).filter(|x| x.0 <= limit).collect();
+        list.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        list.dedup_by_key(|x| x.1);
         list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         list
     }

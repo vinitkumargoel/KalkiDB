@@ -1,5 +1,6 @@
 pub mod base64;
 pub mod baton;
+pub mod cache;
 pub mod chance;
 pub mod clock;
 pub mod cluster_part;

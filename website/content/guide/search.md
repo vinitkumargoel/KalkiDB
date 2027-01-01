@@ -122,7 +122,7 @@ db.jackets.aggregate([
 ])
 ```
 
-Both find the red rain jacket. An index for `$search` is only its definition, and each query reads the whole collection: with 100,000 documents on 4 cores, 40 words each took 1.4 s. One for `$vectorSearch` keeps a bit for each number in memory: with 100,000 vectors of 768 numbers a search took 3 ms, and found 99.6% of the true nearest. With `exact: true` or a `filter` it compares all vectors that pass. Neither works in a sharded cluster. [What is supported of them](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/search.md)
+Both find the red rain jacket. An index for `$search` is only its definition, and each query reads the whole collection: with 100,000 documents on 4 cores, 40 words each took 1.4 s. One for `$vectorSearch` keeps a bit for each number in memory: with 100,000 vectors of 768 numbers a search took 1.6 ms on 2 cores, also with a `filter`, and found 99.6% of the true nearest. With `exact: true` it compares all vectors. Neither works in a sharded cluster. [What is supported of them](https://github.com/vinitkumargoel/kalkidb/blob/main/docs/search.md)
 
 ## Combine searches with $rankFusion
 
