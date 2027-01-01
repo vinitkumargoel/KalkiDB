@@ -1,6 +1,7 @@
 """What the server counts: files and bytes of each bucket, limits, requests, and when keys were used. Run: python3 tests/files/counts.py"""
 import concurrent.futures, glob, http.client, json, random, shutil, socket, tempfile, time
 import pymongo
+from botocore.exceptions import ClientError
 from bson.int64 import Int64
 from pymongo.errors import OperationFailure
 from lab import Line, code_of, refused, secret, sign, until
@@ -316,7 +317,16 @@ def members():
         assert until(lambda: "missing" in (x := status(b)) and x["missing"] == 0, 10, "nothing is missing")
         # a key that is used at a secondary is known there, and the other one's use too
         client = b.client(a.key, a.secret)
-        client.list_buckets()
+
+        def answers():
+            """It gives nothing out before it knows that it has what the primary has, which the next heartbeat tells it."""
+            try:
+                return client.list_buckets()
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "ServiceUnavailable":
+                    raise
+
+        until(answers, 10, "the secondary gives out what it has")
         assert status(b)["traffic"]["requests"] >= 1
         assert next(k for k in b.db.admin.command("manageS3Keys", "list")["keys"] if k["id"] == a.key)["last"]
     finally:
