@@ -98,7 +98,7 @@ main.wide,main.full{max-width:none}main.full{height:calc(100vh - var(--bar));pad
 .head{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between}
 /* the head of a page, and the tabs that come right after it, lie on a band over the whole width */
 main>.head:first-child{padding:18px 0;min-height:72px;border-image:linear-gradient(to top,var(--line) 1px,var(--band) 0) fill 0//0 100vw}main>.head:first-child:has(+.tabs){padding-bottom:8px;border-image:conic-gradient(var(--band) 0 0) fill 0//0 100vw}
-main>.head:first-child>div:first-child{flex:1 1 240px}
+main>.head:first-child>div:first-child{flex:1 1 240px}@media(min-width:761px){main>.head:first-child{flex-wrap:nowrap}main>.head:first-child>.row:last-child{flex:0 1 auto;justify-content:end}}
 main>.head:first-child+.tabs{margin-top:-20px;border-bottom:0;border-image:linear-gradient(to top,var(--line) 1px,var(--band) 0) fill 0//0 100vw}
 .head p{color:var(--muted);margin-top:2px}h1 .cut{display:block}h2.group{font-size:16px;margin:12px 0 -6px;scroll-margin-top:calc(var(--bar) + 16px)}.settings h2.group{margin:10px 0 -4px}
 section{display:grid;gap:12px;align-content:start}
@@ -119,7 +119,7 @@ main section .scroll{margin:0 calc(-1*var(--in));border-width:1px 0 0;border-rad
 .tile b{font-size:22px;line-height:1.45;font-weight:600;letter-spacing:-.025em;display:block;font-variant-numeric:tabular-nums}
 /* tiles in one frame, for numbers that belong together */
 .tiles.strip{gap:0;background:var(--card);border:1px solid var(--line);border-radius:var(--r-card);box-shadow:var(--low);overflow:hidden}.strip .tile{border:0;border-radius:0;box-shadow:none}.strip .tile{box-shadow:-1px -1px 0 var(--line)}
-.empty{display:grid;justify-items:center;gap:8px;text-align:center;padding:56px 24px}.empty .mark{display:grid;place-items:center;width:44px;height:44px;border-radius:var(--r-card);border:1px solid var(--line);background:var(--thead);box-shadow:var(--low);margin-bottom:6px}.empty :not(button)>svg.s{color:var(--muted)}.empty>svg.s{width:28px;height:28px}.empty .mark svg{width:22px;height:22px}.empty p{max-width:420px;margin-bottom:8px}main section .empty{border:0;padding:32px 16px}
+.empty{display:grid;justify-items:center;gap:8px;text-align:center;padding:56px 24px}.empty .mark{display:grid;place-items:center;width:44px;height:44px;border-radius:var(--r-card);border:1px solid var(--line);background:var(--thead);box-shadow:var(--low);margin-bottom:6px}.empty :not(button)>svg.s{color:var(--muted)}.empty>svg.s{width:28px;height:28px}.empty .mark svg{width:22px;height:22px}.empty p{max-width:420px;margin-bottom:8px}.empty .row{justify-content:center}main section .empty{border:0;padding:32px 16px}
 .soon{display:grid;gap:16px}.soon i{display:block;height:96px;border-radius:var(--r-card);background:var(--panel)}.soon i:nth-child(2){height:260px}
 
 /* ---- how something is ---- */
@@ -150,7 +150,7 @@ th.sorts button{border:0;padding:0 4px;margin:0 -4px;height:26px;background:none
 tr[data-act]{cursor:pointer}tbody tr[data-act]:hover,tr.now{background:light-dark(#1018280a,#ffffff08)}tr.now td:first-child{box-shadow:inset 2px 0 var(--accent)}
 tr.on{background:var(--panel)}tr:focus-visible{outline-offset:-2px}
 td button.link{white-space:nowrap}.named{display:inline-flex;gap:9px;align-items:center;vertical-align:middle}.named svg{color:var(--muted)}td b{font-weight:500}.named+.badge{margin-left:8px}.badge+.badge{margin-left:2px}
-.box{width:40px}.box input{display:block}
+.box{width:40px}.box input{display:grid}
 .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.toolbar>label.with{flex:0 1 280px}.toolbar select{width:auto}.toolbar>.end,.toolbar>.grow{margin-left:auto}
 .log{max-height:420px;overflow:auto}main section .log{margin:0 calc(-1*var(--in));border-top:1px solid var(--line)}main section>.log:last-child,main section>:last-child>.log{margin-bottom:calc(-1*var(--in))}main section .log>.scroll,main section>:last-child>.log>.scroll{margin:0;border:0;overflow:visible}
 
