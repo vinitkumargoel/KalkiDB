@@ -2,7 +2,7 @@
 // The page Logs: what the log files hold of a time frame, see src/commands/diary.rs and docs/logs.md. Lines come as the server wrote them.
 (() => {
 const FRAMES = { 15: "15 min", 60: "1 hour", 360: "6 hours", 1440: "24 hours", 10080: "7 days" };
-const L = { frame: "60", text: "", kind: "", live: true, from: 0, to: 0, most: 100, open: new Set(), lines: [], wrong: "", files: true, fold: true, same: "", seen: 0 };
+const L = { frame: "60", text: "", kind: "", area: "", live: true, from: 0, to: 0, most: 100, open: new Set(), lines: [], wrong: "", files: true, fold: true, same: "", seen: 0 };
 /** Lines are numbered as they come, so that a line stays the same one while others come in above it. */
 let count = 0;
 /** More than this many lines are not kept here: the newest count. */
@@ -60,7 +60,8 @@ async function follow() {
 // ---- what it looks like ----
 const inFrame = l => !L.to || l.t >= L.from && l.t <= L.to;
 const says = l => L.text.toLowerCase().split(/\s+/).every(w => l.find.includes(w));
-const picks = l => (!L.kind || l.kind === L.kind) && (!L.same || l.key === L.same) && inFrame(l) && says(l);
+const from = l => !L.area || l.area === L.area;
+const picks = l => (!L.kind || l.kind === L.kind) && from(l) && (!L.same || l.key === L.same) && inFrame(l) && says(l);
 /** The lines of the list. Errors and warnings that say the same are one line, the newest, with how many there were. */
 function shown() {
   const all = L.lines.filter(l => l.n <= L.seen && picks(l));
@@ -73,13 +74,17 @@ const fresh = () => L.lines.filter(l => l.n > L.seen && picks(l)).length;
 const at = t => new Date(t).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) + `<i>.${String(t % 1000).padStart(3, "0")}</i>`;
 const dayOf = t => new Date(t).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
 const frames = () => `<select class="log-short" data-change="lframe" aria-label="Time range">${Object.entries(FRAMES).map(([k, t]) => `<option value="${k}" ${L.frame === k ? "selected" : ""}>Last ${t}</option>`).join("")}</select><span class="log-long">${seg("Time range", "lframe", FRAMES, L.frame)}</span>`;
+/** What can be chosen beside the lines: a kind, and a part of the server, each with how many lines it has of what else is chosen. */
 function kinds() {
-  const all = L.lines.filter(l => inFrame(l) && says(l) && (!L.same || l.key === L.same)), n = k => k ? all.filter(l => l.kind === k).length : all.length;
-  return `<div class="log-kinds" role="group" aria-label="Kind of line">${[["", ["All lines", ""]], ...Object.entries(KINDS)].map(([k, [t, tone]]) => `<button type="button" data-act="lkind" data-arg="${k}" aria-pressed="${L.kind === k}">${k ? `<i class="${tone}"></i>` : ""}${t} <span>${num(n(k))}</span></button>`).join("")}</div>`;
+  const all = L.lines.filter(l => inFrame(l) && says(l) && (!L.same || l.key === L.same)), ofKind = all.filter(from), ofArea = all.filter(l => !L.kind || l.kind === L.kind);
+  const count = (of, f) => of.reduce((n, l) => n + f(l), 0), areas = [...new Set([...all.map(l => l.area), ...L.area ? [L.area] : []])].map(a => [a, count(ofArea, l => l.area === a)]).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+  const pick = (act, k, t, n, now, tone) => `<button type="button" data-act="${act}" data-arg="${esc(k)}" aria-pressed="${now}" class="${n || now ? "" : "none"}">${tone ? `<i class="${tone}"></i>` : ""}<b>${esc(t)}</b><span>${num(n)}</span></button>`;
+  return `<div class="log-kinds" role="group" aria-label="Kind of line"><h3>Kind</h3>${[["", ["All lines", ""]], ...Object.entries(KINDS)].map(([k, [t, tone]]) => pick("lkind", k, t, k ? count(ofKind, l => l.kind === k) : ofKind.length, L.kind === k, tone)).join("")}</div>
+<div class="log-kinds" role="group" aria-label="Part of the server"><h3>Part of the server</h3>${areas.map(([a, n]) => pick("larea", a, a || "Other", n, L.area === a)).join("")}</div>`;
 }
 function lineRow({ l, n, since: from }) {
   const open = L.open.has(l.raw), slow = l.kind === "slow" && D.slow.find(g => g.ns === l.attr.ns && g.first.queryHash && g.first.queryHash === l.attr.queryHash);
-  return `<div class="log-line ${KINDS[l.kind][1]} ${open ? "open" : ""}"><button type="button" data-act="lopen" data-arg="${l.n}" aria-expanded="${open}"><i class="dot"></i><time>${at(l.t)}</time><span class="area">${esc(l.kind === "failed" ? "Error" : l.kind === "warned" ? "Warning" : l.kind === "slow" ? "Slow" : l.area)}</span><span class="text"><b>${esc(l.msg)}</b>${n > 1 ? `<em title="The first at ${clock(from, "live")}">× ${num(n)}</em>` : ""}${l.more ? ` <span>${esc(l.more)}</span>` : ""}</span>${l.took >= 1 ? `<span class="took">${took(1000 * l.took)}</span>` : "<span></span>"}</button>${open ? `<div class="log-more"><div class="row">${btn("copy", "Copy line", "small", l.raw)}${n > 1 ? btn("lsame", `Show all ${num(n)}`, "small", l.n) : L.same ? "" : /^(failed|warned)$/.test(l.kind) ? btn("lsame", "Only lines like this", "small", l.n) : ""}${slow ? `<a class="btn small" href="#slow-queries/${slow.id}">Why it is slow</a>` : ""}<span class="help">${{ I: "Information", W: "Warning", E: "Error", F: "Fatal error" }[l.s] || esc(l.s)}${l.id ? `, number ${l.id}` : ""}</span></div>${l.attr ? `<pre>${paint(show(tidy(l.attr), true))}</pre>` : `<pre>${esc(l.msg)}</pre>`}</div>` : ""}</div>`;
+  return `<div class="log-line ${KINDS[l.kind][1]} ${open ? "open" : ""}"><button type="button" data-act="lopen" data-arg="${l.n}" aria-expanded="${open}"><time>${at(l.t)}</time><span class="level">${l.kind === "failed" ? "Error" : l.kind === "warned" ? "Warning" : l.kind === "slow" ? "Slow" : "Info"}</span><span class="area">${esc(l.area)}</span><span class="text"><b>${esc(l.msg)}</b>${n > 1 ? `<em title="The first at ${clock(from, "live")}">× ${num(n)}</em>` : ""}${l.more ? ` <span>${esc(l.more)}</span>` : ""}</span>${l.took >= 1 ? `<span class="took">${took(1000 * l.took)}</span>` : "<span></span>"}</button>${open ? `<div class="log-more"><div class="row">${btn("copy", "Copy line", "small", l.raw)}${n > 1 ? btn("lsame", `Show all ${num(n)}`, "small", l.n) : L.same ? "" : /^(failed|warned)$/.test(l.kind) ? btn("lsame", "Only lines like this", "small", l.n) : ""}${slow ? `<a class="btn small" href="#slow-queries/${slow.id}">Why it is slow</a>` : ""}<span class="help">${{ I: "Information", W: "Warning", E: "Error", F: "Fatal error" }[l.s] || esc(l.s)}${l.id ? `, number ${l.id}` : ""}</span></div>${l.attr ? `<pre>${paint(show(tidy(l.attr), true))}</pre>` : `<pre>${esc(l.msg)}</pre>`}</div>` : ""}</div>`;
 }
 function rows() {
   const all = shown(); let day0 = "";
@@ -91,7 +96,7 @@ function drawBars() {
   const box = $("[data-loglines]"), svg = box && $("svg", box), W = svg?.clientWidth, H = svg?.clientHeight;
   if (!W) return;
   const T = 20, B = H - 22, first = L.start, last = L.until, n = Math.min(90, Math.floor(W / 9)), step = (last - first) / n, bins = Array.from({ length: n }, () => ({ failed: 0, warned: 0, slow: 0, other: 0 }));
-  for (const l of L.lines) if (says(l) && (!L.kind || L.kind === l.kind) && (!L.same || L.same === l.key)) { const b = bins[Math.min(n - 1, Math.floor((l.t - first) / step))]; if (b) b[l.kind in b ? l.kind : "other"]++ }
+  for (const l of L.lines) if (says(l) && (!L.kind || L.kind === l.kind) && (!L.same || L.same === l.key) && from(l)) { const b = bins[Math.min(n - 1, Math.floor((l.t - first) / step))]; if (b) b[l.kind in b ? l.kind : "other"]++ }
   const sum = b => b.failed + b.warned + b.slow + b.other, most = Math.max(4, ...bins.map(sum)), w = W / n;
   let o = `<path d="M0 ${B + .5}H${W}" stroke="var(--line)"/>`;
   bins.forEach((b, i) => { let y = B; for (const [k, c] of LAYERS) if (b[k]) { const h = Math.max(2, (B - T) * b[k] / most); y -= h; o += `<rect x="${(i * w + 1).toFixed(1)}" y="${y.toFixed(1)}" width="${(w - 2).toFixed(1)}" height="${h.toFixed(1)}" fill="${c}"/>` } });
@@ -133,7 +138,7 @@ const partOfTime = () => L.to ? `<button type="button" class="small q-chip" data
 const atRest = () => scrollY < 300 && !L.open.size && !$("#lrows")?.contains(document.activeElement);
 const news = () => { const n = fresh(); return n ? `<button type="button" class="main" data-act="lnew">${many(n, "new line")}</button>` : "" };
 const liveText = () => `<i></i>${L.to ? "Paused" : "Live"}`;
-const KEEPS = { frame: "60", text: "", kind: "", same: "", from: 0, to: 0 };
+const KEEPS = { frame: "60", text: "", kind: "", area: "", same: "", from: 0, to: 0 };
 let written = "";
 function readAddress() {
   if (location.hash === written) return;
@@ -152,27 +157,28 @@ function renew() { writeAddress(); const e = document.activeElement, d = e?.data
 function putAll() { put("lkinds", kinds()); put("lpart", part()); put("lrows", rows()); drawBars() }
 function page() {
   setTimeout(drawBars);
-  return head("Logs", "What the server said, what failed and what was slow. Values of documents and queries are never in it.", `<button type="button" class="q-live" data-act="llive" aria-pressed="${L.live && !L.to}">${liveText()}</button>${btn("logs", "Download")}`)
+  return head("Logs", "What the server said, what failed and what was slow. Never with values of documents or queries.", `<button type="button" class="q-live" data-act="llive" aria-pressed="${L.live && !L.to}">${liveText()}</button>${btn("logs", sign("download") + "Download")}`)
+    + `<div class="m-band log-tools">${searchBox("ltext", "Search in all of it", L.text)}${frames()}<span id="lpart" class="row">${part()}</span><label class="check"><input type="checkbox" id="lfold" ${L.fold ? "checked" : ""}>Join repeated errors</label></div>`
     + (L.files ? "" : alert("<b>This server keeps no log files,</b> so these are only its last 1,024 messages, without errors of commands and slow queries. Start it with --logDir to have them.", "info"))
-    + `<section class="log-page"><div class="toolbar log-tools">${searchBox("ltext", "Search in all of it", L.text)}${frames()}<span id="lpart">${part()}</span></div>
-${L.wrong ? alert(esc(L.wrong)) : `<div class="log-bars" data-loglines><svg role="img" aria-label="How many lines there were at each time"></svg><div class="tip" hidden></div></div><div class="log-choose"><div id="lkinds">${kinds()}</div><label class="check"><input type="checkbox" id="lfold" ${L.fold ? "checked" : ""}>Join repeated errors</label></div><div id="lnews">${news()}</div><div id="lrows" class="log-rows">${rows()}</div>`}</section>`;
+    + (L.wrong ? alert(esc(L.wrong)) : `<section class="log-page"><div class="log-bars" data-loglines><svg role="img" aria-label="How many lines there were at each time"></svg><div class="tip" hidden></div></div><div class="log-body"><div id="lkinds" class="log-side">${kinds()}</div><div class="log-main"><div id="lnews">${news()}</div><div class="log-heads" aria-hidden="true"><span>Time</span><span>Level</span><span>Part</span><span>Message</span><span>Took</span></div><div id="lrows" class="log-rows">${rows()}</div></div></div></section>`);
 }
 const redraw = () => { L.most = 100; draw(); drawBars() };
 V.logs = {
   load: async () => { await Promise.all([loadLogs(), D.slow.length ? null : may(loadSlow())]) },
-  html: page,
+  html: page, cls: "wide",
   tick: n => L.live && !L.to && !drag && n % 3 === 0 ? [follow()] : [],
   show: () => { if (L.live && !L.to && !drag) { if (atRest()) L.seen = count; renew() } },
 };
 Object.assign(ACT, {
   lframe: a => { Object.assign(L, { frame: a, from: 0, to: 0, most: 100 }); L.open.clear(); writeAddress(); return again() },
   lkind: a => { L.kind = L.kind === a ? "" : a; L.most = 100; renew(); $(`[data-act=lkind][data-arg="${a}"]`)?.focus({ preventScroll: true }) },
+  larea: a => { L.area = L.area === a ? "" : a; L.most = 100; renew(); $(`[data-act=larea][data-arg="${CSS.escape(a)}"]`)?.focus({ preventScroll: true }) },
   lopen: a => { const l = L.lines.find(l => l.n === +a); if (!l) return; if (!L.open.delete(l.raw)) L.open.add(l.raw); renew(); $(`[data-act=lopen][data-arg="${a}"]`)?.focus({ preventScroll: true }) },
   lnew: () => { L.seen = count; L.open.clear(); renew(); scrollTo(0, 0); $("[data-act=lopen]")?.focus({ preventScroll: true }) },
   lsame: a => { L.same = L.lines.find(l => l.n === +a)?.key || ""; L.open.clear(); L.most = 100; renew() },
   lmore: () => { L.most += 200; renew() },
   ltime: () => { L.from = L.to = 0; renew() },
-  lclear: () => { Object.assign(L, { text: "", kind: "", from: 0, to: 0, same: "" }); writeAddress(); redraw() },
+  lclear: () => { Object.assign(L, { text: "", kind: "", area: "", from: 0, to: 0, same: "" }); writeAddress(); redraw() },
   llive: () => { if (L.to) { L.from = L.to = 0; L.live = true } else L.live = !L.live; renew(); if (L.live) return again() },
   logs: () => {
     const local = ms => { const d = new Date(ms); return new Date(ms - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16) }, now = Date.now(), from = L.to ? L.from : now - L.frame * 60000, to = L.to || now;
