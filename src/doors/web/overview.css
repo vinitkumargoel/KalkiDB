@@ -1,34 +1,46 @@
 /* The page Overview. The colours, sizes and shared pieces are in app.css. */
-.ov-head{display:grid;gap:14px}
+.ov-head>.head{align-items:end;gap:16px 24px}
 .ov-addresses{display:flex;flex-wrap:wrap;gap:8px}
-.ov-address{display:flex;gap:8px;align-items:center;height:32px;padding:0 12px;max-width:100%;font-size:13px;background:var(--card);border:1px solid var(--line);border-radius:8px}.ov-address>span{color:var(--muted);flex:none}.ov-address>span:first-child{font-weight:500}
-.ov-address button.link{font-size:13px;flex:none;padding:0 0 0 4px}
-/* the numbers on top, and under them the chart beside what is well and what isn't */
-main .ov-now{padding:0;gap:0;grid-template-columns:minmax(0,1fr) 312px;container-type:inline-size}
-.tiles.ov-numbers{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:1px;background:var(--line);border-bottom:1px solid var(--line)}
-.ov-numbers button{display:block;flex:1 1 0;height:auto;padding:14px 16px 0;text-align:left;border:0;border-radius:0;box-shadow:none;background:color-mix(in srgb,var(--panel) 45%,var(--card));position:relative;overflow:hidden}.ov-numbers button:first-child{padding-left:20px}
-.ov-numbers button:hover{background:var(--panel)}.ov-numbers button[aria-pressed=true]{background:var(--card)}.ov-numbers button[aria-pressed=true]::after{content:"";position:absolute;inset:auto 0 0;height:2px;background:var(--accent)}
-.ov-numbers :focus-visible{outline-offset:-3px}
-.ov-numbers span{display:block;color:var(--muted);font-size:13px;font-weight:400;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}.ov-numbers button[aria-pressed=true]>span:first-child{color:var(--ink);font-weight:500}
-.ov-numbers b{display:block;font-size:20px;line-height:1.5;font-weight:600;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
-.ov-numbers svg{display:block;height:28px;margin:8px -16px 0;width:calc(100% + 32px)}.ov-numbers button:first-child svg{margin-left:-20px;width:calc(100% + 36px)}.ov-numbers button:not([aria-pressed=true],:hover) svg{opacity:.65}
-.ov-chart{padding:14px 20px 12px;display:grid}.ov-chart .chart{display:grid;grid-template-rows:auto 1fr}.ov-chart .draw{min-height:300px}.ov-chart .chart svg{position:absolute;inset:0;height:100%}
-.ov-chart .legend{min-height:0}.ov-legend{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;margin-bottom:12px}.ov-legend .legend{margin:0;flex:1 1 auto}.ov-legend .help{font-size:13px}.ov-legend .help:empty{display:none}
-.ov-health{border-left:1px solid var(--line);padding:14px 0 10px;display:grid;align-content:start;gap:6px}.ov-health .head{padding:0 20px}.ov-health .head>span{font-size:13px}
-.ov-check{display:flex;gap:12px;align-items:center;width:100%;height:auto;min-height:48px;padding:5px 16px 5px 20px;border:0;border-radius:0;background:none;box-shadow:none;text-align:left;text-decoration:none;font-weight:400;white-space:normal}
-.ov-check:hover{background:color-mix(in srgb,var(--panel) 60%,var(--card))}.ov-checks :focus-visible{outline-offset:-2px}
-.ov-check>span:nth-child(2){flex:1}.ov-check b{display:block;font-weight:500;line-height:1.4}.ov-check b+span{display:block;color:var(--muted);font-size:13px;line-height:1.4}.ov-check .meter{margin:5px 0 3px}.ov-check .meter .bar{height:4px}
-.ov-check>svg{color:var(--muted);width:14px;height:14px;opacity:.6}.ov-check:hover>svg{opacity:1}
-.ov-mark{display:grid;place-items:center;width:26px;height:26px;border-radius:50%;flex:none;background:color-mix(in srgb,currentColor 11%,var(--card))}.ov-mark.off{color:var(--muted);background:var(--panel)}
+.ov-address{display:flex;gap:8px;align-items:center;height:34px;padding:0 3px 0 12px;max-width:100%;font-size:13px;background:var(--card);border:1px solid var(--line);border-radius:var(--r)}.ov-address>span{color:var(--muted);flex:none}.ov-address>span:first-child{font-weight:500}.ov-address code span{color:var(--muted)}
+/* is all well: what needs someone, a line each, and under that what is fine, side by side */
+main .ov-health{padding:0;gap:0;container-type:inline-size}.ov-health h2:not(.hidden){padding:14px 20px 10px;display:flex;gap:8px;align-items:center}
+.ov-count{font-size:12px;line-height:20px;min-width:20px;padding:0 6px;justify-content:center;border-radius:10px;background:color-mix(in srgb,currentColor 12%,var(--card))}
+main .ov-check{height:auto;border:0;border-radius:0;background:none;box-shadow:none;color:inherit;text-align:left;text-decoration:none;font-weight:400;white-space:normal}.ov-check:focus-visible{outline-offset:-3px}main .ov-check:hover{background:var(--hover)}
+.ov-warning{display:flex;gap:14px;align-items:center;justify-content:start;width:100%;padding:12px 20px;border-top:1px solid var(--line)!important}
+.ov-mark{display:grid;place-items:center;width:32px;height:32px;border-radius:9px;flex:none;background:color-mix(in srgb,currentColor 11%,var(--card))}.ov-mark svg{width:16px;height:16px}
+.ov-what{flex:1}.ov-what b{display:block;font-weight:500}.ov-what>span{display:block;font-size:13px;color:var(--muted)}.ov-what em{font-style:normal;font-weight:500}.ov-what em::after{content:"·";margin:0 6px;font-weight:400}
+.ov-go{display:inline-flex;gap:5px;align-items:center;flex:none;height:28px;padding:0 6px 0 10px;border:1px solid var(--edge);border-radius:7px;background:var(--card);font-size:13px;font-weight:500;white-space:nowrap}.ov-go svg{width:14px;height:14px;color:var(--muted)}
+.ov-fines{display:flex;flex-wrap:wrap;gap:1px;background:var(--line)}.ov-warning+.ov-fines{border-top:1px solid var(--line)}
+main .ov-fine{display:block;flex:1 1 0;min-width:132px;padding:12px 16px 13px;background:var(--card);position:relative}main .ov-fine:hover{background:color-mix(in srgb,var(--panel) 55%,var(--card))}main .ov-fine:first-child{padding-left:20px}
+.ov-fine>span:first-child{display:flex;gap:7px;align-items:center;font-size:13px;color:var(--muted)}.ov-fine>b{display:block;font-weight:500;line-height:1.4;margin-top:2px}.ov-fine .meter{position:absolute;inset:auto 16px 6px}.ov-fine:first-child .meter{left:20px}.ov-fine .meter .bar{height:3px}
+.ov-off{width:14px;height:14px;display:grid;place-items:center}.ov-off::before{content:"";width:8px;height:8px;border-radius:50%;border:1.5px solid var(--field)}
+/* what it does: the numbers in a list, and beside them the chart of the chosen one */
+main .ov-activity{padding-bottom:0;container-type:inline-size}.ov-both{display:grid;grid-template-columns:320px minmax(0,1fr);margin:0 -20px;border-top:1px solid var(--line)}
+.ov-numbers{border-right:1px solid var(--line);display:grid;grid-template-columns:minmax(0,1fr);gap:0;align-content:stretch}
+.ov-numbers button{display:grid;grid-template:"name line now" auto "peak line now" auto/minmax(0,1fr) 64px minmax(84px,auto);gap:0 12px;align-items:center;align-content:center;height:auto;min-height:56px;padding:7px 16px 7px 20px;border:0;border-radius:0;box-shadow:none;background:none;text-align:left;position:relative}
+.ov-numbers button+button{border-top:1px solid var(--line)}.ov-numbers button:hover{background:var(--hover)}.ov-numbers button[aria-pressed=true]{background:var(--panel)}.ov-numbers button[aria-pressed=true]::before{content:"";position:absolute;inset:0 auto 0 0;width:2px;background:var(--accent)}
+.ov-numbers :focus-visible{outline-offset:-3px}.ov-numbers :is(span,b){overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.ov-numbers button>span:first-child{grid-area:name;line-height:1.4}.ov-numbers b{grid-area:now;text-align:right;font-size:16px;font-weight:600;letter-spacing:-.015em}.ov-numbers b+span{grid-area:peak;font-size:12px;font-weight:400;line-height:1.4;color:var(--muted)}
+.ov-numbers svg{grid-area:line;display:block;width:100%;height:26px}.ov-numbers button:not([aria-pressed=true],:hover) svg{opacity:.7}
+.ov-chart{padding:14px 20px 12px;display:grid}.ov-chart .chart{display:grid;grid-template-rows:auto 1fr}.ov-chart .draw{min-height:320px}.ov-chart .chart svg{position:absolute;inset:0;height:100%}
+.ov-legend{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;margin-bottom:12px}.ov-legend .legend{margin:0;min-height:0;flex:1 1 auto}.ov-legend .help{font-size:13px}.ov-legend .help:empty{display:none}
 /* what is stored, and what is busy */
-.ov-half{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ov-half .head{flex-wrap:nowrap}.ov-half .head>div:first-child{flex:1}.ov-half .head button{flex:none}.ov-half .head p,.ov-hot p{font-variant-numeric:tabular-nums}
+.ov-half{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}.ov-half .head{flex-wrap:nowrap}.ov-half .head>div:first-child{flex:1}.ov-half .head button{flex:none}.ov-half .head p,.ov-hot p{font-variant-numeric:tabular-nums}
 .ov-table td.cut{max-width:0;width:40%}.ov-table .named{max-width:100%}.ov-track{display:block;height:6px;background:var(--panel);border-radius:3px}
-.ov-size{display:flex;gap:12px;align-items:center;justify-content:flex-end}.ov-size .ov-track{width:88px}.ov-size>span:last-child{min-width:56px}
-.ov-hot td.cut{width:30%}.ov-hot .share{max-width:320px}
-@media(min-width:1081px) and (max-width:1280px){.ov-half .ov-table :is(th,td):nth-child(2):nth-last-child(3){display:none}}
-@media(max-width:1280px){.ov-size .ov-track{width:48px}main .ov-now{grid-template-columns:minmax(0,1fr) 280px}}
-@media(max-width:1080px){.ov-half,main .ov-now{grid-template-columns:minmax(0,1fr)}.ov-size .ov-track{width:88px}.ov-health{border-left:0;border-top:1px solid var(--line);padding-bottom:6px}.ov-now.ill .ov-health{order:-1;border-top:0;border-bottom:1px solid var(--line)}.ov-chart .draw{min-height:240px}}
-@container(max-width:960px){.ov-numbers button{flex:1 1 24%}}
-@container(max-width:480px){.ov-numbers button,.ov-numbers button:first-child{flex:1 1 40%;padding-left:16px}.ov-numbers button:first-child svg{margin-left:-16px;width:calc(100% + 32px)}}
-@media(max-width:560px){.ov-chart .draw{min-height:200px}.ov-track,.ov-size .ov-track,.ov-table :is(th,td):nth-child(2):nth-last-child(3),.ov-hot :is(th,td):nth-child(3){display:none}main .ov-table :is(th,td){padding:0 8px}main .ov-table :is(th,td):first-child{padding-left:16px}main .ov-table :is(th,td):last-child{padding-right:16px}.ov-hot .share>span:first-child{width:auto}.ov-hot td.cut{width:44%}.ov-hot tbody td{height:52px}.ov-hot .named span{display:block;color:var(--muted);font-weight:400;font-size:13px;line-height:1.3}.ov-numbers button{padding-bottom:12px}.ov-numbers svg{display:none}.ov-address code span{display:none}.ov-address>:nth-child(2){flex:1}.ov-table .named svg{display:none}.ov-address{flex:1 1 100%}.ov-address code{flex:1}}
-.ov-half .empty button svg.s{color:inherit}
+.ov-size{display:flex;gap:12px;align-items:center;justify-content:flex-end}.ov-size .ov-track{width:72px}.ov-size>span:last-child{min-width:56px}
+.ov-hot td.cut{width:30%}.ov-hot .share{max-width:320px}.ov-hot .named b>span{color:var(--muted);font-weight:400}
+/* a server with nothing in it */
+.ov-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:4px -20px -16px;border-top:1px solid var(--line)}.ov-steps>div{display:grid;justify-items:start;align-content:start;grid-template-rows:auto auto 1fr auto;gap:4px;padding:20px}.ov-steps>div+div{border-left:1px solid var(--line)}
+.ov-steps>div>svg{width:20px;height:20px;margin-bottom:8px;color:var(--muted)}.ov-steps button{margin-top:14px}
+@media(min-width:861px) and (max-width:1280px){.ov-half .ov-table :is(th,td):nth-child(2):nth-last-child(3),.ov-half .ov-size .ov-track{display:none}}
+/* a tablet: the numbers stand above the chart */
+@container(max-width:860px){main .ov-fine{flex:1 1 30%;padding-inline:20px}main .ov-fine .meter{inset-inline:20px}.ov-fines:has(>:nth-child(4):last-child)>.ov-fine{flex-basis:40%}}
+@container(max-width:820px){.ov-both{grid-template-columns:minmax(0,1fr)}.ov-numbers{display:flex;flex-wrap:wrap;gap:1px;background:var(--line);border-right:0;border-bottom:1px solid var(--line)}
+.ov-numbers button{flex:1 1 23%;grid-template:"name" auto "now" auto "peak" auto/minmax(0,1fr);background:var(--card);padding:10px 20px}.ov-numbers button+button{border:0}.ov-numbers button:hover{background:color-mix(in srgb,var(--panel) 55%,var(--card))}.ov-numbers b{text-align:left;font-size:18px}.ov-numbers svg{display:none}
+.ov-numbers button[aria-pressed=true]::before{inset:auto 0 0;width:auto;height:2px}.ov-chart .draw{min-height:260px}}
+@container(max-width:480px){.ov-numbers button{flex:1 1 40%;padding-inline:16px}main .ov-fine{flex:1 1 40%;padding-inline:16px}main .ov-fine .meter{inset-inline:16px}.ov-chart .draw{min-height:210px}}
+@media(max-width:860px){.ov-half{grid-template-columns:minmax(0,1fr)}.ov-steps{grid-template-columns:minmax(0,1fr)}.ov-steps>div{grid-template:"sign title" auto "sign text" auto "sign button" auto/20px minmax(0,1fr);gap:2px 14px;padding:16px 20px}.ov-steps>div+div{border-left:0;border-top:1px solid var(--line)}.ov-steps svg:first-child{grid-row:1/4}.ov-steps>div>:not(:first-child){grid-column:2}.ov-steps button{margin-top:10px}}
+@media(max-width:560px){.ov-both{margin-inline:-16px}.ov-chart{padding-inline:16px}.ov-steps{margin:4px -16px -14px}.ov-steps>div{padding-inline:16px}
+.ov-addresses,.ov-head .head>.row,.ov-activity>.head>.row{width:100%}.ov-activity>.head>.row{flex-wrap:nowrap}.ov-activity .seg{flex:1}.ov-fine.ov-fine:first-child .meter{left:16px}.ov-address{flex:1 1 100%}.ov-address>:nth-child(2){flex:1}.ov-address code span{display:none}
+.ov-health h2:not(.hidden){padding-inline:16px}.ov-warning{padding-inline:16px;align-items:start}.ov-go{width:28px;padding:0;font-size:0;gap:0;justify-content:center;border-color:transparent;background:none}main .ov-fine:first-child{padding-left:16px}
+.ov-track,.ov-size .ov-track,.ov-table :is(th,td):nth-child(2):nth-last-child(3),.ov-hot :is(th,td):nth-child(3){display:none}main .ov-table :is(th,td){padding:0 8px}main .ov-table :is(th,td):first-child{padding-left:16px}main .ov-table :is(th,td):last-child{padding-right:16px}.ov-hot .share>span:first-child{width:auto}.ov-hot td.cut{width:44%}.ov-hot tbody td{height:52px}.ov-hot .named span{display:block;font-size:13px;line-height:1.3}.ov-table .named svg{display:none}}

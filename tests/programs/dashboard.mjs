@@ -3302,13 +3302,15 @@ const tests = {
 
   async "the overview: numbers that open charts, health, and what is stored"() {
     const server = await serve(), p = await open(server);
-    await p.waitForSelector("#app h2:text('No databases yet')");
-    await p.waitForSelector("#app h2:text('No buckets yet')");
+    // with nothing stored yet, it says how to begin
+    await p.waitForSelector(".ov-start h2:text('Your server is ready')");
+    same(await p.locator(".ov-start button").allInnerTexts(), ["Show the code", "New collection", "New bucket"]);
     same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
     await p.shot("overview-empty");
     await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
     await p.screen("users"); await p.screen("overview");
+    same(await p.locator(".ov-start").count(), 0);
     same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
     // each number opens its chart
     for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
