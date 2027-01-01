@@ -200,6 +200,39 @@ pub(super) fn cross_out(srv: &Server, name: &str, peer: &Peer, user: &Known, two
         r => r.map(|()| true),
     }
 }
+/// Crosses out a spare code for a sign-in. None: this can't be made sure now, so nobody may come in with it, and the code counts as before.
+pub(super) fn spend(srv: &Server, name: &str, peer: &Peer, user: &Known, two: &TwoStep, typed: &str) -> Option<bool> {
+    let code = kept(&plain(typed));
+    let tell = |o: &mut Vec<u8>| {
+        o.bin("secret", 0, &two.secret);
+        o.str("spare", &code);
+    };
+    let used = |o: &mut Vec<u8>| {
+        o.doc("used", &doc(tell));
+        // (not for longer than this server stays primary without the others: after that the code could not be given back)
+        o.doc("writeConcern", &doc(|o| {
+            o.str("w", "majority");
+            o.i32("wtimeout", 4000);
+        }));
+    };
+    let r = match said(srv, name, peer, user, used) {
+        Ok(r) => r,
+        Err(e) => return (e.code == crate::base::err::AUTHENTICATION_FAILED).then_some(false),
+    };
+    if get(&r, b"writeConcernError").is_none() {
+        return Some(true);
+    }
+    // (what is undone with a change of the primary is undone in this order, so the code is there either way)
+    let back = doc(|o| {
+        tell(o);
+        o.raw(ARRAY, b"left", &V::array(two.spare.iter().map(|c| V::str(c))).b);
+    });
+    _ = said(srv, name, peer, user, |o| {
+        o.doc("back", &back);
+        o.doc("writeConcern", &doc(|o| o.i32("w", 1)));
+    });
+    None
+}
 /// Keeps what belongs to this user's second step, or with nothing turns it off. The server runs the command itself, as the user.
 pub(super) fn keep(srv: &Server, name: &str, peer: &Peer, user: &Known, new: Option<&[u8]>) -> crate::base::err::Res<()> {
     run_it(srv, name, peer, user, |o| match new {
@@ -208,6 +241,9 @@ pub(super) fn keep(srv: &Server, name: &str, peer: &Peer, user: &Known, new: Opt
     })
 }
 fn run_it(srv: &Server, name: &str, peer: &Peer, user: &Known, what: impl FnOnce(&mut Vec<u8>)) -> crate::base::err::Res<()> {
+    said(srv, name, peer, user, what).and_then(run::sure).map(|_| ())
+}
+fn said(srv: &Server, name: &str, peer: &Peer, user: &Known, what: impl FnOnce(&mut Vec<u8>)) -> crate::base::err::Res<Vec<u8>> {
     let ((who, db), _) = user;
     let body = doc(|o| {
         o.str("twoStep", who);
@@ -216,7 +252,7 @@ fn run_it(srv: &Server, name: &str, peer: &Peer, user: &Known, what: impl FnOnce
     });
     let mut sess = run::session(srv, name, peer, Some(user));
     (sess.person, sess.makes_keys) = (true, true);
-    run::ask_surely(srv, &mut sess, &body).map(|_| ())
+    run::ask(srv, &mut sess, &body)
 }
 /// The second step of this user, with their id.
 pub(super) fn of(srv: &Server, user: &str, db: &str) -> Option<([u8; 16], Option<TwoStep>)> {

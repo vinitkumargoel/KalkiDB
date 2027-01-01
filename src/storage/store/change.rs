@@ -37,14 +37,22 @@ fn unbuilt(c: &Coll, d: &Data) -> Res<()> {
     }
 }
 impl Db {
+    /// A new collection, or the one that has this name already.
     pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
+        self.create_or(ns, options, |c| Ok(c.clone()))
+    }
+    /// A new collection, for who is going to fill it: never one that somebody else has made.
+    pub fn create_new(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
+        self.create_or(ns, options, |_| err(NAMESPACE_EXISTS, format!("a collection {ns} already exists")))
+    }
+    fn create_or(&self, ns: &str, options: Options, there: impl FnOnce(&Arc<Coll>) -> Res<Arc<Coll>>) -> Res<Arc<Coll>> {
         check_ns(ns).or_else(|e| err(INVALID_NAMESPACE, e))?;
         if work::movable() {
             return err(OFFLOAD, ""); // this waits for the disk
         }
         let mut cat = self.change_catalog();
         if let Some(c) = cat.colls.get(ns) {
-            return Ok(c.clone());
+            return there(c);
         }
         cat.other_case(ns)?;
         let view = options.view.is_some();

@@ -38,7 +38,16 @@ impl Look {
         Look(c.options().to_doc(), d.ready().map(|i| i.def.to_doc()).collect())
     }
 }
-struct Live(String);
+/// The name of a collection that is being filled, which nobody can guess. As long as this is there, `sweep` leaves it alone.
+pub struct Live(pub String);
+impl Live {
+    pub fn new(db: &str) -> Live {
+        let hex = crate::base::hash::hex(&new_uuid());
+        let name = format!("{db}.{TEMP}{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        own().filling.lock().unwrap().push(name.clone());
+        Live(name)
+    }
+}
 impl Drop for Live {
     fn drop(&mut self) {
         own().filling.lock().unwrap().retain(|n| *n != self.0);
@@ -51,7 +60,7 @@ impl Drop for Temp {
         }
     }
 }
-/// Drops what an $out left behind that did not come to its end, because its server crashed or is not primary any more.
+/// Drops what an $out or convertToCapped left behind that did not come to its end, because its server crashed or is not primary any more.
 pub fn sweep(db: &Db) {
     let made = |ns: &str| ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP)).is_some_and(|x| matches!(x.len(), 32 | 36) && x.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
     let all: Vec<String> = db.catalog().map(|c| c.colls.keys().filter(|ns| made(ns)).map(|ns| ns.to_string()).collect()).unwrap_or_default();
@@ -139,11 +148,8 @@ impl Out {
         }
         let first = if old.is_none() { options.series.as_ref().and_then(Series::index) } else { None };
         let look = old.as_ref().map(|c| c.look().map(|d| Look::of(c, &d))).transpose()?;
-        let hex = crate::base::hash::hex(&new_uuid());
-        let name = format!("{}.{TEMP}{}-{}-{}-{}-{}", self.db, &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
-        let live = Live(name.clone());
-        own().filling.lock().unwrap().push(name);
-        let c = db.create(&live.0, options)?;
+        let live = Live::new(&self.db);
+        let c = db.create_new(&live.0, options)?;
         env.run.writes.changes += 1;
         let defs = look.as_ref().map_or(vec![], |l| l.1.clone());
         self.temp = Some(Temp { db: db.clone(), c: c.clone(), _live: live, old: look });

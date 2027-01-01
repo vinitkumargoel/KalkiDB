@@ -428,10 +428,9 @@ impl Ask<'_> {
             Some(refuse("403 Forbidden", why))
         };
         let known = ((u.name.clone(), u.db.clone()), u.id);
-        let cross_out = |step| second::cross_out(self.srv, NAME, &self.peer, &known, two, code, step);
         match self.board.second.check(u.id, two, code) {
             // (a member that can't write has only its own memory to go by)
-            Checked::Right(step) => match cross_out(Some(step)) {
+            Checked::Right(step) => match second::cross_out(self.srv, NAME, &self.peer, &known, two, code, Some(step)) {
                 Ok(false) => wrong("That code is wrong, or has been used."),
                 _ => None,
             },
@@ -442,10 +441,10 @@ impl Ask<'_> {
                 Some(a)
             }
             // a spare code counts once, so it has to be crossed out before it lets anyone in
-            Checked::Spare => match cross_out(None) {
-                Ok(true) => None,
-                Ok(false) => wrong("That code is wrong, or has been used."),
-                Err(_) => wrong("A spare code can't be used on this member of the set. Sign in on the primary, or type a code from your app."),
+            Checked::Spare => match second::spend(self.srv, NAME, &self.peer, &known, two, code) {
+                Some(true) => None,
+                Some(false) => wrong("That code is wrong, or has been used."),
+                None => wrong("A spare code can't be used here now, and this one still counts. Sign in on the primary of the set, wait until most of its members can be reached, or type a code from your app."),
             },
         }
     }
