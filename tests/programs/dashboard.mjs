@@ -2676,7 +2676,7 @@ const tests = {
     await p.focus(".who"); await p.keyboard.press("Enter"); await p.waitForSelector("#pop:popover-open");
     const seen = [await now()];
     await p.keyboard.press("ArrowDown"); seen.push(await now()); await p.keyboard.press("s"); seen.push(await now()); await p.keyboard.press("ArrowDown"); seen.push(await now());
-    same(seen, ["Light", "Dark", "System", "Light"]);
+    same(seen, ["Light", "Dark", "System", "Settings"]);
     await p.keyboard.press("Escape");
     same([await p.locator("#pop:popover-open").count(), await p.evaluate(() => document.activeElement.className)], [0, "who"]);
     await p.click(".who"); await p.click("#pop >> text=Dark");
