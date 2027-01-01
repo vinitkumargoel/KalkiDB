@@ -395,7 +395,7 @@ function showDoc(keep = false) {
   $$(".now[data-row]").forEach(r => r.classList.remove("now"));
   if (!X.doc) return;
   if (X.doc.at >= 0) $(`[data-row="${X.doc.at}"]`)?.classList.add("now");
-  if (keep) $(".x-pbody", e).scrollTop = y; else if (innerWidth > 860 || X.doc.at == null) ($("#doc", e) && X.doc.at == null ? $("#doc", e) : $("[data-act=xclosedoc]", e)).focus({ preventScroll: true });
+  if (keep) $(".x-pbody", e).scrollTop = y; else if (innerWidth > 760 || X.doc.at == null) ($("#doc", e) && X.doc.at == null ? $("#doc", e) : $("[data-act=xclosedoc]", e)).focus({ preventScroll: true });
 }
 /** Where two documents differ: the path, what was there and what is. */
 function changesIn(a, b, path = []) {
