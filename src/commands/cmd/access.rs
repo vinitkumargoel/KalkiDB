@@ -170,7 +170,7 @@ impl<'a> Cx<'a> {
         guard::restore(self);
         self.refresh()?;
         if n != Need::None && cluster_part::part() == Part::Router && !self.sess.users.is_empty() {
-            crate::sharding::permit::fresh(self)?;
+            crate::sharding::router::fresh(self)?;
         }
         if cluster_part::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
             guard::act_as(self)?;
