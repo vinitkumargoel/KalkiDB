@@ -14,7 +14,7 @@ told, bad = collections.Counter(), []
 def ask(q):
     for _ in range(3):
         try:
-            list(a.aggregate(q, allowDiskUse=True))
+            list(a.aggregate(q, allowDiskUse=True, maxTimeMS=15000))   # (with tiny segments hardly any blocks are kept, and a sort may take minutes)
             told["ok"] += 1
         except pymongo.errors.PyMongoError as e:
             told[f"{type(e).__name__} {getattr(e, 'code', None)}"] += 1
@@ -27,7 +27,7 @@ for name, q in {
     "$sort": [{"$sort": {"pad": 1, "x": 1}}, {"$group": {"_id": None, "n": {"$sum": 1}, "f": {"$first": "$x"}}}],
 }.items():
     began = time.time()
-    attempt(lambda: list(a.aggregate(q, allowDiskUse=True)))
+    attempt(lambda: list(a.aggregate(q, allowDiskUse=True, maxTimeMS=3000)))
     if time.time() - began > 2:
         print(f"{name}: left out, this build keeps hardly any blocks and reads them again for each document")
         continue
