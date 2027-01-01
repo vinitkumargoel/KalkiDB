@@ -186,10 +186,10 @@ impl Key {
     pub fn expired(&self) -> bool {
         self.expires.is_some_and(|t| t <= now_ms())
     }
-    /// Is this still the key that its user has? It may have been replaced or deleted since it was looked at.
-    pub fn is_current(&self, cat: &Catalog) -> bool {
+    /// This key as its user has it now. None: it has been replaced or deleted since it was looked at.
+    pub fn now(&self, cat: &Catalog) -> Option<Key> {
         let now = self.kind.user(cat, &self.id).ok().and_then(|u| Key::of(self.kind, u, self.kind.settings(u)?));
-        now.is_some_and(|k| k.user == self.user && k.sum == self.sum)
+        now.filter(|k| k.user == self.user && k.sum == self.sum)
     }
     pub fn barred(&self, cat: &Catalog, client: IpAddr, server: IpAddr) -> Option<Barred> {
         match () {

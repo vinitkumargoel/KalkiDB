@@ -3,6 +3,7 @@ import http.client
 from door_lab import *
 
 d = Doors("--setParameter", "maxSessions=60")
+d.set_of_one()
 db = d.c.shop
 WRITE = {"db": "shop", "level": "write"}
 a, b = d.program(WRITE, limits={"once": 64, "minute": 100000, "seconds": 60}), d.program(WRITE, limits={"once": 64, "minute": 100000, "seconds": 60})
@@ -23,7 +24,8 @@ for _ in range(130):
 if 200 not in codes:
     setup(f"{codes} {said}")
 check(list(codes) == [200], f"many transactions one after the other need no more sessions: {codes}")
-check(not isinstance(attempt(lambda: pymongo.MongoClient("127.0.0.1", d.s.port, username="boss", password="pw", directConnection=True, retryWrites=False).shop.orders.insert_one({}, session=d.c.start_session())), str), "others still get a session")
+said = attempt(lambda: db.orders.insert_one({"_id": "other"}).inserted_id)
+check(said == "other", f"others still get a session: {said[:120]}")
 
 # a key that is stopped while its request is on its way
 body = json.dumps({"$db": "shop", "insert": "orders", "documents": [{"_id": "late"}]}).encode()

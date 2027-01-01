@@ -402,10 +402,11 @@ impl Db {
                 std::fs::hard_link(&file, keep)?;
             }
         }
-        write_doc(&file, &o).or_else(|e| {
-            // On a full disk this may be what makes room. The file for a quick start is of no more use once the server runs.
-            if crate::base::sys::no_space(&e) && std::fs::remove_file(self.dir.join("start")).is_ok() { write_doc(&file, &o) } else { Err(e) }
-        })?;
+        write_doc(&file, &o)?;
+        if !self.log.replicated() {
+            // Room for the next one: a collection can be dropped on a full disk then. (A set's log has the change, which will do.)
+            _ = crate::base::sys::private_to_write(&self.dir.join("catalog.new")).and_then(|mut f| io::Write::write_all(&mut f, &vec![0; o.len() + 8]));
+        }
         cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);

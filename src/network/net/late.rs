@@ -135,11 +135,11 @@ impl Loop {
         });
         drop(heard);
         // streams that have much to read come last, and not all in one round: the other clients of this thread are waiting
-        list.sort_by_key(|&fd| self.conns[fd].as_ref().is_some_and(|c| c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::More))));
+        list.sort_by_key(|&fd| self.conns[fd].as_ref().is_some_and(|c| c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::At(_)))));
         let (mut began, mut put_off) = (None::<Instant>, vec![]);
         for fd in list {
             let Some(c) = &mut self.conns[fd] else { continue };
-            if c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::More)) && began.get_or_insert_with(Instant::now).elapsed() > ROUND {
+            if c.sleeps.as_ref().is_some_and(|s| matches!(s.news, News::At(_))) && began.get_or_insert_with(Instant::now).elapsed() > ROUND {
                 put_off.push(fd);
                 continue;
             }

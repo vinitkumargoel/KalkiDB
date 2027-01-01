@@ -121,7 +121,7 @@ impl<'a> Runner<'a> {
     fn may(&self) -> Result<(), No> {
         let (c, k) = (self.c, &self.c.app.key);
         let Ok(cat) = c.srv.db.catalog() else { return Ok(()) };
-        if k.is_current(&cat) && k.barred(&cat, c.peer.client, c.peer.server).is_none() {
+        if k.now(&cat).is_some_and(|k| k.barred(&cat, c.peer.client, c.peer.server).is_none()) {
             return Ok(());
         }
         Err(No::new("403 Forbidden", UNAUTHORIZED, "This key has been stopped, replaced or changed, or has expired, since the request began."))

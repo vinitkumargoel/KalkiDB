@@ -14,6 +14,20 @@ class Doors:
         self.web = dashboard.Web(self.dash)
         until(lambda: self.web.sign_in(pwd="pw") == "ok")
 
+    def set_of_one(self):
+        """Starts it again as a replica set of one member, which has transactions."""
+        self.c.close()
+        self.s.stop()
+        key = os.path.join(servers.folder(), "key")
+        with open(key, "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
+            f.write("k" * 40)
+        self.s.more = [*self.s.more, "--replSet", "one", "--keyFile", key]
+        self.s.start()
+        self.c = pymongo.MongoClient("127.0.0.1", self.s.port, username="boss", password="pw", directConnection=True)
+        self.c.admin.command("replSetInitiate", {"_id": "one", "members": [{"_id": 0, "host": f"127.0.0.1:{self.s.port}"}]})
+        until(lambda: self.c.admin.command("hello")["isWritablePrimary"])
+        until(lambda: self.web.sign_in(pwd="pw") == "ok")
+
     def manage(self, page, do, **more):
         r = self.web.ask(page, {"do": do, **more})
         if isinstance(r, int) or r["ok"] != 1:
