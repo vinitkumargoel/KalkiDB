@@ -2,7 +2,7 @@
 use super::Trouble;
 use crate::backups::vault::s3::{Conn, Host};
 use crate::doors::files::events::post::{self, AWAY, NO_TLS, Until};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use std::io::{Read, Write};
 
 /// The longest answer that is read.

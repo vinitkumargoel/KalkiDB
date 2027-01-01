@@ -5,7 +5,7 @@ use super::scram::{Hash, Scram};
 use super::settings::Target;
 use super::{Note, Sent, Talk, Trouble};
 use crate::base::hash::crc32c;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 

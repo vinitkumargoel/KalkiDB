@@ -19,6 +19,8 @@ pub const IN_PLACE: bool = true;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
 pub(super) const MAXRSS: i64 = 1;
 pub(super) const KEEPIDLE: i32 = libc::TCP_KEEPIDLE;
+/// The setting for how long what was sent may go unconfirmed, and how many of its units make a second.
+pub(super) const UNCONFIRMED: (i32, i32) = (libc::TCP_USER_TIMEOUT, 1000);
 
 // ---- many sockets at once ----
 

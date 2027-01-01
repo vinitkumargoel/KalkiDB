@@ -5,7 +5,7 @@ What a server needs before other machines may reach it, the most important first
 ## In short
 
 1. Leave it on `127.0.0.1`, or start it with `--auth`. It refuses other addresses without one of the two.
-2. Make the first user at once, from the same machine.
+2. Make the first user at once, from the same machine, and before a [tunnel](tunnels.md#make-the-first-user-before-the-tunnel) leads there.
 3. Give each application a user of its own, with rights for its own database only.
 4. Turn on TLS as soon as connections leave the machine.
 5. Let only the machines that need it reach its ports.
@@ -15,7 +15,7 @@ What a server needs before other machines may reach it, the most important first
 
 - **Sign-in is off by default**, as in MongoDB, so every program and user on the machine can read and change everything. `--auth` turns it on.
 - **The first user:** while there is none, a connection from the same machine may make one, and nothing else. That ends with the first user. `KALKIDB_ROOT_USERNAME` with
-  `KALKIDB_ROOT_PASSWORD_FILE` does it at the start. If they are misspelled, incomplete or empty, the server doesn't start.
+  `KALKIDB_ROOT_PASSWORD_FILE` does it at the start. Beside Tailscale, `cloudflared` and the like it is the only way, as what they bring in looks like a connection from the same machine. If they are misspelled, incomplete or empty, the server doesn't start.
 - **Few rights:** `{ role: "readWrite", db: "shop" }` is enough for most applications. `root` is for people. Whoever has `userAdmin` on `admin`, or `userAdminAnyDatabase`,
   can give themselves everything.
 - **Wrong passwords** are slowed down: after 10 for a name from one address within a minute, or 2 when the address has sent many for other names, each further one waits for 1 to 2 seconds before it is looked at. An address that sends very many for different names gets 10 tries a second for all that have not signed in there within a day. That stops guessing, but not a password that others know, so
@@ -42,6 +42,8 @@ What a server needs before other machines may reach it, the most important first
   The same holds for [event targets](event-targets.md), such as Kafka and PostgreSQL. A password goes to them over TLS, or without it only to addresses that are named there.
 - **Copies of buckets on other servers** have the same limit, with `--bucketCopiesTo`. Give a copy a key of the other server that may only use that one bucket.
 - **Services that change files as they are read** get those files, so only an administrator can say where they are, and the same rule holds for their addresses. [More about them](files.md#change-a-file-as-it-is-read)
+
+- **Tailscale and Cloudflare Tunnel** need no open port. [How to set them up](tunnels.md), and what the server has to know of them.
 
 ## Replica sets and clusters
 

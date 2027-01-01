@@ -24,6 +24,9 @@ pub const IN_PLACE: bool = false;
 /// Usage counts the most memory in units of so many parts of a kilobyte.
 pub(super) const MAXRSS: i64 = 1024;
 pub(super) const KEEPIDLE: i32 = libc::TCP_KEEPALIVE;
+/// The setting for how long what was sent may go unconfirmed (TCP_RXT_CONNDROPTIME, which libc doesn't name), and how many of its units make a
+/// second.
+pub(super) const UNCONFIRMED: (i32, i32) = (0x80, 1);
 
 unsafe extern "C" {
     fn mach_vm_read_overwrite(task: libc::mach_port_t, at: u64, n: u64, to: u64, got: *mut u64) -> i32;

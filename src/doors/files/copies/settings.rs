@@ -18,7 +18,7 @@ use crate::commands::rights::On;
 use crate::doors::files::events::{self, post};
 use crate::doors::files::{BUCKETS, COPIES, DB, Files, OBJECTS};
 use crate::doors::keys::{Changing, ask_for_key};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::run;
 use crate::doors::web_server::lock;
 use crate::storage::people::KEEPS;

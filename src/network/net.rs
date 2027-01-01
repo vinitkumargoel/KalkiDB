@@ -14,6 +14,7 @@ use crate::base::threads::STACK;
 use crate::base::work::Mem;
 use crate::commands::cmd::{Server, Session, Who};
 use crate::commands::status::Stats;
+use crate::network::proxies::Proxies;
 use crate::network::unread::Unread;
 use conn::{Conn, Line, would_block};
 pub use jobs::Job;
@@ -23,7 +24,7 @@ use strangers::Strangers;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -186,6 +187,16 @@ struct Loop {
 fn client(e: &sys::Event) -> Option<u64> {
     Some(e.token()).filter(|t| *t < LISTENER)
 }
+/// Tunnels and load balancers that may say whose connection they pass on (--proxy). Static, as there is one server in a process that has any.
+static FRONT: OnceLock<Proxies> = OnceLock::new();
+
+/// Believes these from now on. To be called before the port is served.
+pub fn believe(front: Proxies) {
+    if front.is_here() {
+        crate::commands::first::passed_on();
+    }
+    _ = FRONT.set(front);
+}
 /// Takes one new connection. False: there is none, or it failed.
 fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<Strangers>) -> bool {
     let (sock, addr) = match l.accept() {
@@ -217,10 +228,11 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<St
     let server = sock.local_addr().map_or(addr.ip(), |a| a.ip()).to_canonical();
     let who = Arc::new(Who { addr: addr.to_string(), ..Default::default() });
     let id = srv.clients.enter(&who);
-    // who comes from this machine may make the first user
+    // who comes from this machine may make the first user (commands/first.rs)
+    let front = FRONT.get().is_some_and(|f| f.has(client));
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
     let stranger = Some(strangers.enter(sys::sock(&sock), client));
-    let c = Conn { held: Unread::default(), stranger, early: 0, sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), used: false, turned: false, gone };
+    let c = Conn { held: Unread::default(), stranger, early: 0, front: front.then(Vec::new), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), used: false, turned: false, gone };
     let stands = srv.db.log.stands();
     let w = all.iter().min_by_key(|w| (w.held_up(stands), w.spare, w.conns.load(Relaxed))).unwrap();
     w.conns.fetch_add(1, Relaxed);

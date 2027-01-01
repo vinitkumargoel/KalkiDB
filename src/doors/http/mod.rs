@@ -15,7 +15,7 @@ use crate::commands::cmd::Server;
 use crate::commands::recent;
 use crate::doors::keys::Barred;
 use crate::doors::limits::Unknown;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::web_server::{self, Answer, MAX_WASTE, Method, Peer, Programs, Request, Rules, Service, Visit, Who};
 use crate::types::bson::*;
 use apps::App;

@@ -132,6 +132,12 @@ fn serve() {
     let all = srv.db.colls();
     let (colls, docs) = (all.len(), all.iter().map(|c| c.read().ids.count).sum::<usize>());
     make_root(&o, &srv);
+    if let Some(p) = o.proxies.take() {
+        net::believe(p);
+    }
+    if o.auth && srv.repl.is_none() && !srv.settled.load(Relaxed) {
+        crate::commands::first::tell();
+    }
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
     if o.port == 0 {
@@ -301,7 +307,7 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     let listen = |at: &str, what| web_server::listen(at, auth, what);
     let mut others = dashboard::Others { console: Some(Box::new(crate::terminal::shell::console::Consoles::default())), ..Default::default() };
     if let Some(at) = &o.mcp {
-        let first = listen(at, "the door for agents").and_then(|l| agents::open(srv, l));
+        let first = listen(at, "the door for agents").and_then(|l| agents::open(srv, l, o.mcp_proxies.take().unwrap_or_default()));
         others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
     }
     if let Some(at) = &o.http {
@@ -316,11 +322,11 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     if let Some(at) = &o.sftp {
-        let first = listen(at, "the door for SFTP").and_then(|l| sftp::open(srv, l));
+        let first = listen(at, "the door for SFTP").and_then(|l| sftp::open(srv, l, o.sftp_proxies.take().unwrap_or_default()));
         others.sftp = Some(first.unwrap_or_else(|e| quit(format!("--sftp {at}: {e}"))));
     }
     if let Some(at) = &o.metrics {
-        let first = listen(at, "the door for Prometheus").and_then(|l| metrics::open(srv, l));
+        let first = listen(at, "the door for Prometheus").and_then(|l| metrics::open(srv, l, o.metrics_proxies.take().unwrap_or_default()));
         others.metrics = Some(first.unwrap_or_else(|e| quit(format!("--metrics {at}: {e}"))));
     }
     files::tend(srv);

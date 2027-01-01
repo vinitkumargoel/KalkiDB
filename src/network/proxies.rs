@@ -1,6 +1,7 @@
-//! Web servers in front of a door, which pass on the requests of others: whose word is believed on where a request comes from.
+//! Web servers and tunnels in front of this server, which pass on the requests and connections of others: whose word is believed on where
+//! these come from.
 use crate::commands::auth;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Their addresses and networks.
 #[derive(Default)]
@@ -13,6 +14,10 @@ impl Proxies {
             Some(p) => Err(format!("{p} is no address or network")),
             None => Ok(Proxies(all)),
         }
+    }
+    /// Is one of this machine's own addresses among them?
+    pub fn is_here(&self) -> bool {
+        self.has(Ipv4Addr::LOCALHOST.into()) || self.has(Ipv6Addr::LOCALHOST.into())
     }
     /// Is this one of them?
     pub fn has(&self, ip: IpAddr) -> bool {

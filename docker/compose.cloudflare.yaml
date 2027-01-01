@@ -1,9 +1,21 @@
-# KalkiDB behind a Cloudflare Tunnel. It adds to compose.yaml, which has to be beside it: docs/http.md explains it.
+# KalkiDB behind a Cloudflare Tunnel. It adds to compose.yaml, which has to be beside it: docs/tunnels.md explains it.
 # docker compose -f compose.yaml -f compose.cloudflare.yaml up -d --wait
 services:
   kalkidb:
-    # the tunnel's network is believed when it says where a request comes from
-    command: ["--dashboard", "0.0.0.0:28017", "--http", "0.0.0.0:30017", "--httpProxy", "172.30.17.0/24"]
+    # all services are open to the tunnel. Which of them anyone outside can reach is for the routes of the tunnel to say. Its network is
+    # believed when it says where a request comes from
+    command:
+      - --dashboard=0.0.0.0:28017
+      - --dashboardProxy=172.30.17.0/24
+      - --http=0.0.0.0:30017
+      - --httpProxy=172.30.17.0/24
+      - --s3=0.0.0.0:31017
+      - --s3Proxy=172.30.17.0/24
+      - --mcp=0.0.0.0:29017
+      - --mcpProxy=172.30.17.0/24
+      - --metrics=0.0.0.0:32017
+      - --metricsProxy=172.30.17.0/24
+      - --sftp=0.0.0.0:33017
     networks: [default, tunnel]
   cloudflared:
     image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4

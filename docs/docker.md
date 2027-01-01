@@ -73,7 +73,7 @@ command: ["--tlsMode", "requireTLS", "--tlsCertificateKeyFile", "/run/secrets/se
 
 ### A domain, and Cloudflare Workers
 
-[http.md](http.md#with-docker-compose) puts a Cloudflare Tunnel beside the server with a second Compose file.
+[http.md](http.md#with-docker-compose) puts a Cloudflare Tunnel beside the server with a second Compose file, and [tunnels.md](tunnels.md#with-docker-compose) does the same with Tailscale.
 
 ### Files, as with S3
 

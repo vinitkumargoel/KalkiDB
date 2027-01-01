@@ -106,7 +106,7 @@ This list of calls, unlike the one of changes, is an ordinary collection that ad
   attack. Be careful with an agent that reads text from strangers and can also send messages or change something, and let it ask before each change.
 - **What an agent reads goes to the company that runs its model.** Hide what must not leave.
 - **The key is a password.** The server keeps only its SHA-256. On other machines (`--mcp 0.0.0.0:29017`), use `--tlsMode requireTLS` or a web
-  server with `https` in front; the server warns in its log otherwise. Behind another web server, limits by address see that server's address.
+  server with `https` in front; the server warns in its log otherwise. Behind another web server or a [tunnel](tunnels.md), name it with `--mcpProxy 127.0.0.1`, or limits by address see that server's address.
 - In a replica set, start each member with `--mcp`. Agents are the same on all of them. Sharded clusters can't be used by agents yet.
 - Each agent is a user `agent.<id>` in the database `$external`, with a role of the same name in `admin`. Leave both to the page.
 

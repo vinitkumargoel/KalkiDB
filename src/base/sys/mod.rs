@@ -48,3 +48,18 @@ pub const NICE: i32 = 5;
 pub const PAGE: usize = 4096;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("KalkiDB needs Linux, macOS or Windows. On other systems it runs in a container: see docs/docker.md");
+
+/// The names of the programs that run on this machine, or in this container, as far as the system tells. On Linux they are cut after 15 bytes.
+pub fn programs() -> Vec<String> {
+    if cfg!(target_os = "linux") {
+        let Ok(all) = std::fs::read_dir("/proc") else { return vec![] };
+        let is = |f: &std::fs::DirEntry| f.file_name().to_string_lossy().starts_with(|c: char| c.is_ascii_digit());
+        // (pid (name) state ...; one that has ended and whose parent has not asked for it yet is a Z)
+        let name = |s: &String| s.split_once('(')?.1.rsplit_once(") ").filter(|(_, state)| !state.starts_with('Z')).map(|(name, _)| name.to_string());
+        return all.flatten().filter(is).filter_map(|f| std::fs::read_to_string(f.path().join("stat")).ok()).filter_map(|s| name(&s)).collect();
+    }
+    let (list, options) = if cfg!(windows) { ("tasklist", &["/fo", "csv", "/nh"][..]) } else { ("/bin/ps", &["-axco", "comm="][..]) };
+    let Ok(said) = std::process::Command::new(list).args(options).stdin(std::process::Stdio::null()).output() else { return vec![] };
+    // (Windows puts quotes around each name, and more behind it)
+    String::from_utf8_lossy(&said.stdout).lines().map(|l| l.trim().trim_start_matches('"').split('"').next().unwrap_or("").to_string()).collect()
+}

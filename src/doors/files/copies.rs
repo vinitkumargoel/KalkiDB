@@ -29,7 +29,7 @@ use super::{COPIES, Card, Files};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::Server;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
 use std::collections::{BTreeSet, HashMap, HashSet};

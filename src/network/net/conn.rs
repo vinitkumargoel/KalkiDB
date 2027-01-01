@@ -2,15 +2,16 @@
 use crate::base::sys;
 use crate::base::waits;
 use crate::base::work::{Bulky, Mem};
-use crate::commands::cmd::{MAX_STRANGER, Server, Session};
+use crate::commands::cmd::{MAX_STRANGER, Server, Session, Who};
 use crate::commands::owed::{Owed, Tail};
 use crate::network::news::{News, Waits};
+use crate::network::passed::{self, Head};
 use crate::network::tls::Secure;
 use super::strangers::Entry;
 use crate::network::unread::Unread;
 use crate::types::bson::MAX_MSG;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -29,6 +30,8 @@ pub(super) struct Conn {
     pub(super) stranger: Option<Entry>,
     /// Bytes it has sent that say nothing yet, such as a part of its TLS greeting.
     pub(super) early: usize,
+    /// Someone who passes on connections is at the other end (--proxy), and may say first whose this is: what has come of that.
+    pub(super) front: Option<Vec<u8>>,
     pub(super) sock: TcpStream,
     pub(super) line: Line,
     /// Away while a pool thread runs the connection's command.
@@ -134,9 +137,34 @@ impl Conn {
         if n == 0 {
             return Ok(false);
         }
+        let whole;
+        let mut p = &buf[..n];
+        if let Some(mut had) = self.front.take() {
+            had.extend_from_slice(p);
+            match passed::head(&had) {
+                Head::Part => {
+                    self.early = had.len();
+                    self.front = Some(had);
+                    return Ok(true);
+                }
+                Head::Broken => return Ok(false),
+                Head::None => {}
+                Head::Whole(n, from) => {
+                    had.drain(..n);
+                    self.comes_from(srv, from);
+                }
+            }
+            self.early = 0;
+            whole = had;
+            p = &whole;
+            if p.is_empty() {
+                return Ok(true);
+            }
+        }
+        let n = p.len();
         if let Line::New = self.line {
-            self.line = match (crate::network::tls::hello(&buf[..n]), &srv.tls) {
-                (true, Some(t)) => Line::Tls(Box::new(Secure::new(t, &buf[..n])?)),
+            self.line = match (crate::network::tls::hello(p), &srv.tls) {
+                (true, Some(t)) => Line::Tls(Box::new(Secure::new(t, p)?)),
                 (true, None) => return Ok(false), // it would wait for an answer to its greeting
                 (false, Some(t)) if t.mode() == 3 => return Ok(false),
                 (false, _) => Line::Plain,
@@ -145,16 +173,26 @@ impl Conn {
         let had = v.len();
         match &mut self.line {
             Line::Tls(s) => {
-                if let Some(met) = s.take(&self.sock, &buf[..n], srv.tls.as_ref().unwrap(), v)? {
+                if let Some(met) = s.take(&self.sock, p, srv.tls.as_ref().unwrap(), v)? {
                     // still here: no command can have run before the handshake was over
                     let sess = self.sess.as_mut().unwrap();
                     (sess.cert, sess.line) = (met.cert, met.bound);
                 }
                 self.early = if v.len() > had { 0 } else { self.early + n };
             }
-            _ => v.extend_from_slice(&buf[..n]),
+            _ => v.extend_from_slice(p),
         }
         Ok(true)
+    }
+    /// The one at the other end passes it on from there.
+    fn comes_from(&mut self, srv: &Server, from: Option<SocketAddr>) {
+        let Some(sess) = &mut self.sess else { return };
+        sess.local = false;
+        let Some(from) = from else { return };
+        let who = Arc::new(Who { addr: from.to_string(), ..Default::default() });
+        srv.clients.known(sess.id, &who);
+        (sess.who, sess.client) = (who, from.ip());
+        self.stranger = self.stranger.take().map(|e| e.comes_from(from.ip()));
     }
     /// Sends as much of p as the client takes for now.
     pub(super) fn send(&mut self, p: &[u8]) -> io::Result<usize> {

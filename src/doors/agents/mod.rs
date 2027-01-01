@@ -17,21 +17,23 @@ use super::web_server::{self, Answer, MAX_WASTE, Method, Peer, Request, Rules, S
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::commands::recent;
+use crate::network::proxies::Proxies;
 use agent::{Agent, Mode};
 use log::End;
 use std::collections::HashMap;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const RULES: Rules = Rules { most: 128, most_idle: 32, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(10), programs: None };
 const MAX_BODY: usize = 1 << 20;
 
-/// Lets agents in from now on, at the address that it returns and the others.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> {
+/// Lets agents in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
+/// requests come from is believed.
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::Result<SocketAddr> {
     recent::start(srv);
-    web_server::start(srv, all, "mcp", Door::default(), |at, url| {
+    web_server::start(srv, all, "mcp", Door { proxies, ..Door::default() }, |at, url| {
         report::say('I', "CONTROL", &format!("agents can connect to {url}/mcp"));
         web_server::warn_if_open(srv, at, "mcp", "agents");
     })
@@ -43,6 +45,7 @@ struct Door {
     /// By the user of each.
     uses: Mutex<HashMap<[u8; 16], Use>>,
     unknown: Unknown,
+    proxies: Proxies,
 }
 #[derive(Default)]
 struct Use {
@@ -151,8 +154,12 @@ impl Service for Door {
     fn rules(&self) -> &'static Rules {
         &RULES
     }
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.has(ip)
+    }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
-        let (srv, peer) = (v.server().clone(), v.peer().clone());
+        let (srv, from) = (v.server().clone(), v.peer().clone());
+        let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
         match self.admit(&srv, r, &peer) {
             Ok(a) => {
                 let body = v.body(r.len)?;
