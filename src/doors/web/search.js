@@ -29,13 +29,15 @@ const ABOUT = {
   replication: ["The members of the replica set, and how far behind they are.", "replica set secondary primary"],
   sharding: ["Shards, the balancer, and where each collection and database is.", "shard cluster router chunk zone scale"],
   changes: ["Who changed what, and when.", "audit history trail who changed"],
-  server: ["Settings, disk, certificate, log and backups.", "settings backup version tls restore"],
+  account: ["Password, two-step sign-in and appearance.", "profile settings theme dark light password two-step 2fa sign out"],
+  backups: ["Continuous backup, copies to folders, and restoring.", "backup restore snapshot copy dump recovery point in time"],
+  server: ["Settings, disk, certificate and drives.", "settings version tls drives security"],
 };
 /** Commands: name, what it does, other words for it, its sign, what runs, and whether there is a use for it here. */
 const COMMANDS = [
   ["connect", "Connect a program", "The address, with steps for your language, the shell, files, HTTP and AI agents.", "connection string uri driver mongosh compass code", "link", () => openConnect()],
   ["uri", "Copy the connection string", "The address of this server, for any MongoDB driver.", "uri address url", "copy", () => ACT.copy(uri("<password>"))],
-  ["backup", "Back up now", "A backup of the server, from the tab Backup.", "backup copy dump save snapshot", "download", () => { S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
+  ["backup", "Back up now", "A backup of the server, from the page Backups.", "backup copy dump save snapshot", "download", () => { if (V.backups) return void (location.hash = "backups"); S.servertab = "backup"; if (where() === "server") draw(); else location.hash = "server" }],
   ["coll", "New collection", "In a database that is there, or in a new one.", "create add database", "plus", () => ACT.newcoll()],
   ["bucket", "New bucket", "A place for files, beside the database.", "create add s3 storage", "plus", () => atPage("buckets", "newbucket", () => F.all = "buckets"), () => F.makes],
   ["policy", "New policy for buckets", "What keys, users and groups may do with files, in the words of S3.", "create add permissions access iam group folder", "shield", () => atPage("buckets", "grnewpol", () => F.all = "access"), () => ME.auth],
@@ -65,7 +67,7 @@ function places() {
   const colls = Object.entries(D.colls).flatMap(([db, all]) => HIDDEN.has(db) || !D.dbs.includes(db) ? [] : all.map(c => ({ kind: "coll", id: `coll:${db}.${c.name}`, name: c.name, by: db, sign: "collections", words: "", run: () => ACT.open(`${db}.${c.name}`), db, coll: c.name, view: c.type === "view", plain: c.type === "collection", n: c.count })));
   return [
     ...COMMANDS.filter(c => !c[6] || c[6]()).map(([id, name, about, words, sign, run]) => ({ kind: "command", id: `command:${id}`, name, sign, words, about, run })),
-    ...Object.entries(NAV).filter(([k]) => ABOUT[k] && V[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)), sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
+    ...Object.entries(NAV).filter(([k]) => ABOUT[k] && V[k]).map(([k, name]) => ({ kind: "page", id: `page:${k}`, name, by: Object.keys(GROUPS).find(g => GROUPS[g].includes(k)) || "", sign: k, words: ABOUT[k][1], about: ABOUT[k][0], run: () => { location.hash = k } })),
     ...colls, ...(F.buckets || []).map(b => ({ kind: "bucket", id: `bucket:${b.name}`, name: b.name, sign: "buckets", words: "", made: b.at, run: () => { openBucket(b.name); return toBucket() } })),
   ];
 }
