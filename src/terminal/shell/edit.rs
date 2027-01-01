@@ -317,7 +317,7 @@ fn shared(all: &[String]) -> String {
 /// Would this line put a password into the file?
 fn secret_line(l: &str) -> bool {
     let l = l.to_ascii_lowercase();
-    ["pwd", "password", "auth(", "createuser", "updateuser", "mongodb://", "connect(", "mongo("].iter().any(|w| l.contains(w))
+    ["pwd", "password", "auth(", "createuser", "updateuser", "mongodb://", "mongodb+srv://", "connect(", "mongo(", "secret", "token", "credential"].iter().any(|w| l.contains(w))
 }
 impl Editor {
     /// `file`: where earlier lines are kept.
@@ -533,7 +533,7 @@ mod tests {
     }
     #[test]
     fn passwords_stay_out_of_the_file() {
-        for (l, secret) in [("db.createUser({user: 'a', pwd: 'x'})", true), ("db.auth('a', 'b')", true), ("db.authors.find()", false), ("connect('mongodb://a:b@c')", true)] {
+        for (l, secret) in [("db.createUser({user: 'a', pwd: 'x'})", true), ("db.auth('a', 'b')", true), ("db.authors.find()", false), ("connect('mongodb://a:b@c')", true), ("a = 'mongodb+srv://a:b@c'", true), ("db.adminCommand({manageFileTargets: 'add', secret: 'x'})", true)] {
             assert_eq!(secret_line(l), secret, "{l}");
         }
     }

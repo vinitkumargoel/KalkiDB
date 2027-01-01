@@ -362,3 +362,14 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
         Ok(_) => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_change_log_knows_what_to_do_with_every_command() {
+        for c in table::all().iter().chain([replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS].into_iter().flatten()) {
+            assert!(history::is_settled(c.name), "{} has to stand in ALWAYS or in NEVER, in commands/history.rs", c.name);
+        }
+    }
+}

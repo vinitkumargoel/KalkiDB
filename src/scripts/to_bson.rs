@@ -7,6 +7,7 @@ use crate::scripts::vm::value::Val::{self, *};
 use crate::scripts::vm::value::{Id, Kind};
 use crate::scripts::vm::{Js, R, Stop};
 use crate::types::bson::*;
+use std::collections::HashMap;
 
 /// Deepest nesting of what a script returns.
 const DEEPEST: usize = 150;
@@ -52,6 +53,7 @@ pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o
         Kind::Native(_, Some(c @ (Class::MinKey | Class::MaxKey))) => o.raw(if *c == Class::MinKey { MINKEY } else { MAXKEY }, name, &[]),
         Kind::Func(_) | Kind::Native(..) | Kind::Bound(_) => {
             let t = js.fn_text(id);
+            js.goes_through(t.len())?;
             o.raw(CODE, name, &V::str(&t).b);
         }
         Kind::Date(d) => {
@@ -64,10 +66,12 @@ pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o
             }
             let flags: String = r.flags.chars().filter(|c| "imsu".contains(*c)).collect();
             let b = format!("{}\0{flags}\0", r.src);
+            js.goes_through(b.len())?;
             o.raw(REGEX, name, b.as_bytes());
         }
         Kind::Mongo(t, b) => {
             let (t, b) = (*t, b.clone());
+            js.goes_through(b.len())?;
             o.raw(t, name, &b);
         }
         Kind::Bson(b) => {
@@ -77,6 +81,7 @@ pub fn write(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o
                 fields(js, id, Some(&d), depth, o)?;
             } else {
                 for e in iter(&d) {
+                    js.work(8 + e.key.len() / 16)?;
                     // a part the script has seen may have been changed
                     let k = js.key_from(&String::from_utf8_lossy(e.key));
                     match js.o(id).find(k).map(|i| js.o(id).props[i].val) {
@@ -152,13 +157,30 @@ fn code(js: &mut Js, name: &[u8], v: Val, depth: usize, o: &mut Vec<u8>) -> R<()
     Ok(())
 }
 fn fields(js: &mut Js, id: Id, was: Option<&[u8]>, depth: usize, o: &mut Vec<u8>) -> R<()> {
-    for k in js.keys(id, false, false)? {
+    let keys = js.keys(id, false, false)?;
+    // what each field held, where there are too many to look for it from the start each time
+    let before = was.filter(|_| keys.len() > 32).map(|d| {
+        let mut m = HashMap::new();
+        iter(d).for_each(|e| {
+            m.entry(e.key).or_insert(e);
+        });
+        m
+    });
+    for k in keys {
+        js.work(8)?;
         let v = js.get(Obj(id), k)?;
         let n = js.key_str(k);
         if n.contains('\0') {
             return cannot(16985, "JavaScript property (name) contains a null char which is not allowed in BSON. ".into());
         }
-        let was = if let Num(_) = v { was.and_then(|d| get(d, n.as_bytes())) } else { None };
+        let was = if let Num(_) = v {
+            match &before {
+                Some(m) => m.get(n.as_bytes()).copied(),
+                None => was.and_then(|d| get(d, n.as_bytes())),
+            }
+        } else {
+            None
+        };
         write(js, n.as_bytes(), v, was.as_ref(), depth + 1, o)?;
     }
     Ok(())
@@ -166,7 +188,10 @@ fn fields(js: &mut Js, id: Id, was: Option<&[u8]>, depth: usize, o: &mut Vec<u8>
 /// Copies a stored value the way it would have come back from the script.
 fn copy(js: &mut Js, e: &El, listed: bool, o: &mut Vec<u8>) -> R<()> {
     match e.t {
-        _ if js.vm.shell => o.el(e),
+        _ if js.vm.shell => {
+            js.goes_through(e.v.len())?;
+            o.el(e);
+        }
         I32 if listed => o.raw(DOUBLE, e.key, &e.as_f64().to_le_bytes()),
         UNDEF => o.raw(NULL, e.key, &[]),
         SYMBOL => o.raw(STR, e.key, e.v),
@@ -178,7 +203,10 @@ fn copy(js: &mut Js, e: &El, listed: bool, o: &mut Vec<u8>) -> R<()> {
             }
             o.end(at);
         }
-        _ => o.el(e),
+        _ => {
+            js.goes_through(e.v.len())?;
+            o.el(e);
+        }
     }
     Ok(())
 }

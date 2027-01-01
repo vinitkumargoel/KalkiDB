@@ -110,6 +110,11 @@ impl<'a> Js<'a> {
         if from == 0 && to >= self.len(s) {
             return Ok(Str(s));
         }
+        if let Chars::Cat(..) = self.strs[s as usize].s {
+            self.reads(s)?;
+        }
+        let n = to.saturating_sub(from);
+        self.vm.fits(2 * n)?;
         let t = match self.flat(s) {
             Text::A(b) => Text::A(b[from..to.max(from)].into()),
             Text::W(b) => Text::wide(b[from..to.max(from)].to_vec()),

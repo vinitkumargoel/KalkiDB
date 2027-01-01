@@ -738,31 +738,40 @@ impl<'a> El<'a> {
                     Some(i) => return hash_secret(I64 as u64, &i.to_le_bytes()),
                     None => encode(self, &mut k),
                 }
+                if k.len() > 1 << 10 {
+                    crate::base::work::more(k.len() / 16);
+                }
                 hash_secret(0, &k)
             }
         }
     }
 }
 
+/// Reports its work, as a command can compare the same large documents any number of times.
 fn cmp_docs(a: &[u8], b: &[u8], names: bool) -> Ordering {
-    let (mut x, mut y) = (iter(a), iter(b));
-    loop {
+    let (mut x, mut y, mut n) = (iter(a), iter(b), 0);
+    let end = loop {
         match (x.next(), y.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, _) => return Ordering::Less,
-            (_, None) => return Ordering::Greater,
+            (None, None) => break Ordering::Equal,
+            (None, _) => break Ordering::Less,
+            (_, None) => break Ordering::Greater,
             (Some(p), Some(q)) => {
                 let mut c = class(p.t).cmp(&class(q.t));
                 if names {
                     c = c.then_with(|| p.key.cmp(q.key));
                 }
                 c = c.then_with(|| p.cmp_same(&q));
+                n += 1;
                 if c != Ordering::Equal {
-                    return c;
+                    break c;
                 }
             }
         }
+    };
+    if n > 8 {
+        crate::base::work::more(n);
     }
+    end
 }
 
 /// Bytes nobody can guess, from the kernel.

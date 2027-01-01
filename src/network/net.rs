@@ -299,7 +299,7 @@ pub fn serve(srv: Arc<Server>, listeners: Vec<TcpListener>, threads: usize, pars
         r = r.and(x);
     }
     if let Err(e) = srv.db.mend() {
-        crate::base::report::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
+        crate::base::report::say('E', "STORAGE", &format!("cleaning up: {}", e.in_log()));
     }
     srv.db.log.close();
     srv.db.save_indexes(true);

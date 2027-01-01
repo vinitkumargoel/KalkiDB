@@ -306,6 +306,21 @@ test("a commit says so when it was not confirmed, and is asked for again", async
   assert.deepEqual(await b.find().sort({ _id: 1 }).toArray(), [{ _id: 1 }, { _id: 2, n: 2 }]);
 });
 
+test("a change that is not one statement says so too when it was not confirmed", async (t) => {
+  const x = await open(t, set.url), db = x.db("shore"), b = db.collection("unsure"), run = x.run;
+  const late = { writeConcernError: { code: 64, errmsg: "waiting for replication timed out" } };
+  await b.deleteMany({});
+  await b.insertOne({ _id: 1 });
+  x.run = async function (...a) { return { ...(await run.apply(this, a)), ...late } };
+  const all = {
+    insert: () => b.insertOne({ _id: 2 }), many: () => b.bulkWrite([{ insertOne: { document: { _id: 3 } } }]), update: () => b.updateOne({}, { $set: { a: 1 } }), delete: () => b.deleteOne({ _id: 3 }),
+    findOneAndUpdate: () => b.findOneAndUpdate({}, { $set: { a: 2 } }), findOneAndReplace: () => b.findOneAndReplace({}, { a: 2 }), findOneAndDelete: () => b.findOneAndDelete({ _id: 9 }),
+    createIndex: () => b.createIndex({ a: 1 }), dropIndex: () => b.dropIndex("a_1"), out: () => b.aggregate([{ $out: "unsure2" }]).toArray(), create: () => db.createCollection("unsure3"),
+    rename: () => db.collection("unsure3").rename("unsure4"), drop: () => db.dropCollection("unsure4"), dropDatabase: () => x.db("unsure").dropDatabase(),
+  };
+  for (const [what, f] of Object.entries(all)) await assert.rejects(f(), (e) => e.code === 64, what);
+});
+
 test("a lost answer: reads are sent again, writes to a single server are not", async (t) => {
   const r = await between(t, alone);
   const x = (await open(t, r.url)).db("shore").collection("birds");
@@ -389,7 +404,7 @@ test("no server", async () => {
 });
 
 test("addresses that can't be read are told of without the password", () => {
-  for (const url of ["mongodb://ada:S3cr3t/pw@db1:27017/", "mongodb://ada:S3cr3t?pw@db1:27017/", "mongodb://ada:1234/S3cr3t@db1:27017/"]) {
+  for (const url of ["mongodb://ada:S3cr3t/pw@db1:27017/", "mongodb://ada:S3cr3t?pw@db1:27017/", "mongodb://ada:1234/S3cr3t@db1:27017/", "mongodb://ada:1234/S3cr3t=pw@db1:27017/", "mongodb://ada:1234?S3cr3t=pw@db1:27017/", "mongodb://ada:1234/S3cr3t?pw=x@db1:27017/"]) {
     assert.throws(() => new MongoClient(url), (e) => e instanceof MongoAPIError && !/S3cr3t|1234|pw/.test(e.message), url);
   }
 });

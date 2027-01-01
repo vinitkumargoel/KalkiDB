@@ -96,17 +96,28 @@ fn known(d: &[u8], keys: &[&str], op: &str) -> Res<()> {
         None => Ok(()),
     }
 }
+/// A whole number that may be left out. Anything else is refused: taken as if it was not there, it would only surprise.
+fn natural(d: &[u8], key: &str, default: i64, what: &str) -> Res<i64> {
+    match get(d, key.as_bytes()) {
+        None => Ok(default),
+        Some(e) if e.is_num() && e.as_f64() >= 0.0 && e.as_f64().fract() == 0.0 => Ok(e.whole()),
+        Some(_) => bad(format!("$search {what} must be a whole number that is not negative")),
+    }
+}
 fn fuzzy(d: &[u8]) -> Res<Option<Fuzzy>> {
     let Some(f) = get(d, b"fuzzy") else { return Ok(None) };
-    let edits = opt_int(f.v, "maxEdits", 2);
-    if f.t != DOC || !(1..=2).contains(&edits) {
+    if f.t != DOC {
+        return bad("$search: 'fuzzy' must be a document");
+    }
+    let edits = natural(f.v, "maxEdits", 2, "fuzzy.maxEdits")?;
+    if !(1..=2).contains(&edits) {
         return bad("$search: fuzzy.maxEdits must be 1 or 2");
     }
-    Ok(Some(Fuzzy { edits: edits as usize, prefix: opt_int(f.v, "prefixLength", 0).max(0) as usize }))
+    Ok(Some(Fuzzy { edits: edits as usize, prefix: natural(f.v, "prefixLength", 0, "fuzzy.prefixLength")? as usize }))
 }
 fn modify(d: &[u8]) -> Res<Modify> {
     let Some(s) = get(d, b"score") else { return Ok(Modify::None) };
-    let value = |m: &[u8]| get(m, b"value").filter(|v| v.is_num() && v.as_f64() > 0.0).map(|v| v.as_f64());
+    let value = |m: &[u8]| get(m, b"value").filter(|v| v.is_num() && v.as_f64() > 0.0 && v.as_f64().is_finite()).map(|v| v.as_f64());
     let mut all = iter(if s.t == DOC { s.v } else { EMPTY });
     match (all.next(), all.next()) {
         (Some(e), None) if e.key == b"boost" && e.t == DOC => value(e.v).map(Modify::Boost).map_or_else(|| bad("$search: score.boost needs a 'value' above 0"), Ok),
@@ -136,7 +147,7 @@ pub fn compile(name: &str, e: &El, depth: usize) -> Res<Node> {
         }
         "phrase" => {
             known(d, &["query", "path", "slop"], name)?;
-            Kind::Phrase { paths: paths(d, name)?, queries: strings(d, "query", name)?, slop: opt_int(d, "slop", 0).clamp(0, 1000) as u32 }
+            Kind::Phrase { paths: paths(d, name)?, queries: strings(d, "query", name)?, slop: natural(d, "slop", 0, "phrase: 'slop'")?.min(1000) as u32 }
         }
         "autocomplete" => {
             known(d, &["query", "path", "fuzzy", "tokenOrder"], name)?;
@@ -174,7 +185,7 @@ pub fn compile(name: &str, e: &El, depth: usize) -> Res<Node> {
         "range" => {
             known(d, &["path", "gt", "gte", "lt", "lte"], name)?;
             let ends = ["gt", "gte", "lt", "lte"].map(|k| get(d, k.as_bytes()).map(|e| V::of(e).owned()));
-            let ok = |v: &V| v.el().is_num() || matches!(v.t, DATE | STR);
+            let ok = |v: &V| v.el().is_num() && !v.el().as_f64().is_nan() || matches!(v.t, DATE | STR);
             if ends.iter().all(Option::is_none) || !ends.iter().flatten().all(ok) {
                 return bad("$search range needs gt, gte, lt or lte with numbers, dates or strings");
             }
@@ -183,7 +194,7 @@ pub fn compile(name: &str, e: &El, depth: usize) -> Res<Node> {
         "near" => {
             known(d, &["path", "origin", "pivot"], name)?;
             let (origin, pivot) = (get(d, b"origin").unwrap_or(El::MISSING), get(d, b"pivot").unwrap_or(El::MISSING));
-            if !(origin.is_num() || origin.t == DATE) || !pivot.is_num() || !(pivot.as_f64() > 0.0) {
+            if !(origin.is_num() && origin.as_f64().is_finite() || origin.t == DATE) || !pivot.is_num() || !(pivot.as_f64() > 0.0 && pivot.as_f64().is_finite()) {
                 return bad("$search near needs an 'origin' that is a number or a date, and a 'pivot' above 0");
             }
             let date = origin.t == DATE;
@@ -738,8 +749,8 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
         }
     };
     Ok(raw.map(|s| match node.modify {
-        Modify::None => s,
-        Modify::Boost(b) => s * b,
+        Modify::None => s.min(f64::MAX),
+        Modify::Boost(b) => (s * b).min(f64::MAX),
         Modify::Constant(c) => c,
     }))
 }

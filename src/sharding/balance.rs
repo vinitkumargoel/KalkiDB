@@ -227,7 +227,7 @@ fn round(srv: &Arc<Server>) -> Res<bool> {
         }
         match tend(&boss, ns, &all) {
             Ok(x) => did |= x,
-            Err(e) => crate::base::report::say('W', "SHARDING", &format!("balancing {ns}: {}", e.msg)),
+            Err(e) => crate::base::report::say('W', "SHARDING", &format!("balancing {ns}: {}", e.in_log())),
         }
     }
     Ok(did)

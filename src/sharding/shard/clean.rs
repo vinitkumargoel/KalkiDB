@@ -29,12 +29,12 @@ pub fn run(srv: &Arc<Server>) {
             && !mesh::lost(e.code)
             && !mesh::deposed(e.code)
         {
-            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.in_log()));
         }
         if let Err(e) = tend_moved(srv, &mut old)
             && !mesh::deposed(e.code)
         {
-            crate::base::report::say('W', "SHARDING", &format!("records of moved documents: {}", e.msg));
+            crate::base::report::say('W', "SHARDING", &format!("records of moved documents: {}", e.in_log()));
         }
         let Ok(all) = ranges(srv, "") else { continue };
         for d in all {
@@ -42,7 +42,7 @@ pub fn run(srv: &Arc<Server>) {
                 && !mesh::lost(e.code)
                 && !mesh::deposed(e.code)
             {
-                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.msg));
+                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.in_log()));
             }
         }
     }

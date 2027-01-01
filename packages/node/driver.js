@@ -152,18 +152,18 @@ class Db {
   }
   stats(options) { return this.command(put({ dbStats: 1 }, options, ["scale"]), options); }
   async createCollection(name, options = {}) {
-    await this.client.run(this.databaseName, concerned({ create: name, ...without(options, [...NOT_FIELDS, "readConcern"]) }, options, this), options);
+    sure(await this.client.run(this.databaseName, concerned({ create: name, ...without(options, [...NOT_FIELDS, "readConcern"]) }, options, this), options));
     // the collection gets what goes for its commands, not the session nor what only describes it
     return this.collection(name, pick(options, ["writeConcern", "w", "j", "journal", "readConcern", ...SERIALIZE, ...DESERIALIZE]));
   }
   listCollections(filter = {}, options = {}) { return new Cursor(this, null, put({ listCollections: 1, filter, cursor: {} }, options, ["nameOnly", "authorizedCollections", "comment"]), options); }
   async collections(options) { return (await this.listCollections({}, { ...options, nameOnly: true }).toArray()).map((c) => this.collection(c.name)); }
   async dropCollection(name, options) {
-    await this.client.run(this.databaseName, concerned({ drop: name }, options, this), options);
+    sure(await this.client.run(this.databaseName, concerned({ drop: name }, options, this), options));
     return true;
   }
   async dropDatabase(options) {
-    await this.client.run(this.databaseName, concerned({ dropDatabase: 1 }, options, this), options);
+    sure(await this.client.run(this.databaseName, concerned({ dropDatabase: 1 }, options, this), options));
     return true;
   }
   renameCollection(from, to, options) { return this.collection(from).rename(to, options); }
@@ -297,7 +297,7 @@ class Collection {
     if (options.projection) c.fields = options.projection;
     if (options.sort) c.sort = keys(options.sort);
     if (options.hint) c.hint = hint(options.hint);
-    const r = await this.#run(concerned(c, options, this), options);
+    const r = sure(await this.#run(concerned(c, options, this), options));
     return options.includeResultMetadata ? r : r.value ?? null;
   }
   async findOneAndUpdate(filter, update, options) {
@@ -341,10 +341,10 @@ class Collection {
       const k = keys(key, 1, INDEX_WAYS);
       return { ...without(o, NOT_INDEX_FIELDS), key: k, name: name ?? [...k].flat().join("_") };
     });
-    await this.#run(concerned(put({ createIndexes: this.collectionName, indexes }, options, ["commitQuorum", "comment", "maxTimeMS"]), options, this), options);
+    sure(await this.#run(concerned(put({ createIndexes: this.collectionName, indexes }, options, ["commitQuorum", "comment", "maxTimeMS"]), options, this), options));
     return indexes.map((i) => i.name);
   }
-  dropIndex(index, options) { return this.#run(concerned({ dropIndexes: this.collectionName, index }, options, this), options); }
+  async dropIndex(index, options) { return sure(await this.#run(concerned({ dropIndexes: this.collectionName, index }, options, this), options)); }
   async dropIndexes(options) {
     await this.dropIndex("*", options).catch((e) => {
       if (e.code !== 26) throw e;
@@ -361,7 +361,7 @@ class Collection {
   async options(options) { return (await this.db.listCollections({ name: this.collectionName }, options).next())?.options ?? {}; }
   async isCapped(options) { return (await this.options(options)).capped === true; }
   async rename(to, options) {
-    await this.client.run("admin", concerned(put({ renameCollection: this.namespace, to: `${this.dbName}.${to}` }, options, ["dropTarget"]), options, this), options);
+    sure(await this.client.run("admin", concerned(put({ renameCollection: this.namespace, to: `${this.dbName}.${to}` }, options, ["dropTarget"]), options, this), options));
     return this.db.collection(to);
   }
   drop(options) { return this.db.dropCollection(this.collectionName, options); }
@@ -369,11 +369,15 @@ class Collection {
 
 /** Does this statement change one document at most? Only then does the database know it again when it is sent twice. */
 const once = ({ kind, doc }) => kind === "insert" || !(doc.multi || doc.limit === 0);
+/** What was done is not confirmed as it was asked for: whoever goes on as if it were may lose it. */
+const sure = (r) => {
+  if (r.writeConcernError) throw new MongoServerError(r.writeConcernError);
+  return r;
+};
 /** The error of a single statement. */
 const single = (r) => {
   if (r.writeErrors) throw new MongoServerError(r.writeErrors[0]);
-  if (r.writeConcernError) throw new MongoServerError(r.writeConcernError);
-  return r;
+  return sure(r);
 };
 class BulkWriteResult {
   ok = 1;
@@ -461,7 +465,7 @@ class Cursor {
   async begin() {
     if (this.closed) return;
     try {
-      this.take(await this.client.run(this.db.databaseName, { ...this.command }, this.options), "firstBatch");
+      this.take(sure(await this.client.run(this.db.databaseName, { ...this.command }, this.options)), "firstBatch"); // ($out and $merge write)
     } catch (e) {
       this.closed = true;
       throw e;
