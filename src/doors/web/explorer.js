@@ -19,7 +19,7 @@ async function loadColl() {
   if (mine !== asking || at !== ns()) return;
   D.stats = stats;
   const c = D.colls[S.db]?.find(c => c.name === S.coll);
-  if (c && stats && c.type === "collection") c.count = stats.count;
+  if (c && stats && c.type === "collection") { c.count = stats.count; const n = $(".x>.tree [aria-current] span:last-child"); if (n) n.textContent = short(Number(c.count)) }
   if (!docs) await LOAD[S.tab]();
 }
 
@@ -280,7 +280,7 @@ function redraw(top = false) {
 const canWrite = () => kindOf() === "collection";
 const headNumbers = () => {
   const s = D.stats, one = (n, t) => `<span><b>${n}</b> ${t}</span>`;
-  return kindOf() === "view" ? `<span>A view${D.info?.name === S.coll && D.info.options?.viewOn ? ` of <b>${esc(plain(`${S.db}.${D.info.options.viewOn}`))}</b>` : ""}</span>` : !s ? "" : one(num(s.count ?? 0), Number(s.count) === 1 ? "document" : "documents") + one(size(s.size), "of data") + (Number(s.avgObjSize) ? one(size(s.avgObjSize), "on average") : "") + one(size(s.totalIndexSize), `in ${many(s.nindexes, "index").replace("indexs", "indexes")}`);
+  return kindOf() === "view" ? `<span>A view${D.info?.name === S.coll && D.info.options?.viewOn ? ` of <b>${esc(plain(`${S.db}.${D.info.options.viewOn}`))}</b>` : ""}</span>` : !s ? "" : (kindOf() === "timeseries" ? "" : one(num(s.count ?? 0), Number(s.count) === 1 ? "document" : "documents")) + one(size(s.size), "of data") + (Number(s.avgObjSize) ? one(size(s.avgObjSize), "on average") : "") + one(size(s.totalIndexSize), `in ${many(s.nindexes, "index").replace("indexs", "indexes")}`);
 };
 /** `popped`: the same list in a popover, for windows without room for it beside the documents. */
 function treeOf(popped = false) {
@@ -360,7 +360,7 @@ function listItem(d, i) {
   return `<article class="x-item ${X.marked.has(i) ? "marked" : ""} ${X.doc?.at === i ? "now" : ""}" data-row="${i}"><label><input type="checkbox" data-mark="${i}" ${X.marked.has(i) ? "checked" : ""} aria-label="Choose this document"></label><div><div class="x-itop"><button type="button" class="cut" data-act="doc" data-arg="${i}">${t.html}</button>${tags.map(c => `<span class="x-tag">${esc(plain(getAt(d, c.path)))}</span>`).join("")}</div><p class="x-facts1">${factsOf(d, but, 5, X.columns.map(c => [c.name, getAt(d, c.path)]))}</p></div>${sign("next")}</article>`;
 }
 function results() {
-  if (D.wrong) return !X.wrongIn ? `<div class="x-pad">${alert(esc(D.wrong))}</div>` : X.before?.place === ns() ? `<div class="x-grid x-dim" id="xgrid" inert>${grid(X.before.rows, columnsOf(X.before.rows, prefs()), false)}</div>` : "";
+  if (D.wrong) return !X.wrongIn ? `<div class="x-pad">${alert(esc(D.wrong))}</div>` : X.before?.place === ns() ? S.shape === "list" ? `<div class="x-list2 x-dim" inert>${X.before.rows.map(listItem).join("")}</div>` : `<div class="x-grid x-dim" id="xgrid" inert>${grid(X.before.rows, columnsOf(X.before.rows, prefs()), false)}</div>` : "";
   if (!D.rows) return '<div class="x-pad help">Loading.</div>';
   if (!D.rows.length) {
     const [t, help, b] = S.from.length ? ["No more documents", "This was the last page.", btn("page", "Back", "", -1)] : S.filter ? ["No document matches", "Change a condition, or remove the filter to see everything.", btn("xclear", "Remove the filter")] : ["No documents yet", canWrite() ? "Programs add documents through a driver. You can add the first one here." : "", canWrite() ? `<div class="row">${btn("insert", "Add document", "main")}${btn("ximport", "Import a file")}</div>` : ""];
@@ -371,7 +371,7 @@ function results() {
 }
 /** What the server did for these documents. The button opens the numbers. */
 const howBtn = html => `<button type="button" class="x-howbtn" data-act="xhow" aria-haspopup="dialog">${html}${sign("down")}</button>`;
-const STEPS = { COLLSCAN: "Read the whole collection", IXSCAN: "Went through an index", FETCH: "Got the documents", SORT: "Sorted them in memory", LIMIT: "Kept the first", SKIP: "Left some out", PROJECTION_SIMPLE: "Chose fields", IDHACK: "Found by _id", OR: "Put several results together", SORT_MERGE: "Merged results in order", SHARD_MERGE: "Asked several shards" };
+const STEPS = { COLLSCAN: "Read the whole collection", IXSCAN: "Went through an index", FETCH: "Got the documents", SORT: "Sorted them in memory", LIMIT: "Kept one page of them", SKIP: "Left some out", PROJECTION_SIMPLE: "Chose fields", IDHACK: "Found by _id", OR: "Put several results together", SORT_MERGE: "Merged results in order", SHARD_MERGE: "Asked several shards" };
 async function showHow(b) {
   const from = S.from.at(-1) || 0, r = await may(look(S.db, { explain: { find: S.coll, filter: parseDoc(S.filter), sort: parseDoc(S.sort), skip: from, limit: X.size + 1, maxTimeMS: READ_TIME }, verbosity: "executionStats" }));
   if (!b.isConnected) return;
@@ -385,7 +385,7 @@ function footer() {
   if (!D.rows) return "";
   if (X.marked.size) return `<div class="x-marked"><b>${many(X.marked.size, "document")} chosen</b>${btn("xcopymarked", "Copy", "small")}<button type="button" class="small x-with" data-act="xexport" aria-haspopup="menu">Export</button>${canWrite() ? btn("xdelmarked", "Delete", "small danger") : ""}${btn("xunmark", "Clear", "link small")}</div>`;
   const plan = D.plan || [], ix = plan.filter(p => p.indexName), key = suggested(), c = D.stats, from = S.from.at(-1) || 0, total = S.filter || kindOf() === "view" ? X.total : c?.count;
-  const how = !plan.length ? "" : ix.length ? howBtn(state("ok", `Used index ${esc(ix[0].indexName)}`)) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? howBtn(state("ok", "Found by _id")) : plan.some(p => p.stage === "COLLSCAN") ? `${howBtn(state("warn", c ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection"))}${key && canWrite() ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
+  const how = !plan.length ? "" : ix.length ? howBtn(state("ok", `Used index ${esc(ix[0].indexName)}`)) : plan.some(p => /^(IDHACK|CLUSTERED|EXPRESS)/.test(p.stage)) ? howBtn(state("ok", "Found by _id")) : plan.some(p => p.stage === "COLLSCAN") ? `${howBtn(state("warn", c?.count != null ? `Reads all ${many(c.count, "document")}` : "Reads the whole collection"))}${key && canWrite() ? btn("newindex", `Create an index on ${esc(Object.keys(key).join(", "))}`, "link", show(key)) : ""}` : "";
   return `<div class="x-how">${D.rows.length ? `<span class="help x-range">Documents ${num(from + 1)} to ${num(from + D.rows.length)}</span>${total != null ? `<span class="help">of ${num(total)}</span>` : ""}` : ""}<span class="help x-ms">${num(Math.max(1, X.ms))} ms</span>${how}</div><div class="x-pages"><label class="x-size-of"><span class="help">Rows</span><select data-change="xsize" aria-label="Rows on a page">${[20, 50, 100, 200].map(n => `<option ${n === X.size ? "selected" : ""}>${n}</option>`).join("")}</select></label><button type="button" class="small" data-act="page" data-arg="-1" ${S.from.length ? "" : "disabled"}>Previous</button><button type="button" class="small" data-act="page" data-arg="1" ${D.next ? "" : "disabled"}>Next</button></div>`;
 }
 
@@ -631,7 +631,7 @@ ${f.mixed ? alert(`<b>This field has values of different types.</b> A filter for
 // ---- the tab Details ----
 function detailsTab(c) {
   const o = D.info?.options || {}, view = kindOf() === "view";
-  return `<div class="x-details"><section><h2>About</h2>${facts([["Name", `<span class="mono">${esc(ns())}</span>`], ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], c && ["Documents", num(c.count ?? 0)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`]])}</section>
+  return `<div class="x-details"><section><h2>About</h2>${facts([["Name", `<span class="mono">${esc(ns())}</span>`], ["Kind", view ? `View of ${esc(o.viewOn)}` : kindOf() === "timeseries" ? "Time series" : o.capped ? `Capped at ${size(o.size)}` : o.clusteredIndex ? "Clustered by _id" : "Plain collection"], c?.count != null && ["Documents", num(c.count)], c?.avgObjSize && ["Average document", size(c.avgObjSize)], c && ["Data", size(c.size)], c && ["Indexes", `${size(c.totalIndexSize)} of memory`]])}</section>
 ${view ? `<section><h2>Pipeline</h2><pre>${paint(show(o.pipeline, true))}</pre></section>` : kindOf() === "timeseries" ? "" : vrSection(o)}
 <section class="x-danger"><div><h2>Delete this ${view ? "view" : "collection"}</h2><p class="help">${view ? "The documents that it shows stay where they are." : `Deletes ${c ? `all ${many(c.count ?? 0, "document")}` : "all documents"} and the indexes. This can't be undone.`}</p></div>${btn("dropcoll", view ? "Delete view" : "Delete collection", "danger")}</section></div>`;
 }

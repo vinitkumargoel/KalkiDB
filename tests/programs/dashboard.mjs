@@ -3222,11 +3222,16 @@ const tests = {
       const p = await open(server, { width, theme });
       for (const s of SCREENS) {
         await p.screen(s);
-        if (s === "collections" && await p.locator("tr[data-row]").count() === 0) { await p.click("text=a_collection_with_quite_a_long_name >> nth=0"); await p.waitForSelector("tr[data-row]") }
+        if (s === "collections") await p.waitForSelector(width > 620 ? "tr[data-row]" : ".x-item[data-row]");
         same([s, theme, width, "too wide by", await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [s, theme, width, "too wide by", 0]);
         const faint = await p.evaluate(contrast);
         same([s, theme, width, faint], [s, theme, width, []]);
         await p.shot(`${s}-${theme}-${width}`);
+        if (s === "collections") for (const t of ["search", "pipeline", "fields", "details"]) {
+          await p.evaluate(t => ACT.xtab(t), t);
+          await wait(150);
+          same([t, theme, width, await p.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), await p.evaluate(contrast)], [t, theme, width, 0, []]);
+        }
       }
       await bucketsTab(p, "Monitoring");
       await p.waitForSelector("#storetiles");
@@ -3636,7 +3641,7 @@ function contrast() {
   const light = c => c.slice(0, 3).map(v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, i) => s + v * [.2126, .7152, .0722][i], 0);
   const found = new Set();
   for (const e of document.querySelectorAll("body *")) {
-    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true]")) continue;
+    if (![...e.childNodes].some(n => n.nodeType === 3 && n.textContent.trim()) || !e.checkVisibility({ opacityProperty: true, visibilityProperty: true }) || e.closest(":disabled, svg, [aria-hidden=true], .x-code textarea")) continue;   // (an editor's own text is clear, above the same text in colours)
     const up = []; for (let x = e; x; x = x.parentElement) up.push(x);
     const back = up.reverse().reduce((under, x) => over(rgba(getComputedStyle(x).backgroundColor), under), [255, 255, 255, 1]);
     const s = getComputedStyle(e), [a, b] = [light(over(rgba(s.color), back)), light(back)].sort((x, y) => y - x), ratio = (a + .05) / (b + .05), px = parseFloat(s.fontSize);
