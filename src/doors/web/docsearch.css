@@ -1,5 +1,5 @@
 /* The tab Search of the page Collections (docsearch.js). */
-.xt-search{overflow:hidden}
+
 .ds-bar{display:grid;gap:10px;padding:16px 20px 12px;border-bottom:1px solid var(--line)}
 .ds-ask{display:flex;gap:8px;align-items:center}.ds-ask>label.with{flex:1}.ds-ask input{height:40px;font-size:15px}.ds-ask label.with>svg{top:calc(50% - 8px);margin:0}.ds-ask>button,.ds-ask .seg{height:40px;flex:none}.ds-ask .seg button{height:34px}.ds-ask>.only{width:40px}
 .ds-how{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;font-size:13px;min-height:30px}.ds-pick,.ds-filter{display:flex;gap:8px;align-items:center;font-weight:400}.ds-pick>span,.ds-filter>span{flex:none;color:var(--muted);white-space:nowrap}.ds-how select{width:auto;max-width:220px;height:30px;font-size:13px;margin:0}.ds-filter{flex:0 1 420px}.ds-filter input{height:30px;margin:0}.ds-how .check{margin:0;font-weight:400}
