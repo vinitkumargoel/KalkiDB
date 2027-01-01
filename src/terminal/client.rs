@@ -104,6 +104,8 @@ fn flag(k: &str, v: &str) -> Result<bool, String> {
         _ => Err(format!("{k} in the address has to be true or false")),
     }
 }
+/// What is said of an address whose password seems to have a ? in it, in place of what stands there.
+const UNESCAPED: &str = "the address has an @ after a ?. In a user name and a password, ? is written as %3F, / as %2F and @ as %40";
 /// A part of an address with its %25 and the like read.
 fn unescaped(s: &str, what: &str) -> Result<String, String> {
     plain(s).ok_or(format!("the {what} in the address is not escaped properly: a % is written as %25"))
@@ -200,6 +202,11 @@ impl Options {
             return Err("two addresses are given".into());
         }
         let (rest, opts) = rest.split_once('?').unwrap_or((rest, ""));
+        // a password with a ? ends where the options would begin: say so, and not what it is
+        let port = rest.split('/').next().and_then(|h| h.rsplit_once(':')).is_none_or(|(_, p)| p.ends_with(']') || p.parse::<u16>().is_ok());
+        if opts.contains('@') && !rest.contains('@') && (!port || opts.split('&').any(|o| o.split('=').next().is_some_and(|k| k.contains('@')))) {
+            return Err(UNESCAPED.into());
+        }
         // a password that is not escaped can hold an @
         let (who, rest) = rest.rsplit_once('@').map_or((None, rest), |(w, r)| (Some(w), r));
         let (hosts, db) = rest.split_once('/').unwrap_or((rest, ""));
@@ -245,7 +252,7 @@ impl Options {
     fn address_options(&mut self, opts: &str) -> Result<(), String> {
         let mut concern: Vec<(String, V<'static>)> = vec![];
         for kv in opts.split('&').filter(|x| !x.is_empty()) {
-            let (k, v) = kv.split_once('=').ok_or(format!("{kv} in the address has no value"))?;
+            let (k, v) = kv.split_once('=').ok_or_else(|| if opts.contains('@') { UNESCAPED.into() } else { format!("{kv} in the address has no value") })?;
             let v = unescaped(v, k)?;
             let ms = || v.parse().ok().filter(|n| *n > 0).map(Duration::from_millis).ok_or(format!("{k} in the address has to be a number"));
             // upper and lower case are the same here
@@ -292,6 +299,7 @@ impl Options {
                 | "maxstalenessseconds"
                 | "servermonitoringmode"
                 | "timeoutms" => {}
+                _ if opts.contains('@') => return Err(UNESCAPED.into()), // (it may be a part of the password)
                 _ => return Err(format!("{k} in the address is not an option that is known")),
             }
         }
@@ -640,6 +648,16 @@ mod tests {
             &["mongodb://a,b/?directConnection=true"],
         ] {
             assert!(read(args).is_err(), "{args:?}");
+        }
+    }
+    #[test]
+    fn no_error_shows_a_password() {
+        for a in ["se?cr@h", "se?cr=t@h", "12?cr=t@h", "12?cr@h", "se?cr/t@h/db", "se?a=b&cr@h:1/db?tls=true"] {
+            let e = read(&[&format!("mongodb://ada:{a}")]).unwrap_err();
+            assert!(e == UNESCAPED, "{a}: {e}");
+        }
+        for a in ["mongodb://h:1/?appName=a@b", "mongodb://[::1]?appName=a@b", "mongodb://u:p@h/?appName=a@b"] {
+            assert!(read(&[a]).is_ok(), "{a}");
         }
     }
 }

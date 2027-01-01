@@ -216,7 +216,7 @@ impl Server {
             more = matches!(r, Ok(true));
             if let Err(e) = r {
                 if said.0 != e.msg || said.1.elapsed().as_secs() >= 600 {
-                    report::say('E', "STORAGE", &format!("cleaning up: {}", e.msg));
+                    report::say('E', "STORAGE", &format!("cleaning up: {}", e.in_log()));
                     said = (e.msg, Instant::now());
                 }
             }

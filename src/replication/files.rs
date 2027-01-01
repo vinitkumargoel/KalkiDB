@@ -515,7 +515,7 @@ impl Shared {
             let heir = srv.db.blobs.is_heir();
             let here = !wanted && !heir
                 || self.bring(r, srv, &id, None, false).unwrap_or_else(|e| {
-                    eprintln!("replication: cannot store the content of a file: {}", e.msg);
+                    eprintln!("replication: cannot store the content of a file: {}", e.in_log());
                     // (a full disk stays full for a while)
                     std::thread::sleep(Duration::from_secs(1));
                     false

@@ -126,6 +126,8 @@ impl Vm {
     }
     pub fn text(&mut self, t: Text) -> R<Id> {
         self.grow(48 + if let Text::W(w) = &t { w.len() * 2 } else { t.len() })?;
+        // whoever made it went through all of it: the next look at the time knows
+        self.ticks = self.ticks.saturating_add((t.len() / 16) as u32);
         Ok(self.string_slot(Chars::Flat(t)))
     }
     pub(super) fn string_slot(&mut self, s: Chars) -> Id {

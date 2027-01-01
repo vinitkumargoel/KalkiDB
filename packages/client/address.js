@@ -74,7 +74,8 @@ const read = (address, options = {}) => {
   } catch (e) {
     if (!rest.includes("@")) throw e;
   }
-  if (!all || rest.split("=")[0].includes("@")) throw new TypeError("the address has an @ after a / or ?. In a user name and a password, / is written as %2F, ? as %3F and @ as %40");
+  const unescaped = () => new TypeError("the address has an @ after a / or ?. In a user name and a password, / is written as %2F, ? as %3F and @ as %40");
+  if (!all || db?.includes("@") || rest.split("=")[0].includes("@")) throw unescaped();
   const s = { ...DEFAULTS, hosts: [...new Set(all)], db: db ? plain(db, "database") : undefined };
   if (who !== undefined) {
     const at = who.indexOf(":");
@@ -85,6 +86,7 @@ const read = (address, options = {}) => {
   for (const part of (query ?? "").split("&").filter(Boolean)) {
     const at = part.indexOf("=");
     const name = names.get(plain(part.slice(0, at < 0 ? undefined : at), "option").toLowerCase());
+    if (!name && query.includes("@")) throw unescaped(); // (it may be a part of the password)
     if (!name) throw new TypeError(`the address has an option that this package doesn't know: ${part.slice(0, at < 0 ? undefined : at)}`);
     take(name, at < 0 ? "" : plain(part.slice(at + 1), "option"));
   }

@@ -3,6 +3,7 @@ Checks the package, not the database: that arguments arrive, results have PyMong
 import datetime, gc, multiprocessing, os, signal, subprocess, sys, tempfile, threading, time, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import bson
 import kalkidb
 from bson import ObjectId, SON
 from bson.codec_options import CodecOptions
@@ -233,6 +234,27 @@ class Transactions(Base):
             s.commit_transaction()
             self.assertEqual(sent, [])
         self.assertEqual(self.c.count_documents({}), 2)
+
+    def test_changes_that_were_not_confirmed(self):
+        handle, c = self.client._handle, self.c
+        c.insert_one({"_id": 1})
+
+        class Late:
+            def call(self, *a):
+                return bson.encode({**bson.decode(handle.call(*a)), "writeConcernError": {"code": 64, "errmsg": "waiting for replication timed out"}})
+
+        self.client._handle = Late()
+        try:
+            for what, f in {
+                "insert": lambda: c.insert_one({"_id": 2}), "find_one_and_update": lambda: c.find_one_and_update({}, {"$set": {"a": 1}}), "find_one_and_replace": lambda: c.find_one_and_replace({}, {"a": 1}),
+                "find_one_and_delete": lambda: c.find_one_and_delete({"_id": 9}), "create_index": lambda: c.create_index("a"), "drop_index": lambda: c.drop_index("a_1"), "out": lambda: list(c.aggregate([{"$out": "o"}])),
+                "create": lambda: c.database.create_collection("x", check_exists=False), "rename": lambda: c.database.x.rename("y"), "drop": lambda: c.database.y.drop(), "drop_database": lambda: self.client.drop_database("no"),
+            }.items():
+                with self.subTest(what), self.assertRaises(WriteConcernError):
+                    f()
+            self.assertIn("writeConcernError", c.database.command("ping"))
+        finally:
+            self.client._handle = handle
 
     def test_conflicts(self):
         self.c.insert_one({"_id": 1, "a": 0})

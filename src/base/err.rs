@@ -7,6 +7,27 @@ pub struct Err {
     pub extra: Vec<u8>,
 }
 impl Err {
+    /// The text for the log, which others may get to read: without what stands in braces, as the values of a duplicate key do.
+    pub fn in_log(&self) -> String {
+        let (mut o, mut deep, mut quoted, mut escaped) = (String::new(), 0, false, false);
+        for c in self.msg.chars() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' if quoted => escaped = true,
+                '"' if deep > 0 => quoted = !quoted,
+                '{' if !quoted => {
+                    if deep == 0 {
+                        o.push_str("{…}");
+                    }
+                    deep += 1;
+                }
+                '}' if !quoted && deep > 0 => deep -= 1,
+                _ if deep == 0 => o.push(c),
+                _ => {}
+            }
+        }
+        o
+    }
     /// Says which command met the error while it ran.
     pub fn during(self, cmd: &str, ns: &str) -> Err {
         self.because(|| match cmd {
@@ -848,6 +869,12 @@ mod tests {
         assert_eq!((a.code, &*a.msg), (40414, "BSON field 'create.capped' is missing but a required field"));
         assert_eq!((b.code, &*b.msg), (40415, "BSON field 'create.x' is an unknown field."));
         assert!(a.extra.is_empty() && fault(1, "x").msg == "x");
+    }
+    #[test]
+    fn values_stay_out_of_the_log() {
+        let said = |m: &str| Err { code: 11000, msg: m.into(), extra: vec![] }.in_log();
+        assert_eq!(said(r#"index: a_1 collation: {} dup key: { a: "x } \" }", b: { c: 1 } } there"#), "index: a_1 collation: {…} dup key: {…} there");
+        assert_eq!(said(r#"no "braces" here"#), r#"no "braces" here"#);
     }
     #[test]
     fn names() {

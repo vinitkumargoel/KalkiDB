@@ -19,7 +19,9 @@ fn inside(js: &mut Js, this: Val, t: u8, what: &str) -> R<Box<[u8]>> {
         && let Kind::Mongo(k, b) = &js.o(o).kind
         && *k == t
     {
-        return Ok(b.clone());
+        let b = b.clone();
+        js.goes_through(b.len())?;
+        return Ok(b);
     }
     js.type_error(format!("{what} called on incompatible object"))
 }
@@ -41,8 +43,10 @@ fn as_text(js: &mut Js, this: Val, a: &Args) -> R<Val> {
 pub fn shell_text(js: &mut Js, v: Val) -> R<String> {
     let Obj(o) = v else { return js.display(v) };
     let Kind::Mongo(t, b) = &js.o(o).kind else { return Ok("[object Object]".into()) };
-    let b = b.clone();
-    Ok(match *t {
+    let (t, b) = (*t, b.clone());
+    js.vm.fits(4 * b.len())?;
+    js.goes_through(b.len())?;
+    Ok(match t {
         I32 => format!("NumberInt({})", rd32(&b) as i32),
         I64 => {
             let n = rd64(&b) as i64;

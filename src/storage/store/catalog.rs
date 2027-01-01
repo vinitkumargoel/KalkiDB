@@ -258,7 +258,7 @@ impl Db {
             Err(e) if said_so => {
                 // it is in the log, from where a restart takes it: until the file is written the cleaner leaves it there
                 self.behind.store(true, Release);
-                eprintln!("the catalog's file is out of date: {}", e.msg);
+                eprintln!("the catalog's file is out of date: {}", e.in_log());
                 self.version.fetch_add(1, Release);
                 Ok(())
             }
@@ -362,7 +362,7 @@ impl Db {
         if let Err(e) = self.store(cat, ts) {
             // a restart takes it from the log, where the cleaner leaves it until the file is written
             self.behind.store(true, Release);
-            eprintln!("the catalog's file is out of date: {}", e.msg);
+            eprintln!("the catalog's file is out of date: {}", e.in_log());
             self.version.fetch_add(1, Release);
         }
     }

@@ -158,7 +158,7 @@ fn pass(db: &Db, over: &Arc<AtomicBool>) {
             Ok(false) => jobs.push_back(j),
             Err(e) if e.code == INTERRUPTED => return,
             Err(e) if matches!(e.code, MOVED | NOT_PRIMARY) => {}
-            Err(e) => say('W', "INDEX", &format!("ttl: {}: {}", j.c.ns, e.msg)),
+            Err(e) => say('W', "INDEX", &format!("ttl: {}: {}", j.c.ns, e.in_log())),
         }
     }
 }
