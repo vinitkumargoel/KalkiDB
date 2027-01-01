@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// The catalog as its file and the log describe it, before anything is made of it.
 #[derive(Default)]
@@ -80,6 +80,18 @@ pub struct Named {
     pub uuid: [u8; 16],
     /// A time series, of which change streams do not tell.
     pub series: bool,
+    /// The last optime at which it was called that, or 0: it still is.
+    ended: AtomicU64,
+}
+impl Named {
+    fn new(ns: &str, uuid: [u8; 16], series: bool, ended: u64) -> Arc<Named> {
+        Arc::new(Named { ns: ns.into(), uuid, series, ended: ended.into() })
+    }
+    /// Was it still called that at an optime?
+    pub fn holds(&self, ts: u64) -> bool {
+        let end = self.ended.load(Acquire);
+        end == 0 || ts <= end
+    }
 }
 pub(super) type Past = HashMap<u32, Vec<(u64, Arc<Named>)>>;
 /// Remembers the names that a change of the catalog ended.
@@ -87,8 +99,8 @@ pub(super) fn ended(past: &mut Past, note: &[u8], ts: u64) -> bool {
     let mut any = false;
     for e in get(note, b"was").iter().flat_map(|e| e.items()) {
         let uuid = get(e.v, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]);
-        let n = Named { ns: opt_str(e.v, "ns").unwrap_or("").into(), uuid, series: opt_bool(e.v, "series", false) };
-        past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, Arc::new(n)));
+        let n = Named::new(opt_str(e.v, "ns").unwrap_or(""), uuid, opt_bool(e.v, "series", false), ts);
+        past.entry(opt_int(e.v, "id", 0) as u32).or_default().push((ts, n));
         any = true;
     }
     any
@@ -185,7 +197,7 @@ impl Db {
                 set.push(e);
             }
             let n = had.map(|x| &x.1).filter(|n| n.ns == c.ns).cloned();
-            now.insert(c.id, (h, n.unwrap_or_else(|| Arc::new(Named { ns: c.ns.clone(), uuid: c.uuid, series: c.series }))));
+            now.insert(c.id, (h, n.unwrap_or_else(|| Named::new(&c.ns, c.uuid, c.series, 0))));
         }
         let was = last.colls.iter().filter(|(id, x)| now.get(id).is_none_or(|n| n.1.ns != x.1.ns));
         let was = V::array(was.map(|(id, x)| {
@@ -213,6 +225,7 @@ impl Db {
         o.end(d);
         if all {
             let (users, roles): (Vec<_>, Vec<_>) = (cat.users.iter().map(User::entry).collect(), cat.roles.iter().map(Role::entry).collect());
+            self.series.lock().unwrap().extend(now.values().filter(|c| c.1.series).map(|c| c.1.uuid));
             *last = Saved { colls: now, users: hash(&users), roles: hash(&roles) };
         }
         any.then_some(o)
@@ -267,15 +280,24 @@ impl Db {
     /// The log has the change now. What it says is taken from the note and not from the catalog: another command may have built an
     /// index meanwhile, for which nothing is locked but its collection. If that counted as told, no note would ever tell of it.
     pub(super) fn noted(&self, note: &[u8], ts: u64) {
-        ended(&mut self.past.lock().unwrap(), note, ts);
+        let mut past = self.past.lock().unwrap(); // until all of it is known: whoever asks for a name finds the one before or the one after
+        ended(&mut past, note, ts);
         let mut last = self.saved.lock().unwrap();
+        for e in get(note, b"was").iter().flat_map(|a| a.items()) {
+            if let Some(c) = last.colls.get(&(opt_int(e.v, "id", 0) as u32)) {
+                c.1.ended.store(ts, Release); // for those who remember it
+            }
+        }
         for e in get(note, b"colls").iter().flat_map(|a| a.items()) {
             let (id, ns) = (opt_int(e.v, "id", 0) as u32, opt_str(e.v, "ns").unwrap_or(""));
             let n = last.colls.get(&id).map(|x| &x.1).filter(|n| n.ns == ns).cloned();
             let n = n.unwrap_or_else(|| {
                 let series = Coll::from_entry(e.v).is_ok_and(|c| c.0.series);
-                Arc::new(Named { ns: ns.into(), uuid: get(e.v, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]), series })
+                Named::new(ns, get(e.v, b"uuid").and_then(|u| uuid_in(&u)).unwrap_or([0; 16]), series, 0)
             });
+            if n.series {
+                self.series.lock().unwrap().insert(n.uuid);
+            }
             last.colls.insert(id, (hash_bytes(1, e.v), n));
         }
         for id in get(note, b"drop").iter().flat_map(|a| a.items()) {
@@ -287,21 +309,33 @@ impl Db {
     }
     /// What a collection was called at an optime, and whether it still is. None: it has been gone for too long.
     pub fn named(&self, id: u32, ts: u64) -> Option<(Arc<Named>, bool)> {
-        let cat = self.cat.read(None).unwrap(); // in this order: names end while the catalog is locked
-        if let Some(n) = self.past.lock().unwrap().get(&id).and_then(|v| v.iter().find(|n| n.0 >= ts)) {
-            return Some((n.1.clone(), false));
-        }
-        let n = self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true));
-        drop(cat);
-        n
+        let look = || {
+            let past = self.past.lock().unwrap();
+            if let Some(n) = past.get(&id).and_then(|v| v.iter().find(|n| n.0 >= ts)) {
+                return Some((n.1.clone(), false));
+            }
+            self.saved.lock().unwrap().colls.get(&id).map(|c| (c.1.clone(), true))
+        };
+        // The catalog stays locked while its file is written, which who reads the log must not wait for each time. But a transaction
+        // may just have made the collection: that is known once it has let go of the catalog.
+        look().or_else(|| {
+            let _cat = self.cat.read(None).unwrap();
+            look()
+        })
+    }
+    /// Forgets the names that ended before all that the log still has.
+    pub(super) fn forget_names(&self, floor: u64) {
+        let mut past = self.past.lock().unwrap();
+        past.retain(|_, v| {
+            v.retain(|n| n.0 > floor);
+            !v.is_empty()
+        });
+        let last = self.saved.lock().unwrap();
+        *self.series.lock().unwrap() = past.values().flatten().map(|n| &n.1).chain(last.colls.values().map(|c| &c.1)).filter(|n| n.series).map(|n| n.uuid).collect();
     }
     /// Is this a time series, or was it one?
     pub fn is_series(&self, uuid: &[u8]) -> bool {
-        let cat = self.cat.read(None).unwrap();
-        let had = |n: &Named| n.uuid == uuid && n.series;
-        let r = self.past.lock().unwrap().values().flatten().any(|n| had(&n.1)) || self.saved.lock().unwrap().colls.values().any(|c| had(&c.1));
-        drop(cat);
-        r
+        self.series.lock().unwrap().contains(uuid)
     }
     /// The whole catalog for a member that begins with a copy of this one's data, and the optime of the newest change in it.
     pub fn export(&self) -> Res<(Vec<u8>, crate::storage::log::Stamp)> {

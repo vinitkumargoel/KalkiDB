@@ -102,6 +102,8 @@ pub struct Wait {
     pub until: Option<Instant>,
     /// What it waits for, when that is known.
     pub(super) news: Option<Watch>,
+    /// Its turn was over before it had seen everything.
+    pub(super) more: bool,
 }
 /// What the profiler, the list of slow commands and errors say of a command besides what its message does.
 #[derive(Default)]
@@ -195,7 +197,7 @@ impl<'a> Cx<'a> {
     /// where the server does something by itself that is no command.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, (command, name): (&'static Command, &'a str), arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
-        let wait = Wait { until, news: None };
+        let wait = Wait { until, news: None, more: false };
         Cx {
             srv,
             sess,

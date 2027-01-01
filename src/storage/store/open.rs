@@ -531,6 +531,7 @@ impl Db {
             log: Arc::new(log),
             blobs,
             saved: Mutex::default(),
+            series: Mutex::new(past.values().flatten().filter(|n| n.1.series).map(|n| n.1.uuid).collect()),
             past: Mutex::new(past),
             settled: Mutex::new(0),
             ended: Condvar::new(),

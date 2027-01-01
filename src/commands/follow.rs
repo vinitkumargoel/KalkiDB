@@ -43,21 +43,22 @@ pub struct Reader {
 #[derive(Default)]
 pub struct Names {
     of: HashMap<u32, Arc<Named>>,
-    version: u64,
 }
+/// Names remembered, about.
+const NAMES: usize = 1000;
 impl Names {
     /// A collection as it was called at an optime.
     pub fn name(&mut self, db: &Db, id: u32, ts: u64) -> Option<Arc<Named>> {
-        let v = db.version();
-        if self.version != v {
-            self.of.clear();
-            self.version = v;
-        }
-        if let Some(n) = self.of.get(&id) {
+        // other changes of the catalog make no difference to it
+        if let Some(n) = self.of.get(&id).filter(|n| n.holds(ts)) {
             return Some(n.clone());
         }
-        let (n, forever) = db.named(id, ts)?;
-        if forever {
+        self.of.remove(&id);
+        let (n, still) = db.named(id, ts)?;
+        if still {
+            if self.of.len() >= NAMES {
+                self.of.clear();
+            }
             self.of.insert(id, n.clone());
         }
         Some(n)
@@ -322,7 +323,10 @@ impl Stream {
             return Ok(());
         }
         let kind = flags as u8;
-        let Some(n) = self.r.names.name(db, r.coll, r.stamp().unwrap().ts).filter(|_| kind != HIDDEN) else { return Ok(()) };
+        if kind == HIDDEN {
+            return Ok(());
+        }
+        let Some(n) = self.r.names.name(db, r.coll, r.stamp().unwrap().ts) else { return Ok(()) };
         let at = place(&n.ns);
         let mine = !n.series && self.wants(&at);
         self.meets(ts, mine)?;
@@ -556,6 +560,14 @@ impl Feed for Stream {
         }
         if !looks.is_empty() {
             self.look_up(env, out, looks)?;
+        }
+        if self.todo.is_empty() && self.seen > 0 {
+            self.seen = self.seen.max(self.count.0);
+        }
+        // who has to stop here, with nothing to give, goes on from here
+        let next = self.todo.front().map_or(self.count.0 + 1, |t| t.1);
+        if !self.sought && !self.ended && next > self.token.past() {
+            self.token = self.token.max(Token::before(next));
         }
         Ok(if self.ended { Fed::End } else { Fed::More })
     }

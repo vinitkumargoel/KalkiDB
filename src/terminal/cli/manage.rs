@@ -27,7 +27,7 @@ pub(super) fn simple(a: &Asked, w: &mut Wire, name: &str) -> Done<Option<Fail>> 
         }),
     )?;
     if there.is_empty() {
-        return Err(Fail { exit: REFUSED, code: NS_NOT_FOUND, name: "NamespaceNotFound".into(), msg: format!("there is no collection {db}.{coll}"), reply: vec![] });
+        return Err(Fail { exit: REFUSED, code: NS_NOT_FOUND, name: "NamespaceNotFound".into(), msg: format!("there is no collection {db}.{coll}"), reply: vec![], unsure: false });
     }
     plain(w, &db, &doc(|o| o.str(name, &coll)))
 }

@@ -68,6 +68,10 @@ impl Wire {
         }
         Ok(())
     }
+    /// Makes a new connection for the next command.
+    pub fn afresh(&mut self) {
+        self.link = None;
+    }
     /// Sends a command and gives back the answer. One that says "ok: 0" is an error.
     pub fn call(&mut self, db: &str, d: &[u8]) -> Done<Vec<u8>> {
         self.allowed(d)?;

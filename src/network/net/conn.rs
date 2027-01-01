@@ -4,7 +4,7 @@ use crate::base::waits;
 use crate::base::work::{Bulky, Mem};
 use crate::commands::cmd::{MAX_STRANGER, Server, Session};
 use crate::commands::owed::{Owed, Tail};
-use crate::network::news::{News, Waits, look};
+use crate::network::news::{News, Waits};
 use crate::network::tls::Secure;
 use super::strangers::Entry;
 use crate::network::unread::Unread;
@@ -77,7 +77,7 @@ pub(super) struct Sleep {
 impl Sleep {
     pub(super) fn new(srv: &Arc<Server>, msg: Vec<u8>, until: Instant, news: News) -> Box<Sleep> {
         let _waits = matches!(news, News::Any).then(|| Waits::new(srv));
-        Box::new(Sleep { msg, until, look: look(until), news, _waits, held: waits::held(), seen: 0 })
+        Box::new(Sleep { msg, until, look: news.look(until), news, _waits, held: waits::held(), seen: 0 })
     }
     /// Only news of the replica set counts.
     pub(super) fn calm(&self) -> bool {

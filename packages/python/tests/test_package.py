@@ -173,6 +173,17 @@ class Transactions(Base):
         with self.assertRaises(InvalidOperation):
             self.c.find_one(session=s)
 
+    def test_names_of_sessions_are_used_again(self):
+        names = set()
+        for i in range(20):
+            with self.client.start_session() as s:
+                names.add(bytes(s.session_id["id"]))
+                with s.start_transaction():
+                    self.c.insert_one({"_id": i}, session=s)
+        self.assertEqual((len(names), self.c.count_documents({})), (1, 20))
+        with self.client.start_session() as a, self.client.start_session() as b:
+            self.assertNotEqual(a.session_id, b.session_id)
+
     def test_a_commit_that_was_not_confirmed(self):
         run, answers, sent = self.client._run, [], []
 

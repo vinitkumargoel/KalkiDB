@@ -51,17 +51,19 @@ struct Fail {
     msg: String,
     /// The error labels and other fields of the server's answer
     reply: Vec<u8>,
+    /// It may have been done all the same.
+    unsure: bool,
 }
 type Done<T> = Result<T, Fail>;
 fn fail(exit: i32, name: &str, msg: impl Into<String>) -> Fail {
-    Fail { exit, code: 0, name: name.into(), msg: msg.into(), reply: vec![] }
+    Fail { exit, code: 0, name: name.into(), msg: msg.into(), reply: vec![], unsure: false }
 }
 fn usage<T>(msg: impl Into<String>) -> Done<T> {
     Err(fail(USAGE, "Usage", msg))
 }
 impl From<Err> for Fail {
     fn from(e: Err) -> Fail {
-        Fail { exit: REFUSED, code: e.code, name: code_text(e.code).into(), msg: e.msg, reply: vec![] }
+        Fail { exit: REFUSED, code: e.code, name: code_text(e.code).into(), msg: e.msg, reply: vec![], unsure: false }
     }
 }
 impl Fail {
@@ -69,7 +71,7 @@ impl Fail {
     fn told(d: &[u8]) -> Fail {
         let code = opt_int(d, "code", 8) as i32;
         let name = opt_str(d, "codeName").map_or_else(|| code_text(code).to_string(), String::from);
-        Fail { exit: REFUSED, code, name, msg: opt_str(d, "errmsg").unwrap_or("the command failed").into(), reply: d.into() }
+        Fail { exit: REFUSED, code, name, msg: opt_str(d, "errmsg").unwrap_or("the command failed").into(), reply: d.into(), unsure: false }
     }
     fn show(&self) {
         let d = doc(|o| {

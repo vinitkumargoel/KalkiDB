@@ -29,10 +29,16 @@ pub struct Session {
     number: i64,
     state: State,
     used: bool,
+    /// Is it known how its last transaction ended?
+    sure: bool,
 }
+/// Names of sessions that a client keeps at most.
+const IDLE: usize = 1000;
 impl Session {
     pub(crate) fn new(client: Client) -> Session {
-        Session { client, id: doc! { "id": Uuid::new() }, number: 0, state: State::None, used: false }
+        // a later transaction needs a higher number
+        let (id, number) = client.0.idle().pop().unwrap_or_else(|| (doc! { "id": Uuid::new() }, 0));
+        Session { client, id, number, state: State::None, used: false, sure: true }
     }
     pub fn in_transaction(&self) -> bool {
         matches!(self.state, State::Starting | State::Open)
@@ -80,7 +86,9 @@ impl Session {
         if self.client.0.durable {
             c.insert("writeConcern", doc! { "j": true });
         }
-        self.client.run("admin", c, None, None, |_| Ok(()))
+        let r = self.client.run("admin", c, None, None, |_| Ok(()));
+        self.sure = r.is_ok() || !commits && matches!(r, Err(Error::Command { .. }));
+        r
     }
     pub fn commit_transaction(&mut self) -> Result<()> {
         self.end("commitTransaction")
@@ -121,6 +129,10 @@ impl Drop for Session {
         }
         if self.used {
             _ = self.client.run("admin", doc! { "endSessions": [&self.id] }, None, None, |_| Ok(()));
+        }
+        let mut idle = self.client.0.idle();
+        if self.sure && idle.len() < IDLE {
+            idle.push((std::mem::take(&mut self.id), self.number));
         }
     }
 }

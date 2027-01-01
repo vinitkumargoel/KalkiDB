@@ -74,6 +74,8 @@ pub struct Db {
     saved: Mutex<Saved>,
     /// What collections were called before, and the optime at which that ended, as far back as the log goes.
     past: Mutex<Past>,
+    /// The time series among all those.
+    series: Mutex<HashSet<[u8; 16]>>,
     /// Counts the ends of transactions, for writes that wait for one.
     settled: Mutex<u64>,
     pub(in crate::storage) ended: Condvar,

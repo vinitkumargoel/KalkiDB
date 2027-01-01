@@ -83,10 +83,7 @@ impl Db {
         self.log.drop_retired(self.settled_to())?;
         if self.log.replicated() {
             let floor = self.log.floor().1;
-            self.past.lock().unwrap().retain(|_, v| {
-                v.retain(|n| n.0 > floor);
-                !v.is_empty()
-            });
+            self.forget_names(floor);
             let all = self.colls();
             let mut held = 0;
             for c in all {

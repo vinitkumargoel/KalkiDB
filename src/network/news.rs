@@ -27,6 +27,14 @@ pub enum News {
     Any,
     /// Changes in one place.
     Of(Watch),
+    /// Nothing: there is more to read already, and it is others' turn first.
+    More,
+}
+impl News {
+    /// When a command that may wait until then looks again in any case.
+    pub fn look(&self, until: Instant) -> Instant {
+        if matches!(self, News::More) { Instant::now() } else { look(until) }
+    }
 }
 /// When a command that may wait until then looks again without any news.
 pub fn look(until: Instant) -> Instant {

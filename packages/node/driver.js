@@ -97,6 +97,7 @@ class BaseClient extends EventEmitter {
     this.write = { ignoreUndefined: false, ...pick(options, SERIALIZE) }; // as in the driver: undefined is stored as null
     this.read = pick(options, DESERIALIZE);
     this.writeConcern = concernOf(options);
+    this.idle = []; // what sessions that have ended leave to the next ones: the database remembers each name that it has seen for a while
   }
   /** A command as BSON, once it knows its database and session. */
   encode(db, command, options) {
@@ -605,6 +606,8 @@ for (const stage of ["match", "group", "sort", "limit", "skip", "project", "unwi
   };
 }
 
+/** Names of sessions that a client keeps at most. */
+const IDLE = 1000;
 const UNSURE = "UnknownTransactionCommitResult";
 /** A commit that was made, but not confirmed as it was asked for. (79 and 100: it never can be.) */
 const unsure = (e) => {
@@ -617,9 +620,12 @@ class ClientSession {
   #state = "none"; // or starting, open, committed, aborted
   #sent = false; // has the database heard of this transaction?
   #options = {};
+  #sure = true; // is it known how its last transaction ended?
   constructor(client, options = {}) {
     this.client = client;
-    this.id = { id: new UUID(randomUUID()) };
+    const { id, number } = client.idle.pop() ?? { id: { id: new UUID(randomUUID()) }, number: 0n };
+    this.id = id;
+    this.#number = number; // a later transaction needs a higher one
     this.hasEnded = false;
     this.defaults = options.defaultTransactionOptions;
   }
@@ -654,7 +660,9 @@ class ClientSession {
     if (w) c.writeConcern = w;
     // (a commit that is sent again has to be that of a majority, or it could be taken for lost by the next primary)
     if (again) c.writeConcern = { wtimeout: 10_000, ...w, w: "majority" };
+    this.#sure = false;
     const r = await this.client.run("admin", c);
+    this.#sure = true;
     if (name === "commitTransaction" && r.writeConcernError) throw unsure(new MongoServerError({ ...r.writeConcernError, errorLabels: r.errorLabels }));
   }
   async commitTransaction() {
@@ -668,7 +676,7 @@ class ClientSession {
     const was = this.#state;
     if (!this.inTransaction()) throw new MongoAPIError(was === "none" ? "No transaction started" : `Cannot call abortTransaction after it was ${was}`);
     this.#state = "aborted";
-    if (was === "open") await this.#end("abortTransaction").catch(() => {}); // it is over already
+    if (was === "open") await this.#end("abortTransaction").catch((e) => { this.#sure = e instanceof MongoServerError; }); // it is over already
   }
   /** Runs f in a transaction, again if it came into conflict with another one. f must wait for all that it starts. */
   async withTransaction(f, options) {
@@ -703,6 +711,7 @@ class ClientSession {
     if (this.inTransaction()) await this.abortTransaction();
     this.hasEnded = true;
     await this.client.run("admin", { endSessions: [this.id] }, undefined, undefined, false).catch(() => {});
+    if (this.#sure && this.client.idle.length < IDLE) this.client.idle.push({ id: this.id, number: this.#number });
   }
   async [Symbol.asyncDispose ?? Symbol.for("Symbol.asyncDispose")]() { await this.endSession(); }
 }

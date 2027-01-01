@@ -436,7 +436,7 @@ impl Engine {
                 Outcome::Later(t, what) => {
                     fail::check()?;
                     until = Some(t);
-                    let look = news::look(t);
+                    let look = what.look(t);
                     let gone = || sess.gone.load(SeqCst);
                     if let news::News::Of(w) = what {
                         loop {
@@ -446,7 +446,7 @@ impl Engine {
                             }
                             self.news.wait(seen, look);
                         }
-                    } else if !gone() {
+                    } else if !gone() && !matches!(what, news::News::More) {
                         match &waits {
                             // there may have been news before anyone listened
                             None => waits = Some(Waits::new(&self.srv)),

@@ -85,6 +85,7 @@ class Client:
         self.path = os.fspath(path)
         self.codec_options = codec_options or CodecOptions(document_class=document_class or dict, tz_aware=tz_aware or tzinfo is not None, tzinfo=tzinfo)
         self.write_concern = write_concern or WriteConcern()
+        self._idle: list[tuple[dict, int]] = []  # names of ended sessions for the next ones: the database remembers each for a while
         self._handle = _library.Handle(path, _library.TRANSACTIONS if transactions else 0)
 
     def _run(self, db: str, command: dict, session: Session | None = None, items: tuple[bytes, bytes] | None = None, codec: CodecOptions | None = None, check: bool = True) -> Any:
@@ -720,8 +721,11 @@ class Session:
 
     def __init__(self, client: Client):
         self.client = client
-        self.session_id = {"id": Binary(uuid.uuid4().bytes, 4)}
-        self._number = 0
+        try:
+            self.session_id, self._number = client._idle.pop()  # a later transaction needs a higher number
+        except IndexError:
+            self.session_id, self._number = {"id": Binary(uuid.uuid4().bytes, 4)}, 0
+        self._sure = True  # is it known how its last transaction ended?
         self._state = ""  # "starting", "open", "committed" or "aborted"
         self._sent = False  # has the database heard of this transaction?
         self._options: dict = {}
@@ -761,7 +765,9 @@ class Session:
             c["writeConcern"] = w
         if command == "commitTransaction" and self._options["most"]:
             c["maxTimeMS"] = self._options["most"]
+        self._sure = False
         r = self.client._run("admin", c)
+        self._sure = True
         if command == "commitTransaction" and (e := r.get("writeConcernError")):
             labels = [*r.get("errorLabels", []), *([] if e.get("code") in (79, 100) else ["UnknownTransactionCommitResult"])]
             raise WriteConcernError(e.get("errmsg", ""), e.get("code"), {**e, "errorLabels": labels})
@@ -780,8 +786,10 @@ class Session:
         if was == "open":
             try:
                 self._end("abortTransaction")
-            except (OperationFailure, InvalidOperation):
-                pass  # it is over already
+            except OperationFailure:
+                self._sure = True  # it is over already
+            except InvalidOperation:
+                pass
 
     def with_transaction(self, callback: Callable[[Session], T], **options) -> T:
         """Runs the callback in a transaction, again if it came into conflict with another one. It must not commit itself."""
@@ -818,6 +826,8 @@ class Session:
                 self.abort_transaction()
             self.has_ended = True
             self.client._run("admin", {"endSessions": [self.session_id]}, check=False)
+            if self._sure and len(self.client._idle) < 1000:
+                self.client._idle.append((self.session_id, self._number))
 
     def __enter__(self) -> Session:
         return self
