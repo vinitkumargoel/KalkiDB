@@ -104,10 +104,10 @@ function ovChecks() {
     else add("ok", "File storage", "No damage found", "!storage");
   }
   if (D.maySave) {
-    const b = D.saved;
-    if (!b || b.state === "waiting") add("off", "Backup", b ? "Waiting" : "Off", "#backups");
-    else if (late() || b.state === "failing") add("bad", "Backup", b.savedUpTo ? `The backup is behind, last saved ${since(b.savedUpTo)}` : "The backup holds nothing yet", "#backups", { why: "What changed since is lost if this disk fails.", go: "See backup" });
-    else add("ok", "Backup", `Saved ${since(b.savedUpTo)}`, "#backups");
+    const b = D.saved, backups = V.backups ? "#backups" : "#server";
+    if (!b || b.state === "waiting") add("off", "Backup", b ? "Waiting" : "Off", backups);
+    else if (late() || b.state === "failing") add("bad", "Backup", b.savedUpTo ? `The backup is behind, last saved ${since(b.savedUpTo)}` : "The backup holds nothing yet", backups, { why: "What changed since is lost if this disk fails.", go: "See backup" });
+    else add("ok", "Backup", `Saved ${since(b.savedUpTo)}`, backups);
   }
   if (ME.set) {
     const m = OV.set?.members, ill = m?.filter(x => x.health !== 1 && !x.self).length, go = "See members";
@@ -171,7 +171,7 @@ V.overview = {
   load: loadOverview,
   html: () => {
     const health = `<section class="ov-health" id="health">${ovHealth()}</section>`, activity = `<section class="ov-activity"><div class="head"><h2>Activity</h2><div class="row">${ranges()}</div></div><div class="ov-both">${ovStrip()}<div class="ov-chart" id="ovchart">${ovChart()}</div></div></section>`;
-    return `<div class="ov-head">${head("Overview", `KalkiDB ${esc(ME.version)}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ovAddresses())}</div>`
+    return head("Overview", `KalkiDB ${esc(ME.version)}${role()}${D.now ? ` · <span id="up">${up()}</span>` : ""}`, ovAddresses())
       + (ovFresh() ? ovStart() + health + activity : `${health}${activity}<div class="ov-half">${ovDatabases()}${ovBuckets()}</div>`)
       + `<div id="ops">${ovRunning()}</div>${ovFresh() ? "" : `<section><div class="head"><div><h2>Busiest collections</h2><p id="ovsecs">${ovSecs()}</p></div></div><div id="hot">${ovHot()}</div></section>`}`;
   },
