@@ -1,7 +1,22 @@
-"""The branches of a $facet share the memory for commands, and what transactions have yet to write counts as well: too much is refused, and the server stays small."""
+"""The branches of a $facet share the memory for commands, and what transactions have yet to write counts as well: too much is refused, and the system
+has no reason to end a server with little memory. Needs root and control groups, as containers have."""
 from lab import *
 
-s = Server("--memoryLimit", "256MB", "--replSet", "rs0")
+LIMIT = 256 << 20
+new = os.path.exists("/sys/fs/cgroup/cgroup.controllers")
+group = ("/sys/fs/cgroup" if new else "/sys/fs/cgroup/memory") + f"/kalkidb-{os.getpid()}"
+try:
+    os.mkdir(group)
+    with open(group + ("/memory.max" if new else "/memory.limit_in_bytes"), "w") as f:
+        f.write(str(LIMIT))
+except OSError as e:
+    skip(f"no control group can be made: {e}")
+s = Server("--replSet", "rs0", start=False)
+s.wrap = ["sh", "-c", f'echo $$ > {group}/cgroup.procs; exec "$@"', "sh"]
+if not s.start():
+    setup(s.log()[-500:])
+if "256 MB of memory" not in s.log():
+    print("the server does not say that it has 256 MB:", s.log()[-300:])
 initiate([s])
 bad = []
 c = lambda: pymongo.MongoClient("127.0.0.1", s.port, directConnection=True, retryWrites=False, socketTimeoutMS=100000)
@@ -26,8 +41,8 @@ threading.Thread(target=watch, daemon=True).start()
 before = now()
 said = attempt(lambda: list(db.small.aggregate([{"$facet": {f"f{i}": [{"$sort": {"u": 1}}, {"$count": "n"}] for i in range(100)}}, {"$count": "n"}], maxTimeMS=60000)))
 print(f"100 branches: {before} MB before, {most[0]} MB at most:", str(said)[:150])
-if most[0] - before > 300:
-    bad.append(f"branches take {most[0] - before} MB")
+if s.p.poll() is not None:
+    verdict(True, "the system ended the server during a $facet")
 most[0] = 0
 
 
@@ -39,7 +54,8 @@ def much(i, out):
                 k.t[f"c{i}"].insert_many([{"a": j} for j in range(n, n + 20000)], session=x)
         out.append("ok")
     except pymongo.errors.PyMongoError as e:
-        out.append(str(e)[:80])
+        code = e.details["writeErrors"][0]["code"] if isinstance(e, pymongo.errors.BulkWriteError) else getattr(e, "code", None)
+        out.append("refused: too little memory" if code == 292 else f"{type(e).__name__} {code}: {str(e)[:80]}")
 
 
 for i in range(16):
@@ -50,9 +66,14 @@ ts = [threading.Thread(target=much, args=(i, out)) for i in range(16)]
 [t.join() for t in ts]
 over.set()
 print(f"16 transactions: {before} MB before, {most[0]} MB at most:", {x: out.count(x) for x in out})
-if most[0] > 450:
-    bad.append(f"transactions bring it to {most[0]} MB")
+if s.p.poll() is not None:
+    bad.append("the system ended the server during the transactions")
 for x in out:
     if x != "ok" and "memory" not in x and "large" not in x:
         bad.append(x)
-verdict(bool(bad), "; ".join(bad)[:400] if bad else "it stays small")
+s.kill()
+try:
+    os.rmdir(group)
+except OSError:
+    pass
+verdict(bool(bad), "; ".join(bad)[:400] if bad else "what is too much is refused")

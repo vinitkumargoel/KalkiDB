@@ -74,7 +74,7 @@ boss = lambda: pymongo.MongoClient("127.0.0.1", s.port, username="boss", passwor
 a = boss()
 k = a.command({"manageS3Keys": "create", "label": "all", "access": [{"bucket": None, "level": "manage"}]})
 b = boto3.client("s3", endpoint_url=f"http://127.0.0.1:{s3}", aws_access_key_id=k["id"], aws_secret_access_key=k["secret"], region_name="us-east-1", config=Config(retries={"total_max_attempts": 1}, s3={"addressing_style": "path"}))
-copy = lambda bucket, url, by=None: (by or a).command("manageBucketCopies", "create", bucket=bucket, url=url, to="there", accessKey="AK", secretKey="SK")
+copy = lambda bucket, url, by=None: (a if by is None else by).command("manageBucketCopies", "create", bucket=bucket, url=url, to="there", accessKey="AK", secretKey="SK")
 for i in range(4):
     b.create_bucket(Bucket=f"stuck{i}")
     copy(f"stuck{i}", stuck)

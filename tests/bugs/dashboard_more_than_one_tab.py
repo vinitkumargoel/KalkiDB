@@ -51,15 +51,15 @@ const base = process.argv[1], wait = ms => new Promise(yes => setTimeout(yes, ms
   // another user signs in in another tab
   const x = await b.newContext(), old = await tab(x, "dev");
   await old.evaluate(() => { globalThis.asked = ask => cmd("secret", { find: "c" }).then(r => "answered", e => "refused") });
-  const fetched = old.evaluate(() => new Promise(yes => { globalThis.go = yes }));
   const two = await tab(x);
-  await two.evaluate(async () => { await api("signout"); await api("signin", { user: "boss", pwd: "pw" }) });
+  const ask = (path, doc) => two.evaluate(([path, doc]) => fetch("/api/" + path, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) }).then(r => r.status), [path, doc]);
+  await ask("signout", {});
+  console.log("the other signs in:", await ask("signin", { user: "boss", pwd: "pw" }));
   let said;
   try { said = await old.evaluate(() => asked()) } catch { said = "begun anew" }
   const who = await old.evaluate(() => ME.user).catch(() => "?");
   console.log("the old tab:", said, who);
   if (said === "answered" && who !== "boss") bad.push("a tab of one user gets what another may see");
-  fetched.catch(() => {});
   console.log("bad: " + bad.join("; "));
   await b.close();
 })().catch(e => { console.log("failed: " + e.message); process.exit(1) });
