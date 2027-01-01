@@ -18,15 +18,41 @@ const BT_KINDS = {
 };
 const btKind = t => BT_KINDS[t.kind]?.name || esc(t.kind), btText = s => esc(plain(String(s ?? "")));
 const btWhere = t => `${t.bucket}${t.prefix ? "/" + t.prefix : ""}`;
-const btState = t => t.failing ? state("bad", "Can't be reached") : Number(t.files) ? state("ok", "In use") : '<span class="help">Not used yet</span>';
+const btState = t => t.failing ? state("bad", "Can't be reached") : Number(t.files) ? state("ok", "In use") : state("info", "Not used yet");
+
+// ---- what the pages of this section share: tiers, jobs, copies, functions, event targets ----
+const stPic = (look, kind = "") => `<span class="st-pic ${kind}">${sign(look)}</span>`;
+/** A name with its sign and a line under it, for the first column of a table. `name`: HTML. */
+const stName = (look, name, help, kind = "") => `<span class="st-name">${stPic(look, kind)}<span>${name}<span class="help">${help}</span></span></span>`;
+/** The way that files take, from left to right, or from top to bottom where that is too narrow: { look, name, help, kind } of each stop. */
+const stWay = (stops, kind = "") => `<ol class="st-way ${kind}">${stops.map(s => `<li>${stPic(s.look, s.kind)}<div><b>${s.name}</b>${s.help ? `<span class="help">${s.help}</span>` : ""}</div></li>`).join("")}</ol>`;
+/** The last part of a panel: what ends the thing that it is about. */
+const stEnd = (title, help, button) => `<div class="st-end"><div><b>${title}</b><p class="help">${help}</p></div>${button}</div>`;
+
+/** What all files take here and elsewhere, as far as the buckets have been counted. */
+function btShares() {
+  const all = F.buckets?.map(b => F.stats?.get(b.name)).filter(Boolean) || [];
+  if (!all.length || all.some(s => s.files == null)) return null;
+  const away = BT.all.reduce((n, t) => n + Number(t.bytes), 0), total = Math.max(away, all.reduce((n, s) => n + bkRoom(s), 0));
+  return { away, total, here: total - away };
+}
+function btNumbers() {
+  const n = BT.all.length, ill = BT.all.filter(t => t.failing).length, files = BT.all.reduce((n, t) => n + Number(t.files), 0), leaving = BT.all.reduce((n, t) => n + Number(t.leaving || 0), 0), s = btShares(), away = BT.all.reduce((n, t) => n + Number(t.bytes), 0);
+  return numberRow([["Moved away", size(away), s?.total ? `${bkShare(100 * away / s.total)} of all content` : ""], ["Files there", num(files), "read from here as before"], ["Services", num(n), ill ? state("bad", `${num(ill)} can't be reached`) : "all reachable"], ["Waiting to be deleted", num(leaving), leaving ? "kept for your backups" : "nothing waits"]]);
+}
+function btSplit() {
+  const s = btShares(), part = (name, n, color) => ({ name, value: n, color, text: `${size(n)} <span class="help">${bkShare(100 * n / s.total)}</span>` }), used = BT.all.filter(t => Number(t.bytes)).sort((a, b) => Number(b.bytes) - Number(a.bytes)), top = used.slice(0, used.length > 4 ? 3 : 4), others = used.slice(top.length);
+  return !s || !s.away ? "" : card("Where the content is", split([part("This server", s.here, 0), ...top.map((t, i) => part(btText(t.name), Number(t.bytes), i + 1)), ...others.length ? [part(many(others.length, "other"), others.reduce((n, t) => n + Number(t.bytes), 0), "-rest")] : []]));
+}
+const btMenu = (t, i) => menuBtn([{ text: "Test", act: "bttest", arg: i, sign: "connections" }, { text: "Change", act: "btedit", arg: i, sign: "edit" }, "-", { text: "Delete", act: "btdrop", arg: i, sign: "trash", danger: true }], { name: `More for ${btText(t.name)}` });
 function tiersPage() {
   if (!ME.auth) return alert("<b>This server doesn't ask for a sign-in,</b> so anyone could have it send its files elsewhere. Start it with --auth to add cheaper storage.", "warn") + copy(`kalkidb --auth --s3 ${ME.port + 4000} …`);
   if (BT.wrong) return alert(esc(BT.wrong));
   if (!BT.all) return "";
   const held = BT.held ? `<div class="bt-held">${alert(`<b>This server came from a backup.</b> It serves the files that are in cheaper storage, but moves none and deletes none there, because the server that the backup is from may still need them. Take them over only if that server is gone. ${btn("bttake", "Take over", "link")}`, "warn")}</div>` : "";
-  if (!BT.all.length) return held + empty("cloud", "No cheaper storage yet", "Old files can move to a service that costs less, and programs still read them here as before. Add the service first, then a lifecycle rule in the settings of a bucket.", btn("btnew", "Add storage", "main"));
-  const rows = BT.all.map((t, i) => `<tr data-act="bttier" data-arg="${i}"><td class="bk-two">${bkOpener(btText(t.name))}<span class="help">${btKind(t)}</span></td><td class="cut" title="${btText(btWhere(t))}">${btText(btWhere(t))}</td><td>${btState(t)}</td><td class="n">${num(t.files)}</td><td class="n">${size(t.bytes)}</td></tr>`);
-  return `${held}${table(["Name", "Bucket there", "State", ">Files", ">Size"], rows, "", "bk-tall")}<p class="help">Files move by lifecycle rules, which each bucket has in its settings, under Data lifecycle.</p>`;
+  if (!BT.all.length) return held + `<section class="st-none">${blank("cloud", "No cheaper storage yet", "Old files can move to a service that costs less, and programs still read them here as before.", btn("btnew", sign("plus") + "Add storage", "main"), [["Add a service", "Amazon S3, Google Cloud, Azure, or anything that speaks S3. It is tried before it is saved."], ["Write a lifecycle rule", "In the settings of a bucket, under Data lifecycle, say after how many days its files move."], ["Nothing changes for programs", "They ask this server, and it fetches what has moved."]])}</section>`;
+  const rows = BT.all.map((t, i) => `<tr data-act="bttier" data-arg="${i}" class="${t.failing ? "st-ill" : ""}"><td>${stName("cloud", bkOpener(btText(t.name)), btKind(t))}</td><td class="cut" title="${btText(btWhere(t))}">${btText(btWhere(t))}</td><td class="nowrap">${btState(t)}</td><td class="n">${num(t.files)}</td><td class="n">${size(t.bytes)}</td><td class="n">${btMenu(t, i)}</td></tr>`);
+  return `${held}${btNumbers()}${btSplit()}${table(["Service", "Bucket there", "State", ">Files", ">Size", ""], rows, "", "st-table")}<p class="help">Files move by lifecycle rules. Each bucket has its own, in its settings under Data lifecycle.</p>`;
 }
 function btForm(t) {
   const now = t.kind || "s3", fixed = !!t.name, has = BT_KINDS[now];
@@ -101,9 +127,12 @@ Object.assign(ACT, {
   btnew: () => ask("Add cheaper storage", btForm({}), "Test and add", async f => { const name = f.get("name").trim(), kind = f.get("kind"); await askTiers("create", { name, kind, ...btFrom(f) }); await again(); say("Added. A lifecycle rule can move files there now.") }, "main", { shape: "sheet" }),
   bttier: (i, tr) => {
     const t = BT.all[i];
-    openSide(btText(t.name), `<div class="row">${btn("btedit", "Change", "main", i)}${btn("bttest", "Test", "", i)}${btn("btdrop", "Delete", "danger", i)}</div>${t.failing ? alert(`<b>It can't be reached since ${storeTime(t.failing.since)}.</b> ${btText(t.failing.why)} Files that are there can't be read meanwhile.`) : ""}
-${facts([["State", btState(t)], ["Service", btKind(t)], ["Endpoint", `<span class="bt-long">${btText(t.address)}</span>`], [BT_KINDS[t.kind]?.bucket || "Bucket", btText(t.bucket)], t.prefix && ["Folder", btText(t.prefix)], t.id && [BT_KINDS[t.kind]?.id || "Id", `<span class="mono bt-long">${btText(t.id)}</span>`], ["Storage class", btText(t.class) || "That of the bucket"], ["Files there", `${num(t.files)}, ${size(t.bytes)}`], Number(t.leaving) && ["Waiting to be deleted", many(t.leaving, "object")], ["Keeps deleted files", Number(t.keepDays) ? `For ${many(Number(t.keepDays), "day")}` : "No"]])}
-<p class="help">Don't delete or change anything in this bucket by hand: the files that are there exist nowhere else.</p>`, tr);
+    openSide(btText(t.name), `<div class="row">${btn("bttest", "Test", "main", i)}${btn("btedit", "Change", "", i)}</div>${t.failing ? alert(`<b>It can't be reached since ${storeTime(t.failing.since)}.</b> ${btText(t.failing.why)} Files that are there can't be read meanwhile.`) : ""}
+${stWay([{ look: "server", name: "This server", help: "Lifecycle rules" }, { look: "cloud", name: btText(t.name), help: btText(btWhere(t)), kind: t.failing ? "bad" : "ok" }], t.failing ? "off" : "")}
+${numberRow([["Files there", num(t.files)], ["Size", size(t.bytes)]])}
+${facts([["State", btState(t)], ["Service", btKind(t)], ["Endpoint", `<span class="bt-long">${btText(t.address)}</span>`], [BT_KINDS[t.kind]?.bucket || "Bucket", btText(t.bucket)], t.prefix && ["Folder", btText(t.prefix)], t.id && [BT_KINDS[t.kind]?.id || "Id", `<span class="mono bt-long">${btText(t.id)}</span>`], ["Storage class", btText(t.class) || "That of the bucket"], Number(t.leaving) && ["Waiting to be deleted", many(t.leaving, "object")], ["Keeps deleted files", Number(t.keepDays) ? `For ${many(Number(t.keepDays), "day")}` : "No"]])}
+${alert("Don't delete or change anything in this bucket by hand. The files that are there exist nowhere else.", "info")}
+${stEnd("Delete this service", Number(t.files) ? "It can go once no file is there any more." : "The bucket there stays.", btn("btdrop", "Delete", "danger", i))}`, tr);
   },
   btedit: i => { const t = BT.all[i]; ask(`Change ${btText(t.name)}`, btForm(t), "Test and save", async f => { await askTiers("update", { name: t.name, ...btFrom(f) }); await again(); say("Saved.") }, "main", { shape: "sheet" }) },
   bttest: async i => { const t = BT.all[i], r = await askTiers("test", { name: t.name }); if (!r.works) throw Error(r.why); say(`${t.name} works: a test file was stored, read and deleted.`) },

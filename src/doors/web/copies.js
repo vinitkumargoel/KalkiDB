@@ -22,9 +22,10 @@ function bcState(c) {
 }
 const bcFailing = c => c.on && c.failing ? `${c.failing.since ? `Not reached since ${storeTime(c.failing.since)}. ` : ""}${bsText(c.failing.why)} It is tried again by itself.` : "";
 const bcWaits = c => Number(c.waiting) ? `${many(c.waiting, "file")} waiting` : "";
+const bcHost = url => bsText(String(url).replace(/^https?:\/\//i, "").replace(/\/$/, ""));
 function bcRows() {
   if (!BC.all?.length) return bsNone("replication", "No copies on other servers.");
-  return `<div class="bs-rules">${BC.all.map(c => `<div class="bs-rule bs-tell" data-act="bccopy" data-arg="${esc(c.id)}"><div>${bkOpener(bcName(c)).replace("<button ", `<button id="bc-${esc(c.id)}" `)}<p class="help">${[bsText(c.url), bcWhich(c), c.last ? `last copied ${since(c.last)}` : "", bcWaits(c)].filter(Boolean).join(" · ")}</p>${bcFailing(c) ? `<p class="err">${bcFailing(c)}</p>` : ""}</div><div class="did">${bcState(c)}</div></div>`).join("")}</div>`;
+  return `<div class="st-rows">${BC.all.map(c => `<div class="st-row" data-act="bccopy" data-arg="${esc(c.id)}">${stPic("server", c.on && c.failing ? "bad" : c.on && !Number(c.refused) ? "ok" : "warn")}<div>${bkOpener(bcName(c)).replace("<button ", `<button id="bc-${esc(c.id)}" `)}<p class="help">${[bcHost(c.url), bcWhich(c), c.last ? `last copied ${since(c.last)}` : "", bcWaits(c)].filter(Boolean).join(" · ")}</p>${bcFailing(c) ? `<p class="err">${bcFailing(c)}</p>` : ""}</div><div class="st-how">${bcState(c)}</div></div>`).join("")}</div>`;
 }
 const bcPart = () => (BC.told = String(bcIll()), BC.all && BC.bucket === F.bucket ? bsPart("Copy to another server", "Keeps a copy of this bucket on another KalkiDB, or any server that speaks S3. Changes go there within moments. If it is away, they wait.", bsBtn("bcnew", "Add a copy"), `<div id="bcrows">${bcRows()}</div>`) : "");
 /** What the page says on top, and marks in the list of its parts, when something is wrong. */
@@ -33,13 +34,16 @@ const bcIll = () => BC.bucket === F.bucket && BC.all?.some(c => c.on && (c.faili
 // ---- one of them, at the side ----
 function bcSide(c) {
   const r = bcRule(c), now = c.now.filter(n => Number(n.bytes)), held = BS.writes ? "" : "disabled";
-  return `${BS.writes ? `<div class="row">${btn("bcedit", "Change", "main", c.id)}${btn("bctest", "Test", "", c.id)}${btn("bccompare", "Compare now", "", c.id)}${btn("bcdrop", "Delete", "danger", c.id)}</div>` : ""}${bcFailing(c) ? alert(bcFailing(c)) : ""}
-${toggle("on", c.on, "Copying is on", "While it is off, changes are remembered and copied later.", `data-act="bcon" data-arg="${esc(c.id)}" ${held}`)}
-${r ? toggle("deletes", r.deletes, "Copy deletes too", "Off keeps files there that are deleted here.", `data-act="bcdeletes" data-arg="${esc(c.id)}" ${held}`) : ""}
-${facts([["State", bcState(c)], ["Server", `<code>${bsText(c.url)}</code>`], ["Bucket there", `<code>${bcName(c)}</code>`], ["Files", bcWhich(c)], ["Waiting", bcWaits(c) || "Nothing"], bcWhole(c) && ["Compared", `${many(c.compared, "file")} so far`], ["Last copied", c.last ? since(c.last) : "Not since server start"], ["Since start", `${many(c.sent || 0, "file")}, ${size(c.bytes || 0)}${Number(c.deleted) ? `, ${num(c.deleted)} deleted` : ""}`], ["Key there", `<code>${bsText(c.accessKey)}</code>`]])}
+  return `${BS.writes ? `<div class="row">${btn("bcedit", "Change", "main", c.id)}${btn("bctest", "Test", "", c.id)}${btn("bccompare", "Compare now", "", c.id)}</div>` : ""}${bcFailing(c) ? alert(bcFailing(c)) : ""}
+${stWay([{ look: "buckets", name: esc(F.bucket), help: bcWhich(c) }, { look: "server", name: bcName(c), help: bcHost(c.url), kind: !c.on ? "warn" : c.failing ? "bad" : "ok" }], !c.on || c.failing ? "off" : "")}
+${numberRow([["Waiting", num(c.waiting || 0), Number(c.waiting) ? "to be copied" : "nothing"], ["Copied", num(c.sent || 0), `${size(c.bytes || 0)} since start`], ["Deleted there", num(c.deleted || 0), "since start"]])}
+<div class="st-switches">${toggle("on", c.on, "Copying is on", "While it is off, changes are remembered and copied later.", `data-act="bcon" data-arg="${esc(c.id)}" ${held}`)}
+${r ? toggle("deletes", r.deletes, "Copy deletes too", "Off keeps files there that are deleted here.", `data-act="bcdeletes" data-arg="${esc(c.id)}" ${held}`) : ""}</div>
+${facts([["State", bcState(c)], ["Server", `<code>${bsText(c.url)}</code>`], ["Bucket there", `<code>${bcName(c)}</code>`], bcWhole(c) && ["Compared", `${many(c.compared, "file")} so far`], ["Last copied", c.last ? since(c.last) : "Not since server start"], ["Key there", `<code>${bsText(c.accessKey)}</code>`]])}
 ${now.length ? `<section><h3>On their way</h3>${now.map(n => `<div class="bc-now"><div><span>${bsText(n.key)}</span><span class="help">${size(n.sent)} of ${size(n.bytes)}</span></div>${bar(100 * Number(n.sent) / Number(n.bytes))}</div>`).join("")}</section>` : ""}
 ${c.files.length ? `<section><h3>Refused by the other server</h3><p class="help">They are tried again by themselves.${Number(c.refused) > c.files.length ? ` These are the first ${c.files.length} of ${num(c.refused)}.` : ""}</p><div class="bc-files">${c.files.map(f => `<div><b>${bsText(f.key)}</b><p class="err">${bsText(f.why)}</p></div>`).join("")}</div></section>` : ""}
-${r || !c.rules.length ? "" : `<section><h3>Rules</h3><p class="help">A program set these. Change them with S3's own command, put-bucket-replication.</p>${table(["Name", "Files", "Deletes"], c.rules.map(x => `<tr><td>${bsText(x.id)}${x.on ? "" : ' <span class="help">off</span>'}</td><td>${bsText(x.prefix ? x.prefix + "…" : x.tags?.length ? "" : "All")} ${(x.tags || []).map(([k, v]) => `<span class="bs-tag"><span>${bsText(k)}</span><b>${bsText(v)}</b></span>`).join(" ")}</td><td>${x.deletes ? "Copied" : "Not copied"}</td></tr>`))}</section>`}`;
+${r || !c.rules.length ? "" : `<section><h3>Rules</h3><p class="help">A program set these. Change them with S3's own command, put-bucket-replication.</p>${table(["Name", "Files", "Deletes"], c.rules.map(x => `<tr><td>${bsText(x.id)}${x.on ? "" : ' <span class="help">off</span>'}</td><td>${bsText(x.prefix ? x.prefix + "…" : x.tags?.length ? "" : "All")} ${(x.tags || []).map(([k, v]) => `<span class="bs-tag"><span>${bsText(k)}</span><b>${bsText(v)}</b></span>`).join(" ")}</td><td>${x.deletes ? "Copied" : "Not copied"}</td></tr>`))}</section>`}
+${BS.writes ? stEnd("Delete this copy", "Nothing more is copied. The files there stay.", btn("bcdrop", "Delete", "danger", c.id)) : ""}`;
 }
 const bcOf = id => BC.all?.find(c => c.id === id);
 function bcShow() {
@@ -61,13 +65,12 @@ const bcSecret = (k, more = "") => `<label>Key id<input name="accessKey" value="
 <label>Secret<input name="secretKey" type="password" autocomplete="new-password" spellcheck="false" ${more}></label>`;
 const bcPrefix = p => `<label>Only names that begin with<input name="prefix" value="${esc(p)}" placeholder="images/" autocomplete="off" spellcheck="false"><span class="help">Leave it empty for all files.</span></label>`;
 const bcRegion = r => `<details ${r && r !== "us-east-1" ? "open" : ""}><summary>Region</summary><div class="fields"><label>Region of the bucket there<input name="region" value="${esc(r)}" placeholder="us-east-1" autocomplete="off" spellcheck="false"><span class="help">Only needed for clouds that have regions. A KalkiDB takes any.</span></label></div></details>`;
-const bcNewForm = () => `<label>Address of the other server<input name="url" type="url" placeholder="https://files.eu.example.com" autocomplete="off" spellcheck="false" required></label>
+const bcNewForm = () => `<fieldset class="st-group"><legend>Where to</legend><label>Address of the other server<input name="url" type="url" placeholder="https://files.eu.example.com" autocomplete="off" spellcheck="false" required></label>
 <label>Bucket there<input name="to" placeholder="${esc(F.bucket)}-copy" autocomplete="off" spellcheck="false" required><span class="help">It has to be there already.</span></label>
 ${bcSecret("", "required")}
 <p class="help">Use a key of the other server that may read and write this one bucket.</p>
-${bcPrefix("")}
-<div class="places"><h3>What is copied</h3>${bsTick("existing", true, "Files that are here already", "Without this, only what changes from now on.")}${bsTick("deletes", false, "Deletes too", "Without this, files that are deleted here stay there.")}</div>
-${bcRegion("")}`;
+${bcRegion("")}</fieldset>
+<fieldset class="st-group"><legend>What is copied</legend>${bcPrefix("")}${bsTick("existing", true, "Files that are here already", "Without this, only what changes from now on.")}${bsTick("deletes", false, "Deletes too", "Without this, files that are deleted here stay there.")}</fieldset>`;
 
 async function bcSwitch(id, box, what, words) {
   const to = box.checked;
