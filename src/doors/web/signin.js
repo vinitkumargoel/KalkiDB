@@ -1,5 +1,5 @@
 "use strict";
-// Two-step sign-in: turning it on and off, the spare codes, and the square that a phone reads. The sign-in itself is in access.js.
+// Your account: the password, two-step sign-in with its spare codes and the square that a phone reads, and light or dark. The sign-in itself is in access.js.
 
 const { qrCode, twoStepOff } = (() => {
 // ---- a QR code: bytes, error correction L, versions 1 to 10, which holds far more than an address for a phone ----
@@ -89,17 +89,19 @@ const codeInput = (help = "The six digits that your app shows now.") => `<label>
 /** The spare codes, which are shown this once. */
 function showSpare(codes, title) {
   const text = codes.join("\n");
-  ask(title, `<p>Keep these codes in a safe place. Each one lets you in once when you don't have your phone. You won't see them again.</p><pre class="t-codes">${esc(text)}</pre><div class="row">${btn("copy", "Copy codes", "small", text)}</div>`, "I have kept them", () => {});
+  ask(title, `<p>Keep these codes in a safe place. Each one lets you in once when you don't have your phone. You won't see them again.</p><pre class="t-codes">${esc(text)}</pre><div class="row">${btn("copy", sign("copy") + "Copy codes", "small", text)}</div>`, "I have kept them", seen);
   $(".end [data-act=cancel]", dlg).remove();
 }
+/** The page Your account says how things are now. */
+const seen = () => where() === "account" && again();
 async function setUp() {
   ask("Turn on two-step sign-in", `<p>Signing in to this dashboard then takes your password and a code from an app on your phone, such as Google Authenticator or 1Password. Drivers and mongosh still sign in with the password alone.</p>${passwordInput}`, "Continue", async f => {
     const r = await askTwoStep("begin", { pwd: f.get("pwd") });
-    ask("Add KalkiDB to your app", `<p>Scan this code with your authenticator app.</p>${qrPicture(r.uri)}<details><summary>Type the key instead</summary>${copy(r.secret.match(/.{1,4}/g).join(" "))}</details>${codeInput()}`, "Turn on", async f => {
+    ask("Add KalkiDB to your app", `<div class="t-pair"><div class="t-scan">${qrPicture(r.uri)}</div><ol class="t-steps"><li>Open your authenticator app, and add an account.</li><li>Scan this code with it.</li><li>Type the six digits that it shows.</li></ol></div><details><summary>Type the key instead</summary>${copy(r.secret.match(/.{1,4}/g).join(" "))}</details>${codeInput("The app shows new ones every 30 seconds.")}`, "Turn on", async f => {
       const done = await askTwoStep("on", { code: f.get("code") });
       showSpare(done.spare, "Two-step sign-in is on");
-    });
-  });
+    }, "main", { help: "Step 2 of 3" });
+  }, "main", { help: "Step 1 of 3" });
 }
 async function manage() {
   const s = await askTwoStep("status");
@@ -113,7 +115,37 @@ const twoStepOff = (user, db, then) => sure(`Turn off two-step sign-in of ${esc(
 Object.assign(ACT, {
   twostep: manage,
   twostepspare: () => proven("spare", "New spare codes", "Make new codes", r => showSpare(r.spare, "Your new spare codes")),
-  twostepstop: () => proven("off", "Turn off two-step sign-in", "Turn off", () => say("Two-step sign-in is off."), "danger"),
+  twostepstop: () => proven("off", "Turn off two-step sign-in", "Turn off", () => { seen(); say("Two-step sign-in is off.") }, "danger"),
 });
+
+// ---- the page Your account ----
+const A = { two: null, roles: [] };
+const THEMES = [["light", "Light"], ["dark", "Dark"], ["system", "Same as this device"]];
+const themes = () => { const now = document.documentElement.dataset.theme || "system"; return `<div class="t-themes" role="group" aria-label="Theme">${THEMES.map(([k, t]) => `<button type="button" data-act="theme" data-arg="${k}" aria-pressed="${k === now}"><span class="t-look ${k}" aria-hidden="true"><i></i><i></i></span><span>${t}</span></button>`).join("")}</div>` };
+const looks = () => card("Appearance", themes(), { help: "Kept in this browser." });
+function twoStepRow() {
+  const s = A.two;
+  if (!s) return setting("Two-step sign-in", "The server didn't say whether it is on.", btn("reload", "Try again"));
+  if (!s.password) return setting("Two-step sign-in", "You sign in through your provider, so turn it on there.", "");
+  return setting(`Two-step sign-in ${s.on ? badge("On", "ok") : badge("Off")}`, s.on ? `The dashboard asks for a code from your phone. ${many(s.spare, "spare code")} left${s.spare < 3 ? ", so make new ones soon" : ""}.` : "A code from an app on your phone, beside your password. Drivers and mongosh still need the password alone.",
+    `<div class="row">${s.on ? btn("twostepspare", "New spare codes") + btn("twostepstop", "Turn off", "danger") : btn("twostep", "Turn on", "main")}</div>`);
+}
+function accountPage() {
+  if (!ME.auth) return head("Settings", "This server doesn't ask for a sign-in, so these are only for this browser.") + `<div class="t-account">${looks()}</div>`;
+  const full = A.roles.some(r => r.role === "root"), apart = ME.db === "$external";
+  return head("Your account", "How you sign in, and how the dashboard looks.", btn("signout", sign("out") + "Sign out"))
+    + `<div class="t-account"><section class="t-me">${face(ME.user)}<div><h2>${esc(ME.user)}</h2><p class="help">${full ? "Full access" : A.roles.length ? many(A.roles.length, "role") : "No roles"} · ${ME.db === "admin" ? "user of the whole server" : apart ? "signs in through a provider" : `user of ${esc(ME.db)}`}</p></div><div class="row">${A.roles.slice(0, 6).map(r => `<span class="tag mono">${esc(r.role)}${r.db === "admin" ? "" : `<span class="help"> on ${esc(r.db)}</span>`}</span>`).join("")}${A.roles.length > 6 ? `<span class="help">+${A.roles.length - 6}</span>` : ""}</div></section>
+${card("Sign-in", `<div class="settings-list">${setting("Password", apart ? "Your provider keeps it." : "Changing it ends your sign-ins in other browsers.", apart ? "" : btn("mypassword", "Change password"))}${twoStepRow()}${setting("This sign-in", "It ends after 12 hours, or when the server restarts.", "")}</div>`)}
+${looks()}</div>`;
+}
+V.account = {
+  load: async () => {
+    if (!ME.auth) return;
+    const [two, me] = await Promise.all([may(askTwoStep("status")), may(look("admin", { connectionStatus: 1 }))]);
+    A.two = two; A.roles = me?.authInfo?.authenticatedUserRoles || [];
+  },
+  html: accountPage,
+};
+ACT.mypassword = () => newPassword({ user: ME.user, db: ME.db });
 return { qrCode, twoStepOff };
 })();

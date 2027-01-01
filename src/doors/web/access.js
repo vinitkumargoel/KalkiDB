@@ -3,7 +3,7 @@
 // the pieces that all pages are made of, and app.js what asks the server.
 
 /** Only these are for other scripts; all else has its names for itself, so that no other script can take one of them. */
-const { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words } = (() => {
+const { agentsUrl, askAgents, askKeys, blank, door, here, newPassword, numberRow, plain, pollWaiting, pretty, urlOf, words } = (() => {
 Object.assign(SIGNS, {
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>', unlock: '<rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 7.7-1.5"/>',
   disk: '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2-8.2A1 1 0 0 1 8 4h8a1 1 0 0 1 1 .8L19 13M7 16.5v.01M11 16.5h6"/>',
@@ -13,7 +13,7 @@ Object.assign(SIGNS, {
 
 // ---- pieces of these pages ----
 /** Numbers side by side in one card: [name, value, a line of help]. */
-const numberRow = all => `<div class="tiles strip a-strip">${all.filter(Boolean).map(a => tile(...a)).join("")}</div>`;
+const numberRow = all => `<div class="tiles strip a-strip" data-n="${all.filter(Boolean).length}">${all.filter(Boolean).map(a => tile(...a)).join("")}</div>`;
 /** What a page shows while it has nothing. `steps`: what to do, as [title, text, command]. */
 const blank = (pic, title, text, right = "", steps = []) => steps.length ? `<div class="empty"><span class="mark">${sign(pic)}</span><h2>${title}</h2><p class="help">${text}</p>${right ? `<div class="row">${right}</div>` : ""}<ol class="a-steps">${steps.map(([t, text, command]) => `<li><div><h3>${t}</h3><p class="help">${text}</p>${command ? copy(command) : ""}</div></li>`).join("")}</ol></div>` : empty(pic, title, text, right);
 const titled = (pic, name, sub) => `<span class="a-who">${pic}<span><b>${name}</b>${sub ? `<span class="help">${sub}</span>` : ""}</span></span>`;
@@ -32,8 +32,15 @@ const moment = d => `${day(d)}, ${d.toLocaleTimeString("en-GB")}`;
 const EXPIRY = [[30, "30 days"], [90, "90 days"], [365, "1 year"], [0, "Never"]];
 const inDays = n => n ? new Date(Date.now() + n * 86400000).toISOString().slice(0, 10) : "";
 const expiryBlock = d => formPart("Expiry", "", `<div class="row"><div class="seg" role="group" aria-label="Expiry">${EXPIRY.map(([n, t]) => `<button type="button" data-act="expiry" data-arg="${n}" aria-pressed="${(d ? d.toISOString().slice(0, 10) : "") === inDays(n)}">${t}</button>`).join("")}</div><input type="date" name="expires" aria-label="Last day" value="${d ? d.toISOString().slice(0, 10) : ""}"></div><p class="help">Without a date, the key works until you pause or delete it.</p>`);
-/** Where programs or agents come in. */
-const doorBar = (url, open, what, part) => `<section class="a-door"><div>${open ? state("ok", "Listening") : state("warn", "Off")}<span class="help">${what} ${btn("connect", "How to connect", "link", part)}</span></div>${copy(url)}</section>`;
+/** Where programs or agents come in, as a card that stands beside the numbers of its page. */
+const doorBar = (url, open, what, part) => `<section class="a-door"><div class="head"><h2>Endpoint</h2>${open ? state("ok", "Listening") : state("warn", "Off")}</div>${copy(url)}<p class="help">${what} ${btn("connect", "How to connect", "link", part)}</p></section>`;
+/** The top of a page with keys: numbers, and the address beside them. */
+const topRow = (id, numbers, address) => `<div class="a-top"><div id="${id}">${numbers}</div>${address}</div>`;
+/** The last cell of a row: what one does with it. */
+const moreCell = (name, items) => `<td class="a-more-cell">${menuBtn(items, { name: `Actions for ${name}` })}</td>`;
+/** What is allowed in a place, as a tag in two tones. */
+const allowed = (place, what) => `<span class="a-right" title="${esc(`${place}: ${what}`)}"><b>${esc(place)}</b><span>${esc(what)}</span></span>`;
+const rightsOf = (all, most = 3) => !all.length ? "" : `<span class="a-rights">${all.slice(0, most).map(([p, w]) => allowed(p, w)).join("")}${all.length > most ? `<span class="help" title="${esc(all.slice(most).map(x => x.join(": ")).join(", "))}">+${all.length - most}</span>` : ""}</span>`;
 const onlyHere = at => /^(127\.|::1$|localhost$)/.test(at || "");
 
 // ---- the sign-in ----
@@ -43,17 +50,32 @@ const secretField = (fresh, name = "Password") => `<div class="a-secret"><label>
 ${fresh ? `<div class="a-strong"><span class="a-power" data-power="0"><i></i><i></i><i></i><i></i></span><span class="help">At least 12 characters.</span>${btn("makepwd", "Generate password", "link")}</div>` : '<p class="help a-caps" hidden>Caps Lock is on.</p>'}`;
 const door = () => {
   const first = ME.first, safe = location.protocol === "https:", near = here();
-  return `<div class="a-in"><div class="a-form"><header><img src="icon.svg" alt=""><b>KalkiDB</b></header>
-<form data-form="${first ? "first" : "signin"}"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This database has no users yet. The first one may do everything, here and in mongosh." : "Use your database username and password."}</p></div>
-<div class="a-host">${sign(safe ? "lock" : near ? "server" : "unlock")}<span class="cut">${esc(location.host)}</span>${safe ? state("ok", "Encrypted") : near ? '<span class="help">This machine</span>' : state("warn", "Not encrypted")}</div>
+  const how = safe ? ["lock", state("ok", "Encrypted")] : near ? ["server", "On this machine"] : ["unlock", state("warn", "Not encrypted")];
+  return `<div class="a-in"><div class="a-gate" role="main"><aside class="a-brand"><img src="logo.svg" alt="KalkiDB"><dl><div><dt>Server</dt><dd class="mono">${esc(location.host)}</dd></div><div><dt>Connection</dt><dd>${how[1]}</dd></div><div><dt>Signed in for</dt><dd>12 hours</dd></div></dl></aside>
+<div class="a-form"><form data-form="${first ? "first" : "signin"}">
+<div class="a-who-step"><div><h1>${first ? "Create the first user" : "Sign in"}</h1><p class="help">${first ? "This server has no users yet. The first one has full access, here and in mongosh." : "Use your database username and password."}</p></div>
 ${!safe && !near ? alert("<b>Others on the network could read your password.</b> Start the server with <code>--tlsMode</code>, or come through an SSH tunnel.", "warn") : ""}
 <label>Username<input name="user" autocomplete="username" autocapitalize="none" spellcheck="false" ${first ? 'value="admin"' : ""} required autofocus></label>${secretField(first)}
-<label class="a-code" hidden>Code<input name="code" inputmode="numeric" autocomplete="one-time-code" spellcheck="false"><span class="help">The six digits that your authenticator app shows, or a spare code.</span></label>
-${first ? "" : '<details><summary>Another authentication database</summary><label>Authentication database<input name="db" placeholder="admin" autocomplete="off" autocapitalize="none" spellcheck="false"></label></details>'}
-<p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button>${ME.sso && !first ? `<a class="btn t-sso" href="/sso/start">Sign in with ${esc(ME.sso)}</a>` : ""}</form>
-<footer class="help">${first ? "Only a browser on the server's own machine sees this page." : "You see what your user has access to. A sign-in lasts 12 hours."}</footer></div>
-<div class="a-poster"><img src="logo.svg" alt="KalkiDB"><ul>${[["databases", "Databases", "Works with MongoDB drivers"], ["buckets", "Buckets", "Works with S3 tools"], ["metrics", "Metrics", "Live, and for the last 30 days"]].map(([k, t, text]) => `<li>${sign(k)}<span><b>${t}</b><span>${text}</span></span></li>`).join("")}</ul></div></div>`;
+${first ? "" : '<details><summary>Another authentication database</summary><label>Authentication database<input name="db" placeholder="admin" autocomplete="off" autocapitalize="none" spellcheck="false"><span class="help">The database that your user was made in.</span></label></details>'}</div>
+<div class="a-code-step" hidden><div><h1>Two-step sign-in</h1><p class="help" data-code-help></p></div>
+<label><span data-code-name></span><input name="code" class="a-code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"></label><div class="row">${btn("codekind", "", "link")}</div></div>
+<p class="err" role="alert" hidden></p><button class="main">${first ? "Create user and sign in" : "Sign in"}</button>
+${ME.sso && !first ? `<div class="a-sso"><span class="a-or">or</span><a class="btn" href="/sso/start">${sign("link")}Sign in with ${esc(ME.sso)}</a></div>` : ""}<button type="button" class="ghost a-back" data-act="codeback" hidden>Back</button></form>
+<p class="help a-note">${first ? "Only a browser on the server's own machine sees this page." : "Forgot your password? Someone with full access can set a new one."}</p></div></div></div>`;
 };
+/** The second step: the code of the app, or a spare one. Without `kind`, back to the name and password. */
+function codeStep(kind) {
+  const form = $(".a-form form"), field = $("[name=code]", form), spare = kind === "spare";
+  $(".a-who-step", form).hidden = !!kind; $(".a-code-step", form).hidden = $(".a-back", form).hidden = !kind; $(".err", form).hidden = true;
+  const sso = $(".a-sso", form); if (sso) sso.hidden = !!kind;
+  $("button.main", form).textContent = kind ? "Continue" : "Sign in";
+  field.value = ""; field.required = !!kind; field.inputMode = spare ? "text" : "numeric"; field.dataset.code = kind || ""; 
+  if (!kind) return $("[name=pwd]", form).focus();
+  $("[data-code-help]", form).textContent = spare ? "Each spare code works once, when you don't have your phone." : `Enter the six digits that your authenticator app shows for ${$("[name=user]", form).value}.`;
+  $("[data-code-name]", form).textContent = spare ? "Spare code" : "Code";
+  const other = $("[data-act=codekind]", form); other.textContent = spare ? "Use the app instead" : "Use a spare code"; other.dataset.arg = spare ? "app" : "spare";
+  field.focus();
+}
 /** Starts the page afresh, so that nothing is left of what another user saw. */
 async function enter(path, f) {
   let r;
@@ -64,9 +86,7 @@ async function enter(path, f) {
   }
   // the password is right, and this user has two-step sign-in
   if (r.code) {
-    const field = $(".a-form .a-code");
-    field.hidden = false;
-    setTimeout(() => $("input", field).focus()); // (after submit() has given the button back)
+    setTimeout(codeStep, 0, "app"); // (after submit() has given the button back)
     return;
   }
   signedIn.postMessage("in");
@@ -76,8 +96,8 @@ async function enter(path, f) {
 function pause(secs) {
   const b = $(".a-form button.main"), until = Date.now() + secs * 1000, err = $(".a-form .err");
   if (!b) return;
-  const step = () => { const left = Math.ceil((until - Date.now()) / 1000); if (!b.isConnected) return; b.disabled = left > 0; b.textContent = left > 0 ? `Wait ${left} s` : "Sign in"; if (left > 0) setTimeout(step, 500); else err.hidden = true };
-  err.textContent = "Too many wrong passwords."; step();
+  const step = () => { const left = Math.ceil((until - Date.now()) / 1000); if (!b.isConnected) return; b.disabled = left > 0; b.textContent = left > 0 ? `Wait ${left} s` : $(".a-form [name=code]").dataset.code ? "Continue" : "Sign in"; if (left > 0) setTimeout(step, 500); else err.hidden = true };
+  err.textContent = "Too many wrong tries."; step();
 }
 /** From 0 to 4: how many guesses a password would take, roughly. */
 function strength(p) {
@@ -92,6 +112,12 @@ function showStrength(e) { const box = $(".a-strong", e.closest("form")), n = st
 /** Roles on the database of the files, in words. */
 const FILE_RIGHTS = { read: "See stored files", readWrite: "See and change stored files" };
 const GRANTS = { read: "Read", readWrite: "Read and write", dbAdmin: "Manage only (no reading)", dbOwner: "Owner" }, ANY = { read: "readAnyDatabase", readWrite: "readWriteAnyDatabase", dbAdmin: "dbAdminAnyDatabase" };
+/** `u`: { user, db }. Someone who changes their own stays signed in. */
+const newPassword = u => ask(isMe(u) ? "Change your password" : `New password for ${esc(u.user)}`, `${secretField(true, "New password")}<p class="help">Programs that sign in as ${isMe(u) ? "you" : "this user"} need the new password for their next connection.</p>`, "Change password", async f => {
+  await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
+  if (isMe(u)) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
+  say("Password changed.");
+});
 const isMe = u => u.user === ME.user && u.db === ME.db;
 /** The roles of a user, sorted into what the form knows. */
 function rolesIn(roles) {
@@ -109,12 +135,11 @@ function rolesIn(roles) {
 }
 const fullTag = `<span class="a-level">${sign("shield")}Full access</span>`;
 const RIGHT_WORDS = { read: "read", readWrite: "read and write", dbAdmin: "manage", dbOwner: "owner" };
-const tagsOf = (all, most = 3) => !all.length ? "" : `<span class="a-tags">` + all.slice(0, most).map(t => `<span class="tag" title="${esc(t)}">${esc(t)}</span>`).join(" ") + (all.length > most ? ` <span class="help" title="${esc(all.slice(most).join(", "))}">+${all.length - most}</span>` : "") + "</span>";
 /** What a user may do, a line for each database. */
 function grantsOf(s) {
   const all = new Map();
   for (const g of s.grants) all.set(g.db, [...all.get(g.db) || [], RIGHT_WORDS[g.role]]);
-  return [...[...all].map(([db, what]) => `${db === "*" ? "All databases" : db}: ${what.join(", ")}`), ...s.monitor ? ["Monitoring"] : [], ...s.other.map(r => `${r.role} on ${r.db}`)];
+  return [...[...all].map(([db, what]) => [db === "*" ? "All databases" : db, what.join(", ")]), ...s.monitor ? [["Server", "monitoring"]] : [], ...s.other.map(r => [r.db === "admin" ? "Role" : `Role of ${r.db}`, r.role])];
 }
 /** What a user may do with the files in buckets: "", "read" or "readWrite". */
 const filesOf = s => s.full || s.files === "readWrite" || s.grants.some(g => g.db === "*" && g.role === "readWrite") ? "readWrite" : s.files || (s.grants.some(g => g.db === "*" && g.role === "read") ? "read" : "");
@@ -125,18 +150,26 @@ async function loadUsers() {
   D.twoStep = new Set(two?.users);
   D.users = r.users.filter(u => !(u.db === "$external" && /^(agent|app|s3)\./.test(u.user))).map(u => ({ ...u, has: rolesIn(u.roles) }));
 }
+const hasTwo = u => D.twoStep.has(`${u.db}.${u.user}`);
+/** How someone proves who they are. */
+const signsIn = u => hasTwo(u) ? state("ok", "Two-step") : u.db === "$external" ? esc(ME.sso ? `Through ${ME.sso}` : "Outside this server") : "Password";
+const bucketsOf = u => filesOf(u.has) !== "readWrite" && grOf(u) ? "Chosen buckets" : FILES_TOLD[filesOf(u.has)];
+/** What one does with a user, for the menu of the row and for the panel. `i`: its place in D.users. */
+const userDoes = (u, i) => [{ text: "Edit access", act: "rights", arg: i, sign: "edit" }, u.db !== "$external" && { text: "Change password", act: "password", arg: i, sign: "api-keys" }, ME.auth && { text: "Bucket access", act: "gruser", arg: JSON.stringify([u.db, u.user]), sign: "buckets" },
+  isMe(u) ? ME.auth && { text: "Your account", href: "#account", sign: "account" } : hasTwo(u) && { text: "Turn off two-step", act: "twostepreset", arg: i, sign: "shield" }, ...isMe(u) ? [] : ["-", { text: "Delete user", act: "deluser", arg: i, sign: "trash", danger: true }]];
 function userRows() {
   const q = (S.userq || "").toLowerCase(), kind = USER_KINDS.find(k => k[0] === (S.userkind || ""))[2];
   const rows = D.users.map((u, i) => [u, i]).filter(([u]) => (!q || `${u.user} ${u.db} ${u.roles.map(r => `${r.role} ${r.db}`).join(" ")}`.toLowerCase().includes(q)) && kind(u));
-  return table(["User", "Database access", "Bucket access"], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? ' <span class="tag">You</span>' : "") + (D.twoStep.has(`${u.db}.${u.user}`) ? ' <span class="tag">Two-step</span>' : ""), u.db === "admin" ? "" : `Signs in on ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : tagsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td>${filesOf(u.has) !== "readWrite" && grOf(u) ? '<span class="tag">Chosen buckets</span>' : FILES_TOLD[filesOf(u.has)]}</td></tr>`), "No user matches.");
+  return table(["User", "Database access", "Buckets", "Signs in with", ""], rows.map(([u, i]) => `<tr data-act="user" data-arg="${i}" tabindex="0"><td>${titled(face(u.user), esc(u.user) + (isMe(u) ? badge("You") : ""), u.db === "admin" ? "" : u.db === "$external" ? "Without a password here" : `User of ${esc(u.db)}`)}</td><td>${u.has.full ? fullTag : rightsOf(grantsOf(u.has)) || '<span class="help">None</span>'}</td><td class="nowrap">${bucketsOf(u)}</td><td class="nowrap">${signsIn(u)}</td>${moreCell(esc(u.user), userDoes(u, i))}</tr>`), "No user matches.");
 }
 function usersPage() {
-  const all = D.users || [];
-  return head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", "Add user", "main"))
+  const all = D.users || [], full = all.filter(u => u.has.full).length, two = all.filter(hasTwo).length;
+  return head("Users", "The same users sign in here, in mongosh and in your programs.", btn("adduser", sign("plus") + "Add user", "main"))
     + roleTabs("users")
     + (ME.auth ? "" : alert("<b>This server doesn't ask for a sign-in,</b> so users make no difference yet. Create one who may do everything, then start the server with <code>--auth</code>.", "warn"))
     + (!all.length ? blank("users", "No users yet", "Begin with one who may do everything, for yourself. Then give each program a user of its own, with no more than it needs.", btn("adduser", "Add the first user"))
-      : `<section><div class="a-tools"><label class="with">${sign("search")}<input id="userq" placeholder="Find a user, role or database" aria-label="Find a user, role or database" value="${esc(S.userq || "")}" autocomplete="off"></label><div class="seg" role="group" aria-label="Which users">${USER_KINDS.map(([k, t, fits]) => `<button type="button" data-act="userkind" data-arg="${k}" aria-pressed="${(S.userkind || "") === k}">${t} <span class="n">${num(all.filter(fits).length)}</span></button>`).join("")}</div></div><div id="users">${userRows()}</div></section>`);
+      : numberRow([["Users", num(all.length), "people and programs"], ["Full access", num(full), full > 2 ? "more than most servers need" : "may change everything"], ME.auth && ["Two-step on", num(two), `of ${many(all.length, "user")}`]])
+      + `<section><div class="toolbar">${searchBox("userq", "Find a user, role or database", S.userq || "")}<div class="seg end" role="group" aria-label="Which users">${USER_KINDS.map(([k, t, fits]) => `<button type="button" data-act="userkind" data-arg="${k}" aria-pressed="${(S.userkind || "") === k}">${t} <span class="n">${num(all.filter(fits).length)}</span></button>`).join("")}</div></div><div id="users">${userRows()}</div></section>`);
 }
 const EVERY = "All databases";
 const grantRow = (g = {}) => `<div class="a-grant"><label>Database<input name="grantdb" list="dbs" value="${esc(g.db === "*" ? EVERY : g.db || "")}" placeholder="Name" autocomplete="off" spellcheck="false"></label><label>Permission<select name="grantrole">${Object.entries(GRANTS).map(([k, t]) => `<option value="${k}" ${k === (g.role || "read") ? "selected" : ""}>${t}</option>`).join("")}</select></label><button type="button" class="only" data-act="dropgrant" aria-label="Remove this database">${sign("close")}</button></div>`;
@@ -174,11 +207,12 @@ const REACHED = () => ({ all: `<span class="ok">${icon("ok")}<span class="hidden
 async function openUser(i, tr) {
   const u = D.users[i], r = await may(look(u.db, { usersInfo: { user: u.user, db: u.db }, showPrivileges: true })), rights = r?.users[0]?.inheritedPrivileges, dbs = [...new Set([...D.dbs, ...u.has.grants.map(g => g.db)])].filter(d => d !== "*" && !HIDDEN.has(d)).slice(0, 30);
   const old = ME.user;
-  openSide(esc(u.user), `<div class="a-id">${face(u.user)}<div>${u.has.full ? fullTag : "<b>Limited access</b>"}<p class="help">${isMe(u) ? "This is you. " : ""}Signs in on the database ${esc(u.db)}${u.mechanisms?.length ? ` with ${esc(u.mechanisms.join(" or "))}` : ""}.</p></div></div>
-${manageRow(btn("rights", "Edit access", "", i), btn("password", "Change password", "", i), ME.auth ? btn("gruser", "Bucket access", "", JSON.stringify([u.db, u.user])) : "", D.twoStep.has(`${u.db}.${u.user}`) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
-${rights && dbs.length ? `<section><h3>Effective access</h3>${table(["Database", ...DOES.map(d => d[0])], dbs.map(d => `<tr><td><span class="named">${sign("databases")}<b>${esc(d)}</b></span></td>${reach(rights, d).map(k => `<td>${REACHED()[k]}</td>`).join("")}</tr>`), "", "wideonly a-matrix")}</section>` : ""}
+  openSide(esc(u.user), `<div class="a-id">${face(u.user)}<div>${u.has.full ? fullTag : "<b>Limited access</b>"}<p class="help">${isMe(u) ? "This is you." : u.db === "admin" ? "User of the whole server" : u.db === "$external" ? "Without a password on this server" : `User of ${esc(u.db)}`}</p></div></div>
+${manageRow(btn("rights", "Edit access", "", i), u.db === "$external" ? "" : btn("password", "Change password", "", i), ME.auth ? btn("gruser", "Bucket access", "", JSON.stringify([u.db, u.user])) : "", hasTwo(u) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
+${rights && dbs.length ? `<section><h3>Effective access</h3><p class="help">What all roles come to, as the server sees it.</p>${table(["Database", ...DOES.map(d => d[0])], dbs.map(d => `<tr><td><span class="named">${sign("databases")}<b>${esc(d)}</b></span></td>${reach(rights, d).map(k => `<td>${REACHED()[k]}</td>`).join("")}</tr>`), "", "wideonly a-matrix")}</section>` : ""}
 <section><h3>Roles</h3><div class="row">${u.roles.map(r => `<span class="tag mono" title="${esc(r.role)} on ${esc(r.db)}">${esc(r.role)}<span class="help"> on ${esc(r.db)}</span></span>`).join("") || '<span class="help">None, so this user can sign in and do nothing.</span>'}</div></section>
-${ME.auth ? `<section><h3>Connection string</h3>${copy(uri("<password>").replace(`//${encodeURIComponent(old)}:`, `//${encodeURIComponent(u.user)}:`).replace(/authSource=[^&]*/, `authSource=${encodeURIComponent(u.db)}`))}<p class="help">Replace &lt;password&gt; with the password of this user.</p></section>` : ""}`, tr);
+<section><h3>Sign-in</h3>${facts([["With", signsIn(u)], ["Database", `<span class="mono">${esc(u.db)}</span>`], ["Buckets", bucketsOf(u)], u.db !== "$external" && u.mechanisms?.length && ["Password kept as", esc(u.mechanisms.join(", "))]])}</section>
+${ME.auth && u.db !== "$external" ? `<section><h3>Connection string</h3>${copy(uri("<password>").replace(`//${encodeURIComponent(old)}:`, `//${encodeURIComponent(u.user)}:`).replace(/authSource=[^&]*/, `authSource=${encodeURIComponent(u.db)}`))}<p class="help">Replace &lt;password&gt; with the password of this user.</p></section>` : ""}`, tr.closest("tr"));
 }
 
 // ---- API keys ----
@@ -189,15 +223,23 @@ const KEY_LIMITS = [["seconds", "Seconds for a command", 30], ["minute", "Comman
 const keyPlace = a => a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`;
 const keyState = k => k.stopped ? '<span class="tag">Paused</span>' : k.expires && k.expires <= Date.now() ? state("warn", "Expired") : ME.httpPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
 const keyUrl = () => urlOf(ME.httpAt, ME.httpPort || ME.port + 3000, "/v1/command");
-const keyTable = () => table(["Key", "Access", ">Commands", "Last used", "Expires", "State"], (D.keys || []).map(k => `<tr data-act="apikey" data-arg="${esc(k.id)}" tabindex="0"><td>${titled(pic("api-keys"), esc(k.label), `<span class="mono">kalki_api_${esc(k.id.slice(0, 6))}…</span>`)}</td><td>${tagsOf(k.access.map(a => `${keyPlace(a)}: ${KEY_MAY[a.level].toLowerCase()}`), 2)}</td><td class="n">${num(k.calls)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since restart</span>'}</td><td class="nowrap">${ends(k.expires)}</td><td>${keyState(k)}</td></tr>`));
+const KEY_KINDS = [["", "All", () => true], ["on", "Active", working], ["off", "Paused or expired", k => !working(k)]];
+const keyDoes = k => [{ text: "Edit", act: "editkey", arg: k.id, sign: "edit" }, { text: k.stopped ? "Resume" : "Pause", act: "stopkey", arg: `${k.id} ${k.stopped ? "" : "stop"}`, sign: k.stopped ? "play" : "pause" }, { text: "Replace key", act: "renewkey", arg: k.id, sign: "refresh" }, "-", { text: "Delete key", act: "delkey", arg: k.id, sign: "trash", danger: true }];
+function keyTable() {
+  const q = (S.keyq || "").toLowerCase(), fits = KEY_KINDS.find(k => k[0] === (S.keykind || ""))[2];
+  const all = (D.keys || []).filter(k => fits(k) && (!q || `${k.label} ${k.id} ${k.owner} ${k.access.map(keyPlace).join(" ")}`.toLowerCase().includes(q)));
+  return table(["Key", "Access", ">Commands", "Last used", "Expires", "State", ""], all.map(k => `<tr data-act="apikey" data-arg="${esc(k.id)}" tabindex="0"><td>${titled(pic("api-keys"), esc(k.label), `<span class="mono">kalki_api_${esc(k.id.slice(0, 6))}…</span>`)}</td><td>${rightsOf(k.access.map(a => [keyPlace(a), KEY_SHORT[a.level]]), 2)}</td><td class="n">${num(k.calls)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since restart</span>'}</td><td class="nowrap">${ends(k.expires)}</td><td>${keyState(k)}</td>${moreCell(esc(k.label), keyDoes(k))}</tr>`), "No key matches.");
+}
+const KEY_SHORT = { read: "read", write: "read and write", manage: "manage" };
 const keyNumbers = () => { const all = D.keys || [], on = all.filter(working).length, soon = endingSoon(all); return numberRow([["Active keys", num(on), all.length - on ? `${num(all.length - on)} paused or expired` : "none paused or expired"], ["Commands", num(all.reduce((n, k) => n + Number(k.calls), 0)), "since the server started"], ["Expiring soon", num(soon), "within 14 days"]]) };
 function apiKeys() {
-  const top = "Let programs such as Cloudflare Workers use this database over HTTP, with only the access you give.";
+  const top = "Limited access for programs such as Cloudflare Workers, over HTTP.";
   if (!ME.auth) return head("API keys", top) + blank("api-keys", "Keys need a server with a sign-in", "This one lets everyone in who reaches it, so a key would protect nothing.", "", [["Add two options to those that the server is started with", "The first asks everyone to sign in, the second lets programs in over HTTP.", `--auth --http ${ME.port + 3000}`], ["Create the first user here", "Then make a key for each program.", ""]]);
-  return head("API keys", top, btn("newkey", "New key", "main"))
+  const any = (D.keys || []).length, address = doorBar(keyUrl(), ME.httpPort, ME.httpPort ? onlyHere(ME.httpAt) ? "For programs on this machine." : "For programs here and on other machines." : "Programs will send their commands here.", "http");
+  return head("API keys", top, btn("newkey", sign("plus") + "New key", "main"))
     + (ME.httpPort ? "" : alert(`<b>No program can connect yet.</b> Restart the server with one more option: <code>--http ${ME.port + 3000}</code>. Programs on this machine then connect to the port that it names.`, "warn"))
-    + ((D.keys || []).length ? `<div id="keynums">${keyNumbers()}</div><div id="keys">${keyTable()}</div>` : `<div id="keys">${blank("api-keys", "No keys yet", "Give each program a key of its own. Then you can see what it does, and stop one without the others.", btn("newkey", "Create a key"))}</div>`)
-    + doorBar(keyUrl(), ME.httpPort, ME.httpPort ? onlyHere(ME.httpAt) ? "Programs on this machine send their commands here." : "Programs send their commands here, from other machines too." : "Programs will send their commands here.", "http");
+    + (any ? topRow("keynums", keyNumbers(), address) + `<section><div class="toolbar">${searchBox("keyq", "Find a key or collection", S.keyq || "")}<div class="seg end" role="group" aria-label="Which keys">${KEY_KINDS.map(([k, t, fits]) => `<button type="button" data-act="keykind" data-arg="${k}" aria-pressed="${(S.keykind || "") === k}">${t} <span class="n">${num(D.keys.filter(fits).length)}</span></button>`).join("")}</div></div><div id="keys">${keyTable()}</div></section>`
+      : `<div id="keys">${blank("api-keys", "No keys yet", "Give each program a key of its own. Then you can see what it does, and stop one without the others.", btn("newkey", "Create a key"))}</div>${address}`);
 }
 const placeOptions = (now, system) => { const known = D.dbs.filter(d => !HIDDEN.has(d)).map(d => [d, [`${d}.`, ...(D.colls[d] || []).filter(c => !system(c.name)).map(c => `${d}.${c.name}`)]]), one = p => `<option value="${esc(p)}" ${p === now ? "selected" : ""}>${p.endsWith(".") ? `All of ${esc(p.slice(0, -1))}` : esc(p)}</option>`; return `<option value="">Choose</option>${now && !known.some(([, all]) => all.includes(now)) ? one(now) : ""}${known.map(([d, all]) => `<optgroup label="${esc(d)}">${all.map(one).join("")}</optgroup>`).join("")}` };
 const nowOf = a => a.db ? `${a.db}.${a.coll ?? ""}` : "";
@@ -220,14 +262,14 @@ function keyFrom(f) {
 /** The only time that a key can be seen. `ways`: how to use it, as [name, help, text], one at a time. */
 function showSecret(title, key, ways) {
   askLong(title, `<div class="a-key"><h3>${sign("api-keys")}Copy the key now</h3><p class="help">You won't be able to see this key again. If you lose it, replace it with a new one.</p>${copy(key)}</div>
-<div class="a-ways"><h3>How to use it</h3>${tabsFor("way", ways.map(([t], i) => [i, t]), 0)}${ways.map(([, help, text], i) => `<div class="a-way" ${i ? "hidden" : ""}><p class="help">${help}</p>${copy(text)}</div>`).join("")}</div>`, "Done", () => {});
+<div class="a-ways"><h3>How to use it</h3>${tabsFor("way", ways.map(([t], i) => [i, t]), 0)}${ways.map(([, help, text], i) => `<div class="a-way" ${i ? "hidden" : ""}>${codeBox(help, text)}</div>`).join("")}</div>`, "Done", () => {});
   $(".end [data-act=cancel]", dlg).remove();
 }
 function showApiKey(title, key, access) {
   const { db, coll = "test" } = access[0], url = keyUrl(), body = { find: coll, limit: 1, $db: db };
-  showSecret(title, key, [["Terminal", "Try it on the server's machine:", `export KALKIDB_KEY=${key}\n\ncurl ${url} \\\n  -H "Authorization: Bearer $KALKIDB_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(body).replaceAll("'", "'\\''")}'`],
-    ["JavaScript", "Keep the key in the environment, never in the code:", `const r = await fetch(${JSON.stringify(url)}, {\n  method: "POST",\n  headers: {\n    Authorization: \`Bearer \${process.env.KALKIDB_KEY}\`,\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify(${JSON.stringify(body)}),\n});\nconsole.log(await r.json());`],
-    ["Cloudflare Worker", "Keep the key as a secret. This asks for it:", "npx wrangler secret put KALKIDB_KEY"]]);
+  showSecret(title, key, [["Terminal", "Try it on the server's machine", `export KALKIDB_KEY=${key}\n\ncurl ${url} \\\n  -H "Authorization: Bearer $KALKIDB_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(body).replaceAll("'", "'\\''")}'`],
+    ["JavaScript", "Keep the key in the environment, never in the code", `const r = await fetch(${JSON.stringify(url)}, {\n  method: "POST",\n  headers: {\n    Authorization: \`Bearer \${process.env.KALKIDB_KEY}\`,\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify(${JSON.stringify(body)}),\n});\nconsole.log(await r.json());`],
+    ["Cloudflare Worker", "Keep the key as a secret. This asks for it", "npx wrangler secret put KALKIDB_KEY"]]);
 }
 const manageRow = (...all) => `<div class="row a-manage">${all.join("")}</div>`;
 const limitsText = all => all.filter(Boolean).join("<br>");
@@ -316,29 +358,36 @@ const modes = a => ACTS.map(([k]) => a.may?.[k] || "off"), writesOf = a => a.acc
 const ABLE = { insert: "add", update: "change", delete: "delete", create: "create", drop: "drop" };
 /** What an agent may do in one place. */
 function shortMay(x) { const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask"); return [yes ? `Read, ${yes}` : ask ? "Read" : "Read only", ask && `asks to ${ask}`, x.hide.length && `${x.hide.join(", ")} hidden`].filter(Boolean).join(" · ") }
-const agentCards = () => (D.agents || []).length ? `<div class="a-cards">${D.agents.map(a => { const waits = (D.waits4me || []).filter(w => w.agent === a.id).length; return `<article class="a-card" data-agent="${esc(a.id)}"><div class="head">${titled(face(a.label), btn("agent", esc(a.label), "link", a.id), a.last ? `Last call ${since(a.last)}` : "Has never called")}${agentState(a)}</div>
-<ul class="a-uses">${a.access.slice(0, 2).map(x => `<li>${sign(x.coll == null ? "databases" : "collections")}<b class="cut">${esc(keyPlace(x))}</b><span class="help">${esc(shortMay(x))}</span></li>`).join("")}${a.perf ? `<li>${sign("metrics")}<b>Server performance</b><span class="help">${a.values ? "With" : "Without"} values of queries</span></li>` : ""}${a.log ? `<li>${sign("server")}<b>Server log</b><span class="help">Read only</span></li>` : ""}${a.access.length > 2 ? `<li class="help">and ${num(a.access.length - 2)} more</li>` : ""}</ul>
-<footer><span><b>${num(a.calls)}</b> ${Number(a.calls) === 1 ? "call" : "calls"}</span>${waits ? `<span>${state("info", `${num(waits)} waiting`)}</span>` : ""}<span>${a.expires ? ends(a.expires).replace("In ", "Ends in ") : "Never ends"}</span></footer></article>` }).join("")}</div>` : blank("agents", "No agents yet", "Give each agent a key of its own. It can only read until you allow more, and you can have it ask you before every change.", btn("newagent", "Create an agent"));
+/** What an agent may do in one place, as words on tints: what it may, what it asks for, and what it never sees. */
+function mayTags(x) {
+  const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask");
+  return `<span class="a-mays">${badge(yes ? `Read, ${yes}` : "Read")}${ask ? badge(`Asks to ${ask}`, "info") : ""}${x.hide.length ? badge(`${many(x.hide.length, "field")} hidden`) : ""}</span>`;
+}
+const agentDoes = a => [{ text: "Edit", act: "editagent", arg: a.id, sign: "edit" }, { text: a.stopped ? "Resume" : "Pause", act: "stopagent", arg: `${a.id} ${a.stopped ? "" : "stop"}`, sign: a.stopped ? "play" : "pause" }, { text: "Replace key", act: "rekey", arg: a.id, sign: "refresh" }, "-", { text: "Delete agent", act: "delagent", arg: a.id, sign: "trash", danger: true }];
+const agentUse = (k, place, tags) => `<li>${sign(k)}<b class="cut">${place}</b>${tags}</li>`;
+const agentCards = () => (D.agents || []).length ? `<div class="a-cards">${D.agents.map(a => { const waits = (D.waits4me || []).filter(w => w.agent === a.id).length; return `<article class="a-card" data-agent="${esc(a.id)}"><div class="a-card-who">${titled(face(a.label), btn("agent", esc(a.label), "link", a.id), a.last ? `Last call ${since(a.last)}` : "Has never called")}</div>
+<ul class="a-uses">${a.access.slice(0, 3).map(x => agentUse(x.coll == null ? "databases" : "collections", esc(keyPlace(x)), mayTags(x))).join("")}${a.perf ? agentUse("metrics", "Server performance", badge(a.values ? "With values of queries" : "Without values of queries")) : ""}${a.log ? agentUse("logs", "Server log", badge("Read")) : ""}${a.access.length > 3 ? `<li class="help">and ${num(a.access.length - 3)} more</li>` : ""}</ul>
+<div class="a-card-now">${agentState(a)}${waits ? state("info", `${num(waits)} waiting`) : ""}<span class="help">${many(a.calls, "call")}</span><span class="help">${a.expires ? ends(a.expires).replace("In ", "Ends in ") : "Never ends"}</span></div>${menuBtn(agentDoes(a), { name: `Actions for ${esc(a.label)}` })}</article>` }).join("")}</div>` : blank("agents", "No agents yet", "Give each agent a key of its own. It can only read until you allow more, and you can have it ask you before every change.", btn("newagent", "Create an agent"));
+const agentNumbers = () => { const all = D.agents || [], on = all.filter(working).length; return numberRow([["Active agents", num(on), all.length - on ? `${num(all.length - on)} paused or expired` : "none paused or expired"], ["Waiting for you", num((D.waits4me || []).length), (D.waits4me || []).length ? "to approve or refuse" : "nothing to decide"], ["Calls", num(all.reduce((n, a) => n + Number(a.calls), 0)), "by all agents"]]) };
 const OUTCOME = { ok: () => state("ok", "Done"), asked: () => state("info", "Asked"), refused: e => `<span title="${esc(e.why || "")}">${state("warn", "Refused")}</span>`, failed: e => `<span title="${esc(e.why || "")}">${state("bad", "Failed")}</span>` };
 const doneRow = e => { const place = esc(e.coll ? `${e.db}.${e.coll}` : ""), out = (OUTCOME[e.outcome] || OUTCOME.failed)(e), took = e.ms == null ? "" : `${num(e.ms)} ms`, docs = e.docs == null ? "" : num(e.docs); return [e, place, out, took, docs] };
 const doneTable = all => `<div class="log">${table(["When", "Agent", "Tool", "Collection", ">Took", ">Documents", "Outcome"], (all || []).map(doneRow).map(([e, place, out, took, docs]) => `<tr><td class="nowrap">${since(e.ts)}</td><td>${esc(e.label)}</td><td class="mono">${esc(e.tool || "Sign-in")}</td><td class="cut" title="${esc(e.query || "")}">${place}</td><td class="n">${took}</td><td class="n">${docs}</td><td>${out}</td></tr>`), "No agent has done anything yet.")}</div>`;
 /** The same for one agent, in the narrow panel, with what it asked and why it was refused. */
 const doneList = all => all.length ? all.slice(0, 50).map(doneRow).map(([e, place, out, took, docs]) => `<div class="did"><div class="row"><b>${esc(e.tool || "Sign-in")}</b><span>${place}</span>${out}</div><p class="help">${[since(e.ts), took, docs && many(e.docs, "document"), esc(e.client || "")].filter(Boolean).join(" · ")}</p>${e.query ? `<code>${esc(e.query)}</code>` : ""}${e.why ? `<p>${esc(e.why)}</p>` : ""}</div>`).join("") : '<p class="help">Nothing yet.</p>';
 const placeOf = w => w.db ? `${w.db}.${w.coll}` : "";
-const waitList = () => (D.waits4me || []).length ? `<section class="a-inbox"><div class="head"><h2>Waiting for you</h2><span class="help">Nothing happens until you decide.</span></div>${D.waits4me.slice(0, 50).map(w => `<div class="a-ask" data-write="${esc(w._id)}">${face(plain(w.label))}<div><p><b>${esc(plain(w.label))}</b> wants to ${(WRITE[w.act] || esc(w.act)).toLowerCase()}${w.db ? ` in <b>${esc(plain(placeOf(w)))}</b>` : ""}</p><p class="help">${[/collection|index/.test(w.act) && !Number(w.count) ? "" : many(w.count, "document"), since(w.at), w.why && esc(plain(w.why))].filter(Boolean).join(" · ")}</p></div>${btn("write", "Review", "small", w._id)}</div>`).join("")}${D.waits4me.length > 50 ? `<p class="help">And ${num(D.waits4me.length - 50)} more.</p>` : ""}</section>` : "";
+const waitList = () => (D.waits4me || []).length ? `<section class="a-inbox"><div class="head"><h2>Waiting for you</h2><span class="help">Nothing happens until you decide</span></div>${D.waits4me.slice(0, 50).map(w => `<div class="a-ask" data-write="${esc(w._id)}">${face(plain(w.label))}<div><p><b>${esc(plain(w.label))}</b> wants to ${(WRITE[w.act] || esc(w.act)).toLowerCase()}${w.db ? ` in <b>${esc(plain(placeOf(w)))}</b>` : ""}</p><p class="help">${[/collection|index/.test(w.act) && !Number(w.count) ? "" : many(w.count, "document"), since(w.at), w.why && esc(plain(w.why))].filter(Boolean).join(" · ")}</p></div>${btn("write", "Review", "small", w._id)}</div>`).join("")}${D.waits4me.length > 50 ? `<p class="help">And ${num(D.waits4me.length - 50)} more.</p>` : ""}</section>` : "";
 const writeTable = () => `${table(["When", "Agent", "What", "Collection", ">Documents", "Decided by", "State"], (D.writes || []).filter(w => w.state !== "waiting").map(w => `<tr data-act="write" data-arg="${esc(w._id)}" tabindex="0"><td class="nowrap">${since(w.at)}</td><td>${esc(plain(w.label))}</td><td>${WRITE[w.act] || esc(w.act)}</td><td class="cut" title="${esc(placeOf(w))}">${esc(plain(placeOf(w)))}</td><td class="n">${w.done == null || w.kind == null ? "" : num(w.done)}</td><td>${w.by ? esc(w.by) : w.approval === false ? '<span class="help">Allowed</span>' : ""}</td><td>${wstate(w)}</td></tr>`), "No agent has changed anything yet.")}${(D.writes || []).length >= S.trail && S.trail < 1000 ? `<div>${btn("oldwrites", "Show older")}</div>` : ""}`;
 /** The documents of a change, some at a time. */
 const changesOf = (id, r, from) => r.changes.map(change).join("") + (r.more ? `<div>${btn("morechanges", "Show more", "small", `${id} ${from + r.changes.length}`)}</div>` : "");
 function agents() {
-  const top = "Give AI agents such as Claude Code and Cursor limited access to this database, over MCP.";
+  const top = "Limited access for AI agents such as Claude Code and Cursor, over MCP.";
   if (!ME.auth) return head("Agents", top) + blank("agents", "Agents need a server with a sign-in", "Without one, an agent can't be told apart from anyone else.", "", [["Add two options to those that the server is started with", "The first asks everyone to sign in, the second lets agents in.", `--auth --mcp ${ME.port + 2000}`], ["Create the first user here", "Then make a key for each agent.", ""]]);
   const tab = S.agenttab || "changes", any = (D.agents || []).length;
-  return head("Agents", top, btn("newagent", "New agent", "main"))
+  const address = doorBar(agentsUrl(), ME.agentsPort, ME.agentsPort ? onlyHere(ME.agentsAt) ? "For agents on this machine, over MCP." : "For agents here and on other machines, over MCP." : "Agents will connect here, over MCP.", "agents");
+  return head("Agents", top, (D.agents?.some(a => !a.stopped) ? btn("stopagents", sign("pause") + "Pause all agents") : "") + btn("newagent", sign("plus") + "New agent", "main"))
     + (ME.agentsPort ? "" : alert(`<b>No agent can connect yet.</b> Restart the server with one more option: <code>--mcp ${ME.port + 2000}</code>. Agents on this machine then connect to the port that it names.`, "warn"))
-    + `<div id="waits">${waitList()}</div>`
-    + (any ? `<div class="head a-over"><h2>${many(any, "agent")}</h2>${D.agents.some(a => !a.stopped) ? btn("stopagents", "Pause all agents", "small") : ""}</div>` : "") + `<div id="agents">${agentCards()}</div>`
-    + doorBar(agentsUrl(), ME.agentsPort, ME.agentsPort ? onlyHere(ME.agentsAt) ? "Agents on this machine connect here, over MCP." : "Agents connect here over MCP, from other machines too." : "Agents will connect here, over MCP.", "agents")
-    + (any || (D.writes || []).length || (D.done || []).length ? `<section><h2>What agents did</h2>${tabsFor("agenttab", [["changes", "Changes"], ["calls", "Calls"]], tab)}${tab === "changes" ? `<p class="help">Every change stays here${D.days ? ` for ${many(D.days, "day")}` : ""}, with each document before and after it. No user of this database can edit this list, administrators included.</p><div id="writes">${writeTable()}</div>` : `<p class="help">The last 200, with those that were refused.</p><div id="done">${doneTable(D.done)}</div>`}</section>` : "");
+    + (any ? topRow("agentnums", agentNumbers(), address) : "") + `<div id="waits">${waitList()}</div><div id="agents">${agentCards()}</div>` + (any ? "" : address)
+    + (any || (D.writes || []).length || (D.done || []).length ? `<section class="a-did"><div class="head"><h2>Activity</h2>${seg("What agents did", "agenttab", { changes: "Changes", calls: "Calls" }, tab)}</div>${tab === "changes" ? `<div id="writes">${writeTable()}</div><div class="foot"><span>Every change stays here${D.days ? ` for ${many(D.days, "day")}` : ""}, with each document before and after it. Nobody can edit this list, administrators included.</span></div>` : `<div id="done">${doneTable(D.done)}</div><div class="foot"><span>The last 200 calls, with those that were refused.</span></div>`}</section>` : "");
 }
 /** One collection or database in the form of an agent, and the fields it doesn't get. */
 const placeRow = (a = {}) => {
@@ -366,9 +415,9 @@ function agentFrom(f) {
 }
 function showKey(title, key) {
   const url = agentsUrl(), auth = `Authorization: Bearer ${key}`;
-  showSecret(title, key, [["Claude Code", "Run this in a terminal:", `claude mcp add --transport http kalkidb ${url} --header "${auth}"`],
-    ["Codex", "Add this to ~/.codex/config.toml:", `[mcp_servers.kalkidb]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${key}" }`],
-    ["Cursor and others", "Add this to .cursor/mcp.json, or where the program keeps its MCP servers:", JSON.stringify({ mcpServers: { kalkidb: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2)]]);
+  showSecret(title, key, [["Claude Code", "Run in a terminal", `claude mcp add --transport http kalkidb ${url} --header "${auth}"`],
+    ["Codex", "~/.codex/config.toml", `[mcp_servers.kalkidb]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${key}" }`],
+    ["Cursor and others", ".cursor/mcp.json, or where the program keeps its MCP servers", JSON.stringify({ mcpServers: { kalkidb: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2)]]);
 }
 async function openAgent(i, b) {
   const a = agentOf(i), [{ log }, { writes }] = await Promise.all([askAgents("log", { id: a.id, recent: true }), askAgents("writes", { agent: a.id, most: 50 })]);
@@ -383,18 +432,21 @@ ${manageRow(btn("editagent", "Edit", "", i), btn("stopagent", a.stopped ? "Resum
 // ---- the pages, and what their buttons and forms do ----
 Object.assign(V, {
   users: { load: loadUsers, html: usersPage },
-  agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentCards()); put("done", doneTable(D.done)) } },
+  agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agentnums", agentNumbers()); put("agents", agentCards()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth || !D.keys?.length ? [] : [loadKeys()], show: () => { if (D.keys?.length) { put("keynums", keyNumbers()); put("keys", keyTable()) } } },
 });
 Object.assign(FORMS, { signin: f => enter("signin", f), first: f => enter("first", f) });
 Object.assign(ACT, {
   signout: async () => { await api("signout"); const all = ["theme", "nav", "explorer.saved.filter", "explorer.saved.pipe"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); signedIn.postMessage("out"); location.reload() },
   peek: (_, b) => { const e = $("input", b.parentNode), on = e.type === "password"; e.type = on ? "text" : "password"; b.setAttribute("aria-pressed", on) },
+  codekind: k => codeStep(k),
+  codeback: () => codeStep(""),
   makepwd: (_, b) => { const form = b.closest("form"), e = $("[name=pwd]", form), p = randomPassword(); e.value = p; e.type = "text"; $("[data-act=peek]", form).setAttribute("aria-pressed", true); showStrength(e); navigator.clipboard?.writeText(p).then(() => say("Copied. Keep it in a safe place."), () => {}); e.focus(); e.select() },
   way: (i, b) => { $$("[role=tab]", b.parentNode).forEach(t => t.setAttribute("aria-selected", t === b)); $$(".a-way", dlg).forEach((w, n) => w.hidden = n !== +i) },
   expiry: (n, b) => { const e = $("[name=expires]", b.closest("form")); e.value = inDays(+n); showExpiry(e) },
 
   userkind: k => { S.userkind = k; draw(); $(`[data-act=userkind][data-arg="${k}"]`)?.focus() },
+  keykind: k => { S.keykind = k; draw(); $(`[data-act=keykind][data-arg="${k}"]`)?.focus() },
   user: openUser,
   addgrant: (_, b) => { $(".a-grants", b.closest("fieldset")).insertAdjacentHTML("beforeend", grantRow()); $$("[name=grantdb]", dlg).at(-1).focus() },
   dropgrant: (_, b) => b.closest(".a-grant").remove(),
@@ -408,11 +460,7 @@ Object.assign(ACT, {
     if (isMe(u) && s.full && f.get("preset") !== "full") throw Error("You can't take full access from yourself. Another user who has it can.");
     await cmd(u.db, { updateUser: u.user, roles }); await again(); say("Saved. It holds at once.");
   }) },
-  password: a => { const u = D.users[a]; ask(`New password for ${esc(u.user)}`, `${secretField(true)}<p class="help">Programs that sign in as this user need the new password for their next connection.</p>`, "Change password", async f => {
-    await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
-    if (isMe(u)) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
-    say("Password changed.");
-  }) },
+  password: a => newPassword(D.users[a]),
   twostepreset: i => { const u = D.users[i]; twoStepOff(u.user, u.db, again) },
   deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
 
@@ -424,7 +472,7 @@ Object.assign(ACT, {
   delkey: i => { const k = keyOf(i); sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
   addkeyplace: (a, b) => b.parentNode.insertAdjacentHTML("beforebegin", keyRow()),
 
-  agenttab: k => { S.agenttab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
+  agenttab: k => { S.agenttab = k; draw(); $(`[data-act=agenttab][data-arg=${k}]`)?.focus() },
   newagent: async () => { await formNames(); askLong("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }) },
   agent: openAgent,
   editagent: async i => { const a = agentOf(i); await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
@@ -436,13 +484,13 @@ Object.assign(ACT, {
   dropplace: (_, b) => b.closest(".place").remove(),
   write: async (id, tr) => {
     const r = await askAgents("write", { write: id }), w = r.write, waits = w.state === "waiting", gone = /^(delete|drop)/.test(w.act), own = w.kind == null;
-    openSide(WRITE[w.act] || esc(w.act), `${waits ? `<div class="row">${btn("approve", gone ? `Approve: ${w.act}` : "Approve", gone ? "danger" : "main", id)}${btn("refuse", "Refuse", "", id)}</div><p class="help">Nothing has been changed yet. If you approve, it happens with your own rights and under your name.</p>` : ""}
+    openSide(WRITE[w.act] || esc(w.act), `${waits ? alert("<b>Nothing has been changed yet.</b> If you agree, it happens with your own rights and under your name.", "info") : ""}
 ${facts([["State", wstate(w)], w.why && [w.state === "refused" ? "Reason" : "Why", esc(plain(w.why))], ["Agent", esc(plain(w.label))], !own && ["Program", esc(plain([w.client, w.from].filter(Boolean).join(", ")))], w.db && ["Collection", `<b>${esc(plain(placeOf(w)))}</b>`],
   !own && (Number(w.count) || /^(insert|update|delete)$/.test(w.act)) && [waits ? "Documents" : "Documents found", num(w.count)], !own && w.done != null && /^(insert|update|delete)$/.test(w.act) && ["Changed", `${num(w.done)}${Number(w.skipped) ? `. ${num(w.skipped)} left as they were: they no longer fitted, needed no change, or others kept changing them` : ""}`],
   ["When", `${moment(w.at)}`], w.by && [w.state === "refused" ? "Refused by" : own ? "By" : "Approved by", `${esc(w.by)}${w.decided ? `, ${moment(w.decided)}` : ""}`], w.approval === false && ["Approval", "Not needed: this agent is allowed to"]])}
 ${r.closed ? alert("Your user may not read this collection, so its documents aren't shown.", "info") : `${w.asked && w.asked !== "{}" ? `<section><h3>${own ? "What it may do from then on" : "What it asked for"}</h3><pre>${esc(pretty(w.asked))}</pre></section>` : ""}
 ${waits && w.sample?.length ? `<section><h3>${Number(w.count) > w.sample.length ? `The first ${w.sample.length} of ${num(w.count)} documents` : "The documents"} as they are now</h3>${w.sample.map(s => `<pre>${esc(pretty(s))}</pre>`).join("")}</section>` : ""}
-${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn("savewrite", "Download", "small", id)}</div>${w.state === "interrupted" ? '<p class="help">The server stopped in the middle. A document with no line for its new values may or may not have been changed.</p>' : ""}<div class="diffs">${changesOf(id, r, 0)}</div></section>` : ""}`}`, tr.matches("tr") ? tr : tr.closest("tr"));
+${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn("savewrite", "Download", "small", id)}</div>${w.state === "interrupted" ? '<p class="help">The server stopped in the middle. A document with no line for its new values may or may not have been changed.</p>' : ""}<div class="diffs">${changesOf(id, r, 0)}</div></section>` : ""}`}${waits ? `<div class="end">${btn("refuse", "Refuse", "", id)}${btn("approve", gone ? `Approve: ${w.act}` : "Approve", gone ? "danger" : "main", id)}</div>` : ""}`, tr.matches("tr") ? tr : tr.closest("tr"));
   },
   morechanges: async (a, b) => { const [id, from] = a.split(" "), r = await askAgents("write", { write: id, skip: +from }); b.parentNode.outerHTML = changesOf(id, r, +from) },
   oldwrites: async () => { S.trail = 1000; await pollWrites(); put("writes", writeTable()) },
@@ -462,8 +510,8 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 });
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));
 
-document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
+document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.id === "keyq") { S.keyq = e.target.value; put("keys", keyTable()) } if (e.target.matches(".a-code") && e.target.dataset.code === "app" && /^\d{6}$/.test(e.target.value.trim()) && !$("button.main", e.target.form).disabled) e.target.form.requestSubmit(); if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
 
-return { agentsUrl, askAgents, askKeys, blank, door, here, numberRow, plain, pollWaiting, pretty, urlOf, words };
+return { agentsUrl, askAgents, askKeys, blank, door, here, newPassword, numberRow, plain, pollWaiting, pretty, urlOf, words };
 })();

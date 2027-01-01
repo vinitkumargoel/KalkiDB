@@ -431,7 +431,7 @@ pub(super) fn no(why: &str) -> Answer {
     let why = why.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut a = refuse("403 Forbidden", "");
     a.kind = "text/html; charset=utf-8";
-    a.body = format!("<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Sign in · KalkiDB</title><h1>You are not signed in</h1><p>{why}</p><p><a href=\"/\">Back to the sign-in</a></p>").into_bytes();
+    a.body = format!("<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\"><title>Sign in · KalkiDB</title><link rel=icon href=\"/icon.svg\"><link rel=stylesheet href=\"/app.css\"><link rel=stylesheet href=\"/access.css\"><main class=a-refused><img src=\"/icon.svg\" alt=\"\"><h1>You are not signed in</h1><p>{why}</p><a class=\"btn main\" href=\"/\">Back to the sign-in</a></main>").into_bytes();
     a
 }
 /// What went wrong with the provider is for whoever runs the server, not for whoever came by.
