@@ -31,7 +31,7 @@ collection", leads to a tab ("orders indexes"), shows a collection's size and la
 [AI agents](mcp.md). A password that you type there stays in the browser. While the window is open, it says when a new connection or the first request arrives.
 
 The button with the moon or the sun changes between light and dark; until it is used, the page follows the system. The menu at your name has
-the same choice, and signs you out. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
+the same choice, and signs you out; its **Your account** has your password, two-step sign-in and this choice on one page. `Ctrl B` folds the sidebar. On a phone the most used pages are at the bottom, and all others under **Menu**.
 
 ## Console
 
@@ -93,7 +93,7 @@ who may make the first user. Make that one [before the tunnel](tunnels.md#make-t
 
 ### Two-step sign-in
 
-Each user can turn it on for themselves, under their name at the right of the bar on top, **Two-step sign-in**. Signing in then takes the
+Each user can turn it on for themselves, on **Your account**, which the menu at the right of the bar on top opens. Signing in then takes the
 password and a code from an authenticator app (Google Authenticator, 1Password and the like: TOTP, RFC 6238). Turning it on shows ten spare
 codes, each good for one sign-in without the phone. It is off for everyone until they turn it on.
 
@@ -136,6 +136,7 @@ has its own.
 ## Change log
 
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
+It is sorted by day, newest first, and has a search for a user, an action or a collection.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
   roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, that make or restore a backup, and that

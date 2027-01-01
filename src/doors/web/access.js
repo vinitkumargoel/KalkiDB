@@ -69,7 +69,7 @@ function codeStep(kind) {
   $(".a-who-step", form).hidden = !!kind; $(".a-code-step", form).hidden = $(".a-back", form).hidden = !kind; $(".err", form).hidden = true;
   const sso = $(".a-sso", form); if (sso) sso.hidden = !!kind;
   $("button.main", form).textContent = kind ? "Continue" : "Sign in";
-  field.value = ""; field.required = !!kind; field.inputMode = spare ? "text" : "numeric"; field.dataset.kind = kind || ""; 
+  field.value = ""; field.required = !!kind; field.inputMode = spare ? "text" : "numeric"; field.dataset.code = kind || ""; 
   if (!kind) return $("[name=pwd]", form).focus();
   $("[data-code-help]", form).textContent = spare ? "Each spare code works once, when you don't have your phone." : `Enter the six digits that your authenticator app shows for ${$("[name=user]", form).value}.`;
   $("[data-code-name]", form).textContent = spare ? "Spare code" : "Code";
@@ -96,7 +96,7 @@ async function enter(path, f) {
 function pause(secs) {
   const b = $(".a-form button.main"), until = Date.now() + secs * 1000, err = $(".a-form .err");
   if (!b) return;
-  const step = () => { const left = Math.ceil((until - Date.now()) / 1000); if (!b.isConnected) return; b.disabled = left > 0; b.textContent = left > 0 ? `Wait ${left} s` : $(".a-form [name=code]").dataset.kind ? "Continue" : "Sign in"; if (left > 0) setTimeout(step, 500); else err.hidden = true };
+  const step = () => { const left = Math.ceil((until - Date.now()) / 1000); if (!b.isConnected) return; b.disabled = left > 0; b.textContent = left > 0 ? `Wait ${left} s` : $(".a-form [name=code]").dataset.code ? "Continue" : "Sign in"; if (left > 0) setTimeout(step, 500); else err.hidden = true };
   err.textContent = "Too many wrong tries."; step();
 }
 /** From 0 to 4: how many guesses a password would take, roughly. */
@@ -368,7 +368,7 @@ const agentUse = (k, place, tags) => `<li>${sign(k)}<b class="cut">${place}</b>$
 const agentCards = () => (D.agents || []).length ? `<div class="a-cards">${D.agents.map(a => { const waits = (D.waits4me || []).filter(w => w.agent === a.id).length; return `<article class="a-card" data-agent="${esc(a.id)}"><div class="a-card-who">${titled(face(a.label), btn("agent", esc(a.label), "link", a.id), a.last ? `Last call ${since(a.last)}` : "Has never called")}</div>
 <ul class="a-uses">${a.access.slice(0, 3).map(x => agentUse(x.coll == null ? "databases" : "collections", esc(keyPlace(x)), mayTags(x))).join("")}${a.perf ? agentUse("metrics", "Server performance", badge(a.values ? "With values of queries" : "Without values of queries")) : ""}${a.log ? agentUse("logs", "Server log", badge("Read")) : ""}${a.access.length > 3 ? `<li class="help">and ${num(a.access.length - 3)} more</li>` : ""}</ul>
 <div class="a-card-now">${agentState(a)}${waits ? state("info", `${num(waits)} waiting`) : ""}<span class="help">${many(a.calls, "call")}</span><span class="help">${a.expires ? ends(a.expires).replace("In ", "Ends in ") : "Never ends"}</span></div>${menuBtn(agentDoes(a), { name: `Actions for ${esc(a.label)}` })}</article>` }).join("")}</div>` : blank("agents", "No agents yet", "Give each agent a key of its own. It can only read until you allow more, and you can have it ask you before every change.", btn("newagent", "Create an agent"));
-const agentNumbers = () => { const all = D.agents || [], on = all.filter(working).length; return numberRow([["Active agents", num(on), all.length - on ? `${num(all.length - on)} paused or expired` : "none paused or expired"], ["Waiting for you", num((D.waits4me || []).length), (D.waits4me || []).length ? "changes to approve or refuse" : "nothing to decide"], ["Calls", num(all.reduce((n, a) => n + Number(a.calls), 0)), "by all agents"]]) };
+const agentNumbers = () => { const all = D.agents || [], on = all.filter(working).length; return numberRow([["Active agents", num(on), all.length - on ? `${num(all.length - on)} paused or expired` : "none paused or expired"], ["Waiting for you", num((D.waits4me || []).length), (D.waits4me || []).length ? "to approve or refuse" : "nothing to decide"], ["Calls", num(all.reduce((n, a) => n + Number(a.calls), 0)), "by all agents"]]) };
 const OUTCOME = { ok: () => state("ok", "Done"), asked: () => state("info", "Asked"), refused: e => `<span title="${esc(e.why || "")}">${state("warn", "Refused")}</span>`, failed: e => `<span title="${esc(e.why || "")}">${state("bad", "Failed")}</span>` };
 const doneRow = e => { const place = esc(e.coll ? `${e.db}.${e.coll}` : ""), out = (OUTCOME[e.outcome] || OUTCOME.failed)(e), took = e.ms == null ? "" : `${num(e.ms)} ms`, docs = e.docs == null ? "" : num(e.docs); return [e, place, out, took, docs] };
 const doneTable = all => `<div class="log">${table(["When", "Agent", "Tool", "Collection", ">Took", ">Documents", "Outcome"], (all || []).map(doneRow).map(([e, place, out, took, docs]) => `<tr><td class="nowrap">${since(e.ts)}</td><td>${esc(e.label)}</td><td class="mono">${esc(e.tool || "Sign-in")}</td><td class="cut" title="${esc(e.query || "")}">${place}</td><td class="n">${took}</td><td class="n">${docs}</td><td>${out}</td></tr>`), "No agent has done anything yet.")}</div>`;
@@ -627,7 +627,7 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 });
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));
 
-document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.id === "keyq") { S.keyq = e.target.value; put("keys", keyTable()) } if (e.target.matches(".a-code") && e.target.dataset.kind === "app" && /^\d{6}$/.test(e.target.value.trim()) && !$("button.main", e.target.form).disabled) e.target.form.requestSubmit(); if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
+document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.id === "keyq") { S.keyq = e.target.value; put("keys", keyTable()) } if (e.target.matches(".a-code") && e.target.dataset.code === "app" && /^\d{6}$/.test(e.target.value.trim()) && !$("button.main", e.target.form).disabled) e.target.form.requestSubmit(); if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
 
 return { agentsUrl, askAgents, askKeys, blank, door, here, newPassword, numberRow, plain, pollWaiting, pretty, urlOf, words };

@@ -48,7 +48,7 @@ async function open(server, { width = 1360, theme = "light", hash = "" } = {}) {
   p.toast = t => p.waitForFunction(t => document.querySelector("#toast.on")?.textContent.includes(t), t);
   p.screen = async s => {
     await p.goto(server.base + "/#" + s);
-    await p.waitForFunction(() => document.querySelector("main .head h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
+    await p.waitForFunction(() => document.querySelector("main h1") && !document.querySelector("main .head p")?.textContent.startsWith("Loading"));
     await wait(150);
   };
   /** Runs a command, or asks something else, as the page does. */
@@ -659,6 +659,73 @@ const tests = {
     await p.goto(server.base + "/");
     await p.waitForFunction(() => location.hash.startsWith("#collections"));   // the rest isn't for them
     for (const s of SCREENS) { await p.screen(s); same([s, /undefined|NaN|\[object/.test(await p.innerText("main"))], [s, false]) }
+    await ended(p);
+  },
+
+  async "one's own account: the password, two-step sign-in and the theme"() {
+    const server = await serve("--auth"), p = await open(server), click = t => p.click(t), say = "a long password", later = "a longer password";
+    /** The six digits that an authenticator app shows for a key. */
+    const digits = key => {
+      const bits = [...key.replace(/\s/g, "")].map(c => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(c).toString(2).padStart(5, "0")).join("");
+      const time = Buffer.alloc(8); time.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30000)));
+      const h = createHmac("sha1", Buffer.from(bits.match(/.{8}/g).map(b => parseInt(b, 2)))).update(time).digest();
+      return String((h.readUInt32BE(h[19] & 15) & 0x7fffffff) % 1e6).padStart(6, "0");
+    };
+    const signIn = async pwd => { await p.waitForSelector("form"); await p.fill("[name=user]", "admin"); await p.fill("[name=pwd]", pwd); await click("form button.main") };
+    await p.waitForSelector("form");
+    await p.fill("[name=pwd]", say);
+    await click("form button.main");
+    await p.waitForSelector(".who");
+    p.refused = true;
+    await p.screen("account");
+    await p.waitForSelector("main h2:text-is('admin')");
+    await click("main [data-act=theme][data-arg=dark]");
+    same(await p.evaluate(() => document.documentElement.dataset.theme), "dark");
+    await click("main [data-act=mypassword]");
+    await p.fill("dialog [name=pwd]", later);
+    await click("dialog button.main");
+    await p.toast("changed");
+    // a wrong password turns nothing on
+    await click("main [data-act=twostep]");
+    await p.fill("dialog [name=pwd]", say);
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .err:not([hidden])");
+    await p.fill("dialog [name=pwd]", later);
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .t-qr");
+    await click("dialog summary");
+    await p.fill("dialog [name=code]", digits(await p.innerText("dialog details code")));
+    await click("dialog button.main");
+    await p.waitForSelector("dialog .t-codes");
+    const spare = (await p.innerText("dialog .t-codes")).split("\n").filter(Boolean);
+    same(spare.length, 10);
+    await click("dialog button.main");
+    await p.waitForSelector("main >> text=10 spare codes left");
+    // the sign-in asks for the code as its second step, and can go back
+    await click("main [data-act=signout]");
+    await signIn(later);
+    await p.waitForSelector("[name=code]:visible");
+    same(await p.isVisible("[name=pwd]"), false);
+    await click("[data-act=codeback]");
+    same([await p.isVisible("[name=pwd]"), await p.isVisible("[name=code]")], [true, false]);
+    await click("form button.main");
+    await p.waitForSelector("[name=code]:visible");
+    await p.fill("[name=code]", "abcdef");
+    await click("form button.main");
+    await p.waitForSelector(".err:not([hidden])");
+    await click("[data-act=codekind]");
+    await p.waitForSelector("label:has-text('Spare code') [name=code]");
+    await p.fill("[name=code]", spare[0]);
+    await click("form button.main");
+    await p.waitForSelector(".who");
+    await p.screen("account");
+    await p.waitForSelector("main >> text=9 spare codes left");
+    await click("main [data-act=twostepstop]");
+    await p.fill("dialog [name=pwd]", later);
+    await p.fill("dialog [name=code]", spare[1]);
+    await click("dialog .end button.danger");
+    await p.toast("off");
+    await p.waitForSelector("main [data-act=twostep]");
     await ended(p);
   },
 
