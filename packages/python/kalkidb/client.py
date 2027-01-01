@@ -270,7 +270,7 @@ class Collection(_Named):
         if bypass_document_validation or comment is not None:
             _put(c, {"bypassDocumentValidation": bypass_document_validation, "comment": comment})
         _check_write(self._run(c, session, (b"documents", bson.encode(document, codec_options=self.codec_options)), True))
-        return InsertOneResult(document["_id"], True)
+        return InsertOneResult(document.get("_id"), True)  # (the server gives one to a raw document without)
 
     def insert_many(self, documents: Iterable[MutableMapping[str, Any]], ordered: bool = True, bypass_document_validation: bool | None = None, session: Session | None = None,
                     comment: Any = None) -> InsertManyResult:
@@ -280,7 +280,7 @@ class Collection(_Named):
             for d in documents:
                 if not isinstance(d, bson.raw_bson.RawBSONDocument) and "_id" not in d:
                     d["_id"] = ObjectId()
-                ids.append(d["_id"])
+                ids.append(d.get("_id"))
                 yield bson.encode(d, codec_options=self.codec_options)
 
         result = _Totals()
@@ -460,7 +460,8 @@ class Collection(_Named):
         out = {}
         for i in self.list_indexes(session):
             i["key"] = list(i["key"].items())
-            out[i.pop("name")] = dict(i)
+            name = i.pop("name")
+            out[name] = dict(i)
         return out
 
     def rename(self, new_name: str, session: Session | None = None, **options) -> dict:
@@ -567,16 +568,21 @@ class Cursor:
         self._command[name] = value
         return self
 
+    def _without(self, **names: bool) -> Cursor:
+        for name in [n for n, gone in names.items() if gone]:
+            self._command.pop(name, None)
+        return self
+
     def sort(self, key: Any, direction: Any = None) -> Cursor:
         return self._change("sort", {key: direction} if direction is not None else _keys(key))
 
     def limit(self, n: int) -> Cursor:
-        if n < 0:
-            self._change("singleBatch", True)
-        return self._change("limit", abs(n)) if n else self
+        self._change("limit", abs(n))
+        self._change("singleBatch", n < 0)
+        return self._without(**{"limit": not n, "singleBatch": n >= 0})
 
     def skip(self, n: int) -> Cursor:
-        return self._change("skip", n) if n else self
+        return self._change("skip", n)._without(skip=not n)
 
     def batch_size(self, n: int) -> Cursor:
         if self._docs is not None:

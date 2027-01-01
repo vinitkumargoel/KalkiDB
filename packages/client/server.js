@@ -89,6 +89,7 @@ class Server {
   ask(command, list, kind, urgent, signal) {
     this.#used = true;
     return new Promise((yes, no) => {
+      if (signal?.aborted) return no(signal.reason);
       const w = { yes, no, own: false, kind: undefined };
       if (signal) {
         const stop = () => {
@@ -172,6 +173,11 @@ class Server {
       this.#paused = now() + PAUSE;
       throw e;
     }
+    if (!line.proven) {
+      line.close();
+      this.#paused = now() + PAUSE;
+      throw new Error("the server says that it is an arbiter");
+    }
     if (this.gone) {
       line.close();
       throw new Error("the server is no longer in use");
@@ -247,6 +253,8 @@ class Server {
   }
   /** Is there an answer that has been due for so long? */
   waits(ms) { return this.#lines.some((l) => l.late > ms); }
+  /** Has anything come from it since then? */
+  heard(since) { return this.#lines.some((l) => l.heard > since); }
   endLate(ms) { for (const l of this.#lines) if (l.late > ms) l.close(new Error(`no answer within ${ms} ms`)); }
 }
 module.exports = { Server };
