@@ -14,7 +14,7 @@
 //! - Whether there are versions at all, the buckets say. The collection is made before the first bucket says so. Where one says so and the
 //!   collection is missing, it was lost, and nothing goes. Was it made after the pass had begun, the pass is given up.
 //! - A member of a replica set reads what a majority has, which nobody can take back.
-use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, locks, numbers, rules};
+use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, locks, numbers, rules, waiting};
 use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -121,6 +121,7 @@ impl Tending {
                 continue;
             }
             others::drop_told(&self.srv);
+            waiting::look(&self.srv);
             let r = hurt::look(&self.srv);
             self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();

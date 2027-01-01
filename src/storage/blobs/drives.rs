@@ -13,7 +13,7 @@ impl Blobs {
         self.drives.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     /// Where new files go: how much fits there in all, and how much is free. An error: too many drives are missing.
-    pub(super) fn disk(&self) -> io::Result<Option<(u64, u64)>> {
+    pub fn disk(&self) -> io::Result<Option<(u64, u64)>> {
         match self.drives().filter(|d| d.is_on()) {
             None => Ok(sys::disk(self.dir.parent().unwrap()).map(|(all, _, free)| (all, free))),
             Some(d) => d.room().map(Some).ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "too many drives with stored files are missing, so nothing can be stored")),

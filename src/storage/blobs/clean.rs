@@ -291,7 +291,7 @@ impl Blobs {
         self.known(|k| k.needs.saved = saved);
     }
     /// Is there so little room that uploads are refused, or will be soon?
-    fn tight(&self) -> bool {
+    pub fn tight(&self) -> bool {
         self.disk().is_ok_and(|d| d.is_some_and(|(all, free)| free < spare(all) + SIZE))
     }
     /// Wins space back, if there is enough to win: from one volume at the most. True: another call may find more. Called now and then

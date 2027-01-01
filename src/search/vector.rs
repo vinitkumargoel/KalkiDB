@@ -189,26 +189,26 @@ impl Asked {
         let b = e.v[7..].as_chunks().0;
         // each sum goes through no more steps than there are numbers, and each step loses at most one part in 2^24 of what there is
         let lost = (self.short.len() + 8) as f64 / (1 << 23) as f64;
-        let most = match self.similarity {
+        let (most, others) = match self.similarity {
             Similarity::Euclidean => {
                 let (apart, square) = short_apart(&self.short, b);
                 let least = (apart as f64 * (1.0 - lost)).sqrt() - (self.square.sqrt() + (square as f64).sqrt()) * 1e-6;
-                1.0 / (1.0 + least.max(0.0))
+                (1.0 / (1.0 + least.max(0.0)), square)
             }
             Similarity::Dot => {
                 let (dot, square) = short_dot(&self.short, b);
-                (1.0 + dot as f64 + lost * (self.square * square as f64 * (1.0 + lost)).sqrt()) / 2.0
+                ((1.0 + dot as f64 + lost * (self.square * square as f64 * (1.0 + lost)).sqrt()) / 2.0, square)
             }
             Similarity::Cosine => {
                 let (dot, square) = short_dot(&self.short, b);
                 if square < 1e-20 {
                     return false;
                 }
-                (1.0 + dot as f64 / (self.square * square as f64).sqrt() + 2.0 * lost) / 2.0
+                ((1.0 + dot as f64 / (self.square * square as f64).sqrt() + 2.0 * lost) / 2.0, square)
             }
         };
         // (not where a number is no number, or too large or small for this)
-        most + 1e-12 < floor && most.is_finite() && self.square > 1e-20 && self.square < 1e30
+        most + 1e-12 < floor && most.is_finite() && others.is_finite() && self.square > 1e-20 && self.square < 1e30
     }
     /// The score as Atlas gives it, between 0 and 1 for vectors of length 1, higher for nearer. None: it has no direction.
     pub fn score(&self, b: &[f64]) -> Option<f64> {

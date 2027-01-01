@@ -192,14 +192,22 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<St
         Ok(x) => x,
         Err(e) => {
             if !would_block(&e) {
-                crate::base::report::say('W', "NETWORK", &format!("accept: {e}"));
-                std::thread::sleep(Duration::from_millis(10)); // out of descriptors, most likely
+                static TOLD: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+                if told.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    *told = Some(Instant::now());
+                    crate::base::report::say('W', "NETWORK", &format!("accept: {e}"));
+                }
+                drop(told);
+                // out of descriptors, most likely
+                strangers.make_room(srv);
+                std::thread::sleep(Duration::from_millis(10));
             }
             return false;
         }
     };
     let client = addr.ip().to_canonical();
-    let room = srv.clients.arrives(client.is_loopback()) || strangers.make_room(srv);
+    let room = (srv.clients.arrives(client.is_loopback()) && !sys::scarce(&sock, 9)) || strangers.make_room(srv);
     if !room || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
         srv.clients.refuse();
         return true; // closes it: descriptors have to be left for the data files

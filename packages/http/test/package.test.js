@@ -246,6 +246,22 @@ test("several operations in one request", async () => {
   assert.equal(await s.countDocuments({ _id: "no" }), 0);
 });
 
+test("operations in one request are done in turn, also those of more than one command", async () => {
+  const client = connect(beforeSet.url, setKey);
+  const s = client.db("shop").collection("turns"), of = (c) => c.db("shop").collection("turns");
+  await client.batch((c) => [
+    of(c).bulkWrite([{ insertOne: { document: { _id: 1 } } }, { updateOne: { filter: { _id: 1 }, update: { $set: { by: "first" } } } }]),
+    of(c).updateOne({ _id: 1 }, { $set: { by: "second" } }),
+  ]);
+  assert.equal((await s.findOne({ _id: 1 })).by, "second");
+  // and none after one that fails
+  await assert.rejects(client.batch((c) => [
+    of(c).bulkWrite([{ insertOne: { document: { _id: 2 } } }, { insertOne: { document: { _id: 1 } } }, { deleteOne: { filter: { _id: 1 } } }]),
+    of(c).insertOne({ _id: 3 }),
+  ]));
+  assert.deepEqual((await s.find().sort({ _id: 1 }).toArray()).map((d) => d._id), [1, 2]);
+});
+
 test("several operations as one transaction", async () => {
   const client = connect(beforeSet.url, setKey);
   const s = client.db("shop").collection("together");

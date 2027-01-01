@@ -311,6 +311,8 @@ impl States {
         next
     }
 }
+/// So far is a text read on without a rule that fits.
+const AHEAD: usize = 256;
 /// The steps for the next part of a text, and where it ends. The text must not be at its end; it is as if a zero followed.
 pub fn next(text: &[u8], from: usize) -> (&'static str, usize) {
     let g = &*GRAPH;
@@ -320,7 +322,8 @@ pub fn next(text: &[u8], from: usize) -> (&'static str, usize) {
             s.id(g, start);
         }
         let (mut state, mut at, mut best) = (0, from, (RULES.len() - 1, from + 1));
-        while at <= text.len() {
+        // (what nothing came of for so long is no date, and each place of a long text would be read up to its end)
+        while at <= text.len() && at - from <= best.1 - from + AHEAD {
             state = s.after(g, state, text.get(at).copied().unwrap_or(0));
             if state == DEAD {
                 break;

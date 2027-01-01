@@ -64,7 +64,8 @@ them, `--noscripting` takes away the largest thing there is to attack.
 
 ## The service on Linux
 
-The packages run the server as its own user, who may not change the system, see other users' files or become root. Ports below 1024 don't work for it.
+The packages run the server as its own user, who may not change the system, see other users' files or become root. Ports below 1024 don't work for it. After a crash there is
+no copy of the server's memory on the disk, as it would have data and keys in it. `prlimit --core=unlimited --pid` allows one again, if you look for a fault and the service's own limit does.
 `systemd-analyze security kalkidb` shows what it may do.
 
 [Reporting a weakness](../SECURITY.md) · [What differs from MongoDB](limits.md) · [After a disaster](recovery.md)

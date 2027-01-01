@@ -209,6 +209,8 @@ struct Queue {
     urgent: VecDeque<Task>,
     /// Threads for these alone.
     extra: usize,
+    /// One of these is there from the beginning, as no other can be started when the system allows no more. It waits for the next one.
+    stands: bool,
     /// A new thread is on its way. When it has its first command it starts the next one, if that is needed: with many busy
     /// threads this can take long, and a network thread should not have to do it for a hundred commands in a row.
     starting: bool,
@@ -216,8 +218,6 @@ struct Queue {
     /// They would only wait there too, and nobody could do anything else.
     at: HashMap<u32, usize>,
     later: VecDeque<Task>,
-    /// A thread waits to tell those whose time is over before they get a thread.
-    watched: bool,
 }
 impl Queue {
     /// Takes out the first command whose time is over. Otherwise says when that will be so for the next one.
@@ -289,6 +289,8 @@ pub(super) struct Pool {
     more: Condvar,
     /// For the thread that watches the time of those who wait.
     news: Condvar,
+    /// For the one that is there for urgent commands.
+    calls: Condvar,
 }
 impl Pool {
     /// How many threads there may be.
@@ -298,9 +300,13 @@ impl Pool {
     pub(super) fn give(self: &Arc<Pool>, srv: &Arc<Server>, j: Task) {
         let urgent = work::is_urgent();
         let mut g = self.queue.lock().unwrap();
-        let extra = urgent && g.idle == 0 && g.threads >= Pool::most();
+        let extra = urgent && g.idle == 0 && (g.stands || g.threads >= Pool::most());
         if extra {
             g.urgent.push_back(j);
+            if std::mem::take(&mut g.stands) {
+                self.calls.notify_one();
+                return;
+            }
             if g.extra >= MAX_EXTRA {
                 return; // they take it next
             }
@@ -316,12 +322,7 @@ impl Pool {
             self.more.notify_all();
         }
         if ends && (waits || g.jobs.len() > g.idle) {
-            if g.watched {
-                self.news.notify_one();
-            } else {
-                let (p, s) = (self.clone(), srv.clone());
-                g.watched = std::thread::Builder::new().name("late".into()).stack_size(STACK).spawn(move || p.watch(&s)).is_ok();
-            }
+            self.news.notify_one();
         }
         if waits {
             return;
@@ -352,6 +353,11 @@ impl Pool {
         let pool = Arc::new(Pool::default());
         pool.queue.lock().unwrap().starts();
         pool.hire(srv, false)?;
+        // (both from the beginning: once they are needed, the system may allow no more threads)
+        for (name, run) in [("late", Pool::watch as fn(&Arc<Pool>, &Arc<Server>)), ("urgent", |p, s| p.stand(s))] {
+            let (p, s) = (pool.clone(), srv.clone());
+            std::thread::Builder::new().name(name.into()).stack_size(STACK).spawn(move || run(&p, &s))?;
+        }
         let (p, srv) = (pool.clone(), srv.clone());
         let of = srv.clone();
         work::on_settled(move |at| p.leave(&srv, at));
@@ -421,12 +427,25 @@ impl Pool {
                     }
                 }
                 Err(Some(t)) => g = self.news.wait_timeout(g, t.saturating_duration_since(Instant::now())).unwrap().0,
-                Err(None) => break,
+                Err(None) => g = self.news.wait(g).unwrap(),
             }
         }
-        g.watched = false;
-        drop(g);
-        srv.retire(&stats);
+    }
+    /// Urgent commands, for as long as the server runs.
+    fn stand(&self, srv: &Arc<Server>) {
+        let _vital = Vital("pool");
+        let stats = srv.thread_stats();
+        loop {
+            let mut g = self.queue.lock().unwrap();
+            while g.urgent.is_empty() {
+                g.stands = true;
+                g = self.calls.wait(g).unwrap();
+            }
+            g.stands = false;
+            let j = g.urgent.pop_front().unwrap();
+            drop(g);
+            Pool::work(srv, &stats, j);
+        }
     }
     fn run_urgent(&self, srv: &Arc<Server>) {
         let _vital = Vital("pool");

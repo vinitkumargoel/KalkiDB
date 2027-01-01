@@ -38,6 +38,24 @@ class Writing(Base):
         with self.assertRaises(TypeError):
             self.c.insert_many([])
 
+    def test_raw_document(self):
+        import bson
+        raw = bson.raw_bson.RawBSONDocument(bson.encode({"a": 1}))
+        self.assertIsNone(self.c.insert_one(raw).inserted_id)  # the server makes one
+        self.assertEqual(self.c.insert_many([raw]).inserted_ids, [None])
+        self.assertEqual(self.c.count_documents({"a": 1}), 2)
+
+    def test_limits_taken_back(self):
+        self.c.insert_many([{"_id": i} for i in range(5)])
+        self.assertEqual(len(list(self.c.find().limit(2).limit(0))), 5)
+        self.assertEqual(len(list(self.c.find().limit(-2).limit(3))), 3)
+        self.assertEqual(len(list(self.c.find().skip(2).skip(0))), 5)
+        self.c.create_index("a")
+        self.assertEqual(self.c.index_information()["a_1"], {"v": 2, "key": [("a", 1)]})
+
+    def test_path_with_a_zero(self):
+        with self.assertRaises(ValueError): Client(self.dir.name + "/x\0y")
+
     def test_many_documents(self):
         self.assertEqual(len(self.c.insert_many({"_id": i} for i in range(250_000)).inserted_ids), 250_000)
         self.assertEqual(self.c.estimated_document_count(), 250_000)
@@ -504,6 +522,51 @@ class Failing(Base):
         self.client.close()
         with open(path, "r+b") as f: f.write(whole)
         with Client(self.dir.name + "/db") as again: self.assertEqual(again.shore.birds.count_documents({}), 70)
+
+
+class Directories(Base):
+    def test_renamed_while_open(self):
+        path = self.dir.name + "/db"
+        self.c.insert_one({"_id": 1})
+        os.rename(path, path + ".old")
+        try:
+            with Client(path) as new: new.shore.birds.insert_one({"_id": 2})
+        except OSError: pass  # an error is right as well
+        self.assertEqual([d["_id"] for d in self.c.find()], [1])
+
+    def test_lock_goes_with_its_process(self):
+        """Also if that one has forked, and the other goes on."""
+        program = "import os, sys, time, kalkidb; c = kalkidb.Client(sys.argv[1]); c.a.b.insert_one({}); p = os.fork(); p or (time.sleep(20), os._exit(0)); print(p, flush=True); os.kill(os.getpid(), 9)"
+        path = self.dir.name + "/other"
+        p = subprocess.Popen([sys.executable, "-W", "ignore", "-c", program, path], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": os.path.dirname(kalkidb.__path__[0])})
+        child = int(p.stdout.readline())
+        try:
+            p.wait(20)
+            with Client(path) as c: self.assertEqual(c.a.b.count_documents({}), 1)
+        finally:
+            os.kill(child, signal.SIGKILL)
+            p.stdout.close()
+
+    def test_command_too_large(self):
+        big = "x" * (9 << 20)
+        with self.assertRaises(OperationFailure): list(self.c.find({"a": {"$in": [big, big + "y"]}}))
+        self.assertEqual(self.c.insert_many([{"p": big}, {"p": big}]).acknowledged, True)
+
+    def test_close_ends_scripts(self):
+        self.c.insert_many([{"a": i} for i in range(10)])
+        said = []
+        def run():
+            try: self.client.shore.command("mapReduce", "birds", map="function(){while(true){}}", reduce="function(k,v){return 1}", out={"inline": 1})
+            except Exception as e: said.append(e)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        time.sleep(.5)
+        closing = threading.Thread(target=self.client.close, daemon=True)
+        closing.start()
+        closing.join(15)
+        self.assertFalse(closing.is_alive())
+        t.join(5)
+        self.assertEqual(len(said), 1)
 
 
 class Threads(unittest.TestCase):

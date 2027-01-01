@@ -62,7 +62,7 @@ pub(in crate::replication) fn told(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// Lets go of what the primary has told of, as far as this member has come. Called every second or so.
-pub fn drop_told(srv: &Server) {
+pub fn drop_told(srv: &Arc<Server>) {
     let Some(r) = srv.repl.as_ref() else { return };
     if r.files.drops.lock().unwrap().wait.is_empty() || !matches!(r.lock().role, Role::Primary | Role::Secondary) {
         return;
@@ -70,16 +70,15 @@ pub fn drop_told(srv: &Server) {
     let far = srv.db.committed().min(srv.db.log.last().ts);
     let ready: Vec<Id> = {
         let mut d = r.files.drops.lock().unwrap();
-        if srv.db.blobs.is_heir() {
-            (d.wait, d.waiting) = Default::default();
-            return;
-        }
         let (now, later): (VecDeque<_>, VecDeque<_>) = d.wait.drain(..).partition(|w| w.0 <= far);
         d.wait = later;
         let ready: Vec<Id> = now.into_iter().flat_map(|w| w.1).collect();
         d.waiting -= ready.len();
         ready
     };
+    if srv.db.blobs.is_heir() {
+        return crate::doors::files::waiting::add(srv, &ready); // (they may be needed for the backup yet)
+    }
     srv.db.blobs.remove(&ready);
 }
 impl Shared {

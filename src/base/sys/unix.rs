@@ -340,6 +340,18 @@ pub fn most_files() -> u64 {
         r.rlim_cur
     }
 }
+/// After a crash the system writes no copy of the memory to the disk: that has data and keys. Whoever looks for a fault can allow it again with
+/// `prlimit`, as only what is in force now is set, not the most that may be.
+pub fn no_dumps() {
+    // SAFETY: plain settings, with a record of ours.
+    unsafe {
+        let mut r: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_CORE, &mut r) == 0 {
+            r.rlim_cur = 0;
+            libc::setrlimit(libc::RLIMIT_CORE, &r);
+        }
+    }
+}
 pub fn cores() -> i64 {
     // SAFETY: a plain query.
     unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) as i64 }
@@ -394,6 +406,12 @@ pub fn find_bytes(p: &[u8], s: &[u8]) -> Option<usize> {
 
 pub fn sock(s: &impl AsRawFd) -> Sock {
     s.as_raw_fd()
+}
+/// Are so many tenths of the handles in use that this process may have? `new` is one that was just opened: the system gives the lowest that is
+/// free. The last ones are for the data files, and those before them for clients of the database port.
+pub fn scarce(new: &impl AsRawFd, tenths: u64) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    new.as_raw_fd() as u64 >= *MOST.get_or_init(most_files) / 10 * tenths
 }
 /// One read(2) of up to want bytes appended to a vector's spare capacity.
 #[inline]

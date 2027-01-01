@@ -24,7 +24,8 @@ respawn_max=5
 respawn_period=60
 # a stop writes the indexes to the disk
 retry="TERM/120/KILL/5"
-rc_ulimit="-n 64000"
+# (and no copy of the memory on the disk after a crash: it has data and keys)
+rc_ulimit="-n 64000 -c 0"
 
 # nobody else reads what the server writes
 umask 077

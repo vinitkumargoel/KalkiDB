@@ -388,6 +388,89 @@ test("no server", async () => {
   await assert.rejects(MongoClient.connect(`${alone.url}/?replicaSet=rs`, { serverSelectionTimeoutMS: 200 }), /not in a replica set/);
 });
 
+test("addresses that can't be read are told of without the password", () => {
+  for (const url of ["mongodb://ada:S3cr3t/pw@db1:27017/", "mongodb://ada:S3cr3t?pw@db1:27017/", "mongodb://ada:1234/S3cr3t@db1:27017/"]) {
+    assert.throws(() => new MongoClient(url), (e) => e instanceof MongoAPIError && !/S3cr3t|1234|pw/.test(e.message), url);
+  }
+});
+
+/** Somebody who says what `says` gives for each command. */
+const fake = async (t, says, port = 0) => {
+  const seen = [], sockets = new Set();
+  const server = net.createServer((c) => {
+    let had = Buffer.alloc(0);
+    sockets.add(c);
+    c.on("error", () => {}).on("close", () => sockets.delete(c));
+    c.on("data", (d) => {
+      had = Buffer.concat([had, d]);
+      while (had.length >= 4 && had.length >= had.readInt32LE(0)) {
+        const m = had.subarray(0, had.readInt32LE(0));
+        had = had.subarray(m.length);
+        const command = BSON.deserialize(m.subarray(21, 21 + m.readInt32LE(21)));
+        seen.push(Object.keys(command)[0]);
+        const body = Buffer.from(BSON.serialize({ ok: 1, ...says(command) })), head = Buffer.alloc(21);
+        [head.length + body.length, 0, m.readInt32LE(4), 2013].forEach((n, i) => head.writeInt32LE(n, 4 * i));
+        c.write(Buffer.concat([head, body]));
+      }
+    });
+  }).listen(port, "127.0.0.1");
+  await new Promise((yes) => server.once("listening", yes));
+  t.after(() => { sockets.forEach((c) => c.destroy()); server.close(); });
+  return { seen, url: `mongodb://127.0.0.1:${server.address().port}` };
+};
+const HELLO = { isWritablePrimary: true, helloOk: true, maxWireVersion: 25, minWireVersion: 0, maxBsonObjectSize: 16e6, maxMessageSizeBytes: 48e6, maxWriteBatchSize: 1e5, logicalSessionTimeoutMinutes: 30 };
+
+test("a server that can't show who it is gets no commands", async (t) => {
+  const s = await fake(t, () => ({ ...HELLO, arbiterOnly: true, n: 1 }));
+  const x = new MongoClient(s.url.replace("//", "//ada:pw@"), { serverSelectionTimeoutMS: 500 });
+  t.after(() => x.close());
+  await assert.rejects(x.db("shop").collection("c").insertOne({ card: 1 }));
+  assert.ok(!s.seen.includes("insert"), s.seen.join());
+});
+
+test("a server that names members which can't be read", { timeout: 10_000 }, async (t) => {
+  const s = await fake(t, () => ({ ...HELLO, setName: "rs", hosts: ["::1:27017"], primary: "::1:27017", n: 1 }));
+  const x = await open(t, s.url, { replicaSet: "rs", serverSelectionTimeoutMS: 1000 });
+  assert.ok((await x.db("shop").collection("c").insertOne({})).acknowledged);
+});
+
+test("what was cancelled while there was no server is not sent later", async (t) => {
+  const port = await freePort();
+  const x = new MongoClient(`mongodb://127.0.0.1:${port}/`, { serverSelectionTimeoutMS: 5000 });
+  t.after(() => x.close());
+  const stop = new AbortController();
+  const waits = assert.rejects(x.db("shop").command({ dropDatabase: 1 }, { signal: stop.signal }), RangeError);
+  await sleep(100);
+  stop.abort(new RangeError("enough"));
+  await waits;
+  const s = await fake(t, () => HELLO, port);
+  await x.db("shop").command({ ping: 1 });
+  assert.ok(!s.seen.includes("dropDatabase"), s.seen.join());
+});
+
+test("a cursor that is given up is closed at the server, too", async () => {
+  const count = async () => Number((await client.db("admin").command({ serverStatus: 1 })).metrics.cursor.open.total);
+  await c.insertMany(Array.from({ length: 400 }, (_, i) => ({ i })));
+  const before = await count();
+  for (let k = 0; k < 10; k++) {
+    const stop = new AbortController();
+    await assert.rejects(async () => { for await (const _ of c.find({}, { batchSize: 5, signal: stop.signal })) stop.abort(new RangeError("enough")); }, RangeError);
+  }
+  await until(async () => (await count()) <= before);
+});
+
+test("a server without room for one more connection goes on with those that are there", async (t) => {
+  const s = await serve("--maxConns", "5");
+  t.after(() => s.end());
+  await s.start();
+  const x = await open(t, s.url, { heartbeatFrequencyMS: 200, serverSelectionTimeoutMS: 3000 });
+  const b = x.db("shore").collection("birds");
+  await b.insertMany(Array.from({ length: 4 }, (_, i) => ({ i })));
+  const all = await Promise.allSettled(Array.from({ length: 10 }, () => b.find({ $where: "sleep(500) || true" }).toArray()));
+  assert.ok(all.filter((r) => r.status === "fulfilled").length >= 1);
+  assert.deepEqual(all.filter((r) => /lost/.test(r.reason?.message)).map((r) => r.reason.message), []);
+});
+
 test("a server that no longer answers is noticed", async (t) => {
   const r = await between(t, alone);
   const x = (await open(t, r.url, { heartbeatFrequencyMS: 200, connectTimeoutMS: 300, serverSelectionTimeoutMS: 500 })).db("shore").collection("birds");

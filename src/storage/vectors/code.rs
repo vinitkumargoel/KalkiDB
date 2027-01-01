@@ -161,9 +161,11 @@ wide! {
         sum(a, b, |a, b| a * b)
     }
 }
+/// What is this much shorter than the numbers that it is the difference of is not known well: 64 times what rounding may change.
+const BLUR: f32 = 64.0 * f32::EPSILON;
 /// Makes the bits of a vector that has been turned, as has the middle. It is changed on the way.
 pub fn encode(v: &mut [f32], middle: &[f32], similarity: Similarity, bits: &mut [u64]) -> Row {
-    let (mut sum, mut square, mut along) = (0.0f32, 0.0f32, 0.0f32);
+    let (mut sum, mut square, mut along, mut far) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for ((v, m), word) in v.as_chunks_mut::<64>().0.iter_mut().zip(middle.as_chunks::<64>().0).zip(bits) {
         *word = 0;
         for i in 0..64 {
@@ -173,8 +175,10 @@ pub fn encode(v: &mut [f32], middle: &[f32], similarity: Similarity, bits: &mut 
         sum += v.iter().map(|x| x.abs()).sum::<f32>();
         square += v.iter().map(|x| x * x).sum::<f32>();
         along += v.iter().zip(m).map(|(x, m)| x * m).sum::<f32>();
+        far += m.iter().map(|m| m * m).sum::<f32>();
     }
-    if !(square + along).is_finite() {
+    // so close to a middle that is far from zero, what is left is mostly what rounding made of it
+    if !(square + along).is_finite() || square < far * BLUR * BLUR {
         return Row::ODD;
     }
     let (base, twice) = match similarity {
@@ -202,6 +206,8 @@ pub struct Probe {
     size: f32,
     /// What all costs have in common.
     common: f32,
+    /// How far rounding may have moved a cost.
+    loose: f32,
 }
 impl Probe {
     /// `v`: turned, as is the middle. None: its numbers are too large.
@@ -210,7 +216,9 @@ impl Probe {
         v.iter_mut().zip(middle).for_each(|(x, m)| *x -= m);
         let square: f32 = v.iter().map(|x| x * x).sum();
         let common = if similarity == Similarity::Dot { -along } else { square };
-        if !(square + common).is_finite() {
+        let far: f32 = middle.iter().map(|m| m * m).sum();
+        let loose = 8.0 * f32::EPSILON * (common.abs() + far);
+        if !(square + loose).is_finite() {
             return None;
         }
         // a bit that is set counts as 1, and one that is not as -1
@@ -228,7 +236,7 @@ impl Probe {
                 })
             })
             .collect();
-        Some(Probe { adds, step, rest: -fours.iter().map(size).sum::<f32>(), size: square.sqrt(), common })
+        Some(Probe { adds, step, rest: -fours.iter().map(size).sum::<f32>(), size: square.sqrt(), common, loose })
     }
 }
 wide! {
@@ -236,7 +244,7 @@ wide! {
     both(q: &Probe, sums: &[u32; SIDE], h: &Heads, least: &mut [f32; SIDE], most: &mut [f32; SIDE]) {
         for i in 0..SIDE {
             let told = q.step * sums[i] as f32 + q.rest;
-            let (cost, off) = (q.common + h.base[i] - h.slope[i] * told, h.doubt[i] * q.size);
+            let (cost, off) = (q.common + h.base[i] - h.slope[i] * told, h.doubt[i] * q.size + q.loose);
             (least[i], most[i]) = (cost - off, cost + off);
         }
     }

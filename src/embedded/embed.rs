@@ -163,7 +163,10 @@ impl Database {
         open.get_or_insert_default().insert(path.clone(), Weak::new());
         drop(open);
         // it must come off the list however this ends, or others would wait for it forever
-        let e = std::panic::catch_unwind(|| Engine::start(path.clone(), options)).unwrap_or_else(|_| Err(io::Error::other("internal error while opening the database"))).map(Arc::new);
+        let e = Stack::new()
+            // (a thread of the application may have very little of its own)
+            .and_then(|mut s| s.run(|| std::panic::catch_unwind(|| Engine::start(path.clone(), options)).unwrap_or_else(|_| Err(io::Error::other("internal error while opening the database")))))
+            .map(Arc::new);
         match &e {
             Ok(e) => _ = all().get_or_insert_default().insert(path, Arc::downgrade(e)),
             Err(_) => _ = all().get_or_insert_default().remove(&path),
