@@ -176,6 +176,13 @@ pub struct State {
     pub used: Instant,
 }
 pub type Shared = Arc<Mutex<State>>;
+impl State {
+    /// A session that has done nothing yet.
+    fn fresh() -> Shared {
+        let about = About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() };
+        Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about, doomed: false, ended: false, used: Instant::now() }))
+    }
+}
 #[derive(Default)]
 pub struct Sessions {
     parts: [Mutex<HashMap<Key, Shared>>; 16],
@@ -206,7 +213,11 @@ impl Sessions {
         !self.part(k).lock().unwrap().contains_key(k) && self.parts.iter().map(|p| p.lock().unwrap().len()).sum::<usize>() >= most()
     }
     pub fn get(&self, k: &Key) -> Shared {
-        self.part(k).lock().unwrap().entry(*k).or_insert_with(|| Arc::new(Mutex::new(State { num: -1, kind: Kind::None, busy: false, began: None, about: About { level: "", at: 0, active: Duration::ZERO, turn: Instant::now() }, doomed: false, ended: false, used: Instant::now() }))).clone()
+        self.part(k).lock().unwrap().entry(*k).or_insert_with(State::fresh).clone()
+    }
+    /// The same, but one that is not there yet stays unknown.
+    pub fn known(&self, k: &Key) -> Shared {
+        self.part(k).lock().unwrap().get(k).cloned().unwrap_or_else(State::fresh)
     }
     /// Takes note of a write that another member made, or that the log holds from earlier.
     pub fn saw(&self, s: &Stamp, extras: &[u8]) {

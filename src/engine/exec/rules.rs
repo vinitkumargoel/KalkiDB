@@ -36,8 +36,11 @@ impl Apart {
         let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'));
         // (the key of one for texts or for all fields does not name them)
         let plain = |k: &str| !k.starts_with("_fts") && !k.contains('$');
-        let names = || iter(&i.def.key_doc).map(|e| String::from_utf8_lossy(e.key).into_owned());
-        i.def.name == "_id_" || !self.renamed && names().all(|k| plain(&k) && !self.fields.iter().any(|f| within(f, &k) || within(&k, f)))
+        // (a number behind a dot may be a position in an array, and the field is hidden in all items)
+        let bare = |k: &str| k.split('.').enumerate().filter(|(n, p)| *n == 0 || !p.bytes().all(|c| c.is_ascii_digit())).map(|p| p.1).collect::<Vec<_>>().join(".");
+        let hidden: Vec<String> = self.fields.iter().map(|f| bare(f)).collect();
+        let names = || iter(&i.def.key_doc).map(|e| bare(&String::from_utf8_lossy(e.key)));
+        i.def.name == "_id_" || !self.renamed && names().all(|k| plain(&k) && !hidden.iter().any(|f| within(f, &k) || within(&k, f)))
     }
 }
 /// Set once, when the first server is made. It is one for all databases of a process, because it holds nothing: each answer is about the

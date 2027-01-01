@@ -82,7 +82,7 @@ You sign in as a user of the database, and may do there what that user may do an
   `KALKIDB_ROOT_PASSWORD` takes the password itself. Once there are users, these change nothing.
 
 A sign-in lasts 12 hours, and ends when the password changes, the user is dropped or the server restarts. After five wrong passwords for
-one user, that address waits a minute before it can try this user again, and after thirty for any users, before it can try at all. A user who was made in another database than `admin` gives its name under "Another authentication database".
+one user, that address waits a minute before it can try this user again, and after thirty for any users, three are enough. After a hundred, all users who have not signed in there within a day share ten tries a second. A user who was made in another database than `admin` gives its name under "Another authentication database".
 
 **Behind a web server or a tunnel,** all browsers seem to have its address. Name it with `--dashboardProxy 127.0.0.1`: then the server believes its headers
 `X-Forwarded-For` and `X-Forwarded-Proto`, and nobody else's. Wrong passwords are then counted for the right address, and behind `https` the cookie is marked for it.

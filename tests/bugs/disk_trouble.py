@@ -24,7 +24,7 @@ def cut(s):
         f.write(b"\0" * (len(b) - n // 2))
 def starts(s, **more):
     p = subprocess.Popen([PROGRAM, "--dbpath", s.dir, "--port", str(s.port)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **more) if not more else subprocess.Popen([PROGRAM, "--dbpath", s.dir, "--port", str(s.port)], **more)
-    up = until(lambda: p.poll() is not None or attempt(lambda: pymongo.MongoClient("127.0.0.1", s.port, serverSelectionTimeoutMS=300).admin.command("ping"))[0], 20) and p.poll() is None
+    up = until(lambda: p.poll() is not None or attempt(lambda: pymongo.MongoClient("127.0.0.1", s.port, serverSelectionTimeoutMS=300).admin.command("ping")["ok"]) == 1, 20) and p.poll() is None
     p.kill()
     return up, (p.communicate()[0] or "")
 

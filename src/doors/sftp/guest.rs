@@ -35,7 +35,7 @@ impl Guest {
             let found = Person::sign_in(srv, NAME, peer, name, pw);
             return found.map(|p| guest(Who::User(p))).map_err(|no| if let passwords::No::Wait(d) = no { d } else { Duration::ZERO });
         };
-        guesses::arrives(peer.client, name)?;
+        guesses::here(peer.client, name, true)?;
         let right = verify_slices_are_equal(key.secret.as_bytes(), pw.as_bytes()).is_ok();
         guesses::judged(peer.client, name, right);
         if !right {

@@ -62,10 +62,12 @@ pub fn enter(cx: &mut Cx) -> Res<Option<Held>> {
     if cx.srv.db.log.replicated() && !cx.srv.db.log.can_write() {
         return err(NOT_PRIMARY, "not primary");
     }
-    if cx.srv.db.sessions.full(&key, most_sessions) {
+    // (what goes on with a transaction that nobody has begun finds none, and leaves nothing behind)
+    let begins = start || !txn;
+    if begins && cx.srv.db.sessions.full(&key, most_sessions) {
         return err(TOO_MANY_LOGICAL_SESSIONS, format!("Unable to add session into the cache because the number of active sessions is too high: there are {} (maxSessions)", most_sessions()));
     }
-    let state = cx.srv.db.sessions.get(&key);
+    let state = if begins { cx.srv.db.sessions.get(&key) } else { cx.srv.db.sessions.known(&key) };
     if start && work::brief() {
         return err(OFFLOAD, ""); // it waits for other commands to end
     }

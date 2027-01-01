@@ -12,6 +12,15 @@ check([d["_id"] for d in a.data("find", filter={"team": "x"}, **at)] != sorted(r
 said = a.call("explain", filter={"team": "x"}, **at)[0]
 check("pay" not in said, "a plan names no hidden field")
 
+# an index may name a position in an array, and the field is hidden in all of them
+for name, key in (("numbered", "a.0.b"), ("item", "a.0"), ("deep", "a.0.0.b")):
+    db[name].insert_many([{"_id": i, "team": "x", "a": [[{"b": p}] if name == "deep" else {"b": p}]} for i, p in enumerate(pay)])
+    db[name].create_index([("team", 1), (key, -1)])
+    a = L.agent({"db": "shop", "coll": name, "hide": ["a.b"]})
+    got = [d["_id"] for d in a.data("find", database="shop", collection=name, filter={"team": "x"})]
+    check(len(got) == 12 and got != sorted(range(12), key=lambda i: -pay[i]), f"nor through an index on {key}")
+    check(key not in a.call("explain", database="shop", collection=name, filter={"team": "x"})[0], f"a plan does not name {key}")
+
 db["shop.sec"].insert_one({"_id": 1, "mail": "HUSH"})
 db.create_collection("vv", viewOn="shop.sec", pipeline=[])
 a = L.agent({"db": "shop"}, {"db": "shop", "coll": "shop.sec", "hide": ["mail"]})

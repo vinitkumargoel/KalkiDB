@@ -11,6 +11,7 @@ use crate::backups::vault::s3::{Host, ask};
 use crate::base::base64::{base64, put_base64, read_base64};
 use crate::base::clock::now_ms;
 use crate::base::hash::{hex, sha256};
+use crate::commands::admin::guesses::household;
 use crate::doors::web_server::{Answer, Request, lock, refuse};
 use crate::storage::people::User;
 use crate::storage::store::Catalog;
@@ -35,8 +36,11 @@ const TIME: Duration = Duration::from_secs(10);
 /// A provider may take so long for an answer in all. After a failure it is left alone for a while.
 const WHOLE: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_secs(10);
-/// So many threads of the door may wait for the provider. The others are for whoever has a password.
+/// So many threads of the door may wait for the provider, and so many of them for one address. The others are for whoever has a password.
+/// As many again can wait for such a place, and so long.
 const MOST_ASK: usize = 8;
+const MOST_ASK_EACH: usize = 3;
+const FOR_A_PLACE: Duration = Duration::from_secs(5);
 /// So many wait for what another one asks the provider, and so long.
 const MOST_BESIDE: usize = 4;
 const BESIDE: Duration = Duration::from_secs(2);
@@ -79,6 +83,46 @@ impl Asks {
         few && !self.busy.load(Acquire)
     }
 }
+/// Who asks the provider for the name of somebody, and who waits to do that.
+#[derive(Default)]
+struct Asking {
+    now: Vec<IpAddr>,
+    wait: Vec<IpAddr>,
+}
+struct Seat<'a>(&'a Mutex<Asking>, IpAddr);
+impl Seat<'_> {
+    /// None: others have all places, and keep them.
+    fn take(all: &Mutex<Asking>, from: IpAddr) -> Option<Seat<'_>> {
+        let (from, until) = (household(from), Instant::now() + FOR_A_PLACE);
+        let of = |l: &[IpAddr]| l.iter().filter(|a| **a == from).count();
+        let fits = |l: &[IpAddr]| l.len() < MOST_ASK && of(l) < MOST_ASK_EACH;
+        let mut a = lock(all);
+        if !fits(&a.wait) {
+            return None;
+        }
+        a.wait.push(from);
+        while !fits(&a.now) && Instant::now() < until {
+            drop(a);
+            std::thread::sleep(Duration::from_millis(20));
+            a = lock(all);
+        }
+        drop_one(&mut a.wait, from);
+        fits(&a.now).then(|| {
+            a.now.push(from);
+            Seat(all, from)
+        })
+    }
+}
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        drop_one(&mut lock(self.0).now, self.1);
+    }
+}
+fn drop_one(l: &mut Vec<IpAddr>, a: IpAddr) {
+    if let Some(i) = l.iter().position(|x| *x == a) {
+        l.swap_remove(i);
+    }
+}
 /// What is known of the provider's addresses, and when they were asked for in vain.
 #[derive(Default)]
 struct Found {
@@ -106,8 +150,7 @@ pub struct Sso {
     places: Mutex<Found>,
     asks_places: Asks,
     asks_keys: Asks,
-    /// How many threads ask for the name of somebody now.
-    asking: AtomicUsize,
+    asking: Mutex<Asking>,
     /// From this follow the secrets of each sign-in. None outlives the server.
     secret_here: [u8; 32],
     ended: Mutex<VecDeque<String>>,
@@ -250,7 +293,7 @@ impl Sso {
             places: Mutex::default(),
             asks_places: Asks::default(),
             asks_keys: Asks::default(),
-            asking: AtomicUsize::new(0),
+            asking: Mutex::default(),
             secret_here: random_bytes(),
             ended: Mutex::default(),
             audience: var("KALKIDB_SSO_AUDIENCE").iter().flat_map(|l| l.split(',')).map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect(),
@@ -343,15 +386,13 @@ impl Sso {
         go(&to, self.cookie(encrypted, &state, WAITS.as_secs()))
     }
     /// The browser is back. The name of the person who signed in, or why they can't come in.
-    pub fn finish(&self, r: &Request, encrypted: bool) -> Result<String, Answer> {
+    pub fn finish(&self, r: &Request, from: IpAddr, encrypted: bool) -> Result<String, Answer> {
         let state = part(&r.query, "state").unwrap_or_default();
         let w = Some(&state).filter(|s| self.has_cookie(&r.cookie, encrypted, s)).and_then(|s| self.under_way(s));
         let Some(w) = w else { return Err(no("This sign-in has ended, or was begun in another browser. Start again.")) };
         let Some(code) = part(&r.query, "code") else { return Err(no("The provider didn't let you in.")) };
-        let few = self.asking.fetch_add(1, AcqRel) < MOST_ASK;
-        let name = if few { self.name_of(&code, &w, &self.back(r, encrypted)) } else { Err("too many sign-ins wait for the provider".into()) };
-        self.asking.fetch_sub(1, AcqRel);
-        name.map_err(|e| failed(&e))
+        let Some(_seat) = Seat::take(&self.asking, from) else { return Err(failed("too many sign-ins wait for the provider")) };
+        self.name_of(&code, &w, &self.back(r, encrypted)).map_err(|e| failed(&e))
     }
     fn name_of(&self, code: &str, w: &Waiting, back: &str) -> Result<String, String> {
         let places = self.places()?;
