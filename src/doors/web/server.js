@@ -16,11 +16,10 @@ const asTime = (v, unit) => !unit ? num(v) : unit !== "seconds" || v < 60 || v %
 
 async function loadServer() {
   S.servertab = rest()[0];
-  // dbStats tells of the disk, and needs the name of a database that this user may read
-  const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
-  const [all, host, opts, disk, tls, saved, now, params, users, , , hello] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, ME.set ? null : may(look("admin", { hello: 1 }))]);
+  const past = S.range === "live" ? may(pollPast()) : null;
+  const [host, opts, tls, saved, now, params, users, , , hello] = await Promise.all([may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, ME.set ? null : may(look("admin", { hello: 1 })), loadSizes()]);
   D.kept = await may(own("settings"));
-  Object.assign(D, { router: hello?.msg === "isdbgrid", host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
+  Object.assign(D, { router: hello?.msg === "isdbgrid", host, opts, tls: tls?.security, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
 }
 const tab = () => SERVER_TABS[S.servertab] ? S.servertab : "general";
 
@@ -30,8 +29,7 @@ function resources() {
   const o = [], v = D.live.at(-1)?.v, d = D.disk;
   if (D.mayNow && v) o.push(resource("cpu", "Processor", percent(processor(v)), `of ${many(D.now.cores, "core")}`, null, "Of this database, in the last seconds", spark(processor)));
   if (D.mayNow && D.host) { const all = Number(D.host.system.memLimitMB) * 1048576, mine = Number(D.now.all[MEMORY]) * 1024; o.push(resource("memory", "Memory", size(mine), `of ${size(all)}`, null, "Of this database, without the file cache", spark(v => v[MEMORY]))) }
-  // some systems do not tell the size of the disk: then it is 0
-  if (Number(d?.fsTotalSize)) { const total = Number(d.fsTotalSize), used = Number(d.fsUsedSize); o.push(resource("disk", "Disk", size(total - used), `free of ${size(total)}`, 100 * used / total, D.used == null ? "In use on the disk of the data folder" : `${size(D.used)} of it used by the database`)) }
+  if (d) { const total = Number(d.fsTotalSize), used = Number(d.fsUsedSize); o.push(resource("disk", "Disk", size(total - used), `free of ${size(total)}`, 100 * used / total, D.used == null ? "In use on the disk of the data folder" : `${size(D.used)} of it used by the database`)) }
   return o.length ? `<div class="y-three">${o.join("")}</div>` : "";
 }
 function generalTab() {
