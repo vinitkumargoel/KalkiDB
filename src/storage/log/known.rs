@@ -98,6 +98,7 @@ impl Log {
             i.chain.store(s.chain, Relaxed);
             i.checked.store(s.checked, Relaxed);
             i.seq.store(s.seq, Relaxed);
+            i.unsure.store(true, Relaxed);
             taken[s.slot] = true;
             if s.seq == k.seq {
                 last = Some((s.slot, s.seq, k.pos, f));
@@ -128,9 +129,10 @@ impl Log {
         let _still = self.reading.read().unwrap();
         let there = |x: &(usize, u64, u64)| self.segs[x.0].seq.load(Acquire) == x.1;
         let (slot, seq, mut pos) = at.take().filter(there).or_else(|| {
-            let (now, newest) = (now(), self.newest_seq());
-            let old = |s: &SegInfo| s.seq.load(Acquire) != 0 && s.seq.load(Acquire) != newest && s.checked.load(Relaxed) + WEEK < now;
-            let (i, s) = self.segs.iter().enumerate().filter(|(_, s)| old(s)).min_by_key(|(_, s)| s.checked.load(Relaxed))?;
+            let now = now();
+            let asked = |s: &SegInfo| s.unsure.load(Relaxed) && s.asked.load(Relaxed);
+            let old = |s: &SegInfo| s.seq.load(Acquire) != 0 && (asked(s) || s.checked.load(Relaxed) + WEEK < now);
+            let (i, s) = self.segs.iter().enumerate().filter(|(_, s)| old(s)).min_by_key(|(_, s)| (!asked(s), s.checked.load(Relaxed)))?;
             Some((i, s.seq.load(Acquire), SHDR))
         })?;
         let end = self.segs[slot].used.load(Acquire) as u64;
@@ -147,15 +149,16 @@ impl Log {
         while pos < end && pos - from < STEP {
             if !self.intact(first + pos) {
                 self.segs[slot].checked.store(now(), Relaxed); // once is enough to say
+                self.segs[slot].asked.store(false, Relaxed); // (its documents are still checked one by one)
                 return Some(first + pos);
             }
             pos += self.rec(first + pos).size;
         }
-        if away && let Ok(f) = File::open(self.path(slot)) {
+        if away && seq != self.newest_seq() && let Ok(f) = File::open(self.path(slot)) {
             let from = from.next_multiple_of(4096);
             self.forget(slot, &f, from, (pos & !4095).saturating_sub(from));
         }
-        if pos < end { *at = Some((slot, seq, pos)) } else { self.segs[slot].checked.store(now(), Relaxed) }
+        if pos < end { *at = Some((slot, seq, pos)) } else { self.checked(slot) }
         None
     }
     /// Checks the records of a segment's file from `pos` on that begin before `upto`. Err: where it is damaged.
@@ -199,6 +202,7 @@ impl Log {
     /// All of a segment has just been checked, or written.
     pub(super) fn checked(&self, slot: usize) {
         self.segs[slot].checked.store(now(), Relaxed);
+        self.segs[slot].unsure.store(false, Relaxed);
     }
 }
 struct Seg {

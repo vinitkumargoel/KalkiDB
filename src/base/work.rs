@@ -190,6 +190,20 @@ pub fn vary() {
     now(|c| c.varies.set(true));
     chance();
 }
+thread_local! {
+    /// Where the running command has met a damaged record, plus one. For each thread, because a command runs on one and takes over what its helpers
+    /// have found (crew.rs). hurt() clears it.
+    static HURT: Cell<u64> = const { Cell::new(0) };
+}
+/// The running command has read a damaged record at this offset of the log, so that nobody may see what comes of it.
+#[cold]
+pub fn met_hurt(off: u64) {
+    HURT.set(off + 1);
+}
+/// Has this thread met a damaged record since it was last asked? And where?
+pub fn hurt() -> Option<u64> {
+    HURT.take().checked_sub(1)
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.

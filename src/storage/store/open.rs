@@ -445,6 +445,10 @@ fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessio
     if repl {
         log.replicate();
     }
+    // the catalog gives each collection a number that was never used: with one that comes later still, it is older than the data
+    if stored.counts && replay.colls.keys().any(|id| *id >= if id & LOCAL == 0 { stored.next } else { stored.next_local }) {
+        return Err(odd(&format!("the catalog file is older than the data files, which have documents of collections that it does not know. {RESTORE}")));
+    }
     let (cat, defs) = replay.fill(stored, repl, &log)?;
     let mut history = replay.finish(&log);
     // Snapshots from before collections were dropped or renamed would need those. From before a cut they are gone with it.

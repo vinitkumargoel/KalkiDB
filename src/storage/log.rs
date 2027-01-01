@@ -22,6 +22,10 @@
 //! is completed or deleted and when the server stops. The segments left over can't tell by themselves that one is lost. It is there
 //! before the first segment is, whose header says so: when it is missing later, others may be too.
 //!
+//! The file "reached" says the same after each flush, so that a start after a crash can tell a write that was cut short, which nobody
+//! was told of, from damage in what had been on disk. It is written in place and never flushed itself: an older one only knows less.
+//! It goes when the server stops in good order.
+//!
 //! A backup shares the files of full segments through hard links. So a file may be written to only while it has a single name:
 //! while it is being filled. What has to change an older one, such as a rollback, puts a new file in its place.
 //!
@@ -164,6 +168,10 @@ pub struct SegInfo {
     chain: AtomicU64,
     /// When all of it was last checked, in seconds.
     checked: AtomicU64,
+    /// This start has taken its file for what it was, and nobody has looked through it since. Whoever shows documents of it checks each.
+    unsure: AtomicBool,
+    /// Someone has read such documents, so that it is worth checking all of it soon.
+    asked: AtomicBool,
 }
 /// Parts of the map that are to be read from the disk: addresses and lengths.
 pub type Want = Vec<(usize, usize)>;
@@ -236,6 +244,8 @@ pub struct Log {
     owed: Mutex<Option<(u64, u64)>>,
     /// There is such a file.
     has_list: AtomicBool,
+    /// The file "reached", once something has been flushed.
+    reached: Mutex<Option<File>>,
     /// Someone has deleted the files under the running server. What is in them can still be read, but nothing new would last.
     gone: AtomicBool,
     /// No other member of a replica set has the data.
@@ -346,6 +356,7 @@ impl Log {
             listed: Mutex::new((0, 0)),
             owed: Mutex::new(None),
             has_list: AtomicBool::new(false),
+            reached: Mutex::new(None),
             gone: AtomicBool::new(false),
             alone: AtomicBool::new(true),
             spare: Mutex::new(sys::no_file().ok()),

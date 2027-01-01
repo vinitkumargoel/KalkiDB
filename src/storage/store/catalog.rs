@@ -22,6 +22,8 @@ use std::sync::atomic::Ordering::*;
 pub(super) struct Stored {
     pub(super) next: u32,
     pub(super) next_local: u32,
+    /// The file says both of these.
+    pub(super) counts: bool,
     /// Everything up to this optime is in here.
     pub(super) ts: u64,
     /// The file does not say so. Servers before 0.1.71 left it out when they ran without --replSet, and what they changed then is in
@@ -38,6 +40,7 @@ impl Stored {
         let mut s = Stored { next: 1, next_local: LOCAL | 1, ..Default::default() };
         s.ts = opt_int(d, "ts", 0) as u64;
         s.undated = get(d, b"ts").is_none();
+        s.counts = get(d, b"next").is_some() && get(d, b"nextLocal").is_some();
         s.apply(d);
         Ok(s)
     }

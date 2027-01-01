@@ -7,7 +7,7 @@ use crate::commands::cmd::dispatch::{self, Outcome, Ran, Sent};
 use crate::commands::cmd::instance::Server;
 use crate::commands::cmd::reply::write_error;
 use crate::commands::status::{self, Stats};
-use crate::commands::table::{self, NO_DISK};
+use crate::commands::table::{self, NO_DISK, READS, RETRYABLE};
 use crate::types::show;
 use crate::types::bson::*;
 use std::time::Instant;
@@ -112,7 +112,8 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
         crate::commands::diary::before(body);
     }
     let bug = |sess: &Session| crate::commands::diary::broke(sess, parsed.as_ref().ok().map(|p| &p.0[..]));
-    let r = guarded(srv, sess, &bug, o, |sess, o| match &parsed {
+    let name = parsed.as_ref().ok().map(|p| first_name(p.0));
+    let r = guarded(srv, sess, name, &bug, o, |sess, o| match &parsed {
         Ok((body, seqs)) => {
             #[cfg(debug_assertions)]
             crate::commands::diary::crash::on_purpose(body);
@@ -177,9 +178,10 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 }
 /// A bug in one command must not take the others down: it fails alone, unless it was changing data, when the collection's
 /// lock refuses to go on (see Coll::write).
-fn guarded(srv: &Server, sess: &mut Session, bug: &dyn Fn(&Session), o: &mut Vec<u8>, f: impl FnOnce(&mut Session, &mut Vec<u8>) -> Ran) -> Ran {
+fn guarded(srv: &Server, sess: &mut Session, name: Option<&str>, bug: &dyn Fn(&Session), o: &mut Vec<u8>, f: impl FnOnce(&mut Session, &mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sess, o))).unwrap_or_else(|_| {
+    work::hurt(); // (what background work on this thread has met)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sess, o))).unwrap_or_else(|_| {
         bug(sess);
         if !fail::failed() && !srv.db.log.sound() {
             fail::mark(format_args!("a command failed while it changed shared data; stopping, a restart recovers"));
@@ -192,7 +194,20 @@ fn guarded(srv: &Server, sess: &mut Session, bug: &dyn Fn(&Session), o: &mut Vec
         }
         write_error(&Err { code: INTERNAL_ERROR, msg: "internal error; the server's log says more".into(), extra: vec![] }, o);
         Ran::Done(0)
-    })
+    });
+    let Some(off) = work::hurt() else { return r };
+    srv.db.found_hurt(off);
+    let reads = name.and_then(table::named).is_some_and(|c| c.name == "getMore" || c.has(READS) && !c.has(RETRYABLE));
+    if !reads || matches!(r, Ran::Moves | Ran::Waits(..) | Ran::Closes) {
+        return r; // (a change has been made, or the command runs once more)
+    }
+    o.truncate(mark);
+    write_error(&Err { code: DAMAGED, msg: srv.db.told(off), extra: vec![] }, o);
+    Ran::Done(0)
+}
+/// The name of the command in a message that parse_message() has taken.
+fn first_name(body: &[u8]) -> &str {
+    iter(body).next().and_then(|e| std::str::from_utf8(e.key).ok()).unwrap_or("")
 }
 /// The name of a command that comes from the application itself, and a list that belongs into it, once both are checked.
 #[cfg(feature = "embed")]
@@ -216,7 +231,7 @@ pub fn sent<'a>(body: &'a [u8], list: Option<(&str, &[u8])>) -> Res<&'a str> {
 #[allow(clippy::too_many_arguments)]
 pub fn direct(srv: &Server, sess: &mut Session, stats: &Stats, body: &[u8], list: Option<(&str, &[u8])>, pooled: bool, until: Option<Instant>, o: &mut Vec<u8>) -> Outcome {
     let at = o.begin();
-    let r = guarded(srv, sess, &|_| {}, o, |sess, o| dispatch::run(srv, sess, stats, &Sent { body, seqs: list.as_slice(), pooled, strict: true, until }, o));
+    let r = guarded(srv, sess, Some(first_name(body)), &|_| {}, o, |sess, o| dispatch::run(srv, sess, stats, &Sent { body, seqs: list.as_slice(), pooled, strict: true, until }, o));
     let r = match r {
         Ran::Done(lsn) => Outcome::Done(lsn),
         Ran::Owes(lsn, w) => Outcome::Owes(lsn, w),
