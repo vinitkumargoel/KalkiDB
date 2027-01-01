@@ -3,12 +3,12 @@
 //! a cloud runs on, which hand out its keys, never are.
 use super::settings::Channel;
 use super::smtp;
-use crate::backups::vault::s3::{Host, ask};
+use crate::backups::vault::s3::{Host, Wire, ask};
 use crate::base::clock::iso;
 use crate::base::hash::hex;
 use aws_lc_rs::hmac;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 /// So long a delivery may take, all in all.
@@ -75,10 +75,22 @@ fn signature(secret: &str, seconds: i64, body: &[u8]) -> String {
 }
 
 fn may(ip: IpAddr) -> bool {
+    // (what clouds have beside their machines: Azure, Alibaba and Oracle)
+    const BESIDE: [[u8; 4]; 3] = [[168, 63, 129, 16], [100, 100, 100, 200], [192, 0, 0, 192]];
+    let four = |a: Ipv4Addr| !(a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast() || BESIDE.contains(&a.octets()));
     match ip.to_canonical() {
-        // (168.63.129.16 is a service that machines at Azure have beside them)
-        IpAddr::V4(a) => !(a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast() || a.octets() == [168, 63, 129, 16]),
-        IpAddr::V6(a) => !(a.is_unspecified() || a.is_multicast() || a.segments()[0] & 0xffc0 == 0xfe80 || a.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254]),
+        IpAddr::V4(a) => four(a),
+        IpAddr::V6(a) => {
+            let (s, o) = (a.segments(), a.octets());
+            // other ways to write an address of IPv4: as networks translate it, which have only IPv6, and two older ones
+            let inner = match s {
+                [0x64, 0xff9b, 0 | 1, ..] | [0, 0, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0xffff, 0, ..] => Some([o[12], o[13], o[14], o[15]]),
+                [0x2002, ..] => Some([o[2], o[3], o[4], o[5]]),
+                _ => None,
+            };
+            // (fd00:ec2:: is where Amazon has the same)
+            !(a.is_unspecified() || a.is_multicast() || s[0] & 0xffc0 == 0xfe80 || s[..2] == [0xfd00, 0xec2]) && inner.is_none_or(|i| four(i.into()))
+        }
     }
 }
 pub(super) fn check_host(name: &str) -> Result<(), String> {
@@ -128,6 +140,7 @@ impl Read for Timed {
         self.s.read(b)
     }
 }
+impl Wire for Timed {}
 impl Write for Timed {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.s.set_write_timeout(self.left()?)?;

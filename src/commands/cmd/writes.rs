@@ -181,10 +181,10 @@ pub(super) fn has(filter: Option<El>, op: &[u8]) -> bool {
     filter.is_some_and(|f| f.t == DOC && there(f.v, op))
 }
 /// Inserts what an upsert makes, unless a match has appeared meanwhile (None: search again).
-pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query) -> Res<Option<Vec<u8>>> {
+pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query, given: &[(String, V<'static>)]) -> Res<Option<Vec<u8>>> {
     let db = &cx.srv.db;
     let by = if cx.name.starts_with("find") { "findAndModify" } else { "update" };
-    let mut new = u.upsert(&q.filter).map_err(|e| refused(e, by))?;
+    let mut new = u.upsert(&q.filter, given).map_err(|e| refused(e, by))?;
     let id = get(&new, b"_id").unwrap();
     if id.t == ARRAY && matches!(u, Update::Replace(..)) {
         return err(NOT_SINGLE_VALUE_FIELD, format!("Plan executor error during {by} :: caused by :: After applying the update to the document, the (immutable) field '_id' was found to be an array or array descendant."));
@@ -294,6 +294,8 @@ struct Change {
     supplied: Option<Update>,
     many: bool,
     upsert: bool,
+    /// What an upsert takes from the filter.
+    given: Vec<(String, V<'static>)>,
     /// With `many`: may the update of a single document take long?
     slow: bool,
     unchecked: bool,
@@ -347,11 +349,12 @@ impl Change {
         if up {
             no_expr(get(s, at.q))?;
         }
+        let given = if up { query::given(get(s, at.q))? } else { vec![] };
         let (sort, asks) = meta::knowing(meta::of_filter(&filter), || meta::asking(|| sort(s, "sort")))?;
         natural(&sort, s)?;
         let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
         let slow = many && (kind.0 || long);
-        Ok(Change { q, u, supplied, many, upsert: up, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
+        Ok(Change { q, u, supplied, many, upsert: up, given, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
     }
     fn carry_out(&self, cx: &mut Cx, ns: &str) -> Res<Wrote> {
         let (q, u) = (&self.q, &self.u);
@@ -396,7 +399,10 @@ impl Change {
             if hits > 0 || !self.upsert {
                 return Ok(Wrote { n: hits, modified, made: None });
             }
-            if let Some(new) = upsert(cx, ns, self.supplied.as_ref().unwrap_or(u), q)? {
+            if self.supplied.is_some() {
+                crate::language::update::inferable(&self.given).map_err(|e| refused(e, by.0))?;
+            }
+            if let Some(new) = upsert(cx, ns, self.supplied.as_ref().unwrap_or(u), q, &self.given)? {
                 let id = get(&new, b"_id").unwrap();
                 return Ok(Wrote { n: 1, modified: 0, made: Some(V::new(id.t, id.v)) });
             }

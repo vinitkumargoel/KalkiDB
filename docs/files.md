@@ -443,6 +443,8 @@ db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" }) 
 db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 ```
 
+In `list`, what stands behind a `?` in an address is shown only to those who may set addresses. It is stored in the database `kalkidb_files`, though, where whoever may read that sees it: go by the signature, and keep passwords out of the address.
+
 **To Kafka, Redis, PostgreSQL or RabbitMQ,** or to one web address for many buckets: make an [event target](event-targets.md), and name it in S3's own setting (`put-bucket-notification-configuration`).
 Amazon's queues, topics and functions are refused there, as the server can't reach them.
 

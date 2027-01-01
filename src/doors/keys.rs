@@ -1,7 +1,7 @@
 //! The keys that agents and programs show instead of a password. Whoever has one is a user of the database "$external" with a role of its
 //! own, so that the rights hold for it as for everybody else, and both are copied to other members like those of anyone. What rights can't
 //! say, such as when a key ends, is kept in the user's customData.
-use super::run::ask;
+use super::run::{ask, ask_surely};
 use super::web_server::lock;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
@@ -236,7 +236,7 @@ impl Key {
             o.str("dropRole", &self.name());
             o.str("$db", "admin");
         });
-        ask(srv, sess, &body).map(|_| ())
+        ask_surely(srv, sess, &body).map(|_| ())
     }
     /// Its user and its role go.
     pub fn delete(&self, srv: &Server, sess: &mut Session) -> Res<()> {
@@ -244,14 +244,14 @@ impl Key {
             o.str("dropUser", &self.name());
             o.str("$db", "$external");
         });
-        ask(srv, sess, &body)?;
+        ask_surely(srv, sess, &body)?;
         self.drop_role(srv, sess)
     }
 }
 /// Has the settings of a key written into its user, which no other command may do. It runs with the rights of `sess`.
 pub fn ask_for_key(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
     sess.makes_keys = true;
-    let r = ask(srv, sess, body);
+    let r = ask_surely(srv, sess, body);
     sess.makes_keys = false;
     r
 }

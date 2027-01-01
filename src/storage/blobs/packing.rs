@@ -25,6 +25,11 @@ const SAMPLE: usize = 16 << 10;
 
 /// Contexts that nobody uses just now. Each takes a megabyte or more, and time to make.
 static SPARE: Mutex<(Vec<CCtx<'static>>, Vec<DCtx<'static>>)> = Mutex::new((vec![], vec![]));
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub(super) fn forked() {
+    crate::base::fork::renew(&SPARE, (vec![], vec![]));
+}
 /// So many of each kind are kept.
 const KEPT: usize = 8;
 

@@ -59,6 +59,14 @@ pub fn ask(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
         None => bad("The server can't read this command"),
     }
 }
+/// The same for a change that must not be lost again: what too few members have confirmed has not gone well.
+pub fn ask_surely(srv: &Server, sess: &mut Session, body: &[u8]) -> Res<Vec<u8>> {
+    let r = ask(srv, sess, body)?;
+    match get(&r, b"writeConcernError") {
+        Some(e) => err(opt_int(e.v, "code", 1) as i32, format!("This is done here, but not confirmed by enough members of the set, so it may be undone. Try again. ({})", opt_str(e.v, "errmsg").unwrap_or(""))),
+        None => Ok(r),
+    }
+}
 /// Does something with the rights that this session's user has now.
 pub fn with_rights<T>(srv: &Server, sess: &mut Session, body: &[u8], db: &str, f: impl FnOnce(&mut Cx) -> Res<T>) -> Res<T> {
     counted(srv, |stats| {

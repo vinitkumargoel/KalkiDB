@@ -36,6 +36,11 @@ struct Kept {
     fixed: BTreeSet<&'static str>,
 }
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&KEPT, None);
+}
 
 fn known(name: &str) -> Option<&'static str> {
     PARAMETERS.into_iter().chain([SLOW]).find(|p| *p == name)

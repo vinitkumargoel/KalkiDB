@@ -46,6 +46,10 @@ struct Disk {
     bad: bool,
     full: bool,
     slow: bool,
+    /// No part on it can be opened, while all else works.
+    faint: bool,
+    /// No flush of a file on it returns.
+    stuck: bool,
     /// Counts on with each loss of power: whoever had it open before has nothing any more.
     age: u64,
     /// The same for another disk that is put in its place.
@@ -79,6 +83,12 @@ impl Sim {
     }
     pub fn slow(&self, name: &str, yes: bool) {
         lock(&self.disk(name)).slow = yes;
+    }
+    pub fn faint(&self, name: &str, yes: bool) {
+        lock(&self.disk(name)).faint = yes;
+    }
+    pub fn stuck(&self, name: &str, yes: bool) {
+        lock(&self.disk(name)).stuck = yes;
     }
     /// All that was on it is gone.
     pub fn wipe(&self, name: &str) {
@@ -243,6 +253,9 @@ impl Place for At {
     }
     fn open(&self, name: &str) -> io::Result<Option<Arc<dyn Shard>>> {
         let d = At::read(self)?;
+        if d.faint {
+            return Err(io::Error::other("a bad place"));
+        }
         Ok(d.now.get(name).cloned().map(|f| Arc::new(Opened { at: self.same(&d), f }) as Arc<dyn Shard>))
     }
     fn create(&self, name: &str) -> io::Result<Arc<dyn Shard>> {
@@ -315,6 +328,9 @@ impl Shard for Opened {
         Ok(())
     }
     fn sync(&self) -> io::Result<()> {
+        while lock(&self.at.disk).stuck {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         let _d = self.at.writes()?;
         let mut f = lock(&self.f);
         (f.safe, f.since) = (f.now.clone(), vec![]);

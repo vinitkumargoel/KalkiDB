@@ -448,8 +448,11 @@ impl Changes {
     pub fn over(&self, coll: u32) -> Option<Arc<Overlay>> {
         self.over.lock().unwrap().get(&coll).cloned()
     }
-    fn hold(&self, more: usize) -> Res<()> {
-        self.held.lock().unwrap().add(more + 200)
+    /// Counts a change: what it keeps of documents, and its unique keys.
+    fn hold(&self, more: usize, keys: &[&[Vec<u8>]]) -> Res<()> {
+        // a key is in the overlay and in the claims, and each change has a place in three tables, the list of all, and some small pieces of memory
+        let keys: usize = keys.iter().flat_map(|k| k.iter()).map(|k| 2 * k.len() + 200).sum();
+        self.held.lock().unwrap().add(more + keys + 400)
     }
     /// Checks a document's keys against everyone else's, and returns those of unique indexes. `old` is the version it replaces.
     fn check(&self, d: &Data, log: &Log, c: &Coll, ts: u64, rid: u32, old: Option<&[u8]>, doc: &[u8]) -> Res<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
@@ -560,7 +563,7 @@ impl Changes {
         let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
         Data::storable(doc)?;
         crate::base::work::pin();
-        self.hold(doc.len() * 2)?;
+        self.hold(doc.len() * 2, &[&add])?;
         crate::storage::oplog::describe(c, None, Some(doc), false, &[]);
         let new: Arc<[u8]> = doc.into();
         let hash = d.by_rule(|| get(doc, b"_id").unwrap().hash());
@@ -579,7 +582,7 @@ impl Changes {
         let (add, lose) = self.check(d, log, c, ts, rid, Some(old), doc)?;
         Data::storable(doc)?;
         crate::base::work::pin();
-        self.hold(doc.len() * 2)?;
+        self.hold(doc.len() * 2, &[&add, &lose])?;
         let edits = if c.images() && log.undo() { crate::storage::oplog::edits(log, c, old, doc) } else { vec![] };
         crate::storage::oplog::describe(c, Some(old), Some(doc), c.images(), &edits);
         let new: Arc<[u8]> = doc.into();
@@ -596,7 +599,7 @@ impl Changes {
         self.may_claim(d, log, c, ts, rid)?;
         crate::base::work::pin();
         let id = get(old, b"_id").unwrap();
-        self.hold(id.v.len())?;
+        self.hold(id.v.len() * 3 + 250, &[])?;
         let mut lose = vec![d.by_rule(|| id_key_of(&id))];
         for i in d.idx.iter().filter(|i| i.def.refuses_equals()) {
             lose.extend(i.keys(old)?.v.iter().map(|k| unique_key(&i.def.name, k)));

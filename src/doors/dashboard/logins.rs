@@ -24,6 +24,8 @@ const MAX_LOGINS: usize = 1000;
 const EACH: usize = 50;
 /// So many cookies of the same name are looked at.
 const MOST_COOKIES: usize = 8;
+/// Where another server on this machine may have put a cookie of our name, which would then come with ours. Only without TLS, see name().
+const ELSEWHERE: [&str; 5] = ["/api", "/api/", "/file", "/sso", "/sso/"];
 /// So many wrong passwords for one user, and the address has to wait this long before it can try that one again.
 const TRIES: u32 = 5;
 /// The same once it has sent so many for all users together. That alone keeps nobody out: many people can have one address.
@@ -92,7 +94,7 @@ impl Logins {
     pub fn open(&self, u: &User, encrypted: bool) -> String {
         let l = Login { token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), second: second::secret(&u.two_step), since: Instant::now() };
         let secure = if encrypted { "; Secure" } else { "" };
-        let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted), hex(&l.token), STAYS.as_secs());
+        let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted), hex(&l.token), STAYS.as_secs()) + &self.only(encrypted);
         let mut all = lock(&self.all);
         let mut of: HashMap<[u8; 16], usize> = HashMap::new();
         all.iter().for_each(|l| *of.entry(l.user.1).or_default() += 1);
@@ -115,7 +117,14 @@ impl Logins {
         lock(&self.all).retain(|l| !gone.contains(&&hex(&l.token)[..]));
         // (a browser takes no word about a cookie with __Host- that isn't Secure)
         let secure = if encrypted { "; Secure" } else { "" };
-        format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted))
+        format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted)) + &self.only(encrypted)
+    }
+    /// The headers that take away cookies of this name that we have not set.
+    fn only(&self, encrypted: bool) -> String {
+        if encrypted {
+            return String::new();
+        }
+        ELSEWHERE.iter().map(|at| format!("Set-Cookie: {}=; Path={at}; Max-Age=0; HttpOnly; SameSite=Strict\r\n", self.name(false))).collect()
     }
     /// Where the tries of an address are counted: those for one user, and those for all. Many people can have one address, and the mistakes
     /// of one of them don't keep the others out.

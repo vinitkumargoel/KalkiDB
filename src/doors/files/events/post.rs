@@ -1,7 +1,7 @@
 //! Sends one message to one address, as somebody else's choice of where: the server must not become a way into the network that it stands
 //! in. So the name is resolved here, each address that comes out is looked at, and the connection goes to that very address. Nothing leads
 //! further from there, and of the answer nobody learns more than whether it was a yes.
-use crate::backups::vault::s3::{Answer, Conn, Host, ask};
+use crate::backups::vault::s3::{Answer, Conn, Host, Wire, ask};
 use crate::base::hash::hex;
 use crate::doors::proxies::Proxies;
 use aws_lc_rs::hmac;
@@ -159,6 +159,7 @@ impl Read for Timed {
         self.s.read(b)
     }
 }
+impl Wire for Timed {}
 impl Write for Timed {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         self.s.set_write_timeout(self.left()?)?;

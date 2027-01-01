@@ -232,9 +232,14 @@ fn stand_in<'a>(cat: &'a Catalog, db: &str, user: &str) -> Option<&'a User> {
     };
     cat.users.iter().filter(|u| u.db != "$external").max_by_key(place)
 }
-fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech) -> Cred {
+/// The user with this name who has a password, and for one that nobody has who stands in for it. It takes the same time for every name.
+fn look_up<'a>(cat: &'a Catalog, db: &str, user: &str) -> (Option<&'a User>, Option<&'a User>) {
+    let like = stand_in(cat, db, user);
+    (cat.users.iter().filter(|u| u.db == db && u.name == user && db != "$external").last(), like)
+}
+fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech, like: Option<&User>) -> Cred {
     let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());
-    let rounds = stand_in(cat, db, user).and_then(|u| u.cred(mech)).map_or(mech.rounds(), |c| c.rounds);
+    let rounds = like.and_then(|u| u.cred(mech)).map_or(mech.rounds(), |c| c.rounds);
     Cred { rounds, salt: fake[..mech.len() - 4].to_vec(), stored: vec![0; mech.len()], server: vec![0; mech.len()] }
 }
 
@@ -248,10 +253,11 @@ pub struct Check {
 }
 impl Check {
     pub fn of(cat: &Catalog, db: &str, user: &str) -> Check {
-        let found = cat.users.iter().find(|u| u.db == db && u.name == user && db != "$external");
+        let (found, like) = look_up(cat, db, user);
+        let made_up = made_up(cat, db, user, Mech::Sha256, like);
         let known = [Mech::Sha256, Mech::Sha1].into_iter().filter(|m| params::admits(m.name())).find_map(|m| Some((m, found?.cred(m)?.clone())));
         let id = known.as_ref().and(found).map(|u| u.id);
-        let (mech, cred) = known.unwrap_or_else(|| (Mech::Sha256, made_up(cat, db, user, Mech::Sha256)));
+        let (mech, cred) = known.unwrap_or_else(|| (Mech::Sha256, made_up));
         Check { mech, user: user.into(), cred, id }
     }
     pub fn holds(&self, pw: &str) -> bool {
@@ -345,9 +351,11 @@ impl Scram {
         if member && nonce.split_once(BOUND).is_some_and(|(_, l)| line.is_none_or(|own| base64(&own) != l)) {
             return auth_failed(); // it was meant for another connection
         }
-        let found = cat.users.iter().find(|u| u.db == db && u.name == user && !member);
-        let cred = match found.or_else(|| stand_in(cat, db, &user).filter(|_| !member)) {
-            Some(u) if u.db == "$external" => return auth_failed(),
+        // (one who signs in with a certificate or at a provider has no password, which is nobody's business: they look like nobody)
+        let (found, like) = look_up(cat, db, &user);
+        let (found, like) = (found.filter(|_| !member), like.filter(|_| !member));
+        let made_up = made_up(cat, db, &user, mech, like);
+        let cred = match found.or(like) {
             Some(u) if u.cred(mech).is_none() => return err(MECHANISM_UNAVAILABLE, format!("Unable to use {0} based authentication for user without any {0} credentials registered", mech.name())),
             _ => found.and_then(|u| u.cred(mech)).or(own.first().map(|k| &k.cred)).cloned(),
         };
@@ -357,7 +365,7 @@ impl Scram {
             None => Asker::Nobody,
         };
         // An unknown user gets the same answer with a made-up but steady salt, so names cannot be tried out.
-        let cred = cred.unwrap_or_else(|| made_up(cat, db, &user, mech));
+        let cred = cred.unwrap_or(made_up);
         let nonce = format!("{nonce}{}", base64(&random_bytes::<24>()));
         let first = format!("r={nonce},s={},i={}", base64(&cred.salt), cred.rounds);
         let s = Scram { mech, early: false, db: db.into(), nonce, said: format!("{bare},{first}"), cred, more: own.iter().skip(1).map(|k| k.cred.clone()).collect(), who, began: Instant::now(), user, short: opt_bool(opt_doc(body, "options"), "skipEmptyExchange", false), ok: false, patience: None };
@@ -464,7 +472,7 @@ fn fits(list: &[u8], client: IpAddr, server: IpAddr) -> bool {
         })
 }
 /// The same for the roles alone, which a certificate can name too.
-fn roles_admit(cat: &Catalog, roles: &[(String, String)], client: IpAddr, server: IpAddr) -> bool {
+pub fn roles_admit(cat: &Catalog, roles: &[(String, String)], client: IpAddr, server: IpAddr) -> bool {
     rights::closure(cat, roles).iter().all(|r| rights::role(cat, r).is_none_or(|r| fits(&r.limits, client, server)))
 }
 /// Makes a connection one of a member again.
@@ -522,7 +530,8 @@ pub fn mechs(cat: &Catalog, name: &str) -> Res<Vec<&'static str>> {
         return Ok(vec![X509]);
     }
     // no telling that there is no such user
-    Ok(match cat.users.iter().find(|u| u.db == db && u.name == user).or_else(|| stand_in(cat, db, user)) {
+    let (found, like) = look_up(cat, db, user);
+    Ok(match found.or(like) {
         Some(u) => u.mechs().into_iter().filter(|m| params::admits(m)).collect(),
         None => Mech::ALL.map(Mech::name).into_iter().filter(|m| params::admits(m)).collect(),
     })

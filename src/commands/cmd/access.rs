@@ -33,6 +33,8 @@ impl<'a> Cx<'a> {
             if s.ids != [auth::BY_CERT] {
                 s.ids.retain(|id| cat.users.iter().any(|u| u.id == *id && auth::admits(&cat, u, s.client, s.server)));
                 s.users = s.ids.iter().filter_map(|id| cat.users.iter().find(|u| u.id == *id)).map(|u| (u.name.clone(), u.db.clone())).collect();
+            } else if s.cert.as_ref().is_none_or(|c| !auth::roles_admit(&cat, &c.roles, s.client, s.server)) {
+                (s.users, s.ids) = (vec![], vec![]);
             }
             let roles = roles_of(&cat, s);
             s.privs = rights::privileges(&cat, &roles);

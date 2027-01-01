@@ -16,7 +16,7 @@ mod choice;
 mod clock;
 mod common;
 mod set;
-pub use answer::{deposed, good, listing, lost};
+pub use answer::{deposed, good, listing, lost, safe};
 pub use crate::pipeline::elsewhere::{batch, no_write_error, stmt_error};
 pub use choice::{Choice, Want};
 pub use clock::{Clock, listen};

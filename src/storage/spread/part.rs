@@ -253,6 +253,13 @@ impl Spread {
         let n = i.frames.partition_point(|f| f.at as u64 <= off);
         (off < i.len).then(|| i.frames.get(n).map_or(i.len, |f| f.at as u64))
     }
+    /// Is something lost of these bytes?
+    pub(in crate::storage) fn lacks_some(&self, off: u32, n: u32) -> bool {
+        let i = self.see();
+        let first = i.frames.partition_point(|f| f.at <= off).saturating_sub(1);
+        let last = i.frames.partition_point(|f| f.at < off.saturating_add(n)).max(first);
+        (first..last).any(|k| i.frame(k).dead)
+    }
     /// How many drives could fail and these bytes could still be read, less than 0 if they can't be now, and how many at best. All that there is of them is read for
     /// this, as a part may have been made anew when some of the others were wrong already. And what was not whole when this was opened doesn't count: a copy that was
     /// being written when the server stopped may be on fewer drives than what it was made from.
@@ -635,6 +642,11 @@ impl Spread {
         Ok(Some((try_, all)))
     }
 }
+/// Deletes a part for good: one that came back with a power cut would be there on fewer drives than it was, beside what has taken its place.
+pub(super) fn delete(p: &dyn super::Place, name: &str) -> io::Result<()> {
+    p.remove(name)?;
+    p.sync()
+}
 impl Drop for Spread {
     fn drop(&mut self) {
         if !self.doomed.load(Acquire) {
@@ -645,7 +657,7 @@ impl Drop for Spread {
         for (n, h) in i.parts.drain(..).enumerate() {
             if let Some(h) = h {
                 let all = self.all.clone();
-                drop(h.drive.ask_if(h.drive.reads(), move |p| p.remove(&name(id, n)).inspect_err(|_| all.look_again())));
+                drop(h.drive.ask_if(h.drive.reads(), move |p| delete(p, &name(id, n)).inspect_err(|_| all.look_again())));
             }
         }
     }

@@ -71,6 +71,12 @@ fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
     answer(BSON, doc(f))
 }
 
+/// All tabs of a browser share its cookies. A page says for whom it asks, so that one that still shows another user does nothing as this one.
+fn another(r: &Request, user: Option<&Known>) -> Option<Answer> {
+    let (shown, ((name, db), _)) = (sso::part(&r.query, "as")?, user?);
+    (shown != format!("{db}.{name}")).then(|| refuse("409 Conflict", "Someone else has signed in here meanwhile, in another tab. Load this page again."))
+}
+
 impl Service for Dashboard {
     fn rules(&self) -> &'static Rules {
         &RULES
@@ -102,6 +108,9 @@ impl Service for Dashboard {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
         let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
+        if let Some(a) = another(r, user.as_ref()).filter(|_| r.path != "/api/state") {
+            return Ok(a);
+        }
         let most = if srv.auth && user.is_none() { MAX_STRANGER } else { MAX_MSG };
         if r.len > most {
             return Ok(refuse("413 Content Too Large", "This is larger than the server takes."));
@@ -138,6 +147,9 @@ impl Dashboard {
         let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
         if srv.auth && user.is_none() {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
+        }
+        if let Some(a) = another(r, user.as_ref()) {
+            return Ok(a);
         }
         let mut sess = run::session(&srv, NAME, &self.peer(v, r), user.as_ref());
         (sess.person, sess.safe) = (true, self.safe(v, r));
@@ -371,8 +383,14 @@ impl Ask<'_> {
             refused::note(&format!("{}@{}", u.name, u.db), &self.peer.client.to_string(), "dashboard", "the password was right, and the code was not");
             Some(refuse("403 Forbidden", why))
         };
+        let known = ((u.name.clone(), u.db.clone()), u.id);
+        let cross_out = |step| second::cross_out(self.srv, NAME, &self.peer, &known, two, code, step);
         match self.board.second.check(u.id, two, code) {
-            Checked::Right => None,
+            // (a member that can't write has only its own memory to go by)
+            Checked::Right(step) => match cross_out(Some(step)) {
+                Ok(false) => wrong("That code is wrong, or has been used."),
+                _ => None,
+            },
             Checked::Wrong => wrong("That code is wrong, or has been used."),
             Checked::Wait(secs) => {
                 let mut a = refuse("429 Too Many Requests", &format!("Too many wrong codes. Try again in {secs} seconds."));
@@ -380,13 +398,11 @@ impl Ask<'_> {
                 Some(a)
             }
             // a spare code counts once, so it has to be crossed out before it lets anyone in
-            Checked::Spent(left) => {
-                let known = ((u.name.clone(), u.db.clone()), u.id);
-                match second::keep(self.srv, NAME, &self.peer, &known, Some(&left)) {
-                    Ok(()) => None,
-                    Err(_) => wrong("A spare code can't be used on this member of the set. Sign in on the primary, or type a code from your app."),
-                }
-            }
+            Checked::Spare => match cross_out(None) {
+                Ok(true) => None,
+                Ok(false) => wrong("That code is wrong, or has been used."),
+                Err(_) => wrong("A spare code can't be used on this member of the set. Sign in on the primary, or type a code from your app."),
+            },
         }
     }
     /// The second step of who has signed in: turning it on and off, and for those who look after users, who else has it.
@@ -421,7 +437,7 @@ impl Ask<'_> {
                     o.bool("off", true);
                     o.str("$db", text("db"));
                 });
-                let r = run::ask(self.srv, &mut self.session(), &body);
+                let r = run::ask_surely(self.srv, &mut self.session(), &body);
                 return r.map_or_else(|e| refuse("403 Forbidden", &e.msg), |_| reply(|o| o.f64("ok", 1.0)));
             }
             _ => {}
@@ -439,9 +455,15 @@ impl Ask<'_> {
         }
         let keep = |new: Option<&[u8]>| second::keep(self.srv, NAME, peer, user, new).map_err(|e| refuse("400 Bad Request", &e.msg));
         // turning it off, and new spare codes, take a code too
+        let used = || Err(refuse("403 Forbidden", "That code is wrong, or has been used. Wait for the next one."));
         let proven = |two: &TwoStep| match self.board.second.check(*id, two, text("code")) {
-            Checked::Right | Checked::Spent(_) => Ok(()),
-            Checked::Wrong => Err(refuse("403 Forbidden", "That code is wrong, or has been used. Wait for the next one.")),
+            right @ (Checked::Right(_) | Checked::Spare) => {
+                let step = if let Checked::Right(s) = right { Some(s) } else { None };
+                let r = second::cross_out(self.srv, NAME, peer, user, two, text("code"), step);
+                // (what comes next says why, if nothing can be written here)
+                if matches!(r, Ok(false)) { used() } else { Ok(()) }
+            }
+            Checked::Wrong => used(),
             Checked::Wait(secs) => Err(refuse("429 Too Many Requests", &format!("Too many wrong codes. Try again in {secs} seconds."))),
         };
         let done = |spare: &[String]| {

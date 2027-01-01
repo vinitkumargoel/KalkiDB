@@ -65,15 +65,21 @@ pub const COMMANDS: &[Command] = &[
         .options(&["showPrivileges", "showBuiltinRoles", "showAuthenticationRestrictions"])
         .secondary(OnSecondary::IfAsked)
         .router(AtRouter::AsksConfig),
-    change("twoStep", two_step::run, Need::Signed, &["off", "set"]).with(SECRET),
+    change("twoStep", two_step::run, Need::Signed, &["off", "set", "used"]).with(SECRET),
     row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
     row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES).secondary(OnSecondary::Refuses),
 ];
 
+/// Held while users or roles change.
+static TURN: Mutex<()> = Mutex::new(());
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&TURN, ());
+}
 /// Changes users or roles and stores that. All or nothing.
 fn accounts(cx: &Cx, f: impl FnOnce(&mut Catalog) -> Res<()>) -> Res<()> {
     // one after the other, up to the end of what belongs to users that are dropped: nobody gets their name before that
-    static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut cat = cx.srv.db.change_catalog();
     let old = (cat.users.clone(), cat.roles.clone());

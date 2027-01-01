@@ -28,3 +28,10 @@ pub mod store;
 pub mod tight;
 pub mod txn;
 pub mod vectors;
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    blobs::forked();
+    log::forked();
+    squeeze::forked();
+}

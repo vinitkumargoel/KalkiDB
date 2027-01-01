@@ -57,6 +57,8 @@ static SHARERS: AtomicUsize = AtomicUsize::new(0);
 static SHARED: AtomicUsize = AtomicUsize::new(0);
 /// What such a stage may hold however many there are: with less, sorting on disk takes ever more and shorter runs.
 const LEAST: usize = if cfg!(feature = "tiny-segments") { 256 << 10 } else { 4 << 20 };
+/// The same when all of them together have too much.
+const FLOOR: usize = LEAST / 8;
 /// Memory of one stage that is worth handing back to the system.
 const MUCH: usize = 16 << 20;
 static WAS_BIG: AtomicBool = AtomicBool::new(false);
@@ -189,6 +191,8 @@ pub fn trim() {
 #[cfg(feature = "embed")]
 pub(super) fn uncounted() {
     [&HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED, &GROWN, &COLUMNS, &PEAK, &BEFORE].iter().for_each(|n| n.store(0, SeqCst));
+    crate::base::fork::renew(&BULKY.0, 0);
+    *BULKY.0.lock().unwrap() = 0;
     SCARCE.store(false, Relaxed);
     TIGHT.store(u64::MAX, Relaxed);
 }
@@ -257,7 +261,11 @@ fn part_of(most: usize, held: usize, shared: usize, sharers: usize) -> usize {
     let part = free / 4 * 3 / sharers.max(1);
     // others have not given back yet what is no longer theirs
     let part = if held > most { part / 2 } else { part };
-    part.max(LEAST)
+    part.max((most / sharers.max(1)).clamp(FLOOR, LEAST))
+}
+/// Do the stages together hold so much that each has to do with less than LEAST?
+fn tight() -> bool {
+    scarce() || HELD.load(Relaxed) > most()
 }
 /// Whether a stage can go to disk.
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -463,7 +471,7 @@ impl Mem {
     /// Is it time to go to disk? That is so at `most` bytes, and earlier while other large commands need memory too.
     #[inline]
     pub fn full(&mut self, most: usize) -> bool {
-        self.0 > most.min(LEAST) && self.2 != Way::No && self.over(most)
+        self.0 > most.min(FLOOR) && self.2 != Way::No && (self.0 > most.min(LEAST) || tight()) && self.over(most)
     }
     fn over(&mut self, most: usize) -> bool {
         self.0 > self.part().min(most)
@@ -539,6 +547,10 @@ impl Mem {
         if grew && n > 1 << 20 && (scarce || all > most()) && self.2 == Way::No && !relieved() {
             return err(MEMORY, FULL);
         }
+        // but a command with a great many of them holds too much all the same
+        if grew && HERE.get() > LEAST as isize && matches!(self.2, Way::Can | Way::Shares) && (scarce && all > most() / 2 || all > most() / 2 * 3) && !relieved() {
+            return err(MEMORY, FULL);
+        }
         Ok(())
     }
 }
@@ -574,7 +586,7 @@ mod tests {
         // too much is in use, so all give back more
         assert_eq!(part_of(most, 1300 * mb, 1300 * mb, 3), 150 * mb);
         assert_eq!(part_of(most, 1300 * mb, 0, 3), LEAST);
-        // so many that an equal part is below LEAST, also the lower one of tiny-segments
-        assert_eq!(part_of(most, 0, 10, 10_000), LEAST);
+        // so many that an equal part is below LEAST
+        assert_eq!(part_of(most, 0, 10, 100_000), FLOOR);
     }
 }

@@ -107,9 +107,10 @@ impl TwoStep {
 
 /// How a code was.
 pub(super) enum Checked {
-    Right,
-    /// It was a spare one: this is what is left, to be kept.
-    Spent(Vec<u8>),
+    /// The code of this step.
+    Right(u64),
+    /// It was a spare one.
+    Spare,
     Wrong,
     /// Too many wrong ones: wait so many seconds.
     Wait(u64),
@@ -142,14 +143,9 @@ impl Second {
             if fresh {
                 used.insert(user, step);
             }
-            fresh.then_some(Checked::Right)
+            fresh.then_some(Checked::Right(step))
         } else {
-            let sum = kept(&typed);
-            two.spare.iter().position(|c| *c == sum).map(|i| {
-                let mut left = two.clone();
-                left.spare.remove(i);
-                Checked::Spent(left.doc("used a spare code"))
-            })
+            two.spare.contains(&kept(&typed)).then_some(Checked::Spare)
         };
         match right {
             Some(r) => {
@@ -189,20 +185,38 @@ impl Second {
     }
 }
 
+/// Crosses out a code that `check` has found right, in what is kept now and not in what was read before: several may come with one at a
+/// time, and the second step may have been changed meanwhile. False: it has been used.
+pub(super) fn cross_out(srv: &Server, name: &str, peer: &Peer, user: &Known, two: &TwoStep, typed: &str, step: Option<u64>) -> crate::base::err::Res<bool> {
+    let used = doc(|o| {
+        o.bin("secret", 0, &two.secret);
+        match step {
+            Some(s) => o.i64("step", s as i64),
+            None => o.str("spare", &kept(&plain(typed))),
+        }
+    });
+    match run_it(srv, name, peer, user, |o| o.doc("used", &used)) {
+        Err(e) if e.code == crate::base::err::AUTHENTICATION_FAILED => Ok(false),
+        r => r.map(|()| true),
+    }
+}
 /// Keeps what belongs to this user's second step, or with nothing turns it off. The server runs the command itself, as the user.
 pub(super) fn keep(srv: &Server, name: &str, peer: &Peer, user: &Known, new: Option<&[u8]>) -> crate::base::err::Res<()> {
+    run_it(srv, name, peer, user, |o| match new {
+        Some(d) => o.doc("set", d),
+        None => o.bool("off", true),
+    })
+}
+fn run_it(srv: &Server, name: &str, peer: &Peer, user: &Known, what: impl FnOnce(&mut Vec<u8>)) -> crate::base::err::Res<()> {
     let ((who, db), _) = user;
     let body = doc(|o| {
         o.str("twoStep", who);
-        match new {
-            Some(d) => o.doc("set", d),
-            None => o.bool("off", true),
-        }
+        what(o);
         o.str("$db", db);
     });
     let mut sess = run::session(srv, name, peer, Some(user));
     (sess.person, sess.makes_keys) = (true, true);
-    run::ask(srv, &mut sess, &body).map(|_| ())
+    run::ask_surely(srv, &mut sess, &body).map(|_| ())
 }
 /// The second step of this user, with their id.
 pub(super) fn of(srv: &Server, user: &str, db: &str) -> Option<([u8; 16], Option<TwoStep>)> {
@@ -239,10 +253,9 @@ mod tests {
         let mut two = TwoStep { secret: b"12345678901234567890".to_vec(), spare: vec![] };
         let spare = two.new_spare();
         let right = format!("{:06}", code(&two.secret, now() / STEP));
-        assert!(matches!(s.check([1; 16], &two, &right), Checked::Right));
+        assert!(matches!(s.check([1; 16], &two, &right), Checked::Right(_)));
         assert!(matches!(s.check([1; 16], &two, &right), Checked::Wrong));
-        let Checked::Spent(left) = s.check([1; 16], &two, &spare[3].to_lowercase()) else { panic!() };
-        assert_eq!(get(&left, b"spare").unwrap().items().count(), SPARE - 1);
+        assert!(matches!(s.check([1; 16], &two, &spare[3].to_lowercase()), Checked::Spare));
         (0..TRIES).for_each(|_| assert!(matches!(s.check([2; 16], &two, "000000x"), Checked::Wrong)));
         assert!(matches!(s.check([2; 16], &two, &spare[0]), Checked::Wait(_)));
     }

@@ -138,6 +138,9 @@ impl Repl {
         if !self.stand(srv, true, "it is alone") {
             return err(NOT_PRIMARY, format!("the configuration of the replica set '{}' does not let its only member be primary", self.name));
         }
+        if !srv.db.log.can_write() {
+            return err(NOT_PRIMARY, "the database could not begin to take commands: is its disk full?");
+        }
         crate::pipeline::stages::out::sweep(&srv.db);
         Ok(())
     }

@@ -53,12 +53,16 @@ pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
         return;
     }
     let d = o.begin_el(DOC, b"$as");
-    let all = cx.sess.users.iter().map(|(u, db)| {
+    let all = cx.sess.users.iter().enumerate().map(|(i, (u, db))| {
         V::own(
             DOC,
             doc(|o| {
                 o.str("user", u);
                 o.str("db", db);
+                // (the name alone may be somebody else's by now)
+                if let Some(id) = cx.sess.ids.get(i) {
+                    o.bin("id", 4, id);
+                }
             }),
         )
     });

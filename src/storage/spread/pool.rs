@@ -1,7 +1,7 @@
 //! The drives of one server together: which there are, how they are, and which volumes lie on them.
 use super::conf::{CARD, Card, Conf, MOST, One, random};
 use super::drive::{Drive, How, Wait};
-use super::part::{Held, Spread, name, part_of};
+use super::part::{Held, Spread, delete, name, part_of};
 use super::place::{Places, Room};
 use crate::base::report::say;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -58,6 +58,8 @@ pub struct Drives {
     away: Mutex<BTreeMap<u64, (usize, bool)>>,
     /// The drives are to be gone through again.
     look: AtomicBool,
+    /// When that was done last.
+    looked: Mutex<Instant>,
     probes: Mutex<(Option<Instant>, HashMap<u64, Wait<Seen>>)>,
     waiting: Mutex<HashMap<u64, Instant>>,
     healed: AtomicU64,
@@ -160,6 +162,7 @@ impl Drives {
             begun: Default::default(),
             away: Default::default(),
             look: Default::default(),
+            looked: Mutex::new(Instant::now()),
             probes: Default::default(),
             waiting: Default::default(),
             healed: Default::default(),
@@ -375,6 +378,10 @@ impl Drives {
             lock(&self.waiting).clear();
         }
         self.let_go()?;
+        // (an error that made a volume doubtful may have been the only one)
+        if lock(&self.looked).elapsed() >= AGAIN && self.volumes().iter().any(|v| v.doubt()) {
+            self.look_again();
+        }
         if self.look.swap(false, AcqRel) { self.go_through() } else { Ok(vec![]) }
     }
     /// Which parts are on which drives.
@@ -441,6 +448,7 @@ impl Drives {
     }
     /// The same while the server runs, after a drive has come back: takes in what is there now.
     fn go_through(self: &Arc<Self>) -> io::Result<Vec<Arc<Spread>>> {
+        *lock(&self.looked) = Instant::now();
         let mut new = vec![];
         let missed = self.incomplete();
         let parts = self.parts();
@@ -453,7 +461,7 @@ impl Drives {
         for (vol, parts) in parts {
             if lock(&self.gone).contains(&vol) {
                 for (n, d) in parts {
-                    drop(d.ask_if(d.writes(), move |p| p.remove(&name(vol, n))));
+                    drop(d.ask_if(d.writes(), move |p| delete(p, &name(vol, n))));
                 }
                 continue;
             }
@@ -464,7 +472,8 @@ impl Drives {
             match live {
                 None => new.extend(self.open_one(vol, &parts)?),
                 // what the others didn't know of may be known now
-                Some(s) if s.doubt() => new.extend(Spread::open(self, vol, &parts)?),
+                // (if there is too little of it now, it is noted as one that can't be read)
+                Some(s) if s.doubt() => new.extend(self.open_one(vol, &parts)?),
                 Some(s) => parts.into_iter().for_each(|(n, d)| s.meet(n, &d)),
             }
         }

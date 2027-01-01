@@ -190,7 +190,8 @@ fn manage(srv: &Arc<Server>, sess: &mut Session, what: &str, by: &str, body: &[u
     let mut files = Files::new(srv);
     let bucket = opt_str(body, "bucket");
     if what == "list" {
-        return list(&mut files, bucket, o);
+        let all_of_it = run::with_rights(srv, sess, body, DB, |cx| Ok(cx.may(&On::Db(""), "update")))?;
+        return list(&mut files, bucket, all_of_it, o);
     }
     let Some(bucket) = bucket else { return bad("\"bucket\" has to say which bucket.") };
     if let Some(done) = manage_rule(&mut files, what, bucket, body, o)? {
@@ -277,7 +278,8 @@ fn keep(files: &mut Files, bucket: &str, all: &[Address]) -> Res<()> {
     let list = (!all.is_empty()).then(|| V::own(ARRAY, V::array(all.iter().map(|a| V::own(DOC, doc(|o| a.write(o, true))))).b.into_owned()));
     if files.set_bucket(bucket, FIELD, list)? { Ok(()) } else { err(NS_NOT_FOUND, format!("There is no bucket {bucket}.")) }
 }
-fn list(files: &mut Files, bucket: Option<&str>, o: &mut Vec<u8>) -> Res<()> {
+/// `all_of_it`: whoever asks may set addresses too. Others don't get to see what stands behind a question mark, which is often a password.
+fn list(files: &mut Files, bucket: Option<&str>, all_of_it: bool, o: &mut Vec<u8>) -> Res<()> {
     let names = match bucket {
         Some(b) => vec![b.to_string()],
         None => files.buckets()?.into_iter().map(|b| b.0).collect(),
@@ -285,7 +287,10 @@ fn list(files: &mut Files, bucket: Option<&str>, o: &mut Vec<u8>) -> Res<()> {
     let mut all = vec![];
     for name in names {
         let d = if bucket.is_some() { of_bucket(files, &name)? } else { files.bucket(&name)?.unwrap_or(EMPTY.to_vec()) };
-        for a in addresses(&d) {
+        for mut a in addresses(&d) {
+            if let (false, Some(i)) = (all_of_it, a.url.find('?')) {
+                a.url.replace_range(i + 1.., "…");
+            }
             let how = lock(&STATE).lanes.get(&a.id).map(Lane::about).unwrap_or_default();
             all.push(V::own(
                 DOC,

@@ -83,6 +83,9 @@ impl Step for Search {
     fn source(&self) -> bool {
         true
     }
+    fn searches(&self) -> bool {
+        true
+    }
     fn aside(&self) -> bool {
         true
     }

@@ -171,6 +171,14 @@ impl Log {
         crate::storage::oplog::wrote(p.ts, flags);
         Ok(p)
     }
+    /// The first record of a new primary. It may use the spare space: without it nobody could delete anything on a full disk.
+    pub fn reign(&self, data: &[u8]) -> Res<Place> {
+        let mut new = New { hashed: None, kind: NOTE, coll: 0, rid: 0, data, op: Some((&[], Stamp { ts: 0, wall: 0, term: 0, flags: crate::storage::oplog::COMMAND as u32 })) };
+        let sum = new.sum();
+        let mut t = self.tail.lock().unwrap();
+        new.stamp(t.next(1)?);
+        self.append(&mut t, &new, sum, true)
+    }
     /// A record that says of itself what kind of change it stands for.
     pub fn put_as(&self, data: &[u8], flags: u32, extras: &[u8]) -> Res<Place> {
         self.put_op(NOTE, 0, 0, data, flags, extras)

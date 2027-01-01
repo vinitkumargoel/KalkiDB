@@ -117,6 +117,11 @@ impl Files {
     pub fn write(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         self.write_so(f, safe)
     }
+    /// Waits until all that this member has is safe on a majority. Whoever finds that there is nothing to do any more does this before saying
+    /// that it is done: what this member has may be a change that the others have not confirmed yet.
+    pub fn confirm(&mut self) -> Res<()> {
+        self.delete(OBJECTS, &doc(|o| o.raw(NULL, b"_id", &[])), 1)
+    }
     /// The same, but it is not waited for: another write that is follows, and what is written first is safe first.
     fn write_first(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let here = |o: &mut Vec<u8>| {
@@ -341,7 +346,7 @@ impl Files {
             return self.hide_all(bucket, keys, keep);
         }
         let mut all: Vec<Option<Err>> = keys.iter().map(|_| None).collect();
-        let mut i = 0;
+        let (mut i, mut nothing) = (0, vec![]);
         while i < keys.len() {
             // the cards of files with very many parts are large: fewer of them at a time
             let (mut some, mut pieces) = (vec![], 0);
@@ -351,12 +356,17 @@ impl Files {
                         pieces += c.pieces.len();
                         some.push((i, c));
                     }
-                    Ok(None) => {}
+                    Ok(None) => nothing.push(i),
                     Err(e) => all[i] = Some(e),
                 }
                 i += 1;
             }
             self.remove_these(&some, &mut all);
+        }
+        if !nothing.is_empty()
+            && let Err(e) = self.confirm()
+        {
+            nothing.into_iter().for_each(|i| all[i] = Some(e.clone()));
         }
         all.into_iter().map(|e| e.map_or(Ok(None), Err)).collect()
     }

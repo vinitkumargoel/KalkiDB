@@ -217,7 +217,10 @@ impl Files {
     pub fn remove_bucket(&mut self, name: &str) -> Res<bool> {
         let alone = gate(name).write().unwrap_or_else(|e| e.into_inner());
         self.may_go_on()?;
-        let Some(b) = self.bucket(name)? else { return Ok(true) };
+        let Some(b) = self.bucket(name)? else {
+            self.confirm()?;
+            return Ok(true);
+        };
         let in_it = doc(|o| o.str("b", name));
         self.settle_bucket(name)?;
         if self.find_one(OBJECTS, &in_it)?.is_some() || self.find_one(VERSIONS, &in_it)?.is_some() {

@@ -183,6 +183,7 @@ fn what(cx: &Cx) -> String {
             s
         }
         "twoStep" => format!("{arg}: {}", match get(cx.body, b"set") {
+            None if get(cx.body, b"used").is_some() => "used a spare code",
             None => "turned off",
             Some(d) => opt_str(d.v, "told").unwrap_or("changed"),
         }),
@@ -224,6 +225,10 @@ pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
         return;
     }
     if cx.name == "manageS3Access" && matches!(cx.arg.as_str(), Some("list" | "check")) {
+        return;
+    }
+    // (every sign-in with a code says so; a spare one is worth a line)
+    if cx.name == "twoStep" && get(opt_doc(cx.body, "used"), b"step").is_some() {
         return;
     }
     if !(always || cx.sess.person && cx.writes()) {

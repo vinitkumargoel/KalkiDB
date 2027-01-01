@@ -29,9 +29,14 @@ struct Met {
 /// The shards of a part, by where they begin, and whether the drive could read all of it.
 type Walked = (BTreeMap<u32, Met>, bool);
 
+/// None: there is nothing of it. An error: there is something, and what it is can't be told.
 fn look(p: &dyn super::Place, vol: u64, part: usize) -> io::Result<Option<(Arc<dyn Shard>, Front, Option<Index>, u64)>> {
     let Some(f) = p.open(&name(vol, part))? else { return Ok(None) };
-    let Some(front) = Front::read(&f.read(0, FRONT)?).filter(|x| x.vol == vol && x.part == part) else { return Ok(None) };
+    let first = f.read(0, FRONT)?;
+    let Some(front) = Front::read(&first).filter(|x| x.vol == vol && x.part == part) else {
+        // (one that was just begun when the server ended has nothing in it)
+        return if f.len()? <= FRONT as u64 { Ok(None) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the beginning of a part is damaged")) };
+    };
     let (index, len) = tail(&*f, vol)?;
     Ok(Some((f, front, index, len)))
 }
@@ -116,9 +121,10 @@ impl Spread {
                 Ok(Some((file, front, index, len))) => found.push((Found { held: Held { drive: drive.clone(), file, whole: false }, front, index }, len)),
                 Ok(None) => {}
                 Err(e) => {
-                    // (its drive went away, or its machine was started anew: that says nothing of what it has)
+                    // (that says nothing of what it has, and the others may be from before it: nothing is made anew in its place on their word alone)
+                    unasked = true;
+                    // (its drive went away, or its machine was started anew)
                     if matches!(e.kind(), io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock | io::ErrorKind::NotFound) || is_stale(&e) {
-                        unasked = true;
                         all.look_again();
                     }
                     drive.misread(&e)
@@ -140,6 +146,8 @@ impl Spread {
         let mut inner = Inner { parts: vec![None; d + p], ..Inner::default() };
         if !Self::by_index(vol, &found, &mut inner) {
             Self::by_shards(vol, &code, &found, (unasked || all.incomplete(), all.quiet), &mut inner);
+        } else {
+            inner.doubt |= unasked && inner.whole() < d;
         }
         for (f, _) in found {
             let whole = inner.parts[f.front.part].is_some();

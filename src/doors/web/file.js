@@ -235,7 +235,7 @@ function askDelete(keys, folders) {
 const pickedFolders = () => [...F.picked].filter(k => F.list.folders.includes(k)), pickedKeys = () => [...F.picked].filter(k => !F.list.folders.includes(k));
 async function fetchZip(keys, folders) {
   const r = await askFiles("zip", { bucket: F.bucket, base: listBase(), keys, folders });
-  fetchFrom(`/file?zip=${r.id}`); say(`A zip with ${many(r.n, "file")}, ${size(r.size)}.`);
+  fetchFrom(`/file?zip=${r.id}&${asMe()}`); say(`A zip with ${many(r.n, "file")}, ${size(r.size)}.`);
 }
 const fetchFrom = url => { const a = document.createElement("a"); a.href = url; a.download = ""; a.click() };
 

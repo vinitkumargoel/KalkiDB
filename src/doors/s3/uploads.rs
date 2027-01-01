@@ -253,7 +253,9 @@ pub fn finish(c: &mut Call) -> Result<Answer, No> {
     let now = c.files.card(&c.bucket, &c.key)?.filter(|n| n.etag == etag);
     let Some(up) = c.files.upload(&c.bucket, &c.key, &id)? else {
         // whoever didn't get the answer asks again
-        return now.map(|card| finished(c, &card)).ok_or_else(no_upload);
+        let card = now.ok_or_else(no_upload)?;
+        c.files.confirm()?;
+        return Ok(finished(c, &card));
     };
     let parts = c.files.parts(&id, 0, MOST_PARTS)?;
     let mine = chosen(&list, &parts);

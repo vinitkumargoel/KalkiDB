@@ -10,7 +10,7 @@ use crate::engine::exec::{self, Query, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
 use crate::language::project::Proj;
-use crate::language::query::M;
+use crate::language::query::{self, M};
 use crate::storage::{oplog, txn};
 use crate::storage::log::PATCH;
 use crate::storage::options::invalid;
@@ -114,7 +114,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         let mut made = None;
         if up {
             let u = u.as_ref().unwrap();
-            made = upsert(cx, &ns, u, &q)?;
+            made = upsert(cx, &ns, u, &q, &query::given(query)?)?;
             if made.is_none() {
                 continue; // someone else inserted it first
             }

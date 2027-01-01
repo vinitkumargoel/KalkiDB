@@ -61,7 +61,7 @@ function endUpload(u, state, why) {
 function post(u, more, body, sent, done) {
   const r = new XMLHttpRequest(), end = (code, text) => { if (u.asks.delete(r)) done(code, text) }; // (fetch doesn't tell how much has been sent)
   u.asks.add(r);
-  r.open("POST", `/file?bucket=${encodeURIComponent(u.bucket)}&key=${encodeURIComponent(u.key)}${more}`);
+  r.open("POST", `/file?bucket=${encodeURIComponent(u.bucket)}&key=${encodeURIComponent(u.key)}${more}&${asMe()}`);
   r.setRequestHeader("Content-Type", "application/octet-stream");
   r.upload.onprogress = e => sent(e.loaded);
   r.onload = () => end(r.status, r.responseText);

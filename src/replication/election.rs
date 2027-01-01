@@ -9,7 +9,7 @@ use crate::replication::member::{get_stamp, order, put_stamp, random_ms};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
-use crate::storage::log::{NOTE, Stamp};
+use crate::storage::log::Stamp;
 use crate::storage::oplog;
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
@@ -219,7 +219,7 @@ impl Repl {
             let _still = reopen.map(|_| srv.db.sessions.promises.copying.lock().unwrap());
             reopen.map_or(Ok(()), |f| f(srv))?;
             log.allow(Some(term as u32));
-            let p = log.put(NOTE, 0, 0, &oplog::notice("new primary"))?;
+            let p = log.reign(&oplog::notice("new primary"))?;
             if reopen.is_some() {
                 srv.db.sessions.promises.reigns(p.ts);
             }

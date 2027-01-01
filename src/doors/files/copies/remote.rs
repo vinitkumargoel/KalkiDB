@@ -3,7 +3,7 @@
 //! spoken to (events/post.rs).
 use super::REPLICA;
 use super::settings::allowed;
-use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask_with, escape, passing, signed, tag, unescape};
+use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask_with, Paced, again, escape, signed, tag, unescape};
 use crate::base::base64::base64;
 use crate::base::clock::{iso, now_ms};
 use crate::base::hash::{hex, md5};
@@ -15,12 +15,11 @@ use crate::doors::web_server::lock;
 use crate::types::convert_bin::unhex;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read};
-use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const CONNECT: Duration = Duration::from_secs(10);
-const SILENCE: Duration = Duration::from_secs(60);
+/// Whoever waits for a place to be tried waits no longer than this for each of its answers.
+const TRIAL: Duration = Duration::from_secs(10);
 /// A connection that nobody has used for so long may have been closed at the other end.
 const IDLE: Duration = Duration::from_secs(4);
 const MOST_IDLE: usize = 16;
@@ -119,6 +118,7 @@ pub(super) struct Remote {
     region: String,
     keys: Keys,
     idle: Mutex<Vec<(Conn, Instant)>>,
+    patience: Option<Duration>,
 }
 impl Remote {
     pub(super) fn new(url: &str, bucket: &str, region: &str, keys: Keys) -> Result<Remote, String> {
@@ -126,7 +126,7 @@ impl Remote {
         if path.contains(['?', '%']) {
             return Err("The address of a server looks like https://files.example.com. The bucket has a field of its own.".into());
         }
-        Ok(Remote { root: format!("{}/{bucket}", path.trim_end_matches('/')), bucket: bucket.into(), host, region: region.into(), keys, idle: Mutex::default() })
+        Ok(Remote { root: format!("{}/{bucket}", path.trim_end_matches('/')), bucket: bucket.into(), host, region: region.into(), keys, idle: Mutex::default(), patience: None })
     }
     fn connect(&self) -> io::Result<Conn> {
         let other = |why: String| io::Error::other(why);
@@ -137,14 +137,9 @@ impl Remote {
         }
         let mut last = None;
         for a in all {
-            match TcpStream::connect_timeout(&a, CONNECT) {
+            match Paced::connect(&a, self.patience) {
                 Err(e) => last = Some(e),
-                Ok(s) => {
-                    s.set_read_timeout(Some(SILENCE))?;
-                    s.set_write_timeout(Some(SILENCE))?;
-                    s.set_nodelay(true)?;
-                    return self.host.over(s);
-                }
+                Ok(s) => return self.host.over(s),
             }
         }
         Err(last.unwrap_or_else(|| ErrorKind::NotFound.into()))
@@ -214,7 +209,7 @@ impl Remote {
         loop {
             n += 1;
             let r = self.once(method, key, query, headers, body, &hash).ok_or(Wrong::Later)?;
-            if n < TRIES && r.as_ref().map_or(true, |a| passing(a.code)) {
+            if again(&r, n, if self.patience.is_some() { 1 } else { TRIES }) {
                 std::thread::sleep(Duration::from_millis(100 << n));
                 continue;
             }
@@ -262,7 +257,8 @@ impl Remote {
         Wrong::Down(whole.trim_end().into())
     }
     /// Can the bucket be reached with this key? Nothing is written.
-    pub(super) fn test(&self) -> Result<(), String> {
+    pub(super) fn test(mut self) -> Result<(), String> {
+        self.patience = Some(TRIAL);
         let text = |w| match w {
             Wrong::Down(s) | Wrong::File(s) => s,
             Wrong::Later => "It could not be tried.".to_string(),

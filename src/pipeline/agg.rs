@@ -530,6 +530,10 @@ fn stored(env: &mut Env, from: Option<&str>, stages: &mut Vec<Stage>) -> Res<Opt
         }
         all_whole(env, &p)?;
         let mut all = parse(&p, &At { db: env.dbname, coll: Some(&v.on) })?;
+        // a view from before these were refused: run as one of several stages, a search would let everything through
+        if all.first().is_some_and(Stage::searches) {
+            return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("the view {}.{on} begins with a search, which is not supported in a view definition", env.dbname));
+        }
         // each part had these at its beginning, where they have to be in the whole
         if !all.is_empty() && searches(stages) {
             return err(17313, LATE_TEXT);

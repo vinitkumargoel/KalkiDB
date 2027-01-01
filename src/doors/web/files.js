@@ -11,7 +11,7 @@ const F = { tab: "files", deep: false, all: "buckets", buckets: null, stats: new
 const WHO_GIVES = "A user with the role root or userAdminAnyDatabase can allow it: on the page Users for all buckets, or in the tab Access of the page Buckets for some buckets and folders. In mongosh it is done with the role read (see) or readWrite (see and change) on the database kalkidb_files.";
 const askFiles = (what, more = {}) => own("files", { do: what, ...more }).catch(e => { throw e.code === 13 ? new Refused(`Your user may not ${/^(buckets|list|find|card|query|versions|deleted|there|zip)$/.test(what) ? "see" : "change"} files${/\bs3:\w+/.test(e.message) && F.buckets?.length ? ` here: it needs ${/s3:\w+/.exec(e.message)[0]}` : ""}. ${WHO_GIVES}`, 0) : e });
 const askS3Keys = (what, more = {}) => cmd("admin", { manageS3Keys: what, ...more });
-const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}`;
+const fileUrl = (key, more = "") => `/file?bucket=${encodeURIComponent(F.bucket)}&key=${encodeURIComponent(key)}${more}&${asMe()}`;
 const fileName = key => key.replace(/\/$/, "").split("/").pop() || key;
 const s3Url = () => urlOf(ME.s3At, ME.s3Port || ME.port + 4000, "");
 

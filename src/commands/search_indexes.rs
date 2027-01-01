@@ -10,6 +10,11 @@ use crate::types::bson::*;
 
 /// Held while the definitions of a collection are read and written again.
 static CHANGE: Mutex<()> = Mutex::new(());
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    CHANGE.renew(());
+}
 const MOST: usize = 64;
 
 fn check(vector: bool, definition: &[u8]) -> Res<()> {

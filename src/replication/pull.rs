@@ -243,6 +243,10 @@ impl Repl {
         if std::mem::take(&mut to.settings) {
             crate::commands::state::load(&srv.db)?;
         }
+        if let Some(old) = to.users.take() {
+            let now = srv.db.catalog()?.users.clone();
+            crate::commands::users::gone(srv, &old, &now);
+        }
         // (once there is a user, nobody gets in without one any more)
         if srv.auth && !srv.settled.load(Relaxed) && !srv.db.catalog()?.users.is_empty() {
             srv.settled.store(true, Relaxed);

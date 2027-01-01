@@ -195,7 +195,7 @@ impl<'a> R<'a, '_> {
         });
         let set = self.m.config()?;
         let end = Instant::now() + mesh::PATIENCE;
-        set.send(&set.primary(end)?, &d, &[])?.answer(LONG).and_then(mesh::good)
+        set.send(&set.primary(end)?, &d, &[])?.answer(LONG).and_then(|r| mesh::safe(&d, r))
     }
     /// Sends the command to one shard that has the collection.
     pub(super) fn at_seat(&mut self, o: &mut Vec<u8>) -> Res<()> {

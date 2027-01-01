@@ -91,6 +91,13 @@ use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::time::{Duration, Instant};
 
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    packed::forked();
+    #[cfg(unix)]
+    signal::forked();
+}
 /// Names a place in the log for whoever reads that it can't be read.
 #[cfg(feature = "embed")]
 fn unreadable(off: u64) -> String {

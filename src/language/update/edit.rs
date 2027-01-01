@@ -152,9 +152,11 @@ pub(super) fn edit<'a>(cx: &Cx, way: Option<&Way>, old: &'a [u8], array: bool, i
         let here = Way { up: way, key: if by_filter { e.key } else { &mine[0].segs[d] } };
         // "a.0" and "a.$[]" only turn out to be one place here
         if mine.len() > 1 {
-            // but "a.0" and "a.00" are two, one after the other
-            let apart = !by_filter && mine.windows(2).all(|w| w[0].segs[d] != w[1].segs[d]) && mine.iter().all(|i| i.segs.len() == d + 1);
-            if !apart && mine.iter().any(|i| i.segs.len() == d + 1) {
+            // and "a.0" and "a.00"
+            if !by_filter && mine.iter().any(|i| i.segs.len() == d + 1) {
+                return err(13688701, "Conflict in update");
+            }
+            if mine.iter().any(|i| i.segs.len() == d + 1) {
                 return err(CONFLICTING_UPDATE_OPERATORS, format!("Update created a conflict at '{}'", here.path()));
             }
             if by_filter {

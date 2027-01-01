@@ -67,8 +67,9 @@ impl Def {
         if sparse && partial.is_some() {
             return err(CANNOT_CREATE_INDEX, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
         }
-        let ttl = spec::ttl(d, iter(k.v).count())?;
         let text = matches!(kind, Kind::Text(_));
+        // (data files may hold such a text index from before these were refused, and nothing expires by it)
+        let ttl = if text { None } else { spec::ttl(d, iter(k.v).count())? };
         let key_doc = match &kind {
             Kind::Text(t) => t.spec.key.clone(),
             // the index on _id, however its 1 is written

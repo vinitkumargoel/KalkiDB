@@ -13,7 +13,7 @@ use crate::base::lock::Mutex;
 use aws_lc_rs::{digest, hmac};
 use rustls::{ClientConnection, StreamOwned};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,14 +21,85 @@ use std::time::{Duration, Instant};
 const PART: usize = 8 << 20;
 const CONNECT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(60);
+/// So long a request and its answer may take in all, apart from what they carry: for that there is a second more for each of so many bytes.
+const PATIENCE: Duration = Duration::from_secs(120);
+const SLOWEST: u64 = 16 << 10;
+/// The most lines that an answer has before what it carries.
+const LINES: usize = 400;
 /// A connection that nobody has used for so long may have been closed at the other end.
 const IDLE: Duration = Duration::from_secs(5);
 const TRIES: u32 = 5;
 /// The longest answer that is taken into memory: lists have at most 1,000 names.
 const ANSWER: u64 = 16 << 20;
 
-pub(crate) trait Wire: Read + Write + Send {}
-impl<T: Read + Write + Send> Wire for T {}
+pub(crate) trait Wire: Read + Write + Send {
+    /// A new request goes out.
+    fn begin(&mut self) {}
+}
+impl Wire for TcpStream {}
+impl<S: Wire> Wire for StreamOwned<ClientConnection, S> {
+    fn begin(&mut self) {
+        self.sock.begin();
+    }
+}
+/// A connection whose other end has to get on with it: one that sends a little now and then, and never comes to an end, would hold whoever
+/// waits for it. Only the time counts that is spent waiting for it.
+pub(crate) struct Paced {
+    s: TcpStream,
+    patience: Duration,
+    waited: Duration,
+    bytes: u64,
+}
+impl Paced {
+    /// Connects. `patience`: as PATIENCE, for who can't wait that long.
+    pub(crate) fn connect(a: &SocketAddr, patience: Option<Duration>) -> io::Result<Paced> {
+        let patience = patience.unwrap_or(PATIENCE);
+        let s = TcpStream::connect_timeout(a, CONNECT.min(patience))?;
+        s.set_nodelay(true)?;
+        Ok(Paced { s, patience, waited: Duration::ZERO, bytes: 0 })
+    }
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = (self.patience + Duration::from_secs(self.bytes / SLOWEST)).saturating_sub(self.waited);
+        if left < Duration::from_millis(1) { Err(io::Error::new(ErrorKind::TimedOut, "the answer takes too long")) } else { Ok(Some(left.min(SILENCE))) }
+    }
+    fn count(&mut self, from: Instant, r: io::Result<usize>) -> io::Result<usize> {
+        self.waited += from.elapsed();
+        self.bytes += *r.as_ref().unwrap_or(&0) as u64;
+        // (what the system says of it differs)
+        r.map_err(|e| if e.kind() == ErrorKind::WouldBlock { io::Error::new(ErrorKind::TimedOut, "there is no answer in time") } else { e })
+    }
+}
+impl Read for Paced {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.s.set_read_timeout(self.left()?)?;
+        let from = Instant::now();
+        let r = self.s.read(b);
+        self.count(from, r)
+    }
+}
+impl Write for Paced {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.s.set_write_timeout(self.left()?)?;
+        let from = Instant::now();
+        let r = self.s.write(b);
+        self.count(from, r)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
+impl Wire for Paced {
+    fn begin(&mut self) {
+        (self.waited, self.bytes) = (Duration::ZERO, 0);
+    }
+}
+/// Is a request that came to this end worth another try, after so many? One that took too long has cost enough the second time.
+pub(crate) fn again(r: &io::Result<Answer>, n: u32, tries: u32) -> bool {
+    match r {
+        Ok(a) => passing(a.code) && n < tries,
+        Err(e) => n < if e.kind() == ErrorKind::TimedOut { tries.min(2) } else { tries },
+    }
+}
 pub(crate) type Conn = BufReader<Box<dyn Wire>>;
 
 /// Where requests go.
@@ -64,14 +135,9 @@ impl Host {
     fn connect(&self) -> io::Result<Conn> {
         let mut last = io::Error::other(format!("{} has no address", self.name));
         for a in (self.name.trim_matches(['[', ']']), self.port).to_socket_addrs().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.name)))? {
-            match TcpStream::connect_timeout(&a, CONNECT) {
+            match Paced::connect(&a, None) {
                 Err(e) => last = io::Error::new(e.kind(), format!("{}: {e}", self.name)),
-                Ok(s) => {
-                    s.set_read_timeout(Some(SILENCE))?;
-                    s.set_write_timeout(Some(SILENCE))?;
-                    s.set_nodelay(true)?;
-                    return self.over(s);
-                }
+                Ok(s) => return self.over(s),
             }
         }
         Err(last)
@@ -93,6 +159,8 @@ pub(crate) struct Answer {
     pub(crate) code: u16,
     pub(crate) headers: Vec<(String, String)>,
     left: Left,
+    /// Bytes around its chunks, and what was in them. One who sends much of the first and little of the second means no good.
+    around: (u64, u64),
     conn: Conn,
     /// The connection can be used again.
     stays: bool,
@@ -139,9 +207,19 @@ impl Read for Answer {
         }
         if let Left::Chunks(0) = self.left {
             let l = line(&mut self.conn)?;
+            self.around.0 += l.len() as u64;
+            if self.around.0 > (64 << 10) + 8 * self.around.1 {
+                return Err(io::Error::other("the answer is not HTTP as it should be"));
+            }
             let n = u64::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).map_err(|_| cut())?;
             if n == 0 {
-                while !line(&mut self.conn)?.is_empty() {}
+                let mut n = 0;
+                while !line(&mut self.conn)?.is_empty() {
+                    n += 1;
+                    if n > LINES {
+                        return Err(cut());
+                    }
+                }
                 self.left = Left::End;
             } else {
                 self.left = Left::Chunks(n);
@@ -157,6 +235,7 @@ impl Read for Answer {
                     return Err(cut());
                 }
                 *n -= k as u64;
+                self.around.1 += k as u64;
                 if let Left::Chunks(0) = self.left {
                     line(&mut self.conn)?; // the end of the line behind each
                 }
@@ -175,6 +254,7 @@ pub(crate) fn ask_with(mut conn: Conn, method: &str, target: &str, headers: &[(S
     headers.iter().for_each(|(k, v)| head.push_str(&format!("{k}: {v}\r\n")));
     head.push_str(&format!("content-length: {len}\r\n\r\n"));
     let w = conn.get_mut();
+    w.begin();
     w.write_all(head.as_bytes())?;
     let (mut left, mut b, mut cut_off) = (len, vec![0; len.min(256 << 10) as usize], None);
     while left > 0 {
@@ -198,12 +278,17 @@ pub(crate) fn ask_with(mut conn: Conn, method: &str, target: &str, headers: &[(S
     answer_to(conn, method)
 }
 fn answer_to(mut conn: Conn, method: &str) -> io::Result<Answer> {
+    let mut lines = 0;
     loop {
         let first = line(&mut conn)?;
         let code = first.strip_prefix("HTTP/1.").and_then(|s| s.get(2..5)).and_then(|s| s.parse::<u16>().ok()).ok_or_else(|| io::Error::other("the answer is not HTTP"))?;
         let mut got = vec![];
         loop {
             let l = line(&mut conn)?;
+            lines += 1;
+            if lines > LINES {
+                return Err(io::Error::other("the answer has too many lines before it begins"));
+            }
             if l.is_empty() {
                 break;
             }
@@ -217,7 +302,7 @@ fn answer_to(mut conn: Conn, method: &str) -> io::Result<Answer> {
         if (100..200).contains(&code) {
             continue;
         }
-        let mut a = Answer { code, headers: got, left: Left::Close, conn, stays: true };
+        let mut a = Answer { code, headers: got, left: Left::Close, around: (0, 0), conn, stays: true };
         a.stays = first.starts_with("HTTP/1.1") && !a.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
         a.left = if method == "HEAD" || matches!(code, 204 | 304) {
             Left::End
@@ -395,11 +480,7 @@ impl Inner {
         loop {
             n += 1;
             let r = self.once(method, name, query, headers, body);
-            let again = match &r {
-                Ok(a) => passing(a.code),
-                Err(_) => true,
-            };
-            if again && n < TRIES {
+            if again(&r, n, TRIES) {
                 std::thread::sleep(Duration::from_millis(100 << n));
                 continue;
             }
@@ -433,7 +514,7 @@ impl Inner {
         loop {
             n += 1;
             match self.send(method, name, query, headers, body).map(|a| self.text(a))? {
-                Err(_) if n < TRIES => std::thread::sleep(Duration::from_millis(100 << n)),
+                Err(e) if n < if e.kind() == ErrorKind::TimedOut { 2 } else { TRIES } => std::thread::sleep(Duration::from_millis(100 << n)),
                 r => return r,
             }
         }

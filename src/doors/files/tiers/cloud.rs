@@ -5,14 +5,14 @@
 //! What is sent carries a checksum that the service compares, so what it has taken is what was sent.
 use super::settings::{Kind, Tier};
 use super::{azure, google};
-use crate::backups::vault::s3::{Answer, Conn, Host, Keys, ask, escape, passing, sha, signed, tag, unescape};
+use crate::backups::vault::s3::{Answer, Conn, Host, Keys, Paced, again, ask, escape, sha, signed, tag, unescape};
 use crate::base::base64::base64;
 use crate::base::clock::now_ms;
 use crate::base::hash::{hex, md5};
 use crate::doors::files::events::{allowed, may_reach};
 use crate::doors::web_server::lock;
 use std::io::{self, ErrorKind, Read};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::ToSocketAddrs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 pub(super) const PART: u64 = 16 << 20;
 /// Services take 10,000 parts.
 const MOST_PARTS: u64 = 9_000;
-const CONNECT: Duration = Duration::from_secs(10);
-const SILENCE: Duration = Duration::from_secs(60);
 /// A connection that nobody has used for so long may have been closed at the other end.
 const IDLE: Duration = Duration::from_secs(5);
 const MOST_IDLE: usize = 16;
@@ -59,9 +57,11 @@ pub struct Cloud {
     root: String,
     idle: Mutex<Vec<(Conn, Instant)>>,
     pub(super) pass: Mutex<Option<google::Pass>>,
+    /// For one that is only being tried: nobody waits longer for an answer of it, or asks again.
+    pub(super) patience: Option<Duration>,
 }
 /// Connects to a host, if it is one that this server may speak to: somebody else has said where it is (events/post.rs).
-pub(super) fn connect(host: &Host) -> io::Result<Conn> {
+pub(super) fn connect(host: &Host, patience: Option<Duration>) -> io::Result<Conn> {
     let name = host.name.trim_matches(['[', ']']);
     let all: Vec<_> = (name, host.port).to_socket_addrs().map_err(|e| io::Error::new(e.kind(), format!("the name {name} can't be resolved: {e}")))?.collect();
     let mut last = io::Error::other(format!("{name} has no address"));
@@ -70,14 +70,9 @@ pub(super) fn connect(host: &Host) -> io::Result<Conn> {
             last = io::Error::other(format!("{name} leads to this machine or into a private network. The server has to be started with --fileEventsTo to allow that"));
             continue;
         }
-        match TcpStream::connect_timeout(&a, CONNECT) {
+        match Paced::connect(&a, patience) {
             Err(e) => last = io::Error::new(e.kind(), format!("{name} can't be reached: {e}")),
-            Ok(s) => {
-                s.set_read_timeout(Some(SILENCE))?;
-                s.set_write_timeout(Some(SILENCE))?;
-                s.set_nodelay(true)?;
-                return host.over(s);
-            }
+            Ok(s) => return host.over(s),
         }
     }
     Err(last)
@@ -87,7 +82,7 @@ impl Cloud {
         let url = tier.endpoint();
         let (host, path) = Host::read(&url)?;
         let root = format!("{}/{}", path.trim_end_matches('/'), escape(&tier.bucket, false));
-        Ok(Cloud { tier, host, root, idle: Mutex::default(), pass: Mutex::default() })
+        Ok(Cloud { tier, host, root, idle: Mutex::default(), pass: Mutex::default(), patience: None })
     }
     fn once(&self, q: &Ask) -> io::Result<Answer> {
         let path = if q.name.is_empty() { self.root.clone() } else { format!("{}/{}", self.root, escape(&format!("{}{}", self.tier.prefix, q.name), true)) };
@@ -110,7 +105,7 @@ impl Cloud {
                         return Ok(a);
                     }
                 }
-                None => return ask(connect(&self.host)?, q.method, &target, &headers, q.body),
+                None => return ask(connect(&self.host, self.patience)?, q.method, &target, &headers, q.body),
             }
         }
     }
@@ -121,8 +116,7 @@ impl Cloud {
         loop {
             n += 1;
             let r = self.once(q);
-            let again = r.as_ref().map_or(true, |a| passing(a.code));
-            if again && n < TRIES {
+            if again(&r, n, if self.patience.is_some() { 1 } else { TRIES }) {
                 std::thread::sleep(Duration::from_millis(100 << n));
                 continue;
             }

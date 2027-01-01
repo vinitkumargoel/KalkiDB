@@ -466,6 +466,13 @@ fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessio
 }
 
 impl Db {
+    /// Closes the file with the lock in a process that a fork has made, where nothing of this is used or dropped any more. Else the directory would
+    /// stay locked for as long as that process lives, whatever becomes of the one that has it open.
+    #[cfg(all(unix, feature = "embed"))]
+    pub fn forget_lock(&self) {
+        // SAFETY: nobody uses the file here again, see above.
+        unsafe { libc::close(std::os::fd::AsRawFd::as_raw_fd(&self.lock)) };
+    }
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         crate::base::sys::private_dirs(dir.as_ref())?;
