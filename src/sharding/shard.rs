@@ -25,7 +25,7 @@ pub use clean::{at_top, clear, delete_below, delete_range, orphans, own_set, put
 pub use clean::run;
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
-pub use place::{all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};
+pub use place::{go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};
 
 use clean::clear_for;
 use hold::{be_shard, block, sharding_state, unblock};
@@ -34,7 +34,7 @@ use moved::carried_out;
 /// What the shard keeps for itself: its name and where the config servers are.
 pub const OWN: &str = crate::base::cluster_part::IDENTITY;
 /// Ranges whose documents are not, or not yet, this shard's.
-pub const RANGES: &str = "config.rangeDeletions";
+pub use crate::storage::store::RANGES;
 /// What a note of such a range has if the move took the documents at the very top with it, as earlier versions did not.
 pub const TOP: &str = "top";
 
@@ -53,7 +53,8 @@ const fn for_members(name: &'static str, run: Handler, options: &'static [&'stat
 pub const COMMANDS: &[Command] = &[
     for_members("_beShard", be_shard, &["config"]),
     for_members("_block", block, &["id", "tell", "reads", "most"]).pooled(),
-    for_members("_unblock", unblock, &["id", "v"]),
+    for_members("_unblock", unblock, &["id", "v", "e"]),
+    for_members("_inUse", used_here, &["uuid", "lo", "hi"]),
     for_members("_take", crate::sharding::moving::take, &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"]).pooled(),
     for_members("_taken", crate::sharding::moving::taken, &["upto", "most", "stop", "into"]).pooled(),
     for_members("_clear", clear_for, &["ids"]).pooled(),
@@ -75,6 +76,9 @@ pub struct Shard {
     /// Held while ranges are cleaned, or a new one begins to come in.
     pub cleaning: Mutex<()>,
     pub verdicts: crate::sharding::prepare::Verdicts,
+    /// Up to this time there may have been documents of other shards here, in any collection, of which no mark tells any more: when this
+    /// member started, and when a mark went that the primary took away.
+    swept: AtomicU64,
 }
 /// What a shard knows of a namespace, and who is at work in it.
 #[derive(Default)]
@@ -101,6 +105,8 @@ struct State {
     writers: usize,
     /// What was known here, as long as some query goes by it.
     old: Vec<Weak<Route>>,
+    /// The config servers say that the collection is this one, whatever the note of another that had the name (`SEEN`) says. Of both, the id.
+    over: Option<(Vec<u8>, Vec<u8>)>,
 }
 struct Block {
     id: String,
@@ -239,6 +245,38 @@ impl Shard {
         }
         used
     }
+    /// The same for all members: what the primary deletes is soon gone from the others too. A member that does not answer is left out, as
+    /// nothing reaches it that is deleted here.
+    pub fn in_use_anywhere(&self, srv: &Server, ns: &str, uuid: &[u8], lo: &[u8], hi: &[u8]) -> Res<bool> {
+        let me = self.name(srv)?;
+        if self.in_use(ns, uuid, &me, lo, hi) {
+            return Ok(true);
+        }
+        let Some(r) = srv.repl.as_ref() else { return Ok(false) };
+        let (own, Some(c)) = (r.own_host(), r.config()) else { return Ok(false) };
+        let others: Vec<String> = c.members.iter().filter(|m| !m.arbiter && Some(&m.host) != own.as_ref()).map(|m| m.host.clone()).collect();
+        if others.is_empty() {
+            return Ok(false);
+        }
+        let set = srv.cluster().another(&me, &format!("{}/{}", r.name, others.join(",")))?;
+        let bin = |o: &mut Vec<u8>, k: &[u8], v: &[u8]| o.raw(BIN, k, &[&(v.len() as u32).to_le_bytes()[..], &[0], v].concat());
+        let ask = doc(|o| {
+            o.str("_inUse", ns);
+            o.raw(BIN, b"uuid", uuid);
+            bin(o, b"lo", lo);
+            bin(o, b"hi", hi);
+            o.str("$db", "admin");
+        });
+        let sent: Vec<_> = others.iter().filter_map(|h| set.send(h, &ask, &[]).ok()).collect();
+        Ok(sent.into_iter().filter_map(|s| s.answer(Duration::from_secs(2)).ok()).any(|d| opt_bool(&d, "yes", false)))
+    }
+    /// A mark has come from the primary, or gone there, and what it tells of is about to follow.
+    pub fn marked(&self, ns: Option<&str>, ts: u64) {
+        match ns {
+            Some(n) => self.coming(n),
+            None => _ = self.swept.fetch_max(ts, AcqRel),
+        }
+    }
     /// Documents that are not yet this shard's are about to come in.
     pub fn coming(&self, ns: &str) {
         self.slot(ns).came.fetch_add(1, AcqRel);
@@ -298,6 +336,58 @@ impl Shard {
         Ok(ranges(srv, ns)?.next().is_some())
     }
 }
+/// This very set, as its members know it.
+fn own_members(srv: &Server) -> Res<Arc<mesh::Set>> {
+    let Some((r, c)) = srv.repl.as_ref().and_then(|r| Some((r, r.config()?))) else { return own_set(srv) };
+    srv.cluster().another("own", &format!("{}/{}", r.name, c.members.iter().filter(|m| !m.arbiter).map(|m| m.host.clone()).collect::<Vec<_>>().join(",")))
+}
+/// Does a query of this member still go by that?
+fn used_here(cx: &mut crate::commands::cmd::Cx, o: &mut Vec<u8>) -> Res<()> {
+    let m = &cx.srv.cluster().shard;
+    let bin = |k: &str| get(cx.body, k.as_bytes()).filter(|e| e.t == BIN && e.v.len() >= 5).map_or(&[][..], |e| &e.v[5..]);
+    let uuid = get(cx.body, b"uuid").map_or(EMPTY, |u| u.v);
+    o.bool("yes", m.in_use(cx.arg.as_str().unwrap_or(""), uuid, &m.name(cx.srv)?, bin("lo"), bin("hi")));
+    Ok(())
+}
+/// Does something every few seconds as long as the server runs and is primary.
+pub fn each(srv: &Arc<Server>, f: fn(&Server) -> Res<()>) {
+    const PAUSE: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 2 } else { 10 });
+    let mut last = Instant::now();
+    while !crate::base::stop::stopped() {
+        crate::base::waits::pause(Duration::from_millis(500));
+        if last.elapsed() < PAUSE || !srv.db.log.can_write() {
+            continue;
+        }
+        last = Instant::now();
+        work::begin(false, None, vec![]);
+        if let Err(e) = f(srv)
+            && !mesh::lost(e.code)
+            && !mesh::deposed(e.code)
+            && e.code != NOT_YET_INITIALIZED
+        {
+            crate::base::report::say('W', "SHARDING", &format!("noting where the members of the cluster are: {}", e.in_log()));
+        }
+    }
+}
+/// Notes who the config servers are, as their members change: after a restart this shard knows nothing but that.
+pub fn follow_config(srv: &Server) -> Res<()> {
+    let m = srv.cluster();
+    m.shard.name(srv)?;
+    let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return Ok(()) };
+    let sorted = |at: &str| {
+        let mut h: Vec<String> = mesh::Set::read(at).map_or(vec![], |r| r.1);
+        h.sort();
+        h
+    };
+    let Ok(now) = m.config()?.renewed() else { return Ok(()) };
+    if sorted(&now).is_empty() || sorted(&now) == sorted(opt_str(&d, "config").unwrap_or("")) {
+        return Ok(());
+    }
+    let new = doc(|o| {
+        iter(&d).for_each(|e| if e.key == b"config" { o.str("config", &now) } else { o.el(&e) });
+    });
+    state::keep(&srv.db, OWN, "shardIdentity", Some(&new))
+}
 /// The ranges of a collection that wait to be cleaned, or are being filled. It may have got its name since they were noted.
 pub fn ranges<'a>(srv: &Server, ns: &'a str) -> Res<impl Iterator<Item = Vec<u8>> + use<'a>> {
     let some = srv.db.coll(RANGES)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0));
@@ -351,7 +441,7 @@ pub mod tests {
                 });
                 let mut most = Duration::ZERO;
                 while !job.is_finished() {
-                    std::thread::sleep(Duration::from_millis(5));
+                    crate::base::waits::pause(Duration::from_millis(5));
                     let t = Instant::now();
                     lock(&srv);
                     most = most.max(t.elapsed());

@@ -190,6 +190,43 @@ impl Sum {
         let dec = Some(r.bytes()).filter(|b| !b.is_empty()).map(|b| Box::new(Dec::read(b)));
         Sum { int, all, dec, n, kind, wide }
     }
+    /// The sum of a part of the numbers, for `read` in another process.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut o = vec![];
+        self.save(&mut o);
+        o
+    }
+    /// None: these bytes are not from there.
+    pub fn read(b: &[u8]) -> Option<Sum> {
+        const SIZE: usize = 2 + 2 * 8 + 3 * 8 + 4;
+        let fits = (b.len() == SIZE || b.len() == SIZE + 16) && matches!(b[0], I32 | I64 | DOUBLE | DEC) && rd32(&b[SIZE - 4..]) as usize == b.len() - SIZE;
+        fits.then(|| Sum::load(&mut Unpack(b)))
+    }
+    /// Adds the sum of other numbers, with what was kept aside of it.
+    pub fn add_sum(&mut self, o: &Sum) {
+        if o.n == 0 {
+            return;
+        }
+        let r = self.int.saturating_add(o.int);
+        if !self.wide && !o.wide && r.unsigned_abs() <= TWO53 {
+            self.int = r;
+        } else {
+            self.widen();
+            let all = if o.wide { o.all } else { Double { sum: o.int as f64, rest: 0.0, plain: o.int as f64 } };
+            let plain = self.all.plain + all.plain;
+            self.all.add(all.sum);
+            self.all.add(all.rest);
+            self.all.plain = plain;
+        }
+        if let Some(d) = o.dec.as_deref() {
+            self.dec = Some(Box::new(self.dec.as_deref().copied().unwrap_or(Dec::int(0)).add(*d)));
+        }
+        let wider = |k: u8| [I32, I64, DOUBLE, DEC].iter().position(|x| *x == k);
+        if wider(o.kind) > wider(self.kind) {
+            self.kind = o.kind;
+        }
+        self.n += o.n;
+    }
     fn dec(&self) -> Dec {
         self.dec.as_deref().copied().unwrap_or(Dec::int(0)).add(if self.wide { self.all.dec() } else { Dec::int(self.int) })
     }
@@ -390,6 +427,31 @@ mod tests {
         let v = sum(&[V::i64(1 << 62), V::i32(1), V::i64(-(1 << 62))]);
         assert_eq!((v.t, v.el().as_i64()), (I64, Some(1)));
         assert_eq!(sum(&[V::i64(i64::MAX), V::i32(1)]).t, DOUBLE);
+    }
+    #[test]
+    fn sums_of_parts_lose_nothing() {
+        let dec = |s: &str| V::dec(Dec::parse(s).unwrap());
+        let lists = [
+            vec![V::f64(1e17), V::f64(1.0), V::f64(-1e17), V::f64(0.5)],
+            vec![V::i64(1 << 62), V::i64(1 << 62), V::i64(-(1 << 62)), V::i64(-(1 << 62))],
+            vec![V::i32(1), V::i64(2), V::str("x"), V::i32(4)],
+            vec![V::i32(1), V::f64(f64::INFINITY), V::i32(3), V::f64(2.0)],
+            vec![V::i32(7), V::f64(0.25), dec("0.1"), V::i64(i64::MAX)],
+            vec![V::str("x"), V::null(), V::i32(5), V::i32(6)],
+        ];
+        for l in lists {
+            let (mut whole, mut parts) = (Sum::ZERO, Sum::ZERO);
+            l.iter().for_each(|v| _ = whole.add(&v.el()));
+            for part in l.chunks(2) {
+                let mut s = Sum::ZERO;
+                part.iter().for_each(|v| _ = s.add(&v.el()));
+                parts.add_sum(&Sum::read(&s.bytes()).unwrap());
+            }
+            let same = |a: V, b: V| assert_eq!((a.t, a.b.to_vec()), (b.t, b.b.to_vec()));
+            same(whole.total(), parts.total());
+            same(whole.mean(false), parts.mean(false));
+        }
+        assert!(Sum::read(&[]).is_none() && Sum::read(&[1; 46]).is_none());
     }
     #[test]
     fn decimals_add_up_the_same_in_parts() {

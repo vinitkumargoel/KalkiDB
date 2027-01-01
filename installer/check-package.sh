@@ -29,7 +29,11 @@ up() {
     n=0
     until kalkidb shell --quiet --eval 1 >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt 40 ] || { cat /tmp/log; echo "WRONG: does not start"; exit 1; }; sleep .5; done
 }
-$add "$FILE"
+# settings that are there already, from install.sh, are kept, and nobody is asked about them
+mkdir -p /etc/kalkidb
+(umask 077; echo "# from before" >/etc/kalkidb/kalkidb.conf)
+$add "$FILE" </dev/null
+is "settings from before" "$(cat /etc/kalkidb/kalkidb.conf)" "# from before"
 kalkidb --version
 is "rights of the data" "$(stat -c '%U %a' /var/lib/kalkidb)" "kalkidb 700"
 is "rights of the settings" "$(stat -c '%U %a' /etc/kalkidb/kalkidb.conf)" "root 600"
@@ -45,7 +49,8 @@ if [ -d /run/systemd/system ]; then
     # an update that doesn't come up again says so
     cp /etc/kalkidb/kalkidb.conf /tmp/conf
     echo 'KALKIDB_OPTIONS="--nonsense"' >>/etc/kalkidb/kalkidb.conf
-    $again "$FILE" 2>&1 | grep -q "does not start now" || { echo "WRONG: nobody hears that the new one does not start"; exit 1; }
+    said=$($again "$FILE" 2>&1)
+    case "$said" in *"unknown option"*"does not start now"*) ;; *) echo "WRONG: nobody hears that the new one does not start, or why: $said"; exit 1 ;; esac
     cp /tmp/conf /etc/kalkidb/kalkidb.conf
     systemctl reset-failed kalkidb || true
 fi

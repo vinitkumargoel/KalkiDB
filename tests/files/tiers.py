@@ -251,6 +251,11 @@ def wrong():
         assert content(s, b, "once") == all["once"]
         w.left = 1 << 30
         assert tried(lambda: content(s, b, "always")) is None, "wrong bytes were given out"
+        # some bytes of it are compared too: what comes is right, or it isn't all there
+        for first, last in [(0, MB - 1), (1000, MB - 1), (100 * KB, 900 * KB), (MB // 2, MB // 2 + 500 * KB)]:
+            got = tried(lambda: content(s, b, "always", Range=f"bytes={first}-{last}"))
+            assert got in (None, all["always"][first:last + 1]), f"wrong bytes were given out for {first}-{last}"
+        assert tried(lambda: content(s, b, "always", PartNumber=1)) in (None, all["always"]), "wrong bytes were given out for a part"
         tried(lambda: back("always"))
         time.sleep(6)   # (long enough for what no file needs to go there)
         w.left = 0

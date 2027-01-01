@@ -357,6 +357,7 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     } else {
         vec![(key.end(false), key.end(true), home.clone())]
     };
+    let mut marks = vec![];
     if parts.iter().any(|p| p.2 != home) {
         op.stop_writes()?;
         // it was empty a moment ago
@@ -364,6 +365,8 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no longer empty"));
         }
         for s in shards.iter().filter(|s| s.0 != home && parts.iter().any(|p| p.2 == s.0)) {
+            // should this end before it is through, the shard finds by this what has been made there, and removes it
+            marks.push((s.0.clone(), op.mark(&s.0, ns, &uuid, &key.end(false), &key.end(true), true, true)?));
             moving::make(&boss.m.set(&home)?, &boss.m.set(&s.0)?, ns, ns, &uuid)?;
         }
     }
@@ -372,6 +375,8 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     w.extend(parts.iter().enumerate().map(|(i, (min, max, at))| put_chunk(&chunk(cx.srv, &uuid, min, max, at, (1, i as u64)))));
     w.extend(zones);
     op.commit(&w, None)?;
+    // (one that stays goes when the shard sees to it)
+    marks.iter().for_each(|(s, id)| _ = boss.m.set(s).and_then(|s| moving::remove(&s, id)));
     o.str("collectionsharded", ns);
     Ok(())
 }

@@ -3,15 +3,16 @@
 //! It has a thread of its own, since the other end can be slow, and nothing else should wait for that. An hour lies between two looks at all
 //! rules, as with the rules that delete. A tier that doesn't answer is left alone for a while, and its files stay where they are.
 use super::super::list::Start;
+use super::super::locks;
 use super::super::rules::{self, Rule};
 use super::super::tend::Times;
 use super::super::{Card, Far, Files};
 use super::cloud::{Cloud, Reader, part_of};
-use super::{left, proof, settings, told};
+use super::{block_of, left, proof, settings, told};
 use crate::backups::restore::RESTORED;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
-use crate::base::hash::{Md5, hex, md5};
+use crate::base::hash::{Md5, hex};
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::doors::web_server::lock;
@@ -191,7 +192,8 @@ impl Mover {
         let mut from = Start::At(prefix.into());
         loop {
             let cards = files.cards_with_tags(bucket, prefix, &from, BATCH)?;
-            let (n, now) = (cards.len(), now_ms());
+            // (one that is set ahead makes no file old: locks.rs)
+            let (n, now) = (cards.len(), locks::now());
             from = cards.last().map_or(Start::End, |c| Start::After(c.key.clone()));
             let due = cards.into_iter().filter_map(|card| Some(Due { to: rules::place_of(all, &card, now)?.into(), card, old: false })).collect();
             self.move_all(due, moved);
@@ -215,7 +217,7 @@ impl Mover {
                             c.tags = files.version(bucket, &c.key, c.version_id())?.map_or(vec![], |c| c.tags);
                         }
                     }
-                    due.extend(rules::places_of_old(all, &key, now_ms()).into_iter().map(|(i, to)| Due { card: key[i].clone(), to: to.into(), old: true }));
+                    due.extend(rules::places_of_old(all, &key, locks::now()).into_iter().map(|(i, to)| Due { card: key[i].clone(), to: to.into(), old: true }));
                 }
                 if let Some(v) = v.filter(|v| v.latest || !held.is_empty()) {
                     held.push(v.card);
@@ -274,8 +276,10 @@ impl Mover {
     /// False: it is another file by now, or can't be moved yet, and stays.
     fn move_one(&self, files: &mut Files, d: &Due) -> Res<bool> {
         let c = &d.card;
+        // (a list doesn't give all that a card says)
+        let place = |c: &Card| c.far.as_ref().map(|f| f.name.clone());
         let now = if d.old { files.version(&c.bucket, &c.key, c.version_id())? } else { files.card(&c.bucket, &c.key)? };
-        let Some(card) = now.filter(|n| (&n.etag, n.at, &n.version, &n.far) == (&c.etag, c.at, &c.version, &c.far)) else { return Ok(false) };
+        let Some(card) = now.filter(|n| (&n.etag, n.at, &n.version, place(n)) == (&c.etag, c.at, &c.version, place(c))) else { return Ok(false) };
         // (an upload that made it and has not quite ended would still need what is here)
         if files.in_parts(&card) {
             return Ok(false);
@@ -283,7 +287,7 @@ impl Mover {
         let Some(cloud) = settings::cloud(&self.srv, &d.to)? else { return err(HOST_UNREACHABLE, "there is no tier with this name") };
         let making = left::begin(files, &d.to, format!("{}/{}", card.bucket, hex(&random_bytes::<16>())), &card)?;
         let r = copy(files, &cloud, &card, &making.0);
-        let far = |sums| Far { tier: d.to.clone(), name: making.0.clone(), lens: if card.lens().len() > 1 { card.lens() } else { vec![] }, sums, first: card.first().unwrap_or_default() };
+        let far = |(sums, block)| Far { tier: d.to.clone(), name: making.0.clone(), lens: if card.lens().len() > 1 { card.lens() } else { vec![] }, sums, block, first: card.first().unwrap_or_default() };
         match r.and_then(|sums| if self.may() { files.swap_content(&card, far(sums)) } else { Ok(false) }) {
             Ok(true) => {
                 // it is there, and its card says so on a majority of the members
@@ -314,21 +318,35 @@ fn prefixes(rules: &[Rule], is_in: impl Fn(&Rule) -> bool) -> Vec<String> {
     }
     o
 }
-/// Copies the content of a file there, and sees that it has come. Gives the checksums of its parts. An error with HOST_UNREACHABLE: the tier didn't
+/// Copies the content of a file there, and sees that it has come. Gives the checksums of its blocks, and how long those are. An error with HOST_UNREACHABLE: the tier didn't
 /// take it.
-fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<Vec<i64>> {
+fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<(Vec<i64>, u64)> {
     static ONE: Mutex<()> = Mutex::new(());
     let _alone = (part_of(card.size) > LARGE).then(|| lock(&ONE));
     let (mut sum, mut first, mut last, mut own) = (Md5::new(), vec![], vec![], None);
     let mut notes = Files::lasting(&files.srv);
-    let mut sums = vec![];
+    let mut sums = proof::Sums::new(card.size);
+    // What an older version has moved can only be compared as a whole, so it is read in one go. The checksums that it gets here must not be those
+    // of something else, and the object that it comes from is deleted after this.
+    let mut whole = match &card.far {
+        Some(_) if block_of(card).is_none() => {
+            if proof::ends_by_etag(card).is_none() {
+                return err(DAMAGED, "nothing says whether its content is still what was stored");
+            }
+            Some(files.open(card, 0, card.size)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "it was changed meanwhile"))?)
+        }
+        _ => None,
+    };
     let r = cloud.put(
         name,
         card.size,
         &mut |a, b| {
             let mut part = Vec::with_capacity((b - a) as usize);
             // (the blob store compares what it reads with its checksums)
-            let read = files.open(card, a, b).and_then(|r| r.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "it was changed meanwhile"))).and_then(|mut r| Ok(r.read_to_end(&mut part)?));
+            let read = match &mut whole {
+                Some(r) => r.take(b - a).read_to_end(&mut part).map_err(Err::from),
+                None => files.open(card, a, b).and_then(|r| r.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "it was changed meanwhile"))).and_then(|mut r| Ok(r.read_to_end(&mut part)?)),
+            };
             match read {
                 Ok(n) if n as u64 == b - a => {}
                 r => {
@@ -337,7 +355,7 @@ fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<V
                 }
             }
             sum.add(&part);
-            sums.push(proof::sum_of(md5(&part)));
+            sums.add(&part);
             if a == 0 {
                 first = part[..part.len().min(ENDS as usize)].to_vec();
             }
@@ -362,5 +380,5 @@ fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<V
     if size != card.size || read(0, n)? != first || read(size - last.len() as u64, size)? != last {
         return err(HOST_UNREACHABLE, "what has come there is not what was sent");
     }
-    Ok(sums)
+    Ok(sums.done())
 }

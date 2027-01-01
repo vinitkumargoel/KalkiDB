@@ -97,6 +97,10 @@ impl Log {
     pub fn allow(&self, term: Option<u32>) {
         self.tail.lock().unwrap().writing = term;
     }
+    /// The term it writes in, if it may.
+    pub fn writing(&self) -> Option<u32> {
+        self.tail.lock().unwrap().writing
+    }
     /// The newest record's optime and term.
     pub fn last(&self) -> Stamp {
         self.tail.lock().unwrap().last

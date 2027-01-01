@@ -1,6 +1,5 @@
 //! Commands that change documents that are there: update and delete, and what all writes share.
 use crate::base::work;
-use crate::base::cluster_part::{self, Part};
 use crate::base::err::*;
 use crate::base::events::{self, Event};
 use crate::commands::{admin, check, status, users};
@@ -88,11 +87,9 @@ pub fn may_write(cx: &Cx, db: &str, name: &str) -> Res<()> {
     if db == "local" && name == "oplog.rs" && cx.srv.db.log.replicated() {
         return err(INVALID_NAMESPACE, "cannot write to local.oplog.rs");
     }
-    // what a collection with a new shard key is called while it is filled
-    let filling = cluster_part::part() == Part::Shard && name.starts_with("system.resharding.");
     match name {
         "system.profile" | "system.views" => err(INVALID_NAMESPACE, format!("cannot write to {db}.{name}")),
-        _ if name.starts_with("system.") && !crate::storage::store::plain_system(db, name) && !filling => err(INVALID_NAMESPACE, format!("Invalid system namespace: {db}.{name}")),
+        _ if name.starts_with("system.") && !crate::storage::store::plain_system(db, name) && !crate::storage::store::filling(name) => err(INVALID_NAMESPACE, format!("Invalid system namespace: {db}.{name}")),
         _ => Ok(()),
     }
 }

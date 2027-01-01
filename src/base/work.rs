@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "embed"))]
 pub use memory::limit_indexes;
 pub use memory::{threads,
-    Bulky, Idle, MAX_VALUE, Mem, Share, beside_unpacked, bulky, columns, crowded, fits, free, freed, grow, grow_much, handed, holds, idle_too_much, in_columns, indexed, keep, large, machine, mine, on_crowd, on_shortage, part, relief, room, room_for_thread, scarce, shrunk, spare, trim, unpacked, value, value_gone, was_big, window,
+    Bulky, Idle, MAX_VALUE, Mem, Share, beside_unpacked, bulky, columns, crowded, fits, free, freed, grow, grow_much, handed, holds, idle_too_much, in_columns, indexed, keep, large, machine, mine, on_crowd, on_shortage, part, relief, room, room_for_thread, scarce, shrunk, spare, threads_at_most, threads_to_come, trim, unpacked, value, value_gone, was_big, window,
 };
 
 /// Units of work (a few nanoseconds each) between looks at the clock.
@@ -203,6 +203,35 @@ pub fn met_hurt(off: u64) {
 /// Has this thread met a damaged record since it was last asked? And where?
 pub fn hurt() -> Option<u64> {
     HURT.take().checked_sub(1)
+}
+thread_local! {
+    /// What this thread reads is stored elsewhere under a checksum of its own, or tells what may be deleted.
+    static CAREFUL: Cell<bool> = const { Cell::new(false) };
+}
+#[inline]
+pub fn careful() -> bool {
+    CAREFUL.get()
+}
+/// Every document that this thread reads is compared with its checksum while this lives, also in files that have been checked before.
+#[must_use]
+pub struct Careful(bool);
+impl Careful {
+    pub fn on() -> Careful {
+        Careful::is(true)
+    }
+    /// For a thread that helps one that is, or a command that goes on.
+    pub fn is(yes: bool) -> Careful {
+        Careful(CAREFUL.replace(yes))
+    }
+}
+impl Drop for Careful {
+    fn drop(&mut self) {
+        CAREFUL.set(self.0);
+    }
+}
+/// From here on the running command is careful until it ends.
+pub fn be_careful() {
+    CAREFUL.set(true);
 }
 /// An error if it has, for whoever is about to store what comes of what this thread has read: that would get a checksum of its own, go to all
 /// members, and pass for intact from then on.

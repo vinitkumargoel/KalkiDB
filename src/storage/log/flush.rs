@@ -5,7 +5,7 @@ use std::io;
 use std::fs::File;
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
-use super::{CHUNK, FILL, Log, Part, SEG, SPINS, STANDS};
+use super::{CHUNK, FILL, Log, Part, SEG, SHDR, SPINS, STANDS};
 use super::append::Tail;
 use super::memory::{COLD, millis, waited};
 use std::sync::atomic::Ordering::*;
@@ -106,6 +106,11 @@ impl Log {
         let run = || -> io::Result<()> {
             // (else they are there already)
             for p in parts.iter().filter(|_| !sys::DIRECT) {
+                if p.from == SHDR {
+                    // The disk may write the pages of records before that of the header. After a power cut a file with something in it and no
+                    // header is taken for a damaged one, so the header goes first.
+                    p.file.sync_data()?;
+                }
                 p.file.write_all_at(self.bytes(p.slot, p.from, p.to), p.from)?;
                 let (a, b) = (p.from / CHUNK * CHUNK, if p.last { SEG } else { p.to / CHUNK * CHUNK });
                 if a < b {

@@ -13,6 +13,12 @@ use std::time::{Duration, Instant};
 const NOW: Duration = Duration::ZERO;
 const SECOND: Duration = Duration::from_secs(1);
 
+/// Do so many members hear this one without being able to reach it that they could elect another without it?
+fn cut_off(st: &State, c: &Config) -> bool {
+    let limit = st.timeout();
+    st.rest().filter(|(_, m, x)| m.vote() && x.up(limit) && x.cut).count() >= c.majority()
+}
+
 impl Repl {
     /// Runs for as long as the server does: finds this member in the configuration, and holds elections.
     pub fn run(&self, srv: &Arc<Server>) {
@@ -69,35 +75,45 @@ impl Repl {
         if let Some(t) = st.election.still_frozen() {
             return t.min(SECOND);
         }
+        // one that hears the others but can't be reached by them would be no use as primary
+        if cut_off(&st, &c) {
+            return SECOND;
+        }
         if st.primary_up() { self.look_past_primary(srv, st, &c, me) } else { self.look_for_primary(srv, st, &c) }
     }
     /// Another member has a newer configuration.
-    fn take_offer(&self, srv: &Server, st: MutexGuard<State>, c: Config) {
+    fn take_offer<'a>(&'a self, srv: &Server, mut st: MutexGuard<'a, State>, c: Config) {
         if st.kept.config.as_ref().is_some_and(|old| !c.newer(old)) {
             return;
         }
-        drop(st);
-        let me = self.find_me(srv, &c);
-        let mut st = self.lock();
+        let mut me = self.same_place(&st, &c);
+        if me.is_none() {
+            // (the addresses of the others are known, if it was a member. This must not take longer than it has to: nobody holds elections meanwhile)
+            let old = st.kept.config.clone().filter(|_| st.me.is_some());
+            let known: Vec<&str> = old.iter().flat_map(|o| &o.members).map(|m| &m.host[..]).collect();
+            drop(st);
+            me = self.find_me(&c, &known);
+            st = self.lock();
+        }
         if st.kept.config.as_ref().is_none_or(|old| c.newer(old))
             && let Err(e) = self.adopt(srv, &mut st, c, me)
         {
             eprintln!("replication: cannot store the new configuration: {}", e.msg);
         }
     }
-    /// Looks for this member in the configuration that it has.
+    /// Looks for this member in the configuration that it has. One that is not in it goes on looking: it may only not have reached itself when it
+    /// got it.
     fn find_place(&self, srv: &Server, st: MutexGuard<State>, c: Config) -> Duration {
-        if st.role == Role::Removed {
-            return SECOND;
-        }
         drop(st);
-        let me = self.find_me(srv, &c);
+        let me = self.find_me(&c, &[]);
         let mut st = self.lock();
         if st.kept.config.as_ref() != Some(&c) || st.me.is_some() {
             return NOW;
         }
         if me.is_none() {
-            eprintln!("replication: none of the members in the configuration is this server; trying again");
+            if st.role != Role::Removed {
+                eprintln!("replication: none of the members in the configuration is this server; trying again");
+            }
             return Duration::from_secs(5);
         }
         self.join(srv, &mut st, me);
@@ -109,6 +125,11 @@ impl Repl {
         let there = c.members[me].vote() as usize + st.rest().filter(|(_, m, x)| m.vote() && x.up(limit)).count();
         if there < c.majority() {
             eprintln!("replication: cannot see a majority of the members");
+            self.step_down(srv, st);
+            return NOW;
+        }
+        if cut_off(st, c) {
+            eprintln!("replication: a majority of the members cannot reach this one, although it hears them");
             self.step_down(srv, st);
             return NOW;
         }

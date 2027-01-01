@@ -304,6 +304,10 @@ impl<'a> Turn<'a> {
             failpoint::command(cx)?;
         }
         cx.common()?;
+        // What these read they store again. (an update asks of each document that it changes)
+        if cx.writes() && matches!(cx.name, "aggregate" | "mapReduce" | "cloneCollectionAsCapped" | "convertToCapped") {
+            work::be_careful();
+        }
         if self.part != Part::Router {
             cx.takes_buckets()?;
         }

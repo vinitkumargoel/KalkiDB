@@ -32,6 +32,7 @@ pub use collections::{check_key, holds, listed_uuid, serves};
 use chunks::{merge, move_chunk, split};
 use collections::{refine, shard_collection};
 use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
+pub use shards::follow_members;
 use shards::{add_shard, create_database, enable_sharding, list_shards, remove_shard, shard_map};
 use zones::{add_zone, check, remove_zone, zone_range};
 
@@ -289,7 +290,7 @@ impl<'a> Boss<'a> {
         loop {
             // others may change the same collections of config, or be the first to make them
             match self.try_commit(guard, writes) {
-                Err(e) if e.code == WRITE_CONFLICT && n < 200 => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) if e.code == WRITE_CONFLICT && n < 200 => crate::base::waits::pause(Duration::from_millis(5)),
                 r => return r,
             }
             n += 1;
@@ -413,8 +414,8 @@ impl Op<'_> {
         self.stop_writes()?;
         self.tell(|o| o.bool("reads", true)).map(|_| ())
     }
-    /// Commits, with nobody reading or writing meanwhile. `v`: the version that the shards which gave something away had last.
-    fn commit(mut self, writes: &[Edit], v: Option<u64>) -> Res<()> {
+    /// Commits, with nobody reading or writing meanwhile. `v`: the version that the shards which gave something away had last, and of what.
+    fn commit(mut self, writes: &[Edit], v: Option<(u64, V)>) -> Res<()> {
         // a shard may have kept this waiting for longer than who asked has waited
         work::look()?;
         self.still()?;
@@ -424,13 +425,14 @@ impl Op<'_> {
         self.end(v);
         Ok(())
     }
-    fn end(&self, v: Option<u64>) {
+    fn end(&self, v: Option<(u64, V)>) {
         for s in &self.from {
             let d = doc(|o| {
                 o.str("_unblock", &self.ns);
                 o.str("id", &self.id);
-                if let Some(v) = v {
-                    o.i64("v", v as i64);
+                if let Some((v, of)) = &v {
+                    o.i64("v", *v as i64);
+                    o.raw(of.t, b"e", &of.b);
                     put_majority(o);
                 }
                 o.str("$db", "admin");
@@ -679,7 +681,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 return err(STALE_CONFIG, format!("{ns} is being changed"));
             }
             work::look()?;
-            std::thread::sleep(Duration::from_millis(20));
+            crate::base::waits::pause(Duration::from_millis(20));
         }
     }
     let pending = |n: &str| state::one(&srv.db, "config.pending", n);
@@ -752,7 +754,7 @@ fn may_take(boss: &Boss, id: &str) -> Res<()> {
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.
 pub fn run(srv: &Arc<Server>) {
     while !crate::base::stop::stopped() {
-        std::thread::sleep(Duration::from_millis(300));
+        crate::base::waits::pause(Duration::from_millis(300));
         if !srv.db.log.can_write() {
             continue;
         }
@@ -767,7 +769,9 @@ pub fn run(srv: &Arc<Server>) {
                     continue;
                 }
             }
-            if let Err(e) = Boss::new(srv).and_then(|b| carry_out(&b, &d)) {
+            if let Err(e) = Boss::new(srv).and_then(|b| carry_out(&b, &d))
+                && !mesh::deposed(e.code)
+            {
                 crate::base::report::say('W', "SHARDING", &format!("carrying out {}: {}", opt_str(&d, "do").unwrap_or(""), e.in_log()));
             }
         }

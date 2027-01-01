@@ -363,18 +363,36 @@ impl Config {
         if self.members.iter().any(|m| m.arbiter && !m.tags.is_empty()) {
             return no("Cannot set tags on arbiters.");
         }
-        if !self.members.iter().any(|m| m.electable()) {
+        // (also while it is new: a server has to be able to read whatever its set has, or it could not even be given another one)
+        if !self.members.iter().any(|m| !m.arbiter && m.priority > 0.0) {
             return no("Replica set configuration must contain at least one non-arbiter member with priority > 0");
         }
         Ok(())
     }
+    /// Could one of these members be primary, as things are? `up`: is the one at this place there? For a change that is about to be made.
+    pub fn can_lead(&self, up: impl Fn(usize, &Member) -> bool) -> Res<()> {
+        let led = self.members.iter().enumerate().filter(|(_, m)| m.electable());
+        if led.clone().next().is_none() {
+            return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, "No member could be primary: new ones, and those with a new address that are not the same server, have to get the data first. Leave a member with priority > 0 that has it, and change that once the others are secondaries");
+        }
+        if !led.clone().any(|(i, m)| up(i, m)) {
+            let names: Vec<&str> = led.map(|(_, m)| &m.host[..]).collect();
+            return err(NODE_NOT_FOUND, format!("No member that is there could be primary: only {} could, and can't be reached", names.join(", ")));
+        }
+        Ok(())
+    }
+    /// With an arbiter among few members a majority may be out of reach for writes. Those that say nothing are confirmed by one member then.
+    pub fn is_thin(&self) -> bool {
+        let arbiters = self.members.iter().filter(|m| m.vote() && m.arbiter).count();
+        arbiters > 0 && self.voters() - arbiters <= self.majority()
+    }
     /// Members with a vote that `old` lacks have to get the data first, except arbiters, which have none. Until the primary sees that
-    /// they do, they count like members without a vote; so do those that had no vote until now. A member whose address changes is no new one. What a
-    /// client sends says nothing of this.
-    pub fn welcome(&mut self, old: &Config, force: bool) {
+    /// they do, they count like members without a vote; so do those that had no vote until now. A forced change is made where a majority is
+    /// lost, and all votes in it count. `others`: ids under which there is another server than before. What a client sends says nothing of this.
+    pub fn welcome(&mut self, old: &Config, force: bool, others: &[i64]) {
         for m in &mut self.members {
             let was = old.members.iter().find(|x| x.id == m.id);
-            m.fresh = m.votes > 0 && !m.arbiter && was.map_or(!force, |w| w.fresh || w.votes == 0 && !force);
+            m.fresh = !force && m.votes > 0 && !m.arbiter && (others.contains(&m.id) || was.is_none_or(|w| w.fresh || w.votes == 0));
         }
     }
     /// What clients are shown.
@@ -434,6 +452,9 @@ impl Config {
         v.dedup();
         v.len()
     }
+    fn ids_of_voters(&self) -> Vec<i64> {
+        self.members.iter().filter(|m| m.vote()).map(|m| m.id).collect()
+    }
     pub fn voters(&self) -> usize {
         self.members.iter().filter(|m| m.vote()).count()
     }
@@ -464,7 +485,7 @@ impl Config {
         self.id.is_some_and(|own| id.is_some_and(|id| id != own))
     }
     /// Checks a change made with replSetReconfig.
-    pub fn may_follow(&self, old: &Config, force: bool) -> Res<()> {
+    pub fn may_follow(&self, old: &Config, force: bool, others: &[i64]) -> Res<()> {
         let no = |m: String| err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, m);
         if self.id.is_some() && old.id.is_some() && self.id != old.id {
             let h = |c: &Config| crate::base::hash::hex(&c.id.unwrap());
@@ -494,11 +515,15 @@ impl Config {
             }
         }
         if !force {
-            // two majorities that need not share a member could both decide
-            let voters = |c: &Config| c.members.iter().filter(|m| m.vote()).map(|m| m.id).collect::<Vec<_>>();
-            let (a, b) = (voters(self), voters(old));
-            if a.iter().filter(|x| !b.contains(x)).count() + b.iter().filter(|x| !a.contains(x)).count() > 1 {
-                return no("Non force replica set reconfig can only add or remove at most 1 voting member.".into());
+            // two majorities that need not share a member could both decide. (Another server under the id of an old one is another voter)
+            let (a, b) = (self.ids_of_voters(), old.ids_of_voters());
+            let (came, went) = (a.iter().filter(|x| !b.contains(x) || others.contains(x)).count(), b.iter().filter(|x| !a.contains(x) || others.contains(x)).count());
+            if came + went > 1 {
+                return no(if others.is_empty() {
+                    "Non force replica set reconfig can only add or remove at most 1 voting member.".into()
+                } else {
+                    "Non force replica set reconfig can only add or remove at most 1 voting member. A new address counts as one more and one less, unless the same server answers at the old and at the new one: give one member a new address at a time, and take out an arbiter before you add the new one.".into()
+                });
             }
         }
         Ok(())
@@ -536,22 +561,42 @@ mod tests {
         let old = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1)])).unwrap();
         let mut c = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1), (3, "d:1", 1), (4, "e:1", 1)])).unwrap();
         c.version = 2;
-        c.welcome(&old, false);
+        c.welcome(&old, false, &[]);
         assert!(c.members.iter().map(|m| m.fresh).eq([false, false, false, true, true]) && c.majority() == 2 && !c.members[3].electable());
-        assert!(c.may_follow(&old, false).is_ok()); // no majority changes, however many come
+        assert!(c.may_follow(&old, false, &[]).is_ok()); // no majority changes, however many come
         assert_eq!(Config::parse(&c.to_doc()).unwrap(), c);
         assert!(!Config::parse(&c.shown()).unwrap().members[3].fresh);
         let mut next = Config::parse(&c.shown()).unwrap(); // as a client sends it back
-        next.welcome(&c, false);
+        next.welcome(&c, false, &[]);
         assert!(next.members[3].fresh && !next.members[0].fresh);
         next.members[3].fresh = false;
         next.version = 3;
-        assert!(next.may_follow(&c, false).is_ok() && next.majority() == 3);
+        assert!(next.may_follow(&c, false, &[]).is_ok() && next.majority() == 3);
         next.members[4].fresh = false;
-        assert!(next.may_follow(&c, false).is_err());
+        assert!(next.may_follow(&c, false, &[]).is_err());
         let mut moved = Config::parse(&doc(&[(0, "x:1", 1), (1, "y:1", 1), (2, "z:1", 1)])).unwrap();
-        moved.welcome(&old, false);
-        assert!(moved.voters() == 3);
+        moved.version = 2;
+        moved.welcome(&old, false, &[]);
+        assert!(moved.voters() == 3 && moved.may_follow(&old, false, &[]).is_ok());
+        // other servers behind the same ids: one may come, and counts once it has the data
+        moved.welcome(&old, false, &[2]);
+        assert!(moved.voters() == 2 && moved.may_follow(&old, false, &[2]).is_ok() && moved.can_lead(|i, _| i == 1).is_ok() && moved.can_lead(|i, _| i == 2).is_err());
+        moved.welcome(&old, false, &[1, 2]);
+        assert!(moved.may_follow(&old, false, &[1, 2]).is_err());
+        // an arbiter has nothing to get, and would count at once
+        let with = |host: &str| {
+            let mut c = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, host, 1)])).unwrap();
+            (c.members[2].arbiter, c.members[2].priority, c.version) = (true, 0.0, 2 - (host == "c:1") as i64);
+            c
+        };
+        assert!(with("z:1").may_follow(&with("c:1"), false, &[2]).is_err() && with("z:1").may_follow(&with("c:1"), false, &[]).is_ok());
+        // what nobody could lead can still be read, and a forced change helps
+        let mut lone = Config::parse(&doc(&[(7, "n:1", 1)])).unwrap();
+        lone.welcome(&old, false, &[]);
+        assert!(lone.can_lead(|_, _| true).is_err() && Config::stored(&lone.to_doc()).unwrap() == lone);
+        let was = lone.clone();
+        lone.welcome(&was, true, &[]);
+        assert!(lone.can_lead(|_, _| true).is_ok());
     }
     #[test]
     fn what_is_no_number_is_refused_but_read_from_the_disk() {
@@ -589,9 +634,9 @@ mod tests {
     fn a_member_that_gets_a_vote_has_to_have_the_data_first() {
         let old = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 0)])).unwrap();
         let mut c = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1)])).unwrap();
-        c.welcome(&old, false);
+        c.welcome(&old, false, &[]);
         assert!(c.members[2].fresh && c.voters() == 2);
-        c.welcome(&old, true);
+        c.welcome(&old, true, &[]);
         assert!(!c.members[2].fresh);
     }
     #[test]
@@ -600,7 +645,7 @@ mod tests {
         let change = |m: &[(i32, &str, i32)]| {
             let mut c = Config::parse(&doc(m)).unwrap();
             c.version = 2;
-            c.may_follow(&old, false).is_ok()
+            c.may_follow(&old, false, &[]).is_ok()
         };
         assert!(change(&[(0, "a:1", 1), (1, "b:1", 1)]));
         assert!(change(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1), (3, "d:1", 1)]));

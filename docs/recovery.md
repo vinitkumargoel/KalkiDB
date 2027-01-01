@@ -60,4 +60,7 @@ With `--backupTo`, [restore on a new machine](backups.md#the-machine-is-lost): a
 
 A clock that jumps ahead ends the life of every document with an expiry date. Set `ttlMonitorEnabled` to false before you start a server on a machine whose clock you doubt.
 
+The oplog keeps its times for good, so it is slower to believe a clock. When that gets more than a day ahead while the server runs, or is more than a month past the last change at a start,
+the log of the server says so, and changes are noted without those days for an hour. Set the clock right within that hour, and nothing of it stays.
+
 In a cluster, a server takes no time from another that is more than a year ahead of its own clock. Keep all clocks right with NTP all the same: until a clock that was ahead is set right, reads and writes that have to follow those of that server can wait or fail.

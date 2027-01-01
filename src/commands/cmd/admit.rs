@@ -25,8 +25,8 @@ impl<'a> Cx<'a> {
             && let Some(t) = get(d.v, b"clusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v))
             && t > if router::on() { self.srv.cluster().clock().now() } else { self.srv.db.log.clock() }
         {
-            // up to the wall clock it moves nothing that the next write would not
-            if (t >> 32) as i64 > clock::now_ms() / 1000 && !proof::holds(d.v, t) && !self.may(&On::Cluster, "advanceClusterTime") {
+            // up to the time that the next write would get it moves nothing
+            if (t >> 32) as i64 > clock::for_log((self.srv.db.log.clock() >> 32) as i64 * 1000) / 1000 && !proof::holds(d.v, t) && !self.may(&On::Cluster, "advanceClusterTime") {
                 if self.sess.users.is_empty() {
                     return Ok(());
                 }
@@ -81,6 +81,7 @@ impl<'a> Cx<'a> {
             {
                 if t > log.ts.load(Acquire) {
                     if !log.can_write() {
+                        crate::sharding::shard::go_on(self, t)?;
                         waits::sleeps(waits::Why::Members);
                         return self.await_others();
                     }
@@ -97,6 +98,9 @@ impl<'a> Cx<'a> {
                     return self.common_view(after, true);
                 }
                 if let Some(t) = at.filter(|_| shared) {
+                    if t > log.last().ts && !log.can_write() {
+                        crate::sharding::shard::go_on(self, t)?;
+                    }
                     self.is_common(t)?;
                 }
                 let snap = txn::snapshot(&self.srv.db, at)?;
@@ -160,6 +164,9 @@ impl<'a> Cx<'a> {
             return Ok(());
         }
         db.log.ask_sync(db.log.written());
+        if after > db.log.last().ts && !db.log.can_write() {
+            crate::sharding::shard::go_on(self, after)?;
+        }
         waits::sleeps(waits::Why::Members);
         self.await_others()
     }

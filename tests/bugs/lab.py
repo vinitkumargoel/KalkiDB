@@ -145,17 +145,19 @@ def replset(n, *more):
 
 
 class Cluster:
-    """A config server, shards (sets of one member) and routers: r, routers, shards and config are clients; servers has
-    them all by name (config, s0, s1, ..., router0, ...)."""
+    """A config server, shards (sets of one member, or of `members`) and routers: r, routers, shards and config are clients; servers has
+    them all by name (config, s0, s1, ..., router0, ..., and s0b, s0c for the other members)."""
 
-    def __init__(self, shards=2, routers=1):
-        self.n, self.nr, self.servers = shards, routers, {}
+    def __init__(self, shards=2, routers=1, members=1, *more):
+        self.n, self.nr, self.members, self.more, self.servers = shards, routers, members, more, {}
 
     def _set(self, name, role):
-        s = self.servers[name] = Server(role, "--replSet", name)
-        s.name = name
-        initiate([s], name, **({"configsvr": True} if role == "--configsvr" else {}))
-        return s
+        all = [Server(role, "--replSet", name, *self.more) for _ in range(1 if role == "--configsvr" else self.members)]
+        for s, letter in zip(all, ["", "b", "c", "d"]):
+            s.name = name + letter
+            self.servers[s.name] = s
+        initiate(all, name, **({"configsvr": True} if role == "--configsvr" else {}))
+        return all[0]
 
     def __enter__(self):
         config = self._set("config", "--configsvr")

@@ -457,10 +457,7 @@ impl Files {
     /// blob. An error with the code NO_MATCHING_DOCUMENT: the file was replaced or deleted meanwhile, so read its card once more.
     /// `sees` gets all bytes on their way, for a checksum.
     pub fn copy_content(&self, card: &Card, from: u64, to: u64, mut sees: impl FnMut(&[u8])) -> Res<(Vec<Piece>, [u8; 16])> {
-        // (what was moved is compared part by part, and the last bytes of each are needed for that)
-        let (begin, end) = if card.far.is_some() { tiers::whole_parts(card, from, to) } else { (from, to) };
-        let mut source = self.open(card, begin, end)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
-        io::copy(&mut source.by_ref().take(from - begin), &mut io::sink())?;
+        let mut source = self.open(card, from, to)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
         let (mut blob, mut md5, mut b) = (self.blobs().begin(), Md5::new(), vec![0; COPIED.min((to - from) as usize)]);
         let mut left = to - from;
         while left > 0 {
@@ -474,7 +471,6 @@ impl Files {
             blob.add(&b[..n])?;
             left -= n as u64;
         }
-        io::copy(&mut source, &mut io::sink())?;
         let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
         Ok((pieces, md5.done()))
     }

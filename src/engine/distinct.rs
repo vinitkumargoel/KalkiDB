@@ -232,7 +232,7 @@ impl Leap {
             let mut fetch = || {
                 *doc.get_or_insert_with(|| {
                     docs = 1;
-                    d.doc(&db.log, id).unwrap()
+                    d.doc(&db.log, id).unwrap_or(EMPTY)
                 })
             };
             let old = aside.as_mut().is_some_and(|(seen, met)| {

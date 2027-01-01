@@ -1,11 +1,12 @@
 //! `kalkidb backup`: what is in an archive, and whether all of it is still what was written.
 use crate::backups::archive::{Archive, Full, Line, Piece, cut_off, object_of, spans};
 use crate::backups::common::{Place, common};
+use crate::backups::from_archive::later;
 use crate::backups::moment::{Before, second_of};
 use crate::backups::vault::Key;
 use crate::backups::volumes::{self, Joined, Saved};
 use crate::base::stop::quit;
-use crate::replication::member::order;
+use crate::replication::member::{get_stamp, order};
 use crate::replication::records;
 use crate::storage::blobs::sound;
 use crate::storage::log::Stamp;
@@ -50,7 +51,6 @@ pub fn command(mut args: impl Iterator<Item = String>) {
         return println!("{HELP}");
     }
     let (mut from, mut keys, mut before) = (vec![], vec![], None);
-    let mut by_time = None;
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("backup: {k} needs a value")));
@@ -58,8 +58,7 @@ pub fn command(mut args: impl Iterator<Item = String>) {
             "--from" => from.push(val()),
             "--before" if what == "common" => {
                 let at = Before::parse(&val()).unwrap_or_else(|e| quit(e));
-                by_time = Some(at).filter(|b| matches!(b, Before::Time(_))).map(Before::ms);
-                before = Some(at.in_cluster());
+                before = Some(at);
             }
             "--backupKey" => {
                 let file = val();
@@ -82,7 +81,7 @@ pub fn command(mut args: impl Iterator<Item = String>) {
     };
     if what == "common" {
         let all = (0..from.len()).map(|i| Place { at: from[i].clone(), key: keys.get(i).or(keys.first()).map(|k| k.1.clone()), archive: open(i) }).collect();
-        return common(all, before, by_time).unwrap_or_else(|e| quit(e));
+        return common(all, before).unwrap_or_else(|e| quit(e));
     }
     let (a, from) = (open(0), &from[0]);
     let r = match &what[..] {
@@ -114,6 +113,9 @@ fn list(a: &Archive) -> io::Result<()> {
             let to = if n + 1 == spans.len() && cut.is_none() { time(told.max(second_of(&s.to))) } else { moment(&s.to) };
             println!("    from {} to {to}", moment(&s.from));
         }
+        if i + 1 == lines.len() {
+            later(a, &lines, l)?.iter().for_each(|m| println!("  {m}"));
+        }
         for p in a.leaps(&l.id)? {
             println!("  Note: the clock of the server was set back from {} to {}. Times between these came twice: restore says what to give instead. Moments shown here can be from the time when it was ahead", time(p.before), time(p.after));
         }
@@ -130,9 +132,17 @@ fn list(a: &Archive) -> io::Result<()> {
             println!("  WARNING: what says how far this line goes is missing. If its newest changes are missing too, nothing else tells");
         }
         println!("  Full backups: {}", fulls.len());
+        let mut ahead = 0;
         for f in &fulls {
-            let bytes = a.vault.get_doc(&f.name).map(|d| size(opt_int(&d, "bytes", 0) as u64)).unwrap_or_else(|e| format!("can't be read: {e}"));
+            let d = a.vault.get_doc(&f.name);
+            if let Some(s) = d.as_ref().ok().map(|d| get_stamp(d, "end")).filter(|s| s.ts > 0 && s.wall > 0) {
+                ahead = (second_of(&s) - s.wall) / 1000;
+            }
+            let bytes = d.map(|d| size(opt_int(&d, "bytes", 0) as u64)).unwrap_or_else(|e| format!("can't be read: {e}"));
             println!("    {}  {bytes}", time(f.wall));
+        }
+        if ahead > 5 {
+            println!("  Note: the moments above are {ahead} seconds ahead of this server's clock. The clock of another server of the cluster is ahead, or this one's was");
         }
         println!("  Changes: {} in {} files", size(parts.iter().map(|p| p.bytes).sum()), parts.len());
     }

@@ -63,14 +63,14 @@ whole filter and update, how many documents it finds, and the first three of the
 - **It happens with your rights.** You need the right to do the same yourself, and to manage users. The agent's own role never gets it.
 - After 24 hours a request expires. An agent can have 20 of them waiting. Those of an agent that was stopped can't be approved.
 
-An update or delete needs a filter that isn't empty, never adds a document, and is refused if it finds more documents than the limit below. Documents over 7 MB can't be changed by agents.
+An update or delete needs a filter that isn't empty, never adds a document, and is refused if it finds more documents than the limit below. Documents over 7 MB can't be changed by agents, nor made larger than that. A filter that asks who runs it (`$$USER_ROLES`) is refused.
 
 ## What has been changed
 
 *What agents did* on the page Agents lists every change, those that were refused or failed too. Each shows the agent and its program, the address, when, what it
 asked for, who approved it, and each document before and after, field by field. **Download** gives all of that as a JSON file. It also lists who made, changed or stopped an agent.
 
-- **It is written down first.** A change that can't be written down isn't made. If the server stops in the middle of one, the change is marked *Interrupted*, is not taken up again, and the documents that it may have changed stand there as they were before.
+- **It is written down first.** A change that can't be written down isn't made. If the server stops in the middle of one, the change is marked *Interrupted*, is not taken up again, and the documents that it may have changed stand there as they were before. When only the agent hangs up, a change that was begun is finished, and a search ends.
 - **Nobody can edit it through the database,** `root` included. It is in `admin.agentWrites` and `admin.agentChanges`, which only the server itself writes to. Reading them takes the right to see users besides the right to read them.
 - Somebody who can write to the server's files, or start it without `--auth`, can still change it. If you need proof against that, copy the collections to another place regularly.
 - It is kept for a year. `--agentHistory 30` keeps 30 days, and 0 everything. Set the same on all members of a replica set. Its size is about twice that of the documents that were changed.

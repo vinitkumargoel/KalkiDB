@@ -3,14 +3,14 @@ use crate::backups::archive::{Archive, Full, Line, Part, chain};
 use crate::backups::content::{self, Fetcher, Listed};
 use crate::backups::forward::{Replay, describe};
 use crate::backups::moment::{Before, Turn, time, when};
-use crate::backups::restore::{Done, failed_at, text};
+use crate::backups::restore::{Done, failed_at};
 use crate::backups::vault::Key;
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt};
 use crate::replication::member::get_stamp;
 use crate::replication::records::get_recs;
 use crate::replication::repl::Repl;
-use crate::storage::log::Stamp;
+use crate::storage::log::{Stamp, is_damage as of_files};
 use crate::storage::store::Db;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -43,9 +43,13 @@ impl Wanted {
         // the newest line that goes back far enough, and its full backups that do, newest first
         for l in lines.iter().rev() {
             let mut fulls = self.old_enough(&a, l)?;
+            if self.before.is_none() && self.line.is_none() && !fulls.is_empty() {
+                notes.extend(later(&a, &lines, l)?);
+            }
             while let Some(f) = fulls.pop() {
-                match fetch(&a, &f, stage) {
-                    Ok(listed) => return self.go_on(&a, l, &f, hosts, (stage, listed), notes),
+                // (files that are what was saved may have been damaged before that)
+                match fetch(&a, &f, stage).and_then(|listed| Ok((listed, open(stage, &f)?))) {
+                    Ok((listed, db)) => return self.go_on(&a, l, &f, hosts, (stage, listed, db), notes),
                     Err(e) if is_damage(&e) => {
                         let made = time(f.wall);
                         if fulls.is_empty() {
@@ -90,26 +94,26 @@ impl Wanted {
     fn old_enough(&self, a: &Archive, l: &Line) -> Res<Vec<Full>> {
         let fulls = a.fulls(&l.id)?;
         let Some(b) = self.before else { return Ok(fulls) };
-        let mut old = vec![];
-        for f in fulls {
+        // each holds all that the one before it does, so the newest that has nothing from then on is the last of them. (What the clock said when
+        // they were made need not go on with them.)
+        let mut fulls = fulls;
+        while let Some(f) = fulls.last() {
             let after = match b {
                 // without a log nothing says when its last change was made, but it holds none from after it was made
                 Before::Time(ms) if f.end.ts == 0 => f.wall >= ms,
-                // by the time in its name first: that needs no look inside
-                Before::Time(_) => b.reached(&f.end) || b.reached(&end_of(a, &f)?),
+                Before::Time(_) => b.reached(&end_of(a, f)?),
                 Before::Optime(_) => f.end.ts == 0 || b.reached(&f.end),
             };
-            if after {
+            if !after {
                 break;
             }
-            old.push(f);
+            fulls.pop();
         }
-        Ok(old)
+        Ok(fulls)
     }
     /// Makes the changes after a full backup whose files are there.
-    fn go_on(&self, a: &Arc<Archive>, l: &Line, f: &Full, hosts: &[String], (stage, listed): (&Path, Listed), notes: Vec<String>) -> Res<Done> {
+    fn go_on(&self, a: &Arc<Archive>, l: &Line, f: &Full, hosts: &[String], (stage, listed, db): (&Path, Listed, Arc<Db>), notes: Vec<String>) -> Res<Done> {
         let logged = f.end.ts > 0;
-        let db = Db::open(text(stage)?, logged, None).or_else(|e| failed_at(Path::new(&f.name), e))?;
         let mut done = Done::new(Some(l.name.clone()).filter(|n| !n.is_empty()), notes);
         if let (true, Some(Before::Time(ms))) = (logged, self.before) {
             one_meaning(a, l, ms)?;
@@ -149,6 +153,8 @@ impl Wanted {
         }
         if logged {
             Repl::alone_from_here(stage, stage, term)?;
+            let to = self.before.and_then(|b| if let Before::Optime(t) = b { Some(t) } else { None });
+            done.back = l.back.iter().flatten().copied().chain(to).collect();
         }
         Ok(done)
     }
@@ -178,6 +184,18 @@ impl Wanted {
         })
     }
 }
+/// What to say when a line that began before the newest one has later changes: then it may be the one that is meant.
+pub(super) fn later(a: &Archive, lines: &[Line], newest: &Line) -> io::Result<Vec<String>> {
+    let end = |l: &Line| -> io::Result<Option<Stamp>> { Ok(a.parts(&l.id)?.last().map(|p| p.to)) };
+    let own = end(newest)?.map_or(0, |s| s.ts);
+    let mut notes = vec![];
+    for l in lines.iter().take_while(|l| l.id != newest.id) {
+        if let Some(s) = end(l)?.filter(|s| s.ts > own) {
+            notes.push(format!("WARNING: this is the line that began last, {}, but the line {} has changes up to {}, which are later. --line {} brings those back", newest.id, l.id, when(&s), l.id));
+        }
+    }
+    Ok(notes)
+}
 /// An error if the clock was set back, so that changes of this time and later ones come before others that are older by it.
 fn one_meaning(a: &Arc<Archive>, l: &Line, ms: i64) -> Res<()> {
     let Some(leap) = a.leaps(&l.id)?.into_iter().rfind(|l| l.has(ms)) else { return Ok(()) };
@@ -191,6 +209,10 @@ fn one_meaning(a: &Arc<Archive>, l: &Line, ms: i64) -> Res<()> {
         }
     }
     err(INTERNAL_ERROR, turn.told(leap.before))
+}
+fn open(stage: &Path, f: &Full) -> io::Result<Arc<Db>> {
+    let at = stage.to_str().ok_or_else(|| io::Error::other("the name of the directory is not valid UTF-8"))?;
+    Db::open(at, f.end.ts > 0, None).map_err(|e| if of_files(&e) { io::Error::new(ErrorKind::InvalidData, e) } else { e })
 }
 /// Is it about this one object, so that another one may do?
 fn is_damage(e: &io::Error) -> bool {

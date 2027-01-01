@@ -9,7 +9,7 @@ use super::wire::{self, Attrs, Did, MOST_DATA, No, denied, failure, missing};
 use crate::base::clock::now_ms;
 use crate::base::hash::{Md5, hex};
 use crate::doors::files::room::{Coming, What};
-use crate::doors::files::{Card, Files, Piece};
+use crate::doors::files::{Card, Files, Piece, tiers};
 use crate::doors::s3::allow::{Act, need};
 use crate::doors::s3::traffic::{Sum, Trace};
 use crate::doors::shares::Share;
@@ -55,6 +55,8 @@ pub struct Reading {
     card: Card,
     /// Where it goes on. It has the last piece of the file in memory, and maybe the next one.
     from: Option<(Box<dyn Read + Send>, u64)>,
+    /// Of a file in cheaper storage: the block that was read last, which is right, and where it begins.
+    block: Option<(u64, Vec<u8>)>,
     kept: Share,
     used: Instant,
     trace: Trace,
@@ -62,12 +64,12 @@ pub struct Reading {
 }
 impl Reading {
     fn new(files: Files, card: Card, trace: Trace, who: String) -> Reading {
-        Reading { files, card, from: None, kept: super::KEPT.of(who), used: Instant::now(), trace, sent: 0 }
+        Reading { files, card, from: None, block: None, kept: super::KEPT.of(who), used: Instant::now(), trace, sent: 0 }
     }
     /// Gives back what it has in memory, if it was not used just now.
     pub fn rest(&mut self) {
-        if self.from.is_some() && self.used.elapsed() > IDLE {
-            self.from = None;
+        if (self.from.is_some() || self.block.is_some()) && self.used.elapsed() > IDLE {
+            (self.from, self.block) = (None, None);
             self.kept.set(0);
         }
     }
@@ -83,24 +85,52 @@ impl Reading {
             return Ok(None);
         }
         let mut b = vec![0; (len.min(MOST_DATA) as u64).min(self.card.size - at) as usize];
-        let mut from = match self.from.take().filter(|f| f.1 == at) {
-            Some((from, _)) => from,
-            None => match self.files.read(&self.card, at, self.card.size) {
-                Some(from) => from,
-                None => return failure("The file was replaced or deleted while it was read. Read it again."),
-            },
-        };
+        let holds = 2 * self.card.size.min(PART as u64) as usize;
+        self.used = Instant::now();
+        // (what comes back from there is known to be right at the end of a block, and a program may never read as far as that)
+        if let Some(n) = tiers::block_of(&self.card)
+            && self.kept.set(holds + n as usize)
+        {
+            self.read_blocks(at, &mut b, n)?;
+            self.sent += b.len() as u64;
+            return Ok(Some(b));
+        }
+        let mut from = self.take(at)?;
         from.read_exact(&mut b)?;
         self.sent += b.len() as u64;
         // (without room for it, the next read finds its place anew)
-        let (end, holds) = (at + b.len() as u64, 2 * self.card.size.min(PART as u64) as usize);
-        self.used = Instant::now();
+        let end = at + b.len() as u64;
         if end < self.card.size && self.kept.set(holds) {
             self.from = Some((from, end));
         } else {
             self.kept.set(0);
         }
         Ok(Some(b))
+    }
+    /// The content from there on.
+    fn take(&mut self, at: u64) -> Did<Box<dyn Read + Send>> {
+        match self.from.take().filter(|f| f.1 == at) {
+            Some((from, _)) => Ok(from),
+            None => self.files.read(&self.card, at, self.card.size).map_or_else(|| failure("The file was replaced or deleted while it was read. Read it again."), Ok),
+        }
+    }
+    /// Fills `b` from whole blocks of this length.
+    fn read_blocks(&mut self, mut at: u64, mut b: &mut [u8], len: u64) -> Did<()> {
+        while !b.is_empty() {
+            let begin = at / len * len;
+            if self.block.as_ref().is_none_or(|x| x.0 != begin) {
+                let (end, mut from) = ((begin + len).min(self.card.size), self.take(begin)?);
+                let mut all = self.block.take().map_or(vec![], |x| x.1);
+                all.resize((end - begin) as usize, 0);
+                from.read_exact(&mut all)?;
+                self.block = Some((begin, all));
+                self.from = (end < self.card.size).then_some((from, end));
+            }
+            let Some((_, all)) = &self.block else { continue };
+            let n = (&all[(at - begin) as usize..]).read(b)?;
+            (at, b) = (at + n as u64, &mut b[n..]);
+        }
+        Ok(())
     }
 }
 impl Drop for Reading {

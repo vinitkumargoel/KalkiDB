@@ -405,7 +405,11 @@ impl Ids {
         let h = kept(hash);
         let at = self.page(h);
         let p = self.pages.at_mut(at);
-        p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid);
+        if !p.remove(&mut self.pool, h & ((1 << p.bits().0) - 1), rid) {
+            // the _id in the document is damaged, so it is under another hash
+            let there = (0..self.pages.len()).any(|at| self.pages.at_mut(at).remove_any(&mut self.pool, rid));
+            assert!(there || !cfg!(feature = "tiny-segments"), "a document is missing from the index of _ids");
+        }
         if self.pool.loose() {
             self.pool.begin();
         }

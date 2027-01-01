@@ -37,7 +37,7 @@ const copyResult = () => {
   if (!d) return "";
   if (d.error) return alert(`<b>The backup was not made.</b> ${d.code === 13 ? "Your user may not make backups. The roles hostManager, clusterAdmin and root may." : esc(d.error)}`);
   return `<p>${state("ok", "Backup made")}</p>${facts([["Folder", `<span class="mono">${esc(d.dir)}</span>`], ["Size", `${size(d.bytes)}, of which ${size(d.copied)} had to be copied`], ["Took", `${num(d.micros / 1000)} ms`]])}
-<p class="help">It is on the same disk as the data, so it does not protect from a broken disk yet. Copy it to another machine, for example:</p>${copy(`rsync -a ${/^[\w./-]+$/.test(d.dir) ? d.dir : `'${d.dir.replaceAll("'", "'\\''")}'`} other-machine:/backups/`)}`;
+<p class="help">It is on the same disk as the data, so it does not protect from a broken disk yet. Copy it to another machine, for example:</p>${copy(`rsync -a ${/^[\w./-]+$/.test(d.dir) ? d.dir : sh(d.dir)} other-machine:/backups/`)}`;
 };
 const copyForm = () => `<form class="fields" data-form="backup"><label>Folder on the server<input class="mono" name="dir" value="${esc(BACKUP.name)}" spellcheck="false" autocomplete="off" required ${BACKUP.copying ? "disabled" : ""}><span class="help">A name that begins with "backup" goes into the data folder. A full path must be on the same disk.</span></label><div class="row"><button class="${D.saved ? "" : "main"}" ${BACKUP.copying ? "disabled" : ""}>${BACKUP.copying ? "Backing up…" : D.saved ? "Back up to folder" : "Back up now"}</button></div></form>`;
 const copyTable = () => table(["Made", "Folder", ">Size", ...typeof restoreButton === "function" ? [""] : []],
@@ -50,7 +50,7 @@ function backupPage() {
     + card("Back up to a folder", copyForm() + copyResult(), { help: "A copy of the data folder as it is at one moment. Files stored in buckets are not in it, only their names." })
     + card("Recent backups to folders", copyTable(), { help: "As the server's log tells of them. It forgets them when the server restarts; the folders stay." })
     + (typeof restoreSection === "function" ? restoreSection() : "")
-    + card("With MongoDB's tools", `<p class="help">Run these on any machine that has them.${ME.auth ? " They ask for the password." : ""}</p><div class="a-two"><div><h3>Back up</h3>${copy(`mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">Documents that are there already stay as they are. To replace whole collections instead, add <code>--drop</code>.</p>${copy(`mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</div></div>`);
+    + card("With MongoDB's tools", `<p class="help">Run these on any machine that has them.${ME.auth ? " They ask for the password." : ""}</p><div class="a-two"><div><h3>Back up</h3>${copy(`mongodump --uri ${sh(uri())} --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">Documents that are there already stay as they are. To replace whole collections instead, add <code>--drop</code>.</p>${copy(`mongorestore --uri ${sh(uri())} --gzip --archive=backup.gz`)}</div></div>`);
 }
 /** Once a second while the tab is open: how the full backup goes, and every few seconds how far behind the changes are. */
 function backupTick() {

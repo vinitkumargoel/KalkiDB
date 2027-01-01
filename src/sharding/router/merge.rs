@@ -106,7 +106,7 @@ pub fn chores(srv: &Server) {
     let m = srv.cluster();
     let mut n = 0u64;
     while !crate::base::stop::stopped() {
-        std::thread::sleep(Duration::from_millis(100));
+        crate::base::waits::pause(Duration::from_millis(100));
         m.txns.expire();
         n += 1;
         if n % 10 == 0 {

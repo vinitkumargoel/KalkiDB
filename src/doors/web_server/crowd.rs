@@ -119,6 +119,10 @@ fn limits(who: &Who, most: usize, whole: usize, guests: usize) -> Vec<Set<'_>> {
     o
 }
 impl Crowd {
+    /// How many places are taken.
+    pub fn len(&self) -> usize {
+        lock(&self.all).len()
+    }
     /// Lets one more in, if there is a place. Others who are slow may lose theirs for that.
     pub fn enter(&self, sock: &Arc<TcpStream>, who: Who, most: usize, whole: usize, guests: usize) -> Option<(u64, Arc<Flow>)> {
         let mut all = lock(&self.all);

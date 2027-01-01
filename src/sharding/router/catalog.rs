@@ -1,5 +1,6 @@
 //! Commands about collections, indexes and what is known of them.
 use crate::base::err::*;
+use crate::base::work;
 use crate::commands::cmd::{self, Cx, Kind};
 use crate::commands::rights;
 use crate::sharding::permit;
@@ -12,7 +13,7 @@ use crate::types::show;
 use super::merge::open;
 use super::send::{R, copy, have_db, know_shards, pass_on, placed, repeat, route};
 use super::LONG;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -167,9 +168,9 @@ impl<'a> R<'a, '_> {
         let end = Instant::now() + mesh::PATIENCE;
         let d = loop {
             // sent again only if it never left
-            match set.primary(end).and_then(|h| set.send(&h, &body, &[])) {
+            match set.leader(end).and_then(|h| set.send(&h, &body, &[])) {
                 Ok(s) => break s.answer(LONG).and_then(mesh::good)?,
-                Err(e) if mesh::lost(e.code) && Instant::now() < end => std::thread::sleep(Duration::from_millis(30)),
+                Err(e) if mesh::lost(e.code) && Instant::now() < end => crate::base::waits::pause(Duration::from_millis(30)),
                 Err(e) => return Err(e),
             }
         };
@@ -196,7 +197,7 @@ impl<'a> R<'a, '_> {
         });
         let set = self.m.config()?;
         let end = Instant::now() + mesh::PATIENCE;
-        set.send(&set.primary(end)?, &d, &[])?.answer(LONG).and_then(|r| mesh::safe(&d, r))
+        set.send(&set.leader(end)?, &d, &[])?.answer(LONG).and_then(|r| mesh::safe(&d, r))
     }
     /// Sends the command to one shard that has the collection.
     pub(super) fn at_seat(&mut self, o: &mut Vec<u8>) -> Res<()> {
@@ -304,6 +305,7 @@ impl<'a> R<'a, '_> {
         let replace = opt_bool(self.cx.body, "dropTarget", false);
         if let Some((db, _)) = to.split_once('.')
             && db != from.split('.').next().unwrap()
+            && self.route(&from)?.home.is_some()
         {
             have_db(self.m, &to)?;
         }
@@ -438,40 +440,93 @@ impl<'a> R<'a, '_> {
         }
         Ok(false)
     }
+    /// The collections of a database that have places of their own: which each one is, and the shards that have a part of it. As the config
+    /// servers know it now, since what this router remembers may be old, and a shard that is asked for a list would not notice.
+    fn placed(&self, db: &str) -> Res<BTreeMap<String, (Vec<u8>, BTreeSet<String>)>> {
+        let config = self.m.config()?;
+        let all = |coll: &str, f: &dyn Fn(&mut Vec<u8>)| -> Res<Vec<Vec<u8>>> {
+            let d = config.ask(
+                &doc(|o| {
+                    f(o);
+                    o.str("$db", "config");
+                }),
+                mesh::PATIENCE,
+            )?;
+            if opt_int(opt_doc(&d, "cursor"), "id", 0) != 0 {
+                return err(BSON_OBJECT_TOO_LARGE, format!("there are too many collections of {db} in config.{coll}"));
+            }
+            Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
+        };
+        let of_db = |o: &mut Vec<u8>, k: &str| {
+            o.doc(k, &doc(|o| {
+                o.str("$gte", &format!("{db}."));
+                o.str("$lt", &format!("{db}/"));
+            }));
+        };
+        let find = |coll: &'static str, filter: Vec<u8>| all(coll, &|o| {
+            o.str("find", coll);
+            o.doc("filter", &filter);
+            o.i32("batchSize", 1_000_000);
+        });
+        // one that is about to get its name on the shards is there under another until then
+        let end = Instant::now() + mesh::PATIENCE;
+        let naming = doc(|o| {
+            o.str("do", "name");
+            of_db(o, "wait");
+        });
+        while !find("ddl", naming.clone())?.is_empty() {
+            if Instant::now() > end {
+                return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("a collection of {db} is being renamed or has moved, and a shard could not be reached for that yet"));
+            }
+            work::look()?;
+            crate::base::waits::pause(Duration::from_millis(20));
+        }
+        let colls = find("collections", doc(|o| of_db(o, "_id")))?;
+        if colls.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let uuid = |d: &[u8], k: &str| get(d, k.as_bytes()).map_or(vec![], |u| u.v.to_vec());
+        let ids = V::array(colls.iter().map(|d| V::new(BIN, &uuid(d, "uuid"))));
+        let each = |o: &mut Vec<u8>| {
+            o.str("u", "$uuid");
+            o.str("s", "$shard");
+        };
+        let at = all("chunks", &|o| {
+            o.str("aggregate", "chunks");
+            let only = doc(|o| o.doc("$match", &doc(|o| o.doc("uuid", &doc(|o| o.raw(ARRAY, b"$in", &ids.b))))));
+            let once = doc(|o| o.doc("$group", &doc(|o| o.doc("_id", &doc(each)))));
+            o.raw(ARRAY, b"pipeline", &V::array([V::new(DOC, &only), V::new(DOC, &once)]).b);
+            o.doc("cursor", &doc(|o| o.i32("batchSize", 1_000_000)));
+        })?;
+        let owners = |u: &[u8]| at.iter().map(|d| opt_doc(d, "_id")).filter(|d| uuid(d, "u") == u).filter_map(|d| opt_str(d, "s").map(str::to_string)).collect();
+        Ok(colls.iter().filter_map(|d| Some((opt_str(d, "_id")?.to_string(), (uuid(d, "uuid"), owners(&uuid(d, "uuid")))))).collect())
+    }
     pub(super) fn list_collections(&mut self, o: &mut Vec<u8>) -> Res<()> {
         let db = self.cx.db.to_string();
         // before any answer that tells whether there is such a database
         let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
-        let pre = format!("{db}.");
-        let find = doc(|o| {
-            o.str("find", "collections");
-            o.doc("filter", &doc(|o| {
-                o.doc("_id", &doc(|o| {
-                    o.str("$gte", &pre);
-                    o.str("$lt", &format!("{db}/"));
-                }));
-            }));
-            o.doc("projection", &doc(|o| o.i32("_id", 1)));
-            o.i32("batchSize", 1_000_000);
-            o.str("$db", "config");
-        });
-        let placed: Vec<String> = mesh::batch(&self.m.config()?.ask(&find, mesh::PATIENCE)?).filter_map(|d| opt_str(d, "_id").map(str::to_string)).collect();
+        let mut moves = 0;
         // (it may be dropped between two tries)
         let g = repeat(self.m, &[&db], true, || {
+            let placed = self.placed(&db)?;
             let r = self.route(&db)?;
             if r.home.is_none() {
                 return Ok(None);
             }
+            // nobody at the shards notices that a collection has gone from one to another meanwhile: it would be at neither
+            let mut still = |g| {
+                moves += 1;
+                if moves < 20 && self.placed(&db)? != placed { err(STALE_CONFIG, format!("collections of {db} have moved meanwhile")) } else { Ok(Some(g)) }
+            };
             // those that the primary shard has no part of, by a shard that has one: what the primary may still have of them is old
             let mut away: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for ns in &placed {
-                let t = self.route(ns)?;
-                if let Some(t) = t.table.as_ref().filter(|t| !t.owners().contains(&r.seat())) {
-                    away.entry(t.owners()[0].to_string()).or_default().push(ns[db.len() + 1..].to_string());
+            for (ns, (_, at)) in &placed {
+                if let Some(s) = at.first().filter(|_| !at.contains(r.seat())) {
+                    away.entry(s.clone()).or_default().push(ns[db.len() + 1..].to_string());
                 }
             }
             if away.is_empty() {
-                return open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false).map(Some);
+                return open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false).and_then(&mut still);
             }
             let want = opt_doc(self.cx.body, "filter");
             let only = |how: &str, names: &[String]| {
@@ -489,7 +544,7 @@ impl<'a> R<'a, '_> {
             let mut to = vec![(r.seat().to_string(), only("$nin", &all))];
             to.extend(away.iter().map(|(s, names)| (s.clone(), only("$in", names))));
             let to: Vec<(&str, Vec<u8>)> = to.iter().map(|(s, b)| (&s[..], b.clone())).collect();
-            open(self.m, &to, vec![], 0, 0, false).map(Some)
+            open(self.m, &to, vec![], 0, 0, false).and_then(&mut still)
         })?;
         let Some(mut g) = g else { return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o) };
         let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
@@ -675,7 +730,70 @@ impl<'a> R<'a, '_> {
         Ok(())
     }
     pub(super) fn explain(&mut self, o: &mut Vec<u8>) -> Res<()> {
-        let b = self.cx.body;
+        // what the shards explain, and what is left to do here after that
+        let (mut b, mut rest) = (self.cx.body.to_vec(), vec![]);
+        for _ in 0..20 {
+            match self.explain_there(&b, &rest, o) {
+                Err(e) if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD => b = self.less_to_explain(&b, e, &mut rest)?,
+                r => return r,
+            }
+        }
+        err(VIEW_DEPTH_LIMIT_EXCEEDED, "View depth too deep or view cycle detected; maximum depth is 20")
+    }
+    /// A shard alone cannot do this command, which reads a view or other collections that are elsewhere too. This is the part that the shards
+    /// do when it runs; the stages that are done here go to `rest`.
+    fn less_to_explain(&self, b: &[u8], e: Err, rest: &mut Vec<Vec<u8>>) -> Res<Vec<u8>> {
+        let whole = self.cx.name == "aggregate";
+        let inner = if whole { b } else { opt_doc(b, "explain") };
+        let Some(first) = iter(inner).next() else { return Err(e) };
+        let of = |a: El| a.items().map(|e| e.v.to_vec()).collect::<Vec<_>>();
+        let mut p = match first.key {
+            b"aggregate" => get(inner, b"pipeline").map_or(vec![], of),
+            b"find" => of(crate::commands::users::stages(inner)?.el()),
+            b"count" | b"distinct" => vec![doc(|o| o.doc("$match", opt_doc(inner, "query")))],
+            _ => return Err(e),
+        };
+        let extra = doc(|o| o.extend_from_slice(&e.extra));
+        let view = get(&extra, b"resolvedView").filter(|v| v.t == DOC);
+        let mut coll = first.as_str().unwrap_or("").to_string();
+        let mut rule = get(inner, b"collation").filter(|c| c.t == DOC).map(|c| c.v.to_vec());
+        if let Some(v) = view {
+            coll = opt_str(v.v, "ns").and_then(|n| n.split_once('.')).map_or("", |x| x.1).into();
+            rule = get(v.v, b"collation").filter(|c| c.t == DOC).map(|c| c.v.to_vec()).or(rule);
+            p = get(v.v, b"pipeline").map_or(vec![], of).into_iter().chain(p).collect();
+        } else {
+            let reads = |s: &Vec<u8>| {
+                let mut v = vec![];
+                crate::pipeline::elsewhere::others(&V::array([V::new(DOC, s)]).el(), &mut v);
+                !v.is_empty()
+            };
+            let Some(i) = p.iter().position(reads) else { return Err(e) };
+            let mut after = p.split_off(i);
+            after.append(rest);
+            *rest = after;
+        }
+        let kept = |k: &[u8]| if first.key == b"aggregate" { !matches!(k, b"aggregate" | b"pipeline" | b"collation") } else { matches!(k, b"let" | b"hint" | b"comment" | b"maxTimeMS") };
+        let put = |o: &mut Vec<u8>| {
+            o.str("aggregate", &coll);
+            o.raw(ARRAY, b"pipeline", &V::array(p.iter().map(|s| V::new(DOC, s))).b);
+            if let Some(c) = &rule {
+                o.doc("collation", c);
+            }
+            if first.key != b"aggregate" {
+                o.doc("cursor", EMPTY);
+            }
+            iter(inner).filter(|e| kept(e.key)).for_each(|e| o.el(&e));
+        };
+        Ok(if whole {
+            doc(put)
+        } else {
+            doc(|o| {
+                o.doc("explain", &doc(put));
+                iter(b).filter(|e| e.key != b"explain").for_each(|e| o.el(&e));
+            })
+        })
+    }
+    fn explain_there(&self, b: &[u8], rest: &[Vec<u8>], o: &mut Vec<u8>) -> Res<()> {
         let inner = if self.cx.name == "aggregate" { b.to_vec() } else { opt_doc(b, "explain").to_vec() };
         let Some(first) = iter(&inner).next() else { return bad("explain needs a command") };
         let ns = format!("{}.{}", self.cx.db, first.as_str().unwrap_or(""));
@@ -691,11 +809,19 @@ impl<'a> R<'a, '_> {
             self.collate(&how, &r)?;
             let m = crate::language::query::parse_filter(q.as_deref().unwrap_or(EMPTY))?;
             let to: Vec<String> = r.sharded().map_or_else(|| vec![r.seat().to_string()], |t| t.aim(&m).iter().map(|s| s.to_string()).collect());
-            let body = self.body(&r, &[], |_| ());
+            let body = self.body_of(b, &r, &[], |_| ());
             let all = self.all_good(&to.iter().map(|s| (&s[..], body.clone())).collect::<Vec<_>>(), true)?;
             Ok((to, all))
         })?;
-        if first.key == b"aggregate" && all.len() > 1 {
+        if first.key == b"aggregate" && (all.len() > 1 || get(&all[0], b"stages").is_some() || !rest.is_empty()) {
+            if !rest.is_empty() {
+                o.str("mergeType", "mongos");
+                let p = o.begin_el(DOC, b"splitPipeline");
+                let there = get(&inner, b"pipeline").map_or(V::array([]), |p| V::new(ARRAY, p.v));
+                o.raw(ARRAY, b"shardsPart", &there.b);
+                o.raw(ARRAY, b"mergerPart", &V::array(rest.iter().map(|s| V::new(DOC, s))).b);
+                o.end(p);
+            }
             let s = o.begin_el(DOC, b"shards");
             for (n, d) in names.iter().zip(&all) {
                 let x = o.begin_el(DOC, n.as_bytes());

@@ -163,6 +163,12 @@ pub fn hide() {
     SHOWN.set(None);
 }
 
+/// Sleeps for a moment before something is tried again. Every loop of a command that does so has to sleep by this: others get its turn meanwhile.
+pub fn pause(t: Duration) {
+    crate::base::turns::leave();
+    std::thread::sleep(t);
+}
+
 /// A command that is waiting, for as long as this exists.
 pub struct Wait {
     why: Why,

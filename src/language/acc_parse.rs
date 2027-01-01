@@ -11,6 +11,8 @@ use crate::types::bson::key_str;
 const OPS: &[(&str, Op)] = &[
     ("$sum", Op::Sum),
     ("$avg", Op::Avg),
+    ("$_sumOf", Op::SumOf),
+    ("$_avgOf", Op::AvgOf),
     ("$min", Op::Min),
     ("$max", Op::Max),
     ("$first", Op::First),
@@ -141,6 +143,9 @@ fn just_one(d: &mut AccDef) -> Res<()> {
 }
 /// Reads {$accumulator: argument} for a field; None when there is no such accumulator.
 pub fn operator(field: &str, a: &El) -> Res<Option<AccDef>> {
+    if a.key == b"$_sum" {
+        return Ok(Some(AccDef { part: true, ..AccDef::new(field, Op::Sum, expr::parse(a)?) }));
+    }
     let Some(&(name, op)) = OPS.iter().find(|x| x.0.as_bytes() == a.key) else { return Ok(None) };
     match op {
         Op::Js => Ok(AccDef::new(field, op, Ex::Js(Box::new(js_use::Call::accumulator(a)?)))),

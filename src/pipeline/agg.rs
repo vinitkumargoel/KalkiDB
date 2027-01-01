@@ -189,11 +189,13 @@ impl Agg {
     /// Opens the cursor that gives the stages their documents.
     fn read(&mut self, env: &mut Env, c: Arc<Coll>, q: Query, known: Option<&mut Join>) -> Res<()> {
         // a few of many: the stage gets a random part of the collection in place of all of it
-        if let Some(sample) = self.pipe.ops.first().and_then(|o| o.s.step::<Sample>())
+        if let Some(sample) = self.pipe.ops.first_mut().and_then(|o| o.s.step_mut::<Sample>())
+            && (sample.drawn.is_none() || matches!(&q.filter, M::True))
             && q.any_order()
             && (q.skip, q.limit, q.asks) == (0, 0, 0)
             && let Some(cu) = Cursor::sample(&c, sample.size, env.run)?
         {
+            sample.known = Some(c.look()?.ids.count as u64);
             self.cursor = Some(cu);
             return Ok(());
         }

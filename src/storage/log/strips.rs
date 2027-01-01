@@ -620,7 +620,7 @@ impl Log {
                         if pass == 0 {
                             *few.entry(r.coll).or_default() += 1;
                         } else if few[&r.coll] >= LEAST {
-                            if self.is_hurt(off) {
+                            if !self.intact(off) {
                                 return Err(false); // the documents are read, and whoever does so hears of it
                             }
                             let m = all.entry(r.coll).or_insert_with(|| Making { coll: r.coll, rids: vec![], places: vec![], fields: vec![], next: vec![], whole: true });

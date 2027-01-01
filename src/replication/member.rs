@@ -40,6 +40,10 @@ pub struct Other {
     pub avoid: Option<Instant>,
     /// Since when its machine has refused connections, as one does on which no server runs.
     pub refused: Option<Instant>,
+    /// Since when it has not answered this member's own heartbeats, whether or not it sends some.
+    pub silent: Option<Instant>,
+    /// It says that it cannot reach this member, from which it hears. So its clients won't either.
+    pub cut: bool,
     /// Its data files are damaged.
     pub damaged: bool,
     /// Its disk has no room for new writes.
@@ -69,6 +73,8 @@ impl Other {
             undo: false,
             avoid: None,
             refused: None,
+            silent: None,
+            cut: false,
             damaged: false,
             full: false,
         }

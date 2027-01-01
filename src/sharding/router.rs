@@ -117,7 +117,7 @@ fn carry_out(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
         match far_off(cx, local, o) {
             // the time was chosen here, so any newer one will do as well
             Err(e) if matches!(e.code, crate::base::err::SNAPSHOT_TOO_OLD | SNAPSHOT_UNAVAILABLE) && tries < 20 && moment().is_some() && get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_none() => {
-                std::thread::sleep(Duration::from_millis(tries));
+                crate::base::waits::pause(Duration::from_millis(tries));
                 tries += 1;
                 o.truncate(start);
                 keep_options(cx);

@@ -27,6 +27,14 @@ pub use set::{OWN, PATIENCE, Sent, Set, put_left};
 /// Tells what a server knows of its cluster which server that is.
 pub fn meet(s: &Arc<Server>) {
     let _ = s.cluster().common.server.set(Arc::downgrade(s));
+    // of what was before this moment nothing is remembered
+    s.cluster().shard.marked(None, s.db.log.last().ts);
+    let srv = Arc::downgrade(s);
+    let _ = s.db.marked.set(Box::new(move |ns, ts| {
+        if let Some(s) = srv.upgrade() {
+            s.cluster().shard.marked(ns, ts);
+        }
+    }));
 }
 impl Server {
     /// What it knows about its cluster. Only for what runs nowhere else.

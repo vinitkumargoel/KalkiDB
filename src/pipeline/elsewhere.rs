@@ -226,7 +226,7 @@ impl Temp {
     }
 }
 /// Sends the statements of a write. Gives how many documents matched or were added, and the first error.
-pub fn write(at: &dyn Elsewhere, db: &str, coll: &str, insert: bool, all: Vec<V>) -> Res<(i64, Option<Err>)> {
+pub fn write(at: &dyn Elsewhere, db: &str, coll: &str, insert: bool, all: Vec<V>, passes: &dyn Fn(&Err) -> bool) -> Res<(i64, Option<Err>)> {
     let concern = at.write_concern();
     let d = at.command(db, &doc(|o| {
         o.str(if insert { "insert" } else { "update" }, coll);
@@ -234,8 +234,10 @@ pub fn write(at: &dyn Elsewhere, db: &str, coll: &str, insert: bool, all: Vec<V>
         o.bool("ordered", false);
         concern.iter().for_each(|w| o.doc("writeConcern", w));
     }))?;
-    if let Some(e) = get(&d, b"writeErrors").and_then(|a| a.items().next()) {
-        return Ok((opt_int(&d, "n", 0), Some(stmt_error(&e))));
+    let errors: Vec<Err> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).map(|e| stmt_error(&e)).collect();
+    if !errors.is_empty() {
+        let passed = errors.iter().filter(|e| passes(e)).count() as i64;
+        return Ok((opt_int(&d, "n", 0) + passed, errors.into_iter().find(|e| !passes(e))));
     }
     no_write_error(d.clone())?;
     Ok((opt_int(&d, "n", 0), None))

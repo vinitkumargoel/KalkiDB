@@ -23,6 +23,9 @@ use std::collections::{BTreeMap, VecDeque};
 pub enum Op {
     Sum,
     Avg,
+    /// The same of sums that others have begun, which `AccDef::part` gives.
+    SumOf,
+    AvgOf,
     Min,
     Max,
     First,
@@ -58,6 +61,8 @@ pub struct AccDef {
     pub ps: Vec<f64>,
     pub late: Option<Ex>,
     pub slots: bool,
+    /// A sum or an average that is a part of a larger one: it gives all there is to know, for SumOf and AvgOf.
+    pub part: bool,
 }
 
 /// Stands for the type of a value that could not be computed.
@@ -322,7 +327,7 @@ impl St {
 }
 impl AccDef {
     pub fn new(name: &str, op: Op, arg: Ex) -> AccDef {
-        AccDef { name: name.into(), op, arg, n: None, sort: vec![], ps: vec![], late: None, slots: false }
+        AccDef { name: name.into(), op, arg, n: None, sort: vec![], ps: vec![], late: None, slots: false, part: false }
     }
     /// The accumulator that counts documents.
     pub fn count(name: &str) -> AccDef {
@@ -348,7 +353,7 @@ impl AccDef {
     }
     fn begin(&self, id: &V) -> Res<St> {
         Ok(match self.op {
-            Op::Sum | Op::Avg => St::Sum(Sum::ZERO),
+            Op::Sum | Op::Avg | Op::SumOf | Op::AvgOf => St::Sum(Sum::ZERO),
             Op::Min | Op::Max | Op::First | Op::Last => St::One(None),
             Op::Push | Op::Concat => St::List(Items::new()),
             Op::AddToSet | Op::SetUnion => St::Set(Set::default(), 0),
@@ -399,13 +404,24 @@ impl AccDef {
             // the older engine is done with it, the newer one works out every value
             return if self.slots && !self.arg.safe() { v().map(|_| 0) } else { Ok(0) };
         }
+        // what comes after the first few is not looked at
+        if let St::First(l, n) = s
+            && l.n >= *n
+        {
+            return Ok(0);
+        }
         self.value(s, v()?, doc)
     }
     pub fn value(&self, s: &mut St, v: V, doc: &[u8]) -> Res<isize> {
         match s {
             St::Sum(s) => {
                 let had = s.held();
-                s.add(&v.el());
+                if matches!(self.op, Op::SumOf | Op::AvgOf) {
+                    let part = Some(&v).filter(|v| v.t == BIN).and_then(|v| Sum::read(v.b.get(5..)?));
+                    part.iter().for_each(|x| s.add_sum(x));
+                } else {
+                    s.add(&v.el());
+                }
                 return Ok(s.held() as isize - had as isize);
             }
             St::One(o) => {
@@ -447,8 +463,8 @@ impl AccDef {
     pub fn put<'v>(&self, v: impl FnOnce() -> Res<V<'v>>, doc: &[u8], o: &mut Vec<u8>) -> Res<()> {
         let v = match v() {
             Ok(v) => v,
-            // only the first document's value counts, and whether this is the first is not known here
-            Err(e) if self.op == Op::First && !self.slots && e.code > 0 => {
+            // only the values of the first documents count, and whether this is the first is not known here
+            Err(e) if (self.op == Op::First && !self.slots || self.op == Op::FirstN) && e.code > 0 => {
                 o.push(FAILED);
                 pack::num(o, e.code as u64);
                 pack::bytes(o, e.msg.as_bytes());
@@ -644,7 +660,9 @@ impl AccDef {
             St::Js(s) => self.js().finish(&mut s.borrow_mut())?,
             St::Bad(e) => return Err(e.as_ref().clone()),
             St::Sum(s) => {
-                if self.op == Op::Avg {
+                if self.part {
+                    V::own(BIN, binary(0, &s.bytes()))
+                } else if matches!(self.op, Op::Avg | Op::AvgOf) {
                     s.mean(self.slots)
                 } else {
                     s.total()

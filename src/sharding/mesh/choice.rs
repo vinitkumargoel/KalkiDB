@@ -265,7 +265,7 @@ impl Choice {
             if Instant::now() >= until || crate::base::stop::stopped() {
                 return self.set.nobody(self.want.how, &self.want.tags);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            crate::base::waits::pause(Duration::from_millis(50));
             self = self.set.choose(self.want);
         }
     }

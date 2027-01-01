@@ -214,7 +214,17 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     continue;
                 }
                 let _one = Hold::new(cx.srv, &ns)?;
-                if boss.route(&ns)?.table.is_none() && listed(&boss, s, &ns)?.is_some() {
+                // (what a move has left there is noted, and goes when nobody can be reading it any more)
+                let noted = || -> Res<bool> {
+                    let q = doc(|o| {
+                        o.str("find", "rangeDeletions");
+                        o.doc("filter", &doc(|o| o.str("nss", &ns)));
+                        o.i32("limit", 1);
+                        o.str("$db", "config");
+                    });
+                    Ok(mesh::batch(&boss.ask(s, &q, SHORT)?).next().is_some())
+                };
+                if boss.route(&ns)?.table.is_none() && listed(&boss, s, &ns)?.is_some() && !noted()? {
                     say("MisplacedCollection", "an unsharded collection is at a shard that is not the database's primary".into(), &ns, s);
                 }
             }

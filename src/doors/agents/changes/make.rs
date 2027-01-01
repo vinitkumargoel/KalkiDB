@@ -55,7 +55,13 @@ pub(super) struct Change<'a> {
 /// Makes a change as this session's user, keeps the documents from before and after, and writes down how it ended.
 pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<()>) {
     let mut m = Made::default();
+    // what was begun is finished, also when nobody waits for it any more
+    sess.gone = Default::default();
+    // both versions of a document have to fit into the trail
+    sess.largest = Some(MAX_DOC);
     let r = match w.act {
+        // (asked for before such filters were refused)
+        "update" | "delete" if super::tells_who(opt_doc(w.run, "filter")) => bad("Its filter asks for the roles of whoever approves it. Nothing was done"),
         _ if !same_target(srv, w) => bad(format!("{}.{} is not the same any more as when this was asked for: it was replaced, changed or dropped. Nothing was done", w.db, w.coll)),
         "insert" => insert(srv, sess, w, &mut m),
         "update" | "delete" => Altering::of(srv, sess, w).run(&mut m),

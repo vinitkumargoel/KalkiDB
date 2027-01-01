@@ -55,7 +55,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // the answer to a retry may need the document as it was
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });
     }
-    let changed = std::cell::Cell::new(false);
+    let (changed, largest) = (std::cell::Cell::new(false), cx.sess.largest);
     loop {
         let mark = o.len();
         let mut hit = false;
@@ -78,7 +78,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 };
                 // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
                 // refuse the command has to come before the change.
-                if !new || proj.is_none() {
+                if largest.is_none() && (!new || proj.is_none()) {
                     let at = o.len();
                     if !new {
                         o.raw(DOC, b"value", &[]);
@@ -94,6 +94,9 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     o.truncate(at);
                 }
                 let (doc, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                if let Some(most) = largest.filter(|n| doc.len() > *n) {
+                    return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {most}, which is the most that the trail of changes can hold"));
+                }
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;

@@ -11,11 +11,15 @@ pub fn of(srv: &Server) -> Vec<Job> {
     }
     match srv.mesh.as_ref().map(|m| m.part) {
         None => {}
-        Some(Part::Shard) => all.push(Job::new("sharding", |srv| shard::run(srv))),
+        Some(Part::Shard) => {
+            all.push(Job::new("sharding", |srv| shard::run(srv)));
+            all.push(Job::new("addresses", |srv| shard::each(srv, shard::follow_config)));
+        }
         Some(Part::Config) => {
             // (as large as the standard library makes them)
             all.push(Job::new("balancer", |srv| balance::run(srv)).stack(2 << 20));
             all.push(Job::new("sharding", |srv| cluster::run(srv)));
+            all.push(Job::new("addresses", |srv| shard::each(srv, cluster::follow_members)));
         }
         Some(_) => all.push(Job::new("sharding", |srv| router::chores(srv))),
     }

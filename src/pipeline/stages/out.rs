@@ -2,7 +2,7 @@
 use crate::storage::{admit::{How, fit, ready}, index::Def, oplog, options::{Options, Series}, store::{Coll, Data, Db, TEMP, internal_db, valid_db}};
 use crate::pipeline::{docs::{docs, fits}, elsewhere, env::Env, parse::{At, named}, stage::{Need, Sink, Step}};
 use crate::types::bson::*;
-use crate::base::{err::*, own::own, work::{self, Mem}};
+use crate::base::{cluster_part, err::*, own::own, work::{self, Mem}};
 use crate::language::args::{choice, fields};
 use std::sync::Arc;
 
@@ -60,9 +60,16 @@ impl Drop for Temp {
         }
     }
 }
+/// Was this collection made for an $out to fill, `far`: by a router, which goes on when a shard has another primary, or by this server?
+pub fn filled(ns: &str, far: bool) -> bool {
+    let name = ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP));
+    name.is_some_and(|x| x.len() == if far { 32 } else { 36 } && x.bytes().all(|b| b.is_ascii_hexdigit() || !far && b == b'-'))
+}
 /// Drops what an $out or convertToCapped left behind that did not come to its end, because its server crashed or is not primary any more.
+/// Those of routers have to wait on a shard (sharding/shard/clean.rs): one may be about to take the place of another collection.
 pub fn sweep(db: &Db) {
-    let made = |ns: &str| ns.split_once('.').and_then(|(_, c)| c.strip_prefix(TEMP)).is_some_and(|x| matches!(x.len(), 32 | 36) && x.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'));
+    let shard = cluster_part::part() == cluster_part::Part::Shard;
+    let made = |ns: &str| filled(ns, false) || !shard && filled(ns, true);
     let all: Vec<String> = db.catalog().map(|c| c.colls.keys().filter(|ns| made(ns)).map(|ns| ns.to_string()).collect()).unwrap_or_default();
     for ns in all {
         if !own().filling.lock().unwrap().contains(&ns)

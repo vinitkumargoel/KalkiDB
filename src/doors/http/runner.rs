@@ -7,7 +7,7 @@ use crate::base::work;
 use crate::commands::cmd::{Server, Session};
 use crate::commands::transactions::most_sessions;
 use crate::doors::run;
-use crate::doors::web_server::{Peer, Request};
+use crate::doors::web_server::{Peer, Request, Visit};
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -101,6 +101,7 @@ pub(super) struct Caller<'a> {
     pub peer: &'a Peer,
     /// Whether it still waits for the answer.
     pub there: &'a dyn Fn() -> bool,
+    pub visit: &'a Visit,
 }
 /// Runs commands one after another, as one connection would, until the time of the key is over.
 pub(super) struct Runner<'a> {
@@ -115,6 +116,7 @@ pub(super) struct Runner<'a> {
 impl<'a> Runner<'a> {
     pub fn new(c: &'a Caller<'a>) -> Runner<'a> {
         let sess = run::session(c.srv, &format!("KalkiDB HTTP {}", c.app.key.label), c.peer, Some(&c.app.key.known()));
+        c.visit.tell_gone(&sess.gone);
         Runner { c, sess, until: Instant::now() + Duration::from_secs(c.app.seconds() as u64), left: vec![], own: None }
     }
     /// The key may have been stopped or replaced since it was shown: a body can take its time, and so can the commands before this one.
@@ -202,6 +204,7 @@ impl<'a> Runner<'a> {
     }
     /// Runs what has to be done also when nobody waits any more: a transaction that failed must not keep its locks.
     pub fn finish(&mut self, end: &[u8]) {
+        self.sess.gone = Default::default();
         run::command(self.c.srv, &mut self.sess, end);
     }
 }

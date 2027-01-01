@@ -154,7 +154,7 @@ function noFiles() {
   if (F.from.length) return box("files", "There are no more files.", "This is the last page.");
   if (!F.writes) return box("files", "Nothing here yet.", "Files that are stored here appear in this list.");
   return box("upload", "Nothing here yet.", "Drop files or folders here, or choose them from your computer.", btn("upload", "Choose files", "main") + btn("upfolder", "Choose a folder"), "drops")
-    + (ME.s3Port && ME.auth ? `<div class="fbhow"><p class="help">Or from a terminal, ${btn("s3use", "once the aws command knows this server", "link")}:</p>${copy(`aws s3 cp photo.jpg s3://${F.bucket}/${F.folder} --profile kalkidb`)}</div>` : "");
+    + (ME.s3Port && ME.auth ? `<div class="fbhow"><p class="help">Or from a terminal, ${btn("s3use", "once the aws command knows this server", "link")}:</p>${copy(`aws s3 cp photo.jpg ${F.folder ? sh(`s3://${F.bucket}/${F.folder}`) : `s3://${F.bucket}/`} --profile kalkidb`)}</div>` : "");
 }
 /** What can be done with all that is chosen. It takes the place of the path. */
 function pickedBar() {

@@ -123,7 +123,7 @@ pub fn here(from: IpAddr, who: &str, own: bool) -> Result<(), Duration> {
             return left.map_or(Ok(()), Err);
         }
         drop(all);
-        std::thread::sleep(left.unwrap_or_default());
+        crate::base::waits::pause(left.unwrap_or_default());
     }
 }
 /// A password was looked at, and was right or wrong.

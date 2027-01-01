@@ -3,7 +3,8 @@
 use crate::base::err::*;
 use crate::storage::log::{DEL, NOTE, PATCH, PUT, Place, Rec, splice::Steps};
 use crate::storage::people::{Role, User};
-use crate::storage::store::{Catalog, Changing, Coll, Data, Db};
+use crate::storage::txn::agreed_for;
+use crate::storage::store::{RANGES, Catalog, Changing, Coll, Data, Db};
 use crate::types::bson::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -29,6 +30,11 @@ fn sure<T>(r: Res<T>) -> T {
     r.unwrap_or_else(|e| crate::base::fail::stop(format_args!("a change made by another member could not be carried out: {}", e.msg)))
 }
 fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
+    if *c.ns == *RANGES
+        && let Some(f) = db.marked.get()
+    {
+        f(if r.kind == PUT { opt_str(r.data, "nss") } else { None }, p.ts);
+    }
     let go = |d: &mut Changing| {
         let put = |_, _, _: &[u8]| Ok(p);
         match (r.kind, d.ids.off(r.rid).is_some()) {
@@ -46,7 +52,7 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
 /// change() for a record that tells only what is new in a document, and which this member may write down in its own way.
 fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
     // What comes of a damaged document would pass for intact. This member gets its data anew (Repl::recover).
-    if let Some(off) = d.ids.off(r.rid).filter(|off| db.log.is_hurt(*off)) {
+    if let Some(off) = d.ids.off(r.rid).filter(|off| !db.log.intact(*off)) {
         db.found_hurt(off);
         return err(DAMAGED, db.told(off));
     }
@@ -142,7 +148,9 @@ impl Applier {
                 db.sessions.saw(&r.stamp().unwrap(), r.extras());
                 continue;
             }
+            let at = agreed_for(db, r);
             let p = db.log.copy(r)?;
+            let p = Place { ts: at.unwrap_or(p.ts), ..p };
             match (&c, &mut d) {
                 (Some(c), Some(d)) => change(db, c, d, r, p),
                 _ if r.kind == PUT => db.log.dead(p.off), // of a collection that is gone by now
@@ -191,8 +199,10 @@ impl Applier {
             data.insert(c.id, if delta.is_some() { db.take(c)? } else { db.take_docs(c)? });
         }
         let mut cat = delta.as_ref().map(|_| db.change_catalog());
-        let places = db.log.copy_all(g)?;
+        let at = g.last().filter(|_| cat.is_none()).and_then(|r| agreed_for(db, r));
+        let mut places = db.log.copy_all(g)?;
         let ts = places[0].ts;
+        places.iter_mut().for_each(|p| p.ts = at.unwrap_or(p.ts));
         late.iter().for_each(|(c, defs)| c.set_late(defs));
         let mut now: HashMap<u32, Arc<Coll>> = old.iter().map(|c| (c.id, c.clone())).collect();
         if let (Some((delta, _)), Some(cat)) = (&mut delta, &mut cat) {

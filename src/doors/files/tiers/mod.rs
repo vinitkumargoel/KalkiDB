@@ -34,20 +34,24 @@ use std::sync::{LazyLock, Mutex};
 /// What someone hears who wants a file that can't be had now. The log and the page of the tiers say more.
 pub const AWAY: &str = "This file is in cheaper storage, which doesn't give it at the moment. Try again later.";
 
-/// Where the parts begin and end that these bytes of moved content are in: what reads from there to there can be compared as a whole.
-pub(super) fn whole_parts(card: &Card, from: u64, to: u64) -> (u64, u64) {
-    let step = cloud::part_of(card.size);
-    if card.far.as_ref().is_some_and(|f| !f.sums.is_empty()) && from < to { (from / step * step, (to.div_ceil(step) * step).min(card.size)) } else { (from, to) }
+/// How long the blocks of moved content are that can each be compared with a checksum. None: there are none, as an older version moved it.
+pub fn block_of(card: &Card) -> Option<u64> {
+    let f = card.far.as_ref()?;
+    (f.block > 0 && !f.sums.is_empty() && f.sums.len() as u64 == card.size.div_ceil(f.block)).then_some(f.block)
 }
-/// The bytes from..to of content that was moved. None: it is not there any more, so the card has to be read once more.
+/// The bytes from..to of content that was moved. They are compared with what was stored, for which the whole blocks that they are in are read:
+/// their last bytes only come when all is right. None: it is not there any more, so the card has to be read once more.
 pub(super) fn read(srv: &Server, card: &Card, far: &Far, from: u64, to: u64) -> Res<Option<Box<dyn Read + Send>>> {
+    let block = block_of(card);
+    let (begin, end) = block.map_or((from, to), |n| (from / n * n, (to.div_ceil(n) * n).min(card.size)));
     let why = match settings::cloud(srv, &far.tier)? {
         None => "no settings for it are here".to_string(),
-        Some(c) => match cloud::Reader::open(&c, &far.name, from, to) {
+        Some(c) => match cloud::Reader::open(&c, &far.name, begin, end) {
             Ok(r) => {
-                let proves = !far.sums.is_empty() || (from, to) == (0, card.size);
-                return Ok(Some(match if proves { proof::Proof::new(card, &far.sums, from, r) } else { Err(r) } {
-                    Ok(p) => Box::new(p),
+                let proves = block.is_some() || (from, to) == (0, card.size);
+                return Ok(Some(match if proves { proof::Proof::new(card, begin, r) } else { Err(r) } {
+                    Ok(p) if (begin, end) == (from, to) => Box::new(p),
+                    Ok(p) => Box::new(proof::Within::new(p, from - begin, to - from)),
                     Err(r) => Box::new(r),
                 }));
             }

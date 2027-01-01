@@ -73,7 +73,7 @@ impl Data {
     }
     /// Nothing is made of a damaged document: what comes of it would get a checksum of its own, and pass for intact from then on.
     pub fn sound(&self, log: &Log, rid: u32) -> Res<()> {
-        self.ids.off(rid).filter(|off| log.is_hurt(*off)).map_or(Ok(()), Self::hurt)
+        self.ids.off(rid).filter(|off| !log.intact(*off)).map_or(Ok(()), Self::hurt)
     }
     fn hurt(off: u64) -> Res<()> {
         work::met_hurt(off);
@@ -123,7 +123,7 @@ impl Data {
         // (nor can anyone tell whose _id it is that a damaged document had)
         if there.is_none() && !self.loose && at.is_none() {
             let mut bad = None;
-            self.by_rule(|| self.ids.among(&id, hash, |_, off| bad = bad.or(log.is_hurt(off).then_some(off))));
+            self.by_rule(|| self.ids.among(&id, hash, |_, off| bad = bad.or((!log.intact(off)).then_some(off))));
             bad.map_or(Ok(()), Self::hurt)?;
         }
         // Whoever has the _id now keeps it as far as others are told, whatever an open transaction does with it: nobody waits to hear that
@@ -349,7 +349,7 @@ impl Data {
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
         // a damaged one is written anew as a whole: nothing of it is a base for what is new
-        if self.ids.off(rid).is_some_and(|off| log.is_hurt(off)) {
+        if self.ids.off(rid).is_some_and(|off| !log.intact(off)) {
             if log.replicated() {
                 // (nobody can say what it was before)
                 oplog::whole();
@@ -386,23 +386,24 @@ impl Data {
         let old_off = self.ids.off(rid).unwrap();
         let old = self.at(log, rid, old_off);
         let mut change = vec![];
+        let good = log.intact(old_off);
         if doc.len() > 1 << 20 && !self.idx.is_empty() && me == 0 && chooses(log) {
             work::fits(doc.len() * 4)?;
         }
         let extra = std::mem::take(&mut self.0.extra);
         let r: Res<()> = self.trees(rid).enumerate().try_for_each(|(n, i)| {
             // untouched fields mean untouched keys
-            if i.def.partial.is_none()
+            if good && (i.def.partial.is_none()
                 && matches!(i.def.kind, Kind::Plain | Kind::Hashed)
                 && i.def.key.iter().all(|(p, _)| {
                     let f = |d| get(d, &p.segs[0]).map(|e| (e.t, e.v));
                     f(old) == f(doc)
                 })
-                || i.def.untouched(old, doc)
+                || i.def.untouched(old, doc))
             {
                 return Ok(());
             }
-            let (a, b) = (i.keys(old)?, i.keys(doc)?);
+            let (a, b) = (if good { i.keys(old)? } else { i.keys_under(rid, old) }, i.keys(doc)?);
             if a.v == b.v {
                 i.note(&b);
                 return Ok(());
@@ -456,7 +457,7 @@ impl Data {
             }
         }
         self.0.busy = false;
-        self.0.bytes = self.bytes + doc.len() as u64 - had as u64;
+        self.0.bytes = (self.bytes + doc.len() as u64).saturating_sub(had as u64);
         self.0.ver += 1;
         if !patched {
             log.dead(old_off);
@@ -476,8 +477,9 @@ impl Data {
             return self.remove_by(log, rid, &[], |k, r, d| log.put(k, c.id, r, d));
         }
         let old = self.doc(log, rid).unwrap();
-        oplog::describe(c, Some(old), None, c.images(), &[]);
-        self.remove_by(log, rid, &only_id(&get(old, b"_id").unwrap()), |k, r, d| log.put(k, c.id, r, d))
+        // (what is damaged is no image of what there was)
+        oplog::describe(c, Some(old), None, c.images() && self.sound(log, rid).is_ok(), &[]);
+        self.remove_by(log, rid, &only_id(&Self::id_in(old)), |k, r, d| log.put(k, c.id, r, d))
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
@@ -492,10 +494,10 @@ impl Data {
     pub fn remove_together(&mut self, log: &Log, c: &Coll, rids: &[u32]) -> Res<()> {
         let mut all = Vec::with_capacity(rids.len());
         let mut size = 0;
-        for &rid in rids {
+        for (n, &rid) in rids.iter().enumerate() {
             self.claimed(rid, 0)?;
-            let old = self.doc(log, rid).unwrap();
-            let what = only_id(&get(old, b"_id").unwrap());
+            let Some(old) = self.doc(log, rid).filter(|_| !rids[..n].contains(&rid)) else { continue };
+            let what = only_id(&Self::id_in(old));
             oplog::describe(c, Some(old), None, false, &[]);
             let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
             size += rec_size(what.len() + extras.len() + 24);
@@ -514,7 +516,12 @@ impl Data {
     }
     pub(super) fn keys_of(&mut self, log: &Log, rid: u32) -> Res<Vec<Keys>> {
         let old = self.doc(log, rid).unwrap();
-        self.trees(rid).map(|i| i.keys(old)).collect()
+        let good = self.sound(log, rid).is_ok();
+        self.trees(rid).map(|i| if good { i.keys(old) } else { Ok(i.keys_under(rid, old)) }).collect()
+    }
+    /// The _id of a document, which may be too damaged to have one.
+    fn id_in(d: &[u8]) -> El<'_> {
+        get(d, b"_id").unwrap_or(El { t: NULL, key: b"_id", v: b"" })
     }
     /// Takes a document out of the collection, now that the log says so.
     pub(super) fn leave(&mut self, log: &Log, rid: u32, keys: Vec<Keys>, p: Place) {
@@ -534,7 +541,7 @@ impl Data {
                 i.cut_out(&k);
             }
         }
-        self.0.bytes -= old.len() as u64;
+        self.0.bytes = self.bytes.saturating_sub(old.len() as u64);
         let id = get(old, b"_id").unwrap_or(El::MISSING);
         let hash = self.by_rule(|| id.hash());
         self.0.ids.remove(rid, hash, p.ts);

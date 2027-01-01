@@ -313,7 +313,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         && Instant::now() < end
     {
         // a shard died, and most come back or have another primary soon; should the chunk have moved after all, it stays there
-        std::thread::sleep(Duration::from_millis(200));
+        crate::base::waits::pause(Duration::from_millis(200));
         work::look()?;
         let t = boss.sharded(ns)?;
         r = give(&boss, &t, ns, t.at(&min), to, now);
@@ -328,7 +328,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         });
         while opt_int(&boss.ask(&from, &q, SHORT)?, "n", 0) > 0 {
             work::look()?;
-            std::thread::sleep(Duration::from_millis(50));
+            crate::base::waits::pause(Duration::from_millis(50));
         }
     }
     o.i32("millis", start.elapsed().as_millis() as i32);
@@ -369,5 +369,5 @@ pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::sharding::route::Chunk,
         }
         true
     })?;
-    op.commit(&[put_chunk(&new)], Some(v)).map(|_| mark)
+    op.commit(&[put_chunk(&new)], Some((v, V::new(OID, &t.epoch)))).map(|_| mark)
 }

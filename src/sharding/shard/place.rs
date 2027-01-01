@@ -181,7 +181,8 @@ pub fn tell_rule(cx: &Cx, o: &mut Vec<u8>) {
 /// Tells the router what the view stands for that it asked for.
 pub fn explained(cx: &Cx, mut e: Err) -> Err {
     if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD
-        && let Some(n) = cx.arg.as_str()
+        // (explain names it in the command that it is about)
+        && let Some(n) = cx.arg.as_str().or_else(|| cx.arg.items().next().filter(|_| cx.name == "explain").and_then(|e| e.as_str()))
         && let Ok(Some(c)) = cx.srv.db.any(&format!("{}.{n}", cx.db))
         && let Some(v) = c.options().view.clone()
     {
@@ -297,17 +298,31 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
             passes.extend(m.shard.pass(srv, n, writes)?);
         }
     }
-    let least = if primary { 0 } else { state::one(&srv.db, SEEN, if dv.is_some() { &db } else { &ns })?.map_or(0, |d| opt_int(&d, "v", 0)) };
-    // looked at first: when a mark goes, what was known of the chunks goes before that
     let slot = m.shard.slot(&ns);
+    // The newest place that this shard has seen a move out in. It says something about the collection that had the name then: another one
+    // starts anew, and whether there is another is for the config servers to say.
+    let seen = if primary { None } else { state::one(&srv.db, SEEN, if dv.is_some() { &db } else { &ns })? };
+    let fresh = |id: &[u8], v: i64, asked: bool| {
+        let Some(d) = &seen else { return true };
+        let of = get(d, b"e").map_or(&[][..], |e| e.v);
+        if (of.is_empty() || of == id) && v >= opt_int(d, "v", 0) {
+            return true;
+        }
+        let mut s = slot.st.lock().unwrap();
+        if asked && of != id {
+            s.over = Some((id.to_vec(), of.to_vec()));
+        }
+        of != id && s.over.as_ref().is_some_and(|(a, b)| a == id && b == of)
+    };
+    // looked at first: when a mark goes, what was known of the chunks goes before that
     let came = slot.came.load(Acquire);
     let mixed = m.shard.mixed(srv, &ns)?;
     let mut asked = false;
     let route = loop {
         let r = m.shard.known(srv, &ns)?;
         let fits = match (&sv, &dv, &r.table) {
-            (Some(v), _, Some(t)) => get(v.v, b"e").is_some_and(|e| e.v == t.epoch) && opt_int(v.v, "v", -1) == t.version as i64 && (primary || t.version as i64 >= least),
-            (None, Some(v), None) => r.home.as_ref().is_some_and(|h| h.primary == me && get(v.v, b"uuid").is_some_and(|u| u.v == h.uuid) && opt_int(v.v, "lastMod", -1) == h.ver && (primary || h.ver >= least)),
+            (Some(v), _, Some(t)) => get(v.v, b"e").is_some_and(|e| e.v == t.epoch) && opt_int(v.v, "v", -1) == t.version as i64 && fresh(&t.epoch, t.version as i64, asked),
+            (None, Some(v), None) => r.home.as_ref().is_some_and(|h| h.primary == me && get(v.v, b"uuid").is_some_and(|u| u.v == h.uuid) && opt_int(v.v, "lastMod", -1) == h.ver && fresh(&h.uuid, h.ver, asked)),
             _ => false,
         };
         if fits {
@@ -324,7 +339,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     ON.set(true);
     let only = match route.sharded() {
         Some(_) if mixed || m.shard.mixed(srv, &ns)? => Some(Piece::Own(route.clone(), me.clone(), None)),
-        Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot, came)))),
+        Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot.clone(), came)))),
         None => None,
     };
     MANY.set(false);
@@ -338,32 +353,43 @@ fn arrived(cx: &mut Cx) -> Res<()> {
     if log.can_write() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some() {
         return Ok(()); // (who reads at a moment of its own choice is told where things were then)
     }
-    let (came, me) = NOW.with_borrow(|n| (n.route.as_ref().map_or(0, |r| r.since(&n.me)), n.me.clone()));
+    let came = NOW.with_borrow(|n| n.route.as_ref().map_or(0, |r| r.since(&n.me)));
     let here = cx.run.view.as_ref().map_or_else(|| log.ts.load(Acquire), |v| v.snap.ts);
     if here >= came {
         return Ok(());
     }
-    if !cx.waited() {
-        // where nothing is written, the primary's log would never come to that moment
-        work::pool()?;
-        let m = cx.srv.cluster();
-        let ask = doc(|o| {
-            o.raw(TS, b"_pace", &came.to_le_bytes());
-            m.put_common(o, "admin");
-        });
-        if let Ok(set) = m.set(&me)
-            && let Ok(p) = set.primary(Instant::now())
-            && let Ok(s) = set.send(&p, &ask, &[])
-        {
-            let _ = s.answer(Duration::from_secs(2));
-        }
-    }
+    go_on(cx, came)?;
     waits::sleeps(waits::Why::Members);
     Err(cx.later(Duration::from_secs(3600)).unwrap_or_else(|| fault(TIMEOUT, "operation exceeded time limit")))
 }
+/// This member waits until its log has come to some moment. Where nothing is written, the primary's log would never do that, so it is asked to.
+pub fn go_on(cx: &mut Cx, to: u64) -> Res<()> {
+    let Some(m) = cx.srv.mesh.as_ref().filter(|m| m.part != crate::base::cluster_part::Part::Router && !cx.waited()) else { return Ok(()) };
+    work::pool()?;
+    let ask = doc(|o| {
+        o.raw(TS, b"_pace", &to.to_le_bytes());
+        m.put_common(o, "admin");
+    });
+    let set = match m.part {
+        crate::base::cluster_part::Part::Config => super::own_members(cx.srv),
+        _ => m.shard.name(cx.srv).and_then(|me| m.set(&me)).or_else(|_| super::own_members(cx.srv)),
+    };
+    if let Ok(set) = set
+        && let Ok(p) = set.primary(Instant::now())
+        && let Ok(s) = set.send(&p, &ask, &[])
+    {
+        let _ = s.answer(Duration::from_secs(2));
+    }
+    Ok(())
+}
 /// The second half of that, once it is known which moment the command reads.
 pub fn entered(cx: &mut Cx) -> Res<()> {
-    crate::storage::oplog::hidden(opt_bool(cx.body, "_quiet", false));
+    let quiet = opt_bool(cx.body, "_quiet", false);
+    crate::storage::oplog::hidden(quiet);
+    // A read that says so is one whose documents go to another shard, or into another collection.
+    if quiet && !cx.writes() {
+        work::be_careful();
+    }
     if !ON.get() {
         return Ok(());
     }
@@ -375,7 +401,7 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
     let Some(v) = &cx.run.view else { return Ok(()) };
     NOW.with_borrow_mut(|n| {
         if let Some(Piece::Own(_, _, x)) = &mut n.only
-            && x.as_ref().is_some_and(|(s, _)| v.snap.ts <= s.cleaned.load(Acquire))
+            && x.as_ref().is_some_and(|(s, _)| v.snap.ts <= s.cleaned.load(Acquire).max(cx.srv.cluster().shard.swept.load(Acquire)))
         {
             *x = None;
         }

@@ -39,6 +39,8 @@ pub struct Take {
     uuid: Vec<u8>,
     /// A time series. Its documents need no _id and tell of no change, so the other side lets nobody write until all is there.
     series: AtomicBool,
+    /// The options and indexes of the collection, as the copy got them.
+    look: Mutex<Vec<V<'static>>>,
     st: Mutex<Phase>,
     cv: Condvar,
 }
@@ -77,6 +79,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         range_here: doc(|o| iter(opt_doc(b, "_range")).filter(|e| e.key != b"own").for_each(|e| o.el(&e))),
         uuid: get(b, b"uuid").map_or(vec![], |u| u.v.to_vec()),
         series: AtomicBool::new(false),
+        look: Mutex::default(),
         st: Mutex::default(),
         cv: Condvar::new(),
     };
@@ -122,7 +125,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if Instant::now() > end {
                 return err(LOCK_BUSY, format!("{into} is still being filled"));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            crate::base::waits::pause(Duration::from_millis(10));
             work::look()?;
         }
         return Ok(());
@@ -183,30 +186,36 @@ impl Take {
         let others: Vec<Arc<Take>> = shard.takes.lock().unwrap().values().filter(|t| t.into == self.into && t.op != self.op).cloned().collect();
         while others.iter().any(|t| !t.over()) {
             self.stopped()?;
-            std::thread::sleep(Duration::from_millis(10));
+            crate::base::waits::pause(Duration::from_millis(10));
         }
         {
             // what an earlier move left here may be on its way out, with the collection
             let _one = shard.cleaning.lock().unwrap();
-            make(&self.from, &own, &self.ns, &self.into, &self.uuid)?;
-            self.series.store(mesh::listing(&own, &self.into, LONG)?.is_some_and(|d| opt_str(&d, "type") == Some("timeseries")), Relaxed);
-            if self.into == self.ns {
-                self.make_room(srv, &own)?;
+            let kind = mesh::listing(&self.from, &self.ns, LONG)?;
+            self.series.store(kind.is_some_and(|d| opt_str(&d, "type") == Some("timeseries")), Relaxed);
+            // the mark comes first: should this end here, what has been made is found by it and goes
+            let room = if self.into == self.ns { Some(self.mark(srv, &own)?) } else { None };
+            *self.look.lock().unwrap() = make(&self.from, &own, &self.ns, &self.into, &self.uuid)?;
+            if let Some(alone) = room {
+                self.make_room(srv, &own, alone)?;
             }
         }
         let host = self.from.primary(Instant::now() + mesh::PATIENCE)?;
         Copy { t: self, srv, own, host, late: RefCell::default() }.run()
     }
-    /// Notes that the documents of the range are nobody's yet, and removes those that are here from before.
-    fn make_room(&self, srv: &Server, own: &Arc<Set>) -> Res<()> {
-        let shard = &srv.cluster().shard;
-        let Some(one) = get(&self.range, b"ranges").and_then(|a| a.items().next()) else { return bad("a move needs a range") };
-        let (min, max) = (opt_doc(one.v, "min"), opt_doc(one.v, "max"));
+    /// The range that a chunk has.
+    fn bounds(&self) -> Res<(&[u8], &[u8])> {
+        get(&self.range, b"ranges").and_then(|a| a.items().next()).map_or_else(|| bad("a move needs a range"), |one| Ok((opt_doc(one.v, "min"), opt_doc(one.v, "max"))))
+    }
+    /// Notes that the documents of the range are nobody's yet. Says whether some at the very top are to stay.
+    fn mark(&self, srv: &Server, own: &Arc<Set>) -> Res<bool> {
+        let (min, max) = self.bounds()?;
         let key = Key::parse(opt_doc(&self.range, "key"));
         // Documents at the very top that no note tells of were left here alone by a move of an earlier version: they are not cleared away
         let known = || -> Res<bool> { Ok(shard::ranges(srv, &self.ns)?.any(|d| opt_bool(&d, TOP, false) && key.is_top(opt_doc(&d, "max")))) };
         let series = self.series.load(Relaxed);
-        let alone = !series && key.is_top(max) && !known()? && shard::at_top(own, &self.ns, &key, min, max)? > 0;
+        // (there is no index for the key before the collection is there)
+        let alone = !series && key.is_top(max) && mesh::listing(own, &self.ns, LONG)?.is_some_and(|d| listed_uuid(&d) == self.uuid) && !known()? && shard::at_top(own, &self.ns, &key, min, max)? > 0;
         // nobody can be reading these as this shard's: it had none of them until now
         let mark = doc(|o| {
             o.str("_id", &self.id);
@@ -219,23 +228,29 @@ impl Take {
             o.bool(TOP, !alone);
         });
         put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
-        if series {
+        srv.cluster().shard.coming(&self.ns);
+        Ok(alone)
+    }
+    /// Removes documents of the range that are here from before.
+    fn make_room(&self, srv: &Server, own: &Arc<Set>, alone: bool) -> Res<()> {
+        if self.series.load(Relaxed) {
             return Ok(()); // it goes as a whole, and was made just now
         }
-        shard.coming(&self.ns);
+        let shard = &srv.cluster().shard;
+        let (min, max) = self.bounds()?;
+        let key = Key::parse(opt_doc(&self.range, "key"));
         // a query that saw neither has its snapshot by now
-        std::thread::sleep(Duration::from_millis(50));
+        crate::base::waits::pause(Duration::from_millis(50));
         let (lo, hi) = (key.bound(min), key.below(max));
         // when they were here before, somebody may still be reading them
-        let me = shard.name(srv)?;
         let end = Instant::now() + Duration::from_secs(10);
-        while shard.in_use(&self.ns, &self.uuid, &me, &lo, &hi) {
+        while shard.in_use_anywhere(srv, &self.ns, &self.uuid, &lo, &hi)? {
             if Instant::now() > end {
                 // a cursor that a dead router left can stay for minutes
                 return err(EXCEEDED_TIME_LIMIT, format!("documents of {} that were here before are still being read", self.ns));
             }
             self.stopped()?;
-            std::thread::sleep(Duration::from_millis(20));
+            crate::base::waits::pause(Duration::from_millis(20));
         }
         if alone { shard::delete_below(own, &self.ns, &key, min, max)? } else { shard::delete_range(own, &self.ns, &key, min, max)? }
         // older marks go; this one stays, so queries go on looking at whose a document is
@@ -286,7 +301,10 @@ impl Copy<'_> {
                     break;
                 }
                 drop(s);
-                std::thread::sleep(Duration::from_millis(10));
+                crate::base::waits::pause(Duration::from_millis(10));
+            }
+            if self.t.into != self.t.ns {
+                self.unchanged()?;
             }
             return put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true);
         }
@@ -298,6 +316,10 @@ impl Copy<'_> {
         let known = self.records(0)?.saturating_sub(10 << 32);
         self.follow(stream, first)?;
         self.records(known)?;
+        if self.t.into != self.t.ns {
+            // (a change of indexes goes to all shards, and so to a copy of the same name: see everywhere() in the router)
+            self.unchanged()?;
+        }
         let (db, coll) = self.there();
         let _ = self.ask(&doc(|o| {
             o.str("killCursors", coll);
@@ -306,6 +328,13 @@ impl Copy<'_> {
         }));
         // everything that came over is to outlive this member
         put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true)
+    }
+    /// Nobody can write to the collection any more, nor change what it is. If somebody has done that while it was copied, the copy lacks it, and
+    /// must not take its place.
+    fn unchanged(&self) -> Res<()> {
+        let now = look(&self.t.from, &self.t.ns)?.map(|l| l.0);
+        let same = now.is_some_and(|n| n.len() == self.t.look.lock().unwrap().len() && n.iter().zip(self.t.look.lock().unwrap().iter()).all(|(a, b)| a.b == b.b));
+        if same { Ok(()) } else { err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the indexes or options of {} were changed while it was copied. Nothing has moved: try again", self.t.ns)) }
     }
     /// Opens a change stream of the collection. Gives its first batch.
     fn listen(&self) -> Res<Vec<u8>> {
@@ -375,6 +404,7 @@ impl Copy<'_> {
         let mut d = ask(&doc(|o| {
             o.str("find", coll);
             what(o);
+            o.bool("_quiet", true); // (what it gives is stored here)
             if !self.t.series.load(Relaxed) {
                 o.doc("_range", &self.t.range);
             }
@@ -537,7 +567,7 @@ impl Copy<'_> {
                 if e.code != DUP || self.t.donors.is_empty() || tries > 100 {
                     return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                crate::base::waits::pause(Duration::from_millis(100));
             }
         }
         Ok(())
@@ -634,7 +664,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             i += 1;
             last = *ts;
-            if db.log.is_hurt(off) {
+            if !db.log.intact(off) {
                 crate::base::work::met_hurt(off);
                 return false;
             }
@@ -702,7 +732,7 @@ pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res
     )
     .and_then(mesh::no_write_error)
 }
-fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
+pub fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
     own.ask(
         &doc(|o| {
             o.str("delete", RANGES.split_once('.').unwrap().1);
@@ -721,12 +751,52 @@ fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
     )
     .and_then(mesh::no_write_error)
 }
-/// Makes a collection that another shard has, with the same id, options and indexes.
-pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -> Res<()> {
+/// The indexes of a collection but that of _id, as they are made.
+fn indexes(at: &Arc<Set>, ns: &str) -> Res<Vec<V<'static>>> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let list = at.ask(
+        &doc(|o| {
+            o.str("listIndexes", coll);
+            let c = o.begin_el(DOC, b"cursor");
+            o.i32("batchSize", 1000);
+            o.end(c);
+            o.str("$db", db);
+        }),
+        LONG,
+    )?;
+    Ok(mesh::batch(&list).filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect())
+}
+/// What a collection is like: its options and then its indexes in the order of their names, for comparing. And what is listed of it.
+fn look(at: &Arc<Set>, ns: &str) -> Res<Option<(Vec<V<'static>>, Vec<u8>)>> {
+    let Some(d) = mesh::listing(at, ns, LONG)? else { return Ok(None) };
+    let mut ix = indexes(at, ns)?;
+    ix.sort_by(|a, b| a.b.cmp(&b.b));
+    ix.insert(0, V::new(DOC, opt_doc(&d, "options")));
+    Ok(Some((ix, d)))
+}
+fn drop_view(at: &Arc<Set>, db: &str, name: &str) -> Res<()> {
+    let d = doc(|o| {
+        o.str("drop", name);
+        o.bool("_quiet", true);
+        put_majority(o);
+        o.str("$db", db);
+    });
+    at.ask(&d, LONG).map(|_| ())
+}
+/// Makes a collection that another shard has, with the same id, options and indexes. Gives what it is like.
+pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -> Res<Vec<V<'static>>> {
     let ((db, coll), new) = (ns.split_once('.').unwrap_or((ns, "")), into.split_once('.').map_or("", |x| x.1));
     let have = |at: &Arc<Set>, coll: &str| mesh::listing(at, &format!("{db}.{coll}"), LONG);
     let Some(there) = have(from, coll)? else { return err(NS_NOT_FOUND, format!("{ns} does not exist on the shard {}", from.id)) };
-    match have(to, new)? {
+    let mut here = have(to, new)?;
+    if here.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
+        // The name belongs to a collection of the cluster. So this is a view that a movePrimary left behind, which nobody can see any more
+        drop_view(to, db, new)?;
+        here = None;
+    }
+    // (one that is here already may have indexes that are gone at the other side)
+    let mut had: Vec<V> = if here.is_some() { indexes(to, into)? } else { vec![] };
+    match here {
         Some(d) if listed_uuid(&d) == uuid => {}
         Some(_) => return err(INVALID_UUID, format!("{ns} exists on both shards, but with different ids")),
         None => {
@@ -745,19 +815,8 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
     }
     // An index that is made or dropped meanwhile is caught here, or by the router, which asks once more those that had no such
     // collection: see everywhere() there.
-    let mut had: Vec<V> = vec![];
     for _ in 0..10 {
-        let list = from.ask(
-            &doc(|o| {
-                o.str("listIndexes", coll);
-                let c = o.begin_el(DOC, b"cursor");
-                o.i32("batchSize", 1000);
-                o.end(c);
-                o.str("$db", db);
-            }),
-            LONG,
-        )?;
-        let now: Vec<V> = mesh::batch(&list).filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect();
+        let now = indexes(from, ns)?;
         let only = |a: &[V], b: &[V]| -> Vec<V> { a.iter().filter(|x| !b.iter().any(|y| x.b == y.b)).map(|x| V::new(DOC, &x.b)).collect() };
         let (old, new_ones) = (only(&had, &now), only(&now, &had));
         if old.is_empty() && new_ones.is_empty() {
@@ -793,7 +852,9 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
         }
         had = now;
     }
-    Ok(())
+    had.sort_by(|a, b| a.b.cmp(&b.b));
+    had.insert(0, V::new(DOC, opt_doc(&there, "options")));
+    Ok(had)
 }
 
 #[cfg(test)]
@@ -803,7 +864,7 @@ mod tests {
     fn who_asks_how_far_a_copy_is_waits_for_a_turn_without_the_lock() {
         let set = Set::of_nobody("a", "a/localhost:1");
         let text = String::new;
-        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], series: AtomicBool::new(false), st: Mutex::default(), cv: Condvar::new() });
+        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], series: AtomicBool::new(false), look: Mutex::default(), st: Mutex::default(), cv: Condvar::new() });
         let body = doc(|o| {
             o.str("_taken", "1");
             o.i32("most", 100);

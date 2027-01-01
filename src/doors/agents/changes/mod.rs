@@ -110,6 +110,10 @@ fn found(c: &mut Call, db: &str, coll: &str, filter: &[u8]) -> Res<(Vec<V<'stati
         return bad("filter can't be empty: say which documents are meant");
     }
     words(filter, false)?;
+    if tells_who(filter) {
+        // what is changed in the end would tell the agent about whoever approves it
+        return bad("$$USER_ROLES can't be used to say which documents are meant");
+    }
     let most = c.agent.writes();
     let stages = [doc(|o| o.doc("$match", filter)), doc(|o| o.i64("$limit", most + 1)), stage("$project", |o| o.i32("_id", 1))];
     guard(c, db, coll, &stages)?;
@@ -175,7 +179,7 @@ pub fn update(c: &mut Call) -> Res<String> {
     });
     settle(c, mode, Plan { kind: 1, act: "update", db, coll, run, asked, count, sample, on: EMPTY.to_vec() })
 }
-/// Does a list of stages ask who runs it?
+/// Does a list of stages or a filter ask who runs it?
 fn tells_who(v: &[u8]) -> bool {
     iter(v).any(|e| e.key == b"$$USER_ROLES" || e.as_str().is_some_and(|s| s == "$$USER_ROLES" || s.starts_with("$$USER_ROLES.")) || matches!(e.t, DOC | ARRAY) && tells_who(e.v))
 }

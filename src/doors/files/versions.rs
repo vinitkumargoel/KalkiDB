@@ -170,7 +170,7 @@ impl Files {
             };
             o.doc("sort", &doc(newest_first));
             if short {
-                o.doc("projection", &doc(|o| ["h", "m", "s", "g", "c"].iter().for_each(|k| o.i32(k, 0))));
+                o.doc("projection", &doc(|o| ["h", "m", "s", "g", "c", "far.s"].iter().for_each(|k| o.i32(k, 0))));
             }
             o.i32("limit", most as i32);
             o.i32("batchSize", most as i32);

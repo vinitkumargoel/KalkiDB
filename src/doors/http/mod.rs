@@ -170,7 +170,7 @@ impl Programming {
         let a = match v.body_within(r, MAX_BODY, has)? {
             Some(body) => {
                 v.stay(!r.closes);
-                let c = Caller { places: &self.0.places, srv: v.server(), app, r, peer, there: &|| !v.gone() };
+                let c = Caller { places: &self.0.places, srv: v.server(), app, r, peer, there: &|| !v.gone(), visit: v };
                 answer(&c, &mut place, body, &mut room)
             }
             None if !full => refuse(r, "413 Content Too Large", BSON_OBJECT_TOO_LARGE, "A request can have 24 MB. Send large amounts in several."),

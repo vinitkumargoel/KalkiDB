@@ -25,7 +25,7 @@ mod settings;
 mod system;
 #[cfg(feature = "embed")]
 pub use concerns::no_waiting;
-pub use concerns::{concerns, has_read_default, read_default};
+pub use concerns::{concerns, has_read_default, has_write_default, read_default};
 pub use filters::{OfServer, projection, query_shape, shape_of};
 pub use settings::{Setting, count_settings, list_settings, settings_for};
 pub use system::{keep, one, rows};

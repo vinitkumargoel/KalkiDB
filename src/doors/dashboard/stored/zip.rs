@@ -10,6 +10,7 @@ use crate::commands::cmd::Server;
 use crate::doors::files::{Files, Wanted};
 use crate::doors::s3::allow::Act;
 use crate::doors::s3::{self, crc32};
+use crate::doors::shares::{Share, Shares};
 use crate::doors::web_server::{Answer, Visit, lock, refuse};
 use crate::types::bson::random_bytes;
 use crate::types::date::DAY;
@@ -25,6 +26,8 @@ const MOST: usize = 50_000;
 const WAITING: usize = 4;
 const WAITING_FILES: usize = 8 * MOST;
 const WAITS: Duration = Duration::from_secs(120);
+/// The memory for all those names.
+static HELD: Shares = Shares::new(32, 16 << 20, 256 << 20, 8 << 20);
 /// What doesn't fit into 32 bits, or 16, stands in a longer field elsewhere.
 const FULL: u64 = 0xffff_ffff;
 const FULL_COUNT: usize = 0xffff;
@@ -44,6 +47,7 @@ struct Plan {
     name: String,
     files: Vec<Entry>,
     len: u64,
+    _share: Share,
 }
 static PLANS: Mutex<Vec<(String, Instant, Arc<Plan>)>> = Mutex::new(vec![]);
 
@@ -87,7 +91,9 @@ impl Names {
 }
 /// Gets a zip ready of these files and folders, all without `base` in their names, and says by which word it can be fetched.
 pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base: &str, keys: &[&str], folders: &[&str]) -> Res<(String, usize, u64)> {
-    let (mut all, mut names) = (vec![], Names::default());
+    // (those that nobody has taken in time give their room back first, and then the older ones of this user)
+    lock(&PLANS).retain(|p| p.1.elapsed() < WAITS);
+    let (mut all, mut names, mut share, mut held) = (vec![], Names::default(), HELD.of(by), 0);
     let mut add = |key: &str, size: u64, at: i64| {
         may.need(Act::GetObject, bucket, key)?;
         if all.len() == MOST {
@@ -96,6 +102,13 @@ pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base
         let name = names.of(key.strip_prefix(base).unwrap_or(key));
         // (what is in a file with the name of a folder has no place in a zip)
         let size = if name.ends_with('/') { 0 } else { size };
+        // (the name is there once more in `names`, until the plan is ready)
+        held += size_of::<Entry>() + key.len() + 2 * (name.len() + size_of::<String>());
+        while !share.set(held.next_multiple_of(64 << 10)) {
+            if !drop_oldest(by) {
+                return err(EXCEEDED_MEMORY_LIMIT, "The server has too little memory left now for a zip of so many files. Take fewer at a time, or try again in a few minutes.");
+            }
+        }
         all.push(Entry { key: key.into(), name, size, at });
         Ok(())
     };
@@ -123,13 +136,19 @@ pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base
         _ => bucket,
     };
     let len = length(&all);
-    let plan = Plan { by: by.into(), bucket: bucket.into(), name: name.into(), files: all, len };
+    let plan = Plan { by: by.into(), bucket: bucket.into(), name: name.into(), files: all, len, _share: share };
     let (id, n) = (hex(&random_bytes::<16>()), plan.files.len());
     let mut plans = lock(&PLANS);
     plans.retain(|p| p.1.elapsed() < WAITS);
     plans.push((id.clone(), Instant::now(), Arc::new(plan)));
     make_room(&mut plans);
     Ok((id, n, len))
+}
+/// Lets go of the oldest zip of this user that waits. False: there is none.
+fn drop_oldest(by: &str) -> bool {
+    let mut plans = lock(&PLANS);
+    let n = plans.iter().position(|p| p.2.by == by);
+    n.map(|n| plans.remove(n)).is_some()
 }
 type Plans = Vec<(String, Instant, Arc<Plan>)>;
 /// Lets go of what is too much, the oldest first: of a user who has too many, and then of whoever has most.
@@ -404,7 +423,7 @@ mod tests {
     fn users_keep_their_zips() {
         let zip = |by: &str, files: usize| {
             let files: Vec<Entry> = (0..files).map(|_| entry("a", 1)).collect();
-            (by.to_string(), Instant::now(), Arc::new(Plan { by: by.into(), bucket: String::new(), name: String::new(), files, len: 0 }))
+            (by.to_string(), Instant::now(), Arc::new(Plan { by: by.into(), bucket: String::new(), name: String::new(), files, len: 0, _share: HELD.of(by) }))
         };
         let mut all = vec![zip("ann", 1)];
         for _ in 0..50 {
@@ -432,7 +451,7 @@ mod tests {
     fn it_is_as_long_as_was_said() {
         for files in [vec![entry("a", 1)], vec![entry("d/", 0), entry("d/e", 0), entry("ü", 300_000)], (0..70_000).map(|i| entry(&i.to_string(), i % 3)).collect()] {
             let len = length(&files);
-            let mut z = Zip { files: Zeros, at: 0, now: None, ready: io::Cursor::new(vec![]), sent: 0, central: vec![], over: false, plan: Arc::new(Plan { by: "".into(), bucket: "".into(), name: "".into(), files, len }) };
+            let mut z = Zip { files: Zeros, at: 0, now: None, ready: io::Cursor::new(vec![]), sent: 0, central: vec![], over: false, plan: Arc::new(Plan { by: "".into(), bucket: "".into(), name: "".into(), files, len, _share: HELD.of("") }) };
             let (mut b, mut n) = (vec![0; 1 << 20], 0);
             loop {
                 match z.read(&mut b).unwrap() {

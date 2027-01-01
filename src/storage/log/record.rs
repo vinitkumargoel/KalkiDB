@@ -186,10 +186,11 @@ impl Log {
     pub(super) fn sum(&self, off: u64) -> u32 {
         rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
     }
-    /// Is the document at off damaged, in a file that nobody has checked since the start? One that says so here is not to be built on.
+    /// Is the document at off damaged, in a file that nobody has checked since the start? That is for whoever only shows it. Who builds on it, or
+    /// takes it elsewhere, asks intact(), or is careful (see work::Careful): a file may also get damaged after it was checked.
     #[inline]
     pub fn is_hurt(&self, off: u64) -> bool {
-        self.info(off).unsure.load(Relaxed) && !self.intact(off)
+        (self.info(off).unsure.load(Relaxed) || work::careful()) && !self.intact(off)
     }
     /// The document at off, for whoever shows it to someone. A damaged one makes the command fail, see work::hurt().
     #[inline]

@@ -69,6 +69,7 @@ async function enter(path, f) {
     setTimeout(() => $("input", field).focus()); // (after submit() has given the button back)
     return;
   }
+  kept("me", `${f.get("db")?.trim() || "admin"}.${f.get("user")}`);
   signedIn.postMessage("in");
   location.reload();
 }
@@ -225,7 +226,7 @@ function showSecret(title, key, ways) {
 }
 function showApiKey(title, key, access) {
   const { db, coll = "test" } = access[0], url = keyUrl(), body = { find: coll, limit: 1, $db: db };
-  showSecret(title, key, [["Terminal", "Try it on the server's machine:", `export KALKIDB_KEY=${key}\n\ncurl ${url} \\\n  -H "Authorization: Bearer $KALKIDB_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify(body).replaceAll("'", "'\\''")}'`],
+  showSecret(title, key, [["Terminal", "Try it on the server's machine:", `export KALKIDB_KEY=${key}\n\ncurl ${url} \\\n  -H "Authorization: Bearer $KALKIDB_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d ${sh(JSON.stringify(body))}`],
     ["JavaScript", "Keep the key in the environment, never in the code:", `const r = await fetch(${JSON.stringify(url)}, {\n  method: "POST",\n  headers: {\n    Authorization: \`Bearer \${process.env.KALKIDB_KEY}\`,\n    "Content-Type": "application/json",\n  },\n  body: JSON.stringify(${JSON.stringify(body)}),\n});\nconsole.log(await r.json());`],
     ["Cloudflare Worker", "Keep the key as a secret. This asks for it:", "npx wrangler secret put KALKIDB_KEY"]]);
 }

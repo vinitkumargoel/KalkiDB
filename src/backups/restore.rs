@@ -81,10 +81,12 @@ pub(super) struct Done {
     pub(super) short: Option<String>,
     /// What else there is to know.
     pub(super) notes: Vec<String>,
+    /// The moments that this data has been brought back to, now and before.
+    pub(super) back: Vec<u64>,
 }
 impl Done {
     pub(super) fn new(set: Option<String>, notes: Vec<String>) -> Done {
-        Done { entries: 0, last: Stamp { ts: 0, wall: 0, term: 0, flags: 0 }, left: None, set, part: None, short: None, notes }
+        Done { entries: 0, last: Stamp { ts: 0, wall: 0, term: 0, flags: 0 }, left: None, set, part: None, short: None, notes, back: vec![] }
     }
     pub(super) fn is_of_cluster(&self) -> bool {
         self.part.is_some()
@@ -241,7 +243,7 @@ fn run(ask: &Ask) -> Res<Done> {
         From::Copies(c) => c.restore(&ask.hosts, &stage),
         From::Archive(w) => w.restore(&ask.hosts, &stage),
     };
-    let r = r.and_then(|d| put_in_place(&stage, &ask.to).map(|_| d));
+    let r = r.and_then(|d| put_in_place(&stage, &ask.to, &d.back).map(|_| d));
     if r.is_err() {
         // it was empty before
         if let Ok(d) = std::fs::read_dir(&ask.to) {
@@ -285,13 +287,24 @@ pub const RESTORED: &str = "restored";
 pub(super) fn mark(dir: &Path) -> Res<()> {
     std::fs::write(dir.join(RESTORED), "This is a backup, or was restored from one. A server that is started here deletes this file when it has seen that.\n").or_else(|e| failed_at(dir, e))
 }
+/// In this file the data says to which moments of a cluster it has been brought back, one in each line as an optime. What the server saves from then on
+/// has to be told from what was saved before, and that of one shard from that of the others, which may not have been restored with it (common.rs).
+const BACK: &str = "brought-back";
+/// What it says. None: there is no such file.
+pub(super) fn brought_back(dir: &Path) -> Option<Vec<u64>> {
+    Some(std::fs::read_to_string(dir.join(BACK)).ok()?.lines().filter_map(|l| l.parse().ok()).collect())
+}
 /// Moves what has been made to its place.
-fn put_in_place(stage: &Path, to: &Path) -> Res<()> {
+fn put_in_place(stage: &Path, to: &Path, back: &[u64]) -> Res<()> {
     // the catalog comes last: without it no server takes the rest for a database
     for f in files::of(stage)?.iter().filter(|f| !files::is_named(f, CATALOG)) {
         std::fs::rename(f, to.join(f.file_name().unwrap()))?;
     }
     mark(to)?;
+    if !back.is_empty() {
+        let all: String = back.iter().map(|t| format!("{t}\n")).collect();
+        crate::backups::keeper::write_own(&to.join(BACK), all.as_bytes()).or_else(|e| failed_at(to, e))?;
+    }
     match std::fs::rename(stage.join(DIR), to.join(DIR)) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         r => r?,

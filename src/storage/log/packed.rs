@@ -391,8 +391,8 @@ pub(super) struct Packs {
     most_runs: i64,
     /// What is damaged reads as zeros, for whoever is prepared for that. Else it ends the server.
     pub(super) lenient: AtomicBool,
-    /// Slots whose files nobody has read since the start, which trusted what the last one knew of them.
-    pub(super) unsure: Vec<AtomicBool>,
+    /// What is known of the segments.
+    segs: Arc<[super::SegInfo]>,
     queue: Mutex<VecDeque<u32>>,
     bell: Condvar,
     /// Can marks be used? And which chunks have had theirs: 0 not yet, 1 someone is at it, 2 yes.
@@ -459,7 +459,7 @@ pub(super) fn bring_soon(at: usize, n: usize) -> bool {
 const CHUNK_BLOCKS: usize = if (2 << 20) / (BLOCK as usize) < BLOCKS { (2 << 20) / BLOCK as usize } else { BLOCKS };
 
 impl Packs {
-    pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>) -> Arc<Packs> {
+    pub(super) fn new(base: usize, slots: usize, patches: Arc<super::Patches>, segs: Arc<[super::SegInfo]>) -> Arc<Packs> {
         let most = ((work::machine() / 2 / BLOCK) as usize).max(16);
         let half = if cfg!(feature = "tiny-segments") { 12 } else { most };
         let zeros = |n: usize| -> Box<[AtomicU8]> {
@@ -483,7 +483,7 @@ impl Packs {
             runs: AtomicI64::new(0),
             most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
-            unsure: (0..slots).map(|_| AtomicBool::new(false)).collect(),
+            segs,
             queue: Mutex::default(),
             bell: Condvar::new(),
             marks: OnceLock::new(),
@@ -574,11 +574,11 @@ impl Packs {
         let r = BLOCK_OF.with_borrow_mut(|out| {
             let (pack, sum) = self.files[b / BLOCKS].read().unwrap().clone().unwrap();
             if let Err(e) = pack.read(b % BLOCKS, sum, out) {
-                if self.unsure[b / BLOCKS].load(Relaxed) {
-                    // (who reads what was there finds that its checksum is wrong, and says so)
+                if !self.lenient.load(Relaxed) {
+                    // Who reads what was there finds that its checksum is wrong, and says so. Each record there is looked at from now on, also if
+                    // the file was whole when it was last checked.
+                    self.segs[b / BLOCKS].unsure.store(true, SeqCst);
                     eprintln!("data file {:05}.seg is damaged at byte {} of what it holds: {e}. Documents there can't be read. {RESTORE}", b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK);
-                } else if !self.lenient.load(Relaxed) {
-                    return Err(e);
                 }
                 out.clear();
                 out.resize(BLOCK as usize, 0);

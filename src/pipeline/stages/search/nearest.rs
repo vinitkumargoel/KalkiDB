@@ -106,17 +106,23 @@ impl Near<'_> {
     /// Gives the score of a document, that of its best vector, unless it is surely below `floor`. Gives whether there are any vectors.
     fn each(&self, d: &[u8], v: &mut Vec<f64>, floor: f64, f: &mut dyn FnMut(f64) -> Res<()>) -> Res<bool> {
         work::spend(1 + self.dims / 64)?;
-        let (mut any, mut best) = (false, None::<f64>);
-        for x in text::values_of(d, self.path) {
-            if self.asked.below(&x, floor) {
-                any = true;
-            } else if vector::read(&x, self.dims, v)
-                && let Some(score) = self.asked.score(v)
-            {
-                any = true;
-                best = Some(best.map_or(score, |b| b.max(score)));
+        let (mut any, mut best, mut goes) = (false, None::<f64>, Ok(()));
+        text::values_of(d, self.path, &mut |x| {
+            if let Some(x) = x {
+                if self.asked.below(&x, floor) {
+                    any = true;
+                } else if vector::read(&x, self.dims, v)
+                    && let Some(score) = self.asked.score(v)
+                {
+                    any = true;
+                    best = Some(best.map_or(score, |b| b.max(score)));
+                }
             }
-        }
+            // (one document can have a million of them)
+            goes = work::spend(1 + x.map_or(0, |x| x.v.len() / 512));
+            goes.is_ok()
+        });
+        goes?;
         best.map_or(Ok(()), f)?;
         Ok(any)
     }
@@ -262,6 +268,8 @@ impl Near<'_> {
     #[allow(clippy::too_many_arguments)]
     fn compare(&self, env: &mut Env, c: &Coll, list: &[(f32, u32)], m: Option<&M>, best: &mut Best, mem: &mut Mem, now: &dyn Fn(&Run, &Data) -> bool) -> Res<bool> {
         const SOME: usize = 64;
+        // so many bytes of documents under one lock, as writes wait for it
+        const MUCH: usize = 4 << 20;
         let (mut lowest, mut limit, mut v, mut gone) = (Lowest::new(best.most), f32::INFINITY, vec![], false);
         let (mut at, mut tries, similarity) = (0, 0, self.asked.similarity);
         while at < list.len() && list[at].0 <= limit {
@@ -278,15 +286,18 @@ impl Near<'_> {
                 continue;
             }
             some.iter().filter_map(|x| d.ids.off(x.1)).for_each(|off| env.db.log.soon(off));
+            let (mut did, mut bytes) = (0, 0);
             for (least, rid) in some {
-                if *least > limit {
+                if *least > limit || bytes > MUCH {
                     break;
                 }
+                did += 1;
                 let mut i = (*rid as u64) << 16;
                 let mut any = false;
                 // (it may have changed since the filter was asked)
                 if let Some(doc) = d.doc(&env.db.log, *rid).filter(|doc| m.is_none_or(|m| m.matches(doc))) {
                     env.run.count.docs += 1;
+                    bytes += doc.len();
                     any = self.each(doc, &mut v, best.floor, &mut |score| {
                         i += 1;
                         limit = lowest.add(vectors::cost(score, similarity));
@@ -297,8 +308,8 @@ impl Near<'_> {
                 gone |= !any;
             }
             drop(d);
-            (at, tries) = (at + some.len(), 0);
-            env.run.tick(some.len() as i64)?;
+            (at, tries) = (at + did, 0);
+            env.run.tick(did as i64)?;
         }
         // a snapshot may have become one of the past since the bits were looked at
         let past = env.run.view.is_some() && !now(env.run, &*c.look()?);

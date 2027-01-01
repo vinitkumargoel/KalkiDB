@@ -11,7 +11,7 @@ use crate::storage::people::User;
 use crate::types::bson::random_bytes;
 use crate::types::convert_bin::unhex;
 use aws_lc_rs::constant_time;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -22,10 +22,36 @@ const STAYS: Duration = Duration::from_secs(12 * 3600);
 const MAX_LOGINS: usize = 1000;
 /// Those of one user.
 const EACH: usize = 50;
-/// So many cookies of the same name are looked at.
-const MOST_COOKIES: usize = 8;
-/// Where another server on this machine may have put a cookie of our name, which would then come with ours. Only without TLS, see name().
-const ELSEWHERE: [&str; 5] = ["/api", "/api/", "/file", "/sso", "/sso/"];
+/// Where another server on this machine may have put a cookie of our name, which would then come with ours, and before it. Only without TLS, see
+/// name(). Those of a whole domain can't be taken away from here, so what comes with a request is looked through to its end.
+const ELSEWHERE: [&str; 26] = [
+    "/api",
+    "/api/",
+    "/file",
+    "/sso",
+    "/sso/",
+    "/api/state",
+    "/api/signin",
+    "/api/first",
+    "/api/signout",
+    "/api/command",
+    "/api/look",
+    "/api/now",
+    "/api/past",
+    "/api/slow",
+    "/api/limit",
+    "/api/settings",
+    "/api/setting",
+    "/api/agents",
+    "/api/keys",
+    "/api/files",
+    "/api/bucket",
+    "/api/storage",
+    "/api/logs",
+    "/api/console",
+    "/api/twostep",
+    "/api/changes",
+];
 /// So many wrong passwords for one user, and the address has to wait this long before it can try that one again.
 const TRIES: u32 = 5;
 /// The same once it has sent so many for all users together. That alone keeps nobody out: many people can have one address.
@@ -64,31 +90,41 @@ impl Logins {
     fn name(&self, encrypted: bool) -> String {
         format!("{}kalkidb_{}", if encrypted { "__Host-" } else { "" }, self.port)
     }
-    /// What the cookies of this name hold, among all that a browser sends.
-    fn tokens<'c>(&self, cookies: &'c str, encrypted: bool) -> Vec<&'c str> {
-        let name = self.name(encrypted);
-        cookies.split(';').filter_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('=')).take(MOST_COOKIES).collect()
+    /// What the cookies of this name hold, among all that a browser sends. (Others than ours may hold anything.)
+    fn tokens(&self, cookies: &str, encrypted: bool) -> Vec<[u8; 32]> {
+        let (name, mut token) = (self.name(encrypted), [0; 32]);
+        let all = cookies.split(';').filter_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('='));
+        all.filter_map(|t| unhex(t.as_bytes(), &mut token).ok().filter(|_| t.len() == 64).map(|_| token)).collect()
     }
-    /// The user whom these cookies belong to. Nobody, if they belong to several: then it can't be told who asks.
-    pub fn who(&self, srv: &Server, cookies: &str, encrypted: bool) -> Option<Known> {
-        let mut all: Vec<Known> = vec![];
-        for t in self.tokens(cookies, encrypted) {
-            all.extend(self.one(srv, t).filter(|u| !all.contains(u)));
-        }
-        if all.len() == 1 { all.pop() } else { None }
-    }
-    fn one(&self, srv: &Server, text: &str) -> Option<Known> {
-        let mut token = [0; 32];
-        unhex(text.as_bytes(), &mut token).ok().filter(|_| text.len() == 64)?;
-        let mut all = lock(&self.all);
-        all.retain(|l| l.since.elapsed() < STAYS);
-        let i = all.iter().position(|l| constant_time::verify_slices_are_equal(&l.token, &token).is_ok())?;
-        let l = &all[i];
-        if !srv.db.catalog().ok()?.users.iter().any(|u| u.id == l.user.1 && kept(u) == l.password && holds(&l.second, &second::secret(&u.two_step))) {
-            all.remove(i);
+    /// The user whom these cookies belong to. If they belong to several, it is the one whom the page says it shows, as `db.name`. Nobody, if
+    /// it says nothing that helps: then it can't be told who asks.
+    pub fn who(&self, srv: &Server, cookies: &str, encrypted: bool, shown: Option<&str>) -> Option<Known> {
+        let here = self.tokens(cookies, encrypted);
+        if here.is_empty() {
             return None;
         }
-        Some(l.user.clone())
+        // (by what only this server can work out of them, as there can be many of both)
+        let marks: HashSet<u64> = here.iter().map(|t| self.names.hash_one(t)).collect();
+        let (mut all, cat) = (lock(&self.all), srv.db.catalog().ok()?);
+        let ours = |l: &Login| marks.contains(&self.names.hash_one(l.token)) && here.iter().any(|t| constant_time::verify_slices_are_equal(&l.token, t).is_ok());
+        let still = |l: &Login| cat.users.iter().any(|u| u.id == l.user.1 && kept(u) == l.password && holds(&l.second, &second::secret(&u.two_step)));
+        let mut users: Vec<Known> = vec![];
+        all.retain(|l| {
+            let (stays, ours) = (l.since.elapsed() < STAYS, ours(l));
+            if !stays || ours && !still(l) {
+                return false;
+            }
+            if ours && !users.contains(&l.user) {
+                users.push(l.user.clone());
+            }
+            true
+        });
+        let meant = users.iter().position(|((name, db), _)| shown.is_some_and(|s| s.strip_prefix(&db[..]).and_then(|s| s.strip_prefix('.')) == Some(name)));
+        match meant {
+            Some(i) => Some(users.swap_remove(i)),
+            None if users.len() == 1 => users.pop(),
+            None => None,
+        }
     }
     /// Lets this user in. The header that gives the browser its cookie.
     pub fn open(&self, u: &User, encrypted: bool) -> String {
@@ -109,12 +145,12 @@ impl Logins {
     /// Whoever has these cookies has just shown a code of this secret.
     pub fn proven(&self, cookies: &str, encrypted: bool, secret: &[u8]) {
         let here = self.tokens(cookies, encrypted);
-        lock(&self.all).iter_mut().filter(|l| here.contains(&&hex(&l.token)[..])).for_each(|l| l.second = secret.to_vec());
+        lock(&self.all).iter_mut().filter(|l| here.contains(&l.token)).for_each(|l| l.second = secret.to_vec());
     }
     /// Signs out. The header that takes the cookie away.
     pub fn close(&self, cookies: &str, encrypted: bool) -> String {
         let gone = self.tokens(cookies, encrypted);
-        lock(&self.all).retain(|l| !gone.contains(&&hex(&l.token)[..]));
+        lock(&self.all).retain(|l| !gone.contains(&l.token));
         // (a browser takes no word about a cookie with __Host- that isn't Secure)
         let secure = if encrypted { "; Secure" } else { "" };
         format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted)) + &self.only(encrypted)
@@ -201,8 +237,12 @@ mod tests {
     #[test]
     fn cookies_of_this_server() {
         let l = Logins::new(28017);
-        assert_eq!(l.tokens("a=b; kalkidb_28018=x; kalkidb_28017=y; kalkidb_28017=z", false), ["y", "z"]);
-        assert!(l.tokens("kalkidb_280171=x; kalkidb_28017=y", true).is_empty());
-        assert_eq!(l.tokens("kalkidb_28017=x; __Host-kalkidb_28017=y", true), ["y"]);
+        let [x, y, z] = [1u8, 2, 3].map(|n| hex(&[n; 32]));
+        let found = |cookies: String, encrypted| l.tokens(&cookies, encrypted).iter().map(|t| t[0]).collect::<Vec<_>>();
+        assert_eq!(found(format!("a=b; kalkidb_28018={x}; kalkidb_28017={y}; kalkidb_28017=zz; kalkidb_28017={z}"), false), [2, 3]);
+        assert!(found(format!("kalkidb_280171={x}; kalkidb_28017={y}"), true).is_empty());
+        assert_eq!(found(format!("kalkidb_28017={x}; __Host-kalkidb_28017={y}"), true), [2]);
+        // however many others have put before it
+        assert_eq!(found(format!("{}kalkidb_28017={y}", format!("kalkidb_28017={x}; ").repeat(150)), false).last(), Some(&2));
     }
 }

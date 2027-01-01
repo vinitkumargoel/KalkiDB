@@ -129,11 +129,7 @@ impl Repl {
     /// How far a write has to get that says nothing about it. With an arbiter among few members a majority may be out of reach.
     pub fn usual(&self) -> Concern {
         let st = self.lock();
-        let c = st.kept.config.as_ref();
-        let few = c.is_some_and(|c| {
-            let arbiters = c.members.iter().filter(|m| m.vote() && m.arbiter).count();
-            arbiters > 0 && c.voters() - arbiters <= c.majority()
-        });
+        let few = st.kept.config.as_ref().is_some_and(|c| c.is_thin());
         Concern { w: if few { W::N(1) } else { W::Mode("majority".into()) }, j: false, most: 0, from: crate::commands::session::IMPLICIT }
     }
     /// Could a write ever reach as many members as this asks for?

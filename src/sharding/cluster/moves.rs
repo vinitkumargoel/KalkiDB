@@ -58,9 +58,22 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
         )
     };
     let copy = text("do") == "drop" && text("ns").contains(".system.resharding.");
+    let here = |s: &str| -> Res<bool> { Ok(boss.one("shards", s)?.is_some()) };
+    if text("do") == "name" {
+        // Where the one that is to get the name is nowhere, the other one is all there is of either, and stays. (The copy that an $out filled may
+        // have gone with a server that stopped)
+        let mut found = false;
+        for s in &shards {
+            found = found || here(s)? && (id_at(s, text("from"))? == uuid || id_at(s, text("ns"))? == uuid);
+        }
+        if !found {
+            crate::base::report::say('W', "SHARDING", &format!("{} can't be renamed to {}: it is on no shard any more. What has that name stays", text("from"), text("ns")));
+            return boss.write(&unset("ddl", &with_id(text("_id")))).map(|_| ());
+        }
+    }
     for s in &shards {
         // one that has been removed since has nothing of the cluster's any more
-        if boss.one("shards", s)?.is_none() {
+        if !here(s)? {
             continue;
         }
         if copy {
@@ -76,12 +89,25 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
             "drop" if id_at(s, text("ns"))? == uuid => _ = drop(s, text("ns"))?,
             // the collection of this id gets the name
             "name" => {
+                // (a view that a movePrimary left behind: the name belongs to a collection of the cluster)
+                if listed(boss, s, text("ns"))?.is_some_and(|d| opt_str(&d, "type") == Some("view")) {
+                    drop(s, text("ns"))?;
+                }
                 if id_at(s, text("from"))? == uuid {
                     rename(s, text("from"), text("ns"))?;
                 } else {
                     let have = id_at(s, text("ns"))?;
                     if !have.is_empty() && have != uuid {
                         drop(s, text("ns"))?;
+                    }
+                }
+            }
+            // unless the database has come back
+            "views" if boss.one("databases", db)?.is_none_or(|d| opt_str(&d, "primary") != Some(s)) => {
+                for v in get(d, b"views").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str()) {
+                    let ns = format!("{db}.{v}");
+                    if listed(boss, s, &ns)?.is_some_and(|d| opt_str(&d, "type") == Some("view")) {
+                        drop(s, &ns)?;
                     }
                 }
             }
@@ -174,6 +200,10 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let _dbs = (Hold::share(cx.srv, a)?, Hold::share(cx.srv, b)?);
     let _locks = (Hold::new(cx.srv, a)?, Hold::new(cx.srv, b)?);
     let (rf, rt) = (boss.route(from)?, boss.route(to)?);
+    let none = || err(NS_NOT_FOUND, format!("Source collection {from} does not exist"));
+    if rf.home.is_none() {
+        return none();
+    }
     if from.split('.').next() != to.split('.').next() {
         let home = |r: &Route| r.home.as_ref().map(|h| h.primary.clone());
         if rf.table.is_some() || rt.table.is_some() || rt.home.is_some() && home(&rf) != home(&rt) {
@@ -181,7 +211,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     let seat = rf.seat().to_string();
-    let Some(have) = listed(&boss, &seat, from)? else { return err(NS_NOT_FOUND, format!("Source collection {from} does not exist")) };
+    let Some(have) = listed(&boss, &seat, from)? else { return none() };
     if opt_str(&have, "type") == Some("view") {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {from} is a view, not a collection"));
     }
@@ -252,18 +282,20 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let v = opt_doc(&db, "version");
     let next = opt_int(v, "lastMod", 1) + 1;
     let new = database(cx.srv, name, to, next, get(v, b"uuid").map_or(&[], |u| u.v));
-    op.commit(&[set("databases", &with_id(name), &new)], Some(next as u64))?;
-    for coll in &views {
-        let _ = boss.ask(
-            &from,
-            &doc(|o| {
-                o.str("drop", coll);
-                o.bool("_quiet", true);
-                put_majority(o);
-                o.str("$db", name);
-            }),
-            SHORT,
-        );
+    let mut w = vec![set("databases", &with_id(name), &new)];
+    // nobody can see the views at the old shard any more, and one that stayed would be in the way of a collection that gets its name
+    let id = format!("{}/views", op.id);
+    let left = doc(|o| {
+        iter(&decision(&id, "views", name, "", &binary(4, &[]), std::slice::from_ref(&from), &[], "")).for_each(|e| o.el(&e));
+        o.raw(ARRAY, b"views", &V::array(views.iter().map(|v| V::str(v))).b);
+    });
+    if !views.is_empty() {
+        w.push(set("ddl", &with_id(&id), &left));
+    }
+    op.commit(&w, Some((next as u64, V::new(BIN, get(v, b"uuid").map_or(&[], |u| u.v)))))?;
+    if !views.is_empty() {
+        // (it has moved; should this fail, it is done later)
+        let _ = carry_out(&boss, &left);
     }
     Ok(())
 }
@@ -295,7 +327,7 @@ fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
             return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("what an earlier move of {ns} left at {to} is still being read there. Try again once that has ended"));
         }
         work::look()?;
-        std::thread::sleep(Duration::from_millis(100));
+        crate::base::waits::pause(Duration::from_millis(100));
     }
     let (here, mut there) = (entries(boss, from, db)?, entries(boss, to, db)?);
     for v in there.iter().filter(|e| e.kind == "view") {
@@ -488,7 +520,7 @@ pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, zones: &[Zone],
     };
     if let Err(e) = work() {
         drop(op);
-        std::thread::sleep(Duration::from_millis(100));
+        crate::base::waits::pause(Duration::from_millis(100));
         let _ = carry_out(boss, &undo);
         return Err(e);
     }

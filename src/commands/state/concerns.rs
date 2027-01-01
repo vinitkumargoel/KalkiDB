@@ -41,6 +41,10 @@ pub fn no_waiting() {
 pub fn has_read_default() -> bool {
     in_use(READ)
 }
+/// Has somebody said how far writes have to get that say nothing about it?
+pub fn has_write_default() -> bool {
+    in_use(WRITE)
+}
 /// The level that reads have which name none.
 pub fn read_default() -> &'static str {
     own().concerns.read().unwrap().read.unwrap_or("")

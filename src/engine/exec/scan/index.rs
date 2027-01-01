@@ -148,8 +148,10 @@ impl Reading<'_> {
                 n += 1;
                 if n > HALF {
                     let r = &mut ring[(n - 1 - HALF) % AHEAD];
-                    r.2 = d.ids.off(r.1).unwrap();
-                    log.soon(r.2);
+                    r.2 = d.ids.off(r.1).unwrap_or(0);
+                    if r.2 != 0 {
+                        log.soon(r.2);
+                    }
                 }
             }
             if i == end {
@@ -166,7 +168,16 @@ impl Reading<'_> {
                 }
                 continue;
             }
-            let off = if off == 0 { d.ids.off(rid).unwrap() } else { off };
+            let Some(off) = Some(off).filter(|o| *o != 0).or_else(|| d.ids.off(rid)) else {
+                // (a key that a damaged document has left behind when it went)
+                i += 1;
+                w.looked();
+                if w.left <= 0 {
+                    t.read(here, &mut self.at.key);
+                    return Ok(Break(true));
+                }
+                continue;
+            };
             if rid > 0 && *self.tries < TRIES && !log.there(off) {
                 let next = std::iter::successors(Some(here), |p| Some(step(*p)).filter(|p| *p != stop && *p != Pos::END));
                 if Scan::lacks(self.ahead, self.tries, d, log, next.map(|p| t.rid_at(p)), w.run) {
@@ -259,6 +270,8 @@ impl Reading<'_> {
             let key = &buf[..buf.len() - 4];
             let gave = match self.tells(w, parts.as_ref(), rid, key, made)? {
                 Told::Enough(gave) => gave,
+                // (a key that a damaged document has left behind when it went)
+                Told::Little if d.ids.off(rid).is_none() => None,
                 Told::Little => {
                     if rid > 0 && *self.tries < TRIES && !w.log.there(d.ids.off(rid).unwrap()) && self.lacks(w, p, rid, near) {
                         w.run.count.keys -= 1;
@@ -319,7 +332,7 @@ impl Reading<'_> {
             return Ok(if self.on_key.as_ref().is_some_and(|t| t.rules_out(ix, key, made)) { Told::Enough(None) } else { Told::Little });
         }
         if let Some(parts) = parts {
-            match parts.read(ix, key, &mut || d.doc(log, rid).unwrap(), made) {
+            match parts.read(ix, key, &mut || d.doc(log, rid).unwrap_or(EMPTY), made) {
                 Entry::Out => {
                     work::check()?;
                     return Ok(Told::Enough(None));
@@ -331,11 +344,11 @@ impl Reading<'_> {
         // MongoDB can take all of it from the key, so this does not count as looking at the document
         let all = if self.nulls && matches!(ix.def.kind, Kind::Plain) {
             made.clear();
-            from_key(ix, key, &mut || d.doc(log, rid).unwrap(), made)
+            from_key(ix, key, &mut || d.doc(log, rid).unwrap_or(EMPTY), made)
         } else {
             decoded(ix, key, self.nulls, made)
         };
-        w.offer(rid, if all { made } else { d.doc(log, rid).unwrap() }, self.seen, false, None).map(Told::Enough)
+        w.offer(rid, if all { made } else { d.doc(log, rid).unwrap_or(EMPTY) }, self.seen, false, None).map(Told::Enough)
     }
     /// Is the document of the key at `p` not in memory? Then those that follow are asked for with it.
     #[cold]

@@ -23,6 +23,9 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if id == "config" {
         return bad("use of shard replica set with name 'config' is not allowed");
     }
+    if id.is_empty() || id.starts_with('/') || id.len() > 128 || id.chars().any(|c| c.is_control()) {
+        return bad("the name of a shard must have from 1 to 128 bytes, no control characters, and no / at its beginning");
+    }
     let set1 = boss.m.another(&id, at)?;
     let hello = doc(|o| {
         o.i32("hello", 1);
@@ -33,9 +36,23 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(h) = get(&h, b"hosts") {
         set1.merge(&format!("{}/{}", set1.name, h.items().filter_map(|e| e.as_str()).collect::<Vec<_>>().join(",")));
     }
+    same_set(&boss, &set1, at, most)?;
+    let config = cx.srv.repl.as_ref().and_then(|r| r.config().map(|c| format!("{}/{}", r.name, c.members.iter().map(|m| m.host.clone()).collect::<Vec<_>>().join(",")))).unwrap_or_default();
+    let be_shard = || {
+        let d = doc(|o| {
+            o.str("_beShard", &id);
+            o.str("config", &config);
+            put_majority(o);
+            o.str("$db", "admin");
+        });
+        set1.ask(&d, SHORT).map_err(|e| if e.code == COMMAND_NOT_FOUND { fault(ILLEGAL_OPERATION, format!("{at} was not started with --shardsvr")) } else { e })
+    };
     for (have, host) in boss.shards()? {
         if have == id || host.split('/').next() == Some(&set1.name) {
             if have == id && host.split('/').next() == Some(&set1.name) {
+                // (another set of the same name would say no) Its members may all be others by now
+                be_shard()?;
+                moved_to(&boss, &id, &host, &set1.at())?;
                 if opt_bool(&shard_doc(&boss, &id)?, "draining", false) {
                     // whoever adds it wants it to stay
                     boss.write(&alter("shards", &with_id(&id), &doc(|o| o.doc("$unset", &doc(|o| o.i32("draining", 1))))))?;
@@ -55,22 +72,14 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         SHORT,
     )?;
     let names: Vec<String> = get(&list, b"databases").iter().flat_map(|a| a.items()).filter_map(|e| opt_str(e.v, "name").map(str::to_string)).filter(|n| !internal_db(n)).collect();
-    for n in &names {
-        if let Some(d) = boss.one("databases", n)? {
-            return err(ILLEGAL_OPERATION, format!("can't add shard '{at}' because a local database '{n}' exists in another {}", opt_str(&d, "primary").unwrap_or("")));
+    // (names that differ in nothing but capitals could not be together on one shard)
+    for d in boss.rows("databases", EMPTY)? {
+        let have = opt_str(&d, "_id").unwrap_or("");
+        if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(have)) {
+            return err(ILLEGAL_OPERATION, format!("can't add shard '{at}' because a local database '{n}' exists in another {}{}", opt_str(&d, "primary").unwrap_or(""), if n == have { String::new() } else { format!(", as '{have}'") }));
         }
     }
-    let config = cx.srv.repl.as_ref().and_then(|r| r.config().map(|c| format!("{}/{}", r.name, c.members.iter().map(|m| m.host.clone()).collect::<Vec<_>>().join(",")))).unwrap_or_default();
-    set1.ask(
-        &doc(|o| {
-            o.str("_beShard", &id);
-            o.str("config", &config);
-            put_majority(o);
-            o.str("$db", "admin");
-        }),
-        SHORT,
-    )
-    .map_err(|e| if e.code == COMMAND_NOT_FOUND { fault(ILLEGAL_OPERATION, format!("{at} was not started with --shardsvr")) } else { e })?;
+    be_shard()?;
     let mut w = vec![set(
         "shards",
         &with_id(&id),
@@ -86,12 +95,85 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.str("shardAdded", &id);
     Ok(())
 }
+/// Refuses addresses of which some belong to another replica set.
+fn same_set(boss: &Boss, set: &Set, at: &str, most: Duration) -> Res<()> {
+    let (members, (name, seeds)) = (set.hosts(), Set::read(at)?);
+    for s in seeds.iter().filter(|s| !members.contains(s)) {
+        // it may be known by another name, or be one that clients are not told of
+        let one = boss.m.another("", &format!("{name}/{s}"))?;
+        let d = one.hello_of(s, most.min(SHORT)).map_err(|e| Err { code: 133, msg: format!("{s} does not say whether it belongs to the replica set {name}: {}", e.msg), extra: vec![] })?;
+        let with = |k: &str| get(&d, k.as_bytes()).iter().flat_map(|a| a.items()).any(|h| h.as_str().is_some_and(|h| members.iter().any(|m| m == h)));
+        if opt_str(&d, "setName") != Some(&name) || !with("hosts") && !with("passives") {
+            return err(ILLEGAL_OPERATION, format!("{at} names servers of different replica sets: {s} does not belong to the one with {}", members.join(", ")));
+        }
+    }
+    Ok(())
+}
+/// Notes where a shard is now, if nobody else has changed that meanwhile.
+fn moved_to(boss: &Boss, id: &str, was: &str, now: &str) -> Res<()> {
+    let hosts = |at: &str| {
+        let mut h: Vec<String> = Set::read(at).map_or(vec![], |r| r.1);
+        h.sort();
+        h
+    };
+    if hosts(was) == hosts(now) || hosts(now).is_empty() {
+        return Ok(());
+    }
+    let q = doc(|o| {
+        o.str("_id", id);
+        o.str("host", was);
+    });
+    boss.write(&alter("shards", &q, &doc(|o| o.doc("$set", &doc(|o| o.str("host", now)))))).map(|_| ())
+}
+/// Notes where the shards are, as their members change: whoever starts later knows nothing but that.
+pub fn follow_members(srv: &Server) -> Res<()> {
+    let boss = Boss::new(srv)?;
+    for (id, was) in boss.shards()? {
+        if let Ok(now) = boss.m.set(&id).and_then(|s| s.renewed()) {
+            moved_to(&boss, &id, &was, &now)?;
+        }
+    }
+    Ok(())
+}
+/// Do other shards still need this one, or this one the others, for transactions that are decided, or about to be? Says what is missing.
+fn needed(boss: &Boss, id: &str) -> Res<Option<String>> {
+    let any = |at: &str, coll: &str, q: &[u8]| -> Res<bool> {
+        let d = doc(|o| {
+            o.str("find", coll);
+            o.doc("filter", q);
+            o.i32("limit", 1);
+            o.str("$db", "config");
+        });
+        boss.ask(at, &d, SHORT / 4).map(|d| crate::sharding::mesh::batch(&d).next().is_some())
+    };
+    let untold = |o: &mut Vec<u8>| o.doc("told", &doc(|o| o.bool("$exists", false)));
+    for (s, _) in boss.shards()? {
+        let r = if s == id { any(&s, "decidedTransactions", &doc(untold)).and_then(|a| Ok(a || any(&s, "promisedTransactions", EMPTY)?)) } else {
+            any(&s, "promisedTransactions", &doc(|o| o.str("by", id))).and_then(|a| Ok(a || any(&s, "decidedTransactions", &doc(|o| {
+                untold(o);
+                o.str("shards", id);
+            }))?))
+        };
+        match r {
+            Ok(false) => {}
+            Ok(true) => return Ok(Some(format!("transactions that wrote on several shards have yet to be carried out on all of them, and {s} has part in some"))),
+            Err(e) => return Ok(Some(format!("the shard {s} does not say whether a transaction there still needs {id}: {}", e.msg))),
+        }
+    }
+    Ok(None)
+}
 pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(id) = cx.arg.as_str() else { return err(TYPE, "removeShard needs the name of a shard") };
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(cx.srv, "config.shards")?;
-    let Ok(d) = shard_doc(&boss, id) else {
-        // as if it had been removed already
+    let d = shard_doc(&boss, id);
+    if let Err(e) = &d
+        && (e.code != SHARD_NOT_FOUND || boss.one("removedShards", id)?.is_none())
+    {
+        return Err(e.clone());
+    }
+    let Ok(d) = d else {
+        // it has been removed already
         o.str("msg", "removeshard completed successfully");
         o.str("state", "completed");
         o.str("shard", id);
@@ -99,8 +181,11 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let count = || -> Res<_> { Ok((boss.rows("chunks", &doc(|o| o.str("shard", id)))?.len() as i64, boss.rows("databases", &doc(|o| o.str("primary", id)))?)) };
     let (mut chunks, mut dbs) = count()?;
-    let mut over = false;
+    let (mut over, mut waits) = (false, None);
     if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() {
+        waits = needed(&boss, id)?;
+    }
+    if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() && waits.is_none() {
         // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)
         let gone = doc(|o| {
             o.str("_id", id);
@@ -153,7 +238,18 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("shard", id);
         return Ok(());
     }
-    o.str("note", "you need to call moveCollection for collectionsToMove and afterwards movePrimary for the dbsToMove");
+    o.str("note", waits.as_deref().unwrap_or("you need to call moveCollection for collectionsToMove and afterwards movePrimary for the dbsToMove"));
+    let mut whole = vec![];
+    for c in boss.rows("collections", &doc(|o| o.bool("unsplittable", true)))? {
+        let at = doc(|o| {
+            get(&c, b"uuid").iter().for_each(|u| o.el(u));
+            o.str("shard", id);
+        });
+        if !boss.rows("chunks", &at)?.is_empty() {
+            whole.push(V::str(opt_str(&c, "_id").unwrap_or("")));
+        }
+    }
+    o.raw(ARRAY, b"collectionsToMove", &V::array(whole).b);
     o.raw(ARRAY, b"dbsToMove", &V::array(dbs.iter().filter_map(|d| opt_str(d, "_id")).map(V::str)).b);
     Ok(())
 }
@@ -231,7 +327,7 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
             return err(DATABASE_DROP_PENDING, format!("Database {name} is being dropped, and a shard could not be reached for that yet"));
         }
         work::look()?;
-        std::thread::sleep(Duration::from_millis(50));
+        crate::base::waits::pause(Duration::from_millis(50));
     };
     if let Some(p) = primary {
         may_take(boss, p)?;

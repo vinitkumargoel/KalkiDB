@@ -91,6 +91,7 @@ pub(super) fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             Some(&doc(|o| {
                 o.str("_id", ns);
                 o.i64("v", v);
+                get(cx.body, b"e").iter().for_each(|e| o.el(e));
             })),
         )?;
     }

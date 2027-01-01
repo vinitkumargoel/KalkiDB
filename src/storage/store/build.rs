@@ -336,7 +336,7 @@ impl Coll {
             }
             i.upto = to;
             if let Some((rid, k)) = clash {
-                let doc = d.doc(log, rid).unwrap();
+                let doc = d.doc(log, rid).unwrap_or(EMPTY);
                 r = Data::check_unique(pick(&mut d, name).unwrap(), &k.v, rid, &self.ns, doc);
             }
             if r.is_ok() && to == end {

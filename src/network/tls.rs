@@ -8,12 +8,15 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::server::{Acceptor, WebPkiClientVerifier};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
+use rustls::server::Acceptor;
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, DistinguishedName, Error, HandshakeKind, NamedGroup, ProtocolVersion, ServerConfig, ServerConnection, SignatureScheme, StreamOwned, SupportedProtocolVersion};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, RwLock};
+
+mod authorities;
+use authorities::{Each, Roots};
 
 const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
@@ -157,6 +160,8 @@ struct Loaded {
     fits: [Result<(), String>; 2],
     /// What ends one day, with when it began and when it ends.
     ends: Vec<(String, i64, i64)>,
+    /// What else is worth a word.
+    odd: Vec<String>,
 }
 
 /// Lets in certificates that fail the check, when the server is told to. Whoever comes with one still has to hold its key.
@@ -205,25 +210,6 @@ impl ServerCertVerifier for Trusting {
         self.0.supported_verify_schemes()
     }
 }
-/// Who checks a certificate against one authority, and when that one counts, in milliseconds since 1970. The library trusts an authority for
-/// good, whatever its own certificate says of its time.
-#[derive(Debug)]
-struct Each<V: ?Sized>(Vec<(i64, i64, Arc<V>)>);
-impl<V: ?Sized> Each<V> {
-    /// Asks those that count now. The first one that says yes has it, or else the error that says most.
-    fn ask<T>(&self, now: UnixTime, f: impl Fn(&V) -> Result<T, Error>) -> Result<T, Error> {
-        let (now, mut no) = (now.as_secs() as i64 * 1000, None);
-        let other = |e: &Error| matches!(e, Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
-        for (_, _, v) in self.0.iter().filter(|x| (x.0..=x.1).contains(&now)) {
-            match f(v) {
-                Err(e) if other(&e) => _ = no.get_or_insert(e),
-                Err(e) => no = no.filter(|e| !other(e)).or(Some(e)),
-                r => return r,
-            }
-        }
-        Err(no.unwrap_or(Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)))
-    }
-}
 /// The certificates of clients. The first field does all that no authority is needed for.
 #[derive(Debug)]
 struct Clients(Arc<dyn ClientCertVerifier>, Each<dyn ClientCertVerifier>);
@@ -235,7 +221,7 @@ impl ClientCertVerifier for Clients {
         self.0.client_auth_mandatory()
     }
     fn verify_client_cert(&self, c: &CertificateDer, rest: &[CertificateDer], now: UnixTime) -> Result<ClientCertVerified, Error> {
-        self.1.ask(now, |v| v.verify_client_cert(c, rest, now))
+        self.1.ask(c, rest, now, |v, rest| v.verify_client_cert(c, rest, now))
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
         self.0.verify_tls12_signature(m, c, d)
@@ -252,7 +238,7 @@ impl ClientCertVerifier for Clients {
 struct Servers(Arc<WebPkiServerVerifier>, Each<WebPkiServerVerifier>);
 impl ServerCertVerifier for Servers {
     fn verify_server_cert(&self, c: &CertificateDer, rest: &[CertificateDer], name: &ServerName, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, Error> {
-        self.1.ask(now, |v| v.verify_server_cert(c, rest, name, ocsp, now))
+        self.1.ask(c, rest, now, |v, rest| v.verify_server_cert(c, rest, name, ocsp, now))
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
         self.0.verify_tls12_signature(m, c, d)
@@ -262,54 +248,6 @@ impl ServerCertVerifier for Servers {
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.supported_verify_schemes()
-    }
-}
-/// Certificates of authorities, each in a set of its own with the time in which it counts.
-struct Roots {
-    each: Vec<(i64, i64, Arc<RootCertStore>)>,
-    all: Arc<RootCertStore>,
-}
-impl Roots {
-    /// Those that somebody has named.
-    fn named(path: &str) -> Result<Roots, String> {
-        let (mut each, mut all) = (vec![], RootCertStore::empty());
-        for c in certs(path)? {
-            let about = describe(&c);
-            let mut one = RootCertStore::empty();
-            one.add(c.clone()).and_then(|_| all.add(c)).map_err(|e| format!("{path}: {e}"))?;
-            let (start, end) = about.map(|a| (a.start, a.end)).ok_or_else(|| format!("{path}: the certificate of an authority cannot be read"))?;
-            each.push((start, end, Arc::new(one)));
-        }
-        let now = crate::base::clock::now_ms();
-        if each.iter().all(|e| e.1 < now) {
-            return Err(format!("{path}: the certificates of all authorities in it have expired"));
-        }
-        Ok(Roots { each, all: Arc::new(all) })
-    }
-    /// Those of the system. There are many, and what is wrong with one is not ours to correct.
-    fn system(path: &str) -> Result<Roots, String> {
-        let (now, mut all) = (crate::base::clock::now_ms(), RootCertStore::empty());
-        all.add_parsable_certificates(certs(path)?.into_iter().filter(|c| describe(c).is_none_or(|a| a.end > now)));
-        let all = Arc::new(all);
-        Ok(Roots { each: vec![(i64::MIN, i64::MAX, all.clone())], all })
-    }
-    fn servers(&self, provider: &Arc<CryptoProvider>, crls: &[CertificateRevocationListDer<'static>]) -> Result<Servers, String> {
-        let one = |r: &Arc<RootCertStore>| {
-            let b = WebPkiServerVerifier::builder_with_provider(r.clone(), provider.clone());
-            let b = if crls.is_empty() { b } else { b.with_crls(crls.to_vec()).enforce_revocation_expiration() };
-            b.build().map_err(|e| e.to_string())
-        };
-        let each = self.each.iter().map(|(a, b, r)| Ok((*a, *b, one(r)?))).collect::<Result<_, String>>()?;
-        Ok(Servers(one(&self.all)?, Each(each)))
-    }
-    fn clients(&self, provider: &Arc<CryptoProvider>, crls: &[CertificateRevocationListDer<'static>], optional: bool) -> Result<Clients, String> {
-        let one = |r: &Arc<RootCertStore>| {
-            let b = WebPkiClientVerifier::builder_with_provider(r.clone(), provider.clone());
-            let b = if crls.is_empty() { b } else { b.with_crls(crls.to_vec()).enforce_revocation_expiration() };
-            if optional { b.allow_unauthenticated() } else { b }.build().map_err(|e| e.to_string())
-        };
-        let each = self.each.iter().map(|(a, b, r)| Ok((*a, *b, one(r)?))).collect::<Result<_, String>>()?;
-        Ok(Clients(one(&self.all)?, Each(each)))
     }
 }
 /// How this server encrypts the connections it opens, and whether it does: not with allowTLS.
@@ -349,7 +287,7 @@ pub fn client(o: &Asks) -> Result<Arc<ClientConfig>, String> {
     let roots = if o.ca.is_empty() {
         Roots::system(&system_ca().map_err(|_| "this system has no list of authorities: --tlsCAFile is needed")?)?
     } else {
-        Roots::named(&o.ca)?
+        Roots::named(&o.ca, true)?
     };
     let check: Arc<dyn ServerCertVerifier> = Arc::new(roots.servers(&provider, &[])?);
     let check: Arc<dyn ServerCertVerifier> = if o.invalid || o.hosts { Arc::new(Trusting(check, o.invalid)) } else { check };
@@ -446,12 +384,9 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
     }
     let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &o.member_password)?) };
     let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
-    let mut note = |path: &str, r: &Roots| ends.extend(r.each.iter().filter(|e| e.1 < i64::MAX).map(|e| (format!("the certificate of an authority in {path}"), e.0, e.1)));
-    let roots = if o.ca.is_empty() && o.member_ca.is_empty() { Roots::system(&ca)? } else { Roots::named(&ca)? };
-    note(&ca, &roots);
+    let mut roots = if o.ca.is_empty() && o.member_ca.is_empty() { Roots::system(&ca)? } else { Roots::named(&ca, fresh)? };
     // the certificates of other members are checked against the general one, as they are servers then
-    let apart = if !o.member_ca.is_empty() && !o.ca.is_empty() { Some(Roots::named(&o.ca)?) } else { None };
-    apart.iter().for_each(|r| note(&o.ca, r));
+    let mut apart = if !o.member_ca.is_empty() && !o.ca.is_empty() { Some(Roots::named(&o.ca, fresh)?) } else { None };
     let mut crls = vec![];
     if !o.crl.is_empty() {
         let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
@@ -468,6 +403,14 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
             }
             crls.push(c);
         }
+    }
+    let mut odd = vec![];
+    for r in [Some(&mut roots), apart.as_mut()].into_iter().flatten() {
+        if !crls.is_empty() {
+            r.see_lists(&crls, &o.crl);
+        }
+        odd.append(&mut r.odd);
+        ends.append(&mut r.ends);
     }
     let old = |e: &dyn std::fmt::Display| if !o.crl.is_empty() && e.to_string().contains("ParseError") { ". Only lists of version 2 can be read here. With openssl ca -gencrl, the setting crl_extensions makes one" } else { "" };
     let check: Arc<dyn ClientCertVerifier> = Arc::new(roots.clients(&provider, &crls, o.optional).map_err(|e| format!("{}: {e}{}", if o.crl.is_empty() { &ca } else { &o.crl }, old(&e)))?);
@@ -517,17 +460,19 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
         (c.session_storage, c.ticketer) = (full.session_storage.clone(), full.ticketer.clone());
         Ok([Arc::new(full), Arc::new(c)])
     };
-    Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end, fits, ends })
+    Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end, fits, ends, odd })
 }
 /// Lists of revoked certificates, the newest first, and what they say of themselves: the library takes the first one that is of the right
 /// authority. Only the first of each authority is described.
 fn newest(all: Vec<CertificateRevocationListDer<'static>>) -> Vec<(CertificateRevocationListDer<'static>, Option<Cert>)> {
     let mut v: Vec<_> = all.into_iter().map(|c| (issued(&c), c)).collect();
-    // (of two that were made in the same second, the one that was added later)
+    // (of two that were made in the same second, the one that was added later. One whose time has not come doesn't hide one that counts today)
     v.reverse();
-    v.sort_by_key(|(a, _)| std::cmp::Reverse(a.as_ref().map_or((i64::MIN, 0), |a| (a.start, a.end))));
+    let now = crate::base::clock::now_ms();
+    v.sort_by_key(|(a, _)| std::cmp::Reverse(a.as_ref().map_or((false, i64::MIN, 0), |a| (a.start <= now, a.start, a.end))));
     let mut seen = std::collections::HashSet::new();
-    v.into_iter().map(|(a, c)| (c, a.filter(|a| seen.insert(a.name.clone())))).collect()
+    let mut one = |a: Cert, c: &CertificateRevocationListDer| seen.insert((a.name.clone(), authorities::signer(c))).then_some(a);
+    v.into_iter().map(|(a, c)| (a.and_then(|a| one(a, &c)), c)).map(|(a, c)| (c, a)).collect()
 }
 /// Whose list this is, when it was made and when the next one was to come.
 fn issued(list: &[u8]) -> Option<Cert> {
@@ -585,6 +530,7 @@ impl Tls {
     }
     /// Says in the log what ends soon: nothing else tells of it before connections fail.
     pub fn warn(&self) {
+        self.now.read().unwrap().odd.iter().for_each(|m| crate::base::report::say('W', "NETWORK", m));
         let now = crate::base::clock::now_ms();
         let most = crate::commands::params::int("tlsX509ExpirationWarningThresholdDays").max(0) * 86_400_000;
         for (what, start, end) in &self.now.read().unwrap().ends {

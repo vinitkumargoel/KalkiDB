@@ -40,6 +40,8 @@ pub struct Cursor {
     /// How many documents the collection had when it was last read from, and their bytes.
     pub size: (usize, usize),
     pace: Pace,
+    /// What it gives is stored elsewhere, see work::Careful.
+    careful: bool,
     /// It gives a random part of the collection.
     lot: Option<Box<Lot>>,
 }
@@ -74,7 +76,7 @@ impl Cursor {
     /// One that gives all that this way leads to.
     fn new(c: Arc<Coll>, q: Query, plan: Plan, scan: Scan) -> Cursor {
         let pace = Pace { seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false };
-        Cursor { c, q, plan, quick: None, scan, order: Order::default(), skip: 0, left: -1, rids: false, done: false, size: (usize::MAX, usize::MAX), pace, lot: None }
+        Cursor { c, q, plan, quick: None, scan, order: Order::default(), skip: 0, left: -1, rids: false, done: false, size: (usize::MAX, usize::MAX), pace, careful: work::careful(), lot: None }
     }
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         Cursor::joined(db, c, q, run, None)
@@ -284,6 +286,7 @@ impl Cursor {
     }
     /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
     pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
+        let _as_begun = work::Careful::is(self.careful);
         self.move_on();
         let mut go = true;
         let tell = self.tells();
