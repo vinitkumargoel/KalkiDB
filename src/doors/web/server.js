@@ -18,9 +18,9 @@ async function loadServer() {
   S.servertab = rest()[0];
   // dbStats tells of the disk, and needs the name of a database that this user may read
   const known = !D.dbs.length || D.stale ? may(loadNames()) : null, onDisk = Promise.resolve(known).then(() => D.dbs.length ? may(look(D.dbs[0], { dbStats: 1 })) : null), past = S.range === "live" ? may(pollPast()) : null;
-  const [all, host, opts, disk, tls, saved, now, params, users] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past]);
+  const [all, host, opts, disk, tls, saved, now, params, users, , , hello] = await Promise.all([may(look("admin", { listDatabases: 1 })), may(look("admin", { hostInfo: 1 })), may(look("admin", { getCmdLineOpts: 1 })), onDisk, ME.tls ? may(look("admin", { serverStatus: 1, none: true, security: 1 })) : null, may(loadSaved().then(() => true)), may(pollNow(past).then(() => true)), may(look("admin", { getParameter: "*" })), may(look("admin", { usersInfo: { forAllDBs: true } })), loadStoredLine(), past, ME.set ? null : may(look("admin", { hello: 1 }))]);
   D.kept = await may(own("settings"));
-  Object.assign(D, { host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
+  Object.assign(D, { router: hello?.msg === "isdbgrid", host, opts, disk, tls: tls?.security, used: all?.totalSize, maySave: saved, mayNow: now, params, full: users?.users.filter(u => u.roles.some(r => r.role === "root")).length });
 }
 const tab = () => SERVER_TABS[S.servertab] ? S.servertab : "general";
 
@@ -30,14 +30,15 @@ function resources() {
   const o = [], v = D.live.at(-1)?.v, d = D.disk;
   if (D.mayNow && v) o.push(resource("cpu", "Processor", percent(processor(v)), `of ${many(D.now.cores, "core")}`, null, "Of this database, in the last seconds", spark(processor)));
   if (D.mayNow && D.host) { const all = Number(D.host.system.memLimitMB) * 1048576, mine = Number(D.now.all[MEMORY]) * 1024; o.push(resource("memory", "Memory", size(mine), `of ${size(all)}`, null, "Of this database, without the file cache", spark(v => v[MEMORY]))) }
-  if (d) { const total = Number(d.fsTotalSize), used = Number(d.fsUsedSize); o.push(resource("disk", "Disk", size(total - used), `free of ${size(total)}`, 100 * used / total, D.used == null ? "In use on the disk of the data folder" : `${size(D.used)} of it used by the database`)) }
+  // some systems do not tell the size of the disk: then it is 0
+  if (Number(d?.fsTotalSize)) { const total = Number(d.fsTotalSize), used = Number(d.fsUsedSize); o.push(resource("disk", "Disk", size(total - used), `free of ${size(total)}`, 100 * used / total, D.used == null ? "In use on the disk of the data folder" : `${size(D.used)} of it used by the database`)) }
   return o.length ? `<div class="y-three">${o.join("")}</div>` : "";
 }
 function generalTab() {
   const open = audit().filter(c => /bad|warn/.test(c.kind)), host = D.host, path = D.opts?.parsed.storage?.dbPath;
   return `<div id="res">${resources()}</div>
 ${open.length ? card("Needs attention", checks(open), { right: btn("servertab", "All checks", "small", "security") }) : ""}
-<div class="two">${card("Database", facts([["Address", `<span class="mono">${esc(address())}</span>`], ["Version", esc(ME.version)], ["Protocol", "MongoDB 9.0"], D.mayNow && ["Running for", span(Number(D.now.up) / 1000)], ["Kind", ME.set ? `Member of the replica set <a href="#replication">${esc(ME.set)}</a>` : 'Single server, <a href="#replication">not in a replica set</a>'], D.maySave && ["Backup", `<a href="#backups">${!D.saved ? "Not set up" : late() ? "Behind" : D.saved.savedUpTo ? `Everything up to ${since(D.saved.savedUpTo)}` : "Waiting"}</a>`], O.d?.buckets.length && ["Stored files", storedFact()]]), { foot: D.host ? "" : "Your user may not see more of this server." })}
+<div class="two">${card("Database", facts([["Address", `<span class="mono">${esc(address())}</span>`], ["Version", esc(ME.version)], ["Protocol", "MongoDB 9.0"], D.mayNow && ["Running for", span(Number(D.now.up) / 1000)], ["Kind", ME.set ? `Member of the replica set <a href="#replication">${esc(ME.set)}</a>` : D.router ? 'Router of a <a href="#sharding">sharded cluster</a>' : 'Single server, <a href="#replication">not in a replica set</a>'], D.maySave && !D.router && ["Backup", `<a href="#backups">${!D.saved ? "Not set up" : late() ? "Behind" : D.saved.savedUpTo ? `Everything up to ${since(D.saved.savedUpTo)}` : "Waiting"}</a>`], O.d?.buckets.length && ["Stored files", storedFact()]]), { foot: D.host ? "" : "Your user may not see more of this server." })}
 ${host || path ? card("Machine", facts([host && ["Name", `<span class="mono">${esc(host.system.hostname || "")}</span>`], host && ["System", esc(`${host.os.name} ${host.os.version}`)], host && ["Processor", `${many(host.system.numCores, "core")}${host.system.cpuArch ? `, ${esc(host.system.cpuArch)}` : ""}`], host && ["Memory", size(Number(host.system.memLimitMB) * 1048576)], path && ["Data folder", `<span class="mono">${esc(path)}</span>`], ["Logs", '<a href="#logs">Open the logs</a>']])) : ""}</div>`;
 }
 
@@ -55,8 +56,8 @@ const reach = d => !d.port ? '<span class="help">Off</span>' : d.at == null ? '<
 function networkTab() {
   const all = doors(), on = all.filter(d => d.port), off = all.filter(d => !d.port), till = certificate();
   return card("Open ports", table(["Service", "Port", "Who can reach it"], on.map(d => `<tr><td>${service(d)}</td><td class="mono">${d.port}</td><td>${reach(d)}</td></tr>`)), { help: "What this server listens on." })
-    + card("Encryption", facts([["Connections", !ME.tls ? state("info", "Not encrypted") : state("ok", "Can be encrypted")], till && ["Certificate", `Valid until ${day(till)}, ${till < Date.now() ? "which has passed" : `${span((till - Date.now()) / 1000)} from now`}`], !ME.tls && ["Turn it on", "<code>--tlsMode requireTLS --tlsCertificateKeyFile &lt;file&gt;</code>"]]), { right: ME.tls && D.host ? btn("certs", "Reload certificate", "small") : "" })
-    + (off.length ? card("Services that are off", `<div class="settings-list">${off.map(d => setting(d.name, d.help, `<code>${d.option}</code>`)).join("")}</div>`, { help: "Add the option to the command that starts the server." }) : "");
+    + card("Encryption", facts([["Connections", !ME.tls ? state("info", "Not encrypted") : state("ok", "Can be encrypted")], till && ["Certificate", `Valid until ${day(till)}, ${till < Date.now() ? "which has passed" : `${span((till - Date.now()) / 1000)} from now`}`], ])+(ME.tls ? "" : `<p class="help">To turn it on, add these options:</p>${copy("--tlsMode requireTLS --tlsCertificateKeyFile /etc/kalkidb/server.pem")}`), { right: ME.tls && D.host ? btn("certs", "Reload certificate", "small") : "" })
+    + (off.length ? card("Services that are off", `<div class="settings-list y-pairs">${off.map(d => setting(d.name, d.help, `<code>${d.option}</code>`)).join("")}</div>`, { help: "Add the option to the command that starts the server." }) : "");
 }
 const service = d => `<span class="y-name">${sign(d.pic)}<span><b>${d.name}</b><span class="help">${d.help}</span></span></span>`;
 
@@ -71,7 +72,7 @@ function audit() {
   else if (till && left < 30) add("warn", left < 0 ? "The certificate has ended" : `The certificate ends in ${many(left, "day")}`, "Put a new one in the place of the file, then load it again here. No connection is lost.", btn("certs", "Reload certificate", "small"));
   else add("ok", "Connections can be encrypted", till ? `The certificate is valid until ${day(till)}.` : "The server has a certificate.");
   if (ME.auth && D.full != null) add(D.full > 2 ? "info" : "ok", D.full === 1 ? "One user has full access" : `${num(D.full)} users have full access`, D.full > 2 ? "Programs rarely need that." : "Everyone else is limited.", '<a class="btn small" href="#users">Users</a>');
-  if (D.maySave) { const b = D.saved; if (!b) add("warn", "There is no continuous backup", "If this machine's disk fails, the data is gone.", '<a class="btn small" href="#backups">Set up</a>'); else if (late() || b.state === "failing") add("bad", "The backup is behind", esc(b.message || "It doesn't get what is new."), '<a class="btn small" href="#backups">Backups</a>'); else if (b.state === "waiting") add("info", "The backup waits", esc(b.message || "")); else add("ok", "Every change is backed up", `In ${esc(b.to)}, ${b.encrypted ? "encrypted" : "not encrypted"}.`) }
+  if (D.maySave && !D.router) { const b = D.saved; if (!b) add("warn", "There is no continuous backup", "If this machine's disk fails, the data is gone.", '<a class="btn small" href="#backups">Set up</a>'); else if (late() || b.state === "failing") add("bad", "The backup is behind", esc(b.message || "It doesn't get what is new."), '<a class="btn small" href="#backups">Backups</a>'); else if (b.state === "waiting") add("info", "The backup waits", esc(b.message || "")); else add("ok", "Every change is backed up", `In ${esc(b.to)}, ${b.encrypted ? "encrypted" : "not encrypted"}.`) }
   return o.sort((a, b) => WORST.indexOf(a.kind) - WORST.indexOf(b.kind));
 }
 function securityTab() {
@@ -87,7 +88,7 @@ const keptNote = k => !D.kept?.saved.includes(k) ? "" : `<span class="y-kept">${
 function settingsTab() {
   const p = D.params, options = flat(D.opts?.parsed);
   if (!p) return alert(explained({ code: 13 }), "info");
-  return TUNE.map(([t, all]) => [t, all.filter(([k]) => p[k] != null)]).filter(([, all]) => all.length).map(([t, all]) => card(t, `<div class="settings-list">${all.map(([k, name, help, unit, times = 1]) => setting(name, `${help} <code>${k}</code>${keptNote(k)}`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row y-value"><b class="n">${asTime(Number(p[k]) / times, unit)}</b>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div>`)).join("")
+  return TUNE.map(([t, all]) => [t, all.filter(([k]) => p[k] != null)]).filter(([, all]) => all.length).map(([t, all]) => card(t, `<div class="settings-list">${all.map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>${keptNote(k)}`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row y-value"><b class="n">${asTime(Number(p[k]) / times, unit)}</b>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div>`)).join("")
     + `<p class="help">Changes apply at once and stay after a restart. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>`
     + (options.length ? card("Startup options", table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`)), { help: "From the command that started the server. Changing one needs a restart." }) : "");
 }

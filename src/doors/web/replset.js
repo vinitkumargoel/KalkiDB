@@ -149,7 +149,8 @@ function follower(m) {
 function verdict() {
   const all = D.set.members, first = primary(), away = all.filter(m => !reached(m)).length, can = canLose();
   if (!first) return ["bad", "Nothing can be written", "There is no primary. More than half of the votes have to reach each other to choose one."];
-  const still = can ? `Writes go on if ${can === 1 ? "one more member fails" : `${num(can)} more members fail`}.` : all.length === 1 ? "With one member, nothing takes over when it fails. Add two more." : "If one more member fails, writes stop.";
+  if (all.length === 1) return ["info", "The set has one member", "Nothing takes over when it fails. Add two more, and one of three may fail."];
+  const still = can ? `Writes go on if ${can === 1 ? "one more member fails" : `${num(can)} more members fail`}.` : "If one more member fails, writes stop.";
   if (away) return ["warn", `${many(away, "member")} can't be reached`, still];
   const late = all.filter(m => (behind(m) || 0) > 10).length;
   return late ? ["warn", `${many(late, "member")} ${late === 1 ? "is" : "are"} behind`, still] : [can ? "ok" : "warn", can ? "All members are healthy" : "No member may fail", can ? still.replace("one more member", "one member").replace(" more members", " members") : still];

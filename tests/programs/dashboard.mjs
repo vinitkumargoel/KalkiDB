@@ -18,7 +18,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -250,65 +250,84 @@ const tests = {
   },
 
   async "the backup"() {
-    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#backups" });
     await p.waitForSelector("text=run rs.initiate()");
     same(p.wrong, []);
     await p.shot("backup");
-    const off = await serve(), q = await open(off, { hash: "#server" });
-    await q.waitForSelector("text=start with --backupTo");
+    const off = await serve(), q = await open(off, { hash: "#backups" });
+    await q.waitForSelector("h2:text('Continuous backup is off')");
+    await q.waitForSelector("pre:text('--backupTo /mnt/other-disk')");
     same(q.wrong, []);
   },
   async "a backup now, to a folder"() {
     const server = await serve(), p = await open(server);
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
-    await p.waitForSelector("text=The server's log tells of none");
-    const name = await p.inputValue("[name=dir]");
-    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.screen("backups");
+    await p.waitForSelector("text=No copies yet");
     await p.click("button:text('Back up now')");
-    await p.toast("Backup made");
+    const name = await p.inputValue("dialog [name=dir]");
+    same(/^backup-\d{4}-\d\d-\d\d-\d{6}$/.test(name), true);
+    await p.click("dialog button.main");
+    await p.toast("Copy made");
     same(existsSync(`${server.home}/${name}/catalog`), true);
     await p.waitForSelector(`td:text-matches("${name}$")`);
     // one that can't be made says why, and keeps what was typed
-    await p.fill("[name=dir]", "somewhere");
     await p.click("button:text('Back up now')");
-    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("absolute path"));
-    same(await p.inputValue("[name=dir]"), "somewhere");
+    await p.fill("dialog [name=dir]", "somewhere");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('absolute path')");
+    same(await p.inputValue("dialog [name=dir]"), "somewhere");
+    await p.click("dialog .end [data-act=cancel]");
     await ended(p);
-    for (const theme of ["light", "dark"]) for (const width of [1360, 390, 360]) {
-      const q = await open(server, { width, theme, hash: "#server" });
-      await q.waitForSelector("[role=tab]:text('Backup')");
-      await q.click("[role=tab]:text('Backup')");
-      await q.waitForSelector("[name=dir]");
+    for (const theme of ["light", "dark"]) for (const width of [1360, 820, 390, 360]) {
+      const q = await open(server, { width, theme, hash: "#backups" });
+      await q.waitForSelector("#folders td");
       same([theme, width, "too wide by", await q.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth))], [theme, width, "too wide by", 0]);
-      same([theme, width, await q.evaluate(contrast)], [theme, width, []]);
+      if (width !== 820) same([theme, width, await q.evaluate(contrast)], [theme, width, []]); // (there the sidebar has lines in place of the names of its groups)
       await q.shot(`backup-folder-${theme}-${width}`);
       await ended(q);
     }
   },
-  async "a full backup now, where the server saves all the time"() {
-    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#server" });
+  async "a full backup now, where the server saves all the time, and a moment of it restored"() {
+    const at = mkdtempSync(tmpdir() + "/saved-"), server = await serve("--replSet", "rs0", "--backupTo", at, "--backupEvery", "1"), p = await open(server, { hash: "#backups" });
     await p.waitForSelector(".head h1");
     await p.run("{ replSetInitiate: {} }");
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop").catch(async () => { await wait(2000); await p.run("{ insert: 'birds', documents: [{ _id: 1 }] }", "shop") });
     await until(p, async () => (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup.state === "ok", 30000);
     await p.reload();
-    await p.click("[role=tab]:text('Backup')");
+    await p.waitForSelector("h2:text('Every change is backed up')");
     const before = await p.evaluate(() => +D.saved.lastFullBackup);
     await p.click("button:text('Back up now')");
     await p.toast("Full backup made");
     same(await p.evaluate(() => +D.saved.lastFullBackup) > before, true);
     await p.shot("backup-full");
+    // the line of time opens the form with the moment that was chosen
+    await p.reload();
+    await p.waitForSelector("#rail .some");
+    const box = await p.locator("#rail").boundingBox();
+    await p.mouse.click(box.x + box.width - 1, box.y + 10);
+    same(/^\d{4}-\d\d-\d\dT/.test(await p.inputValue("dialog [name=before]")), true);
+    await p.click("dialog [data-act=rstago][data-arg='']");
+    same(await p.inputValue("dialog [name=before]"), "");
+    await p.check("dialog [name=what][value=coll]");
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("dialog .err:has-text('Name the database')");
+    await p.fill("dialog [name=database]", "shop");
+    await p.fill("dialog [name=collection]", "birds");
+    await p.fill("dialog [name=suffix]", "_then");
+    same((await p.textContent("#rst-name")).includes("shop_then"), true);
+    await p.click("dialog button:text-is('Restore')");
+    await p.waitForSelector("#rst-state :text('1 document')", { timeout: 20000 });
+    same(await p.evaluate(async () => (await list("shop_then", { find: "birds" })).length), 1);
     await ended(p);
   },
   async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
     const server = await serve("--auth"), p = await begin(server);
     await p.run("{ insert: 'birds', documents: [{ _id: 1 }, { _id: 2 }] }", "shop");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
+    await p.screen("backups");
     await p.click("button:text('Back up now')");
-    await p.toast("Backup made");
+    await p.click("dialog button.main");
+    await p.toast("Copy made");
     await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
     await p.click("[data-act=restorecopy]");
     await p.fill("dialog [name=suffix]", "_back");
@@ -389,11 +408,11 @@ const tests = {
     await p.fill("[name=pwd]", say);
     await p.click("form button.main");
     await p.waitForSelector("main .head h1");
-    await p.screen("server");
-    await p.click("[role=tab]:text('Backup')");
+    await p.screen("backups");
     await p.waitForSelector("text=may not read the server's log");
-    await p.click("button:text('Back up now')");
-    await p.waitForFunction(() => document.querySelector(".say.bad")?.textContent.includes("may not make backups"));
+    await p.click("[data-act=foldercopy]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("dialog .err:has-text('may not make backups')");
     same(p.wrong.filter(w => !/40[13]/.test(w)), []);
     await p.context().close();
   },
@@ -643,7 +662,7 @@ const tests = {
     same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
     await click("[role=switch][name=notablescan]");
     await p.toast("off");
-    for (const t of ["Security", "Backup", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
+    for (const t of ["Security", "Network", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
     await click(".who"); await click("#pop >> text=Sign out");
@@ -3411,7 +3430,7 @@ const tests = {
     await p.waitForSelector("main .head h1");
     p.refused = true;   // the set has no members yet
     await p.screen("replication");
-    await p.waitForSelector("text=rs.initiate()");
+    await p.waitForSelector("text=The set has not begun");
     await p.shot("replica-set-new");
     await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "127.0.0.1:${server.port}" }] } }`);
     await wait(1500);
@@ -3432,14 +3451,17 @@ const tests = {
     await p.click("[data-act=rsadd]", { timeout: 20000 });
     await p.fill("dialog [name=host]", at(second));
     await p.click("dialog button.main");
-    await p.waitForSelector(`.a-member:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
+    await p.waitForSelector(`.y-node:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
     await p.shot("replica-set-two");
+    await p.click(`[data-act=rsmember][data-arg="${at(second)}"]`);
+    await p.waitForSelector("#side h3:text('Role in the set')");
+    await p.click("#side [aria-label=Close]");
     await p.click(`[aria-label="Actions for ${at(second)}"]`);
     await p.click("#pop >> text=Remove from set");
     await p.fill("dialog [name=name]", at(second));
     await p.click("dialog button.danger");
     await p.toast("removed");
-    same(await p.locator(".a-member").count(), 1);
+    same(await p.locator(".y-node").count(), 1);
     await ended(p);
   },
 

@@ -20,9 +20,10 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
 | Change log | [who changed what, and when](#change-log) |
-| Replication | the members of a replica set, how far behind they are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
-| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones |
-| Server | disk, memory and processor; what to look at for its safety, and which ports are open to whom; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed; [the backup](backups.md), a button to back up now, [restoring from it](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
+| Replication | the members of a replica set, which of them is the primary, how far behind the others are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
+| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones; how much data and which part of each collection every shard has |
+| Backups | [the backup](backups.md) that is made all the time and the moments it can bring back, a button to back up now, copies in folders, [restoring](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
+| Server | processor, memory and disk; which ports are open to whom; what to look at for its safety; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
