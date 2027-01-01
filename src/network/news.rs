@@ -27,13 +27,13 @@ pub enum News {
     Any,
     /// Changes in one place.
     Of(Watch),
-    /// Nothing: there is more to read already, and it is others' turn first.
-    More,
+    /// Nothing but this time, as when there is more to read already and it is others' turn first.
+    At(Instant),
 }
 impl News {
     /// When a command that may wait until then looks again in any case.
     pub fn look(&self, until: Instant) -> Instant {
-        if matches!(self, News::More) { Instant::now() } else { look(until) }
+        if let News::At(t) = self { until.min(*t) } else { look(until) }
     }
 }
 /// When a command that may wait until then looks again without any news.

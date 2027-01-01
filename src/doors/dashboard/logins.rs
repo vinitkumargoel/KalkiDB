@@ -24,11 +24,13 @@ const MAX_LOGINS: usize = 1000;
 const EACH: usize = 50;
 /// So many cookies of the same name are looked at.
 const MOST_COOKIES: usize = 8;
-/// So many wrong passwords for one user, or for all users together, and the address has to wait this long.
+/// So many wrong passwords for one user, and the address has to wait this long before it can try that one again.
 const TRIES: u32 = 5;
-const TRIES_ALL: u32 = 30;
+/// The same once it has sent so many for all users together. That alone keeps nobody out: many people can have one address.
+const TRIES_THERE: u32 = 3;
+const MANY: u32 = 30;
 /// Addresses that are remembered, each with the users it tried.
-const MOST: usize = 10_000;
+const MOST: usize = 100_000;
 const PAUSE: Duration = Duration::from_secs(60);
 
 struct Login {
@@ -117,9 +119,9 @@ impl Logins {
     }
     /// Where the tries of an address are counted: those for one user, and those for all. Many people can have one address, and the mistakes
     /// of one of them don't keep the others out.
-    fn counts(&self, from: IpAddr, user: &str, db: &str) -> [((IpAddr, u64), u32); 2] {
+    fn counts(&self, from: IpAddr, user: &str, db: &str) -> [(IpAddr, u64); 2] {
         let from = household(from);
-        [((from, self.names.hash_one((user, db)) | 1), TRIES), ((from, 0), TRIES_ALL)]
+        [(from, self.names.hash_one((user, db)) | 1), (from, 0)]
     }
     /// Counts one more try of this address. The seconds it has to wait instead, if it has used them up.
     pub fn may_try(&self, from: IpAddr, user: &str, db: &str) -> Result<(), u64> {
@@ -130,25 +132,28 @@ impl Logins {
                 all.clear();
             }
         }
-        let counts = self.counts(from, user, db);
-        for (key, most) in counts {
-            if let Some(w) = all.get(&key).filter(|w| w.tries >= most && w.last.elapsed() < PAUSE) {
-                return Err(PAUSE.saturating_sub(w.last.elapsed()).as_secs() + 1);
-            }
+        let keys = self.counts(from, user, db);
+        let of_late = |k| all.get(k).filter(|w: &&Wrong| w.last.elapsed() < PAUSE);
+        let was = [&keys[0], &keys[1]].map(|k| of_late(k).map_or(0, |w| w.tries));
+        let most = if was[1] >= MANY { TRIES_THERE } else { TRIES };
+        if let Some(w) = of_late(&keys[0]).filter(|w| w.tries >= most) {
+            return Err(PAUSE.saturating_sub(w.last.elapsed()).as_secs() + 1);
         }
-        for (key, most) in counts {
-            let was = all.get(&key).filter(|w| w.last.elapsed() < PAUSE).map_or(0, |w| w.tries);
+        for (key, was) in keys.into_iter().zip(was) {
             all.insert(key, Wrong { tries: was + 1, last: Instant::now() });
-            if was + 1 == most {
-                report::say('W', "ACCESS", &format!("dashboard: {most} tries to sign in from {}; it has to wait for a minute if this one fails too", key.0));
-            }
+        }
+        if was[0] + 1 == TRIES {
+            report::say('W', "ACCESS", &format!("dashboard: {TRIES} tries to sign in as one user from {}; it has to wait for a minute if this one fails too", keys[0].0));
+        }
+        if was[1] + 1 == MANY {
+            report::say('W', "ACCESS", &format!("dashboard: {MANY} tries to sign in from {} within a short time", keys[0].0));
         }
         Ok(())
     }
     /// The password was right. The tries for other users still count: who has a user of their own could go on guessing otherwise.
     pub fn forgive(&self, from: IpAddr, user: &str, db: &str) {
         let mut all = lock(&self.wrong);
-        let [(own, _), (every, _)] = self.counts(from, user, db);
+        let [own, every] = self.counts(from, user, db);
         let n = all.remove(&own).map_or(0, |w| w.tries);
         if let Some(w) = all.get_mut(&every) {
             w.tries = w.tries.saturating_sub(n);
@@ -180,7 +185,9 @@ mod tests {
         assert!(!may("2001:db8::1", "ann"));
         l.forgive(ip("2001:db8::9"), "ann", "admin");
         assert!(may("2001:db8::1", "ann"));
-        assert_eq!((0..200).filter(|i| may("10.0.0.2", &format!("user{i}"))).count() as u32, TRIES_ALL);
+        // tries for many keep nobody out, but each of them has fewer then
+        assert!((0..200).all(|i| may("10.0.0.2", &format!("user{i}"))));
+        assert_eq!((0..9).filter(|_| may("10.0.0.2", "eve")).count() as u32, TRIES_THERE);
     }
     #[test]
     fn cookies_of_this_server() {

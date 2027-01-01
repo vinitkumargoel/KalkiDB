@@ -166,7 +166,7 @@ def signin():
     for c in "find insert update delete aggregate count distinct findAndModify getMore killCursors explain drop create createIndexes dropIndexes listCollections listIndexes listDatabases dropDatabase renameCollection collMod collStats dbStats dataSize validate compact fsync profile currentOp killOp createUser updateUser dropUser usersInfo createRole rolesInfo grantRolesToUser serverStatus getParameter setParameter getLog getCmdLineOpts hostInfo buildInfo shutdown replSetGetStatus bulkWrite".split():
         x = ask(s, {c: "x", "$db": "admin", "cursor": {}, "pipeline": [], "documents": [{}], "updates": [{"q": {}, "u": {}}], "deletes": [{"q": {}, "limit": 0}], "indexes": [{"key": {"a": 1}, "name": "a"}]})
         check(x["ok"] == 0 and x["code"] in (13, 59, 40415), f"{c} without signing in: {x}")
-    # guessing: thousands of tries cost the server little and do not lock the real user out, who waits for seconds at most where the guesses come from
+    # guessing: thousands of tries cost the server little and do not lock the real user out, who waits for seconds at most where guesses at that very name come from
     c = client("root", "right horse"); c.admin.command("ping")
     t = time.time(); n = [0]
     def guess():

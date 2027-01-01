@@ -390,10 +390,11 @@ pub struct Adder {
     sum: Number,
     best: Option<Val<'static>>,
 }
-/// An order of all values, whatever they are: numbers come before the rest. Else the smallest would hang on which row comes first.
+/// An order of all values, whatever they are: numbers come first, then times, then the rest. Else the smallest would hang on which row comes
+/// first.
 fn ranks(a: &Val, b: &Val) -> Ordering {
-    let kind = |v: &Val| !v.is_number();
-    kind(a).cmp(&kind(b)).then_with(|| if a.is_number() { a.order(b).unwrap_or(Ordering::Equal) } else { a.text().cmp(&b.text()) })
+    let kind = |v: &Val| if v.is_number() { 0 } else if matches!(v, Val::Time(_)) { 1 } else { 2 };
+    kind(a).cmp(&kind(b)).then_with(|| if kind(a) < 2 { a.order(b).unwrap_or(Ordering::Equal) } else { a.text().cmp(&b.text()) })
 }
 impl Adder {
     pub fn new(what: Sum) -> Adder {

@@ -116,6 +116,9 @@ impl Wanted {
                 let behind = parts.iter().find(|p| p.from.ts > end.ts).map(|p| p.from);
                 // (the writer knows of more: the last of them are gone)
                 let missing = behind.or(said.as_ref().ok().copied().flatten().filter(|s| s.ts > end.ts));
+                if matches!(said, Ok(None)) {
+                    done.notes.push("WARNING: what says how far this backup goes is missing. If its newest changes are missing too, nothing else tells".into());
+                }
                 if said.is_err() {
                     done.notes.push("WARNING: what says how far this backup goes is damaged. If its newest changes are missing, nothing else tells".into());
                 }

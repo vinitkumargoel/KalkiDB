@@ -68,6 +68,9 @@ fn csv_files() {
     for rows in ["9\n10\n5x\n\" \"\n", "5x\n\" \"\n10\n9\n", "\" \"\n10\n5x\n9\n"] {
         assert_eq!(run("SELECT MIN(v), MAX(v) FROM S3Object", used(), csv(), None, &format!("v\n{rows}")).as_deref(), Ok("9,5x\n"), "{rows}");
     }
+    // times go by the moment, not by how they are written
+    let rows = "t\n2020-01-01T10:00:00+05:00\n2020-01-01T08:00:00Z\n2019-12-31T23:00:00-08:00\n";
+    assert_eq!(run("SELECT MIN(TO_TIMESTAMP(t)), MAX(TO_TIMESTAMP(t)) FROM S3Object", used(), csv(), None, rows).as_deref(), Ok("2020-01-01T10:00:00+05:00,2020-01-01T08:00:00Z\n"));
     // (an empty file has nothing, and that is no error)
     assert_eq!(run("SELECT COUNT(*) FROM S3Object", used(), csv(), None, "").as_deref(), Ok("0\n"));
 }

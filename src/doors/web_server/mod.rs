@@ -89,6 +89,13 @@ struct Stranger {
     from: IpAddr,
     since: Instant,
 }
+/// The one that has been there for the longest, of the address with the most.
+fn first_of_most(all: &BTreeMap<u64, Stranger>) -> Option<(&u64, &Stranger)> {
+    let mut each: std::collections::HashMap<IpAddr, (usize, u64)> = Default::default();
+    all.iter().for_each(|(n, s)| each.entry(s.from).or_insert((0, *n)).0 += 1);
+    let (_, n) = each.into_values().max_by_key(|e| e.0)?;
+    all.get_key_value(&n)
+}
 /// The place of a connection.
 enum Place {
     /// It has none: it waits for another request, as one of Rules::most_idle.
@@ -188,7 +195,9 @@ impl Site {
         let mut all = lock(&self.strangers);
         let each = all.len() >= most_each && !from.is_loopback() && !self.service.trusts(from) && all.values().filter(|n| n.from == from).count() >= most_each;
         if each || all.len() >= most {
-            let old = all.iter().find(|n| !each || n.1.from == from).filter(|n| n.1.since.elapsed() >= ENOUGH).map(|n| *n.0)?;
+            let long = |n: &(&u64, &Stranger)| n.1.since.elapsed() >= ENOUGH;
+            let old = if each { all.iter().find(|n| n.1.from == from).filter(long) } else { all.iter().next().filter(long).or_else(|| first_of_most(&all)) };
+            let old = *old?.0;
             // (its own thread sees that and goes)
             let _ = all.remove(&old)?.sock.shutdown(std::net::Shutdown::Both);
         }

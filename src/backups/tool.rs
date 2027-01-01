@@ -188,7 +188,7 @@ impl Check<'_> {
         let a = self.archive;
         let said = self.note(|| format!("what says how far the changes of line {} have been saved", l.id), a.saved_to(&l.id))?;
         let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
-        if said.is_some_and(|s| s.is_none()) && !parts.is_empty() {
+        if said.is_some_and(|s| s.is_none()) && (!parts.is_empty() || fulls.iter().any(|f| f.end.ts > 0)) {
             self.wrong(format!("what says how far the changes of line {} have been saved is missing", l.id));
         }
         for f in &fulls {

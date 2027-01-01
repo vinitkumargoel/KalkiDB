@@ -79,9 +79,9 @@ impl Sleep {
         let _waits = matches!(news, News::Any).then(|| Waits::new(srv));
         Box::new(Sleep { msg, until, look: news.look(until), news, _waits, held: waits::held(), seen: 0 })
     }
-    /// Only news of the replica set counts.
+    /// Only news of the replica set counts, or none.
     pub(super) fn calm(&self) -> bool {
-        matches!(self.news, News::Set)
+        matches!(self.news, News::Set | News::At(_))
     }
 }
 impl Conn {

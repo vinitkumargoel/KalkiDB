@@ -618,12 +618,12 @@ def guessing_is_slow(s):
         assert r.returncode and r.stderr.count("please try again") == 3 and "Too many" in r.stderr, r.stderr
     else:
         [guess(s, s.key) for _ in range(4)]
-    # those for the key count apart, as it has signed in from here. Of the others ten are free, whatever name they are for
-    [guess(s, u) for u in ("root", "nobody") * 5]
+    # each name counts apart, and ten are free
+    [guess(s, "nobody") for _ in range(10)]
     # now each one that is looked at makes the next wait longer, which is refused without a look when it comes too early
-    took = [guess(s, u) for u in ("nobody", "root", "nobody", "root")]
+    took = [guess(s, u) for u in ["nobody"] * 4]
     assert took[1] > .6 and took[3] > 1.5, took  # (1 and 2 seconds since the one before)
-    # and whoever has signed in from here before doesn't notice
+    # and whoever comes with another name doesn't notice
     begun = time.monotonic()
     same(s.sftp().listdir("/"), ["box"])
     assert time.monotonic() - begun < 1

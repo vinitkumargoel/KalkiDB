@@ -446,7 +446,9 @@ impl Engine {
                             }
                             self.news.wait(seen, look);
                         }
-                    } else if !gone() && !matches!(what, news::News::More) {
+                    } else if let news::News::At(t) = what {
+                        std::thread::sleep(t.saturating_duration_since(Instant::now()));
+                    } else if !gone() {
                         match &waits {
                             // there may have been news before anyone listened
                             None => waits = Some(Waits::new(&self.srv)),
