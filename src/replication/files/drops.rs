@@ -77,7 +77,7 @@ pub fn drop_told(srv: &Arc<Server>) {
         ready
     };
     if srv.db.blobs.is_heir() {
-        return crate::doors::files::waiting::add(srv, &ready); // (they may be needed for the backup yet)
+        return super::waiting::add(srv, &ready); // (they may be needed for the backup yet)
     }
     srv.db.blobs.remove(&ready);
 }

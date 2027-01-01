@@ -12,7 +12,7 @@ if os.getuid() == 0:
         os.setuid(nobody.pw_uid)
 else:
     skip("needs root, to run the server as a user without other programs")
-d = tempfile.mkdtemp()
+d = tempfile.mkdtemp(dir="/tmp")   # where the other user gets to
 os.chmod(d, 0o777)
 p = port()
 limit = lambda: (resource.setrlimit(resource.RLIMIT_NPROC, (MOST, MOST)), as_nobody())

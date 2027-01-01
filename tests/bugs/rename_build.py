@@ -21,7 +21,13 @@ def race(what, work, change):
     t = threading.Thread(target=go)
     t.start()
     time.sleep(.05)
-    change()
+    try:
+        change()
+    except PyMongoError as e:
+        if e.code != 12587:
+            raise
+        t.join(40)   # refused while an index is built that somebody has asked for, as with MongoDB
+        change()
     t.join(40)
     if t.is_alive():
         bad.append(what + ": the builder did not end")

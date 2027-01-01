@@ -1,9 +1,7 @@
-//! Content that no card names any more, and that stays for a while for members that were away, and for the backup (`Files::drop_blobs`). The
+//! Content that no card names any more, and that stays for a while for members that were away, and for the backup (`Files::drop_blobs` in doors/files). The
 //! sweep takes it in an hour or two. Until then it takes room that no limit of a bucket counts. So there is an end to it: what is replaced
 //! again and again must not fill the disk, and when the disk is nearly full none of it stays. Uploads are worth more then.
-use super::others; // (the other members)
 use crate::commands::cmd::Server;
-use crate::doors::web_server::lock;
 use crate::storage::blobs::Id;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -35,7 +33,7 @@ impl Waiting {
 static WAITING: Mutex<Vec<(usize, Waiting)>> = Mutex::new(vec![]);
 
 fn with<T>(srv: &Server, f: impl FnOnce(&mut Waiting) -> T) -> T {
-    let (mut all, me) = (lock(&WAITING), std::ptr::from_ref(srv) as usize);
+    let (mut all, me) = (WAITING.lock().unwrap_or_else(|e| e.into_inner()), std::ptr::from_ref(srv) as usize);
     let at = all.iter().position(|w| w.0 == me).unwrap_or_else(|| {
         all.push((me, Waiting::default()));
         all.len() - 1
@@ -56,7 +54,7 @@ pub fn add(srv: &Arc<Server>, ids: &[Id]) {
     drop_now(srv, &out);
 }
 /// Looks whether the disk still has room for them. Called every few seconds.
-pub(super) fn look(srv: &Arc<Server>) {
+pub fn look(srv: &Arc<Server>) {
     if with(srv, |w| !w.all.is_empty()) {
         let most = most(srv);
         drop_now(srv, &with(srv, |w| w.take(most)));
@@ -69,7 +67,7 @@ fn drop_now(srv: &Arc<Server>, ids: &[Id]) {
     if !ids.is_empty() {
         srv.db.blobs.remove(ids);
         if srv.repl.as_ref().is_some_and(|r| r.primary()) {
-            others::dropped(srv, ids);
+            super::drops::dropped(srv, ids);
         }
     }
 }

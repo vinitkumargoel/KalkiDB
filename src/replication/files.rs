@@ -14,6 +14,7 @@
 mod drops;
 mod lacking;
 mod mend;
+pub mod waiting;
 
 pub use drops::{drop_told, dropped};
 pub(super) use drops::told;

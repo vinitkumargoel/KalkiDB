@@ -28,7 +28,6 @@ mod tend;
 pub mod tiers;
 pub mod uploads;
 mod used;
-pub mod waiting;
 mod versions;
 mod which;
 
@@ -422,7 +421,7 @@ impl Files {
     pub fn drop_blobs(&self, ids: &[Id]) {
         // where changes are backed up, a member that was away still has to fetch what they name: the sweep takes these later
         if self.blobs().is_heir() && self.srv.repl.as_ref().is_some_and(|r| r.several()) {
-            waiting::add(&self.srv, ids);
+            others::waiting::add(&self.srv, ids);
             return;
         }
         self.blobs().remove(ids);
