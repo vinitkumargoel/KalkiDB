@@ -78,14 +78,15 @@ function writer(form) {
     get count() { return count },
   };
 }
-/** `how`: "json" or "csv" for the documents `shown`, with " all" for every document that matches the filter. */
-exportDocs = async (how, shown) => {
-  const [form, which] = how.split(" "), name = `${ns().replace(/[^\w.-]/g, "_")}.${form}`, out = writer(form);
+/** `how`: "json" or "csv" for the documents `shown`, with " all" for every document that matches the filter.
+ *  `of`: { at, count } of another collection than the one that is shown, which is exported whole. */
+exportDocs = async (how, shown, of) => {
+  const [form, which] = how.split(" "), [db, coll] = of ? refs(of.at) : [S.db, S.coll], name = `${`${db}.${coll}`.replace(/[^\w.-]/g, "_")}.${form}`, out = writer(form), filter = of ? "" : S.filter, sort = of ? "" : S.sort;
   const save = async () => { saveAs(await out.file(), name); say(`${many(out.count, "document")} exported.`) };
   if (which !== "all") { out.add(shown); return save() }
-  const db = S.db, coll = S.coll, total = S.filter ? null : Number(D.stats?.count) || null;
+  const total = filter ? null : Number(of ? of.count : D.stats?.count) || null;
   say("Reading the documents.");
-  let { id, firstBatch } = (await cmd(db, { find: coll, filter: parseDoc(S.filter), sort: parseDoc(S.sort), batchSize: MOST_AT_ONCE, allowDiskUse: true })).cursor;
+  let { id, firstBatch } = (await cmd(db, { find: coll, filter: parseDoc(filter), sort: parseDoc(sort), batchSize: MOST_AT_ONCE, allowDiskUse: true })).cursor;
   out.add(firstBatch);
   if (!Number(id)) return save();
   // there is more than one batch, so it may take a while: it says how far it is, and can be stopped
@@ -303,12 +304,12 @@ async function firstOf(F) {
   if (!first.length) throw Error("There is no document in this file.");
   return first;
 }
-const preview = first => `<p class="t-label">The first ${first.length === 1 ? "document" : `${first.length} documents`}</p><pre class="t-preview">${paint(plain(first.map(d => show(d, true)).join("\n").slice(0, 3000)))}</pre>`;
+const preview = first => `<h3>The first ${first.length === 1 ? "document" : `${first.length} documents`}</h3><pre class="t-preview">${paint(plain(first.map(d => show(d, true)).join("\n").slice(0, 3000)))}</pre>`;
 /** The columns of a CSV file, each with how it is read. */
 async function columns(F) {
   let names, sample;
   for await (const row of csvRows(F.file, { bytes: 0 }, F.between)) { if (!names) names = row.map(asItWas); else { sample = row; break } }
-  return `<div class="t-columns">${names.map((k, i) => `<label><span class="cut" title="${esc(k)}">${esc(plain(k))}</span><span class="help cut">${esc(plain((sample?.[i] || "").slice(0, 60)))}</span><select data-column="${i}">${Object.entries(AS).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>`).join("")}</div>`;
+  return `<div class="t-columns"><div aria-hidden="true"><span>Column</span><span>First value</span><span>Read as</span></div>${names.map((k, i) => `<label><span class="cut" title="${esc(k)}">${esc(plain(k))}</span><span class="help cut">${esc(plain((sample?.[i] || "").slice(0, 60)))}</span><select data-column="${i}" aria-label="Read ${esc(plain(k))} as">${Object.entries(AS).map(([v, t]) => `<option value="${v}">${t}</option>`).join("")}</select></label>`).join("")}</div>`;
 }
 /** Reads the whole file and, with `write`, puts its documents into the collection. */
 async function pass(F, box, stop, write) {
@@ -372,17 +373,17 @@ async function run(F, after) {
     box.remove(); fields.forEach(f => f.disabled = false);
   }
 }
-async function choose(file, after) {
-  const F = { file, db: S.db, coll: S.coll, csv: /\.(csv|tsv)$/i.test(file.name), as: {}, between: null, ordered: false };
+async function choose(file, after, at) {
+  const [db, coll] = at ? refs(at) : [S.db, S.coll], F = { file, db, coll, csv: /\.(csv|tsv)$/i.test(file.name), as: {}, between: null, ordered: false };
   let body, wrong = "";
   try {
     if (!F.csv && !/\.(json|jsonl|ndjson)$/i.test(file.name)) F.csv = !/^\s*[[{]/.test((await file.slice(0, 4096).text()).replace(/^\ufeff/, ""));
     const first = await firstOf(F);
-    body = `${F.csv ? `<p class="help">The first line names the fields. Choose how a column is read where Automatic is not what you want. An empty cell leaves its field out.</p>${await columns(F)}` : ""}<div id="t-first">${preview(first)}</div><label class="check"><input type="checkbox" name="ordered"><span>Stop at the first document that the server refuses<span class="help">Otherwise the others are still added. A document whose _id is there already is refused, never replaced.</span></span></label>`;
+    body = `<div class="${F.csv ? "t-two" : ""}">${F.csv ? `<div class="t-part"><h3>Columns</h3>${await columns(F)}<p class="help">An empty cell leaves its field out.</p></div>` : ""}<div class="t-part" id="t-first">${preview(first)}</div></div><label class="check"><input type="checkbox" name="ordered"><span>Stop at the first document that the server refuses<span class="help">Otherwise the others are still added. A document whose _id is there already is refused, never replaced.</span></span></label>`;
   } catch (e) { wrong = e.message }
-  if (S.db !== F.db || S.coll !== F.coll) return;
+  if (!at && (S.db !== F.db || S.coll !== F.coll)) return;
   const title = `Import into ${esc(plain(`${F.db}.${F.coll}`))}`, help = `${esc(plain(file.name))}, ${size(file.size)}`;
-  if (wrong) return ask(title, `${alert(esc(plain(wrong)))}<p class="help">A JSON file holds a list of documents, or one document on each line. A CSV file names the fields in its first line. Nothing was added.</p>`, "Choose another file", () => { dlg.close(); importDocs(after) }, "main", { help });
+  if (wrong) return ask(title, `${alert(esc(plain(wrong)))}<p class="help">A JSON file holds a list of documents, or one document on each line. A CSV file names the fields in its first line. Nothing was added.</p>`, "Choose another file", () => { dlg.close(); importDocs(after, at) }, "main", { help });
   ask(title, body, "Import", f => { F.ordered = f.has("ordered"); return run(F, after) }, "main", { help });
   $(".t-columns", dlg)?.addEventListener("change", async e => {
     F.as = Object.fromEntries($$(".t-columns label", dlg).map(l => [$("span", l).title, $("select", l).value]));
@@ -390,11 +391,11 @@ async function choose(file, after) {
     try { const first = await firstOf(F); $("#t-first", dlg).innerHTML = preview(first); err.hidden = true } catch (x) { err.textContent = x.message; err.hidden = false }
   });
 }
-/** Asks for a file and imports it into the collection that is shown. `after` draws the page anew. */
-importDocs = after => {
+/** Asks for a file and imports it into the collection `at`, or the one that is shown. `after` draws the page anew. */
+importDocs = (after, at) => {
   const i = document.createElement("input");
   i.type = "file"; i.accept = ".json,.jsonl,.ndjson,.csv,.tsv,application/json,text/csv";
-  i.onchange = () => i.files[0] && choose(i.files[0], after).catch(e => say(e.message));
+  i.onchange = () => i.files[0] && choose(i.files[0], after, at).catch(e => say(e.message));
   i.click();
 };
 }

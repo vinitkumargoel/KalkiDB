@@ -104,8 +104,8 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 | Card | `card(title, body, { help, right, foot })` | A part of a page |
 | Table | `table(heads, rows)`, `sortHead(…)` | 40 px rows, 13 px text, numbers at the right. On a phone each row becomes a list with the names of its columns, except for documents, which scroll sideways |
 | Tile | `tile(name, value, help, line)` in `.tiles` | A label, one number, one line about it. `.tiles.strip` puts them in one frame |
-| Numbers that open charts | the page Overview | The tiles stand in one strip, and the selected one opens its chart under them |
-| Health | the page Overview | One line for each thing that can go wrong, and where it leads. Problems come first. What is only switched off is grey, not a warning |
+| Numbers that open charts | the page Overview | They stand in a list beside one chart, and above it where there is less room; the selected one has the red edge |
+| Health | the page Overview | What needs someone comes first, a line each: what is wrong, what comes of it, and a button to where it is dealt with. What is fine or switched off is a strip of cells under it |
 | Status | `state(kind, text)`, `badge(text, kind)`, `alert(html, kind)`, `checks(list)` | How something is, always with a sign; a word on a tint; a message about the page; a list of what is fine and what is not |
 | Choice | `seg(…)`, `toggle(…)`, `choice(…)`, `setting(…)` | A few views; on or off; one of some cards; a row of settings |
 | Parts of a whole | `split(parts)`, `meter(share)`, `bar(share)` | |
