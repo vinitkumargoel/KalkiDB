@@ -129,6 +129,15 @@ impl Sim {
             }
         }
     }
+    /// The beginning of every part on it is damaged.
+    pub fn scar(&self, name: &str) {
+        let d = self.disk(name);
+        for (_, f) in lock(&d).now.iter().filter(|x| x.0.ends_with(".part")) {
+            let mut f = lock(f);
+            let f = &mut *f;
+            [&mut f.now, &mut f.safe].into_iter().for_each(|b| b.iter_mut().take(20).for_each(|b| *b ^= 0x5a));
+        }
+    }
     /// The power goes, and comes back.
     pub fn crash(&self) {
         for d in lock(&self.disks).values() {

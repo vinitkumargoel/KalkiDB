@@ -19,6 +19,8 @@ const LOT: usize = 1 << 20;
 struct Found {
     held: Held,
     front: Front,
+    /// Its front is damaged, and was made up from what the others say.
+    scarred: bool,
     index: Option<Index>,
 }
 /// A shard that a part has.
@@ -29,14 +31,15 @@ struct Met {
 /// The shards of a part, by where they begin, and whether the drive could read all of it.
 type Walked = (BTreeMap<u32, Met>, bool);
 
-/// None: there is nothing of it. An error: there is something, and what it is can't be told.
-fn look(p: &dyn super::Place, vol: u64, part: usize) -> io::Result<Option<(Arc<dyn Shard>, Front, Option<Index>, u64)>> {
+/// None: there is nothing of it. An error: there is something, and what it is can't be told. Without a front: that is damaged, but the rest may be right.
+fn look(p: &dyn super::Place, vol: u64, part: usize) -> io::Result<Option<(Arc<dyn Shard>, Option<Front>, Option<Index>, u64)>> {
     let Some(f) = p.open(&name(vol, part))? else { return Ok(None) };
     let first = f.read(0, FRONT)?;
-    let Some(front) = Front::read(&first).filter(|x| x.vol == vol && x.part == part) else {
-        // (one that was just begun when the server ended has nothing in it)
-        return if f.len()? <= FRONT as u64 { Ok(None) } else { Err(io::Error::new(io::ErrorKind::InvalidData, "the beginning of a part is damaged")) };
-    };
+    let front = Front::read(&first).filter(|x| x.vol == vol && x.part == part);
+    // (one that was just begun when the server ended has nothing in it)
+    if front.is_none() && f.len()? <= FRONT as u64 {
+        return Ok(None);
+    }
     let (index, len) = tail(&*f, vol)?;
     Ok(Some((f, front, index, len)))
 }
@@ -109,16 +112,25 @@ impl Spread {
         let asked: Vec<_> = parts
             .iter()
             .map(|(n, d)| {
-                (d, {
+                (n, d, {
                     let n = *n;
                     d.ask_if(d.reads(), move |p| look(p, vol, n))
                 })
             })
             .collect();
-        let (mut found, mut unasked): (Vec<(Found, u64)>, bool) = (vec![], false);
-        for (drive, r) in asked {
+        let (mut found, mut scarred, mut unasked): (Vec<(Found, u64)>, Vec<_>, bool) = (vec![], vec![], false);
+        for (n, drive, r) in asked {
             match r.get() {
-                Ok(Some((file, front, index, len))) => found.push((Found { held: Held { drive: drive.clone(), file, whole: false }, front, index }, len)),
+                Ok(Some((file, front, index, len))) => {
+                    let held = Held { drive: drive.clone(), file, whole: false };
+                    match front {
+                        Some(front) => found.push((Found { held, front, scarred: false, index }, len)),
+                        None => {
+                            drive.misread(&io::Error::new(io::ErrorKind::InvalidData, "the beginning of a part is damaged"));
+                            scarred.push((held, *n, index, len))
+                        }
+                    }
+                }
                 Ok(None) => {}
                 Err(e) => {
                     // (that says nothing of what it has, and the others may be from before it: nothing is made anew in its place on their word alone)
@@ -136,8 +148,12 @@ impl Spread {
         let Some(k) = found.iter().map(|f| kind(&f.0.front)).max_by_key(|k| found.iter().filter(|f| kind(&f.0.front) == *k).count()) else { return Ok(None) };
         found.retain(|f| kind(&f.0.front) == k);
         let (d, p) = (k.0, k.1);
+        // (each shard says for itself whose it is, so what comes behind a damaged front still counts. The part is made anew all the same)
+        for (held, part, index, len) in scarred.into_iter().filter(|s| s.1 < d + p) {
+            found.push((Found { held, front: Front { d, p, part, vol, set: k.2 }, scarred: true, index }, len));
+        }
         // of a part that is there twice, as when a drive comes back that was replaced, the one with an index counts
-        found.sort_by_key(|f| (f.0.front.part, f.0.index.is_none(), u64::MAX - f.1));
+        found.sort_by_key(|f| (f.0.front.part, f.0.index.is_none(), f.0.scarred, u64::MAX - f.1));
         found.dedup_by_key(|f| f.0.front.part);
         if found.len() < d {
             return Ok(None);
@@ -162,7 +178,7 @@ impl Spread {
             let (file, at, n) = (f.held.file.clone(), x.at, x.size());
             let Some((frames, dead)) = f.held.drive.ask(move |_| file.read(at, n)).get().ok().and_then(|b| x.frames(vol, &b)) else { continue };
             (inner.frames, inner.dead, inner.len, inner.phys, inner.sealed) = (frames, dead, x.len, x.at, Some(x.sum));
-            for (f, _) in found.iter().filter(|f| f.0.index.as_ref().is_some_and(|y| y.sum == x.sum && y.at == x.at)) {
+            for (f, _) in found.iter().filter(|f| !f.0.scarred && f.0.index.as_ref().is_some_and(|y| y.sum == x.sum && y.at == x.at)) {
                 inner.parts[f.front.part] = Some(f.held.clone());
             }
             return true;
@@ -233,7 +249,7 @@ impl Spread {
         }
         inner.doubt |= unseen >= code.d;
         inner.had = Some((walked.len(), fewer));
-        for (f, _) in found.iter().filter(|f| have.contains(&f.0.front.part)) {
+        for (f, _) in found.iter().filter(|f| !f.0.scarred && have.contains(&f.0.front.part)) {
             inner.parts[f.front.part] = Some(f.held.clone());
         }
     }

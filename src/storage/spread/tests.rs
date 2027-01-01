@@ -589,6 +589,35 @@ fn an_error_at_a_start_costs_no_file() {
         w.check("after another start");
     }
 }
+/// The power went in the middle of a write, one drive is new, and on another the beginning of a part is damaged: both are made good.
+#[test]
+fn a_damaged_beginning_is_healed() {
+    for fuse in 1..60 {
+        let mut w = World::on(6, 3);
+        w.put(50_000).unwrap();
+        w.sim.fuse.store(fuse, Release);
+        for _ in 0..40 {
+            if w.sim.off.load(Acquire) {
+                break;
+            }
+            _ = w.put(30_000);
+        }
+        w.blobs = None;
+        w.sim.crash();
+        w.sim.scar("d1");
+        w.sim.wipe("d0");
+        w.start().unwrap();
+        w.check("damaged");
+        let id = w.b().shown_drives().unwrap().drives.iter().find(|d| d.place == "d0").unwrap().id;
+        w.b().replace_drive(id, "d0").unwrap();
+        w.settle(&format!("healed, {fuse}"));
+        w.check("healed");
+        // so others may fail now
+        w.away(&[3, 4, 5], true);
+        w.again();
+        w.check("on the two and one more");
+    }
+}
 #[test]
 fn a_flush_that_never_returns_is_given_up() {
     let w = World::on(4, 2);
