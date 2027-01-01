@@ -315,6 +315,7 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
         Err(e) if e.code == QUERY_PLAN_KILLED => return Ok(None), // the pool makes another plan
         r => r?,
     }
+    once(&mut rids);
     if fits && rids.is_empty() {
         used(&*c.look()?, &cu.plan.access);
     }
@@ -401,6 +402,18 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
     }
     Ok(())
 }
+/// Each record once: one that was changed meanwhile can come up a second time, further on in the index that is read.
+fn once(rids: &mut Vec<u32>) {
+    if rids.is_sorted_by(|a, b| a < b) {
+        return;
+    }
+    let mut all = rids.clone();
+    all.sort_unstable();
+    if all.windows(2).any(|w| w[0] == w[1]) {
+        let mut seen = std::collections::HashSet::with_capacity(all.len());
+        rids.retain(|r| seen.insert(*r));
+    }
+}
 /// The records that match, in no order.
 pub fn list(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run) -> Res<Vec<u32>> {
     list_passed(db, c, q, run, &mut Passed(None))
@@ -422,6 +435,7 @@ fn list_passed(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, passed: &mut Pa
             }
             r => r?,
         }
+        once(&mut rids);
         // a small collection is read through, but others shall see the changes in the order in which MongoDB makes them
         if db.log.replicated() && q.hint.is_none() && run.planned.summary.starts_with("COLLSCAN") && plan::along_id(&q.filter) {
             let d = c.look()?;

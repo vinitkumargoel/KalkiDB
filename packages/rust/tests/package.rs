@@ -155,3 +155,22 @@ fn changes() {
     assert!(t.join().unwrap().unwrap().is_err());
     assert!(begin.elapsed() < Duration::from_secs(2));
 }
+thread_local!(static KEPT: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(vec![]) });
+#[test]
+fn dropped_as_the_thread_ends() {
+    let dir = Dir::new("ending");
+    let client = dir.open();
+    let c = client.database("shore").collection::<Document>("birds");
+    c.insert_many(&(0..500).map(|i| doc! { "_id": i }).collect::<Vec<_>>()).unwrap();
+    let there = c.clone();
+    std::thread::spawn(move || {
+        KEPT.with_borrow_mut(|k| k.clear()); // before the first command, so it goes after what the package keeps for the thread
+        let cursor = there.find(doc! {}).run().unwrap();
+        KEPT.with_borrow_mut(|k| k.push(Box::new(cursor)));
+    })
+    .join()
+    .unwrap();
+    let r = client.database("admin").run_command(doc! { "serverStatus": 1 }).unwrap();
+    let open = r.get_document("metrics").unwrap().get_document("cursor").unwrap().get_document("open").unwrap();
+    assert!(!matches!(open.get("total"), Some(Bson::Int64(1) | Bson::Int32(1))), "{open}");
+}

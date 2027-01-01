@@ -270,9 +270,8 @@ impl Coll {
         }
     }
     /// Fills an index that is already in place, a few records per lock, while reads and writes go on.
-    pub(super) fn fill(&self, log: &Log, name: &str, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
-        // (if it is dropped, another of that name may be built meanwhile)
-        let Some(born) = pick(&mut self.write(), name).map(|i| i.born) else { return Err(dropped(name)) };
+    /// `born`: the number of that index. If it is dropped, somebody else may build another one of that name meanwhile.
+    pub(super) fn fill(&self, log: &Log, name: &str, born: u64, pick: Pick, tick: &mut dyn FnMut() -> Res<()>) -> Res<()> {
         self.gather(log, name, born, pick, tick)?;
         let mut seen = u32::MAX;
         let (mut asked, mut want) = (crate::storage::log::Asked::default(), vec![]);
@@ -408,7 +407,7 @@ impl Coll {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         let pick: Pick = |d, n| d.0.idx.iter_mut().find(|i| i.def.name == n);
-        let r = self.fill(log, &name, pick, tick).map_err(failed);
+        let r = self.fill(log, &name, born, pick, tick).map_err(failed);
         if r.is_err() {
             self.write().0.idx.retain(|i| i.born != born);
         }
@@ -427,9 +426,11 @@ impl Coll {
                 }
                 None => {
                     let def = d.id_def();
-                    d.0.by_id = Some(Box::new(Index { upto: 0, ..Index::new(def) }));
+                    let i = Index { upto: 0, ..Index::new(def) };
+                    let born = i.born;
+                    d.0.by_id = Some(Box::new(i));
                     drop(d);
-                    let r = self.fill(log, "_id_", |d, _| d.0.by_id.as_deref_mut(), tick);
+                    let r = self.fill(log, "_id_", born, |d, _| d.0.by_id.as_deref_mut(), tick);
                     if r.is_err() {
                         self.write().0.by_id = None;
                     }
