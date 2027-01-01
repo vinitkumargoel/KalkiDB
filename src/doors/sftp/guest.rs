@@ -31,7 +31,7 @@ impl Guest {
     /// The one with this key and secret, or this user name and password. An error: how long the answer has to wait.
     pub fn sign_in(srv: &Arc<Server>, peer: &Peer, name: &str, pw: &str) -> Result<Guest, Duration> {
         let guest = |who| Guest { srv: srv.clone(), peer: peer.clone(), who };
-        let Some(key) = S3Key::find(srv, name) else { 
+        let Some(key) = S3Key::find(srv, name) else {
             let found = Person::sign_in(srv, NAME, peer, name, pw);
             return found.map(|p| guest(Who::User(p))).map_err(|no| if let passwords::No::Wait(d) = no { d } else { Duration::ZERO });
         };
