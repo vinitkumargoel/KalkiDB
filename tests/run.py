@@ -72,6 +72,8 @@ CHECKS = {
     "client": Check("the Node.js client, and Mongoose with it", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "test"],
                     ["npm", "install", "--prefix", "../mongoose", "--no-audit", "--no-fund", "--no-package-lock", "--no-save", f"{ROOT}/packages/client"], ["npm", "test", "--prefix", "../mongoose"]],
                     ["plain"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_BINARY": f"{WORK}/plain"}, folder=f"{ROOT}/packages/client"),
+    "http": Check("the Node.js client for HTTP", [["npm", "install", "--no-audit", "--no-fund", "--no-package-lock"], ["npm", "test"]],
+                  ["plain"], r"^\S* ?((?:pass|fail) \d+)$", share=.5, env={"KALKIDB_BINARY": f"{WORK}/plain"}, folder=f"{ROOT}/packages/http"),
     "python": Check("the Python package", [[PYTHON, "-m", "unittest", "discover", "packages/python/tests"]],
                     ["library"], r"^(?:Ran \d+ tests|FAILED.*)", share=.5, env={"KALKIDB_LIBRARY": f"{WORK}/libkalkidb.so"}, linux=True),
 }
