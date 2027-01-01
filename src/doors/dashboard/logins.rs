@@ -1,4 +1,5 @@
 //! Who has signed in to the dashboard. A browser keeps a random number in a cookie, and what it stands for is only here, in memory.
+use super::second;
 use crate::base::hash::hex;
 use crate::base::report;
 use crate::commands::admin::guesses::household;
@@ -11,6 +12,7 @@ use crate::types::bson::random_bytes;
 use crate::types::convert_bin::unhex;
 use aws_lc_rs::constant_time;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -18,10 +20,15 @@ use std::time::{Duration, Instant};
 /// How long a sign-in lasts, and how many there are at a time.
 const STAYS: Duration = Duration::from_secs(12 * 3600);
 const MAX_LOGINS: usize = 1000;
+/// Those of one user.
+const EACH: usize = 50;
 /// So many cookies of the same name are looked at.
 const MOST_COOKIES: usize = 8;
-/// So many wrong passwords, and the address has to wait this long.
+/// So many wrong passwords for one user, or for all users together, and the address has to wait this long.
 const TRIES: u32 = 5;
+const TRIES_ALL: u32 = 30;
+/// Addresses that are remembered, each with the users it tried.
+const MOST: usize = 10_000;
 const PAUSE: Duration = Duration::from_secs(60);
 
 struct Login {
@@ -29,9 +36,11 @@ struct Login {
     user: Known,
     /// What was kept of the password then: a new one ends what the old one had opened.
     password: Vec<u8>,
+    /// The secret of the second step then. One that was set later ends what was opened without it.
+    second: Vec<u8>,
     since: Instant,
 }
-/// Wrong passwords of an address.
+/// Wrong passwords of an address, for one user or for all.
 struct Wrong {
     tries: u32,
     last: Instant,
@@ -40,11 +49,12 @@ pub(super) struct Logins {
     /// Browsers send cookies to every port of a machine, so each server needs a name of its own.
     port: u16,
     all: Mutex<Vec<Login>>,
-    wrong: Mutex<HashMap<IpAddr, Wrong>>,
+    wrong: Mutex<HashMap<(IpAddr, u64), Wrong>>,
+    names: RandomState,
 }
 impl Logins {
     pub fn new(port: u16) -> Logins {
-        Logins { port, all: Mutex::default(), wrong: Mutex::default() }
+        Logins { port, all: Mutex::default(), wrong: Mutex::default(), names: RandomState::new() }
     }
     /// The name of the cookie. With the beginning __Host- a browser takes it from this very host only, and over TLS.
     fn name(&self, encrypted: bool) -> String {
@@ -70,7 +80,7 @@ impl Logins {
         all.retain(|l| l.since.elapsed() < STAYS);
         let i = all.iter().position(|l| constant_time::verify_slices_are_equal(&l.token, &token).is_ok())?;
         let l = &all[i];
-        if !srv.db.catalog().ok()?.users.iter().any(|u| u.id == l.user.1 && kept(u) == l.password) {
+        if !srv.db.catalog().ok()?.users.iter().any(|u| u.id == l.user.1 && kept(u) == l.password && holds(&l.second, &second::secret(&u.two_step))) {
             all.remove(i);
             return None;
         }
@@ -78,15 +88,24 @@ impl Logins {
     }
     /// Lets this user in. The header that gives the browser its cookie.
     pub fn open(&self, u: &User, encrypted: bool) -> String {
-        let l = Login { token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), since: Instant::now() };
+        let l = Login { token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), second: second::secret(&u.two_step), since: Instant::now() };
         let secure = if encrypted { "; Secure" } else { "" };
         let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted), hex(&l.token), STAYS.as_secs());
         let mut all = lock(&self.all);
-        if all.len() >= MAX_LOGINS {
-            all.remove(0);
+        let mut of: HashMap<[u8; 16], usize> = HashMap::new();
+        all.iter().for_each(|l| *of.entry(l.user.1).or_default() += 1);
+        // (the one with the most loses one, so that nobody can sign out others by signing in often)
+        let most = if of.get(&u.id).is_some_and(|n| *n >= EACH) { Some(u.id) } else { of.iter().filter(|_| all.len() >= MAX_LOGINS).max_by_key(|o| o.1).map(|o| *o.0) };
+        if let Some(i) = most.and_then(|id| all.iter().position(|l| l.user.1 == id)) {
+            all.remove(i);
         }
         all.push(l);
         header
+    }
+    /// Whoever has these cookies has just shown a code of this secret.
+    pub fn proven(&self, cookies: &str, encrypted: bool, secret: &[u8]) {
+        let here = self.tokens(cookies, encrypted);
+        lock(&self.all).iter_mut().filter(|l| here.contains(&&hex(&l.token)[..])).for_each(|l| l.second = secret.to_vec());
     }
     /// Signs out. The header that takes the cookie away.
     pub fn close(&self, cookies: &str, encrypted: bool) -> String {
@@ -96,30 +115,49 @@ impl Logins {
         let secure = if encrypted { "; Secure" } else { "" };
         format!("Set-Cookie: {}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted))
     }
-    /// Counts one more try of this address. The seconds it has to wait instead, if it has used them up.
-    pub fn may_try(&self, from: IpAddr) -> Result<(), u64> {
+    /// Where the tries of an address are counted: those for one user, and those for all. Many people can have one address, and the mistakes
+    /// of one of them don't keep the others out.
+    fn counts(&self, from: IpAddr, user: &str, db: &str) -> [((IpAddr, u64), u32); 2] {
         let from = household(from);
+        [((from, self.names.hash_one((user, db)) | 1), TRIES), ((from, 0), TRIES_ALL)]
+    }
+    /// Counts one more try of this address. The seconds it has to wait instead, if it has used them up.
+    pub fn may_try(&self, from: IpAddr, user: &str, db: &str) -> Result<(), u64> {
         let mut all = lock(&self.wrong);
-        if all.len() >= 10_000 {
+        if all.len() >= MOST {
             all.retain(|_, w| w.last.elapsed() < PAUSE);
+            if all.len() >= MOST {
+                all.clear();
+            }
         }
-        let w = all.entry(from).or_insert(Wrong { tries: 0, last: Instant::now() });
-        if w.last.elapsed() >= PAUSE {
-            w.tries = 0;
+        let counts = self.counts(from, user, db);
+        for (key, most) in counts {
+            if let Some(w) = all.get(&key).filter(|w| w.tries >= most && w.last.elapsed() < PAUSE) {
+                return Err(PAUSE.saturating_sub(w.last.elapsed()).as_secs() + 1);
+            }
         }
-        if w.tries >= TRIES {
-            return Err((PAUSE.saturating_sub(w.last.elapsed())).as_secs() + 1);
-        }
-        *w = Wrong { tries: w.tries + 1, last: Instant::now() };
-        if w.tries == TRIES {
-            report::say('W', "ACCESS", &format!("dashboard: {TRIES} tries to sign in from {from}; it has to wait for a minute if this one fails too"));
+        for (key, most) in counts {
+            let was = all.get(&key).filter(|w| w.last.elapsed() < PAUSE).map_or(0, |w| w.tries);
+            all.insert(key, Wrong { tries: was + 1, last: Instant::now() });
+            if was + 1 == most {
+                report::say('W', "ACCESS", &format!("dashboard: {most} tries to sign in from {}; it has to wait for a minute if this one fails too", key.0));
+            }
         }
         Ok(())
     }
-    /// The password was right.
-    pub fn forgive(&self, from: IpAddr) {
-        lock(&self.wrong).remove(&household(from));
+    /// The password was right. The tries for other users still count: who has a user of their own could go on guessing otherwise.
+    pub fn forgive(&self, from: IpAddr, user: &str, db: &str) {
+        let mut all = lock(&self.wrong);
+        let [(own, _), (every, _)] = self.counts(from, user, db);
+        let n = all.remove(&own).map_or(0, |w| w.tries);
+        if let Some(w) = all.get_mut(&every) {
+            w.tries = w.tries.saturating_sub(n);
+        }
     }
+}
+/// Does a sign-in with this secret of the second step hold, now that the user has that one?
+fn holds(then: &[u8], now: &[u8]) -> bool {
+    now.is_empty() || then == now
 }
 /// What tells a user's password from the next one.
 fn kept(u: &User) -> Vec<u8> {
@@ -133,10 +171,16 @@ mod tests {
     fn guesses_have_an_end() {
         let l = Logins::new(1);
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        (0..TRIES).for_each(|i| assert!(l.may_try(ip(&format!("2001:db8::{i}"))).is_ok()));
-        assert!(l.may_try(ip("2001:db8::ffff")).is_err() && l.may_try(ip("2001:db8:1::1")).is_ok() && l.may_try(ip("10.0.0.1")).is_ok());
-        l.forgive(ip("2001:db8::9"));
-        assert!(l.may_try(ip("2001:db8::1")).is_ok());
+        let may = |at: &str, who: &str| l.may_try(ip(at), who, "admin").is_ok();
+        (0..TRIES).for_each(|i| assert!(may(&format!("2001:db8::{i}"), "ann")));
+        assert!(!may("2001:db8::ffff", "ann") && may("2001:db8:1::1", "ann") && may("10.0.0.1", "ann"));
+        // another user is not kept out, and one who signs in doesn't make room for more tries of the first
+        assert!(may("2001:db8::1", "bob"));
+        l.forgive(ip("2001:db8::9"), "bob", "admin");
+        assert!(!may("2001:db8::1", "ann"));
+        l.forgive(ip("2001:db8::9"), "ann", "admin");
+        assert!(may("2001:db8::1", "ann"));
+        assert_eq!((0..200).filter(|i| may("10.0.0.2", &format!("user{i}"))).count() as u32, TRIES_ALL);
     }
     #[test]
     fn cookies_of_this_server() {

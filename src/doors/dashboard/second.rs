@@ -64,6 +64,13 @@ fn kept(spare: &str) -> String {
     hex(&sha256(plain(spare).as_bytes()))
 }
 
+/// The secret in what is kept with a user. Nothing, if they have no second step.
+pub(super) fn secret(kept: &[u8]) -> Vec<u8> {
+    if kept.is_empty() {
+        return vec![];
+    }
+    get(kept, b"secret").filter(|s| s.t == BIN && s.v.len() > 5).map(|s| s.v[5..].to_vec()).unwrap_or_default()
+}
 /// What is kept with a user who has the second step.
 #[derive(Clone)]
 pub(super) struct TwoStep {
@@ -77,8 +84,7 @@ impl TwoStep {
         if d.is_empty() {
             return None;
         }
-        let secret = get(d, b"secret").filter(|s| s.t == BIN && s.v.len() > 5).map(|s| s.v[5..].to_vec()).unwrap_or_default();
-        Some(TwoStep { secret, spare: get(d, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str().map(String::from)).collect() })
+        Some(TwoStep { secret: secret(d), spare: get(d, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str().map(String::from)).collect() })
     }
     pub fn spare_left(&self) -> usize {
         self.spare.len()

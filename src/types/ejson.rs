@@ -394,8 +394,9 @@ fn single(e: &El, rules: Rules) -> Res<Option<V<'static>>> {
             binary(sub, &b)
         }
         "$timestamp" => {
-            let [t, i] = pair(name, e, ["t", "i"], |t| t == I32 || t == I64, "int or long")?.map(|x| x.as_i64().unwrap_or(0) as u32 as u64);
+            let [t, i] = pair(name, e, ["t", "i"], |t| t == I32 || t == I64, "int or long")?.map(|x| x.as_i64().and_then(|n| u32::try_from(n).ok()).map(u64::from));
             no_more(name, e, ["t", "i"])?;
+            let (Some(t), Some(i)) = (t, i) else { return failed("$timestamp: t and i have to be from 0 to 4294967295") };
             V::new(TS, &(t << 32 | i).to_le_bytes())
         }
         "$regularExpression" => {
@@ -503,6 +504,14 @@ fn any_date(s: &[u8]) -> Option<i64> {
     }
     let year = two(&s[..2], 99)? * 100 + two(&s[2..4], 99)?;
     let (month, day) = (two(&s[5..7], 12).filter(|m| *m > 0)?, two(&s[8..10], 31).filter(|d| *d > 0)?);
+    let long = match month {
+        2 => 28 + (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) as i64,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > long {
+        return None;
+    }
     let mut secs = two(&s[11..13], 23)? * 3600 + two(&s[14..16], 59)? * 60;
     let (mut rest, mut ms) = (&s[16..], 0);
     if let [b':', a, b, r @ ..] = rest {

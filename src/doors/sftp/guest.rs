@@ -4,10 +4,10 @@
 use super::NAME;
 use super::wire::{Code, Did, No, denied, failure};
 use crate::base::err::*;
-use crate::commands::admin::guesses;
+use crate::commands::admin::{guesses, refused};
 use crate::commands::cmd::Server;
 use crate::doors::files::Files;
-use crate::doors::passwords::Person;
+use crate::doors::passwords::{self, Person};
 use crate::doors::s3::S3Key;
 use crate::doors::s3::allow::{Act, Facts, Need, Rights};
 use crate::doors::web_server::Peer;
@@ -31,9 +31,16 @@ impl Guest {
     /// The one with this key and secret, or this user name and password. An error: how long the answer has to wait.
     pub fn sign_in(srv: &Arc<Server>, peer: &Peer, name: &str, pw: &str) -> Result<Guest, Duration> {
         let guest = |who| Guest { srv: srv.clone(), peer: peer.clone(), who };
-        let Some(key) = S3Key::find(srv, name) else { return Person::sign_in(srv, NAME, peer, name, pw).map(|p| guest(Who::User(p))) };
-        if verify_slices_are_equal(key.secret.as_bytes(), pw.as_bytes()).is_err() {
-            return Err(guesses::wrong(peer.client));
+        let Some(key) = S3Key::find(srv, name) else { 
+            let found = Person::sign_in(srv, NAME, peer, name, pw);
+            return found.map(|p| guest(Who::User(p))).map_err(|no| if let passwords::No::Wait(d) = no { d } else { Duration::ZERO });
+        };
+        guesses::arrives(peer.client, name, false)?;
+        let right = verify_slices_are_equal(key.secret.as_bytes(), pw.as_bytes()).is_ok();
+        guesses::judged(peer.client, name, right);
+        if !right {
+            refused::note(name, &peer.addr, NAME, "the secret of this key is another one");
+            return Err(Duration::ZERO);
         }
         // (that it was stopped, or may not be used from there, is in the log)
         key.enter(srv, peer).map_err(|_| Duration::ZERO)?;

@@ -100,7 +100,7 @@ rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "kalkidb:27017" }] })
 
 ## Look after it
 
-- **Is it well?** `docker ps` says `healthy` when the server answers. A server that hangs becomes `unhealthy` after about 90 seconds.
+- **Is it well?** `docker ps` says `healthy` when the server answers on the port of its `--port`, or else 27017. A server that hangs becomes `unhealthy` after about 90 seconds.
   A long start, with much data to check, shows as `starting`.
 - **Restart it when it hangs.** Docker restarts a server that crashes, but only reports one that hangs. This line in root's `crontab -e` does the rest:
 

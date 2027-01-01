@@ -23,6 +23,24 @@ fn hide(e: &El, o: &mut Vec<u8>) {
         t => str(o, e.key, &format!("?{}", type_name(t))),
     }
 }
+/// An option as it is, but for texts in it that say nothing known: those may be values in the wrong place.
+fn option(e: &El, o: &mut Vec<u8>) {
+    const KNOWN: &[&str] = &[
+        "textScore", "indexKey", "recordId", "geoNearDistance", "geoNearPoint", "searchScore", "text", "hashed", "2dsphere", "2d", "local", "available", "majority", "linearizable", "snapshot", "upper", "lower", "off",
+        "shifted", "non-ignorable", "punct", "space", "simple",
+    ];
+    match e.t {
+        DOC | ARRAY => {
+            let d = o.begin_el(e.t, e.key);
+            iter(e.v).for_each(|x| option(&x, o));
+            o.end(d);
+        }
+        STR if e.key == b"locale" && e.v.len() < 20 || e.as_str().is_some_and(|s| KNOWN.contains(&s)) => o.el(e),
+        TS | NULL => o.el(e),
+        _ if scalar(e) => o.el(e),
+        _ => hide(e, o),
+    }
+}
 fn scalar(e: &El) -> bool {
     e.is_num() || e.t == BOOL
 }
@@ -133,7 +151,9 @@ pub fn command(c: &[u8]) -> Vec<u8> {
             // the collection, or the number of a cursor. Of explain it is the command
             _ if i == 0 && (e.t == STR || scalar(&e)) => o.el(&e),
             b"explain" if e.t == DOC => o.doc("explain", &command(e.v)),
-            b"sort" | b"hint" | b"collation" | b"readConcern" | b"writeConcern" | b"cursor" | b"key" if e.v.len() < 1000 => o.el(&e),
+            // (the name of an index)
+            b"hint" if e.t == STR && e.v.len() < 200 => o.el(&e),
+            b"sort" | b"hint" | b"collation" | b"readConcern" | b"writeConcern" | b"cursor" | b"key" if e.v.len() < 1000 => option(&e, &mut o),
             b"collection" => o.el(&e),
             b"pipeline" | b"projection" | b"fields" => expression(&e, b"", &[], at, &mut o),
             b"limit"
@@ -226,7 +246,12 @@ pub fn message(msg: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> String {
     names.extend(places);
     texts.retain(|t| t.len() > 2 && !names.contains(t) && !path(t));
     texts.sort_by_key(|t| std::cmp::Reverse(t.len()));
-    scrub(msg, &names, &texts, false)
+    scrub(unquoted(msg), &names, &texts, false)
+}
+/// An error's text up to a value that stands at its end without quotes.
+fn unquoted(msg: &str) -> &str {
+    const BEFORE: &[&str] = &["unknown time unit value: ", "Unknown type name: ", "argument for $convert: ", "Invalid UUID string: ", "as a day of a week: ", "language override unsupported: "];
+    BEFORE.iter().filter_map(|b| msg.find(b).map(|i| i + b.len())).min().map_or(msg, |end| &msg[..end])
 }
 /// `names` may stay, `texts` may not. `numbers`: these may stay too.
 pub fn scrub(msg: &str, names: &HashSet<&str>, texts: &[&str], numbers: bool) -> String {

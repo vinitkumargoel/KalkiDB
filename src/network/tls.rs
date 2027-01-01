@@ -65,9 +65,9 @@ fn locked_with(k: &str, file: &str) -> Result<String, String> {
     if p.is_empty() { Err(format!("{k} {file}: there is no password in it")) } else { Ok(p.into()) }
 }
 impl Options {
-    /// Does nobody get in but who has a certificate?
+    /// Does nobody get in but who has a certificate? The authorities that the system trusts give one to anyone.
     pub fn guards(&self) -> bool {
-        self.mode == "requireTLS" && !self.optional && !self.invalid
+        self.mode == "requireTLS" && !self.optional && !self.invalid && !self.ca.is_empty()
     }
     /// Takes one option of the command line. None: it is not about encryption.
     pub fn set(&mut self, k: &str, val: &mut dyn FnMut() -> String) -> Option<Result<(), String>> {

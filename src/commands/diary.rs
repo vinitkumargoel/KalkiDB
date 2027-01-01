@@ -556,7 +556,9 @@ fn failed(sess: &Session, (body, seqs): (&[u8], &[(&str, &[u8])]), m: Met, ms: i
     FAILED.fetch_add(1, Relaxed);
     let first = iter(body).next().unwrap_or(El::MISSING);
     let name = String::from_utf8_lossy(first.key).into_owned();
-    let place = format!("{}.{}", opt_str(body, "$db").unwrap_or(""), first.as_str().or(opt_str(body, "collection")).unwrap_or(""));
+    // (whoever has not signed in can make up any number of names, and must not use up the lines of the others)
+    let stranger = sess.users.is_empty() && m.e.code == UNAUTHORIZED;
+    let place = if stranger { String::new() } else { format!("{}.{}", opt_str(body, "$db").unwrap_or(""), first.as_str().or(opt_str(body, "collection")).unwrap_or("")) };
     let alike = || {
         doc(|o| {
             o.str("command", &name);
@@ -565,7 +567,7 @@ fn failed(sess: &Session, (body, seqs): (&[u8], &[(&str, &[u8])]), m: Met, ms: i
             o.str("errName", &code_text(m.e.code));
         })
     };
-    if !admit(&ERRORS, format!("{name}\0{place}\0{}", m.e.code), ms, alike) {
+    if !admit(if sess.users.is_empty() { &STRANGERS } else { &ERRORS }, format!("{name}\0{place}\0{}", m.e.code), ms, alike) {
         return;
     }
     let attr = doc(|o| {
@@ -599,6 +601,8 @@ struct Kind {
 }
 type Kinds = Mutex<Option<HashMap<String, Kind>>>;
 static ERRORS: Kinds = Mutex::new(None);
+/// Errors of those who have not signed in, where that is asked for or not.
+static STRANGERS: Kinds = Mutex::new(None);
 static SLOWS: Kinds = Mutex::new(None);
 /// Is a line about this to be written? One that took twice as long as any before it always is.
 fn admit(all: &Kinds, key: String, ms: i64, what: impl FnOnce() -> Vec<u8>) -> bool {
@@ -619,7 +623,7 @@ fn admit(all: &Kinds, key: String, ms: i64, what: impl FnOnce() -> Vec<u8>) -> b
 }
 /// Tells how many lines were held back, a minute after the first of their kind.
 fn settle(now: bool) {
-    for (all, msg) in [(&ERRORS, "More of the same error"), (&SLOWS, "More of the same slow query")] {
+    for (all, msg) in [(&ERRORS, "More of the same error"), (&STRANGERS, "More of the same error"), (&SLOWS, "More of the same slow query")] {
         let mut done = vec![];
         if let Some(all) = &mut *lock(all) {
             all.retain(|_, k| {

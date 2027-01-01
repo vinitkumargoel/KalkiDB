@@ -9,7 +9,8 @@ use crate::base::clock::now_ms;
 use crate::commands::cmd::Cx;
 use crate::storage::people::MEMBER_ID;
 use crate::types::bson::*;
-use std::fs::{self, File, OpenOptions};
+use crate::base::sys::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -24,7 +25,7 @@ const ALWAYS: &[&str] = &[
     "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex", "collMod",
     "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
     "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "manageS3Access", "manageFileEvents", "manageFileTargets", "manageFileFunctions", "manageBucketCopies", "manageFileTiers", "manageFileJobs", "temporaryS3Keys", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
-    "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",
+    "applyOps", "createBackup", "fsync", "fsyncUnlock", "logRotate", "shutdown", "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",
 ];
 /// What createIndexes says when it had nothing to do, as when a program that starts sends it again.
 const NOTHING_NEW: &[u8] = b"all indexes already exist";
@@ -60,11 +61,33 @@ fn whole(b: &[u8]) -> (Vec<&[u8]>, usize) {
     (all, at)
 }
 
+fn appended(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+}
+/// Older versions have left these open to everyone on the machine.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let now = fs::metadata(path)?.permissions().mode();
+        if now & 0o077 != 0 {
+            fs::set_permissions(path, fs::Permissions::from_mode(now & 0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
 impl History {
     pub fn open(dir: &Path) -> io::Result<History> {
-        fs::create_dir_all(dir)?;
+        // (it tells who uses the database, and the directory around it may have been made by others)
+        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        close_to_others(dir)?;
         let path = dir.join("changes.bson");
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = appended(&path)?;
+        for p in [&path, &dir.join("changes.old.bson")].into_iter().filter(|p| p.exists()) {
+            close_to_others(p)?;
+        }
         let old = fs::read(&path)?;
         let len = whole(&old).1;
         if len < old.len() {
@@ -88,7 +111,7 @@ impl History {
             let (now, before) = (self.dir.join("changes.bson"), self.dir.join("changes.old.bson"));
             // (a disk that refuses this lets the file grow, which is better than losing the changes)
             if fs::rename(&now, before).is_ok()
-                && let Ok(file) = OpenOptions::new().create(true).append(true).open(&now)
+                && let Ok(file) = appended(&now)
             {
                 *open = Open { file, len: 0 };
             }
@@ -180,6 +203,8 @@ fn what(cx: &Cx) -> String {
             let what = ["database", "collection"].iter().filter_map(|k| opt_str(cx.body, k)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(".");
             if what.is_empty() { format!("from {from}") } else { format!("{what} from {from}") }
         }
+        "createBackup" => format!("to {}", opt_str(cx.body, "backupDir").unwrap_or("")),
+        "applyOps" => format!("{} operations", get(cx.body, b"applyOps").map_or(0, |l| l.items().count())),
         "update" => named(cx, "updates"),
         "delete" => named(cx, "deletes"),
         "findAndModify" => of_filter(&opt_doc(cx.body, "query")),

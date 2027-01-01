@@ -14,8 +14,10 @@ use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
 use crate::commands::rights::On;
+use crate::commands::admin::refused;
 use crate::commands::{history, kept, params, recent, status};
 use crate::doors::http::apps;
+use crate::doors::proxies::Proxies;
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::doors::{agents, http};
@@ -26,7 +28,7 @@ use logins::Logins;
 use second::{Checked, Second, TwoStep};
 use sso::Sso;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
@@ -55,13 +57,15 @@ struct Dashboard {
     second: Second,
     /// Single sign-on, if a provider is set.
     sso: Option<Sso>,
+    /// Web servers in front, whose word is taken on where a request comes from, and how.
+    proxies: Proxies,
 }
 /// Serves the dashboard from now on.
-pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, others: Others) -> io::Result<SocketAddr> {
+pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, others: Others, proxies: Proxies) -> io::Result<SocketAddr> {
     recent::start(srv);
     let port = all[0].local_addr()?.port();
     let (logins, sso) = (Logins::new(port), Sso::from_environment(port).filter(|_| srv.auth));
-    web_server::start(srv, all, "dashboard", Dashboard { others, logins, second: Second::default(), sso }, |_, url| crate::base::report::say('I', "CONTROL", &format!("dashboard on {url}")))
+    web_server::start(srv, all, "dashboard", Dashboard { others, logins, second: Second::default(), sso, proxies }, |_, url| crate::base::report::say('I', "CONTROL", &format!("dashboard on {url}")))
 }
 fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
     answer(BSON, doc(f))
@@ -70,6 +74,9 @@ fn reply(f: impl FnOnce(&mut Vec<u8>)) -> Answer {
 impl Service for Dashboard {
     fn rules(&self) -> &'static Rules {
         &RULES
+    }
+    fn trusts(&self, ip: IpAddr) -> bool {
+        self.proxies.has(ip)
     }
     fn answer(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
         if r.method == Method::Delete {
@@ -94,7 +101,7 @@ impl Service for Dashboard {
         if !r.from_own_page() || r.kind != BSON {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
-        let user = self.logins.who(&srv, &r.cookie, v.encrypted());
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
         let most = if srv.auth && user.is_none() { MAX_STRANGER } else { MAX_MSG };
         if r.len > most {
             return Ok(refuse("413 Content Too Large", "This is larger than the server takes."));
@@ -105,12 +112,21 @@ impl Service for Dashboard {
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
             return Ok(refuse("400 Bad Request", "This is no BSON document."));
         }
-        let ask = Ask { board: self, srv: &srv, visit: v, r, body, local, user };
+        let (peer, safe) = (self.peer(v, r), self.safe(v, r));
+        let ask = Ask { board: self, srv: &srv, visit: v, peer, safe, r, body, local, user };
         Ok(ask.answer())
     }
 }
 
 impl Dashboard {
+    /// Who sends a request, as far as that can be told.
+    fn peer(&self, v: &Visit, r: &Request) -> Peer {
+        Peer { client: self.proxies.sender(&r.via, v.peer().client), ..v.peer().clone() }
+    }
+    /// Does nobody in between read what goes to the browser?
+    fn safe(&self, v: &Visit, r: &Request) -> bool {
+        v.encrypted() || r.over == "https" && self.proxies.has(v.peer().client)
+    }
     /// The content of a stored file, on its way in or out. Only a page of ours can send this kind of body: another website's browser would
     /// ask first whether it may.
     fn file(&self, v: &mut Visit, r: &Request) -> io::Result<Answer> {
@@ -119,12 +135,12 @@ impl Dashboard {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
         let srv = v.server().clone();
-        let user = self.logins.who(&srv, &r.cookie, v.encrypted());
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
         if srv.auth && user.is_none() {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
-        let mut sess = run::session(&srv, NAME, v.peer(), user.as_ref());
-        (sess.person, sess.safe) = (true, v.encrypted());
+        let mut sess = run::session(&srv, NAME, &self.peer(v, r), user.as_ref());
+        (sess.person, sess.safe) = (true, self.safe(v, r));
         if !comes {
             return Ok(stored::send(v, r, &mut sess));
         }
@@ -135,7 +151,7 @@ impl Dashboard {
         {
             let on = ["bucket", "key"].iter().filter_map(|k| sso::part(&r.query, k)).collect::<Vec<_>>().join("/");
             let by = user.as_ref().map_or(String::new(), |u| format!("{}@{}", u.0.0, u.0.1));
-            h.add(&history::Change { by: &by, from: &v.peer().client.to_string(), via: NAME, did: "files: upload", on: &on, ..Default::default() });
+            h.add(&history::Change { by: &by, from: &self.peer(v, r).client.to_string(), via: NAME, did: "files: upload", on: &on, ..Default::default() });
         }
         Ok(done)
     }
@@ -143,7 +159,7 @@ impl Dashboard {
     fn single(&self, v: &Visit, r: &Request) -> Answer {
         let srv = v.server();
         let Some(sso) = &self.sso else { return refuse("404 Not Found", "There is no single sign-on on this server.") };
-        let encrypted = v.encrypted();
+        let encrypted = self.safe(v, r);
         if r.path == "/sso/start" {
             return sso.start(r, encrypted);
         }
@@ -163,6 +179,9 @@ struct Ask<'a> {
     srv: &'a Arc<Server>,
     /// The connection it came on.
     visit: &'a Visit,
+    peer: Peer,
+    /// Nobody in between can read what goes back.
+    safe: bool,
     r: &'a Request,
     body: &'a [u8],
     /// It comes from the machine itself.
@@ -203,15 +222,15 @@ impl Ask<'_> {
             "/api/changes" => self.changes(),
             "/api/signout" => {
                 let mut a = reply(|_| {});
-                a.more = self.board.logins.close(&self.r.cookie, self.visit.encrypted());
+                a.more = self.board.logins.close(&self.r.cookie, self.safe);
                 a
             }
             _ => refuse("404 Not Found", "There is no such page."),
         }
     }
     fn session(&self) -> Session {
-        let mut s = run::session(self.srv, NAME, self.visit.peer(), self.user.as_ref());
-        (s.person, s.safe) = (true, self.visit.encrypted());
+        let mut s = run::session(self.srv, NAME, &self.peer, self.user.as_ref());
+        (s.person, s.safe) = (true, self.safe);
         s
     }
     /// Changes a setting of the server's, and notes that in the change log.
@@ -232,7 +251,7 @@ impl Ask<'_> {
     fn note(&self, did: &str, on: &str, what: &str) {
         let Some(h) = self.srv.history.get() else { return };
         let by = self.user.as_ref().map_or(String::new(), |u| format!("{}@{}", u.0.0, u.0.1));
-        h.add(&history::Change { by: &by, from: &self.visit.peer().client.to_string(), via: NAME, did, on, what, n: None });
+        h.add(&history::Change { by: &by, from: &&self.peer.client.to_string(), via: NAME, did, on, what, n: None });
     }
     /// The same as manage(), and notes what changes something: all that `looks` doesn't name.
     fn noted(&self, kind: &str, looks: &[&str], f: impl FnOnce(&mut Session, &str, &mut Vec<u8>) -> Res<()>) -> Answer {
@@ -305,14 +324,17 @@ impl Ask<'_> {
         }
     }
     fn sign_in(&self) -> Answer {
-        let (srv, logins, peer) = (self.srv, &self.board.logins, self.visit.peer());
-        if let Err(secs) = logins.may_try(peer.client) {
+        let (srv, logins, peer) = (self.srv, &self.board.logins, &self.peer);
+        let (user, db, pw) = (opt_str(self.body, "user").unwrap_or(""), opt_str(self.body, "db").unwrap_or("admin"), opt_str(self.body, "pwd").unwrap_or(""));
+        if let Err(secs) = logins.may_try(peer.client, user, db) {
             let mut a = refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
             a.more = format!("Retry-After: {secs}\r\n");
             return a;
         }
-        let (user, db, pw) = (opt_str(self.body, "user").unwrap_or(""), opt_str(self.body, "db").unwrap_or("admin"), opt_str(self.body, "pwd").unwrap_or(""));
-        let wrong = || refuse("403 Forbidden", "The username or password is wrong.");
+        let wrong = || {
+            refused::note(&format!("{user}@{db}"), &peer.client.to_string(), "dashboard", "the name or the password is wrong");
+            refuse("403 Forbidden", "The username or password is wrong.")
+        };
         let Ok(check) = srv.db.catalog().map(|c| Check::of(&c, db, user)) else { return wrong() };
         status::signed_in(check.mech.name(), false, None);
         // (this takes some milliseconds, and nothing may be locked meanwhile)
@@ -327,9 +349,9 @@ impl Ask<'_> {
         if let Some(a) = TwoStep::of(&u).and_then(|two| self.second_step(&u, &two)) {
             return a;
         }
-        logins.forgive(peer.client);
+        logins.forgive(peer.client, user, db);
         let mut a = reply(|_| {});
-        a.more = logins.open(&u, self.visit.encrypted());
+        a.more = logins.open(&u, self.safe);
         a
     }
     /// What stands between a right password and the sign-in of a user with a second step. None: nothing any more.
@@ -339,7 +361,10 @@ impl Ask<'_> {
         if code.is_empty() {
             return Some(reply(|o| o.bool("code", true)));
         }
-        let wrong = |why: &str| Some(refuse("403 Forbidden", why));
+        let wrong = |why: &str| {
+            refused::note(&format!("{}@{}", u.name, u.db), &self.peer.client.to_string(), "dashboard", "the password was right, and the code was not");
+            Some(refuse("403 Forbidden", why))
+        };
         match self.board.second.check(u.id, two, code) {
             Checked::Right => None,
             Checked::Wrong => wrong("That code is wrong, or has been used."),
@@ -351,7 +376,7 @@ impl Ask<'_> {
             // a spare code counts once, so it has to be crossed out before it lets anyone in
             Checked::Spent(left) => {
                 let known = ((u.name.clone(), u.db.clone()), u.id);
-                match second::keep(self.srv, NAME, self.visit.peer(), &known, Some(&left)) {
+                match second::keep(self.srv, NAME, &self.peer, &known, Some(&left)) {
                     Ok(()) => None,
                     Err(_) => wrong("A spare code can't be used on this member of the set. Sign in on the primary, or type a code from your app."),
                 }
@@ -396,15 +421,15 @@ impl Ask<'_> {
             _ => {}
         }
         // all else takes the password again, so that whoever finds a browser signed in can't lock its owner out
-        let (logins, peer) = (&self.board.logins, self.visit.peer());
+        let (logins, peer) = (&self.board.logins, &self.peer);
         if what != "on" {
-            if let Err(secs) = logins.may_try(peer.client) {
+            if let Err(secs) = logins.may_try(peer.client, name, db) {
                 return refuse("429 Too Many Requests", &format!("Too many wrong passwords. Try again in {secs} seconds."));
             }
             if !second::password_holds(self.srv, name, db, text("pwd")) {
                 return refuse("403 Forbidden", "The password is wrong.");
             }
-            logins.forgive(peer.client);
+            logins.forgive(peer.client, name, db);
         }
         let keep = |new: Option<&[u8]>| second::keep(self.srv, NAME, peer, user, new).map_err(|e| refuse("400 Bad Request", &e.msg));
         // turning it off, and new spare codes, take a code too
@@ -429,7 +454,11 @@ impl Ask<'_> {
                 });
             }
             ("on", None) => match self.board.second.confirm(*id, text("code")) {
-                Ok((new, spare)) => keep(Some(&new)).map(|()| done(&spare)),
+                Ok((new, spare)) => {
+                    // (this browser stays signed in, and all others have to show a code now)
+                    logins.proven(&self.r.cookie, self.safe, &second::secret(&new));
+                    keep(Some(&new)).map(|()| done(&spare))
+                }
                 Err(why) => Err(refuse("403 Forbidden", why)),
             },
             ("off", Some(two)) => proven(two).and_then(|()| keep(None)).map(|()| done(&[])),
@@ -488,7 +517,7 @@ impl Ask<'_> {
     /// A line of the page Console. Its commands run as whoever is signed in.
     fn console(&self) -> Answer {
         let gone = || self.visit.gone() || self.srv.quit.load(Acquire);
-        let line = Line { srv: self.srv, peer: self.visit.peer(), user: self.user.as_ref(), body: self.body, gone: &gone };
+        let line = Line { srv: self.srv, peer: &self.peer, user: self.user.as_ref(), body: self.body, gone: &gone };
         reply(|o| {
             let at = o.len();
             let r = match &self.board.others.console {

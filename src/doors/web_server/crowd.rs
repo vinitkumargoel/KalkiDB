@@ -21,6 +21,8 @@ const SLOW: u64 = 64 << 10;
 pub enum Who {
     /// Someone that the service has limits of its own for, or none.
     Known,
+    /// Someone at this address, who asks for something and may get it or not.
+    Asks(IpAddr),
     /// Someone at this address without a key, who gets what is for everyone.
     Guest(IpAddr),
     /// Someone at this address with a link that this key has signed.
@@ -97,6 +99,7 @@ fn limits(who: &Who, most: usize, whole: usize, guests: usize) -> Vec<Set<'_>> {
     let same = |a: IpAddr, b: IpAddr| household(a) == household(b);
     let mut o: Vec<Set> = vec![];
     match who {
+        Who::Asks(at) if !at.is_loopback() => o.push((Box::new(move |w| matches!(w, Who::Asks(a) if same(*a, *at))), whole / 2)),
         Who::Guest(at) => {
             if !at.is_loopback() {
                 o.push((Box::new(move |w| matches!(w, Who::Guest(a) if same(*a, *at))), EACH_GUEST.min(guests / 2)));
@@ -178,6 +181,12 @@ mod tests {
         assert_eq!(all(&c, &enter, |n| Who::Guest(format!("2001:db8::{n:x}").parse().unwrap())), 16);
         // this machine may be a proxy
         assert_eq!(all(&c, &enter, |_| Who::Guest(IpAddr::from([127, 0, 0, 1]))), 48);
+    }
+    #[test]
+    fn one_address_leaves_places() {
+        let (c, enter) = crowd();
+        assert_eq!(all(&c, &enter, |_| Who::Asks(at(1))), 64);
+        assert_eq!(all(&c, &enter, |n| Who::Asks(at(n))), 32);
     }
     #[test]
     fn the_slowest_goes() {

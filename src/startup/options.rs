@@ -52,6 +52,7 @@ The server:
                      used (default: off). With --auth, /metrics asks for a user with the role clusterMonitor (docs/metrics.md)
   --httpProxy <addresses>     web servers in front of --http, as 127.0.0.1,10.0.0.0/8: they are believed where a request comes from
   --s3Proxy <addresses>       the same for --s3
+  --dashboardProxy <addresses>  the same for the dashboard, and where they say that a browser uses https, it counts as encrypted
   --s3Domain <names>          domains below which each bucket has a name of its own, separated by commas: with files.example.com,
                      photos.files.example.com is the bucket photos (docs/files.md)
   --filesOn <directories>     spread stored files over these directories, each on a drive of its own, separated by commas: some of the drives may
@@ -128,7 +129,7 @@ Environment:
 /// On a single core they take turns ([crate::base::baton]). On two or three only as many are at work, and the others are spare ([crate::network::net]).
 const LOOPS: usize = 4;
 /// Options that take no value.
-const FLAGS: [&str; 7] = ["--auth", "--noscripting", "--noAuth", "--compress", "--no-compress", "--shardsvr", "--configsvr"];
+const FLAGS: [&str; 11] = ["--auth", "--noscripting", "--noAuth", "--compress", "--no-compress", "--shardsvr", "--configsvr", "--s3Log", "--help", "-h", "--version"];
 /// The most megabytes that an option for memory takes.
 const MOST_MB: u64 = 1 << 40;
 
@@ -171,6 +172,7 @@ pub struct Options {
     pub metrics: Option<String>,
     /// The web servers in front of --s3 that are believed.
     pub s3_proxies: Option<Proxies>,
+    pub dashboard_proxies: Option<Proxies>,
     /// Where buckets are in the name of the host.
     pub s3_domains: Option<Domains>,
     /// Where events of files may go beside public addresses.
@@ -231,6 +233,7 @@ impl Options {
             sftp: None,
             metrics: None,
             s3_proxies: None,
+            dashboard_proxies: None,
             s3_domains: None,
             events_to: None,
             files_on: None,
@@ -352,6 +355,7 @@ impl Options {
             "--filesSpare" => self.files_spare = Some(number(&val(), |n| *n > 0, "--filesSpare needs a number from 1")),
             "--s3Proxy" => self.s3_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--s3Proxy: {e}")))),
             "--s3Domain" => self.s3_domains = Some(Domains::read(&val()).unwrap_or_else(|e| quit(format!("--s3Domain: {e}")))),
+            "--dashboardProxy" => self.dashboard_proxies = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--dashboardProxy: {e}")))),
             "--fileEventsTo" => self.events_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--fileEventsTo: {e}")))),
             "--bucketCopiesTo" => self.copies_to = Some(Proxies::read(&val()).unwrap_or_else(|e| quit(format!("--bucketCopiesTo: {e}")))),
             "--httpProxy" => self.apps = Arc::new(http::Door::new(&val()).unwrap_or_else(|e| quit(format!("--httpProxy: {e}")))),
@@ -370,7 +374,7 @@ impl Options {
                 params::members_prove_by("keyFile");
             }
             "--replSet" => self.set = Some(val()),
-            "--oplogSize" => self.oplog_mb = number(&val(), |n| *n > 0, "--oplogSize needs a number of megabytes"),
+            "--oplogSize" => self.oplog_mb = number(&val(), |n| (1..MOST_MB).contains(n), "--oplogSize needs a number of megabytes"),
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0)
@@ -404,7 +408,7 @@ impl Options {
             quit("--noAuth goes neither with --auth nor with what turns it on, --keyFile and KALKIDB_ROOT_USERNAME");
         }
         let far = |a: &str| !matches!(a.trim(), "localhost" | "") && !a.trim().trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|a| a.to_canonical().is_loopback());
-        if !self.auth && !self.open && !self.tls.guards() && !router
+        if !self.auth && !self.open && !self.tls.guards()
             && let Some(a) = self.bind.split(',').find(|a| far(a))
         {
             quit(format!("--bind_ip {a} opens this server to other machines, and without --auth everyone there can read and change everything. Add --auth (docs/security.md), or --noAuth if that is how it is meant to be"));
@@ -474,6 +478,9 @@ impl Options {
         if self.http.is_none() && self.given.contains("--httpProxy") {
             quit("--httpProxy goes with --http");
         }
+        if self.dashboard.as_deref() == Some("off") && self.given.contains("--dashboardProxy") {
+            quit("--dashboardProxy goes with the dashboard, which is off");
+        }
         if let Some(o) = ["--s3Proxy", "--s3Log", "--s3Domain"].iter().find(|o| self.s3.is_none() && self.given.contains(**o)) {
             quit(format!("{o} goes with --s3"));
         }
@@ -509,7 +516,9 @@ impl Options {
 }
 /// Several directories, separated by commas.
 fn directories(v: &str) -> Vec<String> {
-    v.split(',').map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty()).collect()
+    let all: Vec<String> = v.split(',').map(|d| d.trim().trim_end_matches('/').to_string()).filter(|d| !d.is_empty()).collect();
+    // as from a script whose variables are not set: it must not pass for "none"
+    if all.is_empty() { quit(format!("there is no directory in {v:?}")) } else { all }
 }
 /// The value of an option that is a number for which `fits` holds. Otherwise the process ends with `wrong`.
 fn number<T: std::str::FromStr>(v: &str, fits: impl Fn(&T) -> bool, wrong: &str) -> T {
@@ -530,6 +539,12 @@ fn root_user() -> Option<(String, String)> {
     let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok();
     get("PASSWORD_FILE").iter().for_each(|f| look_at(f, "the first user's password"));
     let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
+    if file.as_ref().is_some_and(|p| p.is_empty()) {
+        quit("KALKIDB_ROOT_PASSWORD_FILE: there is no password in it");
+    }
+    if file.is_some() && get("PASSWORD").is_some() {
+        quit("KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE cannot be given together: only one of them can hold the password");
+    }
     match (get("USERNAME"), get("PASSWORD").or(file)) {
         (Some(n), Some(p)) => Some((n, p)),
         (None, None) => None,

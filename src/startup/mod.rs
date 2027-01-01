@@ -133,6 +133,10 @@ fn serve() {
     make_root(&o, &srv);
     files_in_background(&o, &srv);
     let listeners = net::open(&o.bind, o.port).unwrap_or_else(|e| quit(e));
+    if o.port == 0 {
+        // (the system has chosen one)
+        o.port = listeners[0].local_addr().map_or(0, |a| a.port());
+    }
     let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
     // (a router's folder is gone when it ends)
@@ -281,29 +285,30 @@ fn files_in_background(o: &Options, srv: &Arc<Server>) {
 }
 /// Opens the addresses for agents, for HTTP, for files and for the dashboard, which shows where the others are.
 fn open_doors(o: &mut Options, srv: &Arc<Server>) {
-    let listen = |at: &str| web_server::listen(at, o.auth);
+    let auth = o.auth;
+    let listen = |at: &str, what| web_server::listen(at, auth, what);
     let mut others = dashboard::Others { console: Some(Box::new(crate::terminal::shell::console::Consoles::default())), ..Default::default() };
     if let Some(at) = &o.mcp {
-        let first = listen(at).and_then(|l| agents::open(srv, l));
+        let first = listen(at, "the door for agents").and_then(|l| agents::open(srv, l));
         others.agents = Some(first.unwrap_or_else(|e| quit(format!("--mcp {at}: {e}"))));
     }
     if let Some(at) = &o.http {
-        let first = listen(at).and_then(|l| http::open(srv, l, o.apps.clone()));
+        let first = listen(at, "the door for programs").and_then(|l| http::open(srv, l, o.apps.clone()));
         others.apps = Some((first.unwrap_or_else(|e| quit(format!("--http {at}: {e}"))), o.apps.clone()));
     }
     if let Some(at) = &o.s3 {
         if o.s3_log {
             s3::traffic::log();
         }
-        let first = listen(at).and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default(), o.s3_domains.take().unwrap_or_default()));
+        let first = listen(at, "the door for files").and_then(|l| s3::open(srv, l, o.s3_proxies.take().unwrap_or_default(), o.s3_domains.take().unwrap_or_default()));
         others.s3 = Some(first.unwrap_or_else(|e| quit(format!("--s3 {at}: {e}"))));
     }
     if let Some(at) = &o.sftp {
-        let first = listen(at).and_then(|l| sftp::open(srv, l));
+        let first = listen(at, "the door for SFTP").and_then(|l| sftp::open(srv, l));
         others.sftp = Some(first.unwrap_or_else(|e| quit(format!("--sftp {at}: {e}"))));
     }
     if let Some(at) = &o.metrics {
-        let first = listen(at).and_then(|l| metrics::open(srv, l));
+        let first = listen(at, "the door for Prometheus").and_then(|l| metrics::open(srv, l));
         others.metrics = Some(first.unwrap_or_else(|e| quit(format!("--metrics {at}: {e}"))));
     }
     files::tend(srv);
@@ -313,9 +318,16 @@ fn open_doors(o: &mut Options, srv: &Arc<Server>) {
     files::copies::start(srv, o.copies_to.take().unwrap_or_default());
     crate::doors::watch_alerts(srv);
     // (a server in a sharded cluster has none unless it is asked for)
-    let usual = || o.port.checked_add(1000).filter(|_| o.part == Part::None).map(|p| format!("127.0.0.1:{p}"));
+    let usual = || {
+        let at = o.port.checked_add(1000).map(|p| format!("127.0.0.1:{p}"));
+        if at.is_none() && o.part == Part::None {
+            say('I', "CONTROL", "no dashboard: there is no port 1000 above this one. --dashboard names an address for it");
+        }
+        at.filter(|_| o.part == Part::None)
+    };
     let Some(at) = o.dashboard.clone().or_else(usual).filter(|a| a != "off") else { return };
-    match listen(&at).and_then(|l| dashboard::open(srv, l, others)) {
+    let proxies = o.dashboard_proxies.take().unwrap_or_default();
+    match listen(&at, "the dashboard").and_then(|l| dashboard::open(srv, l, others, proxies)) {
         Err(e) if o.dashboard.is_some() => quit(format!("--dashboard {at}: {e}")),
         Err(e) => say('I', "CONTROL", &format!("no dashboard: {at}: {e}. --dashboard names another address")),
         Ok(_) => {}

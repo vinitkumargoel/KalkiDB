@@ -390,13 +390,20 @@ pub struct Adder {
     sum: Number,
     best: Option<Val<'static>>,
 }
+/// An order of all values, whatever they are: numbers come before the rest. Else the smallest would hang on which row comes first.
+fn ranks(a: &Val, b: &Val) -> Ordering {
+    let kind = |v: &Val| !v.is_number();
+    kind(a).cmp(&kind(b)).then_with(|| if a.is_number() { a.order(b).unwrap_or(Ordering::Equal) } else { a.text().cmp(&b.text()) })
+}
 impl Adder {
     pub fn new(what: Sum) -> Adder {
         Adder { what, n: 0, sum: Number::Int(0), best: None }
     }
     /// None: a record counts, whatever is in it.
     pub fn add(&mut self, v: Option<Val>) -> Done<()> {
-        if v.as_ref().is_some_and(Val::none) {
+        // (the smallest and the largest are of what stands there, and a cell without anything is none of it)
+        let best = matches!(self.what, Sum::Min | Sum::Max);
+        if v.as_ref().is_some_and(|v| v.none() || best && matches!(v, Val::Str(s) if s.trim().is_empty())) {
             return Ok(());
         }
         self.n += 1;
@@ -411,7 +418,7 @@ impl Adder {
                     v => v.number().map_or_else(|| Val::str(v.text().into_owned()), Number::val),
                 };
                 let wanted = if what == Sum::Min { Ordering::Less } else { Ordering::Greater };
-                let better = self.best.as_ref().is_none_or(|b| v.order(b).unwrap_or_else(|| v.text().cmp(&b.text())) == wanted);
+                let better = self.best.as_ref().is_none_or(|b| ranks(&v, b) == wanted);
                 if better {
                     self.best = Some(v);
                 }

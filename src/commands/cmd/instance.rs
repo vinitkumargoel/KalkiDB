@@ -196,6 +196,7 @@ impl Server {
             self.db.log.tidy();
             crate::commands::recent::tick(self);
             crate::commands::diary::tick(self);
+            crate::commands::admin::refused::tick();
             work::relief();
             work::shrunk();
             if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {

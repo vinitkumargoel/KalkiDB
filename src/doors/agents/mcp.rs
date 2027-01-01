@@ -188,6 +188,8 @@ fn call(door: &Door, srv: &Server, a: &Agent, from: &Peer, client: &str, params:
     Ok(match r {
         Ok(text) => (text, false),
         Err(e) if e.code == TIMEOUT => (format!("This took longer than the {} seconds that you have for a call. Filter on an indexed field, or ask for less.", a.seconds()), true),
+        // (it may repeat what stands in a document)
+        Err(e) if c.refusal.as_ref().is_some_and(|m| e.msg.contains(m.trim_end_matches('.'))) => (tools::quoted_data("The database refused this.", e.msg.as_bytes(), ""), true),
         Err(e) => (e.msg, true),
     })
 }

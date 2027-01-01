@@ -222,6 +222,10 @@ impl<'a> Altering<'a> {
         Ok(())
     }
 }
+/// Does an update name an item of an array by what the filter found?
+fn positional(update: &[u8]) -> bool {
+    iter(update).filter(|op| op.t == DOC).any(|op| iter(op.v).any(|f| f.key.split(|c| *c == b'.').any(|p| p == b"$")))
+}
 impl Change<'_> {
     /// Changes this document, or deletes it, but only if it is still what the trail says it was.
     fn command_for(&self, d: &[u8], id: &El, how: Option<El>) -> Vec<u8> {
@@ -229,6 +233,10 @@ impl Change<'_> {
             o.doc("_id", &doc(|o| o.raw(id.t, b"$eq", id.v)));
             let same = V::array([V::str("$$ROOT"), V::own(DOC, doc(|o| o.doc("$literal", d)))]);
             o.doc("$expr", &doc(|o| o.raw(ARRAY, b"$eq", &same.b)));
+            // the filter says which item of an array the $ in an update stands for
+            if how.is_some_and(|u| u.t == DOC && positional(u.v)) {
+                o.raw(ARRAY, b"$and", &array([opt_doc(self.run, "filter").to_vec()]));
+            }
         });
         doc(|o| {
             o.str("findAndModify", self.coll);

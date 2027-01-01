@@ -162,7 +162,17 @@ impl Sso {
     pub fn from_environment(port: u16) -> Option<Sso> {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let issuer = var("KALKIDB_SSO_ISSUER")?;
-        let secret = var("KALKIDB_SSO_CLIENT_SECRET").or_else(|| var("KALKIDB_SSO_CLIENT_SECRET_FILE").and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().into())).unwrap_or_default();
+        let secret = match (var("KALKIDB_SSO_CLIENT_SECRET"), var("KALKIDB_SSO_CLIENT_SECRET_FILE")) {
+            (None, Some(f)) => match std::fs::read_to_string(&f).map(|s| s.trim().to_string()) {
+                Ok(s) if !s.is_empty() => s,
+                r => {
+                    let why = r.map_or_else(|e| e.to_string(), |_| "there is nothing in it".into());
+                    crate::base::report::say('W', "ACCESS", &format!("there is no single sign-on: KALKIDB_SSO_CLIENT_SECRET_FILE {f}: {why}"));
+                    return None;
+                }
+            },
+            (s, _) => s.unwrap_or_default(),
+        };
         let Some(client) = var("KALKIDB_SSO_CLIENT_ID").filter(|_| safe(&issuer)) else {
             crate::base::report::say('W', "ACCESS", "there is no single sign-on: KALKIDB_SSO_ISSUER has to be an https address, and KALKIDB_SSO_CLIENT_ID be set");
             return None;

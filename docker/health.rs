@@ -35,8 +35,14 @@ fn ask(port: u16) -> std::io::Result<()> {
         _ => Ok(()),
     }
 }
+/// The port in the options of the server, which is the first process of the container, or stands in the options of that one.
+fn given(options: &[u8]) -> Option<u16> {
+    let all: Vec<&str> = options.split(|c| *c == 0).filter_map(|a| std::str::from_utf8(a).ok()).collect();
+    let at = all.iter().position(|a| *a == "--port" || a.starts_with("--port="))?;
+    all[at].strip_prefix("--port=").or(all.get(at + 1).copied())?.parse().ok().filter(|p| *p > 0)
+}
 fn main() -> ExitCode {
-    let port = std::env::args().nth(1).map_or(Ok(27017), |p| p.parse());
+    let port = std::env::args().nth(1).map_or_else(|| Ok(std::fs::read("/proc/1/cmdline").ok().and_then(|o| given(&o)).unwrap_or(27017)), |p| p.parse());
     match port.map_err(|_| "usage: kalkidb-health [port]".to_string()).and_then(|p| ask(p).map_err(|e| format!("no answer on port {p}: {e}"))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(m) => {

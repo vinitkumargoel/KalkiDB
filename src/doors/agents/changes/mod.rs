@@ -319,7 +319,10 @@ fn settle(c: &mut Call, mode: Mode, p: Plan) -> Res<String> {
     ended?;
     match r.why {
         None => Ok(said(p.act, &r)),
-        Some(why) => err(if why.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done)),
+        Some(why) => {
+            c.refusal = Some(why.msg.clone());
+            err(if why.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done))
+        }
     }
 }
 fn waiting(id: &str) -> String {

@@ -54,7 +54,7 @@ pub fn has_failed() -> bool {
     FAILED.replace(0) == work::serial()
 }
 fn refused<T>(src: &str, msg: &str, place: &str) -> Res<T> {
-    err(JS_INTERPRETER_FAILURE, format!("Failed to create JS function :: source = {src}: {msg}, {place}"))
+    err(JS_INTERPRETER_FAILURE, format!("Failed to create JS function :: source = {}: {msg}, {place}", short(src)))
 }
 /// No scripts run here, whoever sends them.
 pub static OFF: AtomicBool = AtomicBool::new(false);
@@ -223,7 +223,7 @@ impl<'d> Js<'d> {
                 if !self.callable(v) {
                     let e: Stop = Err {
                         code: JS_INTERPRETER_FAILURE,
-                        msg: format!("Failed to create JS function :: source = {}: e-type message : 'createFunction: evaluated value is not a function', file : 'none', line : 0, column : 0", f.m.src),
+                        msg: format!("Failed to create JS function :: source = {}: e-type message : 'createFunction: evaluated value is not a function', file : 'none', line : 0, column : 0", short(&f.m.src)),
                         extra: vec![],
                     }
                     .into();

@@ -128,7 +128,8 @@ has its own.
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
-  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, and that restore a backup.
+  roles, collections, indexes, settings, alerts, shards and the replica set, that make or end temporary keys for files, that make or restore a backup, and that
+  stop the server; and what programs change over S3 about a bucket itself, such as who may read it.
 - **Not noted:** documents that programs write (that would double each write), files that programs store over S3, and what AI agents do,
   which [has a list of its own](mcp.md). Commands that fail change nothing and are not noted.
 - Names of collections and users and the `_id` of a changed document are in it; values of documents and settings are not.

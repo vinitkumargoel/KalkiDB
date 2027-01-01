@@ -511,7 +511,7 @@ impl Parser {
         }
         let e = self.plain()?;
         Ok(match (minus, e) {
-            (true, Expr::Number(n)) => Expr::Number(format!("-{n}")),
+            (true, Expr::Number(n)) => Expr::Number(n.strip_prefix('-').map_or_else(|| format!("-{n}"), str::to_string)),
             (true, e) => Expr::Minus(e.into()),
             (_, e) => e,
         })
