@@ -7,9 +7,9 @@
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:7px;background:var(--muted);vertical-align:1px}[aria-pressed=true]>.dot{background:var(--ok)}
 .m-window{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums}.m-window b{color:var(--ink);font-weight:500}.controls .m-window{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.m-window span::before,.large .m-window b::before{content:"· "}
 .controls .compare{gap:10px;cursor:pointer;font-size:13px}.compare:has(:disabled){color:var(--muted);cursor:default}
-#troubles{display:grid;gap:8px}#troubles:empty{display:none}
+#troubles{display:grid;gap:8px}#troubles .link{padding:0}#troubles:empty{display:none}
 .m-over{display:flex;gap:4px 12px;align-items:start;justify-content:space-between}.m-over .help{font-size:13px}
-.m-over>button{margin:-3px -6px 0 0}.m-over .against{margin:0 10px 0 auto;white-space:nowrap}
+.m-over>button{margin:-3px -6px 0 0}.m-over .against{flex:none;margin:0 10px 0 auto;white-space:nowrap}
 #kept{color:var(--ink);font-weight:500}.m-touch{display:none}@media(pointer:coarse){.m-touch{display:inline}.m-mouse{display:none}.m-over>button{margin:-10px -12px -8px 0;min-width:44px}}
 /* the numbers stand in a list, and the large chart of the chosen one beside it */
 main section.lead{padding:0;gap:0;grid-template-columns:272px minmax(0,1fr);align-content:stretch}
