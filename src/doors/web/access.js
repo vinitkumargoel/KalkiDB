@@ -595,7 +595,7 @@ Object.assign(ACT, {
   dropplace: (_, b) => b.closest(".place").remove(),
   write: async (id, tr) => {
     const r = await askAgents("write", { write: id }), w = r.write, waits = w.state === "waiting", gone = /^(delete|drop)/.test(w.act), own = w.kind == null;
-    openSide(WRITE[w.act] || esc(w.act), `${waits ? alert("<b>Nothing has been changed yet.</b> If you approve, it happens with your own rights and under your name.", "info") : ""}
+    openSide(WRITE[w.act] || esc(w.act), `${waits ? alert("<b>Nothing has been changed yet.</b> If you agree, it happens with your own rights and under your name.", "info") : ""}
 ${facts([["State", wstate(w)], w.why && [w.state === "refused" ? "Reason" : "Why", esc(plain(w.why))], ["Agent", esc(plain(w.label))], !own && ["Program", esc(plain([w.client, w.from].filter(Boolean).join(", ")))], w.db && ["Collection", `<b>${esc(plain(placeOf(w)))}</b>`],
   !own && (Number(w.count) || /^(insert|update|delete)$/.test(w.act)) && [waits ? "Documents" : "Documents found", num(w.count)], !own && w.done != null && /^(insert|update|delete)$/.test(w.act) && ["Changed", `${num(w.done)}${Number(w.skipped) ? `. ${num(w.skipped)} left as they were: they no longer fitted, needed no change, or others kept changing them` : ""}`],
   ["When", `${moment(w.at)}`], w.by && [w.state === "refused" ? "Refused by" : own ? "By" : "Approved by", `${esc(w.by)}${w.decided ? `, ${moment(w.decided)}` : ""}`], w.approval === false && ["Approval", "Not needed: this agent is allowed to"]])}

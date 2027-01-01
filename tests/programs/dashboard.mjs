@@ -655,7 +655,7 @@ const tests = {
     await p.shot("wrong-password");
     await p.fill("[name=pwd]", "another password");
     await click("form button.main");
-    await p.waitForSelector(".who:has-text('reader')");
+    await p.waitForSelector(".who[aria-label*='reader']");
     await p.goto(server.base + "/");
     await p.waitForFunction(() => location.hash.startsWith("#collections"));   // the rest isn't for them
     for (const s of SCREENS) { await p.screen(s); same([s, /undefined|NaN|\[object/.test(await p.innerText("main"))], [s, false]) }
