@@ -270,7 +270,7 @@ function remedies() {
   return all.map(i => ({ ...i, share: 100 * i.sum / (whole || 1) })).sort((a, b) => b.sum - a.sum);
 }
 function adviceCard() {
-  const all = remedies(), first = Math.min(3, Math.max(1, all.filter(i => i.share >= 5).length)), seen = all.slice(0, Q.all ? 20 : first);
+  const all = remedies(), first = Math.min(3, all.length), seen = all.slice(0, Q.all ? 20 : first);
   return !all.length ? "" : `<section class="q-advice"><div class="head"><div><h2>What would help most</h2><p>By its share of the slow time</p></div>${all.length > first ? btn("qadvise", Q.all ? "Show less" : `Show ${num(Math.min(20, all.length) - first)} more`, "small ghost") : ""}</div><ol class="q-tiplines">${seen.map(i => `<li class="q-tipline"><div class="q-gain"><b>${percent1(i.share)}</b><span class="q-track ${i.g ? "waits" : ""}" aria-hidden="true">${bar(i.share)}</span></div>${i.g
     ? `<div class="q-tiptext"><p><b>${esc(i.g.what)}</b> on <b>${esc(i.g.ns)}</b> waits for ${esc((w => w[0].toLowerCase() + w.slice(1))(WAITS[mainWait(i.g)[0]] || mainWait(i.g)[0]))}</p></div><a class="btn small" href="#slow-queries/${i.g.id}">See why</a>`
     : `<div class="q-tiptext"><p>Index ${keyHtml(i.key)} on <b>${esc(i.ns)}</b></p><p class="help">For ${i.for.length === 1 ? `<a href="#slow-queries/${i.for[0].id}">1 query</a>` : `${num(i.for.length)} queries`}, ${many(i.n, "run")}</p></div>${building(i.ns, i.key) ? state("info", "Being built") : btn("suggest", "Create index", "small", i.for[0].id)}`}</li>`).join("")}</ol></section>`;

@@ -517,6 +517,11 @@ const tests = {
     await p.click(line);
     await p.click("[data-act=lsame]");
     same(await p.locator(line).count(), 3);
+    // the lines of one part of the server, which stands in the address too
+    await p.click("[data-act=larea]:has-text('Commands')");
+    await p.waitForFunction(() => location.hash.includes("area=Commands"));
+    same(await p.locator(line).count(), 3);
+    await p.click("[data-act=larea]:has-text('Commands')");
     await p.fill("#ltext", "no such words");
     await p.waitForSelector("text=No line fits this.");
     await ended(p);
@@ -3383,6 +3388,33 @@ const tests = {
     await p.screen("overview");
     await wait(5500);
     for (const r of ["1 hour", "24 hours", "Live"]) { await p.click(`button:has-text('${r}')`); await p.waitForSelector(`button[aria-pressed=true]:has-text('${r}')`); await wait(400); await p.shot("past-" + r[0]); same(/NaN|undefined/.test(await p.innerText("main")), false) }
+    await ended(p);
+  },
+
+  async "alerts: what is looked at, and who is told"() {
+    const server = await serve("--auth"), p = await begin(server, "alerts");
+    await p.waitForSelector(".empty:has-text('Nobody is told yet')");
+    await p.fill("[name=value_disk]", "1");
+    await p.uncheck("[name=on_backup]");
+    await p.waitForSelector("#al-saved:has-text('Not saved yet')");
+    await p.click("[data-form=alrules] button.main");
+    await p.toast("Saved");
+    await p.waitForSelector("[data-almark=backup]:has-text('Off')");
+    same(await p.locator("#al-saved:has-text('Not saved')").count(), 0);
+    await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aladd][data-arg=webhook]");
+    await p.fill("dialog [name=name]", "Desk");
+    await p.fill("dialog [name=url]", "http://127.0.0.1:9/alerts");
+    await p.click("dialog button.main");
+    await p.click("dialog:has-text('Signing secret') button.main");
+    // nobody listens there: the channel says so, and its menu changes it
+    await p.click("[data-act=altest]");
+    await p.waitForSelector(".al-went:has-text('Not delivered')");
+    await p.shot("alerts");
+    await p.click(".al-list [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aldelete]");
+    await p.click("dialog button.danger");
+    await p.waitForSelector(".empty:has-text('Nobody is told yet')");
     await ended(p);
   },
 

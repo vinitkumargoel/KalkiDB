@@ -57,7 +57,7 @@ V.alerts = {
   load: async () => { if (ME.auth) await alLoad() },
   html: () => {
     const title = head("Alerts", "Get told when the disk fills up, a backup fails or a member goes down.", ME.auth && AL.d.channels.length ? menuBtn(alKinds(), { text: sign("plus") + "Add channel", cls: "main" }) : "");
-    if (!ME.auth) return title + alert("Alerts need a sign-in, so that nobody else can make the server send messages. Start it with <code>--auth</code>.", "info");
+    if (!ME.auth) return title + empty("alerts", "Alerts need a sign-in", "Without one, anybody could make the server send messages. Start it with <code>--auth</code> and create the first user.");
     return title + `<div id="al-now">${alNow()}</div><div id="al-numbers">${alNumbers()}</div>` + `<div class="al-cols">${card("What to look at", alRules(), { cls: "al-what" })}<div>${card("Where alerts go", `<div id="al-channels">${alChannels()}</div>`, { cls: "al-where" })}${card("History", `<div id="al-history">${alHistory()}</div>`, { help: "Since this server started.", cls: "al-history" })}</div></div>`;
   },
   tick: n => ME.auth && n % 5 === 0 ? [may(alLoad())] : [],
