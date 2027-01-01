@@ -47,6 +47,7 @@ Wrong passwords are slowed down as elsewhere: after ten of them within a minute,
 | `kalkidb_backup_ok` | it is 0. `kalkidb_backup_behind_seconds` says how old the backup's newest change is |
 | `kalkidb_replica_member_up` | it is 0 for minutes |
 | `kalkidb_replica_lag_seconds` | it keeps growing |
+| `kalkidb_replica_data_old` | it is 1: this member hasn't had the newest data for a while. With `--auth` it then leaves out all other numbers, as it may not know who was dropped meanwhile |
 | `kalkidb_blobs_damaged` | it isn't 0: a stored file can't be read any more |
 | `kalkidb_connections / (kalkidb_connections + kalkidb_connections_available)` | it is over 0.8 |
 | `kalkidb_certificate_expires_timestamp_seconds - time()` | it is below 14 days, 1209600 |

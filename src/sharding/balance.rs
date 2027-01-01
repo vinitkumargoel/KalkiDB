@@ -294,6 +294,9 @@ pub fn compliant(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let zones = ranges(&boss, &t, ns)?;
     let split = zones.iter().any(|r| [&r.lo, &r.hi].iter().any(|at| t.at(at).lo != **at && **at < t.key.bound(&t.at(at).max)));
     let why = plan(&boss, &t, ns, &shards(&boss)?, &zones, size)?.map(|p| p.why).or(split.then_some(Why::Zone));
+    // what no other shard may have stays there, and is no less in the way
+    let goes: Vec<String> = shards(&boss)?.into_iter().filter(|s| s.draining).map(|s| s.id).collect();
+    let why = why.or(t.chunks.iter().any(|c| goes.iter().any(|g| *c.shard == **g)).then_some(Why::Draining));
     o.f64("chunkSize", size as f64 / MB as f64);
     o.bool("balancerCompliant", why.is_none());
     if let Some(w) = why {

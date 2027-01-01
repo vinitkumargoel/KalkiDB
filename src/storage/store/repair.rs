@@ -404,6 +404,13 @@ fn write_docs(to: &Path, old: &Old, colls: &Colls, lost: &mut Vec<String>) -> Re
 /// Saves the content of stored files, and says which files it is missing of. Their cards are documents, in collections of this name.
 fn files(from: &Path, to: &Path, old: &Old, colls: &Colls, notes: &mut Vec<String>, lost: &mut Vec<String>) -> Res<()> {
     let saved = crate::storage::blobs::repair(from, to)?;
+    if !saved.away.is_empty() {
+        lost.push(format!(
+            "stored files: these drives could not be read: {}. What is lost below may be whole there. See to it that they can be reached, for drives of other machines with the --keyFile and the --tls options of the server, and repair once more into another directory before you delete anything",
+            saved.away.join("; ")
+        ));
+    }
+    let (what, then) = if saved.away.is_empty() { ("is damaged and was not saved", ["Delete this version", "Store it again, or delete it"]) } else { ("could not be read and was not saved", ["It may be on a drive that is missing"; 2]) };
     for (c, _) in colls.values() {
         let (part, earlier) = (c.ns == "kalkidb_files.parts", c.ns == "kalkidb_files.versions");
         if !part && !earlier && c.ns != "kalkidb_files.objects" {
@@ -418,10 +425,10 @@ fn files(from: &Path, to: &Path, old: &Old, colls: &Colls, notes: &mut Vec<Strin
             lost.push(match (part, opt_str(card, "b"), opt_str(card, "k")) {
                 (false, Some(b), Some(k)) if earlier => {
                     let v = opt_str(card, "v").filter(|v| !v.is_empty()).unwrap_or("null");
-                    format!("the version {v} of the file {k} in the bucket {b}: its content is damaged and was not saved. Delete this version")
+                    format!("the version {v} of the file {k} in the bucket {b}: its content {what}. {}", then[0])
                 }
-                (false, Some(b), Some(k)) => format!("the file {k} in the bucket {b}: its content is damaged and was not saved. Store it again, or delete it"),
-                _ => format!("{}, _id {}: its content is damaged and was not saved", c.ns, text(&id_of(card).unwrap_or_default())),
+                (false, Some(b), Some(k)) => format!("the file {k} in the bucket {b}: its content {what}. {}", then[1]),
+                _ => format!("{}, _id {}: its content {what}", c.ns, text(&id_of(card).unwrap_or_default())),
             });
         }
     }

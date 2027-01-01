@@ -1,7 +1,9 @@
 //! The system collections that users, roles and views show up in, and the writes to them.
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
+use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
+use crate::commands::auth;
 use crate::language::expr;
 use crate::language::project::Proj;
 use crate::language::query;
@@ -121,6 +123,9 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     for r in roles.iter().flatten() {
         may_give(cx, &r.roles, "grantRole")?;
+        if rights::is_builtin(&(r.name.clone(), r.db.clone())) {
+            return bad("Cannot create roles with the same name as a built-in role");
+        }
         for p in &r.privileges {
             let db = reach(&rights::parse("", p)?);
             cx.need(On::Db(db.as_deref().unwrap_or("admin")), "grantRole")?;
@@ -152,11 +157,42 @@ pub fn write(cx: &mut Cx, o: &mut Vec<u8>) -> Option<Res<()>> {
     };
     Some(cx.run.heavy().and_then(|_| write_to(cx, roles, o)))
 }
+/// Whoever may write to these collections still needs the rights that the commands for users and roles ask for. `old` and `new`: the documents
+/// that go and those that come. `what`: User or Role.
+fn may_write(cx: &Cx, what: &str, old: &[&Vec<u8>], new: &[&Vec<u8>]) -> Res<()> {
+    // (a router that doesn't say who asks would have it done with the rights of a member)
+    if part() == Part::Config && cx.srv.auth && !cx.sess.acts && cx.sess.ids.iter().any(auth::is_member) {
+        return err(UNAUTHORIZED, "users and roles are only changed on behalf of a user");
+    }
+    let need = |db: &str, act: &str| {
+        if cx.may(&On::Db(if db.is_empty() { "admin" } else { db }), act) { Ok(()) } else { err(UNAUTHORIZED, format!("not authorized on {db} to change users or roles this way: it takes the right {act}")) }
+    };
+    for (docs, own, give) in [(old, "drop", "revokeRole"), (new, "create", "grantRole")] {
+        for d in docs {
+            let db = opt_str(d, "db").unwrap_or("");
+            need(db, &format!("{own}{what}"))?;
+            // (what is dropped as a whole takes its roles along, as with the commands)
+            if own == "drop" && !new.iter().any(|n| opt_str(n, "_id") == opt_str(d, "_id")) {
+                continue;
+            }
+            get(d, b"roles").iter().flat_map(|r| r.items()).try_for_each(|r| need(opt_str(r.v, "db").unwrap_or(""), give))?;
+            for p in get(d, b"privileges").iter().flat_map(|p| p.items()) {
+                need(reach(&rights::parse("", p.v)?).as_deref().unwrap_or("admin"), give)?;
+            }
+            let name = (opt_str(d, "role").unwrap_or("").to_string(), db.to_string());
+            if own == "create" && what == "Role" && (rights::is_builtin(&name) || matches!(db, "local" | "$external")) {
+                return bad(format!("There can't be a role {}@{} beside the built-in ones", name.0, name.1));
+            }
+        }
+    }
+    Ok(())
+}
 fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
     let ns = if roles { "system.roles" } else { "system.users" };
     let (mut n, mut modified) = (0, 0);
     accounts(cx, |cat| {
         let mut all: Vec<Vec<u8>> = if roles { cat.roles.iter().map(Role::to_doc).collect() } else { cat.users.iter().map(User::to_doc).collect() };
+        let was = all.clone();
         match cx.name {
             "insert" => {
                 for d in cx.docs("documents")?.0 {
@@ -199,9 +235,13 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
         }
+        let new: Vec<&Vec<u8>> = all.iter().filter(|d| !was.contains(d)).collect();
+        let old: Vec<&Vec<u8>> = was.iter().filter(|d| !all.contains(d)).collect();
         if roles && let Some(v) = all.iter().map(|d| Role::parse(d)).collect() {
+            may_write(cx, "Role", &old, &new)?;
             cat.roles = v;
         } else if !roles && let Some(v) = all.iter().map(|d| User::parse(d)).collect() {
+            may_write(cx, "User", &old, &new)?;
             cat.users = v;
         } else {
             return bad(format!("this would leave a document in {ns} that is not a complete {}", if roles { "role" } else { "user" }));

@@ -130,7 +130,7 @@ fn read(token: &str) -> Option<([u8; 32], Vec<u8>)> {
 fn holds(by: &[u8; 32], sign: &[u8; 32], said: &[u8]) -> bool {
     constant_time::verify_slices_are_equal(&mac(&mac(by, b"token"), said), sign).is_ok()
 }
-fn make(by: &[u8; 32], parent: &Parent, user: [u8; 16], most: i64, until: Option<i64>, w: &Wish) -> Result<Made, No> {
+fn make(by: &[u8; 32], parent: &Parent, user: [u8; 16], most: i64, until: Option<i64>, era: i64, w: &Wish) -> Result<Made, No> {
     let wrong = |why: String| no("400 Bad Request", "ValidationError", why);
     if !(LEAST..=most).contains(&w.seconds) {
         return Err(wrong(format!("This key can last from {LEAST} to {most} seconds.")));
@@ -157,6 +157,7 @@ fn make(by: &[u8; 32], parent: &Parent, user: [u8; 16], most: i64, until: Option
         }
         o.bin("of", 4, &user);
         o.date("made", now);
+        o.i64(ERA, era);
         o.date("ends", ends);
         o.str("name", w.name);
         if let Some(p) = w.policy {
@@ -168,16 +169,18 @@ fn make(by: &[u8; 32], parent: &Parent, user: [u8; 16], most: i64, until: Option
     Ok(made)
 }
 /// One for whoever has this key.
-pub fn from_key(k: &S3Key, w: &Wish) -> Result<Made, No> {
+pub fn from_key(srv: &Server, k: &S3Key, w: &Wish) -> Result<Made, No> {
     if k.temp.is_some() {
         return Err(denied("A temporary key can't make another one. Use the lasting key or the sign-in that it came from."));
     }
-    make(&of_key(k), &Parent::Key(k.id.clone()), k.key.user, MOST, k.key.expires, w)
+    let parent = Parent::Key(k.id.clone());
+    make(&of_key(k), &parent, k.key.user, MOST, k.key.expires, era(srv, &parent)?, w)
 }
 /// One for this user, who has just proved who they are.
 pub fn from_user(srv: &Server, u: &User, w: &Wish) -> Result<Made, No> {
     let secret = own_secret(srv)?;
-    make(&of_user(&secret, u), &Parent::User(u.name.clone(), u.db.clone()), u.id, MOST_OF_USER, None, w)
+    let parent = Parent::User(u.name.clone(), u.db.clone());
+    make(&of_user(&secret, u), &parent, u.id, MOST_OF_USER, None, era(srv, &parent)?, w)
 }
 /// The key with this id, if the token belongs to it and it still holds. What it may do is looked up now.
 pub fn find(srv: &Server, id: &str, token: &str) -> Result<S3Key, No> {
@@ -206,7 +209,7 @@ pub fn find(srv: &Server, id: &str, token: &str) -> Result<S3Key, No> {
     if ends <= now_ms() {
         return Err(over());
     }
-    if is_ended(srv, id, &parent, made)? {
+    if is_ended(srv, id, &parent, made, get(&said, ERA.as_bytes()).map(|e| e.as_i64().unwrap_or(0)))? {
         return Err(no("400 Bad Request", "InvalidToken", "This temporary key was ended early. Get a new one, if you still may."));
     }
     // (all that its own policy does is to take away)
@@ -246,18 +249,36 @@ struct Ended {
     until: i64,
     /// The parent of the temporary key, if this server knew it.
     of: String,
+    /// Which time it was that all of this parent's were ended.
+    era: i64,
 }
+/// The field of a token that says what its maker knew of when all keys of this parent were ended last. Clocks can't tell which of them were made
+/// before that: those of two servers differ, and one may be set back.
+const ERA: &str = "era";
+/// So long what was ended is remembered after the end that it would have had: for that long a clock may be wrong.
+const AFTER: i64 = 7 * 86_400_000;
 fn ended(d: &[u8]) -> Vec<Ended> {
     let time = |e: &El, k: &[u8]| get(e.v, k).filter(|t| t.t == DATE).map_or(0, |t| t.millis());
-    get(d, b"ended").filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter_map(|e| Some(Ended { what: opt_str(e.v, "what")?.into(), at: time(&e, b"at"), until: time(&e, b"until"), of: opt_str(e.v, "of").unwrap_or("").into() })).collect()
+    get(d, b"ended").filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter_map(|e| Some(Ended { what: opt_str(e.v, "what")?.into(), at: time(&e, b"at"), until: time(&e, b"until"), of: opt_str(e.v, "of").unwrap_or("").into(), era: opt_int(e.v, ERA, 0) })).collect()
 }
-fn is_ended(srv: &Server, id: &str, parent: &Parent, made: i64) -> Result<bool, No> {
+/// When all keys of this parent were ended last. 0: never.
+fn era(srv: &Server, parent: &Parent) -> Result<i64, No> {
+    let cat = srv.db.catalog()?;
+    let parent = parent.name();
+    Ok(kept(&cat).map(ended).unwrap_or_default().iter().find(|e| e.what == parent).map_or(0, |e| e.era))
+}
+/// `era`: what the token says. None: it is of an older version, which went by the clock.
+fn is_ended(srv: &Server, id: &str, parent: &Parent, made: i64, era: Option<i64>) -> Result<bool, No> {
     let cat = srv.db.catalog()?;
     let Some(l) = kept(&cat).and_then(|d| get(d, b"ended")).filter(|l| l.t == ARRAY && l.v.len() > 5) else { return Ok(false) };
     let parent = parent.name();
     Ok(l.items().any(|e| {
         let what = opt_str(e.v, "what");
-        what == Some(id) || what == Some(&parent) && get(e.v, b"at").is_none_or(|t| made <= t.millis())
+        let before = || match (era, opt_int(e.v, ERA, 0)) {
+            (Some(had), now @ 1..) => had != now,
+            _ => get(e.v, b"at").is_none_or(|t| made <= t.millis()),
+        };
+        what == Some(id) || what == Some(&parent) && before()
     }))
 }
 fn own_secret(srv: &Server) -> Res<String> {
@@ -278,7 +299,7 @@ fn keep(srv: &Server, f: impl FnOnce(&mut Vec<Ended>) -> Res<()>) -> Res<()> {
         let secret = d.and_then(|d| opt_str(d, KEEPS.secret)).filter(|s| !s.is_empty()).map(String::from);
         (cat.users.iter().any(|u| u.name == KEEPER && u.db == "$external"), secret, d.map(ended).unwrap_or_default())
     };
-    all.retain(|e| e.until > now_ms());
+    all.retain(|e| e.until > now_ms() - AFTER);
     f(&mut all)?;
     let body = doc(|o| {
         o.str(if there { "updateUser" } else { "createUser" }, KEEPER);
@@ -294,6 +315,9 @@ fn keep(srv: &Server, f: impl FnOnce(&mut Vec<Ended>) -> Res<()>) -> Res<()> {
                     o.date("until", e.until);
                     if !e.of.is_empty() {
                         o.str("of", &e.of);
+                    }
+                    if e.era != 0 {
+                        o.i64(ERA, e.era);
                     }
                 }),
             )
@@ -326,7 +350,9 @@ fn add_ended(all: &mut Vec<Ended>, what: &str, of: &str, own: bool, until: i64) 
     if all.len() >= if own { MOST_ENDED } else { 2 * MOST_ENDED } {
         return bad(format!("{} temporary keys have been ended early already. Stop the key or change the user that they come from.", all.len()));
     }
-    all.push(Ended { what: what.into(), at: now_ms(), until, of: of.into() });
+    // (any other number than before will do, and one that no clock can bring back)
+    let era = if whole || of.is_empty() { (rd64(&random_bytes::<8>()) >> 1).max(1) as i64 } else { 0 };
+    all.push(Ended { what: what.into(), at: now_ms(), until, of: of.into(), era });
     Ok(())
 }
 
@@ -384,7 +410,7 @@ mod tests {
         assert!(add_ended(&mut all, "M", "ann@a", true, i64::MAX).is_err() && add_ended(&mut all, "M", "ann@a", false, i64::MAX).is_ok());
     }
     fn made(by: &[u8; 32], w: &Wish) -> Made {
-        make(by, &Parent::Key("KALKIX".into()), [3; 16], MOST, None, w).unwrap_or_else(|e| panic!("{e:?}"))
+        make(by, &Parent::Key("KALKIX".into()), [3; 16], MOST, None, 0, w).unwrap_or_else(|e| panic!("{e:?}"))
     }
     #[test]
     fn a_token_holds_for_what_it_says() {
@@ -409,7 +435,7 @@ mod tests {
     }
     #[test]
     fn how_long_they_last() {
-        let ask = |seconds, until| make(&[1; 32], &Parent::Key("a".into()), [3; 16], MOST_OF_USER, until, &Wish { name: "", seconds, policy: None });
+        let ask = |seconds, until| make(&[1; 32], &Parent::Key("a".into()), [3; 16], MOST_OF_USER, until, 0, &Wish { name: "", seconds, policy: None });
         let now = now_ms();
         assert!((now + 899_000..now + 901_000).contains(&ask(900, None).unwrap().ends));
         assert_eq!(ask(3600, Some(now + 5000)).unwrap().ends, now + 5000);

@@ -389,6 +389,12 @@ pub fn set_up_memory() {
         libc::mallopt(libc::M_ARENA_MAX, cores.saturating_mul(2).max(8));
         // each time one grows, every thread that needs a new page waits
         libc::mallopt(libc::M_TOP_PAD, 1 << 20);
+        // Where the process has a low limit on its data, memory that the allocator keeps counts, and no arena but the first ever gives that back
+        // in the sense of the limit. What is large comes from the system each time, and returns as soon as it is free.
+        if data_room().is_some_and(|n| n < 2 << 30) {
+            libc::mallopt(libc::M_ARENA_MAX, 1);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+        }
     }
 }
 /// Gives memory that is no longer used back to the system.

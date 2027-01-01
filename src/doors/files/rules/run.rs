@@ -4,6 +4,7 @@
 //! A step reads many cards at a time and judges them. Before it deletes one, it reads the rules, the card and the clock once more and
 //! judges anew, and the delete itself has the condition that the card is still this one. So a file that was replaced, a rule that was
 //! changed and a clock that was set meanwhile delete nothing.
+use super::super::locks;
 use super::super::tend::Times;
 use super::super::uploads::From;
 use super::super::which::Which;
@@ -218,6 +219,12 @@ impl Runs {
             return None;
         }
         let start = Instant::now();
+        // (small steps ahead end up as far as a large one)
+        let ahead = now_ms() - locks::now();
+        if ahead > super::DAY {
+            self.clock_was_set(ahead);
+            return None;
+        }
         if others::elsewhere(srv).is_some() {
             // (the member that is primary now has begun its own)
             self.end();

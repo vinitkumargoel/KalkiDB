@@ -467,14 +467,19 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
     let _still = log.reading.read().unwrap();
     let mut at = log.seek(ts - 1);
     let mut hit = None;
-    log.walk(&mut at, &mut |_, r| match r.stamp() {
+    log.walk(&mut at, &mut |off, r| match r.stamp() {
         Some(s) if s.ts == ts => {
+            if log.is_hurt(off) {
+                crate::base::work::met_hurt(off);
+                return false;
+            }
             hit = f(r);
             false
         }
         Some(s) => s.ts < ts,
         None => true,
     });
+    crate::base::work::intact()?;
     hit.map_or_else(|| err(INCOMPLETE_TRANSACTION_HISTORY, "Incomplete history detected: the oplog no longer holds what an earlier run of this write did"), Ok)
 }
 

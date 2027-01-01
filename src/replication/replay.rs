@@ -45,6 +45,11 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
 }
 /// change() for a record that tells only what is new in a document, and which this member may write down in its own way.
 fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
+    // What comes of a damaged document would pass for intact. This member gets its data anew (Repl::recover).
+    if let Some(off) = d.ids.off(r.rid).filter(|off| db.log.is_hurt(*off)) {
+        db.found_hurt(off);
+        return err(DAMAGED, db.told(off));
+    }
     let steps = Steps::read(r.data).filter(|s| d.doc(&db.log, r.rid).is_some_and(|doc| s.fit(doc)));
     let Some(steps) = steps else {
         let id = crate::types::show::json(&get(r.doc(), b"_id").unwrap_or(El::MISSING));

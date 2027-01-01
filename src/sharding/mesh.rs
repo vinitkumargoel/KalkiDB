@@ -116,14 +116,15 @@ impl Mesh {
     pub fn learn(&self, shards: &[(String, String)]) -> Res<()> {
         {
             let s = self.sets.read().unwrap();
-            if s.len() == shards.len() && shards.iter().all(|(id, at)| s.get(id).is_some_and(|x| at.starts_with(&format!("{}/", x.name)))) {
+            if s.len() == shards.len() && shards.iter().all(|(id, at)| s.get(id).is_some_and(|x| x.told == *at)) {
                 return Ok(());
             }
         }
         let mut s = self.sets.write().unwrap();
         s.retain(|k, _| shards.iter().any(|x| x.0 == *k));
         for (id, at) in shards {
-            if !s.get(id).is_some_and(|x| at.starts_with(&format!("{}/", x.name))) {
+            // another address is another shard that was added under the same name
+            if !s.get(id).is_some_and(|x| x.told == *at) {
                 s.insert(id.clone(), self.another(id, at)?);
             }
         }

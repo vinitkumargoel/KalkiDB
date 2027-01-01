@@ -23,9 +23,11 @@ KALKIDB_ROOT_USERNAME=admin KALKIDB_ROOT_PASSWORD_FILE=/etc/kalkidb/password kal
 ```
 
 While there is no user, the server normally lets a connection from the same machine make the first one, as MongoDB does. It refuses that when it sees `tailscaled`, `cloudflared` or another program of that kind run beside
-it, or when `--proxy` names an address of the machine, and its log says so. It can't see a program in another container or under another name, so don't rely on that alone.
+it, or when `--proxy` names an address of the machine, and its log says so. Where the system hides what others run, as with `hidepid` or `ProtectProc=invisible` in systemd, it refuses too. It can't see a program in another container or under another name, so don't rely on that alone.
 
 - For a replica set, start the server once without `--replSet`, so that it gets its first user, and then with it.
+- For a sharded cluster, set the two variables for a router: it makes the user on the config servers. `rs.initiate()` on a new config server or shard also counts as something that only the first user may do. So do that
+  before the tunnel runs on that machine, or start that server the first time with `--setParameter enableLocalhostAuthBypass=true` while the tunnel has no way to its port.
 - If nobody else can come in that way, `--setParameter enableLocalhostAuthBypass=true` brings the usual behaviour back.
 
 ## Tailscale

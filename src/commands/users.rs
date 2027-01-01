@@ -1,5 +1,5 @@
 //! Users and roles: the commands that make, change and list them, and the system collections they show up in.
-use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, SECRET, WRITES};
+use crate::commands::table::{AtRouter, Command, Handler, Need, OnSecondary, row, PEOPLE, SECRET, WRITES};
 use crate::commands::cmd::{Cx, Server};
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
@@ -22,6 +22,7 @@ mod views;
 pub use listing::listed;
 pub use said::flag;
 pub use system::{SYSTEM, stages, system, system_index, system_names, write};
+pub use two_step::may_follow;
 pub use user::may;
 pub use views::{may_create, may_show, views};
 use listing::{roles_info, users_info};
@@ -38,7 +39,7 @@ type Name = (String, String);
 
 /// A command that changes users or roles, which the config servers of a cluster keep.
 const fn change(name: &'static str, run: Handler, need: Need, options: &'static [&'static str]) -> Command {
-    row(name, run, need).pooled().options(options).with(WRITES).secondary(OnSecondary::Refuses).router(AtRouter::AsksConfig)
+    row(name, run, need).pooled().options(options).with(WRITES | PEOPLE).secondary(OnSecondary::Refuses).router(AtRouter::AsksConfig)
 }
 pub const COMMANDS: &[Command] = &[
     change("createUser", create_user, Need::None, &["pwd", "customData", "roles", "digestPassword", "mechanisms", "authenticationRestrictions"]).with(SECRET),
@@ -67,7 +68,7 @@ pub const COMMANDS: &[Command] = &[
         .router(AtRouter::AsksConfig),
     change("twoStep", two_step::run, Need::Signed, &["off", "set", "used", "back"]).with(SECRET),
     row("invalidateUserCache", invalidate, Need::Cluster("invalidateUserCache")).options(&[]),
-    row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES).secondary(OnSecondary::Refuses),
+    row("_mergeAuthzCollections", merge, Need::Signed).pooled().options(&["tempUsersCollection", "tempRolesCollection", "db", "drop"]).with(WRITES | PEOPLE).secondary(OnSecondary::Refuses),
 ];
 
 /// Held while users or roles change.
@@ -147,7 +148,7 @@ pub fn newcomer(cx: &Cx) -> bool {
     if !(cx.srv.auth && !cx.srv.settled.load(Relaxed) && cx.sess.local && cx.sess.users.is_empty()) {
         return false;
     }
-    let may = first::may_come();
+    let may = cx.sess.vouched || first::may_come();
     if !may {
         first::tell();
     }

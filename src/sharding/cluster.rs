@@ -28,7 +28,7 @@ mod moves;
 mod shards;
 mod zones;
 pub use chunks::{divide, give, join, middle, named};
-pub use collections::{check_key, listed_uuid, prefixes, serves};
+pub use collections::{check_key, holds, listed_uuid, serves};
 use chunks::{merge, move_chunk, split};
 use collections::{refine, shard_collection};
 use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
@@ -150,8 +150,8 @@ fn finish(srv: &Server, which: impl Fn(&[u8]) -> bool) -> Res<()> {
     Ok(())
 }
 
-/// A write to one of the collections about the cluster.
-pub struct Edit(&'static str, bool, Vec<u8>);
+/// A write to one of the collections about the cluster. The last: how many documents it has to find, or nothing is changed.
+pub struct Edit(&'static str, bool, Vec<u8>, Option<i64>);
 pub fn set(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
     Edit(
         coll,
@@ -161,6 +161,7 @@ pub fn set(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
             o.doc("u", u);
             o.bool("upsert", true);
         }),
+        None,
     )
 }
 /// Changes all that match.
@@ -173,6 +174,7 @@ pub fn alter(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
             o.doc("u", u);
             o.bool("multi", true);
         }),
+        None,
     )
 }
 fn unset(coll: &'static str, q: &[u8]) -> Edit {
@@ -183,6 +185,7 @@ fn unset(coll: &'static str, q: &[u8]) -> Edit {
             o.doc("q", q);
             o.i32("limit", 0);
         }),
+        None,
     )
 }
 pub fn with_id(id: &str) -> Vec<u8> {
@@ -324,8 +327,24 @@ impl<'a> Boss<'a> {
                 return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the change of {ns} was ended by a shard that has a new primary"));
             }
         }
-        for w in writes {
-            if let Err(e) = say(&|o| w.put(o), false) {
+        // Whatever comes to a shard is written together with a note of that, as is the removal of a shard: of two that go on at the
+        // same time only one is committed, whoever is primary meanwhile.
+        let mut to: Vec<&str> = writes.iter().filter(|w| w.3 != Some(0)).filter_map(Edit::to).filter(|s| *s != "config").collect();
+        to.sort_unstable();
+        to.dedup();
+        let mut notes = vec![];
+        for s in &to {
+            notes.push(arrival(self.srv, s));
+            notes.push(alter("shards", &with_id(s), &doc(|o| o.doc("$set", &doc(|o| o.i32("state", 1))))).must(1));
+        }
+        for w in writes.iter().chain(&notes) {
+            let r = say(&|o| w.put(o), false).and_then(|d| match w.3 {
+                Some(n) if n != opt_int(&d, "n", 0) => err(if w.0 == "shards" { SHARD_NOT_FOUND } else { CONFLICTING_OPERATION_IN_PROGRESS }, if w.0 == "shards" { "the shard that this was going to has been removed from the cluster".into() } else { format!("config.{} has changed meanwhile", w.0) }),
+                _ => Ok(()),
+            });
+            if let Err(e) = r {
+                // (two that are the first to write the note)
+                let e = if e.code == DUP && w.0 == ARRIVALS { Err { code: WRITE_CONFLICT, ..e } } else { e };
                 let _ = say(&|o| o.i32("abortTransaction", 1), true);
                 return Err(e);
             }
@@ -333,7 +352,25 @@ impl<'a> Boss<'a> {
         say(&|o| o.i32("commitTransaction", 1), true).map(|_| ())
     }
 }
+/// Where it is noted that something came to a shard.
+const ARRIVALS: &str = "arrivals";
+fn arrival(srv: &Server, shard: &str) -> Edit {
+    set(ARRIVALS, &with_id(shard), &doc(|o| o.doc("$set", &doc(|o| o.raw(TS, b"at", &now_ts(srv).to_le_bytes())))))
+}
 impl Edit {
+    fn must(self, n: i64) -> Edit {
+        Edit(self.0, self.1, self.2, Some(n))
+    }
+    /// The shard that this puts a chunk or a database on.
+    fn to(&self) -> Option<&str> {
+        let k = match self.0 {
+            "chunks" => "shard",
+            "databases" => "primary",
+            _ => return None,
+        };
+        let u = opt_doc(&self.2, "u");
+        opt_str(u, k).or_else(|| opt_str(opt_doc(u, "$set"), k)).filter(|_| !self.1)
+    }
     fn put(&self, o: &mut Vec<u8>) {
         o.str(if self.1 { "delete" } else { "update" }, self.0);
         o.raw(ARRAY, if self.1 { b"deletes" } else { b"updates" }, &V::array([V::new(DOC, &self.2)]).b);
@@ -703,6 +740,13 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 fn shard_doc(boss: &Boss, id: &str) -> Res<Vec<u8>> {
     boss.one("shards", id)?.map_or_else(|| err(SHARD_NOT_FOUND, format!("Shard {id} not found")), Ok)
+}
+/// Refuses a shard that is no part of the cluster, or not for long any more, as the place for something.
+fn may_take(boss: &Boss, id: &str) -> Res<()> {
+    if opt_bool(&shard_doc(boss, id)?, "draining", false) {
+        return err(ILLEGAL_OPERATION, format!("the shard {id} is being removed from the cluster, so nothing can be put on it. addShard keeps it"));
+    }
+    Ok(())
 }
 
 /// What the primary does by itself, for as long as the server runs: it carries out decisions that a failure interrupted.

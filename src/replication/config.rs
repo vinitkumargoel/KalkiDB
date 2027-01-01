@@ -10,9 +10,28 @@ const MAX_VOTERS: usize = 7;
 
 /// The last term there can be. The log keeps no more than 32 bits of it.
 pub const MOST_TERM: i64 = u32::MAX as i64;
-/// The last version that a member reads, and the last one that a client may bring about: the servers themselves go on from there.
+/// The last version that a member reads. Every change needs a higher one than the one before, also those that the servers make themselves.
 const MOST_VERSION: i64 = i32::MAX as i64;
-pub const MOST_ASKED: i64 = MOST_VERSION - 10_000;
+/// From here on, forced changes go on in the smallest steps.
+const MOST_ASKED: i64 = MOST_VERSION - 10_000;
+/// A client may go up to this version at once, and so leaves enough of them for all that follows.
+const MOST_GIVEN: i64 = 1 << 30;
+/// Past that one, it may go on by so many.
+const MOST_MORE: i64 = 1000;
+
+/// The version that a configuration gets when a client gives it this one. `old`: the one that it follows, or 0. Whatever a client gives,
+/// later changes have to stay possible.
+pub fn next_version(given: i64, old: i64, force: bool) -> Res<i64> {
+    if given > MOST_GIVEN.max(old + MOST_MORE).min(MOST_VERSION) {
+        return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("the version {given} of the configuration is too far past {old}, the one that it follows: later changes would have no higher one left. It may be {} at most", MOST_GIVEN.max(old + MOST_MORE).min(MOST_VERSION)));
+    }
+    if !force {
+        return Ok(given);
+    }
+    let v = given.max(old);
+    let far = v + 10_000 + (rd32(&random_bytes::<4>()) % 90_000) as i64;
+    Ok(if far <= MOST_ASKED { far } else { (v + 1).min(MOST_VERSION) })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
@@ -556,6 +575,15 @@ mod tests {
         assert_eq!(Config::stored(&of(f64::NAN, 1)).unwrap().members[1].priority, 1.0);
         let c = Config::stored(&of(f64::NAN, 0)).unwrap();
         assert!(c.members[1].priority == 0.0 && c.version < MOST_ASKED && c == c.clone());
+    }
+    /// Whatever version a client gives, others can follow it, and a set that an older server let go too far can still be changed.
+    #[test]
+    fn there_is_always_a_later_version() {
+        assert_eq!(next_version(7, 3, false).unwrap(), 7);
+        assert!(next_version(MOST_ASKED, 3, false).is_err() && next_version(MOST_ASKED, 3, true).is_err());
+        assert!(next_version(MOST_GIVEN, 1, true).unwrap() > MOST_GIVEN + 9_999);
+        assert_eq!(next_version(MOST_ASKED + 1, MOST_ASKED, false).unwrap(), MOST_ASKED + 1);
+        assert_eq!(next_version(1, MOST_ASKED, true).unwrap(), MOST_ASKED + 1);
     }
     #[test]
     fn a_member_that_gets_a_vote_has_to_have_the_data_first() {

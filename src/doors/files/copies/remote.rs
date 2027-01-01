@@ -24,6 +24,8 @@ const TRIAL: Duration = Duration::from_secs(10);
 const IDLE: Duration = Duration::from_secs(4);
 const MOST_IDLE: usize = 16;
 const TRIES: u32 = 3;
+/// A file has no more parts than that.
+const MOST_PARTS: u32 = 10_000;
 /// Lists have at most 1,000 names, of 1,024 bytes each that can take three when they are escaped.
 const ANSWER: u64 = 8 << 20;
 
@@ -293,6 +295,7 @@ impl Remote {
     }
     pub(super) fn tags(&self, key: &str) -> Done<Vec<(String, String)>> {
         let t = self.good(self.small("GET", key, "tagging=", &[], b"")?)?;
+        self.ended(&t, "Tagging")?;
         Ok(t.split("<Tag>").skip(1).filter_map(|x| Some((unescape(tag(x, "Key")?), unescape(tag(x, "Value").unwrap_or(""))))).collect())
     }
     pub(super) fn set_tags(&self, key: &str, tags: &[(String, String)]) -> Done<()> {
@@ -364,26 +367,33 @@ impl Remote {
         tag(&t, "UploadId").map(unescape).filter(|i| !i.is_empty()).ok_or_else(|| Wrong::File(format!("{} names no upload.", self.host.header())))
     }
     /// The parts that are there: by their number the size and the ETag. None: there is no such upload any more.
-    pub(super) fn parts(&self, key: &str, id: &str) -> Done<Option<HashMap<u32, (u64, String)>>> {
-        let (mut all, mut after) = (HashMap::new(), String::new());
+    pub(super) fn parts(&self, key: &str, id: &str, goes_on: &dyn Fn() -> bool) -> Done<Option<HashMap<u32, (u64, String)>>> {
+        let (mut all, mut after) = (HashMap::new(), 0u32);
         loop {
-            let mark = if after.is_empty() { String::new() } else { format!("part-number-marker={}&", escape(&after, false)) };
+            let mark = if after == 0 { String::new() } else { format!("part-number-marker={after}&") };
             let a = self.small("GET", key, &format!("{mark}uploadId={}", escape(id, false)), &[], b"")?;
             if a.code == 404 {
                 self.read(a)?;
                 return Ok(None);
             }
             let t = self.good(a)?;
+            self.ended(&t, "ListPartsResult")?;
             for p in t.split("<Part>").skip(1) {
-                if let (Some(n), Some(size), Some(etag)) = (tag(p, "PartNumber").and_then(|n| n.parse().ok()), tag(p, "Size").and_then(|n| n.parse().ok()), tag(p, "ETag")) {
+                if let (Some(n @ 1..=MOST_PARTS), Some(size), Some(etag)) = (tag(p, "PartNumber").and_then(|n| n.parse().ok()), tag(p, "Size").and_then(|n| n.parse().ok()), tag(p, "ETag")) {
                     all.insert(n, (size, unescape(etag)));
                 }
             }
-            let next = tag(&t, "NextPartNumberMarker").unwrap_or("").to_string();
-            if tag(&t, "IsTruncated") != Some("true") || next.is_empty() || next == after {
+            if tag(&t, "IsTruncated") != Some("true") {
                 return Ok(Some(all));
             }
-            after = next;
+            if !goes_on() {
+                return Err(Wrong::Later);
+            }
+            // (each list begins further on, so that there is an end to them)
+            match tag(&t, "NextPartNumberMarker").and_then(|n| n.parse().ok()) {
+                Some(n) if n > after && n <= MOST_PARTS => after = n,
+                _ => return Err(Wrong::File(format!("{} answers with a list of parts that doesn't end.", self.host.header()))),
+            }
         }
     }
     pub(super) fn part(&self, key: &str, id: &str, n: u32, body: &Body) -> Done<String> {
@@ -408,15 +418,26 @@ impl Remote {
 
     /// Files after this key that begin with `prefix`, with their size and ETag, in the order of their keys, and whether there are more.
     pub(super) fn list(&self, prefix: &str, after: &str) -> Done<(Vec<(String, u64, String)>, bool)> {
+        let last = after;
         let after = if after.is_empty() { String::new() } else { format!("&start-after={}", escape(after, false)) };
         let t = self.good(self.small("GET", "", &format!("encoding-type=url&list-type=2&max-keys=1000&prefix={}{after}", escape(prefix, false)), &[], b"")?)?;
         if !t.contains("<ListBucketResult") {
             return down(format!("{} answers with something else than a list.", self.host.header()));
         }
+        self.ended(&t, "ListBucketResult")?;
         let encoded = tag(&t, "EncodingType") == Some("url");
         let name = |k: &str| if encoded { String::from_utf8(crate::doors::s3::unescape(&unescape(k).replace('+', " "))).ok() } else { Some(unescape(k)) };
         let one = |x: &str| Some((name(tag(x, "Key")?)?, tag(x, "Size")?.parse().ok()?, unescape(tag(x, "ETag")?).trim_matches('"').to_string()));
-        Ok((t.split("<Contents>").skip(1).filter_map(one).collect(), tag(&t, "IsTruncated") == Some("true")))
+        let all: Vec<_> = t.split("<Contents>").skip(1).filter_map(one).collect();
+        let more = tag(&t, "IsTruncated") == Some("true");
+        if more && all.last().is_none_or(|l| *l.0 <= *last) {
+            return down(format!("{} says that there are more files, but not which.", self.host.header()));
+        }
+        Ok((all, more))
+    }
+    /// An answer that was cut off must not pass for a list with less in it.
+    fn ended(&self, t: &str, root: &str) -> Done<()> {
+        if t.trim_end().ends_with(&format!("</{root}>")) { Ok(()) } else { down(format!("{} answers with a list that is cut off.", self.host.header())) }
     }
 }
 

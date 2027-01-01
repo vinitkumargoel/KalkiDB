@@ -7,14 +7,14 @@
 //! that was not flushed hears of an error at the next step, and makes that part anew, as after a disk that was pulled out and put back.
 use crate::base::err::*;
 use crate::base::sys;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Who};
 use crate::network::peer::Peer;
 use crate::storage::spread::{AFAR, Local, Place, Places, Room, Shard};
 use crate::types::bson::*;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::sync::atomic::{AtomicU64, Ordering::*};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// The directories that this server lends, as its settings name them.
@@ -25,6 +25,12 @@ static USED: Mutex<Option<HashMap<u64, Session>>> = Mutex::new(None);
 const MOST: usize = 40 << 20;
 /// A session that has not asked for anything for so long is over.
 const OVER: Duration = Duration::from_secs(600);
+/// Whoever uses a directory asks for something every few seconds. So long after the last time nobody else gets it, as long as a connection of theirs is there: a
+/// server that ended has none, and one whose machine is gone keeps nobody waiting for longer.
+const LIVE: Duration = Duration::from_secs(if cfg!(debug_assertions) { 6 } else { 30 });
+/// When this server began: it does not know who used what before that. Whoever did asks again within so long, and goes first.
+static BEGAN: OnceLock<Instant> = OnceLock::new();
+const FIRST: Duration = Duration::from_secs(if cfg!(debug_assertions) { 4 } else { 12 });
 /// So long may the other machine take to answer: less than whoever waits for a drive does.
 const ANSWER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 5 } else { 25 });
 const DIAL: Duration = Duration::from_secs(4);
@@ -37,6 +43,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Once at the start, before any data is opened.
 pub fn ready(lent: &[String]) {
     _ = LENT.set(lent.to_vec());
+    _ = BEGAN.set(Instant::now());
     _ = AFAR.set(afar);
 }
 /// The machine that a drive is on, if it is not this one.
@@ -50,7 +57,7 @@ fn afar(name: &str) -> Option<Arc<dyn Place>> {
     let (at, dir) = name.split_once('/')?;
     // (a directory of Windows begins with its drive: host:27017/C:/files)
     let dir = if dir.get(1..2) == Some(":") { dir.to_string() } else { format!("/{dir}") };
-    Some(Arc::new(Afar(Arc::new(Link { host: at.into(), dir, session: AtomicU64::new(number()), idle: Mutex::default() }))))
+    Some(Arc::new(Afar(Arc::new(Link { host: at.into(), dir, session: AtomicU64::new(number()), had: AtomicBool::new(false), idle: Mutex::default() }))))
 }
 fn number() -> u64 {
     u64::from_le_bytes(random_bytes()) >> 1 | 1
@@ -66,6 +73,15 @@ struct Session {
     /// What is open, and under which name. (It is closed when it is deleted, or its place would not be free.)
     files: HashMap<u64, (String, Arc<dyn Shard>)>,
     used: Instant,
+    /// The server that it belongs to, and the connections that it came over.
+    by: i64,
+    over: Vec<Weak<Who>>,
+}
+impl Session {
+    /// Is that server still there, as far as one can tell?
+    fn lives(&self) -> bool {
+        self.used.elapsed() < LIVE && self.over.iter().any(|c| c.strong_count() > 0)
+    }
 }
 /// What a step works on, out of the lock.
 struct At {
@@ -73,19 +89,35 @@ struct At {
     owns: bool,
     file: Option<Arc<dyn Shard>>,
 }
-fn session(id: u64, dir: &str, file: u64) -> At {
+fn session(cx: &Cx, id: u64, dir: &str, file: u64) -> At {
     let mut all = lock(&USED);
     let all = all.get_or_insert_default();
     all.retain(|_, s| s.used.elapsed() < OVER);
-    let s = all.entry(id).or_insert_with(|| Session { dir: dir.into(), place: Local.at(dir), owns: false, files: HashMap::new(), used: Instant::now() });
+    let s = all.entry(id).or_insert_with(|| Session { dir: dir.into(), place: Local.at(dir), owns: false, files: HashMap::new(), used: Instant::now(), by: opt_int(cx.body, "by", 0), over: vec![] });
     s.used = Instant::now();
+    if !s.over.iter().any(|c| c.as_ptr() == Arc::as_ptr(&cx.sess.who)) {
+        s.over.retain(|c| c.strong_count() > 0);
+        s.over.push(Arc::downgrade(&cx.sess.who));
+    }
     At { place: s.place.clone(), owns: s.owns, file: s.files.get(&file).map(|f| f.1.clone()) }
 }
-/// Nobody else may write there from now on. False: another process has the directory.
-fn take(id: u64, dir: &str, place: &dyn Place) -> io::Result<bool> {
+/// Nobody else may write there from now on. Nothing: another server has the directory, such as the one whose data directory was copied.
+/// `had`: this one has had it before, in this life of its own.
+fn take(id: u64, dir: &str, place: &dyn Place, had: bool) -> io::Result<Took> {
     {
         let mut all = lock(&USED);
-        for (_, s) in all.get_or_insert_default().iter_mut().filter(|(i, s)| **i != id && s.dir == dir) {
+        let all = all.get_or_insert_default();
+        let by = all.get(&id).map_or(0, |s| s.by);
+        let has = |own: bool| all.iter().any(|(i, s)| *i != id && s.dir == dir && s.owns && s.lives() && (s.by == by) == own);
+        if has(false) {
+            return Ok(Took::No);
+        }
+        let left = FIRST.saturating_sub(BEGAN.get().map_or(FIRST, |t| t.elapsed()));
+        // (an empty one has never been anybody's)
+        if !had && !left.is_zero() && !has(true) && place.list()?.iter().any(|n| n.starts_with("kalkidb.drive")) {
+            return Ok(Took::Soon(left));
+        }
+        for (_, s) in all.iter_mut().filter(|(i, s)| **i != id && s.dir == dir) {
             // (its lock goes with its place, once the last step that uses that has ended)
             (s.owns, s.place) = (false, Local.at(dir));
             s.files.clear();
@@ -95,7 +127,13 @@ fn take(id: u64, dir: &str, place: &dyn Place) -> io::Result<bool> {
     if let Some(s) = lock(&USED).get_or_insert_default().get_mut(&id) {
         s.owns = ok;
     }
-    Ok(ok)
+    Ok(if ok { Took::Yes } else { Took::No })
+}
+enum Took {
+    Yes,
+    No,
+    /// Whoever had it until this server was started anew may still come.
+    Soon(Duration),
 }
 fn keep(id: u64, name: &str, f: Arc<dyn Shard>) -> io::Result<i64> {
     let mut all = lock(&USED);
@@ -155,7 +193,7 @@ fn step(cx: &Cx, dir: &str, o: &mut Vec<u8>) -> io::Result<()> {
     let (b, what) = (cx.body, cx.arg.as_str().unwrap_or(""));
     let int = |k| opt_int(b, k, 0).max(0) as u64;
     let id = int("s");
-    let at = session(id, dir, int("f"));
+    let at = session(cx, id, dir, int("f"));
     let name = || plain(opt_str(b, "name").unwrap_or(""));
     let bytes = || get(b, b"b").filter(|b| b.t == BIN).map(|b| &b.v[5..]).ok_or(io::Error::from(ErrorKind::InvalidInput));
     let mine = || if at.owns { Ok(&at.place) } else { Err(over()) };
@@ -163,7 +201,13 @@ fn step(cx: &Cx, dir: &str, o: &mut Vec<u8>) -> io::Result<()> {
     let own = || if at.owns { file() } else { Err(stale()) };
     match what {
         "mine" => o.bool("ok", at.owns),
-        "take" => o.bool("ok", take(id, dir, &*at.place)?),
+        "take" => match take(id, dir, &*at.place, opt_bool(b, "had", false))? {
+            Took::Soon(t) => {
+                o.bool("ok", false);
+                o.i64("soon", t.as_millis() as i64 + 1);
+            }
+            t => o.bool("ok", matches!(t, Took::Yes)),
+        },
         "get" => at.place.read(name()?)?.iter().for_each(|x| o.bin("b", 0, x)),
         "put" => mine()?.write(name()?, bytes()?)?,
         "list" => o.str("all", &at.place.list()?.into_iter().filter(|n| plain(n).is_ok()).collect::<Vec<_>>().join("/")),
@@ -202,8 +246,12 @@ struct Link {
     host: String,
     dir: String,
     session: AtomicU64,
+    /// It was this server's since it began.
+    had: AtomicBool,
     idle: Mutex<Vec<Peer>>,
 }
+/// This server, as long as it runs.
+static ME: OnceLock<i64> = OnceLock::new();
 struct Afar(Arc<Link>);
 struct File {
     link: Arc<Link>,
@@ -216,6 +264,7 @@ impl Link {
             o.str("_fileDrive", what);
             o.str("dir", &self.dir);
             o.i64("s", session as i64);
+            o.i64("by", *ME.get_or_init(|| number() as i64));
             more(o);
             o.str("$db", "admin");
         });
@@ -263,7 +312,20 @@ impl Place for Afar {
     fn take(&self) -> io::Result<bool> {
         // (a new one each time: what was open before may have been lost, and must not work any more)
         self.0.session.store(number(), Release);
-        Ok(opt_bool(&self.ask("take", |_| {})?, "ok", false))
+        let end = Instant::now() + FIRST + Duration::from_secs(1);
+        loop {
+            let had = self.0.had.load(Acquire);
+            let d = self.ask("take", |o| o.bool("had", had))?;
+            let ok = opt_bool(&d, "ok", false);
+            if ok {
+                self.0.had.store(true, Release);
+            }
+            let soon = opt_int(&d, "soon", 0);
+            if ok || soon <= 0 || Instant::now() > end {
+                return Ok(ok);
+            }
+            std::thread::sleep(Duration::from_millis(soon.min(500) as u64));
+        }
     }
     fn mine(&self) -> io::Result<bool> {
         Ok(opt_bool(&self.ask("mine", |_| {})?, "ok", false))

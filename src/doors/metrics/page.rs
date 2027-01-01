@@ -154,6 +154,13 @@ pub(super) fn write(disk: (u64, u64), ask: &mut Ask) -> Option<String> {
     }
     Some(p.0)
 }
+/// The page of a member that has not had the newest data for a while.
+pub(super) fn old() -> String {
+    let mut p = Page(String::new());
+    p.gauge("kalkidb_replica_data_old", OLD, "", 1.0);
+    p.0
+}
+const OLD: &str = "1 while this member of the set has not had the newest data for a while. It may not know then who may see the other numbers, and leaves them out.";
 /// Every command that has run at least once.
 fn commands(p: &mut Page, status: &[u8]) {
     let all: Vec<_> = get_path(status, b"metrics.commands").iter().flat_map(|c| c.items()).filter(|c| c.t == DOC && opt_int(c.v, "total", 0) > 0).collect();
@@ -165,6 +172,7 @@ fn commands(p: &mut Page, status: &[u8]) {
 /// The replica set, as this member sees it.
 fn members(p: &mut Page, ask: &mut Ask) {
     let Some(r) = ask(&command(|o| o.i32("replSetGetStatus", 1))) else { return };
+    p.gauge("kalkidb_replica_data_old", OLD, "", 0.0);
     p.gauge("kalkidb_replica_primary", "1 if this member is primary.", "", (opt_int(&r, "myState", 0) == 1) as i32 as f64);
     let all: Vec<_> = get(&r, b"members").iter().flat_map(|m| m.items()).map(|m| m.v.to_vec()).collect();
     let written = |m: &[u8]| get(m, b"optimeDate").filter(|e| e.t == DATE).map(|e| e.millis());

@@ -4,6 +4,7 @@ use crate::pipeline::stages::out::Live;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
 use crate::base::err::*;
+use crate::base::work;
 use crate::engine::exec::check_live;
 use crate::base::hash::{Md5, hex};
 use crate::storage::index::Index;
@@ -255,6 +256,7 @@ fn in_order(cx: &mut Cx, c: &Arc<Coll>, d: Changing, keep: &[u32], capped: (i64,
         for rid in keep {
             cx.run.tick(0)?;
             if let Some(doc) = d.doc(&db.log, *rid) {
+                work::intact()?;
                 n.insert(&db.log, &new, doc)?;
             }
         }
@@ -314,6 +316,11 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
                 n += part.last().map_or(0, |x| x.len() + 24);
                 keep = more;
             }
+        }
+        if let Err(e) = work::intact() {
+            // (it holds only some of them)
+            db.drop_coll(&new)?;
+            return Err(e);
         }
         let mut d = c.write();
         check_live(&c)?;

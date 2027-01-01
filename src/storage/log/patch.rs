@@ -540,6 +540,7 @@ impl Log {
         new.flatten().map_or(self.rec(off).data.into(), |d| d.into())
     }
     /// The whole document that a record was written for. None: the record tells only what was new in it, and the rest is gone. Hold `reading`.
+    /// Not either, if what is there is damaged.
     pub fn whole<'a>(&'a self, r: &Rec<'a>) -> Option<Cow<'a, [u8]>> {
         if r.kind == PUT {
             return Some(r.data.into());
@@ -549,6 +550,10 @@ impl Log {
         let slot = self.segs.iter().position(|s| s.seq.load(Acquire) == seq)?;
         let off = slot as u64 * SEG + pos as u64;
         let base = self.step(off).filter(|b| (b.kind, b.coll, b.rid) == (PUT, r.coll, r.rid))?;
+        if self.is_hurt(off) {
+            crate::base::work::met_hurt(off);
+            return None;
+        }
         p.over(base.data, self.sum(off)).map(Into::into)
     }
     /// How many segments older than the newest the whole document may be when a record tells only what is new in it, but may be asked for all.

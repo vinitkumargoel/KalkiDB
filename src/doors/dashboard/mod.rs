@@ -44,6 +44,8 @@ const RULES: Rules = Rules { most: 32, most_idle: 4, idle_time: Duration::from_s
 
 /// Requests that are on their way in, and answers on their way out.
 static HELD: Shares = Shares::new(8, 64 << 20, 1 << 30, MAX_MSG);
+/// The largest answer of a command that gives a document or a batch.
+const ONCE: usize = 17 << 20;
 const FULL: &str = "The server has too little memory left for this now. Try again in a few seconds.";
 
 /// Where agents and programs come in, for the dashboard to show.
@@ -143,9 +145,13 @@ impl Service for Dashboard {
         }
         let (peer, safe) = (self.peer(v, r), self.safe(v, r));
         let ask = Ask { board: self, srv: &srv, visit: v, peer, safe, r, body, local, user };
+        // What can't be asked for again gets the room for its answer before it is done, as nobody must do it twice for want of that.
+        if ask.tells_once() && !share.set(body.len() + ONCE) {
+            return Ok(refuse("503 Service Unavailable", FULL));
+        }
         let a = ask.answer();
         // (an answer stays in memory until it is taken, and what was asked is done with)
-        if !share.set(a.body.len().saturating_sub(MAX_STRANGER)) {
+        if !share.set(a.body.len().saturating_sub(MAX_STRANGER)) && ask.only_reads() {
             return Ok(refuse("503 Service Unavailable", FULL));
         }
         v.hold(share);
@@ -179,7 +185,7 @@ impl Dashboard {
         }
         let mut sess = run::session(&srv, NAME, &self.peer(v, r), user.as_ref());
         (sess.person, sess.safe) = (true, self.safe(v, r));
-        if let Some(a) = behind(&srv, &mut sess) {
+        if let Some(a) = behind(&srv, &mut sess, false) {
             return Ok(a);
         }
         if !comes {
@@ -220,10 +226,10 @@ impl Dashboard {
     }
 }
 
-/// The answer of a member that may not have heard yet who was dropped and what was closed. Whoever looks after the server still comes in, to see
-/// what is wrong with it.
-fn behind(srv: &Arc<Server>, sess: &mut Session) -> Option<Answer> {
-    if !srv.auth || !crate::replication::files::too_old(srv) || run::with_rights(srv, sess, EMPTY, "admin", |cx| cx.need(On::Cluster, "replSetGetStatus")).is_ok() {
+/// The answer of a member that may not have heard yet who was dropped and what was closed. Whoever looks after the server still sees what is
+/// wrong with it (`state`), but no data: they may be among those who were dropped.
+fn behind(srv: &Arc<Server>, sess: &mut Session, state: bool) -> Option<Answer> {
+    if !srv.auth || !crate::replication::files::too_old(srv) || state && run::with_rights(srv, sess, EMPTY, "admin", |cx| cx.need(On::Cluster, "replSetGetStatus")).is_ok() {
         return None;
     }
     Some(refuse("503 Service Unavailable", "This member of the replica set has not had the newest data for a while. Ask another one."))
@@ -244,6 +250,24 @@ struct Ask<'a> {
     user: Option<Known>,
 }
 impl Ask<'_> {
+    /// The name of the command, if it is one.
+    fn name(&self) -> Option<&str> {
+        let is = matches!(&self.r.path[..], "/api/command" | "/api/look");
+        iter(self.body).next().filter(|_| is).and_then(|e| std::str::from_utf8(e.key).ok())
+    }
+    /// Does it change something, and give a large answer that only this request gets?
+    fn tells_once(&self) -> bool {
+        (!self.srv.auth || self.user.is_some()) && (self.r.path == "/api/console" || matches!(self.name(), Some("findAndModify" | "findandmodify" | "getMore" | "bulkWrite")))
+    }
+    /// Can it be asked for again as if nothing had happened?
+    fn only_reads(&self) -> bool {
+        matches!(&self.r.path[..], "/api/now" | "/api/past" | "/api/slow" | "/api/logs")
+            || matches!(self.name(), Some("find" | "aggregate" | "count" | "distinct" | "explain" | "listCollections" | "listIndexes" | "listDatabases" | "currentOp" | "serverStatus" | "usersInfo" | "rolesInfo"))
+    }
+    /// Does it only say how the server is doing, without data?
+    fn only_state(&self) -> bool {
+        matches!(&self.r.path[..], "/api/now" | "/api/past" | "/api/logs") || matches!(self.name(), Some("ping" | "hello" | "buildInfo" | "serverStatus" | "replSetGetStatus" | "replSetGetConfig"))
+    }
     fn answer(&self) -> Answer {
         match &self.r.path[..] {
             "/api/state" => return self.state(),
@@ -252,7 +276,7 @@ impl Ask<'_> {
             _ if self.srv.auth && self.user.is_none() => return refuse("401 Unauthorized", "Sign in first."),
             "/api/signout" => {}
             _ => {
-                if let Some(a) = behind(self.srv, &mut self.session()) {
+                if let Some(a) = behind(self.srv, &mut self.session(), self.only_state()) {
                     return a;
                 }
             }

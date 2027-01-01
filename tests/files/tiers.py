@@ -1,7 +1,7 @@
 """Whether old files go to cheaper storage by the rules of their buckets, can be had from there as before, and are never lost on the way.
 Run: python3 tests/files/tiers.py [name of a cloud or a test ...]. Needs a debug build: a day of a rule lasts two seconds then.
 clouds.py says where the files go. MINIO and AZURITE name those programs, if they are not in the PATH."""
-import concurrent.futures, datetime, os, shutil, sys, tempfile, time
+import concurrent.futures, datetime, os, shutil, socket, sys, tempfile, threading, time
 import pymongo
 from clouds import HERE, LOCAL, Google, Kalki
 from lab import code_of, refused, until
@@ -229,6 +229,73 @@ def away():
     return "a cloud that is away costs nothing"
 
 
+def wrong():
+    """A store that gives other bytes than it got: nobody gets them as if they were the file, and a file that is brought back is the right one, or stays there."""
+    cloud = Kalki()
+    w = Spoils(cloud.s.s3_port)
+    cloud.tier["endpoint"] = f"http://127.0.0.1:{w.port}"
+    with Server(*LOCAL, env=HURRY) as s:
+        s3, b = s.s3, "wrong"
+        tier(s, cloud)
+        s3.create_bucket(Bucket=b)
+        all = {"once": os.urandom(MB), "always": os.urandom(MB)}
+        for k, v in all.items():
+            s3.put_object(Bucket=b, Key=k, Body=v)
+        give(s, b, rule())
+        moved(s, b, *all)
+        s3.delete_bucket_lifecycle(Bucket=b)
+        back = lambda k: s3.copy_object(Bucket=b, Key=k, CopySource=f"{b}/{k}", StorageClass="STANDARD", MetadataDirective="REPLACE")
+        w.left = 1
+        tried(lambda: back("once"))
+        assert w.left == 0, "the store was not asked"
+        assert content(s, b, "once") == all["once"]
+        w.left = 1 << 30
+        assert tried(lambda: content(s, b, "always")) is None, "wrong bytes were given out"
+        tried(lambda: back("always"))
+        time.sleep(6)   # (long enough for what no file needs to go there)
+        w.left = 0
+        assert content(s, b, "always") == all["always"], "a wrong answer was stored"
+        back("always")
+        assert content(s, b, "always") == all["always"] and classes(s, b)["always"] == "STANDARD"
+    cloud.end()
+    return "a wrong answer is not taken for the file"
+
+
+class Spoils:
+    """A connection to a store that changes a byte of so many of its long answers."""
+
+    def __init__(self, to):
+        self.to, self.port, self.left, self.lock = to, free_port(), 0, threading.Lock()
+        self.door = socket.create_server(("127.0.0.1", self.port))
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            a, _ = self.door.accept()
+            b = socket.create_connection(("127.0.0.1", self.to))
+            threading.Thread(target=self.pump, args=(a, b, False), daemon=True).start()
+            threading.Thread(target=self.pump, args=(b, a, True), daemon=True).start()
+
+    def pump(self, a, b, answers):
+        n = 0   # of this answer: they begin with a line of their own
+        try:
+            while d := a.recv(65536):
+                if answers:
+                    n = 0 if d.startswith(b"HTTP/1.1") else n + len(d)
+                    if n > 300 * KB:
+                        with self.lock:
+                            if self.left:
+                                self.left, n, d = self.left - 1, -1 << 40, bytes([d[0] ^ 1]) + d[1:]
+                b.sendall(d)
+        except OSError:
+            pass
+        for x in (a, b):
+            try:
+                x.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def cut():
     """A server that dies between any two writes loses no file, and leaves nothing behind there."""
     cloud = Kalki()
@@ -446,7 +513,7 @@ def tried(f):
 
 
 def main():
-    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, cut, restored, together, elsewhere, members]}
+    tests = {k.__name__.lower(): lambda k=k: with_cloud(k) for k in HERE} | {f.__name__: f for f in [settings, versions, away, wrong, cut, restored, together, elsewhere, members]}
     chosen = sys.argv[1:] or list(tests)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         all = {n: pool.submit(tests[n]) for n in chosen}

@@ -37,8 +37,17 @@ fi
 [ -d /var/lib/kalkidb ] || { mkdir -p /var/lib/kalkidb; chown kalkidb:kalkidb /var/lib/kalkidb; chmod 700 /var/lib/kalkidb; }
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    # an update: one that runs goes on with the new program
-    systemctl try-restart kalkidb || true
+    # an update: one that runs goes on with the new program. If it doesn't, whoever updates has to hear of it
+    if systemctl is-active --quiet kalkidb; then
+        since=$(date +%s)
+        systemctl restart kalkidb || true
+        n=0
+        while [ $n -lt 4 ] && systemctl is-active --quiet kalkidb; do sleep 1; n=$((n + 1)); done
+        if [ $n -lt 4 ]; then
+            journalctl -u kalkidb -o cat --no-pager --since "@$since" 2>/dev/null | tail -n 5 >&2 || true
+            echo "WARNING: KalkiDB was updated and does not start now: see above, or journalctl -u kalkidb. Its settings are in /etc/kalkidb/kalkidb.conf" >&2
+        fi
+    fi
 fi
 SH
 cat >"$work/hint" <<'SH'
@@ -111,6 +120,10 @@ $(cat "$work/before")
 $(cat "$work/after")
 if [ "\$1" = 1 ]; then
 $(cat "$work/hint")
+    # (rpm gives changed settings this name when the package is removed)
+    if [ -e /etc/kalkidb/kalkidb.conf.rpmsave ]; then
+        echo "The settings of the KalkiDB that was here before are in /etc/kalkidb/kalkidb.conf.rpmsave, and are not used now: this one starts without a sign-in and with its data in /var/lib/kalkidb. To go on with them: sudo mv /etc/kalkidb/kalkidb.conf.rpmsave /etc/kalkidb/kalkidb.conf"
+    fi
 fi
 %preun
 if [ "\$1" = 0 ]; then

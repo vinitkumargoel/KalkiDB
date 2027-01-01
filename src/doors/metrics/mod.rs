@@ -86,6 +86,10 @@ fn numbers(srv: &Arc<Server>, v: &Visit, r: &Request, peer: &Peer) -> Answer {
     } else {
         return refuse("403 Forbidden", "This server doesn't ask for a sign-in, so its numbers are only for the machine itself, as http://localhost.");
     };
+    // who may see them may have changed since, so it says no more than what everybody learns at /health
+    if srv.auth && files::too_old(srv) {
+        return answer(NUMBERS, page::old().into_bytes());
+    }
     match page::write(srv.db.disk_space(), &mut |body| ask(srv, &mut sess, v, body)) {
         Some(page) => answer(NUMBERS, page.into_bytes()),
         None => refuse("403 Forbidden", "This user may not see how the server is doing. The role clusterMonitor of admin allows it."),

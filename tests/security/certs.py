@@ -69,9 +69,9 @@ class Certificates:
             self.write(name + ".pem", self.key_pem(name), self.pem(name), *(self.pem(c) for c in chain))
         return self.files[name]
 
-    def revoke(self, name, *gone, by="ca", end=30, bare=False):
+    def revoke(self, name, *gone, by="ca", end=30, bare=False, start=-1):
         """A list of certificates that no longer count. `bare`: without the number and the signer's key that RFC 5280 asks for."""
-        b = x509.CertificateRevocationListBuilder().issuer_name(self.certs[by].subject).last_update(NOW - DAY).next_update(NOW + end * DAY)
+        b = x509.CertificateRevocationListBuilder().issuer_name(self.certs[by].subject).last_update(NOW + start * DAY).next_update(NOW + end * DAY)
         if not bare:
             b = b.add_extension(x509.CRLNumber(1), critical=False)
             b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.keys[by].public_key()), critical=False)

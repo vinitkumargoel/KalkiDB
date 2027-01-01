@@ -1,6 +1,6 @@
 //! Making a change, and keeping each document in the trail as it was before and after. What the trail says must hold also when the server
 //! stops in between: it is written before the document changes, and taken back if that didn't happen.
-use super::trail::{MAX_DOC, add, array, remove, rows, set, stage, write_error};
+use super::trail::{MAX_DOC, add, array, remove, rows, set, stage, unsure, write_error};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
@@ -22,6 +22,23 @@ pub(super) struct Made {
     pub skipped: i64,
     /// What stopped it.
     pub why: Option<Err>,
+    /// That may have been done in part, or more than `done` says.
+    pub unsure: bool,
+}
+impl Made {
+    /// What to tell whoever wanted it if it did not end well. `ended`: whether that could be written down.
+    pub fn trouble(&self, ended: Res<()>) -> Option<Err> {
+        let (e, lost) = match (&self.why, ended) {
+            (None, Ok(())) => return None,
+            (Some(e), r) => (e.clone(), r.is_err()),
+            (None, Err(e)) => (e, true),
+        };
+        let mut msg = format!("{}. {} document(s) had been changed by then", e.msg.trim_end_matches('.'), self.done);
+        if lost || self.unsure {
+            msg += ", and maybe more. It may have been done in part or as a whole: read what is there before you send it again";
+        }
+        Some(Err { msg, ..e })
+    }
 }
 /// A change that is to be made.
 pub(super) struct Change<'a> {
@@ -49,7 +66,10 @@ pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<(
                     o.i64("maxTimeMS", t.saturating_duration_since(Instant::now()).as_millis().max(1) as i64);
                 }
             });
-            ask(srv, sess, &body).map(|_| ())
+            let r = ask(srv, sess, &body);
+            m.unsure = unsure(&r);
+            // (what the members have not confirmed is no reason to do it again)
+            r.and_then(|r| write_error(&r).map_or(Ok(()), Err))
         }
     };
     m.why = r.err();
@@ -105,6 +125,7 @@ fn insert(srv: &Server, sess: &mut Session, w: &Change, m: &mut Made) -> Res<()>
             o.str("$db", w.db);
         }),
     );
+    m.unsure = unsure(&r);
     m.done = match &r {
         Ok(r) => opt_int(r, "n", 0),
         // it may have been stopped on its way: they were added in their order
@@ -204,11 +225,12 @@ impl<'a> Altering<'a> {
         let me = get(d, b"_id").unwrap_or(El::MISSING);
         let how = get(self.w.run, b"update");
         let r = ask(srv, self.sess, &self.w.command_for(d, &me, how));
+        // (what may have happened all the same stays in the trail)
+        let unsure = unsure(&r);
         let r = match r.and_then(|r| write_error(&r).map_or(Ok(r), Err)) {
             Ok(r) => r,
             Err(e) => {
-                // (what may have happened all the same stays in the trail)
-                let unsure = matches!(e.code, WRITE_CONCERN_TIMEOUT | TIMEOUT);
+                m.unsure |= unsure;
                 remove(srv, CHANGES, &from(if unsure { "$gt" } else { "$gte" }))?;
                 return Err(e);
             }

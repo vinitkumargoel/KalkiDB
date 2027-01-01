@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 wrong = []
@@ -53,6 +54,17 @@ for p in files:
     if not p.startswith("tests/") and p != "Cargo.lock" and os.path.isfile(os.path.join(ROOT, p)) and os.path.getsize(os.path.join(ROOT, p)) < 4 << 20:
         s = re.search(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----\s*[A-Za-z0-9+/=\s]{200}|\bgh[pousr]_[A-Za-z0-9]{36}\b|\bgithub_pat_\w{50,}|\bAKIA[0-9A-Z]{16}\b|\bnpm_[A-Za-z0-9]{36}\b", read(p))
         check(not s or "EXAMPLE" in s[0], f"{p}: has a key in it")
+
+# every download can be made with the licenses of what is in it
+if shutil.which("cargo"):
+    home = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+    for target in sorted({t for p in ("installer/Dockerfile", "installer/other.Dockerfile") for t in re.findall(r"--build-arg FOR=(\S+)", read(p))}):
+        if subprocess.run(["cargo", "fetch", "--locked", "--target", target], cwd=ROOT, capture_output=True).returncode:
+            print(f"(the crates for {target} can't be fetched here, so their licenses were not looked at)")
+            continue
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run(["sh", "installer/licenses.sh", target, d], cwd=ROOT, env={**os.environ, "CARGO_HOME": home}, capture_output=True, text=True)
+            check(r.returncode == 0, f"installer/licenses.sh {target}: {r.stderr.strip()[-200:]}")
 
 # how open the Linux service is, from 0 to 10
 if shutil.which("systemd-analyze"):

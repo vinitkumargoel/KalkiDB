@@ -79,6 +79,7 @@ impl Merge {
         if self.n == 0 {
             return Ok(());
         }
+        work::intact()?;
         if work::movable() {
             return err(OFFLOAD, "");
         }
@@ -436,6 +437,7 @@ impl Rules {
     /// Has the pipeline all variables that it uses?
     fn known(&self, vars: Option<&[u8]>) -> Res<()> {
         let Matched::Pipe(p) = &self.matched else { return Ok(()) };
+        work::spend(self.lets.len() * self.lets.len() / 8)?;
         let none = |n: &str| vars.and_then(|d| get(d, n.as_bytes())).is_none();
         match self.lets.iter().find(|(n, _)| none(n) && uses(&El { t: ARRAY, key: b"", v: p }, &format!("$${n}"))) {
             Some((n, _)) => err(17276, format!("Invalid $set :: caused by :: Use of undefined variable: {n}")),
@@ -566,7 +568,7 @@ impl Step for Merge {
     }
     fn bind(&mut self, vars: &[(String, V<'static>)]) {
         self.r.lets.iter_mut().for_each(|l| l.1.bind(vars));
-        self.r.vars.extend(vars.iter().filter(|v| v.0 != "new" && !self.r.lets.iter().any(|l| l.0 == v.0)).cloned());
+        self.r.vars.extend(expr::unhidden(vars, self.r.lets.iter().map(|l| &l.0[..]).chain(["new"])));
     }
     fn open(&mut self, env: &mut Env) -> Res<()> {
         if let Some(e) = env.writer() {

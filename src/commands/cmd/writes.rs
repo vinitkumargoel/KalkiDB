@@ -320,7 +320,7 @@ impl Change {
         if let Some(c) = constants {
             // they win over the command's variables of the same name
             let own = c.items().map(|e| Ok((key_str(e.key)?.to_string(), V::new(e.t, e.v)))).collect::<Res<Vec<_>>>()?;
-            vars.retain(|v| own.iter().all(|o| o.0 != v.0));
+            vars = expr::unhidden(&vars, own.iter().map(|o| &o.0[..]));
             vars.extend(own);
             expr::set_known(&vars);
         }

@@ -204,6 +204,14 @@ pub fn met_hurt(off: u64) {
 pub fn hurt() -> Option<u64> {
     HURT.take().checked_sub(1)
 }
+/// An error if it has, for whoever is about to store what comes of what this thread has read: that would get a checksum of its own, go to all
+/// members, and pass for intact from then on.
+pub fn intact() -> Res<()> {
+    match HURT.get() {
+        0 => Ok(()),
+        _ => err(DAMAGED, "a document that was read is damaged, so nothing is made of it"),
+    }
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.

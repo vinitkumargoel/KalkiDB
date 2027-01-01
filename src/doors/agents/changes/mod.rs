@@ -356,12 +356,11 @@ fn settle(c: &mut Call, mode: Mode, mut p: Plan) -> Res<String> {
     let until = Instant::now() + Duration::from_secs(c.agent.seconds() as u64);
     let (r, ended) = make(srv, &mut c.sess, &Change { id: &id, db: &p.db, coll: &p.coll, act: p.act, run: &p.run, until: Some(until) });
     c.docs = r.done as usize;
-    ended?;
-    match r.why {
+    match r.trouble(ended) {
         None => Ok(said(p.act, &r)),
-        Some(why) => {
-            c.refusal = Some(why.msg.clone());
-            err(if why.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, format!("{}. {} document(s) had been changed by then", why.msg.trim_end_matches('.'), r.done))
+        Some(e) => {
+            c.refusal = Some(r.why.as_ref().map_or_else(|| e.msg.clone(), |why| why.msg.clone()));
+            err(if e.code == UNAUTHORIZED { UNAUTHORIZED } else { INTERNAL_ERROR }, e.msg)
         }
     }
 }
@@ -394,7 +393,7 @@ pub fn check_approval(c: &mut Call) -> Res<String> {
     let all = list(c.srv, WRITES, &q, &["run", "asked", "sample"], EMPTY, 0, 1)?;
     let Some(d) = all.first() else { return bad("None of your changes has this number") };
     let why = opt_str(d, "why").unwrap_or("");
-    let m = Made { done: opt_int(d, "done", 0), skipped: opt_int(d, "skipped", 0), why: None };
+    let m = Made { done: opt_int(d, "done", 0), skipped: opt_int(d, "skipped", 0), why: None, unsure: false };
     Ok(match opt_str(d, "state").unwrap_or("") {
         "waiting" => "Still waiting for a person. Nothing has been changed yet.".into(),
         "running" => "Approved. The change is being made now.".into(),
@@ -402,6 +401,7 @@ pub fn check_approval(c: &mut Call) -> Res<String> {
         "refused" if why.is_empty() => "Refused by a person. Nothing was changed. Don't ask for the same again.".into(),
         "refused" => quoted_data("Refused by a person. Nothing was changed. Don't ask for the same again. The reason:", why.as_bytes(), ""),
         "expired" => "Nobody has decided in 24 hours, so this was given up. Nothing was changed.".into(),
+        "interrupted" if why == trail::UNTOUCHED => "The server stopped before this was begun. Nothing was changed.".into(),
         "interrupted" => "The server stopped while this change was being made, so some of it may be done. Read the documents to see.".into(),
         // (what the database says of an error can hold values of documents)
         _ => quoted_data(&format!("Approved, but it failed after {} document(s). The error:", m.done), why.as_bytes(), ""),

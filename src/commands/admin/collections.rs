@@ -162,7 +162,7 @@ fn renamable(from: &str, to: &str) -> Res<()> {
         }
     }
     let name = |n: &str| n.split_once('.').map_or(String::new(), |x| x.1.to_string());
-    for own in ["system.js", "system.users"] {
+    for own in ["system.js", "system.users", "system.roles", "system.version"] {
         if name(from) == own || name(to) == own {
             return err(ILLEGAL_OPERATION, format!("renaming {own} collection or renaming to {own} is not allowed"));
         }

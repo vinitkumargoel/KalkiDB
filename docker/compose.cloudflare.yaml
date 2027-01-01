@@ -1,5 +1,6 @@
 # KalkiDB behind a Cloudflare Tunnel. It adds to compose.yaml, which has to be beside it: docs/tunnels.md explains it.
 # docker compose -f compose.yaml -f compose.cloudflare.yaml up -d --wait
+# It needs a KalkiDB newer than 0.1.71, which doesn't know all of these options and would not start.
 services:
   kalkidb:
     # all services are open to the tunnel. Which of them anyone outside can reach is for the routes of the tunnel to say. Its network is

@@ -1,6 +1,7 @@
 //! What happens to collections and databases as a whole: dropping, renaming, moving and resharding.
 use crate::base::err::*;
 use crate::base::hash::hex;
+use crate::base::work;
 use crate::commands::cmd::Cx;
 use crate::sharding::mesh;
 use crate::sharding::route::{Key, Route, Table};
@@ -11,7 +12,7 @@ use crate::types::show::json;
 use super::collections::{Zone, between, check_collation, check_key, check_ns, check_unique, chunk, collection, filled, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, seated, serves, usable};
 use super::shards::database;
 use super::zones::zone_doc;
-use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, of_uuid, range, set, unset, with_id};
+use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, may_take, of_uuid, range, set, unset, with_id};
 use std::time::{Duration, Instant};
 
 // ---- collections as a whole ----
@@ -58,6 +59,10 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     };
     let copy = text("do") == "drop" && text("ns").contains(".system.resharding.");
     for s in &shards {
+        // one that has been removed since has nothing of the cluster's any more
+        if boss.one("shards", s)?.is_none() {
+            continue;
+        }
         if copy {
             let d = doc(|o| {
                 o.str("_taken", "");
@@ -223,15 +228,14 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_OPTIONS, format!("Can't move primary for {name} database"));
     }
     let boss = Boss::new(cx.srv)?;
-    if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(SHARD_NOT_FOUND, format!("requested primary shard {to} does not exist :: caused by :: Shard {to} not found"));
-    }
+    may_take(&boss, to).map_err(|e| if e.code == SHARD_NOT_FOUND { Err { msg: format!("requested primary shard {to} does not exist :: caused by :: {}", e.msg), ..e } } else { e })?;
     let _one = Hold::new(cx.srv, name)?;
     let Some(db) = boss.one("databases", name)? else { return err(NS_NOT_FOUND, format!("Database {name} not found")) };
     let from = opt_str(&db, "primary").unwrap_or("").to_string();
     if from == to {
         return Ok(());
     }
+    swept(&boss, name, &from, to)?;
     let op = boss.begin(name, vec![from.clone()])?;
     let (mut moved, mut views) = (vec![], vec![]);
     if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
@@ -262,6 +266,55 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         );
     }
     Ok(())
+}
+/// What an earlier move has left of the database at the shard that it goes to now would be taken for a part of it there, also what
+/// was dropped since. So this waits until the shard has cleaned up, and removes the views, which are no use there.
+fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
+    let end = Instant::now() + SHORT;
+    loop {
+        let q = doc(|o| {
+            o.str("find", "rangeDeletions");
+            o.doc("filter", &doc(|o| o.doc("nss", &doc(|o| {
+                o.str("$gte", &format!("{db}."));
+                o.str("$lt", &format!("{db}/"));
+            }))));
+            o.i32("batchSize", 100_000);
+            o.str("$db", "config");
+        });
+        let marks = boss.ask(to, &q, SHORT)?;
+        let mut left = None;
+        for d in mesh::batch(&marks) {
+            let ns = opt_str(d, "nss").unwrap_or("");
+            // chunks of sharded collections stay until it is their time
+            if !get(d, b"uuid").is_some_and(|u| boss.rows("collections", &of_uuid(u.v)).is_ok_and(|c| !c.is_empty())) {
+                left = Some(ns.to_string());
+            }
+        }
+        let Some(ns) = left else { break };
+        if Instant::now() > end {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("what an earlier move of {ns} left at {to} is still being read there. Try again once that has ended"));
+        }
+        work::look()?;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (here, mut there) = (entries(boss, from, db)?, entries(boss, to, db)?);
+    for v in there.iter().filter(|e| e.kind == "view") {
+        boss.ask(
+            to,
+            &doc(|o| {
+                o.str("drop", &v.name);
+                o.bool("_quiet", true);
+                put_majority(o);
+                o.str("$db", db);
+            }),
+            SHORT,
+        )?;
+    }
+    there.retain(|e| e.kind != "view" && !e.name.starts_with("system.") && !here.iter().any(|h| h.uuid == e.uuid));
+    match there.first() {
+        Some(e) => err(NAMESPACE_EXISTS, format!("the shard {to} has a collection {db}.{} of its own, which is not part of the database in this cluster. Rename or drop it there first", e.name)),
+        None => Ok(()),
+    }
 }
 /// A collection or view that goes with its database: what it is called, what it is, which one, how and with which indexes, so
 /// that a change shows.
@@ -311,7 +364,7 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
     let key = Key::parse(&whole);
     let mut new = entries(boss, from, db)?;
     for round in 1.. {
-        let mut fetch = vec![];
+        let (mut fetch, mut held) = (vec![], round > 1);
         for e in &new {
             if e.kind == "view" {
                 views.push(e.name.clone()); // before: one whose answer does not come may have been made
@@ -328,8 +381,9 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
                 continue;
             }
             if e.kind == "timeseries" {
-                // their documents need no _id by which to follow them
+                // their documents need no _id by which to follow them, so nobody may write until all is there
                 op.stop_writes()?;
+                held = true;
             }
             let ns = format!("{db}.{}", e.name);
             op.mark(from, &ns, &e.uuid, &key.end(false), &key.end(true), false, false)?;
@@ -337,7 +391,7 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
         }
         moved.append(&mut new);
         // after the first round writes are held, and have to go on being while more is copied
-        op.fetch(&fetch, round > 1)?;
+        op.fetch(&fetch, held)?;
         // the hold runs out, and what was made before it began is only seen by looking again
         op.stop_writes()?;
         let now = entries(boss, from, db)?;
@@ -687,9 +741,7 @@ pub(super) fn whole(cx: &mut Cx, to: Option<&str>, sharded: bool) -> Res<()> {
         return if sharded { err(NAMESPACE_NOT_SHARDED, format!("Namespace must be sharded to perform an unshardCollection command: {ns}")) } else { err(INVALID_OPTIONS, format!("{ns} is sharded: use unshardCollection or moveRange")) };
     }
     let to = to.unwrap_or(&home.primary).to_string();
-    if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(SHARD_NOT_FOUND, format!("Shard {to} not found"));
-    }
+    may_take(&boss, &to)?;
     match listed(&boss, r.seat(), ns)? {
         None => return err(NS_NOT_FOUND, format!("Collection {ns} does not exist")),
         Some(d) if opt_str(&d, "type") != Some("collection") => return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("{ns} is not a collection of documents that can be moved")),

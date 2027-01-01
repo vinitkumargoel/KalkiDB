@@ -539,7 +539,7 @@ impl Step for Fusion {
             i.far.iter_mut().for_each(|f| f.vars.extend(vars.iter().cloned()));
         }
         // the pipelines' own names hide others
-        let left: Vec<_> = vars.iter().filter(|v| !self.inputs.iter().any(|i| i.name == v.0)).cloned().collect();
+        let left: Vec<_> = expr::unhidden(vars, self.inputs.iter().map(|i| &i.name[..]));
         self.combine.bind(&left);
     }
     fn source(&self) -> bool {

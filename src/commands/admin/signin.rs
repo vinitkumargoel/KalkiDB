@@ -99,7 +99,8 @@ pub(super) fn logout(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub(super) fn rotate_certificates(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.fields(&[("message", "s")])?;
     let Some(t) = &cx.srv.tls else { return Ok(()) };
-    t.reload().or_else(|e| err(INVALID_SSL_CONFIGURATION, e))
+    let others = cx.srv.repl.as_ref().is_some_and(|r| r.several()) || crate::base::cluster_part::part() != crate::base::cluster_part::Part::None;
+    t.reload(others).or_else(|e| err(INVALID_SSL_CONFIGURATION, e))
 }
 pub fn put_users(o: &mut Vec<u8>, key: &str, users: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());

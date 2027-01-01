@@ -71,7 +71,8 @@ impl Kept {
         f.write_all(&o)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&new, &self.path)
+        std::fs::rename(&new, &self.path)?;
+        self.path.parent().map_or(Ok(()), sys::sync_dir)
     }
 }
 /// Reads what was saved and sets it, but for what the command line names: `fixed`.

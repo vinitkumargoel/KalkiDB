@@ -247,7 +247,7 @@ aws s3api get-object-retention --bucket records --key 2026.pdf
 - **The default of a bucket** is for new files that don't say themselves until when they are locked, however they come: also copies, uploads in parts, forms and those of the dashboard. Files that are there already stay as they are.
 - **Locks need versions.** A bucket that is there gets locks by the second command, once it keeps versions. From then on versions can't be paused, and locks can't be switched off.
 - **A file that is deleted or replaced** without the id of a version is locked all the same: it stays as an older version. What is said of a locked version can't be changed either, except its tags.
-- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. After a restart the server believes the clock, so keep that of the machine right, and out of the hands of others.
+- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. That holds for many small steps as for a large one. After a restart the server believes the clock, so keep that of the machine right, and out of the hands of others.
 - **Whoever has the machine can delete its files,** locked or not. Have a [replica set](replication.md) or a [backup](backups.md) that they can't reach. An older KalkiDB doesn't know locks, and would delete locked versions.
 
 ### Deleting old files by themselves
@@ -293,6 +293,8 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 - **The copy here goes last.** The file is copied, and the service compares its checksum. Then the server asks how long it is there, and reads its beginning and end back. Only when that is right and written down does the content here go.
   Whatever breaks in between, the file is still here.
 - **Name, tags, `ETag` and versions stay here**, so lists are as fast as before, and lists and answers name the storage class. Reading a moved file takes the way to the other service, and what that costs. Each read goes through this server.
+- **What comes back is compared** with what was stored. If the other service gives other bytes, the reader gets an error in place of the end of the file, and the file isn't brought back. Of files that an older version moved, only reads of
+  the whole file can be compared.
 - **When the other service is away**, reading a moved file is refused with 503, and all else goes on. The dashboard and `manageFileTiers: "list"` say since when, and why.
 - **Files under 128 KB stay here**, as with Amazon, because each costs more there than it saves. A rule with a size of its own (`ObjectSizeGreaterThan`) moves them too.
 - **To bring a file back**, copy it onto itself: `aws s3 cp s3://photos/a.jpg s3://photos/a.jpg --storage-class STANDARD`. A rule that still fits moves it again. Every other copy, and each new file, begins here, whatever class it asks for.

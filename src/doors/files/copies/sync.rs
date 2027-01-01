@@ -167,7 +167,17 @@ impl Sync<'_> {
                 (self.progress)(0, c.size);
                 self.there.put(c, &Body { len: c.size, open: &|| self.part_of(c, 0, c.size) })?;
             }
-            Some(ends) => self.in_parts(c, &ends, opt_str(mark, "up").filter(|_| begun.is_none()))?,
+            Some(ends) => {
+                let begun = opt_str(mark, "up").filter(|u| begun.is_none() && !u.is_empty());
+                self.in_parts(c, &ends, begun)?;
+                // the upload was begun with the tags and the lock that the file had then
+                if begun.is_some()
+                    && let Look::There(t) = self.there.look(self.key)?
+                    && same_content(c, t.size, &t.etag)
+                {
+                    self.describe(c, &t)?;
+                }
+            }
         }
         Ok(Did::Sent(c.size))
     }
@@ -232,7 +242,7 @@ impl Sync<'_> {
     }
     fn in_parts(&mut self, c: &Card, ends: &[u64], begun: Option<&str>) -> Result<(), Wrong> {
         let there = match begun.filter(|b| !b.is_empty()) {
-            Some(id) => self.there.parts(self.key, id)?.map(|all| (id.to_string(), all)),
+            Some(id) => self.there.parts(self.key, id, self.goes_on)?.map(|all| (id.to_string(), all)),
             None => None,
         };
         let (id, has) = match there {

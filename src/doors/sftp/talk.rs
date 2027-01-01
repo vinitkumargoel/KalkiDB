@@ -48,6 +48,11 @@ impl Talk {
             return Err(e.into());
         }
         self.asked = Instant::now();
+        self.open.values_mut().for_each(|o| match o {
+            Open::Reads(r) => r.rest(),
+            Open::Writes(w) => w.rest(),
+            Open::Lists(_) | Open::Stored(..) => {}
+        });
         if self.open.is_empty() { Ok(()) } else { self.may_still(&self.guest.now()?) }
     }
     /// The same, if it was not asked just now.
@@ -194,7 +199,14 @@ impl Talk {
         if kind == wire::WRITE {
             let w = match open {
                 Open::Writes(w) => w,
-                Open::Stored(..) => return failure("This file was renamed or deleted while it was open, and takes nothing more."),
+                Open::Stored(how, _) => {
+                    // (programs that don't wait for this answer look at that of the closing)
+                    let no = failure("This file was renamed or deleted while it was open, and takes nothing more.");
+                    if how.is_ok() {
+                        *how = no.clone();
+                    }
+                    return no.map(|()| Reply::Done);
+                }
                 _ => return denied(),
             };
             return w.write(at, f.bytes()?).map(|()| Reply::Done);

@@ -2,7 +2,7 @@
 use crate::backups::archive::{Archive, Full, Line, Part, chain};
 use crate::backups::content::{self, Fetcher, Listed};
 use crate::backups::forward::{Replay, describe};
-use crate::backups::moment::{Before, time, when};
+use crate::backups::moment::{Before, Turn, time, when};
 use crate::backups::restore::{Done, failed_at, text};
 use crate::backups::vault::Key;
 use crate::base::err::*;
@@ -60,6 +60,10 @@ impl Wanted {
                 }
             }
         }
+        // a time that came twice is to be named in another way first
+        if let Some(Before::Time(ms)) = before {
+            lines.iter().rev().try_for_each(|l| one_meaning(&a, l, ms))?;
+        }
         match before {
             Some(b) => err(INTERNAL_ERROR, format!("{from} holds no full backup from before {b}: kalkidb backup list shows how far it goes back")),
             None => err(INTERNAL_ERROR, format!("{from} holds no full backup yet")),
@@ -107,6 +111,9 @@ impl Wanted {
         let logged = f.end.ts > 0;
         let db = Db::open(text(stage)?, logged, None).or_else(|e| failed_at(Path::new(&f.name), e))?;
         let mut done = Done::new(Some(l.name.clone()).filter(|n| !n.is_empty()), notes);
+        if let (true, Some(Before::Time(ms))) = (logged, self.before) {
+            one_meaning(a, l, ms)?;
+        }
         if logged {
             let said = a.saved_to(&l.id);
             let parts = a.parts(&l.id)?;
@@ -170,6 +177,20 @@ impl Wanted {
             (None, None) => None,
         })
     }
+}
+/// An error if the clock was set back, so that changes of this time and later ones come before others that are older by it.
+fn one_meaning(a: &Arc<Archive>, l: &Line, ms: i64) -> Res<()> {
+    let Some(leap) = a.leaps(&l.id)?.into_iter().rfind(|l| l.has(ms)) else { return Ok(()) };
+    let mut turn = Turn::new(ms, leap.at.ts);
+    let parts = a.parts(&l.id)?;
+    for b in a.ahead(parts.iter().filter(|p| p.to.ts >= leap.at.ts).map(|p| p.name.clone()).collect()) {
+        // (one that is damaged is told of when it is its turn)
+        let Ok(b) = b else { break };
+        if get_recs(&b)?.iter().filter_map(|r| r.stamp()).any(|s| turn.sees(&s)) {
+            break;
+        }
+    }
+    err(INTERNAL_ERROR, turn.told(leap.before))
 }
 /// Is it about this one object, so that another one may do?
 fn is_damage(e: &io::Error) -> bool {

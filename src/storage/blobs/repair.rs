@@ -5,7 +5,7 @@ use super::volume::{FORMAT, HEAD, HEADER, Volume, id_of, name, readable};
 use super::walk::Found;
 use super::{Blobs, DIR};
 use crate::base::sys;
-use crate::storage::spread::{Body, Drives, Local};
+use crate::storage::spread::{Body, Drives, How, Local};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -17,16 +17,20 @@ pub struct Saved {
     pub blobs: Arc<Blobs>,
     /// Damaged places, and pieces that a crash has cut short. Whether a file needed them, only its card can tell.
     pub bad: Vec<String>,
+    /// The drives that could not be read, with the reason.
+    pub away: Vec<String>,
 }
 /// Copies the intact pieces of all volumes in the data directory `from` to new volumes in `to`. Changes nothing in `from`.
 pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
     let (dir, new) = (from.join(DIR), to.join(DIR));
     let mut old: Vec<_> = paths(&dir)?.into_iter().map(|p| (p, None)).collect();
-    let mut away = 0;
+    let (mut away, mut drives) = (0, vec![]);
     if let Some(d) = Drives::load(&dir, Arc::new(Local), true)? {
         old.extend(d.open_all()?.into_iter().map(|s| (dir.join(name(s.id())), Some(s))));
         old.sort_by(|a, b| a.0.cmp(&b.0));
-        away = d.shown().away;
+        let s = d.shown();
+        away = s.away;
+        drives.extend(s.drives.iter().filter(|d| !d.leaves && !matches!(d.how, How::Good | How::Faulty)).map(|d| format!("{}: {}", d.place, d.why)));
     }
     if !old.is_empty() {
         sys::private_dirs(&new)?;
@@ -87,5 +91,5 @@ pub fn repair(from: &Path, to: &Path) -> io::Result<Saved> {
         copy.end.store(pos, Release);
         copy.close()?;
     }
-    Ok(Saved { blobs: Blobs::open(to)?, bad })
+    Ok(Saved { blobs: Blobs::open(to)?, bad, away: drives })
 }

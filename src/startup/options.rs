@@ -150,7 +150,7 @@ pub struct Options {
     /// It may be open to other machines without a sign-in.
     open: bool,
     /// The first user and the password, as the environment names them.
-    pub root: Option<(String, String)>,
+    pub root: Option<Result<(String, String), String>>,
     pub tls: tls::Options,
     /// Full data files are compressed in the background.
     pub compress: bool,
@@ -414,8 +414,8 @@ impl Options {
     fn check(&self) {
         let router = self.part == Part::Router;
         if self.repair_to.is_some() {
-            if let Some(k) = self.given.iter().find(|k| !["--dbpath", "--repairTo"].contains(&&k[..])) {
-                quit(format!("--repairTo goes with --dbpath only, not with {k}"));
+            if let Some(k) = self.given.iter().find(|k| !["--dbpath", "--repairTo", "--keyFile"].contains(&&k[..]) && !k.starts_with("--tls")) {
+                quit(format!("--repairTo goes with --dbpath only, and with --keyFile and the --tls options for stored files on drives of other machines, not with {k}"));
             }
             return;
         }
@@ -545,30 +545,39 @@ fn directories(v: &str) -> Vec<String> {
 fn number<T: std::str::FromStr>(v: &str, fits: impl Fn(&T) -> bool, wrong: &str) -> T {
     v.parse().ok().filter(fits).unwrap_or_else(|| quit(wrong))
 }
-/// The first user, as the environment names them.
-fn root_user() -> Option<(String, String)> {
+/// The first user, as the environment names them, or what is wrong with that. It only matters while there are no users: the file of the password
+/// may be gone or empty after the first start.
+fn root_user() -> Option<Result<(String, String), String>> {
     const KNOWN: [&str; 3] = ["USERNAME", "PASSWORD", "PASSWORD_FILE"];
-    // a mistake here must not come out as a server without a sign-in
-    for (k, v) in std::env::vars_os().filter_map(|(k, v)| Some((k.to_str()?.strip_prefix("KALKIDB_ROOT_")?.to_string(), v))) {
-        if !KNOWN.contains(&&k[..]) {
-            quit(format!("the environment has KALKIDB_ROOT_{k}, which means nothing. The names are KALKIDB_ROOT_USERNAME, KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE"));
+    let read = || -> Result<Option<(String, String)>, String> {
+        // a mistake here must not come out as a server without a sign-in
+        for (k, v) in std::env::vars_os().filter_map(|(k, v)| Some((k.to_str()?.strip_prefix("KALKIDB_ROOT_")?.to_string(), v))) {
+            if !KNOWN.contains(&&k[..]) {
+                return Err(format!("the environment has KALKIDB_ROOT_{k}, which means nothing. The names are KALKIDB_ROOT_USERNAME, KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE"));
+            }
+            if v.is_empty() {
+                return Err(format!("KALKIDB_ROOT_{k} is empty: give it a value, or take it out of the environment"));
+            }
         }
-        if v.is_empty() {
-            quit(format!("KALKIDB_ROOT_{k} is empty: give it a value, or take it out of the environment"));
+        let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok();
+        let file = match get("PASSWORD_FILE") {
+            Some(f) => {
+                look_at(&f, "the first user's password");
+                Some(std::fs::read_to_string(&f).map_err(|e| format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))?.trim_end_matches(['\r', '\n']).to_string())
+            }
+            None => None,
+        };
+        if file.as_ref().is_some_and(|p| p.is_empty()) {
+            return Err("KALKIDB_ROOT_PASSWORD_FILE: there is no password in it".into());
         }
-    }
-    let get = |k: &str| std::env::var(format!("KALKIDB_ROOT_{k}")).ok();
-    get("PASSWORD_FILE").iter().for_each(|f| look_at(f, "the first user's password"));
-    let file = get("PASSWORD_FILE").map(|f| std::fs::read_to_string(&f).unwrap_or_else(|e| quit(format!("KALKIDB_ROOT_PASSWORD_FILE {f}: {e}"))).trim_end_matches(['\r', '\n']).to_string());
-    if file.as_ref().is_some_and(|p| p.is_empty()) {
-        quit("KALKIDB_ROOT_PASSWORD_FILE: there is no password in it");
-    }
-    if file.is_some() && get("PASSWORD").is_some() {
-        quit("KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE cannot be given together: only one of them can hold the password");
-    }
-    match (get("USERNAME"), get("PASSWORD").or(file)) {
-        (Some(n), Some(p)) => Some((n, p)),
-        (None, None) => None,
-        _ => quit("KALKIDB_ROOT_USERNAME and KALKIDB_ROOT_PASSWORD have to be set together"),
-    }
+        if file.is_some() && get("PASSWORD").is_some() {
+            return Err("KALKIDB_ROOT_PASSWORD and KALKIDB_ROOT_PASSWORD_FILE cannot be given together: only one of them can hold the password".into());
+        }
+        match (get("USERNAME"), get("PASSWORD").or(file)) {
+            (Some(n), Some(p)) => Ok(Some((n, p))),
+            (None, None) => Ok(None),
+            _ => Err("KALKIDB_ROOT_USERNAME and KALKIDB_ROOT_PASSWORD have to be set together".into()),
+        }
+    };
+    read().transpose()
 }

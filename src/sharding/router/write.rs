@@ -9,6 +9,7 @@ use crate::sharding::mesh::{self, Mesh};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::LONG;
+use crate::sharding::permit;
 use super::rehome::re_home;
 use super::search::{keeps_key, one_of};
 use super::send::{R, again, have_db, route, start};
@@ -353,6 +354,7 @@ impl<'j, 'a> Job<'j, 'a> {
                     o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(self.cx.stmt(self.from + self.todo[k].0)))).b);
                 }
                 r.stamp(o);
+                permit::put_writer(self.cx, self.ns, o);
                 self.m.put_common(o, db);
             });
             start(self.m, shard, &body, &[(list, &docs)], false)

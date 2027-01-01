@@ -124,7 +124,7 @@ pub fn private_kept(p: &Path) -> io::Result<File> {
     Ok(f)
 }
 /// Makes a directory only this user can look into, and those above it.
-pub fn private_dirs(p: &Path) -> io::Result<()> {
+pub(super) fn make_dirs(p: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(p)
 }
 /// Makes a directory only this user can look into. It must not be there yet.

@@ -6,7 +6,7 @@
 //! file that is replaced or deleted stays as an old version, with its lock.
 use super::list::gate;
 use super::{Card, Files, Keep};
-use crate::base::clock::{civil, now_ms};
+use crate::base::clock::{Steady, civil, now_ms};
 use crate::base::err::*;
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
@@ -266,34 +266,15 @@ impl Files {
 
 // ---- the time ----
 
-/// The clock of the machine may be set ahead, by mistake or by someone who wants to delete what is locked. While the server runs it knows how much
-/// time has passed. So a clock that jumps ahead ends no lock for a day, in which somebody can see it: until then the time goes on from where it was.
-struct Clock {
-    at: Instant,
-    wall: i64,
-    /// Since when it is ahead.
-    ahead: Option<Instant>,
-}
-/// It has jumped if it is so many milliseconds ahead.
+/// A clock that is set ahead ends no lock for a day, in which somebody can see it. It is ahead if it is by so many milliseconds.
 const JUMP: i64 = 60_000;
 const WAITS: Duration = Duration::from_secs(86_400);
-static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
-impl Clock {
-    fn tell(&mut self, at: Instant, wall: i64, waits: Duration) -> i64 {
-        let going_on = self.wall + at.saturating_duration_since(self.at).as_millis() as i64;
-        if wall - going_on > JUMP && at.saturating_duration_since(*self.ahead.get_or_insert(at)) < waits {
-            return going_on;
-        }
-        // (one that was set back is believed at once: all locks last longer then)
-        *self = Clock { at, wall, ahead: None };
-        wall
-    }
-}
+static CLOCK: Mutex<Option<Steady>> = Mutex::new(None);
 /// The time that ends locks. Asked for every second by tend.rs, so that it knows of a jump soon.
 pub(super) fn now() -> i64 {
     let (at, wall) = (Instant::now(), now_ms());
     let waits = if super::tend::hurries() { Duration::from_secs(8) } else { WAITS };
-    lock(&CLOCK).get_or_insert(Clock { at, wall, ahead: None }).tell(at, wall, waits)
+    lock(&CLOCK).get_or_insert(Steady::new(at, wall, JUMP)).tell(at, wall, waits)
 }
 
 #[cfg(test)]
@@ -361,17 +342,38 @@ mod tests {
     #[test]
     fn a_clock_set_ahead_ends_nothing_for_a_day() {
         let (start, s) = (Instant::now(), Duration::from_secs);
-        let mut c = Clock { at: start, wall: T, ahead: None };
+        let mut c = Steady::new(start, T, JUMP);
         assert_eq!(c.tell(start + s(10), T + 10_500, WAITS), T + 10_500);
         // a year ahead, and it stays so
         let far = T + 365 * DAY;
-        assert_eq!(c.tell(start + s(20), far, WAITS), T + 20_500);
-        assert_eq!(c.tell(start + s(86_000), far + 85_980_000, WAITS), T + 86_000_500);
+        assert_eq!(c.tell(start + s(20), far, WAITS), T + 20_000);
+        assert_eq!(c.tell(start + s(86_000), far + 85_980_000, WAITS), T + 86_000_000);
         assert_eq!(c.tell(start + s(86_500), far + 86_480_000, WAITS), far + 86_480_000);
         // back again, which counts at once, and ahead once more
         assert_eq!(c.tell(start + s(86_510), T, WAITS), T);
         assert_eq!(c.tell(start + s(86_520), far, WAITS), T + 10_000);
         // it was right after all
         assert_eq!(c.tell(start + s(86_530), T + 20_000, WAITS), T + 20_000);
+    }
+    #[test]
+    fn many_small_steps_ahead_are_a_large_one() {
+        let (start, s) = (Instant::now(), Duration::from_secs);
+        let mut c = Steady::new(start, T, JUMP);
+        // 50 seconds more with each that passes
+        for n in 1..1000 {
+            let t = c.tell(start + s(n), T + n as i64 * 51_000, WAITS);
+            assert!(t <= T + n as i64 * 1000 + JUMP + 1000, "{n}: {}", t - T);
+        }
+        // one that gains a little is no such thing
+        let mut c = Steady::new(start, T, JUMP);
+        for n in 1..300 {
+            let wall = T + n * 3_600_000 + n * 1000;
+            assert_eq!(c.tell(start + s(n as u64 * 3600), wall, WAITS), wall);
+        }
+        // what was ahead for a while, and then went further, waits anew
+        let mut c = Steady::new(start, T, JUMP);
+        assert_eq!(c.tell(start + s(10), T + DAY, WAITS), T + 10_000);
+        assert_eq!(c.tell(start + s(86_000), T + 400 * DAY, WAITS), T + 86_000_000);
+        assert_eq!(c.tell(start + s(86_500), T + 400 * DAY + 500_000, WAITS), T + 86_500_000);
     }
 }

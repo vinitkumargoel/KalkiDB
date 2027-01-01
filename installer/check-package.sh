@@ -41,6 +41,14 @@ echo '# mine' >>/etc/kalkidb/kalkidb.conf
 $again "$FILE"
 is "settings after an update" "$(tail -n 1 /etc/kalkidb/kalkidb.conf)" "# mine"
 [ ! -d /run/systemd/system ] || is "the service after an update" "$(systemctl is-active kalkidb)" active
+if [ -d /run/systemd/system ]; then
+    # an update that doesn't come up again says so
+    cp /etc/kalkidb/kalkidb.conf /tmp/conf
+    echo 'KALKIDB_OPTIONS="--nonsense"' >>/etc/kalkidb/kalkidb.conf
+    $again "$FILE" 2>&1 | grep -q "does not start now" || { echo "WRONG: nobody hears that the new one does not start"; exit 1; }
+    cp /tmp/conf /etc/kalkidb/kalkidb.conf
+    systemctl reset-failed kalkidb || true
+fi
 up
 is "a count after an update" "$(say 'db.birds.countDocuments({})')" 1
 $away

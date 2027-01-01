@@ -28,6 +28,9 @@ if [ -e /usr/lib/systemd/system/kalkidb.service ] || [ -e /lib/systemd/system/ka
     fail "KalkiDB is here already, from its package. Update that, or remove it first, which keeps data and settings: sudo apt remove kalkidb, or sudo dnf remove kalkidb (which renames the settings, and this script takes them over)"
 fi
 
+# a package that was removed still owns the settings, and would delete them with the last of it (apt purge)
+purges() { has dpkg-query && [ "$(dpkg-query -W -f '${db:Status-Status}' kalkidb 2>/dev/null)" = config-files ]; }
+
 # before anything is changed: does it run here?
 if ! version=$("$here/kalkidb" --version 2>&1); then
     echo "$version" >&2
@@ -76,6 +79,14 @@ cp -R "$here/docs" "$here/licenses" "$here/LICENSE" "$here/README.md" "$here/uni
 chown -R 0:0 "$share"
 chmod -R u=rwX,go=rX "$share"
 
+if purges; then
+    keep=$(mktemp -d)
+    cp -a "${conf%/*}/." "$keep/"
+    dpkg --purge kalkidb >/dev/null || fail "the package kalkidb was removed, but not its settings: finish that with sudo apt purge kalkidb, and keep a copy of ${conf%/*}"
+    mkdir -p "${conf%/*}"
+    cp -a "$keep/." "${conf%/*}/"
+    rm -rf "$keep"
+fi
 [ -d "$data" ] || { mkdir -p "$data"; chown kalkidb:kalkidb "$data"; chmod 700 "$data"; }
 if [ ! -e "$conf" ]; then
     mkdir -p "${conf%/*}"

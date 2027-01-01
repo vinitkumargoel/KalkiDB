@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicI64, Ordering::*};
 /// How long a person has to approve something.
 const WAITS: i64 = 24 * 3600 * 1000;
 const HOUR: i64 = 3600 * 1000;
+/// So long it may take until a decision is sure.
+const DECIDED: i64 = 60 * 1000;
+pub(super) const UNTOUCHED: &str = "The server stopped before this was begun, so nothing was changed.";
 /// A changed document is kept twice in one entry, which must not outgrow what a document can be.
 pub(super) const MAX_DOC: usize = 7 << 20;
 /// When entries that are too old were last looked for, and how many days the trail goes back (0: to its beginning). Static, as they belong
@@ -53,6 +56,14 @@ fn trail(srv: &Server, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
     match write_error(&r) {
         Some(e) => Err(e),
         None => Ok(r),
+    }
+}
+/// May a write that ended with this error have been done all the same, or still be? What the members haven't confirmed is done here, and one that was cut off by a
+/// stop, a time limit or the end of this member's time as primary can be.
+pub(super) fn unsure(r: &Res<Vec<u8>>) -> bool {
+    match r {
+        Ok(r) => get(r, b"writeErrors").is_none() && get(r, b"writeConcernError").is_some(),
+        Err(e) => matches!(e.code, WRITE_CONCERN_TIMEOUT | TIMEOUT | STEPPED_DOWN | SHUTDOWN_IN_PROGRESS | INTERRUPTED | INTERRUPTED_AT_SHUTDOWN | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE),
     }
 }
 pub(super) fn write_error(r: &[u8]) -> Option<Err> {
@@ -158,18 +169,23 @@ pub(super) fn tidy(srv: &Server) -> Res<()> {
         let to = match state {
             "waiting" if time("at") <= now - WAITS => "expired",
             // (one of this run may have lost its end with the place as primary)
+            // approved, but that was not sure before the member stopped being primary: nothing was done, and it waits for a person again
+            "running" if !opt_bool(&d, "begun", true) && (opt_str(&d, "boot") != Some(boot()) || time("began") <= now - DECIDED) => "waiting",
             "running" if opt_str(&d, "boot") != Some(boot()) || time("began") <= now - HOUR => "interrupted",
             _ => continue,
         };
+        // (the documents that a change is about are written down before the first of them is changed)
+        let untouched = to == "interrupted" && matches!(opt_str(&d, "act"), Some("insert" | "update" | "delete")) && list(srv, CHANGES, &rows(opt_str(&d, "_id").unwrap_or(""), |_| {}), &["before", "after"], EMPTY, 0, 1)?.is_empty();
         // only if nobody has decided meanwhile
         let same = doc(|o| {
             o.str("_id", opt_str(&d, "_id").unwrap_or(""));
             o.str("state", state);
+            get(&d, b"decided").iter().for_each(|e| o.el(e));
         });
         set(srv, WRITES, &same, |o| {
             o.str("state", to);
             if to == "interrupted" {
-                o.str("why", "The server stopped in the middle of this, so it may have been done in part.");
+                o.str("why", if untouched { UNTOUCHED } else { "The server stopped in the middle of this, so it may have been done in part." });
             }
         })?;
     }

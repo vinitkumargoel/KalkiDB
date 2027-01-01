@@ -1,6 +1,6 @@
 //! What the running command of a shard may see and has to keep to: which documents are this shard's, by what the router and
 //! the shard know of the collection's place.
-use crate::base::err::*;
+use crate::base::{err::*, waits, work};
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::rights::On;
 use crate::commands::state;
@@ -14,6 +14,7 @@ use super::{Ends, Pass, SEEN, Slot};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
+use std::time::{Duration, Instant};
 
 /// Documents in this shard's own chunks, or in one range.
 #[derive(Clone)]
@@ -330,6 +331,36 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
     NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes });
     Ok(())
 }
+/// A member that only copies knows from the config servers what belongs to this shard, maybe before the data is here. The command waits
+/// until it is.
+fn arrived(cx: &mut Cx) -> Res<()> {
+    let log = &cx.srv.db.log;
+    if log.can_write() || get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some() {
+        return Ok(()); // (who reads at a moment of its own choice is told where things were then)
+    }
+    let (came, me) = NOW.with_borrow(|n| (n.route.as_ref().map_or(0, |r| r.since(&n.me)), n.me.clone()));
+    let here = cx.run.view.as_ref().map_or_else(|| log.ts.load(Acquire), |v| v.snap.ts);
+    if here >= came {
+        return Ok(());
+    }
+    if !cx.waited() {
+        // where nothing is written, the primary's log would never come to that moment
+        work::pool()?;
+        let m = cx.srv.cluster();
+        let ask = doc(|o| {
+            o.raw(TS, b"_pace", &came.to_le_bytes());
+            m.put_common(o, "admin");
+        });
+        if let Ok(set) = m.set(&me)
+            && let Ok(p) = set.primary(Instant::now())
+            && let Ok(s) = set.send(&p, &ask, &[])
+        {
+            let _ = s.answer(Duration::from_secs(2));
+        }
+    }
+    waits::sleeps(waits::Why::Members);
+    Err(cx.later(Duration::from_secs(3600)).unwrap_or_else(|| fault(TIMEOUT, "operation exceeded time limit")))
+}
 /// The second half of that, once it is known which moment the command reads.
 pub fn entered(cx: &mut Cx) -> Res<()> {
     crate::storage::oplog::hidden(opt_bool(cx.body, "_quiet", false));
@@ -340,6 +371,7 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
     if let Some(h) = cx.held.as_mut().filter(|h| h.in_txn()) {
         h.keep(NOW.with_borrow_mut(|n| std::mem::take(&mut n.passes)).into_iter().map(|p| Box::new(p) as _));
     }
+    arrived(cx)?;
     let Some(v) = &cx.run.view else { return Ok(()) };
     NOW.with_borrow_mut(|n| {
         if let Some(Piece::Own(_, _, x)) = &mut n.only

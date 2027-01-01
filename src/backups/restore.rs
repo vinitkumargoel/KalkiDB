@@ -92,7 +92,7 @@ impl Done {
     /// All changes are made: what is left to do is the same wherever they came from. Gives the term of the last one.
     pub(super) fn finish(&mut self, db: Arc<Db>, hosts: &[String]) -> Res<u32> {
         self.last = db.log.last();
-        let Settled { part, notes } = cluster::settle(&db, hosts)?;
+        let Settled { part, notes } = cluster::settle(&db, hosts, self.set.as_deref())?;
         self.part = part;
         self.notes.extend(notes);
         db.log.close();
@@ -256,7 +256,10 @@ fn run(ask: &Ask) -> Res<Done> {
 /// Makes the directory, or sees that it is empty. Was it made? As long as the file returned is open, no other restore takes it.
 fn make_dir(to: &Path) -> Res<(bool, Option<File>)> {
     let made = match std::fs::DirBuilder::new().mode(0o700).create(to) {
-        Ok(()) => true,
+        Ok(()) => {
+            sys::sync_above(to).or_else(|e| failed_at(to, e))?;
+            true
+        }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => false,
         Err(e) => return failed_at(to, e),
     };

@@ -620,9 +620,16 @@ impl Bucket {
             if !t.contains("<ListBucketResult") {
                 return Err(io::Error::other(format!("s3://{} answers with something else than a list", self.inner.bucket)));
             }
+            // (without a length nothing else tells that the line broke)
+            if !t.trim_end().ends_with("</ListBucketResult>") {
+                return Err(io::Error::other(format!("s3://{} did not answer with a whole list", self.inner.bucket)));
+            }
             each(&t);
             next = tag(&t, "NextContinuationToken").map(unescape).filter(|_| tag(&t, "IsTruncated") == Some("true"));
             if next.is_none() {
+                if tag(&t, "IsTruncated") == Some("true") {
+                    return Err(io::Error::other(format!("s3://{} has more in its list, and does not say how to get it", self.inner.bucket)));
+                }
                 return Ok(());
             }
         }

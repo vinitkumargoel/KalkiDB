@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 // what is set around reading and evaluating, for those who do either
 pub use crate::language::context::{
-    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, roles, scoped, set_cluster_time, set_in_txn, in_txn, updates, updating, set_given, set_known, set_now, set_roles, stamp, to_store, trying, within,
+    Named, apart, cluster_time, early, failed, folding, from_store, giving, ignored, now, roles, scoped, set_cluster_time, set_in_txn, in_txn, updates, updating, set_given, set_known, add_known, unhidden, set_now, set_roles, stamp, to_store, trying, within,
 };
 
 #[derive(Debug, Clone)]
@@ -212,6 +212,7 @@ fn variable(s: &str) -> Res<Ex> {
     })
 }
 pub fn parse(e: &El) -> Res<Ex> {
+    work::spend(1)?;
     match e.t {
         STR => {
             let s = key_str(e.str_bytes())?;
@@ -364,6 +365,14 @@ pub fn merge(a: &[u8], b: &[u8]) -> Vec<u8> {
 thread_local! {
     /// Has a variable got its value since `binds` began to look?
     static BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The names that `bind` has met, if somebody wants to know.
+    static WANTED: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
+}
+/// The names of the variables that are still to get a value where `f` calls `bind`.
+pub fn wanted(f: impl FnOnce()) -> HashSet<String> {
+    let was = WANTED.replace(Some(HashSet::new()));
+    f();
+    WANTED.replace(was).unwrap_or_default()
 }
 /// Does this put any variable's value in place of its name?
 pub fn binds(f: impl FnOnce()) -> bool {
@@ -596,6 +605,11 @@ impl Ex {
         let each = |v: &mut [Ex]| v.iter_mut().for_each(|x| x.bind(vars));
         match self {
             Ex::Path(Some(n), segs) => {
+                WANTED.with_borrow_mut(|w| w.as_mut().is_some_and(|w| w.insert(n.to_string())));
+                // (out of time: whoever runs it is told so)
+                if work::spend(1 + vars.len() / 16).is_err() {
+                    return;
+                }
                 if let Some((_, v)) = vars.iter().rev().find(|v| v.0 == *n) {
                     *self = Ex::Const(resolve_v(v.clone(), segs));
                     BOUND.set(true);

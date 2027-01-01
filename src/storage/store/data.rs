@@ -174,7 +174,13 @@ impl Data {
         }
         match self.grown.get(&rid) {
             // SAFETY: as in Log::rec(), whoever reads a document holds the lock of its collection, and is done with it when it changes it.
-            Some(d) => unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) },
+            Some(d) => {
+                // what it was made of may turn out to be damaged
+                if log.is_hurt(off) {
+                    crate::base::work::met_hurt(off);
+                }
+                unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) }
+            }
             None => log.data(off),
         }
     }

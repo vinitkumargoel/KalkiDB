@@ -2,6 +2,7 @@
 //! that are not there yet.
 use crate::backups::writer::own_name;
 use crate::backups::archive::{Archive, Full, Piece, object_of, writer_of};
+use crate::backups::cluster::shards_known;
 use crate::backups::files;
 use crate::backups::keeper::{Keeper, Reach, Told};
 use crate::backups::snapshot;
@@ -41,7 +42,7 @@ pub(super) fn run(k: &Keeper, srv: &Server) {
         };
         let asked = k.take_asked();
         k.note(|s| s.making = now_ms());
-        let made = make(k, srv, &r);
+        let made = make(k, srv, &r, asked);
         let _ = std::fs::remove_dir_all(srv.db.dir.join(STAGE));
         k.note(|s| s.making = 0);
         match made {
@@ -67,7 +68,8 @@ pub(super) fn run(k: &Keeper, srv: &Server) {
     }
 }
 /// Makes one. False: the server stops, or another member has taken over.
-fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<bool> {
+fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach, asked: bool) -> Res<bool> {
+    srv.db.blobs.all_in_reach()?;
     let (stage, wall, start) = (srv.db.dir.join(STAGE), now_ms(), Instant::now());
     make_room(k, srv, archive, line, true);
     for d in [&stage, &snapshot::unfinished(&stage)] {
@@ -88,10 +90,12 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
     }
     let mut volumes = k.saved(|v| v.clone());
     let begin = srv.db.log.last();
+    snapshot::sound(&srv.db, &|| if k.is_over() { err(INTERNAL_ERROR, "the server stops") } else { Ok(()) })?;
     snapshot::take(&srv.db, &stage)?;
     // the backup ends somewhere before this
     let end = srv.db.log.last();
-    let Some(mut sent) = send(k, archive, line, &stage)? else { return Ok(false) };
+    let due = Due::new(k, wall, asked);
+    let Some(mut sent) = send(k, archive, line, &stage, &due)? else { return Ok(false) };
     if srv.repl.is_some() && !is_confirmed(k, srv, line, &end) {
         return Ok(false);
     }
@@ -108,6 +112,8 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
         }
         sent.pieces.push(volumes::save_list(archive, &volumes::who(srv, archive)?, &volumes)?);
     }
+    // (one that could not be read has not been sent)
+    srv.db.blobs.all_in_reach()?;
     let bytes = sent.bytes + volumes.values().sum::<u64>();
     let d = doc(|o| {
         put_stamp(o, "begin", &begin);
@@ -117,12 +123,35 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
         o.str("version", env!("CARGO_PKG_VERSION"));
         o.i64("bytes", bytes as i64);
         Piece::write(o, &sent.pieces);
+        shards_known(o, &srv.db);
     });
     archive.vault.put_doc(&Full::name(line, wall, &end), &d)?;
     k.note(|s| (s.full, s.fulls, s.no_full) = (wall, s.fulls + 1, None));
     say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB beside stored files were new, in {:.1} s", k.plan.to, bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
     make_room(k, srv, archive, line, true);
+    // (what follows is for the backups that are there, and this one is complete)
+    if let Err(e) = volumes::mend(k, srv, archive, &due)
+        && !k.is_over()
+    {
+        say('W', "BACKUP", &format!("the stored files in {} could not all be looked at: {e}", k.plan.to));
+    }
     Ok(true)
+}
+/// Which of the objects that are used again are read this time, to see that they still are what was saved. Each has its turn within the days
+/// that --backupKeep gives, and all of them have when somebody asks for a full backup.
+pub(super) struct Due {
+    turns: u64,
+    now: u64,
+}
+impl Due {
+    fn new(k: &Keeper, wall: i64, asked: bool) -> Due {
+        let each = k.plan.full.max(0.01) * HOUR;
+        let turns = if asked { 1 } else { ((k.plan.keep * DAY as f64 / each) as u64).max(1) };
+        Due { turns, now: (wall as f64 / each) as u64 % turns }
+    }
+    pub(super) fn is(&self, name: &str) -> bool {
+        hash_bytes(12, name.as_bytes()) % self.turns == self.now
+    }
 }
 /// What a full backup consists of.
 struct Sent {
@@ -132,7 +161,7 @@ struct Sent {
     new: u64,
 }
 /// Sends what the archive does not have yet. None: the server stops.
-fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path) -> Res<Option<Sent>> {
+fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path, due: &Due) -> Res<Option<Sent>> {
     let before = a.fulls(line)?.last().map(|f| a.pieces(&f.name)).transpose()?.unwrap_or_default();
     let before: HashMap<(String, u64), String> = before.into_iter().map(|p| ((p.file, p.look), p.name)).collect();
     let there: HashSet<String> = a.vault.place.list("files/")?.into_iter().map(|i| i.name).collect();
@@ -148,8 +177,9 @@ fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path) -> Res<Option<Sent>> 
             Some(name) => name.clone(),
             None => a.vault.name_of(&mut File::open(&f)?)?,
         };
-        if known.is_none() && !there.contains(&object_of(&name)) {
-            a.vault.put(&object_of(&name), &mut Watched { file: File::open(&f)?, keeper: k })?;
+        // one that is used again is no good if it was damaged there, or on its way
+        if !there.contains(&object_of(&name)) || due.is(&name) && !is_whole(k, a, &name)? {
+            a.vault.put(&object_of(&name), &mut Watched { from: File::open(&f)?, keeper: k })?;
             sent.new += bytes;
             k.note(|s| s.sent += bytes);
         }
@@ -159,6 +189,17 @@ fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path) -> Res<Option<Sent>> 
         std::fs::remove_file(&f)?;
     }
     Ok(Some(sent))
+}
+/// Is a data file in the archive still what was saved?
+fn is_whole(k: &Keeper, a: &Archive, name: &str) -> Res<bool> {
+    let why = match a.vault.get(&object_of(name)).and_then(|from| a.vault.name_of(&mut Watched { from, keeper: k })) {
+        Ok(n) if n == name => return Ok(true),
+        Ok(_) => "it is not what was saved".into(),
+        Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => e.to_string(),
+        Err(e) => return Err(e.into()),
+    };
+    say('W', "BACKUP", &format!("{} in {} was damaged, and is sent again: {why}", object_of(name), k.plan.to));
+    Ok(false)
 }
 /// Waits until the changes have passed the end of a backup: it holds what was newest here, which a failover may undo until a
 /// majority has it. False: that has happened, another member has taken over, or the server stops.
@@ -195,21 +236,25 @@ pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str, makin
         say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
     }
 }
+/// Which full backup is the oldest that has to stay, so that any moment of the last `keep` milliseconds can be brought back. `each`: how often
+/// one is made. None: all do.
+///
+/// After a leap of the clock all seem old, and so they do when the server was off for long. So where two of them are further apart than they
+/// should be, only what should lie between them counts. Then more stays than needed, until there is enough of what is new.
+fn oldest(made: &[i64], now: i64, keep: i64, each: i64) -> Option<usize> {
+    let mut age = 0;
+    (0..made.len()).rev().find(|&i| {
+        let gap = made.get(i + 1).unwrap_or(&now) - made[i];
+        age += if gap > 2 * each + DAY { each } else { gap.max(0) };
+        age >= keep
+    })
+}
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.
 fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res<()> {
     _ = a.vault.place.sweep(LOOSE);
-    let old = now_ms() - (k.plan.keep * DAY as f64) as i64;
     let fulls = a.fulls(line)?;
-    let Some(first) = fulls.iter().rposition(|f| f.wall <= old) else { return Ok(()) };
-    // After a leap of the clock all others seem old. It is no leap if the next one is as old as it should be.
-    if let [.., a, b] = &fulls[..]
-        && first + 1 == fulls.len()
-        && b.wall - a.wall > (k.plan.full * 2.0 * HOUR) as i64 + DAY
-    {
-        say('W', "BACKUP", "nothing old is deleted this time: the last full backup is older than it should be, or the clock is wrong");
-        return Ok(());
-    }
+    let Some(first) = oldest(&fulls.iter().map(|f| f.wall).collect::<Vec<_>>(), now_ms(), (k.plan.keep * DAY as f64) as i64, (k.plan.full * HOUR) as i64) else { return Ok(()) };
     let mut theirs = HashSet::new();
     for f in &fulls[..first] {
         if at_once && (srv.repl.is_none() || is_writer(k, srv, line)) {
@@ -221,6 +266,9 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
     let begin = get_stamp(&a.vault.get_doc(&fulls[first].name)?, "begin");
     for p in a.parts(line)?.iter().filter(|p| p.to.ts < begin.ts) {
         a.vault.place.delete(&p.name)?;
+    }
+    for l in a.leaps(line)?.iter().filter(|l| l.at.ts < begin.ts) {
+        a.vault.place.delete(&l.name)?;
     }
     let mut used = HashSet::new();
     for l in a.vault.place.groups("lines/")? {
@@ -240,13 +288,13 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
     Ok(())
 }
 /// A file that is no longer read when the server stops: it may take minutes.
-struct Watched<'a> {
-    file: File,
+struct Watched<'a, R> {
+    from: R,
     keeper: &'a Keeper,
 }
-impl Read for Watched<'_> {
+impl<R: Read> Read for Watched<'_, R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        if self.keeper.is_over() { Err(io::Error::other("the server stops")) } else { self.file.read(b) }
+        if self.keeper.is_over() { Err(io::Error::other("the server stops")) } else { self.from.read(b) }
     }
 }
 /// Two files that look the same are the same: full data files are never written to again, only replaced. And their size.
@@ -260,4 +308,24 @@ fn look(p: &Path) -> io::Result<(u64, u64)> {
         b.extend_from_slice(&n.to_le_bytes());
     }
     Ok((hash_bytes(11, &b), m.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn what_is_old_goes_by_the_backups_themselves() {
+        let days = |d: &[i64]| d.iter().map(|d| d * DAY).collect::<Vec<_>>();
+        let first = |made: &[i64], now: i64| oldest(&days(made), now * DAY, 7 * DAY, DAY);
+        assert_eq!(first(&[1, 2, 3], 4), None);
+        assert_eq!(first(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 10), Some(2));
+        // the clock has gone ahead, and is right again
+        assert_eq!(first(&[1, 2, 3, 4, 5, 6, 46], 46), None);
+        assert_eq!(first(&[1, 2, 3, 4, 5, 6, 46], 7), None);
+        // and it stays there: the old ones go one by one
+        assert_eq!(first(&[1, 2, 3, 4, 5, 6, 46, 47, 48], 49), Some(2));
+        // all in all
+        assert_eq!(first(&[1, 2, 3, 46, 47, 48, 49, 50, 51, 52], 53), Some(3));
+        assert_eq!(first(&[], 5), None);
+    }
 }
