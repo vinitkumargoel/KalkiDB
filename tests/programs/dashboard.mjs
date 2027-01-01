@@ -178,7 +178,7 @@ function standIn() {
 const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
 /** The page of all buckets, at one of its tabs. */
 const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
-const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Incomplete multipart uploads')") };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h3:text('Incomplete multipart uploads')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
