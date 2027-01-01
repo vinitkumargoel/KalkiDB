@@ -82,7 +82,7 @@ if subprocess.run(["mount", "-t", "tmpfs", "-o", "size=150m", "none", disk], cap
         os.mkdir(disk + "/bk")
         s = saving(disk + "/bk", "--backupFull", "0.001", "--backupKeep", "7")
         for i in range(400):
-            s.ok({"update": "c", "updates": [{"q": {"_id": i % 4}, "u": {"x": Binary(os.urandom(1 << 20))}, "upsert": True}]}, "t")
+            s.ok({"update": "c", "updates": [{"q": {"_id": f"x{i % 4}-{j}"}, "u": {"x": Binary(os.urandom(100_000))}, "upsert": True} for j in range(10)]}, "t")
             time.sleep(0.3)
             if state(s)["state"] == "failing":
                 break
