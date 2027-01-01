@@ -88,7 +88,7 @@ class Client:
         self._idle: list[tuple[dict, int]] = []  # names of ended sessions for the next ones: the database remembers each for a while
         self._handle = _library.Handle(path, _library.TRANSACTIONS if transactions else 0)
 
-    def _run(self, db: str, command: dict, session: Session | None = None, items: tuple[bytes, bytes] | None = None, codec: CodecOptions | None = None, check: bool = True) -> Any:
+    def _run(self, db: str, command: dict, session: Session | None = None, items: tuple[bytes, bytes] | None = None, codec: CodecOptions | None = None, check: bool = True, told: bool = False) -> Any:
         command["$db"] = db
         if session is not None:
             session._apply(self, command)
@@ -96,6 +96,9 @@ class Client:
         reply = bson.decode(self._handle.call(bson.encode(command, codec_options=codec or DEFAULT_CODEC_OPTIONS), name, docs), codec or self.codec_options)
         if check and not reply["ok"]:
             _raise(reply)
+        # those with a list say which of their statements failed, and commit and abort have rules of their own
+        if check and not told and "writeConcernError" in reply and items is None and next(iter(command)) not in ("commitTransaction", "abortTransaction"):
+            _check_write(reply)
         return reply
 
     def __getitem__(self, name: str) -> Database:
@@ -189,7 +192,7 @@ class Database(_Named):
         """Runs any command of MongoDB."""
         c = {command: value} if isinstance(command, str) else dict(command)
         c.update(options)
-        return self.client._run(self.name, c, session, codec=codec_options or DEFAULT_CODEC_OPTIONS, check=check)
+        return self.client._run(self.name, c, session, codec=codec_options or DEFAULT_CODEC_OPTIONS, check=check, told=True)  # (the answer says all)
 
     def create_collection(self, name: str, session: Session | None = None, check_exists: bool = True, **options) -> Collection:
         if check_exists and name in self.list_collection_names(filter={"name": name}):

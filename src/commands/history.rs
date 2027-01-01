@@ -22,13 +22,39 @@ const MOST: u64 = 8 << 20;
 /// No entry is as long.
 const MOST_ENTRY: usize = 16 << 10;
 /// Commands that change who may do what, what there is, or how the server runs. They are noted whoever sends them.
+/// A new command stands either here or in NEVER: a test asks each.
 const ALWAYS: &[&str] = &[
     "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
     "grantPrivilegesToRole", "revokePrivilegesFromRole", "grantRolesToRole", "revokeRolesFromRole", "create", "drop", "dropDatabase", "renameCollection", "createIndexes", "dropIndexes", "createSearchIndexes", "updateSearchIndex", "dropSearchIndex", "collMod",
     "convertToCapped", "compact", "setParameter", "setClusterParameter", "setDefaultRWConcern", "setFeatureCompatibilityVersion", "setUserWriteBlockMode", "replSetInitiate", "replSetReconfig",
     "replSetStepDown", "replSetStepUp", "replSetFreeze", "replSetMaintenance", "killOp", "restoreBackup", "manageAlerts", "manageS3Access", "manageFileEvents", "manageFileTargets", "manageFileFunctions", "manageBucketCopies", "manageFileTiers", "manageFileJobs", "temporaryS3Keys", "addShard", "removeShard", "addShardToZone", "removeShardFromZone", "updateZoneKeyRange",
     "applyOps", "createBackup", "fsync", "fsyncUnlock", "logRotate", "shutdown", "shardCollection", "reshardCollection", "movePrimary", "moveChunk", "split", "balancerStart", "balancerStop", "configureCollectionBalancing",
+    "manageApiKeys", "manageS3Keys", "manageFileDrives", "_mergeAuthzCollections", "profile", "rotateCertificates", "setQuerySettings",
+    "removeQuerySettings", "planCacheSetFilter", "planCacheClearFilters", "configureQueryAnalyzer", "setIndexCommitQuorum", "reIndex", "validate",
+    "cloneCollectionAsCapped", "autoCompact", "dropConnections", "killAllSessions", "killAllSessionsByPattern", "replSetSyncFrom",
+    "replSetResizeOplog", "replSetAbortPrimaryCatchUp", "enableSharding", "refineCollectionShardKey", "unshardCollection", "moveCollection",
+    "moveRange", "mergeChunks", "mergeAllChunksOnShard", "clearJumboFlag",
 ];
+/// Commands that only look, say who somebody is, or are about what is on its way: documents, cursors, sessions, caches. (Documents are noted
+/// where a person changes them on the dashboard.)
+#[cfg(test)]
+const NEVER: &[&str] = &[
+    "find", "insert", "update", "delete", "getMore", "bulkWrite", "aggregate", "mapReduce", "findAndModify", "count", "distinct", "killCursors",
+    "commitTransaction", "abortTransaction", "explain", "hello", "isMaster", "ping", "refreshSessions", "startSession", "endSessions", "killSessions",
+    "saslStart", "saslContinue", "authenticate", "logout", "whatsmyuri", "connectionStatus", "listDatabases", "listCollections", "listIndexes",
+    "listSearchIndexes", "listCommands", "collStats", "dbStats", "dataSize", "validateDBMetadata", "dbCheck", "dbHash", "filemd5", "currentOp",
+    "analyzeShardKey", "buildInfo", "features", "hostInfo", "getCmdLineOpts", "serverStatus", "connPoolStats", "top", "lockInfo", "getLog",
+    "getParameter", "getClusterParameter", "getDefaultRWConcern", "usersInfo", "rolesInfo", "invalidateUserCache", "planCacheClear",
+    "planCacheListFilters", "flushRouterConfig", "getShardVersion", "shardingState", "isdbgrid", "netstat", "configureFailPoint", "testVersion2",
+    "restoreStatus", "filesStatus", "replSetGetStatus", "replSetGetConfig", "replSetGetRBID", "replSetHeartbeat", "replSetRequestVotes",
+    "replSetUpdatePosition", "appendOplogNote", "listShards", "getShardMap", "checkMetadataConsistency", "balancerStatus", "balancerCollectionStatus",
+];
+/// Is it settled whether this command is noted?
+#[cfg(test)]
+pub fn is_settled(name: &str) -> bool {
+    // (members of a set or a cluster send each other those with a _, but for this one)
+    ALWAYS.contains(&name) != NEVER.contains(&name) || name.starts_with('_') && name != "_mergeAuthzCollections"
+}
 /// What createIndexes says when it had nothing to do, as when a program that starts sends it again.
 const NOTHING_NEW: &[u8] = b"all indexes already exist";
 
@@ -221,6 +247,11 @@ fn what(cx: &Cx) -> String {
         "setParameter" | "setClusterParameter" => iter(cx.body).skip(1).filter(|e| !e.key.starts_with(b"$") && !matches!(e.key, b"lsid" | b"writeConcern" | b"comment")).map(|e| String::from_utf8_lossy(e.key).into_owned()).collect::<Vec<_>>().join(", "),
         "manageFileEvents" => [arg, opt_str(cx.body, "bucket").unwrap_or("")].join(" "),
         "manageFileTargets" | "manageFileFunctions" | "manageFileTiers" => [arg, opt_str(cx.body, "name").or(opt_str(opt_doc(cx.body, "target"), "name")).unwrap_or("")].join(" "),
+        "manageApiKeys" | "manageS3Keys" => [arg, opt_str(cx.body, "label").or(opt_str(cx.body, "id")).unwrap_or("")].join(" ").trim_end().into(),
+        "manageFileDrives" => [arg, opt_str(cx.body, "place").unwrap_or("")].join(" ").trim_end().into(),
+        "profile" => format!("level {}", cx.arg.whole()),
+        "cloneCollectionAsCapped" => format!("to {}", opt_str(cx.body, "toCollection").unwrap_or("")),
+        "enableSharding" | "refineCollectionShardKey" | "unshardCollection" | "moveCollection" | "moveRange" | "mergeChunks" | "mergeAllChunksOnShard" | "clearJumboFlag" | "configureQueryAnalyzer" | "replSetSyncFrom" => arg.into(),
         "manageAlerts" | "temporaryS3Keys" | "addShard" | "removeShard" | "addShardToZone" | "removeShardFromZone" | "updateZoneKeyRange" | "shardCollection" | "reshardCollection" | "movePrimary" | "moveChunk" | "split"
         | "configureCollectionBalancing" => arg.into(),
         "manageS3Access" => format!("{arg} {}", opt_str(cx.body, "name").or_else(|| opt_str(cx.body, "user")).unwrap_or("")),
@@ -248,10 +279,18 @@ pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
     }
     let always = ALWAYS.contains(&cx.name);
     // these only look, or send a message to try
-    if matches!(cx.name, "manageAlerts" | "manageFileEvents" | "manageFileTargets" | "manageFileFunctions" | "manageBucketCopies" | "manageFileTiers" | "manageFileJobs" | "temporaryS3Keys") && matches!(cx.arg.as_str(), Some("get" | "list" | "test" | "count")) {
+    if matches!(cx.name, "manageAlerts" | "manageFileEvents" | "manageFileTargets" | "manageFileFunctions" | "manageBucketCopies" | "manageFileTiers" | "manageFileJobs" | "temporaryS3Keys" | "manageApiKeys" | "manageS3Keys" | "manageFileDrives")
+        && matches!(cx.arg.as_str(), Some("get" | "list" | "test" | "count"))
+    {
         return;
     }
     if cx.name == "manageS3Access" && matches!(cx.arg.as_str(), Some("list" | "check")) {
+        return;
+    }
+    if cx.name == "profile" && !(0..=2).contains(&cx.arg.whole()) && !["slowms", "sampleRate", "filter"].iter().any(|k| cx.has(k)) {
+        return;
+    }
+    if cx.name == "validate" && !["repair", "fixMultikey"].iter().any(|k| opt_bool(cx.body, k, false)) {
         return;
     }
     // (every sign-in with a code says so; a spare one is worth a line)
@@ -275,14 +314,16 @@ pub fn note(cx: &Cx, failed: Option<&crate::base::err::Err>, reply: &[u8]) {
         return;
     }
     let what = what(cx);
-    // the roles that the dashboard makes for keys of its own are noted as what was done with the key
-    if cx.db == "$external" && ["agent.", "app.", "s3."].iter().any(|k| what.starts_with(k)) {
+    // the users and roles that the doors make for keys and settings of their own are noted as what was done with those. What comes over a
+    // connection, or from a person on the dashboard, is noted whatever its name is.
+    if (cx.sess.makes_keys || cx.sess.id == 0 && !cx.sess.person) && ["agent.", "app.", "s3."].iter().any(|k| what.starts_with(k)) {
         return;
     }
     let arg = cx.arg.as_str().unwrap_or("");
     let on = match cx.name {
         "renameCollection" => arg.to_string(),
-        "create" | "drop" | "createIndexes" | "dropIndexes" | "createSearchIndexes" | "updateSearchIndex" | "dropSearchIndex" | "collMod" | "insert" | "update" | "delete" | "findAndModify" | "compact" | "convertToCapped" => format!("{}.{arg}", cx.db),
+        "create" | "drop" | "createIndexes" | "dropIndexes" | "createSearchIndexes" | "updateSearchIndex" | "dropSearchIndex" | "collMod" | "insert" | "update" | "delete" | "findAndModify" | "compact" | "convertToCapped" | "reIndex" | "validate"
+        | "cloneCollectionAsCapped" | "setIndexCommitQuorum" | "planCacheSetFilter" | "planCacheClearFilters" => format!("{}.{arg}", cx.db),
         _ => cx.db.to_string(),
     };
     let by = cx.sess.users.iter().map(|u| format!("{}@{}", u.0, u.1)).collect::<Vec<_>>().join(", ");

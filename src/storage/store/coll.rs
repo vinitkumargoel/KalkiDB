@@ -268,7 +268,7 @@ impl Coll {
             let tick = &mut || if crate::base::stop::stopped() { err(INTERRUPTED, "the server stops") } else { Ok(()) };
             match crate::storage::index::Def::parse(&def).and_then(|x| self.build_index(log, x, |a, b| Ok(a.name == b.name), tick)) {
                 Err(e) if !self.is_dropped() && !crate::base::stop::stopped() => {
-                    eprintln!("replication: index {} of {} could not be built yet: {}", opt_str(&def, "name").unwrap_or(""), self.ns, e.msg);
+                    eprintln!("replication: index {} of {} could not be built yet: {}", opt_str(&def, "name").unwrap_or(""), self.ns, e.in_log());
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 Err(_) => return,
