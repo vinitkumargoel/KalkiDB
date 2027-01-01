@@ -35,10 +35,24 @@ pub(super) fn read_list(dir: &std::path::Path) -> io::Result<Option<((u64, u64),
     Ok(Some(((rd64(&b), rd64(&b[8..])), b[16..n].chunks(8).map(rd64).collect())))
 }
 const REACHED: &str = "reached";
-/// How far the log in a directory had certainly got by the file "reached". None: there is none, or only a part of one.
+/// Left by a server that could not flush: what the system shows of the files may not be on the disk.
+pub(super) const UNSURE: &str = "unsure";
+/// The checksum at the end of the file "list". 0: there is no such file.
+pub(super) fn list_sum(dir: &Path) -> u64 {
+    std::fs::read(dir.join("list")).ok().filter(|b| b.len() >= 8).map_or(0, |b| rd64(&b[b.len() - 8..]))
+}
+/// How far the log in a directory had certainly got by the file "reached". None: there is none, or it says nothing. It belongs to the
+/// list that was there when it was written: a version that doesn't know it may have been at work since, and has written another list then.
 pub(super) fn read_reached(dir: &Path) -> Option<(u64, u64)> {
     let b = std::fs::read(dir.join(REACHED)).ok()?;
-    (b.len() == 24 && hash_bytes(5, &b[..16]) == rd64(&b[16..])).then(|| (rd64(&b), rd64(&b[8..])))
+    if b.len() != 32 || hash_bytes(5, &b[..24]) != rd64(&b[24..]) {
+        // (a new one is empty until its first line is on the disk)
+        if b.iter().any(|&x| x != 0) {
+            eprintln!("recovery: the file \"reached\" is damaged, so it is not known how far the newest data file went. What is missing at its end would go unnoticed");
+        }
+        return None;
+    }
+    (rd64(&b[16..]) == list_sum(dir)).then(|| (rd64(&b), rd64(&b[8..])))
 }
 /// Takes the file "reached" away: "list" says all there is to say, or the log is about to end earlier.
 pub(super) fn drop_reached(dir: &Path) -> io::Result<()> {
@@ -48,15 +62,17 @@ pub(super) fn drop_reached(dir: &Path) -> io::Result<()> {
     }
 }
 /// Puts the file "list" into a directory, in the place of the one there.
-fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -> io::Result<()> {
+fn write_list_to(dir: &Path, end: (u64, u64), seqs: impl Iterator<Item = u64>) -> io::Result<u64> {
     let mut b: Vec<u8> = [end.0, end.1].into_iter().chain(seqs).flat_map(u64::to_le_bytes).collect();
-    b.extend(hash_bytes(2, &b).to_le_bytes());
+    let sum = hash_bytes(2, &b);
+    b.extend(sum.to_le_bytes());
     let new = dir.join("list.new");
     let mut f = private(&new)?;
     f.write_all(&b)?;
     f.sync_all()?;
     sys::replace(&new, &dir.join("list"))?;
-    sys::sync_dir(dir)
+    sys::sync_dir(dir)?;
+    Ok(sum)
 }
 impl Log {
     /// Takes an emptied segment off the books; it is deleted once nothing can need it.
@@ -146,14 +162,16 @@ impl Log {
     /// Notes that everything before `end` (sequence number, position) is on disk. Nothing depends on it, so a failure is none.
     pub(super) fn note_reached(&self, end: (u64, u64)) {
         let mut f = self.reached.lock().unwrap();
+        *self.reached_at.lock().unwrap() = end;
         if f.is_none() {
             *f = private(&self.dir.join(REACHED)).ok();
         }
-        let mut b = [0; 24];
+        let mut b = [0; 32];
         b[..8].copy_from_slice(&end.0.to_le_bytes());
         b[8..16].copy_from_slice(&end.1.to_le_bytes());
-        let sum = hash_bytes(5, &b[..16]);
-        b[16..].copy_from_slice(&sum.to_le_bytes());
+        b[16..24].copy_from_slice(&self.list_sum.load(Relaxed).to_le_bytes());
+        let sum = hash_bytes(5, &b[..24]);
+        b[24..].copy_from_slice(&sum.to_le_bytes());
         if f.as_ref().is_some_and(|f| f.write_all_at(&b, 0).is_err()) {
             *f = None;
         }
@@ -161,6 +179,7 @@ impl Log {
     /// The server stops in good order, and "list" is up to date.
     pub(super) fn forget_reached(&self) {
         *self.reached.lock().unwrap() = None;
+        *self.reached_at.lock().unwrap() = (0, 0);
         _ = drop_reached(&self.dir);
     }
     /// Replaces the list on disk. Everything before `end` (sequence number, position) must be on disk already.
@@ -187,8 +206,13 @@ impl Log {
         let end = end.map_or(*listed, |e| e.max(*listed));
         let seqs = self.segs.iter().map(|s| s.seq.load(Acquire)).filter(|&s| s != 0 && s <= end.0);
         fail::check()?;
-        write_list_to(&self.dir, end, seqs)?;
+        self.list_sum.store(write_list_to(&self.dir, end, seqs)?, Relaxed);
         *listed = end;
+        // what goes further than this list belongs to it from now on
+        let at = *self.reached_at.lock().unwrap();
+        if at > end {
+            self.note_reached(at);
+        }
         self.has_list.store(true, Relaxed);
         Ok(())
     }

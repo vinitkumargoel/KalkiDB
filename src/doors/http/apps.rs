@@ -196,13 +196,16 @@ pub fn manage(srv: &Server, sess: &mut Session, door: Option<&Door>, by: &str, b
         "key" => {
             let key = a.key.renew();
             a.save(srv, sess, false, None)?;
+            forget(srv, &a);
             o.str("key", &key);
             "replaced"
         }
         "stop" => {
             a.key.stopped = opt_bool(body, "stopped", true);
             a.save(srv, sess, false, None)?;
-            forget(srv, &a);
+            if a.key.stopped {
+                forget(srv, &a);
+            }
             if a.key.stopped { "stopped" } else { "started" }
         }
         _ => {
@@ -298,10 +301,16 @@ fn check_fields(body: &[u8], what: &str) -> Res<()> {
     Ok(())
 }
 
-/// Ends the cursors of a key that can't read them any more.
+/// Ends what a key has open and can't go on with any more: commands, cursors, and transactions, which would keep their locks.
 fn forget(srv: &Server, a: &App) {
     let name = a.key.name();
-    srv.cursors.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, c| !c.owner.iter().any(|(u, db)| *u == name && db == "$external"));
+    let is = |users: &[(String, String)]| users.iter().any(|(u, db)| *u == name && db == "$external");
+    for op in srv.ops.those(|op| is(&op.users)) {
+        op.killed.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    srv.cursors.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, c| !is(&c.owner));
+    let who = crate::storage::txn::user(&name, "$external");
+    srv.db.sessions.kill(&srv.db, Some(&|k| k[16..] == who[..]));
 }
 
 #[cfg(test)]

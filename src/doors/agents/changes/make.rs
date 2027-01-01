@@ -39,6 +39,7 @@ pub(super) struct Change<'a> {
 pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<()>) {
     let mut m = Made::default();
     let r = match w.act {
+        _ if !same_target(srv, w) => bad(format!("{}.{} is not the same any more as when this was asked for: it was replaced, changed or dropped. Nothing was done", w.db, w.coll)),
         "insert" => insert(srv, sess, w, &mut m),
         "update" | "delete" => Altering::of(srv, sess, w).run(&mut m),
         _ => {
@@ -55,6 +56,11 @@ pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<(
     let ended = end(srv, w.id, &m);
     (m, ended)
 }
+/// Is there still what the change was asked for? (The trail of older versions does not say what that was.)
+fn same_target(srv: &Server, w: &Change) -> bool {
+    let Some(on) = get(w.run, b"on").filter(|o| o.t == DOC) else { return true };
+    super::target(srv, w.db, w.coll, opt_str(on.v, "index")).is_ok_and(|now| now == on.v)
+}
 /// Writes down how a change ended.
 pub(super) fn end(srv: &Server, id: &str, r: &Made) -> Res<()> {
     set(srv, WRITES, &doc(|o| o.str("_id", id)), |o| {
@@ -67,6 +73,12 @@ pub(super) fn end(srv: &Server, id: &str, r: &Made) -> Res<()> {
         }
     })
     .map(|_| ())
+}
+/// Has a command refuse another collection that has got the name.
+fn same_uuid(w: &Change, o: &mut Vec<u8>) {
+    if let Some(u) = get(opt_doc(w.run, "on"), b"uuid") {
+        o.raw(u.t, b"collectionUUID", u.v);
+    }
 }
 fn change(id: &str, n: i64, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<u8> {
     doc(|o| {
@@ -89,6 +101,7 @@ fn insert(srv: &Server, sess: &mut Session, w: &Change, m: &mut Made) -> Res<()>
         &doc(|o| {
             o.str("insert", w.coll);
             o.raw(ARRAY, b"documents", &array(docs.iter().cloned()));
+            same_uuid(w, o);
             o.str("$db", w.db);
         }),
     );
@@ -155,6 +168,7 @@ impl<'a> Altering<'a> {
             o.doc("filter", &doc(|o| o.raw(ARRAY, b"$and", &array([opt_doc(self.w.run, "filter").to_vec(), these]))));
             o.i64("batchSize", CHUNK as i64);
             o.bool("singleBatch", true);
+            same_uuid(self.w, o);
             o.str("$db", self.w.db);
         });
         let r = ask(self.srv, self.sess, &body)?;

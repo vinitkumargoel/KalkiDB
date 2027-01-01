@@ -128,12 +128,17 @@ pub(super) fn whole_of(d: &[u8]) -> Option<Stamp> {
     get(d, WHOLE.as_bytes()).map(|_| get_stamp(d, WHOLE))
 }
 pub(super) fn object_of(piece: &str) -> String {
-    format!("files/{}/{piece}", &piece[..2])
+    // (a list that was made up can hold any name)
+    format!("files/{}/{piece}", piece.get(..2).unwrap_or("-"))
 }
 pub(super) fn wrong(m: impl Into<String>) -> io::Error {
     io::Error::other(m.into())
 }
 
+/// Does the key open something of what the archive holds?
+fn opens_any(vault: &Vault) -> io::Result<bool> {
+    Ok(vault.place.groups("lines/")?.iter().any(|id| vault.get_doc(&format!("lines/{id}/about")).is_ok()))
+}
 /// An archive that is there.
 pub(super) struct Archive {
     pub(super) vault: Vault,
@@ -146,7 +151,11 @@ impl Archive {
         let mut b = vec![];
         match vault.place.get("archive") {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if vault.place.groups("")?.iter().any(|g| g != "lost+found") {
+                let there = vault.place.groups("")?;
+                if there.iter().any(|g| g == "lines") {
+                    return Err(wrong(format!("the file \"archive\" is missing in {at}, and without it the rest can't be used. It was deleted there, or not everything was copied")));
+                }
+                if there.iter().any(|g| g != "lost+found") {
                     return Err(wrong(format!("{at} holds other files and no backup. Give a place of its own")));
                 }
                 return Ok(None);
@@ -160,9 +169,17 @@ impl Archive {
         match (opt_bool(d, "encrypted", false), vault.key.is_some()) {
             (true, false) => return Err(wrong(format!("the backup in {at} is encrypted: --backupKey names the file with its secret"))),
             (false, true) => return Err(wrong(format!("the backup in {at} is not encrypted. To encrypt, begin in another place"))),
-            (true, true) => {
-                _ = vault.get_doc("key").map_err(|e| if e.kind() == io::ErrorKind::InvalidData { wrong(format!("the secret in --backupKey is not the one that the backup in {at} was made with")) } else { e })?
-            }
+            (true, true) => match vault.get_doc("key") {
+                Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => {
+                    // it is only there for this question, and others can answer it too
+                    if !opens_any(&vault)? {
+                        let what = if e.kind() == io::ErrorKind::NotFound { ", and the file \"key\" in it is missing" } else { ", or the file \"key\" in it is damaged" };
+                        return Err(wrong(format!("the secret in --backupKey is not the one that the backup in {at} was made with{what}")));
+                    }
+                    eprintln!("the file \"key\" in {at} is missing or damaged. The secret is the right one all the same: it opens the rest");
+                }
+                r => _ = r?,
+            },
             _ => {}
         }
         Ok(Some(Archive { id: opt_str(d, "id").unwrap_or("").into(), vault }))
@@ -184,14 +201,35 @@ impl Archive {
         vault.place.put("archive", &mut &[&hash_bytes(7, &d).to_le_bytes(), &d[..]].concat()[..])?;
         Ok(Archive { vault, id })
     }
-    /// Its lines, the one that began first in front.
+    /// Its lines, the one that began first in front. One that can't be used is left out, with a word about it.
     pub(super) fn lines(&self) -> io::Result<Vec<Line>> {
-        let mut v = vec![];
+        let (v, bad) = self.all_lines()?;
+        bad.iter().for_each(|m| eprintln!("WARNING: a part of the backup is left out: {m}"));
+        Ok(v)
+    }
+    /// The same, and what is wrong with those that can't be used.
+    pub(super) fn all_lines(&self) -> io::Result<(Vec<Line>, Vec<String>)> {
+        let (mut v, mut bad) = (vec![], vec![]);
         for id in self.vault.place.groups("lines/")? {
             let d = match self.vault.get_doc(&format!("lines/{id}/about")) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // (one that has just begun has nothing else yet)
+                    if !self.fulls(&id)?.is_empty() || !self.vault.place.list(&format!("lines/{id}/changes/"))?.is_empty() {
+                        bad.push(format!("lines/{id}/about is missing, so that what else is there can't be used"));
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    bad.push(e.to_string());
+                    continue;
+                }
                 r => r?,
             };
+            // (older versions did not say)
+            if opt_str(&d, "archive").is_some_and(|a| a != self.id) {
+                bad.push(format!("line {id} belongs to another backup"));
+                continue;
+            }
             v.push(Line {
                 set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(),
                 name: opt_str(&d, "name").unwrap_or("").into(),
@@ -201,7 +239,23 @@ impl Archive {
             });
         }
         v.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
-        Ok(v)
+        Ok((v, bad))
+    }
+    /// Sees to it that the place still is what it was: somebody may have emptied it, or taken away what the rest needs.
+    pub(super) fn still(&self, line: &str) -> io::Result<()> {
+        let gone = |what: &str| wrong(format!("{what} is gone from the backup: somebody has deleted it, and nothing that was saved can be brought back without it"));
+        let mut b = vec![];
+        match self.vault.place.get("archive") {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(gone("the file \"archive\"")),
+            r => r?.read_to_end(&mut b)?,
+        };
+        if crate::storage::store::sealed(&b).is_none_or(|d| opt_str(d, "id") != Some(&self.id)) {
+            return Err(wrong("the file \"archive\" of the backup is another one than before"));
+        }
+        match self.vault.get_doc(&format!("lines/{line}/about")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(gone(&format!("the file \"lines/{line}/about\""))),
+            r => r.map(|_| ()),
+        }
     }
     /// The full backups of a line, oldest first.
     pub(super) fn fulls(&self, line: &str) -> io::Result<Vec<Full>> {

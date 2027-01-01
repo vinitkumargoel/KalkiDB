@@ -8,7 +8,7 @@ fn put_shape(e: &El, find: bool, o: &mut Vec<u8>) {
     match e.t {
         DOC => {
             let at = o.begin_el(DOC, key.as_bytes());
-            iter(e.v).for_each(|x| put_shape(&x, find || x.key == b"$match", o));
+            iter(e.v).for_each(|x| put_shape(&x, find || matches!(x.key, b"$match" | b"$literal"), o));
             o.end(at);
         }
         ARRAY if e.items().next().is_some_and(|x| matches!(x.t, DOC | ARRAY)) || !find && e.items().any(|x| is_path(&x)) => {
@@ -68,7 +68,8 @@ pub(super) fn command_shape(d: &[u8], values: bool) -> Vec<u8> {
                 b"sort" | b"projection" | b"hint" if e.t == DOC => put_numbers(&e, o),
                 b"limit" | b"skip" | b"batchSize" | b"maxTimeMS" if e.is_num() => o.el(&e),
                 b"key" | b"hint" | b"collection" if e.t == STR => o.el(&e),
-                b"u" | b"update" => put_shape(&e, false, o),
+                // (only in a pipeline does a text name a field)
+                b"u" | b"update" => put_shape(&e, e.t != ARRAY, o),
                 _ => {}
             }
         }

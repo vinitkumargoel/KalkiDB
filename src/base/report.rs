@@ -112,14 +112,19 @@ pub fn tell_apart(line: &str, data: &str) {
     }
     show(format_args!("{line}{}", plain(data)));
 }
+/// What stands there may be a file on a full disk. Nobody can be told then, and the work goes on all the same.
+fn put(line: std::fmt::Arguments) {
+    use std::io::Write;
+    _ = writeln!(std::io::stderr(), "{line}");
+}
 fn show(line: std::fmt::Arguments) {
     if !INSIDE.load(Relaxed) {
-        return std::eprintln!("{line}");
+        return put(format_args!("{line}"));
     }
     match &*HEARS.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(f) => f(&line.to_string()),
         // the database has failed, and somebody will ask why
-        None if line.to_string().starts_with("fatal") => std::eprintln!("kalkidb: {line}"),
+        None if line.to_string().starts_with("fatal") => put(format_args!("kalkidb: {line}")),
         None => {}
     }
 }

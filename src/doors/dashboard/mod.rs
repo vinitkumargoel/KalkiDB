@@ -165,10 +165,16 @@ impl Dashboard {
         }
         let name = match sso.finish(r, encrypted) {
             Ok(n) => n,
-            Err(a) => return a,
+            Err(a) => {
+                refused::note("", &self.peer(v, r).client.to_string(), "single sign-on", "the sign-in at the provider gave no name");
+                return a;
+            }
         };
-        let user = srv.db.catalog().ok().and_then(|c| sso::user(&c, &name).cloned());
-        let Some(u) = user else { return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one.")) };
+        let user = srv.db.catalog().ok().and_then(|c| sso.user_named(&c, &name).cloned());
+        let Some(u) = user else {
+            refused::note(&name, &self.peer(v, r).client.to_string(), "single sign-on", "there is no such user");
+            return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one."));
+        };
         sso::go("/", self.logins.open(&u, encrypted) + &sso.done(encrypted))
     }
 }

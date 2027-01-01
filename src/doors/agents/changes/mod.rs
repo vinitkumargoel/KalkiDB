@@ -66,6 +66,25 @@ struct Plan {
     count: i64,
     /// Some of them, as JSON.
     sample: Vec<String>,
+    /// What is changed, as `target` has it.
+    on: Vec<u8>,
+}
+/// Which collection or view has this name, and which index: another one may have it when a person approves something.
+pub(super) fn target(srv: &Server, db: &str, coll: &str, index: Option<&str>) -> Res<Vec<u8>> {
+    let Some(found) = srv.db.any(&format!("{db}.{coll}"))? else { return Ok(EMPTY.to_vec()) };
+    Ok(doc(|o| {
+        match &found.options().view {
+            Some(v) => o.doc("view", &doc(|o| {
+                o.str("on", &v.on);
+                o.raw(ARRAY, b"pipeline", &v.pipeline);
+            })),
+            None => crate::storage::oplog::uuid(o, "uuid", &found.uuid),
+        }
+        if let Some(name) = index {
+            o.str("index", name);
+            o.doc("spec", &found.read().idx.iter().find(|i| i.def.name == name).map_or(EMPTY.to_vec(), |i| i.def.to_doc()));
+        }
+    }))
 }
 /// Where the agent wants to change something, and whether it has to ask.
 fn place(c: &mut Call, kind: usize) -> Res<(String, String, Mode)> {
@@ -125,7 +144,7 @@ pub fn insert(c: &mut Call) -> Res<String> {
     }
     let asked = format!("{{\"documents\":[{}]}}", docs.iter().map(|d| text(d)).collect::<Vec<_>>().join(","));
     let count = docs.len() as i64;
-    settle(c, mode, Plan { kind: 0, act: "insert", db, coll, run: doc(|o| o.raw(ARRAY, b"docs", &array(docs))), asked, count, sample: vec![] })
+    settle(c, mode, Plan { kind: 0, act: "insert", db, coll, run: doc(|o| o.raw(ARRAY, b"docs", &array(docs))), asked, count, sample: vec![], on: EMPTY.to_vec() })
 }
 pub fn update(c: &mut Call) -> Res<String> {
     let (db, coll, mode) = place(c, 1)?;
@@ -150,7 +169,7 @@ pub fn update(c: &mut Call) -> Res<String> {
         o.raw(t, b"update", &change);
         o.raw(ARRAY, b"ids", &V::array(ids).b);
     });
-    settle(c, mode, Plan { kind: 1, act: "update", db, coll, run, asked, count, sample })
+    settle(c, mode, Plan { kind: 1, act: "update", db, coll, run, asked, count, sample, on: EMPTY.to_vec() })
 }
 pub fn delete(c: &mut Call) -> Res<String> {
     let (db, coll, mode) = place(c, 2)?;
@@ -163,7 +182,7 @@ pub fn delete(c: &mut Call) -> Res<String> {
         o.doc("filter", &filter);
         o.raw(ARRAY, b"ids", &V::array(ids).b);
     });
-    settle(c, mode, Plan { kind: 2, act: "delete", db, coll, run, asked, count, sample })
+    settle(c, mode, Plan { kind: 2, act: "delete", db, coll, run, asked, count, sample, on: EMPTY.to_vec() })
 }
 /// A plan that is one command.
 fn command(kind: usize, act: &'static str, db: String, coll: String, asked: &[u8], count: i64, f: impl FnOnce(&mut Vec<u8>)) -> Plan {
@@ -176,7 +195,7 @@ fn command(kind: usize, act: &'static str, db: String, coll: String, asked: &[u8
             }),
         )
     });
-    Plan { kind, act, db, coll, run, asked: text(asked), count, sample: vec![] }
+    Plan { kind, act, db, coll, run, asked: text(asked), count, sample: vec![], on: EMPTY.to_vec() }
 }
 pub fn create_collection(c: &mut Call) -> Res<String> {
     let (db, coll, mode) = place(c, 3)?;
@@ -274,14 +293,18 @@ impl Plan {
         })
     }
 }
+/// What a change in the trail was about when it was asked for.
+fn target_of(d: &[u8]) -> Vec<u8> {
+    get(d, b"run").filter(|r| r.t == BIN).map_or(vec![], |r| opt_doc(&r.v[5..], "on").to_vec())
+}
 /// The number of the same change, if it waits for a person already. An error if too many do.
 fn waits_already(c: &Call, p: &Plan) -> Res<Option<String>> {
     let mine = doc(|o| {
         o.str("agent", &c.agent.key.id);
         o.str("state", "waiting");
     });
-    let all = list(c.srv, WRITES, &mine, &["run", "sample"], &doc(|o| o.i32("at", 1)), 0, MOST_WAITING)?;
-    let same = |d: &&Vec<u8>| [("act", p.act), ("db", &p.db), ("coll", &p.coll)].iter().all(|(k, v)| opt_str(d, k) == Some(v)) && p.kind > 0 && opt_str(d, "asked") == Some(&p.asked);
+    let all = list(c.srv, WRITES, &mine, &["sample"], &doc(|o| o.i32("at", 1)), 0, MOST_WAITING)?;
+    let same = |d: &&Vec<u8>| [("act", p.act), ("db", &p.db), ("coll", &p.coll)].iter().all(|(k, v)| opt_str(d, k) == Some(v)) && p.kind > 0 && opt_str(d, "asked") == Some(&p.asked) && target_of(d) == p.on;
     if let Some(d) = all.iter().find(same) {
         return Ok(Some(opt_str(d, "_id").unwrap_or("").into()));
     }
@@ -291,11 +314,19 @@ fn waits_already(c: &Call, p: &Plan) -> Res<Option<String>> {
     Ok(None)
 }
 /// Makes the change, or leaves it to a person.
-fn settle(c: &mut Call, mode: Mode, p: Plan) -> Res<String> {
+fn settle(c: &mut Call, mode: Mode, mut p: Plan) -> Res<String> {
     if p.count == 0 && matches!(p.kind, 1 | 2) {
         return Ok("The filter finds no document, so nothing was changed.".into());
     }
     let srv = c.srv;
+    if p.act != "create collection" {
+        let index = opt_str(opt_doc(&p.run, "command"), "index").map(str::to_string);
+        p.on = target(srv, &p.db, &p.coll, index.as_deref())?;
+        p.run = doc(|o| {
+            iter(&p.run).for_each(|e| o.el(&e));
+            o.doc("on", &p.on);
+        });
+    }
     tidy(srv)?;
     let id = hex(&random_bytes::<8>());
     let waits = mode == Mode::Ask;
@@ -363,6 +394,7 @@ pub fn check_approval(c: &mut Call) -> Res<String> {
         "refused" => quoted_data("Refused by a person. Nothing was changed. Don't ask for the same again. The reason:", why.as_bytes(), ""),
         "expired" => "Nobody has decided in 24 hours, so this was given up. Nothing was changed.".into(),
         "interrupted" => "The server stopped while this change was being made, so some of it may be done. Read the documents to see.".into(),
-        _ => format!("Approved, but it failed after {} document(s): {why}", m.done),
+        // (what the database says can repeat what stands in documents)
+        _ => quoted_data(&format!("Approved, but it failed after {} document(s). The error:", m.done), why.as_bytes(), ""),
     })
 }

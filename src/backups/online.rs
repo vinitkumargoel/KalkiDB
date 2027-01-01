@@ -205,7 +205,7 @@ pub fn restore(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     // on a thread of its own, since the commands on it begin and end as those of a client do
     let r = std::thread::scope(|s| {
         s.spawn(|| {
-            let mut to = Live { srv, sess: mine, made: vec![] };
+            let mut to = Live { srv, sess: mine, made: vec![], stored: 0 };
             let r = bring_over(&mut to, &ask, &stage);
             if r.is_err() {
                 to.undo();
@@ -237,11 +237,20 @@ struct Live<'a> {
     srv: &'a Server,
     sess: Session,
     /// The collections that this restore has made, as database and name.
-    made: Vec<(String, String)>,
+    made: Vec<Made>,
+    /// How many documents the last insert has put there, also if it failed.
+    stored: i64,
+}
+struct Made {
+    db: String,
+    name: String,
+    /// Documents of the restore's own.
+    docs: i64,
 }
 impl Live<'_> {
     fn ask(&mut self, command: &[u8]) -> Res<Vec<u8>> {
         let o = run(self.srv, &mut self.sess, command).map_or_else(|| bad("the server can't read a command of the restore"), Ok)?;
+        self.stored = opt_int(&o, "n", 0);
         if !get(&o, b"ok").is_some_and(|x| x.truthy()) {
             return err(opt_int(&o, "code", 1) as i32, opt_str(&o, "errmsg").unwrap_or("").to_string());
         }
@@ -265,7 +274,17 @@ impl Live<'_> {
     }
     /// Takes away what a restore that failed has made: nothing that was there before.
     fn undo(&mut self) {
-        for (db, name) in std::mem::take(&mut self.made) {
+        for Made { db, name, docs } in std::mem::take(&mut self.made) {
+            let there = self.ask(&doc(|o| {
+                o.str("count", &name);
+                o.str("$db", &db);
+            }));
+            // somebody else has written there, and was told that it is done
+            if there.is_ok() && self.stored > docs {
+                let m = format!("restore: {db}.{name} was not deleted after the restore failed, as somebody has written to it meanwhile. It holds only a part of what is in the backup");
+                crate::base::report::say('W', "COMMAND", &m);
+                continue;
+            }
             let r = self.ask(&doc(|o| {
                 o.str("drop", &name);
                 o.str("$db", &db);
@@ -410,14 +429,17 @@ fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
             b"docs" => {
                 let Some(c) = at.and_then(|n| colls.get(n)) else { return bad("the process that reads the backup sent something else") };
                 let count = first.items().count() as i64;
-                to.ask(&doc(|o| {
+                let put = to.ask(&doc(|o| {
                     o.str("insert", &c.name);
                     o.raw(ARRAY, b"documents", first.v);
                     o.bool("bypassDocumentValidation", true);
                     // an empty timestamp is what the document had, and not a wish for the time
                     o.bool("bypassEmptyTsReplacement", true);
                     o.str("$db", &c.into);
-                }))?;
+                }));
+                let stored = to.stored;
+                to.made.iter_mut().filter(|m| m.db == c.into && m.name == c.name).for_each(|m| m.docs += stored);
+                put?;
                 note(|s| s.documents += count);
             }
             b"done" => {
@@ -467,7 +489,7 @@ fn make(to: &mut Live, colls: &[Coll]) -> Res<()> {
                 o.str("$db", &c.into);
             }))?;
         }
-        to.made.push((c.into.clone(), c.name.clone()));
+        to.made.push(Made { db: c.into.clone(), name: c.name.clone(), docs: 0 });
         if c.view {
             note(|s| s.done += 1);
         }
@@ -530,7 +552,7 @@ fn utf8(p: &Path) -> Res<&str> {
 fn send(request: &[u8], out: &mut impl Output) -> Res<()> {
     let (db, mut notes) = open_backup(request)?;
     let srv = Server::new(db, None, false, 0, None, 1, None);
-    let mut from = Live { srv: &srv, sess: Session::new(Arc::new(Who::default()), true, true), made: vec![] };
+    let mut from = Live { srv: &srv, sess: Session::new(Arc::new(Who::default()), true, true), made: vec![], stored: 0 };
     let (database, collection) = (opt_str(request, "database"), opt_str(request, "collection"));
     let databases = from.ask(&doc(|o| {
         o.i32("listDatabases", 1);

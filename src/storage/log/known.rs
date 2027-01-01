@@ -14,6 +14,8 @@ use crate::base::sys::{self, FileExt};
 use crate::types::bson::rd32;
 use std::sync::atomic::{AtomicU32, Ordering::*};
 use super::{Log, RHDR, SEG, SHDR, SLOTS, SegInfo, packed, shrink};
+use super::list::list_sum;
+use super::map::SPARE;
 use super::memory::in_memory;
 use super::record::{Stamp, rec_size};
 use crate::storage::lazy::{long, num};
@@ -38,8 +40,10 @@ impl Log {
         if self.synced() < self.written() || self.gone() || !t.left.is_empty() || !t.sealed.is_empty() {
             return Ok(None);
         }
-        if t.seq > 0 && names(&t.file)? < 2 && t.file.metadata()?.len() != t.pos {
-            t.file.set_len(t.pos)?; // the next start would, and then it would be another file for the one after it
+        if t.seq > 0 && names(&t.file)? < 2 && t.file.metadata()?.len() > t.pos + SPARE {
+            // The next start would, and then it would be another file for the one after it. A little room stays, as the disk may be full by
+            // then, and even what makes room has to be written down.
+            t.file.set_len(t.alloc.min(t.pos + SPARE).max(t.pos))?;
             t.file.sync_all()?;
         }
         let mut o = vec![];
@@ -110,6 +114,7 @@ impl Log {
         #[cfg(feature = "embed")]
         crate::base::fail::watch(log.base, SEG as usize * log.slots, super::unreadable);
         log.has_list.store(k.list.is_some(), Relaxed);
+        log.list_sum.store(list_sum(dir), Relaxed);
         *log.listed.get_mut().unwrap() = k.listed;
         if let Some((slot, seq, ..)) = &last {
             log.newest.store(seq * SLOTS as u64 + *slot as u64, Relaxed);

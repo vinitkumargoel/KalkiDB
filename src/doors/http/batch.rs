@@ -239,16 +239,25 @@ fn with_concern(mut all: Vec<u8>, commit: &[u8]) -> Vec<u8> {
 /// All commands as one transaction: each is done, or none. It has the replies only if all is done; otherwise the first error, and
 /// which command had it.
 fn together(c: &Caller, run: &mut Runner, batch: &Batch) -> Answer {
-    let id = doc(|o| o.bin("id", 4, &random_bytes::<16>()));
+    let (own, last) = c.places.session(c.app);
+    let id = doc(|o| o.bin("id", 4, &own));
+    run.own = Some(own);
     let mut number = 0;
     loop {
         number += 1;
-        match (Try { batch, id: &id, number }).go(run) {
-            Ok((status, d)) => return write(c.r, status, d),
-            Err(e) if e.passes() && number < AGAIN && run.left() > 0 && (c.there)() => {
-                std::thread::sleep(Duration::from_millis((number * number + random_bytes::<1>()[0] as i64 % 8) as u64));
-            }
-            Err(e) => return write(c.r, status(&e.error), e.reply()),
+        let r = Try { batch, id: &id, number: last + number }.go(run);
+        let again = matches!(&r, Err(e) if e.passes()) && number < AGAIN && run.left() > 0 && (c.there)();
+        if again {
+            std::thread::sleep(Duration::from_millis((number * number + random_bytes::<1>()[0] as i64 % 8) as u64));
+            continue;
         }
+        // (it may still be busy with what nobody knows the end of)
+        if matches!(r, Ok(("200 OK", _))) || r.is_err() && run.left() > 0 {
+            c.places.session_done(c.app, (own, last + number));
+        }
+        return match r {
+            Ok((status, d)) => write(c.r, status, d),
+            Err(e) => write(c.r, status(&e.error), e.reply()),
+        };
     }
 }

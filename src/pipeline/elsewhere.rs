@@ -111,6 +111,17 @@ pub struct Temp {
     name: String,
     /// How many documents it was given.
     n: i64,
+    /// What the one it is to replace was like.
+    old: (Vec<u8>, Vec<Vec<u8>>),
+}
+/// The collection that $out is to replace has other indexes or options than it had, or is gone.
+pub fn changed<T>(ns: &str) -> Res<T> {
+    err(COMMAND_FAILED, format!("the indexes or options of the target collection {ns} changed during processing"))
+}
+/// Options and indexes of a collection, if there is one.
+fn look(at: &dyn Elsewhere, db: &str, coll: &str) -> Res<(Vec<u8>, Vec<Vec<u8>>)> {
+    let c = listed(at, db, coll)?;
+    Ok((c.as_ref().map_or(vec![], |c| opt_doc(c, "options").to_vec()), indexes(at, db, coll)?.unwrap_or_default()))
 }
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -166,6 +177,7 @@ impl Temp {
             }
             (None, _) => None,
         };
+        let look = look(&**at, db, coll)?;
         let name = format!("{prefix}{}", crate::base::hash::hex(&random_bytes::<16>()));
         at.command(db, &doc(|o| {
             o.str("create", &name);
@@ -174,8 +186,8 @@ impl Temp {
                 o.doc("timeseries", s);
             }
         }))?;
-        let t = Temp { at: at.clone(), db: db.into(), name, n: 0 };
-        let specs: Vec<V> = indexes(&**at, db, coll)?.unwrap_or_default().iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect();
+        let t = Temp { at: at.clone(), db: db.into(), name, n: 0, old: look };
+        let specs: Vec<V> = t.old.1.iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect();
         if old.is_some() && !specs.is_empty() {
             at.command(db, &doc(|o| {
                 o.str("createIndexes", &t.name);
@@ -200,6 +212,9 @@ impl Temp {
         let d = self.at.command(&self.db, &doc(|o| o.str("count", &self.name)))?;
         if opt_int(&d, "n", -1) != self.n {
             return err(NOT_PRIMARY, "the collection being filled was dropped by a new primary");
+        }
+        if look(&*self.at, &self.db, coll)? != self.old {
+            return changed(&format!("{}.{coll}", self.db));
         }
         self.at.command("admin", &doc(|o| {
             o.str("renameCollection", &format!("{}.{}", self.db, self.name));

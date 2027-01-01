@@ -19,6 +19,22 @@ impl Folder {
             Err(_) => Err(io::Error::other(format!("{} does not exist: see whether its disk is mounted", self.root.display()))),
         }
     }
+    /// Deletes files that were never finished.
+    fn sweep_dir(dir: &Path, older: i64) -> io::Result<()> {
+        for f in std::fs::read_dir(dir)? {
+            let f = f?;
+            let m = match f.metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                r => r?,
+            };
+            if m.is_dir() {
+                Folder::sweep_dir(&f.path(), older)?;
+            } else if f.file_name().to_str().is_some_and(|n| n.starts_with('.') && n.ends_with(".part")) && m.modified()?.elapsed().is_ok_and(|t| t.as_millis() as i64 > older) {
+                _ = std::fs::remove_file(f.path());
+            }
+        }
+        Ok(())
+    }
     fn walk(&self, dir: &Path, name: &str, out: &mut Vec<Item>) -> io::Result<()> {
         let files = match std::fs::read_dir(dir) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -102,6 +118,10 @@ impl Place for Folder {
         }
         v.sort_unstable();
         Ok(v)
+    }
+    fn sweep(&self, older: i64) -> io::Result<()> {
+        self.there()?;
+        Folder::sweep_dir(&self.root, older)
     }
     fn delete(&self, name: &str) -> io::Result<()> {
         let path = self.root.join(name);

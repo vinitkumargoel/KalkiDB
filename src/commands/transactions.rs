@@ -50,7 +50,7 @@ pub fn asked(cx: &Cx) -> Res<Option<(Key, i64, bool, bool)>> {
 }
 /// How many sessions with writes or transactions there may be: what `maxSessions` says, but on a small machine no more than fit into a
 /// 32nd of its memory.
-fn most_sessions() -> usize {
+pub fn most_sessions() -> usize {
     /// What one takes.
     const EACH: usize = 300;
     (params::int("maxSessions").max(1) as usize).min(work::machine() as usize / 32 / EACH)

@@ -367,7 +367,8 @@ fn load(o: &Options) -> Result<Loaded, String> {
     if o.optional {
         check = check.allow_unauthenticated();
     }
-    let check = check.build().map_err(|e| format!("{}: {e}", if o.crl.is_empty() { &ca } else { &o.crl }))?;
+    let old = |e: &dyn std::fmt::Display| if !o.crl.is_empty() && e.to_string().contains("ParseError") { ". Only lists of version 2 can be read here. With openssl ca -gencrl, the setting crl_extensions makes one" } else { "" };
+    let check = check.build().map_err(|e| format!("{}: {e}{}", if o.crl.is_empty() { &ca } else { &o.crl }, old(&e)))?;
     let mut versions: Vec<&'static SupportedProtocolVersion> = vec![];
     if !o.is_off("TLS1_3") {
         versions.push(&rustls::version::TLS13);

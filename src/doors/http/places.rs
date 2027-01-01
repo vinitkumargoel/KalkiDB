@@ -5,7 +5,9 @@ use crate::base::work;
 use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
 use crate::doors::web_server::lock;
+use crate::types::bson::random_bytes;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +23,8 @@ const MOST_WAIT: i64 = 32;
 const SHORT: usize = 64 << 10;
 /// Open cursors of a key. One that nobody has used for so long ends when there are too many.
 pub(super) const CURSORS: usize = 100;
+/// The server keeps what it knows of a session for so long.
+const KNOWN: Duration = Duration::from_secs(30 * 60);
 const LEFT: Duration = Duration::from_secs(10);
 
 /// The bytes that the cursors of a key hold together, and those of all keys: their commands, and what was sorted or grouped for them.
@@ -50,7 +54,15 @@ struct Use {
     waiting: i64,
     looking: i64,
     open: HashMap<i64, Cursor>,
+    /// Bytes of its requests that are being read or answered.
+    bytes: usize,
+    /// Sessions of ours for its transactions that nobody uses now, and the last number that each had.
+    idle: Vec<Session>,
+    /// The sessions that it names itself, by what stands for them, and when it did so last.
+    named: HashMap<u64, Instant>,
 }
+/// A session, and the number of its last transaction.
+pub(super) type Session = ([u8; 16], i64);
 #[derive(Clone, Copy, PartialEq)]
 enum Spot {
     Runs,
@@ -124,19 +136,28 @@ fn all_run(a: &App) -> Full {
 /// Room for the bytes of a request and its answer, until that is sent.
 pub(super) struct Room {
     places: Arc<Places>,
+    key: [u8; 16],
     bytes: usize,
 }
 impl Room {
-    /// Takes so many bytes more, if there are that many beside those of others: large ones must not fill the memory together.
+    /// Takes so many bytes more, if there are that many beside those of others: large ones must not fill the memory together. One key can't
+    /// have most of it, and the last part is for what is short.
     pub fn more(&mut self, n: usize) -> bool {
         self.bytes += n;
         let all = self.places.held.fetch_add(n, SeqCst) + n;
-        all <= (work::machine() / 8).max(2 * MAX_BODY as u64) as usize || all == self.bytes
+        let own = self.places.with(self.key, |u| {
+            u.bytes += n;
+            u.bytes
+        });
+        let most = (work::machine() / 8).max(2 * MAX_BODY as u64) as usize;
+        let (whole, each) = if self.bytes <= SHORT { (most, most) } else { (most / 8 * 7, (most / 4).max(MAX_BODY + MAX_BODY / 2)) };
+        all <= whole && own <= each || all == self.bytes
     }
 }
 impl Drop for Room {
     fn drop(&mut self) {
         self.places.held.fetch_sub(self.bytes, SeqCst);
+        self.places.with(self.key, |u| u.bytes -= self.bytes);
     }
 }
 impl Places {
@@ -183,8 +204,40 @@ impl Places {
             Ok(())
         })
     }
-    pub(super) fn room(self: &Arc<Places>) -> Room {
-        Room { places: self.clone(), bytes: 0 }
+    pub(super) fn room(self: &Arc<Places>, a: &App) -> Room {
+        Room { places: self.clone(), key: a.key.user, bytes: 0 }
+    }
+
+    // ---- sessions ----
+
+    /// A session for a transaction of ours. The server keeps each for half an hour, so they are used again.
+    pub(super) fn session(&self, a: &App) -> Session {
+        self.with(a.key.user, |u| u.idle.pop()).unwrap_or_else(|| (random_bytes(), 0))
+    }
+    pub(super) fn session_done(&self, a: &App, s: Session) {
+        self.with(a.key.user, |u| {
+            if (u.idle.len() as i64) < a.once() {
+                u.idle.push(s)
+            }
+        });
+    }
+    /// A command names this session. False: the key has named so many others lately that the server would have no place for those of
+    /// anybody else soon. `most`: how many there is place for in all.
+    pub(super) fn names(&self, a: &App, id: &[u8], most: usize) -> bool {
+        let mut h = DefaultHasher::new();
+        h.write(id);
+        let (id, now) = (h.finish(), Instant::now());
+        self.with(a.key.user, |u| {
+            let most = (most / 8).clamp(16, 20_000);
+            if !u.named.contains_key(&id) && u.named.len() >= most {
+                u.named.retain(|_, t| now.duration_since(*t) < KNOWN);
+                if u.named.len() >= most {
+                    return false;
+                }
+            }
+            u.named.insert(id, now);
+            true
+        })
     }
 
     // ---- cursors ----

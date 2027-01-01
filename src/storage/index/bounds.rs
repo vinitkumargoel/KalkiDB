@@ -164,7 +164,7 @@ pub fn denied(x: &P, rule: Rule) -> Option<Vec<Iv>> {
     }
     Some(others(b))
 }
-fn is_nan(e: &El) -> bool {
+pub fn is_nan(e: &El) -> bool {
     e.is_num() && e.as_f64().is_nan()
 }
 /// The number that no other but NaN comes before.

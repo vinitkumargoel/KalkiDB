@@ -18,10 +18,12 @@ use crate::base::hash::hex;
 use crate::base::work;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::run::ask;
+use crate::engine::exec::Apart;
 use crate::storage::options::View;
 use crate::types::ejson;
 use crate::types::bson::*;
 use crate::types::json_text;
+use std::sync::Arc;
 use table::{TOOLS, may};
 
 /// One use of a tool, and what the log says of it.
@@ -111,6 +113,7 @@ impl<'a> Call<'a> {
         let (db, coll) = (db.to_string(), coll.to_string());
         self.place = Some((db.clone(), coll.clone()));
         let hide = self.reads(&db, &coll)?;
+        self.sess.apart = (!hide.is_empty()).then(|| Arc::new(Apart { fields: hide.clone(), renamed: self.view(&db, &coll).is_some_and(|v| changes_names(&v.pipeline)) }));
         Ok((db, coll, hide))
     }
     fn reads(&self, db: &str, coll: &str) -> Res<Vec<String>> {
@@ -137,7 +140,7 @@ impl<'a> Call<'a> {
             None => return Ok(false),
         };
         drop(c);
-        let mut all = vec![on.strip_prefix(&format!("{db}.")).unwrap_or(&on).to_string()];
+        let mut all = vec![on];
         sources(&pipeline, &mut all);
         for from in all {
             if self.agent.sees(db, &from).is_some_and(|h| !h.is_empty()) || self.shows_hidden(db, &from, deep + 1)? {
@@ -183,10 +186,33 @@ impl<'a> Call<'a> {
         }
         Ok(get(c, b"firstBatch").iter().flat_map(|b| b.items()).map(|d| d.v.to_vec()).collect())
     }
+    fn view(&self, db: &str, coll: &str) -> Option<View> {
+        self.srv.db.any(&format!("{db}.{coll}")).ok()??.options().view.clone()
+    }
+    /// Documents of the collection that this reads in the end, if it is a view.
+    fn size_below(&self, db: &str, coll: &str) -> Option<usize> {
+        let mut coll = coll.to_string();
+        for _ in 0..32 {
+            match self.view(db, &coll) {
+                Some(v) => coll = v.on,
+                None => return self.size(db, &coll),
+            }
+        }
+        None
+    }
+    /// Has this collection an index that finds documents by this field?
+    fn finds_by(&self, db: &str, coll: &str, field: &str) -> bool {
+        let first = |i: &crate::storage::index::Index| i.def.partial.is_none() && !i.def.hidden && iter(&i.def.key_doc).next().is_some_and(|e| e.key == field.as_bytes());
+        field == "_id" || self.srv.db.any(&format!("{db}.{coll}")).ok().flatten().is_some_and(|c| c.read().idx.iter().any(first))
+    }
     /// Documents of this collection. None: there is none, or it is a view.
     fn size(&self, db: &str, coll: &str) -> Option<usize> {
         self.srv.db.any(&format!("{db}.{coll}")).ok()?.filter(|c| !c.is_view()).map(|c| c.read().ids.count)
     }
+}
+/// May the fields of this view have other names than in the collection that it reads?
+fn changes_names(pipeline: &[u8]) -> bool {
+    iter(pipeline).any(|s| iter(s.v).any(|e| !matches!(e.key, b"$match" | b"$sort" | b"$limit" | b"$skip" | b"$unset")))
 }
 /// The other collections that the stages of a view read, at any depth.
 fn sources(pipeline: &[u8], all: &mut Vec<String>) {

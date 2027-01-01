@@ -155,6 +155,8 @@ pub(super) fn answer(door: &Door, srv: &Server, a: &Agent, r: &Request, from: &P
     };
     json_answer("200 OK", format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#))
 }
+/// An answer can have so many bytes more than its data, and an error so many letters.
+const ROOM: usize = 4000;
 /// Uses a tool and writes that into the log. The text of the answer, and whether it says that something failed.
 fn call(door: &Door, srv: &Server, a: &Agent, from: &Peer, client: &str, params: &[u8]) -> Result<(String, bool), Wrong> {
     let Some(name) = opt_str(params, "name") else { return Err(Wrong::new(BAD, PARAMS, "params.name is needed")) };
@@ -185,12 +187,15 @@ fn call(door: &Door, srv: &Server, a: &Agent, from: &Peer, client: &str, params:
     if !known {
         return Err(Wrong::new("200 OK", PARAMS, format!("Unknown tool: {name}")));
     }
+    let most = a.bytes();
     Ok(match r {
+        // (the tools for documents end in time by themselves)
+        Ok(text) if text.len() > most + ROOM => (format!("The answer is larger than the {} KB that you may get. Ask for less.", most / 1024), true),
         Ok(text) => (text, false),
         Err(e) if e.code == TIMEOUT => (format!("This took longer than the {} seconds that you have for a call. Filter on an indexed field, or ask for less.", a.seconds()), true),
         // (it may repeat what stands in a document)
-        Err(e) if c.refusal.as_ref().is_some_and(|m| e.msg.contains(m.trim_end_matches('.'))) => (tools::quoted_data("The database refused this.", e.msg.as_bytes(), ""), true),
-        Err(e) => (e.msg, true),
+        Err(e) if c.refusal.as_ref().is_some_and(|m| e.msg.contains(m.trim_end_matches('.'))) => (tools::quoted_data("The database refused this.", tools::short(&e.msg, most.min(ROOM)).as_bytes(), ""), true),
+        Err(e) => (tools::short(&e.msg, most.min(ROOM)), true),
     })
 }
 /// What the log says of a call, beside who made it.

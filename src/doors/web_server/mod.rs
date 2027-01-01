@@ -46,7 +46,7 @@ pub struct Rules {
     /// Only for a service that programs use, each with a key.
     pub programs: Option<Programs>,
 }
-/// Who comes to such a service has a place among `most` only once Visit::known has been called: before that, there are places for
+/// Who comes to such a service has a place among `most` only once Visit::known_as has been called: before that, there are places for
 /// strangers. With other services the web server sees to that as soon as it has the head of a request. A connection may stay after any answer, and requests may ask for the head alone, or have a body that comes in pieces.
 pub struct Programs {
     /// The whole answer, head and body, for a request that finds no place. Nothing of it has been read.
@@ -173,7 +173,7 @@ impl Site {
         let whole = self.service.rules().most;
         let most = if from.is_loopback() { whole } else { whole / 4 * 3 };
         let guests = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
-        let known = matches!(who, Who::Known | Who::Asks(_) | Who::Key(_));
+        let known = matches!(who, Who::Asks(_) | Who::Key(_));
         let (n, flow) = Some(()).filter(|_| !self.quits()).and_then(|_| self.crowd.enter(sock, who, most, whole, guests))?;
         Some((Place::Busy(n, known), flow))
     }

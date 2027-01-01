@@ -22,7 +22,7 @@ pub use document::emit;
 pub use find::{check_live, find_any, find_coll, matches};
 pub use planning::in_order;
 pub use query::Query;
-pub use rules::{Listed, Rules, Settings, set_rules};
+pub use rules::{Apart, Listed, Rules, Settings, set_rules};
 pub use run::{Limits, Run, begin, limit};
 pub use scan::{MANY, TRIES};
 pub use writes::{FEW, Target, change_many, change_one, exists_locked, list, remove_many, warm};

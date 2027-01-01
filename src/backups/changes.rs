@@ -35,6 +35,8 @@ const TURN: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 
 type Next = (u64, u64);
 /// It has to be looked for.
 const NOWHERE: Next = (0, 0);
+/// How often room is made in a place that takes nothing.
+const TRIM: Duration = Duration::from_secs(60);
 const LACKS: &str = "this member lacks what another one has saved already";
 
 /// Where the thread is.
@@ -80,10 +82,13 @@ pub(super) struct Follower<'a> {
     srv: &'a Server,
     at: Option<At>,
     writer: Writer,
+    /// When it last saw that the place still holds what was saved before, and when it last made room there because something failed.
+    looked: Instant,
+    trimmed: Option<Instant>,
 }
 impl<'a> Follower<'a> {
     pub(super) fn new(keeper: &'a Keeper, srv: &'a Server) -> Follower<'a> {
-        Follower { keeper, srv, at: None, writer: Writer::default() }
+        Follower { keeper, srv, at: None, writer: Writer::default(), looked: Instant::now(), trimmed: None }
     }
     /// Saves the changes for as long as the server runs.
     pub(super) fn run(mut self) {
@@ -98,6 +103,11 @@ impl<'a> Follower<'a> {
             let last = k.is_over(); // one more round, for what came last
             match self.round() {
                 Err(Halt::Fails(e)) => {
+                    // it may be that the place is full, and that it holds much that is too old
+                    if let Some(at) = self.at.as_ref().filter(|_| self.trimmed.is_none_or(|t| t.elapsed() > TRIM) && !last) {
+                        self.trimmed = Some(Instant::now());
+                        super::full::make_room(k, self.srv, &at.archive, &at.line);
+                    }
                     // the place may be another one when it is back
                     self.at = None;
                     k.set_reach(None);
@@ -126,6 +136,12 @@ impl<'a> Follower<'a> {
     fn round(&mut self) -> Result<(), Halt> {
         let (k, srv) = (self.keeper, self.srv);
         let set = standing(srv)?;
+        // what is written into a place that has lost the rest could never be brought back
+        let often = Duration::from_secs((10 * k.plan.every).clamp(5, 60));
+        if let Some(a) = self.at.as_ref().filter(|_| self.looked.elapsed() > often) {
+            a.archive.still(&a.line)?;
+            self.looked = Instant::now();
+        }
         let archive = match &self.at {
             Some(a) => a.archive.clone(),
             None => open(k, srv)?,
@@ -142,8 +158,18 @@ impl<'a> Follower<'a> {
             Some(a) => a,
             None => {
                 let line = Finding { keeper: k, srv, archive: &archive, limit, primary }.line(set.as_ref())?;
-                let full = archive.fulls(&line.line)?.last().map_or(0, |f| f.wall);
+                let fulls = archive.fulls(&line.line)?;
+                let full = fulls.last().map_or(0, |f| f.wall);
                 k.note(|s| s.full = full);
+                if set.is_some() && full > 0 && k.status().gap.is_none() {
+                    // an earlier run may have left a gap that no full backup has closed yet
+                    let end = super::archive::spans(&fulls, &archive.parts(&line.line)?).last().map_or(0, |s| if s.to.ts < line.done.ts { second_of(&s.to) } else { 0 });
+                    if end > 0 {
+                        k.note(|s| s.gap = Some((end, now)));
+                        k.ask_full();
+                    }
+                }
+                self.looked = Instant::now();
                 self.at.insert(line)
             }
         };
@@ -198,11 +224,17 @@ impl<'a> Follower<'a> {
             // the rest is not on the disk yet, or no majority has it
             _ => second_of(&at.done).max(s.upto),
         };
+        let gap = s.gap.filter(|g| s.full <= g.1);
+        let upto = gap.map_or(upto, |g| upto.min(g.0));
         self.writer.sign(srv, at, upto)?;
         let changes = if at.done.ts >= newest { now } else { second_of(&at.done).max(s.changes) };
+        k.note(|s| s.gap = s.gap.filter(|g| s.full <= g.1));
         k.note(|s| (s.upto, s.changes) = (upto, if set.is_some() { changes } else { 0 }));
         if s.full == 0 {
             return Err(Halt::Waits("the first full backup is not done yet, and nothing can be restored without one".into()));
+        }
+        if let Some(g) = gap {
+            return Err(Halt::Waits(format!("changes after {} are missing, and nothing later can be restored before the next full backup is done", time(g.0))));
         }
         Ok(())
     }
@@ -340,6 +372,8 @@ fn skip(k: &Keeper, srv: &Server, at: &mut At, limit: u64) {
             k.plan.to
         ),
     );
+    let since = second_of(&was);
+    k.note(|s| s.gap = Some((s.gap.map_or(since, |g| g.0.min(since)), now_ms())));
     k.ask_full();
 }
 /// The last whole group of records that is not newer than `limit`, and where the log goes on behind it.
@@ -440,6 +474,7 @@ impl Finding<'_> {
     }
     fn about(&self, own: &[u8], name: &str) -> Vec<u8> {
         doc(|o| {
+            o.str("archive", &self.archive.id);
             o.bin("set", 0, own);
             o.str("name", name);
             o.str("host", &self.srv.host());

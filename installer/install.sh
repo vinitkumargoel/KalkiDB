@@ -25,7 +25,7 @@ data=/var/lib/kalkidb
 
 # One service can't come from both: updates of the package would change files that nobody uses any more
 if [ -e /usr/lib/systemd/system/kalkidb.service ] || [ -e /lib/systemd/system/kalkidb.service ]; then
-    fail "KalkiDB is here already, from its package. Update that, or remove it first, which keeps data and settings: sudo apt remove kalkidb, or sudo dnf remove kalkidb"
+    fail "KalkiDB is here already, from its package. Update that, or remove it first, which keeps data and settings: sudo apt remove kalkidb, or sudo dnf remove kalkidb (which renames the settings, and this script takes them over)"
 fi
 
 # before anything is changed: does it run here?
@@ -79,7 +79,13 @@ chmod -R u=rwX,go=rX "$share"
 [ -d "$data" ] || { mkdir -p "$data"; chown kalkidb:kalkidb "$data"; chmod 700 "$data"; }
 if [ ! -e "$conf" ]; then
     mkdir -p "${conf%/*}"
-    cp "$here/kalkidb.conf" "$conf"
+    # dnf gives the settings of a package that it removes another name. They say where the data is
+    if [ -e "$conf.rpmsave" ]; then
+        cp "$conf.rpmsave" "$conf"
+        echo "Took over the settings of the package from $conf.rpmsave"
+    else
+        cp "$here/kalkidb.conf" "$conf"
+    fi
     # it may hold a password
     chown 0:0 "$conf"
     chmod 600 "$conf"

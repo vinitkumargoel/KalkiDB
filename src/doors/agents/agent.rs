@@ -53,8 +53,11 @@ pub struct Agent {
 }
 /// Is one of these paths the other, or inside it?
 pub fn overlap(a: &str, b: &str) -> bool {
-    let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'));
     within(a, b) || within(b, a)
+}
+/// Is `a` the same as `b`, or inside it?
+fn within(a: &str, b: &str) -> bool {
+    a.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with('.'))
 }
 impl Agent {
     /// None: an ordinary user.
@@ -147,8 +150,9 @@ impl Agent {
         let mut hide: Vec<&str> = all.flat_map(|a| a.hide.iter().map(|h| &h[..])).collect();
         // a path and one inside it can't both be taken out
         hide.sort_unstable();
-        hide.dedup_by(|b, a| overlap(a, b));
-        Some(hide)
+        hide.dedup();
+        let whole: Vec<&str> = hide.iter().copied().filter(|h| !hide.iter().any(|o| o != h && within(h, o))).collect();
+        Some(whole)
     }
     /// May it do this (a place in changes::ACTS) to this collection? What is said of the collection counts more than what is said of its
     /// database. Where something is hidden nothing can be changed, because the answers would tell of it.
@@ -228,6 +232,9 @@ fn check_access(x: &Access, all: &[Access]) -> Res<()> {
     let wrong = |h: &&String| h.len() > 200 || h.chars().any(char::is_control) || h.split('.').any(|p| p.is_empty() || p.starts_with('$'));
     if let Some(h) = x.hide.iter().find(wrong) {
         return bad(format!("\"{h}\" is no name of a field."));
+    }
+    if let Some(h) = x.hide.iter().find(|h| h.split('.').skip(1).any(|p| p.bytes().all(|c| c.is_ascii_digit()))) {
+        return bad(format!("\"{h}\" has a number in it. Single items of an array can't be hidden: leave the number out, and the field is hidden in all of them, or hide the whole array."));
     }
     if x.hide.len() > MOST_HIDDEN {
         return bad(format!("At most {MOST_HIDDEN} fields can be hidden in one entry."));

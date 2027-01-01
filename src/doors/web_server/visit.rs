@@ -171,11 +171,7 @@ impl Visit {
     pub fn gone(&self) -> bool {
         crate::base::sys::ended(&self.sock)
     }
-    /// Whoever it is has shown a key, and gets one of the places that strangers can't take. False: there is none.
-    pub fn known(&mut self) -> io::Result<bool> {
-        self.known_as(Who::Known)
-    }
-    /// The same for one of whom it is said who he is, as each kind can have a part of the places only. Addresses there are those that send
+    /// Whoever it is gets one of the places that strangers can't take. False: there is none. Each kind can have a part of them only. Addresses there are those that send
     /// the request, which a proxy may have passed on.
     pub fn known_as(&mut self, who: Who) -> io::Result<bool> {
         let Some((place, flow)) = self.site.admit(&self.sock, who, self.peer.client) else { return Ok(false) };

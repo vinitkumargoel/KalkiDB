@@ -197,6 +197,7 @@ impl<'a> Cx<'a> {
     /// where the server does something by itself that is no command.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(srv: &'a Server, sess: &'a mut Session, stats: &'a Stats, body: &'a [u8], seqs: &'a [(&'a str, &'a [u8])], db: &'a str, (command, name): (&'static Command, &'a str), arg: El<'a>, run: Run, until: Option<Instant>) -> Cx<'a> {
+        let run = Run { apart: sess.apart.clone(), ..run };
         let wait = Wait { until, news: None, more: false };
         Cx {
             srv,

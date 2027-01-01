@@ -30,6 +30,10 @@ pub(super) trait Place: Send + Sync {
     fn groups(&self, under: &str) -> io::Result<Vec<String>>;
     /// It need not be there.
     fn delete(&self, name: &str) -> io::Result<()>;
+    /// Deletes what a server has left that was killed while it wrote, if it is older than so many milliseconds.
+    fn sweep(&self, _older: i64) -> io::Result<()> {
+        Ok(())
+    }
 }
 /// The place that an option names.
 pub(super) fn open(at: &str) -> io::Result<Box<dyn Place>> {

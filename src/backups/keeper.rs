@@ -49,6 +49,9 @@ pub(super) struct Status {
     pub(super) making: i64,
     /// Up to when everything is saved, by this server's clock.
     pub(super) upto: i64,
+    /// Up to when everything can be brought back, and since when that is known, where changes after it are missing. Only a full backup that
+    /// begins later ends this.
+    pub(super) gap: Option<(i64, i64)>,
     /// The same for the changes alone, without the content of files that they name.
     pub(super) changes: i64,
     /// Bytes of stored files that are still to be looked at, or sent.

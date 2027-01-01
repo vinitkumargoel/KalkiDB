@@ -3,7 +3,7 @@ use super::make::{Change, make};
 use super::trail::{MAX_DOC, array, boot, days, list, rows, set, text, tidy};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
-use crate::commands::cmd::{Server, Session};
+use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
 use crate::commands::trail::{CHANGES, WRITES};
 use crate::doors::agents::tools::short;
@@ -27,7 +27,7 @@ fn right(act: &str) -> &'static str {
 pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     tidy(srv)?;
     match opt_str(body, "do").unwrap_or("") {
-        "writes" => put_writes(srv, body, o),
+        "writes" => put_writes(srv, sess, body, o),
         "write" => put_write(srv, sess, body, o),
         "approve" => decide(srv, sess, by, body, true, o),
         "refuse" => decide(srv, sess, by, body, false, o),
@@ -37,8 +37,18 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
 fn by_id(id: &str) -> Vec<u8> {
     doc(|o| o.str("_id", id))
 }
+/// May this user read the collection that a change is about?
+fn reads(cx: &Cx, d: &[u8]) -> bool {
+    match (opt_str(d, "db"), opt_str(d, "coll")) {
+        (Some(db), Some(coll)) => cx.may(&On::Ns(db, coll), "find"),
+        _ => true,
+    }
+}
+fn without(d: &[u8], keys: &[&[u8]]) -> Vec<u8> {
+    doc(|o| iter(d).filter(|e| !keys.contains(&e.key)).for_each(|e| o.el(&e)))
+}
 /// The latest changes, without their documents.
-fn put_writes(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+fn put_writes(srv: &Server, sess: &mut Session, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let q = doc(|o| {
         for k in ["agent", "state"] {
             if let Some(v) = opt_str(body, k) {
@@ -48,6 +58,9 @@ fn put_writes(srv: &Server, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     });
     // what was asked for may be long, and is shown one by one
     let all = list(srv, WRITES, &q, &["run", "boot", "asked", "sample"], &doc(|o| o.i32("at", -1)), 0, opt_int(body, "most", 100).clamp(1, 1000))?;
+    // (why one failed is told by the database, and can hold parts of documents)
+    let sees = run::with_rights(srv, sess, body, "admin", |cx| Ok(all.iter().map(|d| reads(cx, d)).collect::<Vec<_>>()))?;
+    let all = all.into_iter().zip(sees).map(|(d, sees)| if sees || opt_str(&d, "state") == Some("refused") { d } else { without(&d, &[b"why"]) });
     o.raw(ARRAY, b"writes", &array(all));
     o.int("days", days());
     Ok(())
@@ -58,10 +71,8 @@ fn put_write(srv: &Server, sess: &mut Session, body: &[u8], o: &mut Vec<u8>) -> 
     let all = list(srv, WRITES, &by_id(id), &["run", "boot"], EMPTY, 0, 1)?;
     let Some(d) = all.first() else { return bad("The trail has no such change.") };
     // whoever may not read the collection doesn't get to read it here
-    if let (Some(db), Some(coll)) = (opt_str(d, "db"), opt_str(d, "coll"))
-        && !run::with_rights(srv, sess, body, "admin", |cx| Ok(cx.may(&On::Ns(db, coll), "find")))?
-    {
-        o.doc("write", &doc(|o| iter(d).filter(|e| !matches!(e.key, b"asked" | b"sample")).for_each(|e| o.el(&e))));
+    if !run::with_rights(srv, sess, body, "admin", |cx| Ok(reads(cx, d)))? {
+        o.doc("write", &without(d, &[b"asked", b"sample", b"why"]));
         o.bool("closed", true);
         return Ok(());
     }

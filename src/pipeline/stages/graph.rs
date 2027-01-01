@@ -118,17 +118,26 @@ impl Graph {
         }
         w.mem.set(w.found.len() + w.seen.len() * 8 + w.asked.len() * 48)
     }
-    /// Gives every value the field links lead to holds: arrays whole and by item. A field that is not there does not
-    /// hold null here.
+    /// Gives every value the field links lead to holds: arrays whole and by item, as a filter does. A field that is
+    /// not there holds null only when it is there in another item of the same array.
     fn held(&self, doc: &[u8], f: &mut dyn FnMut(&El)) {
-        self.to.visit(doc, &mut |x| {
-            if !matches!(x.t, MISSING | UNDEF) {
+        let (mut there, mut gap) = (false, false);
+        self.to.reach(doc, &mut |x, items| {
+            if x.t == MISSING {
+                gap = true;
+                return;
+            }
+            there = true;
+            if x.t != UNDEF {
                 f(x);
             }
-            if x.t == ARRAY {
+            if x.t == ARRAY && items {
                 iter(x.v).for_each(|x| f(&x));
             }
         });
+        if there && gap {
+            f(&El { t: NULL, key: b"", v: &[] });
+        }
     }
     fn holds(&self, doc: &[u8], v: &El) -> bool {
         let mut hit = false;

@@ -1,7 +1,7 @@
 //! Tokens of the provider that a program brings along, instead of a person who signs in here: the S3 door gives a temporary key for one
 //! (doors/s3/sts.rs). Such a token comes from whoever sends it, not from the provider itself, so its signature is what counts. It is
 //! compared with the provider's own keys, which are fetched from the address that it names for that.
-use super::{Sso, TIME, fetch, lock, person_of, user};
+use super::{Sso, TIME, Turn, fetch, lock, person_of, user};
 use crate::base::base64::read_base64;
 use crate::base::clock::now_ms;
 use crate::storage::people::User;
@@ -18,11 +18,13 @@ const AGAIN: Duration = Duration::from_secs(30);
 /// How far the clocks of the provider and the server may be apart, in seconds.
 const APART: i64 = 60;
 
-/// The keys with which a provider signs, and when they were asked for last.
+/// The keys with which a provider signs, and when they were asked for last, whatever came of it.
 #[derive(Default)]
 pub(super) struct Keys {
     all: Vec<Vec<u8>>,
     asked: Option<Instant>,
+    /// When they came. After a day they don't count any more: one that the provider has taken back must end at some time.
+    came: Option<Instant>,
 }
 /// Why a token gives nothing.
 #[derive(Debug, PartialEq)]
@@ -134,35 +136,43 @@ impl Sso {
     }
     /// The user in this database that a person of the provider is.
     pub fn user<'c>(&self, cat: &'c Catalog, who: &Bearer) -> Option<&'c User> {
-        user(cat, &who.name)
+        user(cat, &who.name, &self.claim)
     }
     /// The keys of the provider. `newer`: those that are known don't fit.
     fn keys(&self, newer: bool) -> Result<Vec<Vec<u8>>, Refused> {
-        // (one request asks the provider, and the others wait for what it gets)
-        let mut k = lock(&self.keys);
-        let age = k.asked.map_or(Duration::MAX, |t| t.elapsed());
-        if age < AGAIN || age < FRESH && !newer && !k.all.is_empty() {
-            return if k.all.is_empty() { Err(Refused::Away) } else { Ok(k.all.clone()) };
+        // One request asks the provider, without keeping from the others what is known already: anyone can send a token that no key fits.
+        let known = || {
+            let mut k = lock(&self.keys);
+            if k.came.is_some_and(|t| t.elapsed() > 24 * FRESH) {
+                k.all.clear();
+            }
+            let age = k.asked.map_or(Duration::MAX, |t| t.elapsed());
+            (k.all.clone(), age < AGAIN || age < FRESH && !newer && !k.all.is_empty())
+        };
+        let given = |all: Vec<Vec<u8>>| if all.is_empty() { Err(Refused::Away) } else { Ok(all) };
+        let (all, enough) = known();
+        if enough {
+            return given(all);
         }
+        let Some(_turn) = Turn::take(&self.asks_keys) else {
+            if !newer && !all.is_empty() {
+                return Ok(all);
+            }
+            // (what the other one gets is for this one too)
+            return if self.asks_keys.wait() { given(known().0) } else { Err(Refused::Away) };
+        };
         let got = self.places().and_then(|p| fetch(&p.keys, "GET", &[], b"")).and_then(|d| {
-            let all: Vec<Vec<u8>> = get(&d, b"keys").filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter(|k| k.t == DOC).map(|k| k.v.to_vec()).collect();
-            if all.is_empty() { Err("the provider names no keys".into()) } else { Ok(all) }
+            let list = get(&d, b"keys").filter(|l| l.t == ARRAY).ok_or("the provider names no keys")?;
+            Ok(list.items().filter(|k| k.t == DOC).map(|k| k.v.to_vec()).collect::<Vec<_>>())
         });
+        let mut k = lock(&self.keys);
         k.asked = Some(Instant::now());
         match got {
-            Ok(all) => k.all = all,
-            Err(e) => {
-                crate::base::report::say('W', "ACCESS", &format!("single sign-on: the keys of the provider can't be fetched, which are asked for {} s at most: {e}", TIME.as_secs()));
-                // (after a while, a key that the provider has taken back must not count any more)
-                if age > 24 * FRESH {
-                    k.all.clear();
-                }
-                if k.all.is_empty() {
-                    return Err(Refused::Away);
-                }
-            }
+            // (none at all: it has taken all of them back)
+            Ok(all) => (k.all, k.came) = (all, k.asked),
+            Err(e) => crate::base::report::say('W', "ACCESS", &format!("single sign-on: the keys of the provider can't be fetched, which are asked for {} s at most: {e}", TIME.as_secs())),
         }
-        Ok(k.all.clone())
+        given(k.all.clone())
     }
 }
 

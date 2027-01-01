@@ -13,12 +13,18 @@ pub enum Fed {
 pub trait Feed: Send {
     /// Adds some documents, one after the other.
     fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Fed>;
+    /// So many are wanted for now. What it makes ready beyond that stays in memory until the client comes back.
+    fn want(&mut self, _n: usize) {}
     /// Is each document followed by what `$meta` knows of it?
     fn tagged(&self) -> bool {
         false
     }
     /// Gives back what it can do without while the cursor waits for its client.
     fn rest(&mut self) {}
+    /// About how much memory it keeps until it is asked again.
+    fn holds(&self) -> usize {
+        0
+    }
     /// Does it go on when it has given everything?
     fn waits(&self) -> bool {
         false

@@ -89,7 +89,8 @@ impl Strangers {
     fn hurry(&self) {
         let mut all = self.lock();
         let late = self.now().saturating_sub(PATIENCE.as_millis() as u64);
-        let list: Vec<_> = all.iter().filter(|(_, o)| (1..late).contains(&o.since.load(Relaxed))).map(|(id, _)| *id).collect();
+        // what has come and was not read yet is a delay of the server's own
+        let list: Vec<_> = all.iter().filter(|(_, o)| (1..late).contains(&o.since.load(Relaxed)) && !(o.since.load(Relaxed) + 5 * PATIENCE.as_millis() as u64 > late && sys::unread(o.fd))).map(|(id, _)| *id).collect();
         self.end(&mut all, &list);
     }
     /// Closes those who have kept an unfinished message the longest, until the others are well within the allowance.

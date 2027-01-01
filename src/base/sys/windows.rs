@@ -139,6 +139,9 @@ pub fn private_to_add(p: &Path) -> io::Result<File> {
 pub fn private_to_append(p: &Path) -> io::Result<File> {
     File::options().append(true).create(true).open(p)
 }
+pub fn private_kept(p: &Path) -> io::Result<File> {
+    File::options().write(true).create(true).truncate(false).open(p)
+}
 pub fn private_dirs(p: &Path) -> io::Result<()> {
     std::fs::create_dir_all(p)
 }
@@ -927,6 +930,11 @@ pub fn horn() -> io::Result<(Ear, Horn)> {
             return Ok((ear, horn));
         }
     }
+}
+pub fn unread(sock: Sock) -> bool {
+    let mut n = 0u32;
+    // SAFETY: n outlives the call. The callers see to it that the handle is still that of the connection.
+    unsafe { ws::ioctlsocket(sock, ws::FIONREAD, &mut n) == 0 && n > 0 }
 }
 pub fn shut(sock: Sock) {
     // SAFETY: a plain call. The callers see to it that the handle is still that of the connection.

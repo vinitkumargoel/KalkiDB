@@ -42,6 +42,8 @@ pub(super) fn reserve(most: usize) -> io::Result<(*mut u8, usize)> {
         }
     }
 }
+/// What the newest file keeps of its room when the server stops.
+pub(super) const SPARE: u64 = 64 << 10;
 impl Log {
     /// Cuts the file of a segment to `len` bytes, for writing on from there. If a backup has the file too, this one gets its own.
     pub(super) fn own_file(&self, slot: usize, file: File, len: u64, grows: bool) -> io::Result<File> {
@@ -54,6 +56,14 @@ impl Log {
             if rest.iter().all(|&b| b == 0) {
                 note_end(&file, len)?;
                 return Ok(file); // it has been cut before, or never needed to be
+            }
+        }
+        if !sys::DIRECT && !shared && !packed && m.len() > len && m.len() <= len + SPARE {
+            // the room that a clean stop has left
+            let mut rest = vec![0; (m.len() - len) as usize];
+            file.read_exact_at(&mut rest, len)?;
+            if rest.iter().all(|&b| b == 0) {
+                return Ok(file);
             }
         }
         if !shared && !packed {

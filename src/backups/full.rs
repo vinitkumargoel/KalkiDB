@@ -68,6 +68,7 @@ pub(super) fn run(k: &Keeper, srv: &Server) {
 /// Makes one. False: the server stops, or another member has taken over.
 fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<bool> {
     let (stage, wall, start) = (srv.db.dir.join(STAGE), now_ms(), Instant::now());
+    make_room(k, srv, archive, line);
     for d in [&stage, &snapshot::unfinished(&stage)] {
         // left over from a server that was killed
         match std::fs::remove_dir_all(d) {
@@ -119,9 +120,7 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach) -> Res<
     archive.vault.put_doc(&Full::name(line, wall, &end), &d)?;
     k.note(|s| (s.full, s.fulls, s.no_full) = (wall, s.fulls + 1, None));
     say('I', "BACKUP", &format!("full backup made in {}: {} MB, of which {} MB beside stored files were new, in {:.1} s", k.plan.to, bytes >> 20, sent.new >> 20, start.elapsed().as_secs_f64()));
-    if let Err(e) = trim(k, srv, archive, line) {
-        say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
-    }
+    make_room(k, srv, archive, line);
     Ok(true)
 }
 /// What a full backup consists of.
@@ -186,9 +185,16 @@ fn is_writer(k: &Keeper, srv: &Server, line: &str) -> bool {
     let d = k.reach().and_then(|r| r.archive.vault.get_doc(&writer_of(line)).ok());
     d.is_some_and(|d| opt_str(&d, "host") == Some(&own_name(srv)))
 }
+/// Deletes what is too old before anything new is written: on a full disk nothing would be done any more otherwise.
+pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str) {
+    if let Err(e) = trim(k, srv, a, line) {
+        say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
+    }
+}
 /// Deletes what is not needed to bring back any moment of the last days. Other lines are left alone: they are what is left of
 /// something that went wrong, and someone may want it.
 fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str) -> Res<()> {
+    _ = a.vault.place.sweep(LOOSE);
     let old = now_ms() - (k.plan.keep * DAY as f64) as i64;
     let fulls = a.fulls(line)?;
     let Some(first) = fulls.iter().rposition(|f| f.wall <= old) else { return Ok(()) };

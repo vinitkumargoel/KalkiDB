@@ -119,6 +119,9 @@ impl Wanted {
                 if said.is_err() {
                     done.notes.push("WARNING: what says how far this backup goes is damaged. If its newest changes are missing, nothing else tells".into());
                 }
+                if matches!(said, Ok(None)) {
+                    done.notes.push("WARNING: what says how far this backup goes is missing. If its newest changes are missing too, nothing else tells".into());
+                }
                 done.notes.extend(self.what_lacks(a, l, &db.log.last(), &end, missing)?);
             }
         }

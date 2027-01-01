@@ -101,7 +101,6 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         _ => false,
     };
     let mut cur = Box::new(Cur {
-        kind,
         ns,
         db: cx.db.into(),
         owner: cx.sess.users.clone(),
@@ -115,7 +114,8 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         left: None,
         given: 0,
         keep,
-        light: light || tails,
+        light: if tails && matches!(kind, Kind::Agg(_)) { brief(cx.body) } else { light || tails },
+        kind,
         each: 0,
         now: expr::now(),
         tails,
@@ -162,8 +162,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cur.left = cx.run.limits.deadline.filter(|_| !cur.waits).map(|d| d.saturating_duration_since(Instant::now()));
         cur.rest();
         cur.takes.grow(work::mine() - cx.began_with);
+        let waits = cur.waits;
         cx.srv.cursors.lock().unwrap().insert(id, cur);
-        end_many(cx.srv);
+        end_many(cx.srv, waits);
         cx.stats.add(status::CURSORS, 1);
         cx.tally.open = true;
     }
@@ -185,6 +186,34 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
     varies(o);
     shard::tell_rule(cx, o);
     Ok(())
+}
+/// Is what a stream does with each event over in no time? Network threads do only such streams themselves. Others are for the threads that may
+/// take longer, where they are listed and can be ended like any other command.
+fn brief(body: &[u8]) -> bool {
+    /// A longer list of stages may take a while with every event, whatever is in it.
+    const SHORT: usize = 16 << 10;
+    let Some(p) = get(body, b"pipeline") else { return false };
+    p.v.len() <= SHORT
+        && p.items().skip(1).all(|s| {
+            let Some(e) = iter(s.v).next().filter(|_| s.t == DOC) else { return false };
+            match e.key {
+                b"$match" => plain_filter(&e),
+                b"$project" | b"$set" | b"$addFields" | b"$unset" => no_operators(&e),
+                b"$changeStreamSplitLargeEvent" => true,
+                _ => false,
+            }
+        })
+}
+/// A filter that compares fields with values and no more.
+fn plain_filter(e: &El) -> bool {
+    const PLAIN: [&[u8]; 13] = [b"$and", b"$or", b"$nor", b"$not", b"$eq", b"$ne", b"$gt", b"$gte", b"$lt", b"$lte", b"$in", b"$nin", b"$exists"];
+    match e.t {
+        DOC | ARRAY => e.items().all(|x| (e.t == ARRAY || x.key.first() != Some(&b'$') || PLAIN.contains(&x.key)) && plain_filter(&x)),
+        t => t != REGEX,
+    }
+}
+fn no_operators(e: &El) -> bool {
+    !matches!(e.t, DOC | ARRAY) || e.items().all(|x| (e.t == ARRAY || x.key.first() != Some(&b'$')) && no_operators(&x))
 }
 /// Tells a router not to keep the answer for the next time it asks the same.
 fn varies(o: &mut Vec<u8>) {
@@ -622,9 +651,17 @@ pub fn end_idle(srv: &Server) {
     }
 }
 /// The same where there are too many, however little each of them holds.
-fn end_many(srv: &Server) {
-    /// What one takes at least, with the command it came from and its place in the collection.
+fn end_many(srv: &Server, stream: bool) {
+    /// What one takes at least, with the command it came from and its place in the collection. A stream has read ahead too.
     const EACH: u64 = 8 << 10;
+    const STREAM: u64 = 64 << 10;
+    let most = (work::machine() / 8 / STREAM) as usize;
+    if stream && srv.cursors.lock().unwrap().values().filter(|c| c.waits).count() > most {
+        let n = end_some(srv, most / 16, &|c| c.waits as usize);
+        if n > 0 {
+            report::say('W', "QUERY", &format!("ended {n} change streams and other cursors that wait for more, because there were more than {most} and nobody was waiting at these"));
+        }
+    }
     let most = (work::machine() / 8 / EACH) as usize;
     if srv.cursors.lock().unwrap().len() > most {
         let n = end_some(srv, most / 16, &|_| 1);
@@ -633,8 +670,12 @@ fn end_many(srv: &Server) {
 }
 /// `over`: what is too much of what `size` says of each.
 fn end_some(srv: &Server, mut over: usize, size: &dyn Fn(&Cur) -> usize) -> usize {
+    // Someone who follows changes is back soon. Until then the cursor counts as used: a command that waits there has put it into the future.
+    const BACK: Duration = Duration::from_secs(5);
+    let now = Instant::now();
+    let left = |c: &Cur| !c.waits || now.saturating_duration_since(c.used) > BACK;
     let mut all = srv.cursors.lock().unwrap();
-    let mut list: Vec<_> = all.iter().filter(|(_, c)| size(c) > 0 && !c.waits).map(|(id, c)| (c.used, *id, size(c), c.owner.clone())).collect();
+    let mut list: Vec<_> = all.iter().filter(|(_, c)| size(c) > 0 && left(c)).map(|(id, c)| (c.used, *id, size(c), c.owner.clone())).collect();
     // those of each user, the one unused for the longest last
     list.sort_unstable_by_key(|l| std::cmp::Reverse(l.0));
     let mut each: HashMap<Vec<(String, String)>, (usize, Vec<(i64, usize)>)> = HashMap::new();

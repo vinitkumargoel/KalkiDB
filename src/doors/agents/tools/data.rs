@@ -41,11 +41,17 @@ pub(super) fn list_collections(c: &mut Call) -> Res<String> {
             }));
         }
     }
-    let all = o.len();
-    o.truncate(MOST);
+    let (all, mut size) = (o.len(), 0);
+    // (in JSON it takes a little more)
+    let fits = o.iter().take(MOST).take_while(|d| {
+        size += json(d).map_or(0, |j| j.len() + 2);
+        size <= c.agent.bytes()
+    });
+    let fits = fits.count();
+    o.truncate(fits);
     c.docs = o.len();
     let list = json_list(&o)?;
-    let head = if all > MOST { format!("The first {MOST} of {all} collections.") } else { format!("{all} collection{}.", if all == 1 { "" } else { "s" }) };
+    let head = if all > fits { format!("The first {fits} of {all} collections.") } else { format!("{all} collection{}.", if all == 1 { "" } else { "s" }) };
     Ok(quoted_data(&head, &list, ""))
 }
 /// What is known of the fields: for each path, how often it had which type.
@@ -101,7 +107,12 @@ pub(super) fn describe(c: &mut Call) -> Res<String> {
             o.doc("cursor", &doc(|o| o.i32("batchSize", 1000)));
         })?;
         let mut all = vec![];
+        let mut size = 0;
         for i in get_path(&r, b"cursor.firstBatch").iter().flat_map(|b| b.items()) {
+            size += i.v.len() * 2;
+            if size > c.agent.bytes() / 2 {
+                break;
+            }
             // an index would tell the names of hidden fields
             if !iter(opt_doc(i.v, "key")).all(|k| seen(&String::from_utf8_lossy(k.key)) && (hide.is_empty() || !k.key.starts_with(b"_fts") && !k.key.contains(&b'$'))) {
                 continue;
@@ -127,18 +138,27 @@ pub(super) fn describe(c: &mut Call) -> Res<String> {
     docs.iter().for_each(|d| f.add("", d, 4));
     o.int("documentsLookedAt", docs.len() as i64);
     let list = o.begin_el(DOC, b"fields");
+    let mut cut = false;
     for (name, types) in &f.0 {
+        // (beside the quotes and such that JSON adds)
+        cut = json(&doc(|x| x.str(&name.replace('\0', ""), ""))).map_or(0, |j| j.len()) + o.len() + o.len() / 8 > c.agent.bytes();
+        if cut {
+            break;
+        }
         let n: usize = types.iter().map(|t| t.1).sum();
         let types = types.iter().map(|t| t.0).collect::<Vec<_>>().join(" or ");
         let some = !name.contains('.') && n < docs.len();
         o.str(&name.replace('\0', ""), &if some { format!("{types}, in {}% of them", (100 * n / docs.len()).max(1)) } else { types });
     }
     o.end(list);
+    if cut {
+        o.str("more", "There are more fields than fit into an answer.");
+    }
     if !hide.is_empty() {
         o.str("note", "Some fields are hidden from you. They are not listed here, and you can't get them.");
     }
     o.end(at);
-    Ok(quoted_data(&format!("{db}.{coll}."), &json(&o)?, ""))
+    Ok(quoted_data("What is known of this collection.", &json(&o)?, ""))
 }
 pub(super) fn find(c: &mut Call) -> Res<String> {
     let most = c.whole("limit")?.filter(|n| *n > 0).unwrap_or(i64::MAX).min(c.agent.docs());

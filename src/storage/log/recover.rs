@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC, MAGIC_1, MARK, SEG, SHDR, SLOTS, shrink};
 use super::history::{Point, Points};
-use super::list::{drop_reached, read_list, read_reached, slot_of};
+use super::list::{UNSURE, drop_reached, list_sum, read_list, read_reached, slot_of};
 use super::memory::{COLD, PIECE};
 use super::patch::{RESIZED, UNDOING};
 use super::record::{NEVER, Rec, Stamp, chained, sum_before};
@@ -75,6 +75,10 @@ pub fn readable(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// Did a server stop here because it could not flush?
+pub fn unsure(dir: &std::path::Path) -> bool {
+    dir.join(UNSURE).exists()
+}
 /// Puts on disk what the files hold, after a flush has failed. The kernel may take what it could not write for written: it shows it
 /// to readers, but no later flush would try again, and what is confirmed after it would be lost together with it. So everything
 /// behind the place up to which the log was certainly on disk is written once more.
@@ -103,7 +107,8 @@ pub fn settle(dir: &std::path::Path) -> io::Result<()> {
         }
         file.sync_all()?;
     }
-    sys::sync_dir(dir)
+    sys::sync_dir(dir)?;
+    if unsure(dir) { std::fs::remove_file(dir.join(UNSURE)) } else { Ok(()) }
 }
 
 /// What a segment's header says.
@@ -228,6 +233,7 @@ impl Recovery {
             return Err(io::Error::other(format!("the file \"list\" is missing, which says what data files there have to be: some of those may be missing too. {RESTORE}")));
         }
         log.has_list.store(list.is_some(), Relaxed);
+        log.list_sum.store(list_sum(&log.dir), Relaxed);
         let (end, listed) = list.unwrap_or_default();
         *log.listed.get_mut().unwrap() = end;
         if let Some(seq) = listed.iter().find(|&s| !found.contains_key(s)) {
@@ -544,7 +550,8 @@ impl Log {
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
-            (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, pos, Arc::new(file));
+            let room = if sys::DIRECT { pos } else { file.metadata()?.len().max(pos) }; // see own_file()
+            (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, room, Arc::new(file));
             if old.is_none() {
                 t.file.sync_all()?;
                 sys::sync_dir(&self.dir)?;

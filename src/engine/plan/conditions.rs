@@ -1,5 +1,5 @@
 //! What the conditions of a filter say of its paths.
-use crate::storage::index::bounds::{Range, alone, both, bounds, needs, worded};
+use crate::storage::index::bounds::{Range, alone, both, bounds, is_nan, needs, worded};
 use crate::language::query::{Cmp, M, P};
 use crate::types::bson::*;
 
@@ -56,6 +56,8 @@ fn narrower(have: &P, want: &P) -> bool {
         (P::Type(a), P::Type(b)) => a.iter().all(|t| b.contains(t)),
         (P::Cmp(_, h), P::Type(b)) => plain(h) && typed(h.t, b),
         (P::Regex(..), P::Type(b)) => b.contains(&STR),
+        // no number is above or below NaN, whatever its place in the order is
+        (P::Cmp(a, h), P::Cmp(b, w)) if is_nan(&h.el()) || is_nan(&w.el()) => a == b && is_nan(&h.el()) && is_nan(&w.el()),
         // a narrower range on the same side
         (P::Cmp(a, h), P::Cmp(b, w)) if plain(h) && class(h.t) == class(w.t) => {
             let o = h.el().cmp(&w.el());

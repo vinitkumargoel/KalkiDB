@@ -427,6 +427,17 @@ impl Inner {
         self.keep(a);
         String::from_utf8(b).map_err(|_| io::Error::other("the answer is not text"))
     }
+    /// Sends a request and reads the answer to its end. One that is cut off on the way is asked for once more.
+    fn ask(&self, method: &str, name: &str, query: &str, headers: &[(&str, String)], body: &[u8]) -> io::Result<String> {
+        let mut n = 0;
+        loop {
+            n += 1;
+            match self.send(method, name, query, headers, body).map(|a| self.text(a))? {
+                Err(_) if n < TRIES => std::thread::sleep(Duration::from_millis(100 << n)),
+                r => return r,
+            }
+        }
+    }
     fn keep(&self, a: Answer) {
         if let Some(c) = a.spare() {
             self.idle.lock().unwrap().push((c, Instant::now()));
@@ -496,8 +507,7 @@ impl Bucket {
             }
             q.push("list-type=2".into());
             q.push(format!("prefix={}", escape(&format!("{}{under}", self.prefix), false)));
-            let a = self.inner.send("GET", "", &q.join("&"), &[], b"")?;
-            let t = self.inner.text(a)?;
+            let t = self.inner.ask("GET", "", &q.join("&"), &[], b"")?;
             if !t.contains("<ListBucketResult") {
                 return Err(io::Error::other(format!("s3://{} answers with something else than a list", self.inner.bucket)));
             }
@@ -516,11 +526,9 @@ impl Place for Bucket {
         let n = read_full(from, &mut b)?;
         b.truncate(n);
         if n < PART {
-            let a = self.inner.send("PUT", &name, "", &[("x-amz-checksum-sha256", base64(&sha(&b)))], &b)?;
-            return self.inner.text(a).map(|_| ());
+            return self.inner.ask("PUT", &name, "", &[("x-amz-checksum-sha256", base64(&sha(&b)))], &b).map(|_| ());
         }
-        let a = self.inner.send("POST", &name, "uploads=", &[("x-amz-checksum-algorithm", "SHA256".into())], b"")?;
-        let t = self.inner.text(a)?;
+        let t = self.inner.ask("POST", &name, "uploads=", &[("x-amz-checksum-algorithm", "SHA256".into())], b"")?;
         let id = tag(&t, "UploadId").map(unescape).ok_or_else(|| io::Error::other("S3 names no upload"))?;
         let r = self.inner.send_parts(&name, &id, b, from);
         if r.is_err() {
@@ -561,8 +569,8 @@ impl Place for Bucket {
         Ok(v)
     }
     fn delete(&self, name: &str) -> io::Result<()> {
-        match self.inner.send("DELETE", &format!("{}{name}", self.prefix), "", &[], b"") {
-            Ok(a) => self.inner.text(a).map(|_| ()),
+        match self.inner.ask("DELETE", &format!("{}{name}", self.prefix), "", &[], b"") {
+            Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
