@@ -138,9 +138,26 @@ fn own() -> u64 {
 pub fn beside_unpacked() -> u64 {
     sys::own_memory() + WINDOW.load(Relaxed) as u64
 }
-/// Is there room for n bytes that are needed at once, going by what the process really has?
+/// Would less than `least` be left for this process with n bytes more? That goes by what it really has, and by its limit on data if it has one
+/// (RLIMIT_DATA), which counts more: the stacks of all threads in full, and what the allocator keeps. What is beyond that limit isn't to be had at all.
+/// Half of `least` is enough there: the threads alone may come near the rest, see room_for_thread, and with those nothing is wrong yet.
+fn short_of(n: u64, least: u64) -> bool {
+    own() + n + least > machine() || crate::base::sys::data_room().is_some_and(|room| room < n + least / 2)
+}
+/// What of a limit on data is gone without holding anything: reserved stacks, and what the allocator keeps. With a low limit that can be more than half.
+static RESERVED: AtomicU64 = AtomicU64::new(0);
+fn see_reserved() {
+    if let Some(room) = crate::base::sys::data_room() {
+        RESERVED.store(machine().saturating_sub(room).saturating_sub(own()), Relaxed);
+    }
+}
+/// What machine() has for data.
+fn usable() -> u64 {
+    machine() - RESERVED.load(Relaxed).min(machine() / 8 * 7)
+}
+/// Is there room for n bytes that are needed at once?
 pub fn fits(n: usize) -> Res<()> {
-    let full = || own() + n as u64 > machine() / 16 * 15;
+    let full = || short_of(n as u64, machine() / 16);
     if full() {
         trim();
         let_go();
@@ -152,7 +169,7 @@ pub fn fits(n: usize) -> Res<()> {
 }
 /// Memory that is left for this process now: what the system can hand out, and what machine() has beside what is in use here.
 pub fn free() -> u64 {
-    machine().saturating_sub(own()).min(sys::free_memory().unwrap_or(u64::MAX))
+    machine().saturating_sub(own()).min(sys::free_memory().unwrap_or(u64::MAX)).min(crate::base::sys::data_room().unwrap_or(u64::MAX))
 }
 /// What was counted falls short of what is used: the allocator keeps some of what others have given back, and small pieces cost more than
 /// their size. So whenever this much more has been taken, a 64th of the machine, look at what the process really has.
@@ -201,6 +218,7 @@ pub fn trim() {
 #[cfg(feature = "embed")]
 pub(super) fn uncounted() {
     [&HELD, &INPUT, &SHARERS, &SHARED, &TAKEN, &INDEXED, &GROWN, &COLUMNS, &PEAK, &BEFORE].iter().for_each(|n| n.store(0, SeqCst));
+    RESERVED.store(0, Relaxed);
     crate::base::fork::renew(&BULKY.0, 0);
     *BULKY.0.lock().unwrap() = 0;
     SCARCE.store(false, Relaxed);
@@ -219,17 +237,19 @@ fn took(n: usize) -> bool {
 fn measure() {
     // (the indexes alone may take three quarters)
     let least = machine() / 8;
-    let scarce = || own() + least > machine();
+    let scarce = || short_of(0, least);
     if scarce() {
         trim();
         let_go();
     }
     SCARCE.store(scarce(), Relaxed);
+    see_reserved();
 }
 /// Looks again whether memory is still scarce: maybe nobody takes any now.
 pub fn relief() {
+    see_reserved();
     if scarce() {
-        SCARCE.store(own() + machine() / 8 > machine(), Relaxed);
+        SCARCE.store(short_of(0, machine() / 8), Relaxed);
     }
     if TIGHT.load(Relaxed) != u64::MAX && crate::base::sys::data_room().is_none_or(|n| n > machine() / 16 * 3) {
         TIGHT.store(u64::MAX, Relaxed);
@@ -266,7 +286,7 @@ fn limits_of(line: &str, kind: &str, new: &str, old: &str) -> Vec<String> {
 /// What all commands together may hold: a third of the memory, or half of what the indexes leave if that is less. The indexes
 /// may have gone beyond their limit, so a little is there in any case.
 fn most() -> usize {
-    let all = machine() as usize;
+    let all = usable() as usize;
     (all / 3).min(spare() / 2).max(all / 32)
 }
 /// What each stage that can go to disk may hold now: an equal part of what the others leave. A quarter stays free, because
@@ -348,7 +368,7 @@ pub fn indexed() -> (u64, u64) {
 }
 /// Memory that neither indexes nor columns take yet.
 pub fn spare() -> usize {
-    machine().saturating_sub(indexed().0 + in_columns()) as usize
+    usable().saturating_sub(indexed().0 + in_columns()) as usize
 }
 /// Has the process nearly all of the memory it may have?
 pub fn scarce() -> bool {

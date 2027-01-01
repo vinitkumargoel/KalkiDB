@@ -7,6 +7,14 @@ use crate::commands::cmd::Cx;
 use crate::commands::rights::On;
 use crate::types::bson::*;
 
+/// The steps of half a minute by which the code of a phone may be off, and its server's clock since.
+const NEAR: i64 = 4;
+/// Can the code of this step count after the one of `last`? A last one that lies ahead comes from a clock that was wrong: the codes up to then
+/// must not all be lost.
+pub fn may_follow(step: i64, last: i64) -> bool {
+    step > last || last > step.saturating_add(NEAR)
+}
+
 pub(super) fn run(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let name = named(cx)?;
     if let Some(d) = field(cx, "used", DOC)? {
@@ -49,7 +57,7 @@ fn used(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
         let last = opt_i64(&now, "step");
         let mut left: Vec<&str> = get(&now, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str()).collect();
         let fits = match (step, spare) {
-            (Some(s), None) => last.is_none_or(|l| s > l),
+            (Some(s), None) => last.is_none_or(|l| may_follow(s, l)),
             (None, Some(c)) => left.iter().position(|x| *x == c).map(|i| left.remove(i)).is_some(),
             _ => false,
         };

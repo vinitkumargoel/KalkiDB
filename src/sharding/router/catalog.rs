@@ -12,6 +12,7 @@ use crate::types::show;
 use super::merge::open;
 use super::send::{R, copy, have_db, know_shards, pass_on, placed, repeat, route};
 use super::LONG;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -388,7 +389,7 @@ impl<'a> R<'a, '_> {
             let (docs, _) = me.cx.docs("indexes")?;
             for s in docs {
                 let k = opt_doc(s, "key");
-                if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::prefixes(&t.key.doc, k) {
+                if (opt_bool(s, "unique", false) || opt_bool(s, "prepareUnique", false)) && !cluster::holds(&t.key.doc, s, t.rule.clone()) {
                     return not_unique(k, t);
                 }
             }
@@ -408,7 +409,7 @@ impl<'a> R<'a, '_> {
             let which = get(x, b"name").or_else(|| get(x, b"keyPattern")).unwrap_or(El::MISSING);
             if opt_bool(x, "unique", false) || opt_bool(x, "prepareUnique", false) {
                 for list in me.indexes(r, t)? {
-                    if let Some(i) = mesh::batch(&list).find(|i| named(i, &which) && !cluster::prefixes(&t.key.doc, opt_doc(i, "key"))) {
+                    if let Some(i) = mesh::batch(&list).find(|i| named(i, &which) && !cluster::holds(&t.key.doc, i, None)) {
                         return not_unique(opt_doc(i, "key"), t);
                     }
                 }
@@ -441,10 +442,54 @@ impl<'a> R<'a, '_> {
         let db = self.cx.db.to_string();
         // before any answer that tells whether there is such a database
         let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
+        let pre = format!("{db}.");
+        let find = doc(|o| {
+            o.str("find", "collections");
+            o.doc("filter", &doc(|o| {
+                o.doc("_id", &doc(|o| {
+                    o.str("$gte", &pre);
+                    o.str("$lt", &format!("{db}/"));
+                }));
+            }));
+            o.doc("projection", &doc(|o| o.i32("_id", 1)));
+            o.i32("batchSize", 1_000_000);
+            o.str("$db", "config");
+        });
+        let placed: Vec<String> = mesh::batch(&self.m.config()?.ask(&find, mesh::PATIENCE)?).filter_map(|d| opt_str(d, "_id").map(str::to_string)).collect();
         // (it may be dropped between two tries)
         let g = repeat(self.m, &[&db], true, || {
             let r = self.route(&db)?;
-            r.home.as_ref().map(|_| open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)).transpose()
+            if r.home.is_none() {
+                return Ok(None);
+            }
+            // those that the primary shard has no part of, by a shard that has one: what the primary may still have of them is old
+            let mut away: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for ns in &placed {
+                let t = self.route(ns)?;
+                if let Some(t) = t.table.as_ref().filter(|t| !t.owners().contains(&r.seat())) {
+                    away.entry(t.owners()[0].to_string()).or_default().push(ns[db.len() + 1..].to_string());
+                }
+            }
+            if away.is_empty() {
+                return open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false).map(Some);
+            }
+            let want = opt_doc(self.cx.body, "filter");
+            let only = |how: &str, names: &[String]| {
+                let n = doc(|o| o.doc("name", &doc(|o| o.raw(ARRAY, how.as_bytes(), &V::array(names.iter().map(|n| V::str(n))).b))));
+                doc(|o| {
+                    copy(o, self.cx.body, &["filter"]);
+                    o.doc("filter", &doc(|o| o.raw(ARRAY, b"$and", &V::array([V::new(DOC, want), V::new(DOC, &n)]).b)));
+                    if how == "$nin" {
+                        r.stamp(o); // (only the primary shard knows where the database is)
+                    }
+                    self.m.put_common(o, self.cx.db);
+                })
+            };
+            let all: Vec<String> = away.values().flatten().cloned().collect();
+            let mut to = vec![(r.seat().to_string(), only("$nin", &all))];
+            to.extend(away.iter().map(|(s, names)| (s.clone(), only("$in", names))));
+            let to: Vec<(&str, Vec<u8>)> = to.iter().map(|(s, b)| (&s[..], b.clone())).collect();
+            open(self.m, &to, vec![], 0, 0, false).map(Some)
         })?;
         let Some(mut g) = g else { return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o) };
         let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
@@ -702,7 +747,7 @@ impl<'a> R<'a, '_> {
 /// Equal keys may be on different shards, and none of them would notice.
 fn not_unique<T>(key: &[u8], t: &Table) -> Res<T> {
     let j = |d: &[u8]| show::json(&El { t: DOC, key: b"", v: d });
-    err(CANNOT_CREATE_INDEX, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}", j(key), j(&t.key.doc)))
+    err(CANNOT_CREATE_INDEX, format!("cannot create index with 'unique' or 'prepareUnique' option over {} with shard key pattern {}: it has to begin with the shard key and to have the simple collation", j(key), j(&t.key.doc)))
 }
 fn named(i: &[u8], e: &El) -> bool {
     if e.t == DOC { opt_doc(i, "key") == e.v } else { opt_str(i, "name") == e.as_str() }

@@ -62,7 +62,7 @@ mod strips;
 #[cfg(test)]
 mod tests;
 mod window;
-pub use append::Hashed;
+pub use append::{Hashed, WAVERS};
 pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::place_of;

@@ -1,12 +1,13 @@
 """Live copies of a bucket on another server: what is sent, settings in S3's own form, servers that are away or killed, large files that
 break off, two servers that copy to each other, and another primary. Run: python3 tests/files/copies.py [part ...]
 With MINIO=<its program> the part "minio" copies to MinIO too."""
-import os, random, shutil, socket, subprocess, sys, tempfile, threading, time
+import datetime, http.server, os, random, shutil, socket, subprocess, sys, tempfile, threading, time
 import boto3, pymongo
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from pymongo.errors import OperationFailure, PyMongoError
 import server
+from lab import memory
 from server import MEMBERS, Server, free_port
 
 OPEN = ["--bucketCopiesTo", "127.0.0.1"]
@@ -457,6 +458,78 @@ def refused():
         assert "doesn't know the key" in s["failing"]["why"], s
 
 
+def resumed():
+    """A large file that breaks off, and what is known of it changes before it goes on: that arrives too."""
+    when = lambda year: datetime.datetime(year, 1, 1, tzinfo=datetime.timezone.utc)
+    with Server(*OPEN) as a, Server() as b:
+        for s, name in ((a, "near"), (b, "far")):
+            s.s3.create_bucket(Bucket=name, ObjectLockEnabledForBucket=True)
+        w = Wire(b.s3_port)
+        manage(a, "create", bucket="near", url=f"http://127.0.0.1:{w.port}", to="far", accessKey=b.key, secretKey=b.secret)
+        w.most = 7 << 20   # the first part, and some of the second
+        in_parts(a.s3, "near", "k", [os.urandom(5 << 20), os.urandom(5 << 20), b"end"], Tagging="t=old")
+        until("it breaks off", lambda: state(a, "near").get("failing"))
+        a.s3.put_object_legal_hold(Bucket="near", Key="k", LegalHold={"Status": "ON"})
+        a.s3.put_object_retention(Bucket="near", Key="k", Retention={"Mode": "COMPLIANCE", "RetainUntilDate": when(2090)})
+        a.s3.put_object_tagging(Bucket="near", Key="k", Tagging={"TagSet": [{"Key": "t", "Value": "new"}]})
+        w.cut, w.most = False, None
+        settled(a, "near", 90)
+        assert about(a.s3, "near", "k") == about(b.s3, "far", "k"), (about(a.s3, "near", "k"), about(b.s3, "far", "k"))
+        h = b.s3.head_object(Bucket="far", Key="k")
+        assert (h.get("ObjectLockLegalHoldStatus"), h.get("ObjectLockMode"), h.get("ObjectLockRetainUntilDate")) == ("ON", "COMPLIANCE", when(2090)), h
+
+
+def endless():
+    """A server of others that never comes to the end of its list of parts gets no more of ours than a little memory, and no more requests once the copy is deleted."""
+    lists, ups = [], []
+
+    class Door(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        log_message = lambda *_: None
+
+        def say(self, code, body=b""):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(b"" if self.command == "HEAD" else body)
+
+        def work(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            if self.command == "PUT" and "uploadId" in self.path:
+                ups.append(1)
+                self.say(500, b"<Error><Code>InternalError</Code></Error>")
+            elif self.command == "GET" and "uploadId" in self.path:
+                lists.append(1)
+                n = len(lists)
+                all = "".join(f"<Part><PartNumber>{n * 20000 + i}</PartNumber><Size>1</Size><ETag>{'e' * 100}</ETag></Part>" for i in range(20000))
+                self.say(200, f"<ListPartsResult>{all}<IsTruncated>true</IsTruncated><NextPartNumberMarker>{n}</NextPartNumberMarker></ListPartsResult>".encode())
+            elif self.command == "POST" and "uploads" in self.path:
+                self.say(200, b"<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>")
+            elif self.command == "GET" and "list-type" in self.path:
+                self.say(200, b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+            else:
+                self.say(404 if self.command in ("GET", "HEAD") else 200)
+        do_GET = do_PUT = do_POST = do_DELETE = do_HEAD = work
+    door = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Door)
+    door.daemon_threads, door.handle_error = True, lambda *_: None
+    threading.Thread(target=door.serve_forever, daemon=True).start()
+    with Server(*OPEN) as a:
+        a.s3.create_bucket(Bucket="near")
+        id = manage(a, "create", bucket="near", url=f"http://127.0.0.1:{door.server_port}", to="far", accessKey="k", secretKey="s")["id"]
+        in_parts(a.s3, "near", "k", [os.urandom(5 << 20), b"end"])
+        until("it asks for the parts", lambda: lists, 60)
+        before, end = memory(a.process.pid), time.time() + 20
+        while time.time() < end:
+            assert memory(a.process.pid) < before + 250, f"it takes {memory(a.process.pid)} MB after {len(lists)} lists"
+            time.sleep(.5)
+        manage(a, "delete", bucket="near", id=id)
+        time.sleep(3)
+        n = len(lists)
+        time.sleep(3)
+        assert len(lists) == n, "it still asks for a copy that is no more"
+    door.shutdown()
+
+
 def both_ways():
     """Two servers that copy to each other: nothing goes in circles, and both end up the same. Versions and markers don't pile up."""
     with Server(*OPEN) as a, Server(*OPEN) as b:
@@ -648,7 +721,7 @@ def minio():
         shutil.rmtree(home)
 
 
-PARTS = [sending, locked, settings, existing, away, refused, both_ways, killed, members, many, minio]
+PARTS = [sending, locked, settings, existing, away, refused, resumed, endless, both_ways, killed, members, many, minio]
 if __name__ == "__main__":
     for f in PARTS:
         if len(sys.argv) < 2 or f.__name__ in sys.argv[1:]:

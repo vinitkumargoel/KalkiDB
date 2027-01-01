@@ -45,12 +45,22 @@ pub(super) fn take(db: &Db, to: &Path) -> Res<Size> {
 /// But a file may be deleted just after the log was copied, and its volume go with it. So those that are there before the log get their
 /// links before it too. What still can be missing is a file that was both stored and deleted while this ran.
 pub(super) fn take_all(db: &Db, to: &Path) -> Res<Size> {
+    sound(db, &crate::base::work::check)?;
     make(to, |dir| {
         let v = Volumes::begin(db, dir)?;
         let (log, files) = (fill(db, dir)?, v.end(db, dir)?);
         sys::sync_dir(dir)?;
         Ok(Size { bytes: log.bytes + files.bytes, copied: log.copied + files.copied })
     })
+}
+/// Refuses a copy of damaged files: no server starts from those. What nobody has looked at since the start is checked first. `go` may end
+/// that.
+pub(super) fn sound(db: &Db, go: &dyn Fn() -> Res<()>) -> Res<()> {
+    if let Some(off) = db.log.check_all(go)? {
+        db.found_hurt(off);
+        return err(DAMAGED, format!("{} A backup of it could not be restored, so none is made", db.told(off)));
+    }
+    db.still_hurt().map_or(Ok(()), |why| err(DAMAGED, format!("{why}. A backup of them could not be restored, so none is made")))
 }
 fn make(to: &Path, fill: impl FnOnce(&Path) -> Res<Size>) -> Res<Size> {
     let part = unfinished(to);
@@ -108,6 +118,7 @@ struct Volumes {
 }
 impl Volumes {
     fn begin(db: &Db, dir: &Path) -> Res<Volumes> {
+        db.blobs.all_in_reach()?;
         let mut v = Volumes { linked: HashSet::new(), first: vec![] };
         for i in db.blobs.volumes()? {
             if i.full && i.is_file() {
@@ -132,6 +143,7 @@ impl Volumes {
         Ok(self.linked.insert(i.id))
     }
     fn end(mut self, db: &Db, dir: &Path) -> Res<Size> {
+        db.blobs.all_in_reach()?;
         let (mut copied, mut all) = (0, db.blobs.volumes()?);
         let mut copy = |id: u64, from: Bytes, n: u64| -> Res<()> {
             if sys::disk(dir).is_some_and(|(all, _, free)| free < (4 * SEG).min(all / 4) + n) {

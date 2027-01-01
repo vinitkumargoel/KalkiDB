@@ -1,7 +1,7 @@
 //! Deleting files, giving them other names, and folders.
 use super::content;
 use super::look::anything;
-use super::path::Place;
+use super::path::{self, Place};
 use super::talk::Talk;
 use super::wire::{Did, denied, failure, missing};
 use crate::base::clock::now_ms;
@@ -20,12 +20,16 @@ const FOLDER: &str = "application/x-directory";
 const TRIES: usize = 5;
 /// So many files of a folder are read at a time.
 const PAGE: usize = 1000;
-/// So many folders are remembered from which this session has taken the last file.
-const EMPTIED: usize = 10_000;
+/// The folders are remembered from which this session has taken the last file, as long as their names have no more bytes than this.
+const EMPTIED: usize = 512 << 10;
 
 /// A place where files are: the bucket, and the key.
 type At<'a> = (&'a str, &'a str);
 
+/// What a place takes in memory.
+fn bytes_of(p: &Place) -> usize {
+    size_of::<Place>() + p.inside().map_or(0, |(b, k)| b.len() + k.len())
+}
 impl Talk {
     fn log(&self, bucket: &str, what: &str) {
         report::say('I', "STORAGE", &format!("sftp: bucket {bucket} {what} by {}", self.guest.id()));
@@ -33,7 +37,7 @@ impl Talk {
     /// Something was taken out of this folder, and maybe that was all: see is_folder.
     fn empties(&mut self, was: &Place) {
         let up = was.above();
-        if matches!(up, Place::In(..)) && self.emptied.len() < EMPTIED {
+        if matches!(up, Place::In(..)) && self.emptied.iter().map(bytes_of).sum::<usize>() + bytes_of(&up) < EMPTIED {
             self.emptied.insert(up);
         }
     }
@@ -53,6 +57,8 @@ impl Talk {
                 me.log(b, "made");
                 Ok(())
             }),
+            // (a folder's own file has a slash more)
+            Place::In(_, k) if k.len() >= path::MOST => failure("The path of a folder can have 1023 bytes after the name of the bucket."),
             Place::In(b, k) => {
                 let key = format!("{k}/");
                 self.traced("put", Some(Sum::Writes), b, &key, |me| {
@@ -185,7 +191,7 @@ impl Talk {
                     if moves {
                         self.stay()?;
                         self.traced("rename", Some(Sum::Writes), tb, &key, |me| me.rename_file((b, &c.key), (tb, &key), false))?;
-                    } else if key.len() > 1024 {
+                    } else if key.len() > path::MOST {
                         return failure("With the new name, a path in this folder would have more than 1024 bytes.");
                     } else {
                         may_move(&now, (b, &c.key), (tb, &key))?;

@@ -14,6 +14,11 @@ const SILENT: Duration = Duration::from_secs(10);
 /// A connection that nothing has come over for so long is not used again. Something in between may have forgotten it without a word, as
 /// firewalls do, and then a question to it waits for nothing.
 const STALE: Duration = Duration::from_secs(4);
+/// When the other side confirms nothing for so long, be it only that it is still there, the connection is over. Answers may take longer
+/// than that, and who waits for one would not find out that the other machine has lost its power.
+const DEAF: Duration = Duration::from_secs(20);
+/// An answer that has begun goes on within this time.
+const BROKEN: Duration = Duration::from_secs(30);
 /// The largest answer taken from another member.
 const MOST: usize = 128 << 20;
 
@@ -117,6 +122,7 @@ impl Peer {
             match TcpStream::connect_timeout(&a, most) {
                 Ok(sock) => {
                     let _ = sock.set_nodelay(true);
+                    sys::give_up_after(&sock, DEAF);
                     let line = match crate::network::tls::dial(&h, sock).or_else(|e| err(HOST_UNREACHABLE, e))? {
                         Ok(t) => Line::Tls(Box::new(t)),
                         Err(sock) => Line::Plain(sock),
@@ -135,6 +141,7 @@ impl Peer {
     }
     /// The connection of a program to a server, which has nothing to do with the members of a set.
     pub fn over(sock: TcpStream, tls: Option<(std::sync::Arc<rustls::ClientConfig>, &str)>) -> Res<Peer> {
+        sys::give_up_after(&sock, DEAF);
         let line = match tls {
             Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(HOST_UNREACHABLE, e))?)),
             None => Line::Plain(sock),
@@ -194,7 +201,7 @@ impl Peer {
     /// Waits for the answer to what was sent, whatever it says.
     pub fn recv(&mut self, end: Instant, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let mut head = [0; 21];
-        self.fill(&mut head, end, go)?;
+        self.fill(&mut head, end, go, None)?;
         let end = if self.patient { end.max(Instant::now() + SILENT) } else { end };
         let len = rd32(&head) as usize;
         if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
@@ -202,7 +209,7 @@ impl Peer {
         }
         self.more = rd32(&head[16..]) & MORE_TO_COME != 0;
         let mut d = vec![0; len - 21];
-        self.fill(&mut d, end, go)?;
+        self.fill(&mut d, end, go, Some(BROKEN))?;
         if validate(&d).map_or(0, <[u8]>::len) != d.len() {
             return err(HOST_UNREACHABLE, "the answer is damaged");
         }
@@ -213,7 +220,10 @@ impl Peer {
     }
     /// Can one that was kept for the next time be used for it?
     pub fn fresh(&mut self) -> bool {
-        self.used.elapsed() < STALE && self.quiet()
+        !self.old() && self.quiet()
+    }
+    pub fn old(&self) -> bool {
+        self.used.elapsed() >= STALE
     }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {
@@ -229,8 +239,12 @@ impl Peer {
         let _ = s.set_nonblocking(false);
         matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
-    fn fill(&mut self, mut b: &mut [u8], mut end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
+    /// `silent`: how long nothing at all may come.
+    fn fill(&mut self, mut b: &mut [u8], mut end: Instant, go: &dyn Fn() -> bool, silent: Option<Duration>) -> Res<()> {
         while !b.is_empty() {
+            if silent.is_some_and(|s| self.used.elapsed() > s) {
+                return err(HOST_UNREACHABLE, "the answer broke off");
+            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return err(HOST_UNREACHABLE, "no answer in time");

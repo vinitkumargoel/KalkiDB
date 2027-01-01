@@ -25,7 +25,7 @@ pub(super) fn zone_of(cx: &mut Cx, how: &str) -> Res<()> {
     let Some(d) = d else { return err(SHARD_NOT_FOUND, format!("shard {id} does not exist")) };
     if how == "$pull" {
         let used = |d: &[u8]| get(d, b"tags").iter().flat_map(|a| a.items()).any(|t| t.as_str() == Some(zone));
-        let others = boss.rows("shards", EMPTY)?.iter().any(|x| opt_str(x, "_id") != Some(id) && used(x));
+        let others = boss.rows("shards", EMPTY)?.iter().any(|x| opt_str(x, "_id") != Some(id) && !opt_bool(x, "draining", false) && used(x));
         if used(&d) && !others && !boss.rows("tags", &doc(|o| o.str("tag", zone)))?.is_empty() {
             return err(NON_EXISTENT_PATH, "this is the only shard of the zone, which still has ranges");
         }
@@ -73,8 +73,12 @@ pub(super) fn zone_range(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             None => Ok(()),
         };
     };
-    if boss.rows("shards", &doc(|o| o.str("tags", zone)))?.is_empty() {
+    let of_zone = boss.rows("shards", &doc(|o| o.str("tags", zone)))?;
+    if of_zone.is_empty() {
         return err(ZONE_NOT_FOUND, format!("zone {zone} does not exist"));
+    }
+    if of_zone.iter().all(|d| opt_bool(d, "draining", false)) {
+        return err(ILLEGAL_OPERATION, format!("each shard of the zone {zone} is being removed from the cluster"));
     }
     if old.is_some_and(|d| opt_str(d, "tag") == Some(zone)) {
         return Ok(());
@@ -122,7 +126,7 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.end(d);
         }));
     };
-    let shards = boss.shards()?;
+    let (shards, deep) = (boss.shards()?, opt_bool(cx.body, "checkIndexes", false));
     // sharded collections: their chunks cover everything, and the shards that have some have the collection
     for c in boss.rows("collections", EMPTY)? {
         let ns = opt_str(&c, "_id").unwrap_or("");
@@ -138,6 +142,7 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 continue;
             }
         };
+        let mut first: Option<(&str, Vec<Vec<u8>>)> = None;
         for s in t.owners() {
             if !shards.iter().any(|x| x.0 == *s) {
                 say("CorruptedChunkShardKey", "a chunk is on a shard that is not part of the cluster".into(), ns, s);
@@ -147,8 +152,31 @@ pub fn check(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 None => say("MissingLocalCollection", "a shard that owns chunks does not have the collection".into(), ns, s),
                 Some(d) if get(opt_doc(&d, "info"), b"uuid").is_none_or(|u| u.v != t.uuid) => say("CollectionUUIDMismatch", "the shard's collection of this name has another UUID".into(), ns, s),
                 Some(_) => {
-                    if !t.whole && !indexes(&boss, s, ns)?.iter().any(|i| serves(i, &t.key.doc)) {
+                    if t.whole {
+                        continue;
+                    }
+                    let have = indexes(&boss, s, ns)?;
+                    if !have.iter().any(|i| serves(i, &t.key.doc)) {
                         say("MissingShardKeyIndex", "the shard has no index that begins with the shard key".into(), ns, s);
+                    }
+                    if !deep {
+                        continue;
+                    }
+                    let Some((other, known)) = &first else {
+                        first = Some((s, have));
+                        continue;
+                    };
+                    let name = |i: &[u8]| opt_str(i, "name").unwrap_or("").to_string();
+                    let of = |all: &[Vec<u8>], n: &str| all.iter().find(|i| name(i) == n).map(|i| crate::storage::index::to_copy(i));
+                    let mut names: Vec<String> = known.iter().chain(&have).map(|i| name(i)).collect();
+                    names.sort();
+                    names.dedup();
+                    for n in names {
+                        let (a, b) = (of(known, &n), of(&have, &n));
+                        if a != b {
+                            let how = if a.is_none() || b.is_none() { "is only on one of them" } else { "is not the same on both" };
+                            say("InconsistentIndex", format!("the shards {other} and {s} do not have the same indexes: {n} {how}"), ns, s);
+                        }
                     }
                 }
             }

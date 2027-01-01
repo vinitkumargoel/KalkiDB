@@ -10,6 +10,7 @@ use crate::sharding::shard::{put_majority, shards_in};
 use crate::types::bson::*;
 use crate::types::collation;
 use super::session::{moment, options_of};
+use crate::sharding::permit;
 use super::{LONG, go};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,7 +71,8 @@ pub(super) fn repeat<T>(m: &Mesh, ns: &[&str], safe: bool, mut f: impl FnMut() -
     let mut tries = 0;
     loop {
         match f() {
-            Err(e) if again(e.code) && Instant::now() < end => {
+            // (a shard that it does not know of: one that was removed, or added just now)
+            Err(e) if (again(e.code) || e.code == SHARD_NOT_FOUND && tries < 3) && Instant::now() < end => {
                 ns.iter().for_each(|n| m.forget(n));
                 if let Some(n) = opt_str(&doc(|o| o.extend_from_slice(&e.extra)), "ns") {
                     m.forget(n);
@@ -135,6 +137,7 @@ impl<'a> R<'a, '_> {
             copy(o, self.cx.body, without);
             f(o);
             r.stamp(o);
+            permit::put_writer(self.cx, &r.ns, o);
             self.m.put_common(o, self.cx.db);
         })
     }

@@ -77,7 +77,7 @@ pub fn body(c: &mut Call) -> Result<Text, No> {
         return Err(large());
     }
     let mut from = Incoming::new(c.v, c.r, &c.signed)?;
-    let who = if c.signed.key.id.is_empty() { c.peer.client.to_string() } else { c.signed.key.id.clone() };
+    let who = if c.signed.key.id.is_empty() { c.peer.client.to_string() } else { c.signed.key.behind() };
     let (mut b, mut share, mut part) = (vec![], HELD.of(who), vec![0; 16 << 10]);
     loop {
         let n = from.read(&mut part)?;

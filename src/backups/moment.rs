@@ -1,13 +1,6 @@
 //! The moment that a restore goes back to, and how moments are shown.
-use crate::storage::log::Stamp;
+use crate::storage::log::{Stamp, WAVERS};
 
-/// The moment that means the same on all servers of a cluster: an optime.
-pub(super) fn cluster_moment(s: &str) -> Result<u64, String> {
-    Before::parse(s).map(|b| match b {
-        Before::Optime(t) => t,
-        Before::Time(ms) => ((ms / 1000) as u64) << 32,
-    })
-}
 /// The first moment that is left out.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Before {
@@ -32,6 +25,14 @@ impl Before {
         }
         crate::types::date_text::read(s.as_bytes(), None, &crate::types::zone::Zone::Utc).map(Before::Time).map_err(|_| wrong())
     }
+    /// The moment that means the same on all servers of a cluster: an optime.
+    #[cfg(not(feature = "embed"))]
+    pub(super) fn in_cluster(self) -> u64 {
+        match self {
+            Before::Optime(t) => t,
+            Before::Time(ms) => ((ms / 1000) as u64) << 32,
+        }
+    }
     /// By a clock, to the second at least, and not too early.
     pub(super) fn ms(self) -> i64 {
         match self {
@@ -45,6 +46,50 @@ impl Before {
             Before::Time(ms) => wall(s) >= ms,
             Before::Optime(ts) => s.ts >= ts,
         }
+    }
+}
+/// A clock that was set back while a log was written. Changes of some times come twice then, and somebody has to say which are meant.
+pub(super) struct Turn {
+    /// The time asked for.
+    ms: i64,
+    /// The first change after the clock was set back. 0: not found yet.
+    at: u64,
+    /// The first change from then on that the clock dates from the time asked for or later.
+    then: Option<u64>,
+    /// What the clock said for the change before.
+    was: i64,
+}
+impl Turn {
+    pub(super) fn new(ms: i64, at: u64) -> Turn {
+        Turn { ms, at, then: None, was: 0 }
+    }
+    /// Takes in the next change. True: nothing more needs to be known.
+    pub(super) fn sees(&mut self, s: &Stamp) -> bool {
+        if s.ts >= self.at && self.at > 0 && s.wall >= self.ms {
+            self.then = self.then.or(Some(s.ts));
+        }
+        self.then.is_some()
+    }
+    /// The same for a log of which nobody knows yet whether there was such a moment. Gives what the clock had said, if this is it.
+    pub(super) fn looks(&mut self, s: &Stamp) -> Option<i64> {
+        let was = std::mem::replace(&mut self.was, s.wall);
+        let turned = was > s.wall + WAVERS && s.wall < self.ms && self.ms <= was;
+        if turned {
+            (self.at, self.then) = (s.ts, None);
+        }
+        self.sees(s);
+        turned.then_some(was)
+    }
+    /// What to say of it. `was`: how far ahead the clock had been.
+    pub(super) fn told(&self, was: i64) -> String {
+        let show = |ts: u64| format!("--before {}:{}", ts >> 32, ts as u32);
+        let then = self.then.map_or("Leave --before out for all there is".into(), |t| format!("{} brings back what was written up to then after that", show(t)));
+        format!(
+            "the clock of the server was ahead, up to {}, and was set back later. So {} came twice, and it is not clear which one is meant. {then}. {} brings back only what was written before the clock was set back",
+            time(was),
+            time(self.ms),
+            show(self.at)
+        )
     }
 }
 impl std::fmt::Display for Before {

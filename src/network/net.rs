@@ -218,7 +218,9 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<St
         }
     };
     let client = addr.ip().to_canonical();
-    let room = (srv.clients.arrives(client.is_loopback()) && !sys::scarce(&sock, 9)) || strangers.make_room(srv);
+    // (those that a tunnel on this machine brings come from elsewhere)
+    let front = FRONT.get().is_some_and(|f| f.has(client));
+    let room = (srv.clients.arrives(client.is_loopback() && !front) && !sys::scarce(&sock, 9)) || strangers.make_room(srv);
     if !room || sock.set_nonblocking(true).is_err() || sock.set_nodelay(true).is_err() {
         srv.clients.refuse();
         return true; // closes it: descriptors have to be left for the data files
@@ -229,7 +231,6 @@ fn accept(l: &TcpListener, all: &[Arc<Worker>], srv: &Server, strangers: &Arc<St
     let who = Arc::new(Who { addr: addr.to_string(), ..Default::default() });
     let id = srv.clients.enter(&who);
     // who comes from this machine may make the first user (commands/first.rs)
-    let front = FRONT.get().is_some_and(|f| f.has(client));
     let sess = Session { id, client, server, gone: gone.clone(), ..Session::new(who, client.is_loopback(), false) };
     let stranger = Some(strangers.enter(sys::sock(&sock), client));
     let c = Conn { held: Unread::default(), stranger, early: 0, front: front.then(Vec::new), sock, line: Line::New, sess: Some(Box::new(sess)), input: vec![], out: vec![], sent: 0, wait: 0, since: None, muted: false, wrote: false, sleeps: None, owes: None, dead: false, bulky: None, taken: Mem::default(), used: false, turned: false, gone };

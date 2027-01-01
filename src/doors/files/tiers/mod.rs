@@ -16,12 +16,13 @@ mod cloud;
 mod google;
 mod left;
 mod mover;
+mod proof;
 mod settings;
 
 pub use mover::start;
 pub use settings::{KEEPER, STANDARD, all, command};
 
-use super::Far;
+use super::{Card, Far};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -33,12 +34,23 @@ use std::sync::{LazyLock, Mutex};
 /// What someone hears who wants a file that can't be had now. The log and the page of the tiers say more.
 pub const AWAY: &str = "This file is in cheaper storage, which doesn't give it at the moment. Try again later.";
 
+/// Where the parts begin and end that these bytes of moved content are in: what reads from there to there can be compared as a whole.
+pub(super) fn whole_parts(card: &Card, from: u64, to: u64) -> (u64, u64) {
+    let step = cloud::part_of(card.size);
+    if card.far.as_ref().is_some_and(|f| !f.sums.is_empty()) && from < to { (from / step * step, (to.div_ceil(step) * step).min(card.size)) } else { (from, to) }
+}
 /// The bytes from..to of content that was moved. None: it is not there any more, so the card has to be read once more.
-pub(super) fn read(srv: &Server, far: &Far, from: u64, to: u64) -> Res<Option<Box<dyn Read + Send>>> {
+pub(super) fn read(srv: &Server, card: &Card, far: &Far, from: u64, to: u64) -> Res<Option<Box<dyn Read + Send>>> {
     let why = match settings::cloud(srv, &far.tier)? {
         None => "no settings for it are here".to_string(),
         Some(c) => match cloud::Reader::open(&c, &far.name, from, to) {
-            Ok(r) => return Ok(Some(Box::new(r))),
+            Ok(r) => {
+                let proves = !far.sums.is_empty() || (from, to) == (0, card.size);
+                return Ok(Some(match if proves { proof::Proof::new(card, &far.sums, from, r) } else { Err(r) } {
+                    Ok(p) => Box::new(p),
+                    Err(r) => Box::new(r),
+                }));
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 tell(&format!("{} is not in the cheaper storage {}", far.name, far.tier));
                 return Ok(None);

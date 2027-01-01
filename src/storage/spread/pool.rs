@@ -221,6 +221,15 @@ impl Drives {
         // (one that leaves has been given up, if it is not there)
         self.list().iter().any(|d| !d.reads() && c.drives.iter().any(|o| o.id == d.id && !o.leaves))
     }
+    /// Can every volume be read, also one that nobody has seen since the start?
+    pub(in crate::storage) fn can_read_all(&self) -> bool {
+        if lock(&self.away).values().any(|x| !x.1) || self.volumes().iter().any(|v| v.spare_left().is_none()) {
+            return false;
+        }
+        let c = lock(&self.conf);
+        // (each volume has a part on all drives but those that came later, so as many as may fail can be missing without one being overlooked)
+        self.list().iter().filter(|d| !d.reads() && c.drives.iter().any(|o| o.id == d.id && !o.leaves && !o.fresh)).count() <= c.spare
+    }
     pub(super) fn stops(&self) -> bool {
         self.stops.load(Acquire)
     }

@@ -9,7 +9,7 @@ use crate::storage::store::internal_db;
 use crate::types::bson::*;
 use crate::types::show::json;
 use super::collections::usable;
-use super::{Boss, Hold, SHORT, alter, now_ts, rows, set, shard_doc, unset, with_id};
+use super::{Boss, Hold, SHORT, alter, arrival, may_take, now_ts, rows, set, shard_doc, unset, with_id};
 use std::time::{Duration, Instant};
 
 // ---- shards ----
@@ -36,6 +36,10 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for (have, host) in boss.shards()? {
         if have == id || host.split('/').next() == Some(&set1.name) {
             if have == id && host.split('/').next() == Some(&set1.name) {
+                if opt_bool(&shard_doc(&boss, &id)?, "draining", false) {
+                    // whoever adds it wants it to stay
+                    boss.write(&alter("shards", &with_id(&id), &doc(|o| o.doc("$unset", &doc(|o| o.i32("draining", 1))))))?;
+                }
                 o.str("shardAdded", &id);
                 return Ok(());
             }
@@ -93,12 +97,38 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("shard", id);
         return Ok(());
     };
-    let chunks = boss.rows("chunks", &doc(|o| o.str("shard", id)))?.len() as i64;
-    let dbs = boss.rows("databases", &doc(|o| o.str("primary", id)))?;
+    let count = || -> Res<_> { Ok((boss.rows("chunks", &doc(|o| o.str("shard", id)))?.len() as i64, boss.rows("databases", &doc(|o| o.str("primary", id)))?)) };
+    let (mut chunks, mut dbs) = count()?;
+    let mut over = false;
+    if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() {
+        // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)
+        let gone = doc(|o| {
+            o.str("_id", id);
+            o.raw(TS, b"at", &now_ts(cx.srv).to_le_bytes());
+        });
+        // nothing may have come to it since it was looked at, nor come while this is written
+        let none = |coll: &'static str, k: &str| {
+            let d = doc(|o| o.str(k, id));
+            alter(coll, &d, &doc(|o| o.doc("$set", &d))).must(0)
+        };
+        match boss.commit(None, &[arrival(cx.srv, id), none("chunks", "shard"), none("databases", "primary"), unset("shards", &with_id(id)), set("removedShards", &with_id(id), &gone)]) {
+            Ok(()) => over = true,
+            Err(e) if e.code == CONFLICTING_OPERATION_IN_PROGRESS => (chunks, dbs) = count()?,
+            Err(e) => return Err(e),
+        }
+    }
     if !opt_bool(&d, "draining", false) {
         // those that are draining already take nothing, so they do not count
         if !usable(&boss)?.iter().any(|s| s.0 != id) {
             return err(ILLEGAL_OPERATION, "Operation not allowed because it would remove the last shard");
+        }
+        // what belongs to a zone stays where it is when no other shard may have it, so this would never end
+        for z in get(&d, b"tags").iter().flat_map(|a| a.items()).filter_map(|t| t.as_str()) {
+            if !usable(&boss)?.iter().any(|s| s.0 != id && s.1.iter().any(|t| t == z))
+                && let Some(r) = boss.rows("tags", &doc(|o| o.str("tag", z)))?.first()
+            {
+                return err(ILLEGAL_OPERATION, format!("{id} is the only shard of the zone {z}, which has ranges of {}. Add another shard to the zone first, or remove its ranges", opt_str(r, "ns").unwrap_or("")));
+            }
         }
         let u = doc(|o| {
             let s = o.begin_el(DOC, b"$set");
@@ -109,7 +139,7 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("msg", "draining started successfully");
         o.str("state", "started");
         o.str("shard", id);
-    } else if chunks > 0 || !dbs.is_empty() {
+    } else if !over {
         o.str("msg", "draining ongoing");
         o.str("state", "ongoing");
         let r = o.begin_el(DOC, b"remaining");
@@ -118,12 +148,6 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.i64("jumboChunks", 0);
         o.end(r);
     } else {
-        // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)
-        let gone = doc(|o| {
-            o.str("_id", id);
-            o.raw(TS, b"at", &now_ts(cx.srv).to_le_bytes());
-        });
-        boss.commit(None, &[unset("shards", &with_id(id)), set("removedShards", &with_id(id), &gone)])?;
         o.str("msg", "removeshard completed successfully");
         o.str("state", "completed");
         o.str("shard", id);
@@ -185,11 +209,8 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
     if name == "config" {
         return Ok(database(boss.srv, name, "config", 1, &[]));
     }
-    let shards = boss.shards()?;
-    if let Some(p) = primary
-        && !shards.iter().any(|s| s.0 == p)
-    {
-        return err(SHARD_NOT_FOUND, format!("Shard {p} not found"));
+    if let Some(p) = primary {
+        shard_doc(boss, p)?;
     }
     let end = Instant::now() + SHORT / 2;
     let _one = loop {
@@ -212,17 +233,27 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
         work::look()?;
         std::thread::sleep(Duration::from_millis(50));
     };
+    if let Some(p) = primary {
+        may_take(boss, p)?;
+    }
     let all = boss.rows("databases", EMPTY)?;
     if let Some(d) = all.iter().find_map(|d| opt_str(d, "_id").filter(|n| n.eq_ignore_ascii_case(name))) {
         return err(DATABASE_DIFFER_CASE, format!("db already exists with different case already have: [{d}] trying to create [{name}]"));
     }
-    let docs = boss.rows("shards", EMPTY)?;
     let load = |s: &str| all.iter().filter(|d| opt_str(d, "primary") == Some(s)).count();
-    let p = primary.map(str::to_string).or_else(|| docs.iter().filter(|d| !opt_bool(d, "draining", false)).filter_map(|d| opt_str(d, "_id")).min_by_key(|s| load(s)).map(str::to_string));
-    let Some(p) = p else { return err(SHARD_NOT_FOUND, "Database cannot be created because no shards were found") };
-    let d = database(boss.srv, name, &p, 1, &binary(4, &new_uuid()));
-    boss.write(&set("databases", &with_id(name), &d))?;
-    Ok(d)
+    loop {
+        let p = match primary {
+            Some(p) => Some(p.to_string()),
+            None => usable(boss)?.into_iter().map(|s| s.0).min_by_key(|s| load(s)),
+        };
+        let Some(p) = p else { return err(SHARD_NOT_FOUND, "Database cannot be created because no shards were found") };
+        let d = database(boss.srv, name, &p, 1, &binary(4, &new_uuid()));
+        match boss.commit(None, &[set("databases", &with_id(name), &d)]) {
+            // that one was removed just now: there are others
+            Err(e) if e.code == SHARD_NOT_FOUND && primary.is_none() => work::look()?,
+            r => return r.map(|_| d),
+        }
+    }
 }
 pub(super) fn create_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;

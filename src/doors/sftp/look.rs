@@ -3,17 +3,20 @@
 //! A bucket knows only keys. Folders are what keys have in common up to a slash, or an empty file whose key ends with one, which keeps a
 //! folder without files. Where a file and a folder have the same name, which S3 allows, the file is shown.
 use super::guest::Now;
-use super::path::{Place, can_be_named};
+use super::path::{self, Place, can_be_named};
 use super::talk::Talk;
 use super::wire::{Attrs, Did, denied, failure, missing, seconds};
 use crate::doors::files::{Card, Files, OBJECTS, Wanted};
 use crate::doors::s3::allow::Act;
 use crate::types::bson::*;
+use crate::doors::shares::Share;
 use std::collections::{HashMap, VecDeque};
 
-/// So many names go in one answer, and so many are read at a time.
+/// So many names go in one answer, and so many are read at a time, if there is memory to keep the others.
 const ANSWER: usize = 100;
 const PAGE: usize = 1000;
+/// A name can have so many bytes, as keys have.
+const LONGEST: usize = path::MOST;
 /// What a file's own time is called among the words of its sender, in seconds. rclone and others that use S3 have the same.
 pub const TIME: &str = "mtime";
 
@@ -44,6 +47,8 @@ pub fn made(files: &mut Files, bucket: &str) -> Did<i64> {
 pub struct Listed {
     place: Place,
     names: VecDeque<(String, Attrs)>,
+    /// For those names.
+    kept: Share,
     /// Where to go on. None: that was all.
     after: Option<String>,
     /// Only folders on the way to what this person may use.
@@ -94,9 +99,7 @@ impl Talk {
         let mut files = self.guest.files(vec![]);
         let dots = |at: i64| VecDeque::from([(".".to_string(), Attrs::folder(at)), ("..".to_string(), Attrs::folder(at))]);
         let Some((bucket, inside)) = place.inside() else {
-            let mut names = dots(self.since);
-            names.extend(files.buckets()?.into_iter().filter(|(b, _)| now.sees(b)).map(|(b, at)| (b, Attrs::folder(at))));
-            return Ok(Listed { place, names, after: None, way: false, made: self.since });
+            return Ok(Listed { names: dots(self.since), kept: super::KEPT.of(self.guest.id()), after: Some(String::new()), place, way: false, made: self.since });
         };
         let way = !now.lists(bucket, &inside);
         if way && !now.leads_on(bucket, &inside) {
@@ -107,7 +110,7 @@ impl Talk {
             let Place::In(b, k) = &place else { return missing() };
             return if files.card(b, k)?.is_some() { failure("This is a file, not a folder.") } else { missing() };
         }
-        Ok(Listed { names: dots(made), after: Some(String::new()), place, way, made })
+        Ok(Listed { names: dots(made), kept: super::KEPT.of(self.guest.id()), after: Some(String::new()), place, way, made })
     }
     /// The next names. None: that was all.
     pub fn next_names(&self, l: &mut Listed) -> Did<Option<Vec<(String, Attrs)>>> {
@@ -117,18 +120,37 @@ impl Talk {
         {
             let now = self.guest.now()?;
             self.guest.may_show()?;
-            self.page(&now, l, &after)?;
+            // (otherwise only what goes out at once)
+            let most = if l.kept.set(PAGE * (LONGEST + size_of::<(String, Attrs)>())) { PAGE } else { ANSWER };
+            let r = self.page(&now, l, &after, most);
+            l.names.shrink_to_fit();
+            l.kept.set(if most == PAGE { l.names.iter().map(|n| n.0.capacity() + size_of_val(n)).sum() } else { 0 });
+            r?;
         }
         let n = l.names.len().min(ANSWER);
-        Ok(if n == 0 { None } else { Some(l.names.drain(..n).collect()) })
+        let some: Vec<_> = l.names.drain(..n).collect();
+        if l.names.is_empty() {
+            l.names = VecDeque::new();
+            l.kept.set(0);
+        }
+        Ok((n > 0).then_some(some))
     }
-    fn page(&self, now: &Now, l: &mut Listed, after: &str) -> Did<()> {
-        let Some((bucket, inside)) = l.place.inside() else { return Ok(()) };
+    fn page(&self, now: &Now, l: &mut Listed, after: &str, most: usize) -> Did<()> {
+        let Some((bucket, inside)) = l.place.inside() else {
+            let mut all = self.guest.files(vec![]).buckets()?;
+            all.retain(|(b, _)| &b[..] > after && now.sees(b));
+            if all.len() > most {
+                all.truncate(most);
+                l.after = all.last().map(|b| b.0.clone());
+            }
+            l.names.extend(all.into_iter().map(|(b, at)| (b, Attrs::folder(at))));
+            return Ok(());
+        };
         if !l.way && !now.lists(bucket, &inside) || l.way && !now.leads_on(bucket, &inside) {
             return denied();
         }
         let mut files = self.guest.files(vec![]);
-        let found = files.list(bucket, &Wanted { prefix: &inside, delimiter: "/", after, most: PAGE })?;
+        let found = files.list(bucket, &Wanted { prefix: &inside, delimiter: "/", after, most })?;
         l.after = found.next;
         let name = |key: &str| Some(key.strip_prefix(&inside[..])?.trim_end_matches('/').to_string()).filter(|n| can_be_named(n));
         let folders: Vec<&str> = found.groups.iter().filter_map(|g| g.strip_suffix('/')).filter(|g| name(g).is_some()).collect();

@@ -3,7 +3,7 @@
 use crate::backups::content;
 use crate::backups::files::{self, CATALOG, MEMBER};
 use crate::backups::forward::{Replay, describe};
-use crate::backups::moment::{Before, when};
+use crate::backups::moment::{Before, Turn, when};
 use crate::backups::restore::{Done, failed_at, text};
 use crate::base::err::*;
 use crate::base::sys::{self, DirBuilderExt, OpenOptionsExt};
@@ -60,6 +60,16 @@ impl Copies {
         let begin = self.begin(db)?;
         let log = Log::look(text(&self.changes)?).or_else(|e| failed_at(&self.changes, e))?;
         let mut next = self.next(&log, &begin)?;
+        if let Before::Time(ms) = self.before {
+            let (mut turn, mut was, mut at) = (Turn::new(ms, 0), None, next);
+            log.walk(&mut at, &mut |_, r| {
+                was = r.stamp().and_then(|s| turn.looks(&s)).or(was);
+                true
+            });
+            if let Some(was) = was {
+                return err(INTERNAL_ERROR, turn.told(was));
+            }
+        }
         let mut to = Replay::new(db, Some(self.before));
         loop {
             // whole groups only: one takes effect with its last record

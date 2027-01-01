@@ -4,6 +4,7 @@
 //! it if every file is still the one it was: its length and the time of its last change say so. Else it reads everything, as ever.
 //!
 //! What this start leaves out is made up for later: chores() has the segments looked through that nobody has checked for long.
+use crate::base::err::Res;
 use super::recover::{header, segments};
 use crate::base::lock::Mutex;
 use crate::base::sys::names;
@@ -141,14 +142,43 @@ impl Log {
             let (i, s) = self.segs.iter().enumerate().filter(|(_, s)| old(s)).min_by_key(|(_, s)| (!asked(s), s.checked.load(Relaxed)))?;
             Some((i, s.seq.load(Acquire), SHDR))
         })?;
+        let bad = self.check_part(slot, seq, &mut pos);
+        if bad.is_none() && pos < self.segs[slot].used.load(Acquire) as u64 {
+            *at = Some((slot, seq, pos));
+        }
+        bad
+    }
+    /// Checks all segments now that nobody has looked through since the start. Returns where there is damage. `go` may end it.
+    pub fn check_all(&self, go: &dyn Fn() -> Res<()>) -> Res<Option<u64>> {
+        for (slot, s) in self.segs.iter().enumerate() {
+            let seq = s.seq.load(Acquire);
+            let mut pos = SHDR;
+            while seq != 0 && s.unsure.load(Relaxed) {
+                go()?;
+                let _still = self.reading.read().unwrap();
+                if s.seq.load(Acquire) != seq {
+                    break;
+                }
+                if let Some(bad) = self.check_part(slot, seq, &mut pos) {
+                    return Ok(Some(bad));
+                }
+            }
+        }
+        Ok(None)
+    }
+    /// Checks some of a segment from `pos` on, which moves. Returns where there is damage. Hold `reading`.
+    fn check_part(&self, slot: usize, seq: u64, at: &mut u64) -> Option<u64> {
         let end = self.segs[slot].used.load(Acquire) as u64;
-        let (from, first) = (pos, slot as u64 * SEG);
+        let (from, first) = (*at, slot as u64 * SEG);
         // reads go to the copy, so nobody else would find out about the file itself
         if self.copies.lock().unwrap().contains(&slot) {
-            let r = self.check_file(slot, &mut pos, end.min(from + STEP));
-            if r.is_ok() && pos < end { *at = Some((slot, seq, pos)) } else { self.checked(slot) }
+            let r = self.check_file(slot, at, end.min(from + STEP));
+            if r.is_err() || *at >= end {
+                self.checked(slot);
+            }
             return r.err().map(|bad| first + bad);
         }
+        let mut pos = from;
         // what is not in memory now need not be there afterwards
         let away = self.is_wide() && !in_memory(self.addr(first + from) as usize, 1);
         self.prefetch(first + from, STEP.min(end.saturating_sub(from)) as usize);
@@ -164,7 +194,10 @@ impl Log {
             let from = from.next_multiple_of(4096);
             self.forget(slot, &f, from, (pos & !4095).saturating_sub(from));
         }
-        if pos < end { *at = Some((slot, seq, pos)) } else { self.checked(slot) }
+        *at = pos;
+        if pos >= end {
+            self.checked(slot);
+        }
         None
     }
     /// Checks the records of a segment's file from `pos` on that begin before `upto`. Err: where it is damaged.

@@ -35,7 +35,8 @@ ProtectKernelLogs=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-ProtectProc=invisible
+# (the server has to see whether a tunnel such as tailscaled or cloudflared runs here: then nobody may make the first user over the network)
+ProtectProc=default
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 RestrictNamespaces=true
 RestrictRealtime=true

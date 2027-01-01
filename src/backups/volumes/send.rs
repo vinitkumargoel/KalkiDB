@@ -23,8 +23,10 @@
 //! an older state of the data directory has come back: its newest volume then goes on differently from the one that is saved.
 use super::index::{self, Index};
 use super::*;
+use crate::backups::full::Due;
 use crate::backups::keeper::Keeper;
 use crate::base::clock::now_ms;
+use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::replication::files::lacks;
 use crate::storage::blobs::{FRONT, Info, MOST, Piece, front, renamed};
@@ -488,7 +490,7 @@ impl Sender {
     /// Puts bytes of a volume into the archive.
     fn put(&mut self, k: &Keeper, name: u64, (from, to): (u64, u64), bytes: Box<dyn Read>) -> io::Result<()> {
         let since = Instant::now();
-        self.archive.vault.put(&Range::name(ALL, name, from, to), &mut Watched { from: bytes, left: to - from, keeper: k })?;
+        self.archive.vault.put(&Range::name(ALL, name, from, to), &mut Watched { from: bytes, left: to - from, keeper: k, short: ErrorKind::Other })?;
         k.note(|s| (s.sent, s.files) = (s.sent + to - from, s.files + to - from));
         // (small ones say nothing of it)
         if to - from >= RANGE.min(1 << 20) {
@@ -552,6 +554,34 @@ fn read_known(file: &std::path::Path, archive: &str) -> io::Result<(String, BTre
     let one = |e: El| (opt_int(e.v, "id", 0) as u64, Sent { name: opt_int(e.v, "as", 0) as u64, end: opt_int(e.v, "end", 0) as u64 });
     Ok((opt_str(d, "by").unwrap_or("").into(), get(d, b"volumes").iter().flat_map(|l| l.items()).map(one).collect()))
 }
+/// Sees whether the archive still has what was sent to it, as far as that is `due`, and sends again what is damaged and still here.
+pub(in crate::backups) fn mend(k: &Keeper, srv: &Server, a: &Archive, due: &Due) -> io::Result<()> {
+    let known = read_known(&srv.db.dir.join(KNOWN), &a.id)?.1;
+    let here = srv.db.blobs.volumes()?;
+    for (name, ranges) in all(a)? {
+        for r in ranges.iter().filter(|r| due.is(&r.name)) {
+            let left = r.to - r.from;
+            let read = a.vault.get(&r.name).and_then(|from| io::copy(&mut Watched { from: Box::new(from), left, keeper: k, short: ErrorKind::InvalidData }, &mut io::sink()));
+            let why = match read {
+                Ok(n) if n == left => continue,
+                Ok(_) => "it is longer than its name says".into(),
+                // (another member may have deleted it, as nothing needs it any more)
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::InvalidData => e.to_string(),
+                Err(e) => return Err(e),
+            };
+            let own = known.iter().find(|(_, s)| s.name == name && s.end >= r.to).and_then(|(id, _)| here.iter().find(|v| v.id == *id));
+            let from = own.map(|v| part(v, name, r.from, r.to)).transpose()?.flatten();
+            let Some(from) = from else {
+                say('E', "BACKUP", &format!("{} of the stored files in {} is damaged, and this server can't send it again: {why}. kalkidb backup verify tells of it too", r.name, k.plan.to));
+                continue;
+            };
+            say('W', "BACKUP", &format!("{} of the stored files in {} was damaged, and is sent again: {why}", r.name, k.plan.to));
+            a.vault.put(&r.name, &mut Watched { from, left, keeper: k, short: ErrorKind::Other })?;
+        }
+    }
+    Ok(())
+}
 /// The bytes from..to of a volume, as the archive has them under this name. None: it is not there any more. (Once it is open it can be
 /// read to its end, even if it is deleted.)
 fn part(v: &Info, name: u64, from: u64, to: u64) -> io::Result<Option<Box<dyn Read>>> {
@@ -568,6 +598,8 @@ struct Watched<'a> {
     from: Box<dyn Read>,
     left: u64,
     keeper: &'a Keeper,
+    /// What kind of an error it is if there is less.
+    short: ErrorKind,
 }
 impl Read for Watched<'_> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -575,9 +607,9 @@ impl Read for Watched<'_> {
             return Err(wrong("the server stops"));
         }
         let n = self.from.read(b)?;
-        self.left -= n as u64;
+        self.left = self.left.saturating_sub(n as u64);
         if n == 0 && self.left > 0 && !b.is_empty() {
-            return Err(wrong("a volume of stored files is shorter than it was"));
+            return Err(io::Error::new(self.short, "a volume of stored files is shorter than it was"));
         }
         Ok(n)
     }

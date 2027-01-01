@@ -23,7 +23,7 @@ use std::sync::Arc;
 mod index;
 mod send;
 pub(super) use index::wrong_list;
-pub(super) use send::{Sender, who};
+pub(super) use send::{Sender, mend, who};
 
 /// All volumes lie under this.
 const ALL: &str = "volumes/";

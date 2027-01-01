@@ -11,6 +11,7 @@
 //!   lines/<line>/writer        which member writes to it, up to when everything is there, and if some content of stored files is not there
 //!                              yet: the change up to which it is
 //!   lines/<line>/full/<when>-<optime>.<term>     a full backup: the names of its files
+//!   lines/<line>/leaps/<optime>.<term>-<before>-<after>      the clock was set back: what it said before this change, and with it
 //!   lines/<line>/changes/<day>/<from>-<to>       all records of the log between two optimes, in whole groups
 //!
 //! Only what a majority has and what is on this disk goes there, so nothing in it is ever undone. That also makes it all the same
@@ -76,6 +77,29 @@ impl Part {
     fn read(name: String, bytes: u64) -> Option<Part> {
         let (from, to) = name.rsplit('/').next()?.split_once('-')?;
         Some(Part { from: read_place(from)?, to: read_place(to)?, name, bytes })
+    }
+}
+/// The clock that dates the changes was set back. Those before it may be dated later than those after it, so that a time alone does not say
+/// which are meant.
+pub(super) struct Leap {
+    pub(super) name: String,
+    /// The first change after that.
+    pub(super) at: Stamp,
+    /// What the clock said for the one before, in milliseconds, and for this one.
+    pub(super) before: i64,
+    pub(super) after: i64,
+}
+impl Leap {
+    pub(super) fn name(line: &str, at: &Stamp, before: i64, after: i64) -> String {
+        format!("lines/{line}/leaps/{}-{before:013}-{after:013}", show_place(at))
+    }
+    fn read(name: String) -> Option<Leap> {
+        let mut p = name.rsplit('/').next()?.split('-');
+        Some(Leap { at: read_place(p.next()?)?, before: p.next()?.parse().ok()?, after: p.next()?.parse().ok()?, name })
+    }
+    /// Were there changes of this time before it, and others after it?
+    pub(super) fn has(&self, ms: i64) -> bool {
+        self.after < ms && ms <= self.before
     }
 }
 /// One history of a database.
@@ -285,6 +309,10 @@ impl Archive {
         let mut v: Vec<Part> = self.vault.place.list(&format!("lines/{line}/changes/"))?.into_iter().filter_map(|i| Part::read(i.name, i.bytes)).collect();
         v.sort_by_key(|p| (p.from.ts, p.to.ts));
         Ok(v)
+    }
+    /// When its clock was set back.
+    pub(super) fn leaps(&self, line: &str) -> io::Result<Vec<Leap>> {
+        Ok(self.vault.place.list(&format!("lines/{line}/leaps/"))?.into_iter().filter_map(|i| Leap::read(i.name)).collect())
     }
     pub(super) fn pieces(&self, full: &str) -> io::Result<Vec<Piece>> {
         let d = self.vault.get_doc(full)?;

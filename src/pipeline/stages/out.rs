@@ -166,6 +166,7 @@ impl Out {
         Ok(())
     }
     fn write(&mut self, env: &mut Env) -> Res<()> {
+        work::intact()?;
         if let Some(t) = &mut self.far {
             if self.n > 0 {
                 t.add(docs(&self.waiting))?;

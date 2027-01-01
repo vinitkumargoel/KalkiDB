@@ -104,10 +104,16 @@ impl Reader {
     /// Hands groups of records up to optime `upto` to f until it says stop.
     pub fn read(&mut self, db: &Db, upto: u64, f: &mut dyn FnMut(&Log, &[At]) -> bool) -> Res<()> {
         let log = &db.log;
-        let _still = log.reading.read().unwrap();
+        let still = log.reading.read().unwrap();
         let mut at = self.at;
         let mut group: Vec<At> = vec![];
+        let mut bad = None;
         let there = log.walk(&mut at, &mut |off, r| {
+            // (who reads the log tells others of it, or makes copies)
+            if log.is_hurt(off) {
+                bad = Some(off);
+                return false;
+            }
             let seq = log.info(off).seq.load(Acquire);
             let next = (seq, off % crate::storage::log::SEG + r.size);
             let Some(s) = r.stamp() else {
@@ -129,6 +135,11 @@ impl Reader {
             group.clear();
             go
         });
+        drop(still);
+        if let Some(off) = bad {
+            db.found_hurt(off);
+            return err(DAMAGED, db.told(off));
+        }
         if !there { overtaken() } else { Ok(()) }
     }
 }

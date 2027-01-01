@@ -58,7 +58,7 @@ Wrong passwords are slowed down as at the other doors, and after a few on one co
 ## What is different from a disk
 
 - **A file is there once it is whole.** Until the program closes it, everybody sees the old one. A connection that breaks leaves nothing, and the old file stays.
-- **Files are written from beginning to end.** Adding to a file, going on with a part of one, and cutting one all work, and store it anew. Going back to change what was just written is refused, and so are gaps of more than 64 MB in all beside what was sent.
+- **Files are written from beginning to end.** Adding to a file, going on with a part of one, and cutting one all work, and store it anew. Going back to change what was just written is refused, and so are gaps of more than 64 MB beside what was sent. That counts for all files of a key or user within an hour. A program that writes to a file after it was renamed or deleted gets an error, at the latest when it closes the file.
 - **Renaming a folder** moves its files one after the other. If that breaks off, some are in the old folder and some in the new one, and none is lost. In a bucket with versions, or from one bucket into another, a rename copies the file.
 - **A folder** is only there with a file in it, or if it was made with `mkdir`.
 - **Permissions and owners** are taken without an error and not kept. Times are, as `mtime` in the file's own words, where rclone has them over S3 too.
@@ -71,9 +71,10 @@ Wrong passwords are slowed down as at the other doors, and after a few on one co
 | | |
 | --- | --- |
 | Connections | 512, of which 128 may be signing in, 32 of those from one address |
-| Sessions | 256, 64 for one key or user |
+| Sessions | 256, 64 for one key or user. With less than 1 GB of memory one for each 4 MB, and half of them for one key or user |
 | Files open in a session | 64 |
-| A path after the bucket | 1024 bytes |
+| A path after the bucket | 1024 bytes, 1023 for a folder |
+| Memory | One key or user gets a quarter of what there is for SFTP, which is a sixteenth of the machine's, and 16 MB at least. A file that is being written takes up to 1 MB. Who wants to write more files at once gets an error; who reads more at once is slower |
 | Time to sign in | 60 seconds |
 
 What it can't do:

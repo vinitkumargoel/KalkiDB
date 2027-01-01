@@ -1,6 +1,7 @@
 //! Which of several members saves the changes.
 use crate::backups::archive::{WHOLE, whole_of, writer_of};
 use crate::backups::changes::At;
+use crate::backups::cluster::shards_known;
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -102,6 +103,7 @@ impl Writer {
             if let Some(w) = &at.whole {
                 put_stamp(o, WHOLE, w);
             }
+            shards_known(o, &srv.db);
         });
         at.archive.vault.put_doc(&writer_of(&at.line), &d)?;
         self.signed = Some(Instant::now());

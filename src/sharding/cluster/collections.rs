@@ -7,6 +7,7 @@ use crate::sharding::{mesh, moving};
 pub use crate::storage::spec::serves;
 use crate::storage::store::internal_db;
 use crate::types::bson::*;
+use crate::types::collation;
 use crate::types::show::json;
 use super::shards::have_db;
 use super::{Boss, Edit, Hold, LONG, SHORT, alter, now_ts, of_uuid, set, unset, with_id};
@@ -386,18 +387,24 @@ pub(super) fn index_name(key: &[u8]) -> String {
     iter(key).map(|e| format!("{}_{}", String::from_utf8_lossy(e.key), if e.t == STR { "hashed" } else { "1" })).collect::<Vec<_>>().join("_")
 }
 /// Does the index key begin with the fields of the shard key, in any order, so that it can be unique on each shard alone?
-pub fn prefixes(shard_key: &[u8], index: &[u8]) -> bool {
+fn prefixes(shard_key: &[u8], index: &[u8]) -> bool {
     let n = iter(shard_key).count();
     iter(index).count() == 1 && iter(index).next().unwrap().key == b"_id" || iter(index).count() >= n && iter(shard_key).all(|e| e.t != STR && iter(index).take(n).any(|i| i.key == e.key))
 }
-/// A unique index goes on holding over several shards only if the shard key is a prefix of it, so that equal keys meet on one shard.
+/// A unique index goes on holding over several shards only if the shard key is a prefix of it, so that equal keys meet on one shard. With a
+/// collation they need not: the places go by the values as they are. `default`: what an index has that names none.
+pub fn holds(shard_key: &[u8], index: &[u8], default: collation::Rule) -> bool {
+    let key = opt_doc(index, "key");
+    let rule = get(index, b"collation").map_or(Ok(default), |c| collation::in_options(c.v));
+    prefixes(shard_key, key) && (iter(key).count() == 1 && iter(key).next().unwrap().key == b"_id" || matches!(rule, Ok(None)))
+}
 pub(super) fn check_unique(ns: &str, ix: &[Vec<u8>], k: &[u8]) -> Res<()> {
     let unique = |i: &[u8]| opt_bool(i, "unique", false) || opt_bool(i, "prepareUnique", false);
-    for i in ix.iter().filter(|i| unique(i) && !prefixes(k, opt_doc(i, "key"))) {
+    for i in ix.iter().filter(|i| unique(i) && !holds(k, i, None)) {
         return err(
             INVALID_OPTIONS,
             format!(
-                "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix",
+                "can't shard collection '{ns}' with unique index on {} and proposed shard key {}. Uniqueness can't be maintained unless shard key is a prefix, and the index has the simple collation",
                 json(&El { t: DOC, key: b"", v: opt_doc(i, "key") }),
                 json(&El { t: DOC, key: b"", v: k })
             ),

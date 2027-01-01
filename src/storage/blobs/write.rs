@@ -270,6 +270,12 @@ impl Writer {
     pub fn len(&self) -> u64 {
         self.len + (self.buf.len() - HEAD) as u64
     }
+    /// The memory that it takes with so many bytes more: that of one piece at the most.
+    pub fn holds_with(&self, more: usize) -> usize {
+        let (has, all) = (self.buf.capacity(), HEAD + PIECE + 8);
+        // (twice as much each time, so that it is not moved for every few bytes)
+        if self.buf.len() + more <= has { has } else { (self.buf.len() + more).max(has * 2).min(all).max(has) }
+    }
     pub fn add(&mut self, mut p: &[u8]) -> io::Result<()> {
         while !p.is_empty() {
             // a full piece stays in the buffer until more comes: the last one says that it is
@@ -277,6 +283,8 @@ impl Writer {
                 self.piece(false)?;
             }
             let (a, b) = p.split_at(p.len().min(HEAD + PIECE - self.buf.len()));
+            let holds = self.holds_with(a.len());
+            self.buf.reserve_exact(holds - self.buf.len());
             self.buf.extend_from_slice(a);
             p = b;
         }

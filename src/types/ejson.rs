@@ -52,7 +52,8 @@ pub fn write_canonical(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
         put(&e, false, &mut b)?;
     }
     b.end(at);
-    crate::types::json_text::write(&El { t: DOC, key: b"", v: &b }, o)
+    // (names are written as JSON wants them, which $toString doesn't do)
+    text(&El { t: DOC, key: b"", v: &b }, false, 3, o)
 }
 /// The same for the reply of a command or of a batch: whole numbers that JavaScript would round, as the ids of cursors, are written as
 /// {"$numberLong": ".."}, and 5.0 stays 5.0. Only "ok" of the replies themselves is 1 or 0, which languages with types can read as a whole number.
@@ -90,58 +91,58 @@ pub fn write_plain(d: &[u8], o: &mut Vec<u8>) -> Res<()> {
     plain(&El { t: DOC, key: b"", v: d }, &mut v)?;
     write_text(&v[2..], false, o)
 }
-fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
-    // `at` is 0 for the reply, 1 for the list of a batch, 2 for a reply in it, and 3 for all else
-    fn text(e: &El, exact: bool, at: u8, o: &mut Vec<u8>) -> Res<()> {
-        let (a, z) = match e.t {
-            DOC => (b'{', b'}'),
-            ARRAY => (b'[', b']'),
-            STR => {
-                crate::types::json_text::quote(e.str_bytes(), o);
-                return Ok(());
-            }
-            NULL => {
-                o.extend_from_slice(b"null");
-                return Ok(());
-            }
-            I64 if exact && e.as_i64().is_some_and(|n| n.unsigned_abs() >= 1 << 53) => {
-                o.extend_from_slice(format!("{{\"$numberLong\":\"{}\"}}", e.whole()).as_bytes());
-                return Ok(());
-            }
-            // 5.0 is no 5
-            DOUBLE if exact => {
-                let at = o.len();
-                crate::types::convert::put_text(e, o)?;
-                if o[at..].iter().all(|c| c.is_ascii_digit() || *c == b'-') {
-                    o.extend_from_slice(b".0");
-                }
-                return Ok(());
-            }
-            _ => return crate::types::convert::put_text(e, o),
-        };
-        o.push(a);
-        for (i, x) in iter(e.v).enumerate() {
-            if i > 0 {
-                o.push(b',');
-            }
-            if e.t == DOC {
-                crate::types::json_text::quote(x.key, o);
-                o.push(b':');
-            }
-            let inner = match (at, x.key) {
-                (0 | 2, b"ok") if exact && x.t == DOUBLE => {
-                    o.push(b'0' + x.truthy() as u8);
-                    continue;
-                }
-                (0, b"results") if x.t == ARRAY => 1,
-                (1, _) => 2,
-                _ => 3,
-            };
-            text(&x, exact, inner, o)?;
+/// `at` is 0 for the reply, 1 for the list of a batch, 2 for a reply in it, and 3 for all else
+fn text(e: &El, exact: bool, at: u8, o: &mut Vec<u8>) -> Res<()> {
+    let (a, z) = match e.t {
+        DOC => (b'{', b'}'),
+        ARRAY => (b'[', b']'),
+        STR => {
+            crate::types::json_text::quote(e.str_bytes(), o);
+            return Ok(());
         }
-        o.push(z);
-        Ok(())
+        NULL => {
+            o.extend_from_slice(b"null");
+            return Ok(());
+        }
+        I64 if exact && e.as_i64().is_some_and(|n| n.unsigned_abs() >= 1 << 53) => {
+            o.extend_from_slice(format!("{{\"$numberLong\":\"{}\"}}", e.whole()).as_bytes());
+            return Ok(());
+        }
+        // 5.0 is no 5
+        DOUBLE if exact => {
+            let at = o.len();
+            crate::types::convert::put_text(e, o)?;
+            if o[at..].iter().all(|c| c.is_ascii_digit() || *c == b'-') {
+                o.extend_from_slice(b".0");
+            }
+            return Ok(());
+        }
+        _ => return crate::types::convert::put_text(e, o),
+    };
+    o.push(a);
+    for (i, x) in iter(e.v).enumerate() {
+        if i > 0 {
+            o.push(b',');
+        }
+        if e.t == DOC {
+            crate::types::json_text::quote(x.key, o);
+            o.push(b':');
+        }
+        let inner = match (at, x.key) {
+            (0 | 2, b"ok") if exact && x.t == DOUBLE => {
+                o.push(b'0' + x.truthy() as u8);
+                continue;
+            }
+            (0, b"results") if x.t == ARRAY => 1,
+            (1, _) => 2,
+            _ => 3,
+        };
+        text(&x, exact, inner, o)?;
     }
+    o.push(z);
+    Ok(())
+}
+fn write_text(d: &[u8], exact: bool, o: &mut Vec<u8>) -> Res<()> {
     work::begin(false, None, vec![]);
     let mut v = Vec::with_capacity(d.len() + d.len() / 2);
     put(&El { t: DOC, key: b"", v: d }, true, &mut v)?;

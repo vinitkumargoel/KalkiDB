@@ -18,6 +18,8 @@ pub struct Far {
     pub name: String,
     /// p: the lengths of its pieces, if it had more than one.
     pub lens: Vec<u64>,
+    /// s: a checksum of each part that it went there in (tiers/proof.rs). None for those that were moved by older versions.
+    pub sums: Vec<i64>,
     /// i: the first of the blobs that it was in, by which messages about the file still know it.
     pub first: Id,
 }
@@ -29,12 +31,15 @@ impl Far {
             if !self.lens.is_empty() {
                 o.raw(ARRAY, b"p", &V::array(self.lens.iter().map(|n| V::i64(*n as i64))).b);
             }
+            if !self.sums.is_empty() {
+                o.raw(ARRAY, b"s", &V::array(self.sums.iter().map(|n| V::i64(*n))).b);
+            }
             o.raw(OID, b"i", &self.first);
         })
     }
     fn read(d: &[u8]) -> Option<Far> {
         let lens = get(d, b"p").iter().flat_map(|p| p.items()).map(|n| n.as_i64()?.try_into().ok()).collect::<Option<_>>()?;
-        Some(Far { tier: opt_str(d, "t")?.into(), name: opt_str(d, "o")?.into(), lens, first: get(d, b"i")?.v.try_into().ok()? })
+        Some(Far { tier: opt_str(d, "t")?.into(), name: opt_str(d, "o")?.into(), lens, sums: get(d, b"s").iter().flat_map(|p| p.items()).map(|n| n.as_i64()).collect::<Option<_>>()?, first: get(d, b"i")?.v.try_into().ok()? })
     }
 }
 /// The document of a file, without its _id.
@@ -252,7 +257,7 @@ mod tests {
             far: None,
         };
         assert_eq!(Card::read(&c.write()), Some(c.clone()));
-        let far = Far { tier: "COLD".into(), name: "b/1".into(), lens: vec![5, 1 << 40], first: [7; 12] };
+        let far = Far { tier: "COLD".into(), name: "b/1".into(), lens: vec![5, 1 << 40], sums: vec![-3, 9], first: [7; 12] };
         let moved = Card { pieces: vec![], far: Some(far.clone()), ..c.clone() };
         assert_eq!(Card::read(&moved.write()), Some(moved.clone()));
         assert_eq!((moved.lens(), moved.parts(), moved.first()), (vec![5, 1 << 40], Some(2), c.first()));

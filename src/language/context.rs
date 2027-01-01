@@ -11,6 +11,7 @@ use crate::language::expr::{Ex, resolve_v};
 use crate::types::bson::*;
 use crate::types::build::EMPTY_ARRAY;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// What stays the same for a whole command.
@@ -52,9 +53,9 @@ struct Around {
     /// The roles of the user whose command runs.
     roles: RefCell<Option<Arc<V<'static>>>>,
     /// Names of the variables the caller will give values, and those that are known already.
-    given: RefCell<Vec<(String, Option<V<'static>>)>>,
+    given: RefCell<Given>,
     /// The variables of the operators around the expression.
-    scopes: RefCell<Vec<Vec<Named>>>,
+    scopes: RefCell<Vec<Scope>>,
     /// The first error in working out a constant part, which counts only once everything is read.
     fault: RefCell<Fold>,
 }
@@ -78,7 +79,7 @@ thread_local! {
     static AROUND: Around = const {
         Around {
             roles: RefCell::new(None),
-            given: RefCell::new(vec![]),
+            given: RefCell::new(Given::NONE),
             scopes: RefCell::new(vec![]),
             fault: RefCell::new(Fold::Off),
         }
@@ -268,20 +269,48 @@ pub fn set_roles(v: Option<Arc<V<'static>>>) {
 pub fn roles() -> V<'static> {
     AROUND.with(|r| r.roles.borrow().as_ref().map_or(EMPTY_ARRAY, |r| V::clone(r)))
 }
+/// Variables, of which a command may have many thousands: where the last one of each name is.
+struct Given {
+    all: Vec<(String, Option<V<'static>>, Option<usize>)>,
+    at: BTreeMap<String, usize>,
+}
+impl Given {
+    const NONE: Given = Given { all: vec![], at: BTreeMap::new() };
+    fn push(&mut self, name: &str, v: Option<V<'static>>) {
+        let hides = self.at.insert(name.into(), self.all.len());
+        self.all.push((name.into(), v, hides));
+    }
+    fn truncate(&mut self, n: usize) {
+        for (name, _, hides) in self.all.drain(n.min(self.all.len())..).rev() {
+            match hides {
+                Some(i) => self.at.insert(name, i),
+                None => self.at.remove(&name),
+            };
+        }
+    }
+}
 /// Says which variables have values in the expressions read from now on.
 pub fn set_given(names: Vec<String>) {
-    AROUND.with(|r| r.given.replace(names.into_iter().map(|n| (n, None)).collect()));
+    let mut g = Given::NONE;
+    names.iter().for_each(|n| g.push(n, None));
+    AROUND.with(|r| r.given.replace(g));
 }
 /// The same for variables whose values are known, which take their place.
 pub fn set_known(vars: &[(String, V<'static>)]) {
-    AROUND.with(|r| r.given.replace(vars.iter().map(|(n, v)| (n.clone(), Some(v.clone()))).collect()));
+    let mut g = Given::NONE;
+    vars.iter().for_each(|(n, v)| g.push(n, Some(v.clone())));
+    AROUND.with(|r| r.given.replace(g));
+}
+/// One more of them.
+pub fn add_known(name: &str, v: V<'static>) {
+    AROUND.with(|r| r.given.borrow_mut().push(name, Some(v)));
 }
 /// Reads expressions that may use these variables too.
 pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() -> T) -> T {
     let had = AROUND.with(|r| {
         let mut g = r.given.borrow_mut();
-        let n = g.len();
-        g.extend(names.into_iter().map(|n| (n.to_string(), None)));
+        let n = g.all.len();
+        names.into_iter().for_each(|n| g.push(n, None));
         n
     });
     let _back = Finally(|| AROUND.with(|r| r.given.borrow_mut().truncate(had)));
@@ -289,7 +318,10 @@ pub fn giving<'x, T>(names: impl IntoIterator<Item = &'x str>, f: impl FnOnce() 
 }
 /// Is this one of the caller's variables, and is its value known?
 pub(super) fn given(name: &str) -> Option<Option<V<'static>>> {
-    AROUND.with(|r| r.given.borrow().iter().rfind(|n| n.0 == name).map(|n| n.1.clone()))
+    AROUND.with(|r| {
+        let g = r.given.borrow();
+        g.at.get(name).map(|&i| g.all[i].1.clone())
+    })
 }
 /// A variable that an operator defines.
 pub struct Named {
@@ -297,6 +329,17 @@ pub struct Named {
     /// Its value if that is known already. It stands for the variable then.
     pub value: Option<V<'static>>,
     pub used: bool,
+}
+/// The variables that one operator defines, and where each name is if they are many.
+struct Scope(Vec<Named>, BTreeMap<String, usize>);
+impl Scope {
+    fn new(v: Vec<Named>) -> Scope {
+        let at = if v.len() > 8 { v.iter().enumerate().map(|(i, n)| (n.name.clone(), i)).collect() } else { BTreeMap::new() };
+        Scope(v, at)
+    }
+    fn find(&self, name: &str) -> Option<usize> {
+        if self.1.is_empty() { self.0.iter().rposition(|n| n.name == name) } else { self.1.get(name).copied() }
+    }
 }
 /// Reads an expression in which an operator defines these variables.
 pub fn scoped<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
@@ -306,18 +349,19 @@ pub fn scoped<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
 pub fn within<T>(vars: Vec<Named>, f: impl FnOnce() -> T) -> (T, Vec<Named>) {
     let depth = AROUND.with(|r| {
         let mut s = r.scopes.borrow_mut();
-        s.push(vars);
+        s.push(Scope::new(vars));
         s.len()
     });
     let _back = Finally(|| AROUND.with(|r| r.scopes.borrow_mut().truncate(depth - 1)));
     let t = f();
-    (t, AROUND.with(|r| r.scopes.borrow_mut().pop()).unwrap_or_default())
+    (t, AROUND.with(|r| r.scopes.borrow_mut().pop()).map_or_else(Vec::new, |s| s.0))
 }
 /// A path from a variable of the operators around, if there is one with this name.
 pub(super) fn defined(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
     AROUND.with(|r| {
         r.scopes.borrow_mut().iter_mut().rev().enumerate().find_map(|(up, v)| {
-            let at = v.iter().rposition(|n| n.name == name)?;
+            let at = v.find(name)?;
+            let v = &mut v.0;
             if let Some(x) = &v[at].value {
                 return Some(Ex::Const(resolve_v(x.clone(), segs)));
             }
@@ -325,6 +369,12 @@ pub(super) fn defined(name: &str, segs: &[Box<[u8]>]) -> Option<Ex> {
             Some(Ex::Var(up as u32, at as u32, segs.to_vec()))
         })
     })
+}
+
+/// Those of them that are not hidden by others with these names.
+pub fn unhidden<'n>(vars: &[(String, V<'static>)], names: impl Iterator<Item = &'n str>) -> Vec<(String, V<'static>)> {
+    let hidden: HashSet<&str> = names.collect();
+    vars.iter().filter(|v| !hidden.contains(&v.0[..])).cloned().collect()
 }
 
 // ---- errors in constant parts ----
@@ -398,7 +448,7 @@ mod tests {
     #[test]
     fn a_panic_leaves_nothing_behind() {
         let state = || {
-            let (scopes, given) = AROUND.with(|r| (r.scopes.borrow().len(), r.given.borrow().len()));
+            let (scopes, given) = AROUND.with(|r| (r.scopes.borrow().len(), r.given.borrow().all.len()));
             (is_apart(), is_early(), in_slots(), no_where().is_some(), known(), ignores(), stored() == Stored::No, scopes, given)
         };
         let before = state();

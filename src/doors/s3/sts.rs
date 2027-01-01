@@ -125,7 +125,7 @@ fn with_key(v: &Visit, r: &Request, q: &Query, f: &Query, body: &[u8], peer: &Pe
     key.enter(srv, peer)?;
     known(f, &[])?;
     let w = wish(f, "program")?;
-    let m = temp::from_key(&key, &w)?;
+    let m = temp::from_key(srv, &key, &w)?;
     temp::tell(&m, w.name, &Parent::Key(key.id), peer.client);
     Ok(answer(SIGNED, &m, w.name, ""))
 }

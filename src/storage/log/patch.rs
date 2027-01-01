@@ -39,10 +39,11 @@ use std::fs::File;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use crate::storage::oplog::UNDO;
-use super::{CHUNK, FORMAT, Log, OP, PATCH, PUT, RHDR, SEG, splice};
+use super::{CHUNK, FORMAT, Log, PATCH, PUT, RHDR, SEG, splice};
 use super::append::{New, Tail};
 use super::record::NEVER;
-use super::record::{Place, Rec, Stamp, checksum, fold};
+use super::packed;
+use super::record::{Place, Rec, Stamp};
 use super::splice::Edit;
 
 pub(super) const PATCHED: u32 = 2;
@@ -540,6 +541,7 @@ impl Log {
         new.flatten().map_or(self.rec(off).data.into(), |d| d.into())
     }
     /// The whole document that a record was written for. None: the record tells only what was new in it, and the rest is gone. Hold `reading`.
+    /// Not either, if what is there is damaged.
     pub fn whole<'a>(&'a self, r: &Rec<'a>) -> Option<Cow<'a, [u8]>> {
         if r.kind == PUT {
             return Some(r.data.into());
@@ -549,6 +551,10 @@ impl Log {
         let slot = self.segs.iter().position(|s| s.seq.load(Acquire) == seq)?;
         let off = slot as u64 * SEG + pos as u64;
         let base = self.step(off).filter(|b| (b.kind, b.coll, b.rid) == (PUT, r.coll, r.rid))?;
+        if self.is_hurt(off) {
+            crate::base::work::met_hurt(off);
+            return None;
+        }
         p.over(base.data, self.sum(off)).map(Into::into)
     }
     /// How many segments older than the newest the whole document may be when a record tells only what is new in it, but may be asked for all.
@@ -628,21 +634,25 @@ impl Log {
         }
         Ok(true)
     }
-    /// valid() for a record of a slot with patched documents, whose checksum only the file still fits.
+    /// valid() for a record of a slot with patched documents, whose checksum only the file still fits. It may be of any kind: what a replica set
+    /// wrote is patched in its place too once the server runs alone.
     pub(super) fn valid_in_file(&self, slot: usize, pos: u64) -> bool {
-        if self.packs.is_packed(slot) {
-            let part = |from, n| self.packs.as_packed(slot, from, n);
-            let Some(h) = part(pos, RHDR) else { return false };
-            let Some(d) = part(pos + RHDR as u64, (rd32(&h) & 0xFFF_FFFF) as usize) else { return false };
-            return rd32(&h) >> 28 & OP == 0 && checksum(fold, rd32(&h), rd32(&h[4..]), rd32(&h[8..]), &d) == rd32(&h[12..]);
-        }
-        let Ok(file) = File::open(self.path(slot)) else { return false };
-        let mut h = [0; RHDR];
-        if file.read_exact_at(&mut h, pos).is_err() {
-            return false;
-        }
-        let mut d = vec![0; (rd32(&h) & 0xFFF_FFFF) as usize];
-        rd32(&h) >> 28 & OP == 0 && file.read_exact_at(&mut d, pos + RHDR as u64).is_ok() && checksum(fold, rd32(&h), rd32(&h[4..]), rd32(&h[8..]), &d) == rd32(&h[12..])
+        let part: &dyn Fn(u64, usize) -> Option<Vec<u8>> = if self.packs.is_packed(slot) {
+            &|from, n| self.packs.as_packed(slot, from, n)
+        } else {
+            let Ok(file) = File::open(self.path(slot)) else { return false };
+            &move |from, n| {
+                let mut b = vec![0; n];
+                file.read_exact_at(&mut b, from).ok().map(|()| b)
+            }
+        };
+        let whole = || {
+            let mut r = part(pos, RHDR)?;
+            let (n, sum) = ((rd32(&r) & 0xFFF_FFFF) as usize, rd32(&r[12..]));
+            r.extend(part(pos + RHDR as u64, n)?);
+            Some(packed::sum_by(self.format(slot))(&r)? == sum)
+        };
+        whole().unwrap_or(false)
     }
 }
 

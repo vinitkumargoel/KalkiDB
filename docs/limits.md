@@ -139,7 +139,8 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   address for any names, 2 for a name are enough. After 100, all names that have not signed in there within a day share 10 tries a second. Who has signed in there waits
   less than a second, and only for wrong ones of the same name. Other addresses notice nothing of it. Behind a proxy or NAT all have one address, so give what must always get in one of its own, or [name the proxy](tunnels.md).
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
-  Those stacks leave less for indexes, so new documents are refused earlier, with code 146: with 256 MB and one client that writes, once the indexes take about 90 MB.
+  The server counts them, so large queries go to disk earlier there, or end with code 292 when many run at once.
+  The stacks also leave less for indexes, so new documents are refused earlier, with code 146: with 256 MB and one client that writes, once the indexes take about 90 MB.
   Below 256 MB, run few heavy queries at a time, and send no more than about 40 MB in one message.
 
 ## Safer than MongoDB, on purpose

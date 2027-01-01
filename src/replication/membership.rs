@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::{none, repl};
-use crate::replication::config::{Config, MOST_ASKED, Member};
+use crate::replication::config::{Config, Member, next_version};
 use crate::replication::kept::Copying;
 use crate::replication::member::Other;
 use crate::replication::repl::Repl;
@@ -258,7 +258,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             o.raw(ARRAY, b"members", &V::array([V::new(DOC, &m)]).b);
         }))?
     };
-    may_go_on(&c)?;
+    c.version = next_version(c.version, 0, false)?;
     c.term = 0;
     if c.id.is_none() {
         c.id = Some(crate::types::bson::new_oid());
@@ -278,10 +278,6 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(ALREADY_INITIALIZED, "already initialized");
     }
     r.found(cx.srv, &mut st, c, me)
-}
-/// Later changes, also those that the members make themselves, need higher versions.
-fn may_go_on(c: &Config) -> Res<()> {
-    if c.version > MOST_ASKED { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("the version of the configuration would be {}, but must be <= {MOST_ASKED}, so that changes can follow", c.version)) } else { Ok(()) }
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = get(cx.body, b"commitmentStatus").filter(|e| e.t != BOOL && !e.is_num()) {
@@ -326,10 +322,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_REPLICA_SET_CONFIG, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
     }
     c.term = if force { -1 } else { term };
-    if force {
-        c.version = c.version.max(old.version) + 10_000 + (rd32(&random_bytes::<4>()) % 90_000) as i64;
-    }
-    may_go_on(&c)?;
+    c.version = next_version(c.version, old.version, force)?;
     c.id = c.id.or(old.id);
     c.welcome(&old, force);
     c.may_follow(&old, force)?;

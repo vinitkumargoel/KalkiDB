@@ -169,6 +169,7 @@ impl Server {
     pub fn chores(&self, expiry: Option<JoinHandle<()>>, stop: impl Fn()) {
         let mut said = (String::new(), Instant::now());
         let mut full: Option<Instant> = None;
+        let mut warned = Instant::now();
         let mut more = false;
         loop {
             self.db.bring_in(|| self.quit.load(Acquire) || crate::base::stop::stopped() || fail::failed());
@@ -198,6 +199,10 @@ impl Server {
             crate::commands::recent::tick(self);
             crate::commands::diary::tick(self);
             crate::commands::admin::refused::tick();
+            if warned.elapsed().as_secs() >= 86_400 {
+                warned = Instant::now();
+                self.tls.iter().for_each(|t| t.warn());
+            }
             work::relief();
             work::shrunk();
             if let Ok(all) = self.db.catalog().map(|c| c.colls.values().cloned().collect::<Vec<_>>()) {

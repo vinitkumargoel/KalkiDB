@@ -82,8 +82,12 @@ fn serve() {
         sys::keep();
     }
     let mut o = Options::read(std::env::args().skip(1));
-    if let Some(to) = &o.repair_to {
-        repair(&o.dir, to)
+    if let Some(to) = o.repair_to.take() {
+        // stored files may lie on drives of other machines
+        _ = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));
+        bring_commands();
+        crate::doors::files::lend::ready(&[]);
+        repair(&o.dir, &to)
     }
     apply(&o);
     bring_commands();
@@ -108,6 +112,7 @@ fn serve() {
     let there = holds_data(&o.dir);
     start_logs(&o, &shown);
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));
+    tls.iter().for_each(|t| t.warn());
     let start = Instant::now();
     let (db, repl) = open(&o, there);
     if !o.auth && o.part != Part::Router
@@ -257,7 +262,12 @@ fn open(o: &Options, there: io::Result<bool>) -> (Arc<Db>, Option<Arc<Repl>>) {
 }
 /// Makes the user that the environment names, if there are no users yet.
 fn make_root(o: &Options, srv: &Arc<Server>) {
-    let Some((name, pw)) = o.root.as_ref().filter(|_| !srv.settled.load(Relaxed)) else { return };
+    let (name, pw) = match &o.root {
+        None => return,
+        Some(Err(e)) if srv.settled.load(Relaxed) => return say('W', "ACCESS", &format!("{e}. There are users already, so it makes no difference")),
+        Some(_) if srv.settled.load(Relaxed) => return,
+        Some(r) => r.as_ref().unwrap_or_else(|e| quit(e.clone())),
+    };
     if srv.repl.is_some() {
         quit("KALKIDB_ROOT_USERNAME can't make a user in a replica set: run rs.initiate() from this machine, then create the user");
     }

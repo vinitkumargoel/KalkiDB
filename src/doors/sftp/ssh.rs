@@ -4,6 +4,7 @@ use super::talk::{ASKED, Talk};
 use super::wire::MOST;
 use crate::base::report;
 use crate::base::threads::STACK;
+use crate::base::work;
 use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
 use crate::doors::shares::Share;
@@ -26,9 +27,15 @@ use tokio::time::{sleep, timeout};
 const MOST_ALL: usize = 512;
 const MOST_NEW: usize = 128;
 const MOST_NEW_EACH: usize = 32;
-/// Sessions of SFTP, each with a thread: all, and those of one key or user.
+/// Sessions of SFTP, each with a thread: all, and those of one key or user. Each takes up to half a megabyte for what comes and goes, beside
+/// what is counted, so there are fewer of them on a small machine.
 const SESSIONS: usize = 256;
 const SESSIONS_EACH: usize = 64;
+const SESSION: u64 = 4 << 20;
+fn sessions(machine: u64) -> (usize, usize) {
+    let all = (machine / SESSION).clamp(16, SESSIONS as u64) as usize;
+    (all, SESSIONS_EACH.min(all / 2))
+}
 /// Channels of one connection.
 pub const CHANNELS: usize = 10;
 /// So long has a program to sign in, and after that to begin a session.
@@ -257,7 +264,8 @@ impl Handler for Visitor {
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), russh::Error> {
         let (Some(guest), Some(channel)) = (self.guest.clone().filter(|_| name == "sftp"), self.channels.remove(&id)) else { return session.channel_failure(id) };
         let who = guest.id();
-        if !enter(&self.line.door.sessions, who.clone(), SESSIONS, SESSIONS_EACH) {
+        let (all, each) = sessions(work::machine());
+        if !enter(&self.line.door.sessions, who.clone(), all, each) {
             return session.channel_failure(id);
         }
         self.line.sessions.fetch_add(1, AcqRel);
@@ -398,6 +406,10 @@ fn message(b: &[u8]) -> Option<Option<&[u8]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sessions_by_memory() {
+        assert_eq!([sessions(0), sessions(512 << 20), sessions(1 << 30), sessions(u64::MAX)], [(16, 8), (128, 64), (256, 64), (256, 64)]);
+    }
     #[test]
     fn messages_are_taken_apart() {
         assert_eq!([message(&[]), message(&[0, 0, 0]), message(&[0, 0, 0, 2, 9])], [None, None, None]);

@@ -10,6 +10,8 @@ use crate::storage::oplog::{self, SessionPart};
 use crate::sharding::route::Key;
 use crate::sharding::shard::{self, RANGES, TOP, put_majority};
 use crate::{commands::state, base::work};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,8 @@ pub struct Take {
     range: Vec<u8>,
     range_here: Vec<u8>,
     uuid: Vec<u8>,
+    /// A time series. Its documents need no _id and tell of no change, so the other side lets nobody write until all is there.
+    series: AtomicBool,
     st: Mutex<Phase>,
     cv: Condvar,
 }
@@ -72,6 +76,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         range: opt_doc(b, "_range").to_vec(),
         range_here: doc(|o| iter(opt_doc(b, "_range")).filter(|e| e.key != b"own").for_each(|e| o.el(&e))),
         uuid: get(b, b"uuid").map_or(vec![], |u| u.v.to_vec()),
+        series: AtomicBool::new(false),
         st: Mutex::default(),
         cv: Condvar::new(),
     };
@@ -184,12 +189,13 @@ impl Take {
             // what an earlier move left here may be on its way out, with the collection
             let _one = shard.cleaning.lock().unwrap();
             make(&self.from, &own, &self.ns, &self.into, &self.uuid)?;
+            self.series.store(mesh::listing(&own, &self.into, LONG)?.is_some_and(|d| opt_str(&d, "type") == Some("timeseries")), Relaxed);
             if self.into == self.ns {
                 self.make_room(srv, &own)?;
             }
         }
         let host = self.from.primary(Instant::now() + mesh::PATIENCE)?;
-        Copy { t: self, srv, own, host }.run()
+        Copy { t: self, srv, own, host, late: RefCell::default() }.run()
     }
     /// Notes that the documents of the range are nobody's yet, and removes those that are here from before.
     fn make_room(&self, srv: &Server, own: &Arc<Set>) -> Res<()> {
@@ -199,7 +205,8 @@ impl Take {
         let key = Key::parse(opt_doc(&self.range, "key"));
         // Documents at the very top that no note tells of were left here alone by a move of an earlier version: they are not cleared away
         let known = || -> Res<bool> { Ok(shard::ranges(srv, &self.ns)?.any(|d| opt_bool(&d, TOP, false) && key.is_top(opt_doc(&d, "max")))) };
-        let alone = key.is_top(max) && !known()? && shard::at_top(own, &self.ns, &key, min, max)? > 0;
+        let series = self.series.load(Relaxed);
+        let alone = !series && key.is_top(max) && !known()? && shard::at_top(own, &self.ns, &key, min, max)? > 0;
         // nobody can be reading these as this shard's: it had none of them until now
         let mark = doc(|o| {
             o.str("_id", &self.id);
@@ -212,6 +219,9 @@ impl Take {
             o.bool(TOP, !alone);
         });
         put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
+        if series {
+            return Ok(()); // it goes as a whole, and was made just now
+        }
         shard.coming(&self.ns);
         // a query that saw neither has its snapshot by now
         std::thread::sleep(Duration::from_millis(50));
@@ -247,6 +257,9 @@ struct Copy<'a> {
     own: Arc<Set>,
     /// The member that everything is copied from, the primary when this began.
     host: String,
+    /// Documents that wait until another one here has given up its value of a unique index: what is here of that one is old, and
+    /// its change is still to come. With what stood in the way.
+    late: RefCell<(Vec<V<'static>>, String)>,
 }
 impl Copy<'_> {
     fn ask(&self, body: &[u8]) -> Res<Vec<u8>> {
@@ -261,6 +274,22 @@ impl Copy<'_> {
         self.t.into.split_once('.').unwrap_or((&self.t.into, ""))
     }
     fn run(&self) -> Res<()> {
+        if self.t.series.load(Relaxed) {
+            self.copy()?;
+            self.records(0)?;
+            loop {
+                self.t.stopped()?;
+                let mut s = self.t.st.lock().unwrap();
+                s.steady = true;
+                self.t.cv.notify_all();
+                if s.upto > 0 {
+                    break;
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true);
+        }
         // the changes are listened to from before the copy begins
         let first = self.listen()?;
         let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
@@ -303,6 +332,7 @@ impl Copy<'_> {
     /// Fetches what changes, until the last change that has to come over is here. `d`: the first batch of the stream.
     fn follow(&self, stream: i64, mut d: Vec<u8>) -> Res<()> {
         let (db, coll) = self.there();
+        let mut tries = 0;
         loop {
             self.t.stopped()?;
             if opt_int(opt_doc(&d, "cursor"), "id", 0) == 0 {
@@ -320,7 +350,14 @@ impl Copy<'_> {
             }
             // a promise is of what comes before its time: the last write itself may still be on its way
             if s.upto > 0 && at > s.upto && ids.is_empty() {
-                return Ok(());
+                if self.late.borrow().0.is_empty() {
+                    return Ok(());
+                }
+                // what it waited for may come from another shard
+                tries += 1;
+                if tries > 100 {
+                    return err(COMMAND_FAILED, format!("a unique index stands in the way of documents of {} that come here: {}", self.t.ns, self.late.borrow().1));
+                }
             }
             drop(s);
             d = self.ask(&doc(|o| {
@@ -338,7 +375,9 @@ impl Copy<'_> {
         let mut d = ask(&doc(|o| {
             o.str("find", coll);
             what(o);
-            o.doc("_range", &self.t.range);
+            if !self.t.series.load(Relaxed) {
+                o.doc("_range", &self.t.range);
+            }
             o.str("$db", db);
         }))?;
         loop {
@@ -434,7 +473,9 @@ impl Copy<'_> {
                 count += 1;
             }
             let (now, later) = rest.split_at(n);
-            self.asked_for(now)?;
+            if !self.t.series.load(Relaxed) {
+                self.asked_for(now)?;
+            }
             let body = doc(|o| {
                 o.str("insert", coll);
                 o.bool("ordered", false);
@@ -453,14 +494,20 @@ impl Copy<'_> {
             let d = self.own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
             let errors: Vec<El> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).collect();
             if !errors.is_empty() && errors.iter().all(|e| opt_int(e.v, "code", 0) == DUP as i64) {
-                let at: std::collections::HashSet<i64> = errors.iter().map(|e| opt_int(e.v, "index", 0)).collect();
+                // another document here may have the value of a unique index that this one has now
+                let by_id = |e: &El| iter(opt_doc(e.v, "keyPattern")).map(|k| k.key).eq([&b"_id"[..]]);
+                let at: std::collections::HashMap<i64, bool> = errors.iter().map(|e| (opt_int(e.v, "index", 0), by_id(e))).collect();
+                if let Some(e) = errors.iter().find(|e| !by_id(e)) {
+                    self.late.borrow_mut().1 = opt_str(e.v, "errmsg").unwrap_or("").into();
+                }
                 let mut p = now;
                 for i in 0..count {
                     let (d, rest) = p.split_at(rd32(p) as usize);
                     p = rest;
-                    if at.contains(&i) {
+                    if let Some(by_id) = at.get(&i) {
                         let id = get(d, b"_id").unwrap_or(El::MISSING);
-                        twice.push(V::own(id.t, id.v.to_vec()));
+                        let id = V::own(id.t, id.v.to_vec());
+                        if *by_id { twice.push(id) } else { self.late.borrow_mut().0.push(id) }
                     }
                 }
                 count -= at.len() as i64;
@@ -477,6 +524,11 @@ impl Copy<'_> {
     }
     /// Brings documents up to date.
     fn renew(&self, ids: &[V]) -> Res<()> {
+        // with those that had to wait
+        let late = std::mem::take(&mut self.late.borrow_mut().0);
+        let mut ids: Vec<V> = ids.iter().map(|v| V::of(v.el())).chain(late).collect();
+        ids.sort_by(|a, b| a.el().cmp(&b.el()));
+        ids.dedup_by(|a, b| a.el().same(&b.el()));
         for part in ids.chunks(500) {
             // on its way from one shard to another a document may be at both for a moment
             let mut tries = 0;
@@ -569,7 +621,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     while i < list.len() && o.len() - from < BATCH {
         let mut at = db.log.seek(list[i].0 - 1);
         let first = i;
-        db.log.walk(&mut at, &mut |_, r| {
+        db.log.walk(&mut at, &mut |off, r| {
             let Some(s) = r.stamp() else { return true };
             // some may be gone from the log
             while i < list.len() && list[i].0 < s.ts {
@@ -582,6 +634,10 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
             i += 1;
             last = *ts;
+            if db.log.is_hurt(off) {
+                crate::base::work::met_hurt(off);
+                return false;
+            }
             let p = oplog::parts(s.flags, r.extras());
             let here = if r.kind == crate::storage::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v[5..] == c.uuid) } else { r.coll == c.id };
             // Of a small change from before this set became a shard the record may still say how to find the rest of the document. If it does
@@ -611,6 +667,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         if i == first {
             i += 1; // it is no longer in the log
         }
+        crate::base::work::intact()?;
     }
     o.end(a);
     o.i64("after", last as i64);
@@ -746,7 +803,7 @@ mod tests {
     fn who_asks_how_far_a_copy_is_waits_for_a_turn_without_the_lock() {
         let set = Set::of_nobody("a", "a/localhost:1");
         let text = String::new;
-        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], st: Mutex::default(), cv: Condvar::new() });
+        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], series: AtomicBool::new(false), st: Mutex::default(), cv: Condvar::new() });
         let body = doc(|o| {
             o.str("_taken", "1");
             o.i32("most", 100);

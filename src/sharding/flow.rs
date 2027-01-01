@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 const CONFIG: &str = "config";
 /// How long a shard without news keeps the question.
 const HOLD: i64 = 10_000;
+/// How much later than that its answer may come, at first. It may be gone without a word.
+const LATE: Duration = Duration::from_secs(5);
 /// How much is taken from the shards' batches at once.
 const AHEAD: usize = 256;
 const BYTES: usize = 1 << 20;
@@ -36,6 +38,8 @@ struct Arm {
     /// Everything up to here is in `buf` or has been given.
     upto: Token,
     asked: Option<Sent>,
+    /// How long after `HOLD` the stream is begun anew. That gets longer each time, as one who reads through much is late as well.
+    patience: Duration,
     /// The answer to the wish to move on.
     paced: Option<Sent>,
 }
@@ -238,7 +242,7 @@ impl Flow {
                 let r = s.and_then(|(set, s)| {
                     let host = s.host.clone();
                     let d = s.answer(mesh::PATIENCE).and_then(mesh::good)?;
-                    let mut a = Arm { shard: shard.clone(), set, host, db: String::new(), coll: String::new(), id: 0, buf: vec![], pos: 0, upto: *from, asked: None, paced: None };
+                    let mut a = Arm { shard: shard.clone(), set, host, db: String::new(), coll: String::new(), id: 0, buf: vec![], pos: 0, upto: *from, asked: None, patience: LATE, paced: None };
                     a.load(&d)?;
                     Ok(a)
                 });
@@ -271,11 +275,19 @@ impl Flow {
                 && let Some(s) = a.asked.take()
             {
                 match s.answer(mesh::PATIENCE).and_then(mesh::good).and_then(|d| a.load(&d)) {
-                    Ok(()) => {}
+                    Ok(()) => a.patience = LATE,
                     Err(e) if passes(&e) => again.push(i),
                     Err(e) => return Err(e),
                 }
             }
+            let hold = Duration::from_millis(HOLD as u64);
+            if let Some(s) = a.asked.take_if(|s| s.overdue(hold + a.patience)) {
+                s.give_up();
+                a.patience *= 2;
+                again.push(i);
+            }
+            // (without an answer to this, the wish is uttered again)
+            a.paced.take_if(|s| s.overdue(LATE)).into_iter().for_each(Sent::give_up);
             if a.id == 0 && !a.over() && a.head().is_none() && !again.contains(&i) {
                 again.push(i); // a cursor that ended for no reason known here
             }
@@ -290,6 +302,7 @@ impl Flow {
             let to = (self.arms[i].shard.clone(), self.arms[i].upto);
             if let Some(mut a) = self.open_arms(srv, &[to])?.pop() {
                 a.ask()?;
+                a.patience = self.arms[i].patience;
                 self.arms[i] = a;
             }
         }

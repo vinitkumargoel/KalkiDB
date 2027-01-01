@@ -7,11 +7,11 @@ use super::super::rules::{self, Rule};
 use super::super::tend::Times;
 use super::super::{Card, Far, Files};
 use super::cloud::{Cloud, Reader, part_of};
-use super::{left, settings, told};
+use super::{left, proof, settings, told};
 use crate::backups::restore::RESTORED;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
-use crate::base::hash::{Md5, hex};
+use crate::base::hash::{Md5, hex, md5};
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::doors::web_server::lock;
@@ -283,8 +283,8 @@ impl Mover {
         let Some(cloud) = settings::cloud(&self.srv, &d.to)? else { return err(HOST_UNREACHABLE, "there is no tier with this name") };
         let making = left::begin(files, &d.to, format!("{}/{}", card.bucket, hex(&random_bytes::<16>())), &card)?;
         let r = copy(files, &cloud, &card, &making.0);
-        let far = Far { tier: d.to.clone(), name: making.0.clone(), lens: if card.lens().len() > 1 { card.lens() } else { vec![] }, first: card.first().unwrap_or_default() };
-        match r.and_then(|()| if self.may() { files.swap_content(&card, far) } else { Ok(false) }) {
+        let far = |sums| Far { tier: d.to.clone(), name: making.0.clone(), lens: if card.lens().len() > 1 { card.lens() } else { vec![] }, sums, first: card.first().unwrap_or_default() };
+        match r.and_then(|sums| if self.may() { files.swap_content(&card, far(sums)) } else { Ok(false) }) {
             Ok(true) => {
                 // it is there, and its card says so on a majority of the members
                 left::done(files, &making.0);
@@ -314,12 +314,14 @@ fn prefixes(rules: &[Rule], is_in: impl Fn(&Rule) -> bool) -> Vec<String> {
     }
     o
 }
-/// Copies the content of a file there, and sees that it has come. An error with HOST_UNREACHABLE: the tier didn't take it.
-fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<()> {
+/// Copies the content of a file there, and sees that it has come. Gives the checksums of its parts. An error with HOST_UNREACHABLE: the tier didn't
+/// take it.
+fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<Vec<i64>> {
     static ONE: Mutex<()> = Mutex::new(());
     let _alone = (part_of(card.size) > LARGE).then(|| lock(&ONE));
     let (mut sum, mut first, mut last, mut own) = (Md5::new(), vec![], vec![], None);
     let mut notes = Files::lasting(&files.srv);
+    let mut sums = vec![];
     let r = cloud.put(
         name,
         card.size,
@@ -335,6 +337,7 @@ fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<(
                 }
             }
             sum.add(&part);
+            sums.push(proof::sum_of(md5(&part)));
             if a == 0 {
                 first = part[..part.len().min(ENDS as usize)].to_vec();
             }
@@ -359,5 +362,5 @@ fn copy(files: &mut Files, cloud: &Arc<Cloud>, card: &Card, name: &str) -> Res<(
     if size != card.size || read(0, n)? != first || read(size - last.len() as u64, size)? != last {
         return err(HOST_UNREACHABLE, "what has come there is not what was sent");
     }
-    Ok(())
+    Ok(sums)
 }

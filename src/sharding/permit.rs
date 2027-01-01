@@ -7,7 +7,7 @@ use crate::storage::people::{BY_CERT, Role, User};
 use crate::pipeline::parse::{self, At};
 use crate::commands::rights::On;
 use crate::commands::table::{AtRouter, Need};
-use crate::commands::{admin, bulk, explain, upkeep, users};
+use crate::commands::{admin, bulk, explain, first, upkeep, users};
 use std::hash::Hasher;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -27,6 +27,12 @@ pub fn users_of(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.raw(ARRAY, b"roles", &roles.b);
     }
     Ok(())
+}
+/// The same for a write, where it changes users and roles by writing to their collections: a config server takes none without it.
+pub fn put_writer(cx: &Cx, ns: &str, o: &mut Vec<u8>) {
+    if ns.starts_with("admin.system.") {
+        put_user(cx, o);
+    }
 }
 /// Brings the router's users and roles up to date.
 pub fn learn(srv: &Server) -> Res<()> {
@@ -107,7 +113,14 @@ pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
         )
     });
     o.raw(ARRAY, b"users", &V::array(all).b);
-    o.bool("local", cx.sess.local);
+    // Whether somebody at this machine may make the first user is found out here: the config servers see neither the connection nor what runs
+    // beside this router.
+    let may = cx.sess.local && first::may_come();
+    if cx.sess.local && !may && cx.sess.users.is_empty() && !cx.srv.settled.load(Acquire) {
+        first::tell();
+    }
+    o.bool("local", may);
+    o.bool("looked", true);
     o.bool("makesKeys", cx.sess.makes_keys);
     o.end(d);
 }

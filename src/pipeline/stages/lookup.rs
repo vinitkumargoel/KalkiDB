@@ -35,6 +35,15 @@ pub(in crate::pipeline) fn local_values(doc: &[u8], local: &Path) -> Vec<V<'stat
     }
     v
 }
+/// The names that stand after $$ in there.
+fn named_in(b: &[u8], names: &mut std::collections::HashSet<String>) {
+    let mut left = b;
+    while let Some(i) = left.windows(2).position(|w| w == b"$$") {
+        left = &left[i + 2..];
+        let n = left.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_' || !c.is_ascii()).count();
+        names.insert(String::from_utf8_lossy(&left[..n]).into_owned());
+    }
+}
 impl Lookup {
     fn spare(&self, doc: &[u8]) -> Res<()> {
         self.spare.iter().try_for_each(|e| e.run(doc).map(|_| ()))
@@ -47,7 +56,14 @@ impl Lookup {
             let name = format!("$${n}");
             expr::binds(|| self.pipe.clone().iter_mut().for_each(|s| s.bind(&vars))) || far.as_ref().is_some_and(|f| f.pipe.iter().any(|s| s.windows(name.len()).any(|w| w == name.as_bytes())))
         };
-        let read: Vec<bool> = self.lets.iter().map(|l| used(&l.0)).collect();
+        let read: Vec<bool> = if self.lets.len() <= 16 {
+            self.lets.iter().map(|l| used(&l.0)).collect()
+        } else {
+            // all at once, where some inner variables of the same name may count as well
+            let mut names = expr::wanted(|| self.pipe.clone().iter_mut().for_each(|s| s.bind(&[])));
+            far.iter().flat_map(|f| &f.pipe).for_each(|s| named_in(s, &mut names));
+            self.lets.iter().map(|l| names.contains(&l.0)).collect()
+        };
         for (l, read) in std::mem::take(&mut self.lets).into_iter().zip(read) {
             if read { self.lets.push(l) } else { self.spare.push(l.1) }
         }

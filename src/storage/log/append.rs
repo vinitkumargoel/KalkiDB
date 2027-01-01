@@ -14,6 +14,8 @@ use crate::storage::oplog::UNDO;
 use super::record::{Place, Rec, Stamp, chained, checksum_of, fold, rec_size, seed, sum_before, sum_extras, sum_stamp};
 use std::sync::atomic::Ordering::*;
 
+/// So many milliseconds the time that goes with a record may be older than that of the one before. It gets that one's then.
+pub const WAVERS: i64 = 5000;
 pub(super) struct Tail {
     pub(super) slot: usize,
     pub(super) seq: u64,
@@ -64,11 +66,14 @@ impl Tail {
     /// The stamp for the next record, or the first of n that will follow each other.
     pub(super) fn next(&mut self, n: u32) -> Res<Stamp> {
         let Some(term) = self.writing else { return err(crate::base::err::NOT_PRIMARY, "not primary") };
-        let now = crate::base::clock::now_ms();
+        let now = crate::base::clock::for_log(self.last.wall.max((self.last.ts.max(self.clock) >> 32) as i64 * 1000));
         let ts = ((now / 1000) as u64).wrapping_shl(32).max(self.last.ts.max(self.clock)).checked_add(1);
         let Some((ts, end)) = ts.and_then(|ts| Some((ts, ts.checked_add(n as u64)? - 1))) else { return err(crate::base::err::OVERFLOW, "there is no cluster time left for another record") };
         self.clock = end;
-        Ok(Stamp { ts, wall: now.max(self.last.wall), term, flags: 0 })
+        // A few seconds back are what two servers differ by. More says that the clock was ahead, and then it must not stay so: a restore asks for
+        // moments by it. (backups/moment.rs knows that it may go back)
+        let wall = if self.last.wall - now <= WAVERS { now.max(self.last.wall) } else { now };
+        Ok(Stamp { ts, wall, term, flags: 0 })
     }
 }
 /// A record about to be written.
@@ -434,6 +439,9 @@ impl Log {
         let sum = hash_bytes(1, &h[8..32]);
         h[32..40].copy_from_slice(&sum.to_le_bytes());
         file.write_all_at(&h, 0)?;
+        // Records follow, and the disk may write their pages before this one. After a power cut a file with something in it and no header is
+        // taken for a damaged one, so the header has to be there first.
+        file.sync_data()?;
         let file = Arc::new(file);
         let (alloc, window) = if sys::DIRECT {
             sys::reserve_room(&file, 0, sys::GRAIN)?;

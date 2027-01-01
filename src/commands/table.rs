@@ -100,6 +100,8 @@ pub const ADMIN: u32 = 1 << 16;
 pub const FOR_TESTS: u32 = 1 << 17;
 /// Does with the buckets of a time series what `rawData` asks for, or has nothing to do with what is in a collection.
 pub const BUCKETS: u32 = 1 << 18;
+/// Changes users or roles.
+pub const PEOPLE: u32 = 1 << 19;
 
 // the kinds of servers in a cluster, for `only_at`
 const ALONE: u8 = 1 << Part::None as u8;

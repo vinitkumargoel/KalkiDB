@@ -6,13 +6,13 @@ use crate::base::cluster_part::part;
 use crate::base::lock::Mutex;
 use crate::types::bson::*;
 use crate::commands::cmd::Cx;
-use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, BUCKETS, RAW, WRITES};
+use crate::commands::table::{AtRouter, Command, Need, OnSecondary, row, BUCKETS, PEOPLE, RAW, WRITES};
 use crate::base::err::*;
 use crate::engine::exec;
 use crate::base::own::Part;
 use crate::commands::rights::On;
 use crate::base::waits;
-use crate::commands::session::{CUSTOM, Concern, IMPLICIT};
+use crate::commands::session::{CUSTOM, Concern, IMPLICIT, W};
 use crate::storage::store::Db;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering::*};
@@ -92,8 +92,25 @@ pub fn hold(on: bool) {
     set_use(HELD, on);
 }
 
+/// A change of users or roles that names no concern waits for a majority, whatever the set's default is, as in MongoDB: who was told that a user
+/// or a key is gone must not see it come back with the next primary. But not for ever, as the members may be away.
+fn people_surely(cx: &mut Cx) {
+    const LONGEST: i64 = 15_000;
+    if !cx.command.has(PEOPLE) || cx.write.concern.as_ref().is_some_and(|c| c.from != IMPLICIT) || !cx.srv.repl.as_ref().is_some_and(|r| r.several()) {
+        return;
+    }
+    let usual = own().concerns.read().unwrap().write.clone().or_else(|| cx.srv.repl.as_ref().map(|r| r.usual()));
+    if usual.is_some_and(|u| !u.majority()) {
+        cx.write.concern = Some(Concern { w: W::Mode("majority".into()), j: false, most: LONGEST, from: IMPLICIT });
+    }
+}
 /// What there is to do before a command runs.
 pub fn start(cx: &mut Cx) -> Res<()> {
+    let r = begin(cx);
+    people_surely(cx);
+    r
+}
+fn begin(cx: &mut Cx) -> Res<()> {
     if !in_use(!(FILTERS | READ)) {
         return Ok(());
     }

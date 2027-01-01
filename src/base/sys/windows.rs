@@ -142,7 +142,7 @@ pub fn private_to_append(p: &Path) -> io::Result<File> {
 pub fn private_kept(p: &Path) -> io::Result<File> {
     File::options().write(true).create(true).truncate(false).open(p)
 }
-pub fn private_dirs(p: &Path) -> io::Result<()> {
+pub(super) fn make_dirs(p: &Path) -> io::Result<()> {
     std::fs::create_dir_all(p)
 }
 pub fn new_private_dir(p: &Path) -> io::Result<()> {

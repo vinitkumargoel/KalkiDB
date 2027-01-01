@@ -1,7 +1,7 @@
 //! `kalkidb backup`: what is in an archive, and whether all of it is still what was written.
 use crate::backups::archive::{Archive, Full, Line, Piece, cut_off, object_of, spans};
 use crate::backups::common::{Place, common};
-use crate::backups::moment::{cluster_moment, second_of};
+use crate::backups::moment::{Before, second_of};
 use crate::backups::vault::Key;
 use crate::backups::volumes::{self, Joined, Saved};
 use crate::base::stop::quit;
@@ -50,12 +50,17 @@ pub fn command(mut args: impl Iterator<Item = String>) {
         return println!("{HELP}");
     }
     let (mut from, mut keys, mut before) = (vec![], vec![], None);
+    let mut by_time = None;
     while let Some(a) = args.next() {
         let (k, v) = a.split_once('=').map_or((&a[..], None), |(k, v)| (k, Some(v.to_string())));
         let mut val = || v.clone().or_else(|| args.next()).unwrap_or_else(|| quit(format!("backup: {k} needs a value")));
         match k {
             "--from" => from.push(val()),
-            "--before" if what == "common" => before = Some(cluster_moment(&val()).unwrap_or_else(|e| quit(e))),
+            "--before" if what == "common" => {
+                let at = Before::parse(&val()).unwrap_or_else(|e| quit(e));
+                by_time = Some(at).filter(|b| matches!(b, Before::Time(_))).map(Before::ms);
+                before = Some(at.in_cluster());
+            }
             "--backupKey" => {
                 let file = val();
                 keys.push((Key::read(&file).unwrap_or_else(|e| quit(e)), file));
@@ -77,7 +82,7 @@ pub fn command(mut args: impl Iterator<Item = String>) {
     };
     if what == "common" {
         let all = (0..from.len()).map(|i| Place { at: from[i].clone(), key: keys.get(i).or(keys.first()).map(|k| k.1.clone()), archive: open(i) }).collect();
-        return common(all, before).unwrap_or_else(|e| quit(e));
+        return common(all, before, by_time).unwrap_or_else(|e| quit(e));
     }
     let (a, from) = (open(0), &from[0]);
     let r = match &what[..] {
@@ -108,6 +113,9 @@ fn list(a: &Archive) -> io::Result<()> {
             // nothing has changed since the last change that was saved
             let to = if n + 1 == spans.len() && cut.is_none() { time(told.max(second_of(&s.to))) } else { moment(&s.to) };
             println!("    from {} to {to}", moment(&s.from));
+        }
+        for p in a.leaps(&l.id)? {
+            println!("  Note: the clock of the server was set back from {} to {}. Times between these came twice: restore says what to give instead. Moments shown here can be from the time when it was ahead", time(p.before), time(p.after));
         }
         if let (Some(c), Some(s)) = (&cut, spans.last()) {
             println!("  This is not the newest data: changes between {} and {} are missing, and no full backup has been made since", moment(&s.to), moment(c));

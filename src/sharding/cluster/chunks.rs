@@ -8,7 +8,7 @@ use crate::sharding::{mesh, moving, shard};
 use crate::types::bson::*;
 use crate::types::show::json;
 use super::collections::{check_ns, put_chunk};
-use super::{Boss, Fetch, Hold, LONG, SHORT, now_ts, range, unset, with_id};
+use super::{Boss, Fetch, Hold, LONG, SHORT, may_take, now_ts, range, unset, with_id};
 use std::time::{Duration, Instant};
 
 // ---- chunks ----
@@ -254,9 +254,7 @@ pub(super) fn move_chunk(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let t = boss.sharded(ns)?;
     let to = opt_str(cx.body, if cx.name == "moveRange" { "toShard" } else { "to" });
     let Some(to) = to else { return err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.to' is missing but a required field", cx.name)) };
-    if !boss.shards()?.iter().any(|s| s.0 == to) {
-        return err(SHARD_NOT_FOUND, format!("Could not find destination shard :: caused by :: Shard {to} not found"));
-    }
+    may_take(&boss, to).map_err(|e| if e.code == SHARD_NOT_FOUND { Err { msg: format!("Could not find destination shard :: caused by :: {}", e.msg), ..e } } else { e })?;
     let t = if cx.name == "moveRange" {
         // the range becomes a chunk of its own first
         let (min, max) = (get(cx.body, b"min").filter(|e| e.t == DOC), get(cx.body, b"max").filter(|e| e.t == DOC));

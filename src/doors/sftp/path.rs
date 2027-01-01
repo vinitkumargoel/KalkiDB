@@ -3,7 +3,7 @@
 use super::wire::{Code, Did, no};
 
 /// A key can have so many bytes, as in S3.
-const MOST: usize = 1024;
+pub const MOST: usize = 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Place {
@@ -31,8 +31,7 @@ impl Place {
             [b] => Place::Bucket(b.to_string()),
             [b, rest @ ..] => {
                 let key = rest.join("/");
-                // (a folder's own file has a slash more)
-                if key.len() >= MOST {
+                if key.len() > MOST {
                     return no(Code::Failure, "A path can have 1024 bytes after the name of the bucket.");
                 }
                 Place::In(b.to_string(), key)
@@ -93,7 +92,7 @@ mod tests {
         ] {
             assert_eq!(of(path), means, "{path}");
         }
-        assert!(Place::of("/b/\0").is_err() && Place::of(&format!("/b/{}", "k".repeat(1024))).is_err());
+        assert!(Place::of("/b/\0").is_err() && Place::of(&format!("/b/{}", "k".repeat(1025))).is_err() && Place::of(&format!("/b/{}", "k".repeat(1024))).is_ok());
         assert!(["", ".", "..", "a/b", "a\0"].iter().all(|n| !can_be_named(n)) && can_be_named("..."));
     }
     #[test]

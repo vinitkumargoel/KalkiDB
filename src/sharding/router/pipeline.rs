@@ -415,7 +415,8 @@ pub(super) fn copy_rest(o: &mut Vec<u8>, rest: &[u8], vars: &[(String, V<'static
     }
     if !vars.is_empty() {
         let l = o.begin_el(DOC, b"let");
-        for e in get(rest, b"let").iter().flat_map(|l| l.items()).filter(|e| !vars.iter().any(|v| v.0.as_bytes() == e.key)) {
+        let known: std::collections::HashSet<&[u8]> = vars.iter().map(|v| v.0.as_bytes()).collect();
+        for e in get(rest, b"let").iter().flat_map(|l| l.items()).filter(|e| !known.contains(e.key)) {
             o.el(&e);
         }
         for (n, v) in vars {

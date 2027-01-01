@@ -41,7 +41,7 @@ db.adminCommand({ manageFileDrives: "replace", id: NumberLong("4711"), place: "/
 - **What it had is made again there** from the pieces on the others, first of all where the least is left to spare. Until that is done, it counts as failed for the files that still lack a piece.
 - **If more drives are away than may fail**, files can't be read and uploads are refused (503) until enough are back. Nothing is deleted meanwhile.
 - **A disk that returns wrong bytes** is noticed: each piece has a checksum, which is compared at each read, and in the background for files that nobody reads. The right piece is worked out from the others and written again.
-- **A drive that belongs to another server, or is used by one**, is not touched. Nor is one that was used with a newer copy of the data folder: that is how files would be lost when an old copy is started by mistake.
+- **A drive that belongs to another server, or is used by one**, is not touched. Nor is one that was used with a newer copy of the data folder: that is how files would be lost when an old copy is started by mistake. That holds for lent drives too: a copy of the data folder that is started beside the original doesn't get them as long as the original uses them.
   Only if the old copy is the right one: `{ manageFileDrives: "trust" }`.
 
 The command takes the right `serverStatus` to list and `setParameter` to change, as `clusterAdmin` and `root` have them.
@@ -66,7 +66,8 @@ machine fails, use [a replica set](files.md#replica-sets): each member has all f
 
 - **It doesn't replace a backup.** A file that somebody deletes is deleted on all drives. [`--backupTo`](backups.md) works as without drives, saves each byte once, and so without the spare pieces. `kalkidb restore` puts files into the
   data folder. Start with `--filesOn` and an empty folder on each drive to spread them again.
-- **A copy of the data folder alone lacks the files.** `createBackup` has them. It has to copy them all, as it can't share what is on other disks.
+- **A copy of the data folder alone lacks the files.** `createBackup` has them. It has to copy them all, as it can't share what is on other disks. While so many drives are away that some files can't be read, it is refused.
+- **`--repairTo` reads lent drives too,** if it gets the `--keyFile`, and the `--tls` options if the lenders want them.
 - **The rest of the database stays in the data folder**, documents and the list of files included. Put it on a mirrored disk, use a replica set, or have a backup.
 - **An upload is confirmed** when enough drives have flushed it that the file can be read. If a drive is away or fails in that moment, the file has fewer spare pieces until the repair, and with the last drives that can be done without,
   it has none. In a power cut at that moment and the loss of a drive at once, such a new file can be lost.

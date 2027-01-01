@@ -316,6 +316,12 @@ impl Together {
         self.len == 0
     }
     pub fn push(&mut self, key: &[u8], n: u64, doc: &[u8]) {
+        // (not twice as much each time: several large queries would need far more than they have been told they may take)
+        const STEP: usize = 4 << 20;
+        let need = HEAD + key.len() + doc.len();
+        if self.buf.capacity() - self.buf.len() < need {
+            self.buf.reserve_exact(need.max(self.buf.capacity().clamp(4096, STEP)));
+        }
         self.buf.extend_from_slice(&head(key, n, doc));
         self.buf.extend_from_slice(key);
         self.buf.extend_from_slice(doc);
@@ -323,7 +329,7 @@ impl Together {
     }
     /// What it holds in memory.
     pub fn size(&self) -> usize {
-        self.buf.len()
+        self.buf.capacity()
     }
     /// Moves that to the file.
     pub fn spill(&mut self, log: &Log) -> Res<()> {
@@ -337,14 +343,14 @@ impl Together {
             f.write_all(p)?;
         }
         *end += self.buf.len() as u64;
-        self.buf.clear();
+        // (its room counts, so the next ones must not find it taken)
+        self.buf = vec![];
         Ok(())
     }
     /// Gives all of them to f, and is empty again.
     pub fn give<T>(&mut self, log: &Log, f: impl FnOnce(&[Row]) -> Res<T>) -> Res<T> {
         if self.file.is_some() {
             self.spill(log)?;
-            self.buf = vec![];
         }
         let map = self.file.take().map(|(f, end)| Map::of(f, end as usize)).transpose()?;
         let mut mem = work::Mem::default();
@@ -361,6 +367,9 @@ impl Together {
         }
         let r = f(&rows);
         drop(rows);
+        if self.buf.capacity() > 1 << 16 {
+            self.buf = vec![];
+        }
         self.buf.clear();
         (self.len, self.room) = (0, vec![]);
         r

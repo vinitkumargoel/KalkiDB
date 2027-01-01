@@ -36,8 +36,11 @@ const SILENT: Duration = Duration::from_secs(120);
 /// It is asked so often.
 const ASKED: Duration = Duration::from_secs(30);
 
-/// What sessions keep in memory for later: parts of files that came before their turn, and what was asked while the answers were not taken.
+/// What sessions keep in memory for later and can't do without: files on their way, and what was asked while the answers were not taken.
 static HELD: Shares = Shares::new(16, 32 << 20, 1 << 30, 16 << 20);
+/// What makes them faster: pieces of files that are read, and names of folders. Who gets no room for it reads again what he needs. So nobody
+/// who may only read takes the room of those who write.
+static KEPT: Shares = Shares::new(16, 32 << 20, 1 << 30, 16 << 20);
 
 /// Lets programs in from now on, at the address that it returns and the others. `proxies`: what passes on connections, and says first on each
 /// where it comes from.
@@ -53,8 +56,8 @@ pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>, proxies: Proxies) -> io::R
     config.auth_rejection_time = Duration::from_millis(300);
     config.auth_rejection_time_initial = Some(Duration::ZERO);
     config.max_channels = ssh::CHANNELS;
-    // (so many packets wait for a session that is busy)
-    config.channel_buffer_size = 16;
+    // (so many packets wait for a session that is busy, each of 32 KB at the most)
+    config.channel_buffer_size = 4;
     config.inactivity_timeout = Some(SILENT);
     config.keepalive_interval = Some(ASKED);
     config.nodelay = true;

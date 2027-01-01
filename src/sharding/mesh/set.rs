@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 /// How long one that asks nothing special waits for a set to have a primary.
 pub const PATIENCE: Duration = Duration::from_secs(20);
-const IDLE: Duration = Duration::from_secs(300);
 /// How long the members of a set have to say how they are, all of them together.
 pub(super) const HELLO: Duration = Duration::from_secs(2);
 
@@ -30,9 +29,11 @@ pub struct Set {
     pub id: String,
     /// The name of the replica set.
     pub name: String,
+    /// The address that it was made with. Who its members are now is in `hosts`.
+    pub(super) told: String,
     pub(super) hosts: Mutex<Vec<String>>,
     pub(super) first: Mutex<Option<String>>,
-    idle: Mutex<HashMap<String, Vec<(Peer, Instant)>>>,
+    idle: Mutex<HashMap<String, Vec<Peer>>>,
     pub(super) turn: AtomicUsize,
     pub(super) ill: Mutex<HashMap<String, Ill>>,
     common: Arc<Common>,
@@ -63,6 +64,8 @@ pub struct Sent {
     set: Arc<Set>,
     pub host: String,
     peer: Option<Peer>,
+    /// When it was sent.
+    at: Instant,
     /// It opens a transaction there.
     pub first: bool,
 }
@@ -77,6 +80,14 @@ impl Sent {
     pub fn ready(&mut self) -> bool {
         self.peer.as_mut().is_some_and(|p| !p.quiet())
     }
+    /// Has there been no answer for longer than that? Whoever asked gives it up, as the way there or the member itself may be gone.
+    pub fn overdue(&self, most: Duration) -> bool {
+        self.at.elapsed() > most
+    }
+    /// Gives it up, with all connections that wait for the next command to this member.
+    pub fn give_up(self) {
+        self.set.lose(&self.host);
+    }
     /// Waits for the answer, which may say that the command failed. `most` counts from now.
     pub fn answer(mut self, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.peer.take().unwrap();
@@ -85,7 +96,7 @@ impl Sent {
             Ok(d) => d,
             Err(e) => {
                 work::look()?;
-                self.set.forget(&self.host);
+                self.set.lose(&self.host);
                 return err(e.code, format!("{} at {}", e.msg, self.host));
             }
         };
@@ -112,7 +123,7 @@ impl Set {
     }
     pub(super) fn new(id: &str, at: &str, common: &Arc<Common>) -> Res<Set> {
         let (name, hosts) = Set::read(at)?;
-        Ok(Set { id: id.into(), name, hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default(), common: common.clone() })
+        Ok(Set { id: id.into(), name, told: at.into(), hosts: Mutex::new(hosts), first: Mutex::new(None), idle: Mutex::default(), turn: AtomicUsize::new(0), ill: Mutex::default(), common: common.clone() })
     }
     #[cfg(test)]
     pub fn of_nobody(id: &str, at: &str) -> Arc<Set> {
@@ -148,14 +159,20 @@ impl Set {
             *f = None;
         }
     }
+    /// One connection to this member turned out dead, so the others that wait there are not to be trusted either.
+    fn lose(&self, host: &str) {
+        self.forget(host);
+        let gone = self.idle.lock().unwrap().remove(host);
+        drop(gone); // not under the lock
+    }
     fn take(&self, host: &str, most: Duration) -> Res<Peer> {
         self.spare(host).map_or_else(|| Peer::dial(host, most), Ok)
     }
     /// A connection that is open already.
     pub(super) fn spare(&self, host: &str) -> Option<Peer> {
         loop {
-            let (mut p, at) = self.idle.lock().unwrap().get_mut(host).and_then(|v| v.pop())?;
-            if at.elapsed() < IDLE && p.quiet() {
+            let mut p = self.idle.lock().unwrap().get_mut(host).and_then(|v| v.pop())?;
+            if p.fresh() {
                 return Some(p);
             }
         }
@@ -166,8 +183,8 @@ impl Set {
             all.insert(host.into(), vec![]);
         }
         let v = all.get_mut(host).unwrap();
-        v.retain(|x| x.1.elapsed() < IDLE);
-        v.push((p, Instant::now()));
+        v.retain(|p| !p.old());
+        v.push(p);
     }
     fn hello(&self, host: &str, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.take(host, most)?;
@@ -300,7 +317,7 @@ impl Set {
     }
     pub fn send(self: &Arc<Set>, host: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<Sent> {
         let fail = |e: Err| {
-            self.forget(host);
+            self.lose(host);
             Err { msg: format!("{} at {host}", e.msg), ..e }
         };
         let named = with_roles(body);
@@ -315,7 +332,7 @@ impl Set {
         });
         let mut p = self.take(host, Duration::from_secs(5)).map_err(fail)?;
         p.send(timed.as_deref().unwrap_or(body), seqs, Duration::from_secs(60)).map_err(fail)?;
-        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), first: false })
+        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), at: Instant::now(), first: false })
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.
     pub fn ask(self: &Arc<Set>, body: &[u8], most: Duration) -> Res<Vec<u8>> {

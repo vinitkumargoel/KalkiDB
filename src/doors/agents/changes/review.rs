@@ -112,30 +112,52 @@ fn decide(srv: &Server, sess: &mut Session, by: &str, body: &[u8], yes: bool, o:
         o.str("_id", id);
         o.str("state", "waiting");
     });
+    let now = now_ms();
+    let mark = |o: &mut Vec<u8>, begun: bool| {
+        o.str("_id", id);
+        o.str("state", "running");
+        o.bool("begun", begun);
+        o.str("boot", boot());
+        o.date("decided", now);
+    };
     let n = set(srv, WRITES, &still, |o| {
         o.str("state", if yes { "running" } else { "refused" });
         o.str("boot", boot());
         o.str("by", by);
-        o.date("decided", now_ms());
-        o.date("began", now_ms());
+        o.date("decided", now);
+        o.date("began", now);
+        if yes {
+            o.bool("begun", false);
+        }
         if let Some(why) = opt_str(body, "why").filter(|w| !yes && !w.trim().is_empty()) {
             o.str("why", &short(why.trim(), 500));
         }
-    })?;
+    });
+    // (not sure to stay: nothing is made then, and it waits again. Where this member is not primary any more, tidy() does that at the next one)
+    let again = |mark: &dyn Fn(&mut Vec<u8>)| _ = set(srv, WRITES, &doc(|o| mark(o)), |o| o.str("state", "waiting"));
+    let n = n.inspect_err(|_| again(&|o| if yes { mark(o, false) } else { o.str("_id", "") }))?;
     if n != 1 {
         return bad("Somebody has decided about this already, or it has expired.");
     }
     if !yes {
         return Ok(());
     }
+    // from here on something may be changed
+    match set(srv, WRITES, &doc(|o| mark(o, false)), |o| o.bool("begun", true)) {
+        Ok(1) => {}
+        Ok(_) => return bad("It took too long to store the decision, so nothing was changed. Look whether the change still waits, and decide again."),
+        Err(e) => {
+            again(&|o| mark(o, true));
+            return Err(e);
+        }
+    }
     let of = |k: &str| opt_str(d, k).unwrap_or("");
     let run = get(d, b"run").filter(|r| r.t == BIN).map_or(EMPTY, |r| &r.v[5..]);
     let (made, ended) = make(srv, sess, &Change { id, db: of("db"), coll: of("coll"), act: of("act"), run, until: None });
-    ended?;
     o.i64("done", made.done);
     o.i64("skipped", made.skipped);
-    match made.why {
-        Some(e) => bad(format!("It was approved, but failed after {} document(s): {}", made.done, e.msg)),
+    match made.trouble(ended) {
+        Some(e) => bad(format!("It was approved, but failed. {}", e.msg)),
         None => Ok(()),
     }
 }

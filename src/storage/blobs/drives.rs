@@ -40,6 +40,14 @@ impl Blobs {
         }
         Some(s)
     }
+    /// An error if the content of some files can't be read now, or nobody can say whether it can, as too many drives are missing: what is made
+    /// of all files then, such as a backup, would lack them.
+    pub fn all_in_reach(&self) -> io::Result<()> {
+        match self.drives().filter(|d| !d.can_read_all()) {
+            None => Ok(()),
+            Some(_) => Err(io::Error::new(io::ErrorKind::NotConnected, "too many drives with stored files are missing, so the content of some files can't be read now. db.adminCommand({manageFileDrives: \"list\"}) shows which")),
+        }
+    }
     /// Puts an empty place where this drive was, and makes there what it had.
     pub fn replace_drive(&self, id: u64, place: &str) -> io::Result<()> {
         self.drives().ok_or_else(none)?.replace(id, place)

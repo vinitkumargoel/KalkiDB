@@ -14,32 +14,62 @@ use crate::doors::s3::allow::{Act, need};
 use crate::doors::s3::traffic::{Sum, Trace};
 use crate::doors::shares::Share;
 use crate::doors::web_server::Sent;
-use crate::storage::blobs::Writer;
-use std::collections::BTreeMap;
+use crate::doors::web_server::lock;
+use crate::storage::blobs::{PIECE as PART, Writer};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// So much may wait for what belongs before it.
 const WAITING: usize = 8 << 20;
 /// What each part that waits takes beside its bytes.
 const BESIDE: usize = 64;
 /// Where a program leaves something out, as at the end of a file that it makes longer, there are zeros. More of them would only be there to
-/// fill the disk.
+/// fill the disk. This is for all files of one key or user together, and comes back little by little in this time.
 const ZEROS: u64 = 64 << 20;
+const AGAIN: Duration = Duration::from_secs(3600);
+/// A file that nobody reads from for so long gives back the memory that made the next read faster.
+const IDLE: Duration = Duration::from_secs(5);
 /// A blob has so many bytes at the most, as when it comes over S3.
 const PIECE: u64 = 5 << 30;
 /// When so much more has come, it is asked whether the bucket has room for it.
 const MORE: u64 = 8 << 20;
 
+/// The zeros that each key or user has had written, and when that was counted.
+static GAPS: LazyLock<Mutex<HashMap<String, (u64, Instant)>>> = LazyLock::new(Mutex::default);
+/// So many more for this one. False: that is too much for now.
+fn may_leave_out(all: &mut HashMap<String, (u64, Instant)>, who: &str, more: u64, now: Instant) -> bool {
+    let left = |&(n, at): &(u64, Instant)| n.saturating_sub((ZEROS as u128 * now.saturating_duration_since(at).as_millis() / AGAIN.as_millis()) as u64);
+    all.retain(|_, x| left(x) > 0);
+    let sum = all.get(who).map_or(0, left).saturating_add(more);
+    if sum > ZEROS {
+        return false;
+    }
+    all.insert(who.into(), (sum, now));
+    true
+}
+
 pub struct Reading {
     files: Files,
     card: Card,
+    /// Where it goes on. It has the last piece of the file in memory, and maybe the next one.
     from: Option<(Box<dyn Read + Send>, u64)>,
+    kept: Share,
+    used: Instant,
     trace: Trace,
     sent: u64,
 }
 impl Reading {
-    fn new(files: Files, card: Card, trace: Trace) -> Reading {
-        Reading { files, card, from: None, trace, sent: 0 }
+    fn new(files: Files, card: Card, trace: Trace, who: String) -> Reading {
+        Reading { files, card, from: None, kept: super::KEPT.of(who), used: Instant::now(), trace, sent: 0 }
+    }
+    /// Gives back what it has in memory, if it was not used just now.
+    pub fn rest(&mut self) {
+        if self.from.is_some() && self.used.elapsed() > IDLE {
+            self.from = None;
+            self.kept.set(0);
+        }
     }
     pub fn attrs(&self) -> Attrs {
         of_card(&self.card)
@@ -62,7 +92,14 @@ impl Reading {
         };
         from.read_exact(&mut b)?;
         self.sent += b.len() as u64;
-        self.from = Some((from, at + b.len() as u64));
+        // (without room for it, the next read finds its place anew)
+        let (end, holds) = (at + b.len() as u64, 2 * self.card.size.min(PART as u64) as usize);
+        self.used = Instant::now();
+        if end < self.card.size && self.kept.set(holds) {
+            self.from = Some((from, end));
+        } else {
+            self.kept.set(0);
+        }
         Ok(Some(b))
     }
 }
@@ -102,9 +139,12 @@ pub struct Writing {
     /// What has come too early, by its place.
     early: BTreeMap<u64, Vec<u8>>,
     waiting: usize,
+    /// For that, and for the piece of the blob that isn't full yet.
     share: Share,
-    /// How many zeros stand where nothing was sent.
+    /// How many zeros stand where nothing was sent, and how many of them were more than what was.
     zeros: u64,
+    beyond: u64,
+    who: String,
     /// Something is different from the old file.
     changed: bool,
     room: Coming,
@@ -131,6 +171,15 @@ impl Writing {
             None => Ok(None),
         }
     }
+    /// The old file is not read any more just now: see Reading::rest.
+    pub fn rest(&mut self) {
+        self.old.iter_mut().for_each(Reading::rest);
+    }
+    /// Counts the memory that it takes, with so much more that waits and comes into the blob. False: there is no room for it.
+    fn counts(&mut self, waits: usize, comes: usize) -> bool {
+        let parts = self.early.len() + (waits > 0) as usize;
+        self.share.set(self.waiting + waits + parts * BESIDE + self.blob.as_ref().map_or(0, |b| b.holds_with(comes)))
+    }
     /// After one error the file isn't stored any more, whatever else comes.
     fn lasting<T>(&mut self, f: impl FnOnce(&mut Writing) -> Did<T>) -> Did<T> {
         if let Some(no) = &self.failed {
@@ -155,7 +204,7 @@ impl Writing {
                 return failure("A file is written from its beginning to its end here. Write it anew as a whole.");
             }
             if at > w.at {
-                if !w.share.set(w.waiting + data.len() + (w.early.len() + 1) * BESIDE) {
+                if !w.counts(data.len(), 0) {
                     return failure("Too much of the files that are being written waits for what belongs before it. Write each from its beginning on.");
                 }
                 w.waiting += data.len();
@@ -184,13 +233,17 @@ impl Writing {
             }
             self.add(&data)?;
         }
-        self.share.set(self.waiting + self.early.len() * BESIDE);
+        self.counts(0, 0);
         Ok(())
     }
     fn add(&mut self, mut data: &[u8]) -> Did<()> {
         while !data.is_empty() {
-            let blob = self.blob.get_or_insert_with(|| self.files.blobs().begin());
-            let (a, b) = data.split_at((data.len() as u64).min(PIECE - blob.len()) as usize);
+            let len = self.blob.get_or_insert_with(|| self.files.blobs().begin()).len();
+            let (a, b) = data.split_at((data.len() as u64).min(PIECE - len) as usize);
+            if !self.counts(0, a.len()) {
+                return failure("Too many files are being written at the same time for the memory that there is. Write fewer of them at a time.");
+            }
+            let Some(blob) = &mut self.blob else { return failure("This file is not written any more.") };
             blob.add(a)?;
             self.md5.add(a);
             (self.at, data) = (self.at + a.len() as u64, b);
@@ -223,8 +276,12 @@ impl Writing {
                 continue;
             }
             // all gaps of a file count together, beside what was really sent for it
-            if (self.zeros + to - at).saturating_sub(self.came) > ZEROS {
-                return failure("A file is written from its beginning to its end here, without large gaps.");
+            let beyond = (self.zeros + to - at).saturating_sub(self.came);
+            if beyond > self.beyond {
+                if !may_leave_out(&mut lock(&GAPS), &self.who, beyond - self.beyond, Instant::now()) {
+                    return failure("A file is written from its beginning to its end here, without large gaps.");
+                }
+                self.beyond = beyond;
             }
             if to > self.taken {
                 // (none are written if the bucket has no room for all of them)
@@ -403,7 +460,7 @@ impl Talk {
             let found = if files.bucket(bucket)?.is_some() { files.card(bucket, key)? } else { None };
             let trace = self.trace("get", Some(Sum::Reads), bucket, key);
             return match found {
-                Some(card) => Ok(Opened::Reads(Reading::new(files, card, trace))),
+                Some(card) => Ok(Opened::Reads(Reading::new(files, card, trace, self.guest.id()))),
                 None => self.absent(trace, &now, bucket, key),
             };
         }
@@ -431,7 +488,7 @@ impl Talk {
             return if seen { missing() } else { denied() };
         }
         let trace = self.trace("put", Some(Sum::Writes), bucket, key);
-        let old = there.filter(|_| !fresh).map(|c| Reading::new(self.guest.files(vec![]), c, Trace::none()));
+        let old = there.filter(|_| !fresh).map(|c| Reading::new(self.guest.files(vec![]), c, Trace::none(), self.guest.id()));
         let end = match () {
             _ if has(wire::NEW) => End::New,
             _ if old.is_some() => End::Same,
@@ -455,6 +512,8 @@ impl Talk {
             waiting: 0,
             share: super::HELD.of(self.guest.id()),
             zeros: 0,
+            beyond: 0,
+            who: self.guest.id(),
             changed: false,
             room: Coming::default(),
             taken: 0,
@@ -482,6 +541,14 @@ impl Talk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gaps_of_all_files_together() {
+        let (mut all, t) = (HashMap::new(), Instant::now());
+        let mut ask = |who, n, s| may_leave_out(&mut all, who, n, t + Duration::from_secs(s));
+        assert!(ask("a", ZEROS / 2, 0) && ask("a", ZEROS / 2, 0) && !ask("a", 1, 0) && ask("b", ZEROS, 0) && !ask("c", u64::MAX, 0));
+        assert!(!ask("a", ZEROS / 2 + 1, 1800) && ask("a", ZEROS / 2, 1800) && ask("a", ZEROS, 3600 * 2));
+        assert_eq!(all.len(), 1);
+    }
     #[test]
     fn kinds_by_name() {
         assert_eq!([kind("a/b.PNG"), kind("a.b/c"), kind("x"), kind(".htm"), kind("a.")], ["image/png", "binary/octet-stream", "binary/octet-stream", "text/html; charset=utf-8", "binary/octet-stream"]);

@@ -333,6 +333,61 @@ def machines():
     return "drives on other machines"
 
 
+def copied():
+    """A copy of the data directory that is started beside the original, as for a test, leaves the drives that others lend to it. A backup that would lack what is on them isn't made, and a repair asks for them."""
+    key = os.path.join(top, "copied.key")
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+        f.write("onlyForThisTest" * 3)
+    lent = drives("copied", 4)
+    others = [Server("--keyFile", key, "--filesLend", d) for d in lent]
+    with Server("--keyFile", key, "--filesOn", ",".join(f"localhost:{o.port}{d}" for o, d in zip(others, lent))) as s:
+        f = Files(s)
+        f.some(20)
+        settle(s, "begun")
+        twin = os.path.join(top, "twin")
+        shutil.copytree(s.dir, twin, ignore=shutil.ignore_patterns("*.lock"))
+        for _ in range(12):
+            f.put(700_000)
+        held = lambda: {d: sorted(n for n in os.listdir(d) if n.endswith(".vol")) for d in lent}
+        before = held()
+        with Server("--keyFile", key, dir=twin) as t:
+            end = time.time() + 15
+            while time.time() < end:
+                assert of(s)["state"] == "ok", of(s)
+                time.sleep(.5)
+            f.check("while a copy runs")
+            f.some(5)
+            assert not [n for d in lent for n in before[d] if n not in held()[d]], "the copy took something away"
+        s.stop()
+        s.start()
+        settle(s, "after the copy")
+        f.check("after the copy and another start")
+        # a backup without them would be of no use
+        to = os.path.join(top, "copied-backup")
+        [others[i].stop() for i in (0, 1, 2)]
+        settle(s, "they are seen to be away", lambda x: x["state"] == "lost")
+        try:
+            s.db.admin.command("createBackup", 1, backupDir=to)
+            sys.exit("a backup was made without the stored files")
+        except pymongo.errors.OperationFailure:
+            assert not os.path.exists(os.path.join(to, "catalog"))
+        [others[i].start() for i in (0, 1, 2)]
+        settle(s, "back")
+        s.stop()
+        to = os.path.join(top, "copied-repaired")
+        repair = lambda *more: subprocess.run([EXE, "--dbpath", s.dir, "--repairTo", to, *more], capture_output=True, text=True, timeout=120)
+        r = repair()   # (without the key they don't talk to it)
+        assert r.returncode and "keyFile" in r.stdout + r.stderr, r
+        shutil.rmtree(to, ignore_errors=True)
+        r = repair("--keyFile", key)
+        assert r.returncode == 0, r
+        with Server(dir=to) as t:
+            f.check("repaired", t.client(s.key, s.secret))
+    [o.stop() for o in others]
+    [shutil.rmtree(o.dir) for o in others]
+    return "a copy beside the original"
+
+
 def locked():
     """Locked versions outlive a lost, an emptied and a replaced drive, kills, and a change of the drives, and can't be deleted meanwhile."""
     d, till = drives("locked", 5), datetime.now(timezone.utc) + timedelta(days=30)
@@ -380,7 +435,7 @@ def locked():
     return "locked versions"
 
 
-TESTS = [locked, lost_drives, killed, damaged, come_and_go, backups, machines]
+TESTS = [locked, lost_drives, killed, damaged, come_and_go, backups, machines, copied]
 if __name__ == "__main__":
     only = sys.argv[1:]
     with concurrent.futures.ThreadPoolExecutor(3) as p:

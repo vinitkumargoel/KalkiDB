@@ -1,5 +1,5 @@
 //! Saves the changes to an archive, seconds after they were made.
-use crate::backups::archive::{Archive, Line, Part, wrong};
+use crate::backups::archive::{Archive, Leap, Line, Part, wrong};
 use crate::backups::keeper::{Keeper, Reach, Told, write_own};
 use crate::backups::moment::{second_of, time};
 use crate::backups::vault::{self, Vault};
@@ -14,7 +14,7 @@ use crate::replication::member::order;
 use crate::replication::records::{self, Place};
 use crate::replication::repl::Standing;
 use crate::replication::role::Role;
-use crate::storage::log::{NOTE, Rec, SEG, Stamp};
+use crate::storage::log::{NOTE, Rec, SEG, Stamp, WAVERS};
 use crate::storage::oplog;
 use crate::types::bson::*;
 use std::collections::HashMap;
@@ -75,6 +75,8 @@ struct Found {
     /// The last of them.
     to: Stamp,
     next: Next,
+    /// Where the clock was set back: the change, and what it said for the one before.
+    leaps: Vec<(Stamp, i64)>,
 }
 
 /// The thread that saves the changes.
@@ -255,7 +257,7 @@ fn standing(srv: &Server) -> Result<Option<Standing>, Halt> {
 fn tell_time(srv: &Server, now: i64, every: u64) {
     let log = &srv.db.log;
     // (whether this member saves or another one: the secondaries can't)
-    if log.can_write() && now - log.last().wall >= every as i64 * 1000 {
+    if log.can_write() && (now - log.last().wall).abs() >= every as i64 * 1000 {
         let _ = log.put(NOTE, 0, 0, &oplog::notice("noop write so that the backup knows the time"));
         log.ask_sync(log.written());
     }
@@ -318,6 +320,9 @@ fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<bool, Halt> {
 fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
     while at.done.ts < limit {
         let Some(f) = collect(k, srv, at, limit)? else { break };
+        for (s, before) in &f.leaps {
+            at.archive.vault.put_doc(&Leap::name(&at.line, s, *before, s.wall), &doc(|o| o.date("before", *before)))?;
+        }
         at.archive.vault.put(&Part::name(&at.line, &at.done, &f.to), &mut &f.records[..])?;
         k.note(|s| s.sent += f.records.len() as u64);
         (at.done, at.next) = (f.to, f.next);
@@ -331,6 +336,9 @@ fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
 /// The records after what is saved.
 fn collect(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<Option<Found>> {
     let log = &srv.db.log;
+    // (a name in the archive has no clock time, and the log may no longer have that change)
+    let mut wall = if at.done.wall != 0 { at.done.wall } else { oplog::find(log, at.done.ts, |r| r.stamp().map(|s| s.wall)).unwrap_or(0) };
+    let mut leaps = vec![];
     let still = log.reading.read().unwrap();
     // `whole`: how many bytes are of whole groups, the last record of those, and what comes behind it
     let (mut out, mut whole, mut bad) = (vec![], None::<(usize, Stamp, Next)>, None);
@@ -346,6 +354,10 @@ fn collect(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<Option<Foun
             return false;
         }
         records::put_rec(&mut out, r);
+        if wall > s.wall + WAVERS {
+            leaps.push((s, wall));
+        }
+        wall = s.wall;
         if !r.part {
             whole = Some((out.len(), s, (log.info(off).seq.load(Acquire), off % SEG + r.size)));
         }
@@ -354,7 +366,8 @@ fn collect(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<Option<Foun
     drop(still);
     if let Some((n, to, next)) = whole {
         out.truncate(n);
-        return Ok(Some(Found { records: out, to, next }));
+        leaps.retain(|l| l.0.ts <= to.ts);
+        return Ok(Some(Found { records: out, to, next, leaps }));
     }
     if let Some(off) = bad {
         return err(DAMAGED, srv.db.told(off));
@@ -424,6 +437,9 @@ impl Finding<'_> {
             Some(s) => s.id.clone(),
             None => own_id(self.srv)?,
         };
+        // (asked for first: what another member begins from now on has the number that this one would take)
+        let vault = &self.archive.vault;
+        let there = vault.place.groups("lines/")?;
         let lines = self.archive.lines()?;
         let mine: Vec<&Line> = lines.iter().filter(|l| l.set == own).collect();
         if let Some(l) = mine.last() {
@@ -436,9 +452,17 @@ impl Finding<'_> {
         }
         // (one that can't be read has its number all the same, and nothing may be written into it)
         let name = format!("{}-", crate::base::hash::hex(&own));
-        let last = self.archive.vault.place.groups("lines/")?.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
+        let last = there.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
         let id = format!("{name}{}", last + 1);
-        self.archive.vault.put_doc(&format!("lines/{id}/about"), &self.about(&own, set.map_or("", |s| &s.name)))?;
+        let (file, about) = (format!("lines/{id}/about"), self.about(&own, set.map_or("", |s| &s.name)));
+        let first = vault.place.put_new(&file, &vault.sealed(&file, &about)?)?;
+        if self.srv.repl.as_ref().is_some_and(|r| r.several()) {
+            // where the place can't tell whether it was there already, the last one has it
+            std::thread::sleep(crate::backups::writer::SURE);
+            if !first || vault.get_doc(&file)? != about {
+                return Err(Halt::Waits("another member has just begun to save this replica set".into()));
+            }
+        }
         let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
         say('I', "BACKUP", &format!("begins to save this database in {}", self.keeper.plan.to));
         Ok(self.at(id, done, next))

@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 
 const PARAMETER: &str = "enableLocalhostAuthBypass";
 /// Programs that bring connections from other machines to this one's own address. Tailscale does it for `tailscale serve`, and for everything
-/// where it runs without a network device of its own, as in most containers.
-const TUNNELS: [&str; 10] = ["tailscaled", "cloudflared", "ngrok", "frpc", "rathole", "chisel", "bore", "zrok", "pagekite", "inlets"];
+/// where it runs without a network device of its own, as in most containers. Its apps for macOS do it in an extension of the system.
+const TUNNELS: [&str; 12] = ["tailscaled", "tailscale", "IPNExtension", "cloudflared", "ngrok", "frpc", "rathole", "chisel", "bore", "zrok", "pagekite", "inlets"];
+/// What the names of Tailscale's extensions begin with.
+const EXTENSION: &str = "io.tailscale.ipn";
 /// What was found holds for so long.
 const LOOK: Duration = Duration::from_secs(2);
 
@@ -40,7 +42,7 @@ pub fn may_come() -> bool {
 }
 /// Why it can't be told who is on this machine.
 fn obstacle() -> Option<String> {
-    static SEEN: Mutex<Option<(Instant, Option<&str>)>> = Mutex::new(None);
+    static SEEN: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
     if PASSED_ON.load(Relaxed) {
         return Some("--proxy names an address of this machine".into());
     }
@@ -48,10 +50,13 @@ fn obstacle() -> Option<String> {
     if seen.as_ref().is_none_or(|s| s.0.elapsed() > LOOK) {
         let all = sys::programs();
         let is = |p: &String, t: &str| p.strip_suffix(".exe").unwrap_or(p).eq_ignore_ascii_case(t);
-        *seen = Some((Instant::now(), TUNNELS.iter().find(|t| all.iter().any(|p| is(p, t))).copied()));
+        let found = match all {
+            None => Some("the system doesn't show this server which programs run on this machine, so a tunnel could be among them".into()),
+            Some(all) => TUNNELS.iter().find(|t| all.iter().any(|p| is(p, t) || p.starts_with(EXTENSION))).map(|t| format!("{t} runs on this machine")),
+        };
+        *seen = Some((Instant::now(), found));
     }
-    let found = seen.as_ref().and_then(|s| s.1);
-    found.map(|t| format!("{t} runs on this machine"))
+    seen.as_ref().and_then(|s| s.1.clone())
 }
 /// What to tell whoever is refused for that.
 pub fn refusal() -> Option<String> {

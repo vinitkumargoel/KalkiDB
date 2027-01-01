@@ -405,11 +405,13 @@ impl<'a> Cx<'a> {
         };
         // each may use the ones before it
         let mut v: Vec<(String, V<'static>)> = vec![];
+        expr::set_known(&[]);
         for e in get(from, b"let").iter().flat_map(|l| l.items()) {
-            expr::set_known(&v);
-            v.push(one(e)?);
+            work::spend(4)?;
+            let (n, x) = one(e)?;
+            expr::add_known(&n, x.clone());
+            v.push((n, x));
         }
-        expr::set_known(&v);
         Ok(v)
     }
     pub fn filter(&self, e: Option<El>) -> Res<M> {

@@ -36,6 +36,7 @@ pub use mend::Mended;
 pub use read::Reader;
 pub use repair::repair;
 pub use sound::{FRONT, renamed, sound};
+pub use volume::PIECE;
 pub use write::Writer;
 
 use crate::base::lock::Mutex;
