@@ -1,10 +1,24 @@
 /* The page Alerts. Its names begin with al-. */
-.al-list{list-style:none;margin:0;padding:0;display:grid}.al-list li{display:grid;grid-template-columns:32px minmax(0,1fr) auto auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}.al-list li:first-child{border:0;padding-top:0}.al-list li:last-child{padding-bottom:0}.al-list b{font-weight:500}.al-why{overflow-wrap:anywhere}
-.al-pic{display:grid;place-items:center;width:32px;height:32px;border-radius:8px;background:var(--panel);color:var(--muted)}
-.al-rules+.err+.row{justify-content:flex-end;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
-.al-control{display:flex;gap:16px;align-items:center;justify-content:flex-end}.al-number{display:flex;gap:8px;align-items:center;margin:0;font-weight:400}.al-number input{width:88px;margin:0;text-align:right}.al-number span{width:104px}
+#al-now:not(:empty){display:grid;gap:8px}
+.al-light{position:absolute;right:16px;top:17px;width:9px;height:9px;border-radius:50%;background:var(--edge)}.al-light.al-well{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 16%,transparent)}.al-light.al-wrong{background:var(--warn);box-shadow:0 0 0 4px color-mix(in srgb,var(--warn) 18%,transparent)}
+#al-numbers .tile>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#al-numbers small{font-size:13px;font-weight:400;color:var(--muted);letter-spacing:0}.al-lost{color:var(--error);font-weight:500}
+.al-cols{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:20px;align-items:start}.al-cols>div{display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+/* what is looked at */
+main section.al-what{gap:0}.al-rules{margin:0 calc(-1*var(--in))}.al-rule{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:4px 20px;align-items:center;padding:11px var(--in);border-bottom:1px solid var(--line)}.al-rule b{font-weight:500}.al-rule .help{font-size:13px}.al-rule .badge{margin-left:8px}.al-rule>:last-child{grid-column:3}.al-rules>:last-child{border-bottom:0}
+.al-rules h3{font-size:12px;font-weight:500;color:var(--muted);line-height:31px;padding:0 var(--in);background:var(--thead);border-bottom:1px solid var(--line)}
+.al-number{display:flex;align-items:center;margin:0;font-weight:400;width:190px;border:1px solid var(--field);border-radius:var(--r);overflow:hidden;background:var(--card)}.al-number:focus-within{border-color:var(--ink);box-shadow:0 0 0 3px color-mix(in srgb,var(--ink) 14%,transparent)}.al-number input.al-number input,.al-number>input[type=number]{width:72px;height:30px;margin:0;border:0;border-radius:0;text-align:right;box-shadow:none;outline:0;appearance:textfield}.al-number input::-webkit-inner-spin-button{display:none}.al-number .help{flex:1;padding:0 10px;line-height:30px;background:var(--thead);border-left:1px solid var(--line);white-space:nowrap;margin:0}
+.al-rule select{width:190px}
 .al-rules input[role=switch]{appearance:none;flex:none;width:34px;height:20px;min-height:0;border:0;border-radius:10px;background:light-dark(#8b93a0,#6b7481);position:relative;cursor:pointer;margin:0;padding:0}
 .al-rules input[role=switch]::before{content:"";position:absolute;width:16px;height:16px;left:2px;top:2px;border-radius:50%;background:#fff;box-shadow:0 1px 2px #0004}.al-rules input[role=switch]:checked{background:var(--ok)}.al-rules input[role=switch]:checked::before{left:16px;background:light-dark(#fff,#0b1a12)}
+.al-what .foot{margin-top:0}.al-what .foot b{color:var(--warn);font-weight:500}.al-what .err{padding:8px 0}
+/* who is told */
+.al-list{list-style:none;margin:0;padding:0;display:grid}.al-list li{display:grid;grid-template-columns:32px minmax(0,1fr) auto;gap:8px 12px;align-items:center;padding:14px 0;border-top:1px solid var(--line)}.al-list li:first-child{border:0;padding-top:2px}.al-list li:last-child{padding-bottom:0}.al-list b{font-weight:500}.al-list .help{font-size:13px}.al-list .off :is(b,.al-pic){opacity:.6}
+.al-pic{display:grid;place-items:center;width:32px;height:32px;border-radius:var(--r);border:1px solid var(--line);background:var(--thead);color:var(--muted)}
+.al-list .has-menu{justify-self:end}.al-went{grid-column:2;font-size:13px;align-self:center}.al-went p{overflow-wrap:anywhere}.al-list li>button:last-child{align-self:start}
+/* what has happened, the newest first */
+.al-past{list-style:none;margin:0;padding:0;max-height:420px;overflow:auto}.al-past li{position:relative;padding:0 0 16px 22px}.al-past li:last-child{padding-bottom:0}.al-past li::before{content:"";position:absolute;left:2px;top:6px;width:9px;height:9px;border-radius:50%;background:var(--warn)}.al-past li.al-well::before{background:var(--ok)}.al-past li:not(:last-child)::after{content:"";position:absolute;left:6px;top:19px;bottom:-2px;border-left:1px solid var(--line)}
+.al-past div{display:flex;flex-wrap:wrap;gap:0 12px;justify-content:space-between}.al-past b{font-weight:500}.al-past time,.al-past p{font-size:13px;color:var(--muted)}.al-past p{overflow-wrap:anywhere}
 .al-two{display:grid;grid-template-columns:2fr 1fr;gap:10px}
-.al-history td.help{overflow-wrap:anywhere}
-@media(max-width:560px){.al-list li{grid-template-columns:32px minmax(0,1fr)}.al-list li>span:not(.al-pic),.al-list li>.row{grid-column:2;justify-self:start}.al-control{justify-content:flex-start}}
+/* in one column who is told comes first: without that nothing is looked at */
+@media(max-width:1080px){.al-cols{grid-template-columns:minmax(0,1fr)}.al-cols,.al-cols>div{gap:16px}.al-cols>div{display:contents}.al-where{order:-1}.al-history{order:1}}
+@media(max-width:560px){#al-numbers .tile b{font-size:18px;white-space:nowrap}.al-rule{gap:8px 16px;grid-template-columns:minmax(0,1fr) auto}.al-rule>:last-child{grid-column:2;grid-row:1}.al-rule>.al-number{grid-column:1/-1;width:100%}.al-rule>select:last-child{grid-column:1/-1;grid-row:2;width:100%}.al-number>input[type=number].al-number>input[type=number],.al-number>input[type=number]{width:96px;height:42px}.al-number .help{line-height:42px}.al-what .foot button{flex:1}.al-what .foot span{flex:1 0 100%}}

@@ -17,7 +17,12 @@ const AL_RULES = {
 const alAsk = (what, more = {}) => cmd("admin", { manageAlerts: what, ...more });
 const alLoad = async () => AL.d = await look("admin", { manageAlerts: "get" });
 
-const alNow = () => !AL.d.active.length ? "" : card("Wrong now", checks(AL.d.active.map(a => ({ kind: "warn", title: esc(a.title), help: `${esc(plain(a.message))} Since ${since(a.since)}.` }))));
+const alNow = () => AL.d.active.map(a => alert(`<b>${esc(a.title)}.</b> ${esc(plain(a.message))} <span class="help">Since ${since(a.since)}.</span>`, "warn")).join("");
+/** How it stands, in four numbers. */
+function alNumbers() {
+  const d = AL.d, bad = d.active.length, on = Object.keys(AL_RULES).filter(k => d.rules[k].on).length, all = d.channels, used = all.filter(c => c.on), lost = used.filter(c => d.sends[c.id]?.error).length, last = d.history[0];
+  return `<div class="tiles strip">${tile("Now", !used.length ? "Not watching" : bad ? `${num(bad)} wrong` : "All well", !used.length ? "no channel is on" : bad ? esc(d.active[0].title) : "checked every half minute", `<i class="al-light ${!used.length ? "" : bad ? "al-wrong" : "al-well"}"></i>`)}${tile("Checks", `${num(on)} <small>of ${num(Object.keys(AL_RULES).length)}</small>`, on ? "are on" : "all are off")}${tile("Channels", num(used.length), lost ? `<span class="al-lost">${num(lost)} can't be reached</span>` : used.length < all.length ? `${num(all.length - used.length)} switched off` : used.length ? "get every alert" : "nobody is told")}${tile("Last alert", last ? since(last.at) : "None", last ? esc((last.over ? "Over: " : "") + last.title) : "since the server started")}</div>`;
+}
 function alWhere(c) {
   return c.kind === "email" ? `${c.to.join(", ")}, through ${c.host}:${c.port}` : c.kind === "slack" ? c.urlStart : c.url;
 }
@@ -28,34 +33,35 @@ function alWent(c) {
 function alChannels() {
   const all = AL.d.channels;
   if (!all.length) return empty("alerts", "Nobody is told yet", "Add an email address, a Slack channel or a webhook. Alerts are sent only when there is one.", menuBtn(alKinds(), { text: sign("plus") + "Add channel", cls: "main" }));
-  return `<ul class="al-list">${all.map(c => `<li><span class="al-pic">${sign(AL_KINDS[c.kind]?.[1])}</span><div><b>${esc(c.name)}</b><p class="help cut" title="${esc(alWhere(c))}">${esc(plain(alWhere(c)))}</p>${AL.d.sends[c.id]?.error && c.on ? `<p class="help al-why">${esc(plain(AL.d.sends[c.id].error))}</p>` : ""}</div><span>${alWent(c)}</span><div class="row">${btn("altest", "Send test", "small", c.id)}${signBtn("aledit", "edit", "Edit", c.id, "ghost")}${signBtn("aldelete", "trash", "Delete", c.id, "ghost")}</div></li>`).join("")}</ul>`;
+  return `<ul class="al-list">${all.map(c => `<li class="${c.on ? "" : "off"}"><span class="al-pic">${sign(AL_KINDS[c.kind]?.[1])}</span><div><b>${esc(c.name)}</b><p class="help cut" title="${esc(alWhere(c))}">${esc(plain(alWhere(c)))}</p></div>${menuBtn([{ text: "Edit", act: "aledit", arg: c.id, sign: "edit" }, "-", { text: "Delete", act: "aldelete", arg: c.id, sign: "trash", danger: true }], { name: `More for ${esc(c.name)}` })}<div class="al-went">${alWent(c)}${AL.d.sends[c.id]?.error && c.on ? `<p class="help">${esc(plain(AL.d.sends[c.id].error))}</p>` : ""}</div>${btn("altest", "Send test", "small", c.id)}</li>`).join("")}</ul>`;
 }
 const alKinds = () => Object.entries(AL_KINDS).map(([k, [text, s]]) => ({ text, act: "aladd", arg: k, sign: s }));
 const alHistory = () => !AL.d.history.length ? '<p class="help">No alert since the server started.</p>'
-  : table(["When", "What", "Details"], AL.d.history.map(h => `<tr><td>${esc(storeTime(h.at))}</td><td>${h.over ? state("ok", "Over: " + esc(h.title)) : state("warn", esc(h.title))}</td><td class="help">${esc(plain(h.message))}</td></tr>`), "", "al-history");
+  : `<ol class="al-past">${AL.d.history.map(h => `<li class="${h.over ? "al-well" : "al-wrong"}"><div><b>${h.over ? "Over: " : ""}${esc(h.title)}</b><time>${esc(storeTime(h.at))}</time></div><p class="help">${esc(plain(h.message))}</p></li>`).join("")}</ol>`;
+/** What is looked at, a row each: how it is, its limit, and whether it is on. `k`: the name of the rule. */
+const alMark = k => { const on = AL.d.rules[k].on, bad = on && AL.d.active.some(a => a.alert === k); return bad ? badge("Wrong now", "warn") : on ? "" : badge("Off") };
 function alRules() {
   const d = AL.d;
   const rows = Object.entries(AL_RULES).map(([k, [title, help, unit, least, most]]) => {
     const r = d.rules[k];
-    const number = unit ? `<label class="al-number"><input type="number" name="value_${k}" value="${Number(r.value)}" min="${least}" max="${most}" required aria-label="${title}: ${unit}"><span class="help">${unit}</span></label>` : "";
-    return setting(title, help, `<div class="al-control">${number}<input type="checkbox" role="switch" name="on_${k}" ${r.on ? "checked" : ""} aria-label="${title}"></div>`);
+    return `<div class="al-rule"><div><b>${title}</b><span data-almark="${k}">${alMark(k)}</span><p class="help">${help}</p></div>${unit ? `<label class="al-number"><input type="number" name="value_${k}" value="${Number(r.value)}" min="${least}" max="${most}" required aria-label="${title}: ${unit}"><span class="help">${unit}</span></label>` : ""}<input type="checkbox" role="switch" name="on_${k}" ${r.on ? "checked" : ""} aria-label="${title}"></div>`;
   });
   const hours = Number(d.repeatHours), choices = [...new Set([0, 1, 6, 24, 168, hours])].sort((a, b) => a - b);
-  rows.push(setting("Say it again", "While something stays wrong.", `<select name="repeatHours" aria-label="Say it again">${choices.map(h => `<option value="${h}" ${h === hours ? "selected" : ""}>${h === 0 ? "Never" : h === 168 ? "Once a week" : h === 24 ? "Once a day" : `Every ${many(h, "hour")}`}</option>`).join("")}</select>`));
-  rows.push(setting("Say when it is over", "A second message once all is well again.", `<input type="checkbox" role="switch" name="resolved" ${d.resolved ? "checked" : ""} aria-label="Say when it is over">`));
-  return `<form data-form="alrules"><div class="settings-list al-rules">${rows.join("")}</div><p class="err" role="alert" hidden></p><div class="row"><button class="main">Save</button></div></form>`;
+  rows.push('<h3>Messages</h3>', `<div class="al-rule"><div><b>Say it again</b><p class="help">While something stays wrong.</p></div><select name="repeatHours" aria-label="Say it again">${choices.map(h => `<option value="${h}" ${h === hours ? "selected" : ""}>${h === 0 ? "Never" : h === 168 ? "Once a week" : h === 24 ? "Once a day" : `Every ${many(h, "hour")}`}</option>`).join("")}</select></div>`);
+  rows.push(`<div class="al-rule"><div><b>Say when it is over</b><p class="help">A second message once all is well again.</p></div><input type="checkbox" role="switch" name="resolved" ${d.resolved ? "checked" : ""} aria-label="Say when it is over"></div>`);
+  return `<form data-form="alrules"><div class="al-rules">${rows.join("")}</div><p class="err" role="alert" hidden></p><div class="foot"><span id="al-saved">${AL_SAVED}</span><button class="main">Save</button></div></form>`;
 }
+const AL_SAVED = "On a replica set, each member looks for itself.";
+document.addEventListener("input", e => { if (e.target.closest("[data-form=alrules]")) put("al-saved", "<b>Not saved yet</b>") });
 V.alerts = {
   load: async () => { if (ME.auth) await alLoad() },
   html: () => {
     const title = head("Alerts", "Get told when the disk fills up, a backup fails or a member goes down.", ME.auth && AL.d.channels.length ? menuBtn(alKinds(), { text: sign("plus") + "Add channel", cls: "main" }) : "");
-    if (!ME.auth) return title + alert("Alerts need a sign-in, so that nobody else can make the server send messages. Start it with <code>--auth</code>.", "info");
-    return title + `<div id="al-now">${alNow()}</div>` + card("Where alerts go", `<div id="al-channels">${alChannels()}</div>`)
-      + card("What to look at", alRules(), { help: "While there is a channel, each member of a replica set looks every half minute." })
-      + card("History", `<div id="al-history">${alHistory()}</div>`, { help: "Since this server started." });
+    if (!ME.auth) return title + empty("alerts", "Alerts need a sign-in", "Without one, anybody could make the server send messages. Start it with <code>--auth</code> and create the first user.");
+    return title + `<div id="al-now">${alNow()}</div><div id="al-numbers">${alNumbers()}</div>` + `<div class="al-cols">${card("What to look at", alRules(), { cls: "al-what" })}<div>${card("Where alerts go", `<div id="al-channels">${alChannels()}</div>`, { cls: "al-where" })}${card("History", `<div id="al-history">${alHistory()}</div>`, { help: "Since this server started.", cls: "al-history" })}</div></div>`;
   },
   tick: n => ME.auth && n % 5 === 0 ? [may(alLoad())] : [],
-  show: () => { if (ME.auth && AL.d) { put("al-now", alNow()); put("al-channels", alChannels()); put("al-history", alHistory()) } },
+  show: () => { if (ME.auth && AL.d) { put("al-now", alNow()); put("al-numbers", alNumbers()); $$("[data-almark]").forEach(e => { const t = alMark(e.dataset.almark); if (e.innerHTML !== t) e.innerHTML = t }); if (!$(".al-where [aria-expanded=true]")) put("al-channels", alChannels()); put("al-history", alHistory()) } },
 };
 
 /** The form for a channel: a new one of a kind, or one that is there. */
@@ -109,6 +115,6 @@ Object.assign(FORMS, {
   alrules: async f => {
     const rules = Object.fromEntries(Object.entries(AL_RULES).map(([k, r]) => [k, { on: f.has("on_" + k), ...r[2] ? { value: Number(f.get("value_" + k)) } : {} }]));
     await alAsk("setRules", { rules, repeatHours: Number(f.get("repeatHours")), resolved: f.has("resolved") });
-    await alLoad(); say("Saved.");
+    await alLoad(); put("al-saved", AL_SAVED); V.alerts.show(); say("Saved.");
   },
 });
