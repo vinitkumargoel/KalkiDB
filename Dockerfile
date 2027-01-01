@@ -2,7 +2,7 @@
 # The server in a small image, without a shell or a package manager. docs/docker.md says how to run it and why it is made this way.
 # The digests fix the exact images, so that a build next month is made with the same; .github/dependabot.yml proposes newer ones.
 
-FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
+FROM rust:1.101-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS build
 WORKDIR /build
 COPY . .
 # what --version says: docs/docker.md gives it
