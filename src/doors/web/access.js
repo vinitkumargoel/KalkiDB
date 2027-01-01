@@ -380,18 +380,6 @@ ${manageRow(btn("editagent", "Edit", "", i), btn("stopagent", a.stopped ? "Resum
 <section><h3>Details</h3>${facts([["Expires", a.expires ? day(a.expires) : "Never"], ["For a call", `${many(a.limits.seconds, "second")}, ${many(a.limits.docs, "document")} and ${num(a.limits.kb)} KB`], ["Pace", `${many(a.limits.minute, "call")} a minute, ${num(a.limits.once)} at a time`], writesOf(a).some(m => m !== "off") && ["Changes at once", many(a.limits.writes, "document")], a.scans && ["Large collections", "May be read from end to end"], ["Addresses", a.from.length ? esc(a.from.join(", ")) : "Any"], ["Created", `${day(a.created)} by ${esc(a.owner)}`]])}</section>`, b.closest(".a-card"));
 }
 
-// ---- connections ----
-const driverOf = c => [c.driver, c.version].map(s => String(s || "").replace(/\|+[^|]{0,1}$|\|$/, "").replaceAll("|", " ")).join(" ").trim();
-const connTable = () => { const most = Math.max(1, ...D.conns.map(c => c.n)); return table(["Program", "Address", "Connections"], D.conns.map(({ _id: c, n }) => `<tr><td>${titled(face(c.app || "?"), esc(c.app || "Unnamed"), esc(driverOf(c)))}</td><td class="mono">${esc(c.from || "")}</td><td class="wide"><div class="share"><span>${num(n)}</span><span>${bar(100 * n / most)}</span></div></td></tr>`), "No program is connected.") };
-const connNumbers = () => { const [n, most] = [Number(D.now.all[CONNS]), Number(D.now.most)]; return numberRow([["Open now", num(n), `${percent(100 * n / most)} of what is allowed`], ["Allowed", num(most), "at the same time"], ["Opened", num(D.now.made), "since the server started"], ["Refused", num(D.now.refused), Number(D.now.refused) ? "there were too many at once" : "none turned away"]]) };
-const CONNECTIONS_PAGE = {
-  load: async () => { D.shy = null; try { const past = S.range === "live" ? pollPast() : null; await Promise.all([past, pollNow(past), pollConns(), pollOps()]) } catch (e) { if (e.code !== 13) throw e; D.shy = e } },
-  html: () => head("Connections", "The programs that use this server, and what they have it do right now.", btn("connect", "Connect a program", "main"))
-    + (D.shy ? alert(explained(D.shy), "info") : `<div id="connnums">${connNumbers()}</div>${plot("open")}<section><div class="head"><h2>Programs</h2><span class="help">A program names itself with appName in its address.</span></div><div id="conns">${connTable()}</div></section><section><div class="head"><h2>Running now</h2><span class="help">Operations that have taken over a second</span></div><div id="ops">${opsTable()}</div></section>`),
-  tick: n => D.shy ? [] : [pollNow(), ...n % 2 ? [] : [pollOps()], ...n % 5 ? [] : [pollConns()]],
-  show: () => { put("connnums", connNumbers()); put("conns", connTable()); put("ops", opsTable()); $$(".chart").forEach(chart) },
-};
-
 // ---- replication ----
 async function loadReplication() {
   D.set = null; D.oplog = null; D.conf = null; D.router = false;
@@ -490,7 +478,6 @@ const tuned = k => TUNE.flatMap(t => t[1]).find(t => t[0] === k);
 
 // ---- the pages, and what their buttons and forms do ----
 Object.assign(V, {
-  connections: CONNECTIONS_PAGE,
   users: { load: loadUsers, html: usersPage },
   agents: { load: loadAgents, html: agents, tick: n => n % 5 || !ME.auth ? [] : [pollDone(), pollWrites()], show: () => { put("waits", waitList()); put("writes", writeTable()); put("nwaits", waitCount()); put("agents", agentCards()); put("done", doneTable(D.done)) } },
   "api-keys": { load: loadKeys, html: apiKeys, tick: n => n % 5 || !ME.auth || !D.keys?.length ? [] : [loadKeys()], show: () => { if (D.keys?.length) { put("keynums", keyNumbers()); put("keys", keyTable()) } } },

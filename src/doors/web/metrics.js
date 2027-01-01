@@ -1,5 +1,5 @@
 "use strict";
-// The page Metrics: the vital numbers, one of them drawn large, the day to choose a time from, and a chart of everything the server counts.
+// The page Metrics: the vital numbers, one of them drawn large, the day to choose a time from, and a chart of everything else the server counts.
 // How charts are drawn is in charts.js. Loaded before app.js, so nothing here runs before that has.
 
 // ---- the choice of a time range, for all pages with charts of the server ----
@@ -87,7 +87,7 @@ function vital(k, ills) {
   const worse = (k === "failed" && s.mean > .5 || k === "time") && up > 50, words = up === null ? "" : Math.abs(up) < 1 ? "Steady" : `${up > 999 ? "10×+" : num(Math.abs(up)) + "%"}<span class="hidden"> ${up > 0 ? "more" : "less"} than ${beforeName()}</span>`;
   const arrow = !words || Math.abs(up) < 1 ? "" : `<svg class="i arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="${up > 0 ? "M4.5 11.5l7-7M6 4.5h5.5V10" : "M4.5 4.5l7 7M11.5 6v5.5H6"}"/></svg>`;
   const change = !words ? "" : worse && !bad ? state("warn", arrow + words) : `<span class="change">${arrow}${words}</span>`;
-  return `<span class="name">${VITALS[k].name}${bad ? state("warn", bad[1]) : ""}</span><b>${v === null ? "–" : c.fmt(v)}${k === "conns" && D.now ? ` <small>of ${num(D.now.most)}</small>` : ""}</b><span class="about"><span>${s.high ? `Peak ${c.fmt(s.high.y)}` : "None in this time"}</span>${change}</span>${trend(f, seen)}`;
+  return `<span class="name">${VITALS[k].name}</span><b>${v === null ? "–" : c.fmt(v)}${k === "conns" && D.now ? ` <small>of ${num(D.now.most)}</small>` : ""}</b><span class="about">${bad ? state("warn", bad[1]) : change || `<span>${s.high ? `Peak ${c.fmt(s.high.y)}` : "None yet"}</span>`}</span>${trend(f, seen)}`;
 }
 /** A small line without axes. */
 function trend(f, seen) {
@@ -196,23 +196,23 @@ function sizeBars() {
 // ---- the page ----
 SIGNS.enlarge = '<path d="M14.5 4H20v5.5M20 4l-6.5 6.5M9.5 20H4v-5.5M4 20l6.5-6.5"/>';
 const grow = k => signBtn("grow", "enlarge", "Enlarge", k, "ghost small");
-const chartCard = k => `<section class="plot"><div class="m-over"><h3>${CHARTS[k].title}${S.vital === k ? ' <span class="tag">Shown above</span>' : ""}</h3>${grow(k)}</div>${drawing(k, undefined, true)}</section>`;
+const chartCard = k => `<section class="plot"><div class="head"><h3 data-tip="${esc(helpOf(CHARTS[k]))}">${CHARTS[k].title}</h3>${grow(k)}</div>${drawing(k, undefined, true)}</section>`;
 const STRIP = '<div class="m-day"><div class="m-over"><span id="kept"></span><span class="m-mouse">Drag here or on a chart to choose a time</span><span class="m-touch">Drag here to choose a time</span></div><div id="strip"><svg role="application" tabindex="0" aria-label="The time that is shown. The arrow keys left and right move it, up and down change its length."></svg></div></div>';
 /** What the time that is shown can be compared to, in words. */
 const beforeName = () => S.zoom ? "the time before" : { live: "the 2 minutes before", hour15: "the 15 minutes before", hour: "the hour before", day6: "the 6 hours before", day: "the day before", week: "the week before", month: "the 30 days before" }[S.range];
-const against = () => comparable() ? `Arrows above: change from ${beforeName()}` : "";
+const against = () => comparable() ? `Arrows: change from ${beforeName()}` : "";
 const comparable = () => { const { start, end } = frameOf(CHARTS.ops); return beforeOf(start, end).length > 2 };
 function metricsPage() {
   const k = S.vital, live = S.range === "live" && !S.zoom, c = CHARTS[k], ills = troubles();
-  return `<div class="metrics">${TOLD}${head("Metrics", "Activity and use of resources. The history goes back 30 days, and is kept through restarts.", btn("savemetrics", sign("download") + "Download CSV"))}
-<div class="controls"><div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([r, all]) => `<button type="button" aria-label="${all[0]}" data-act="span" data-arg="${r}" aria-pressed="${!S.zoom && S.range === r}">${r === "live" ? '<i class="dot"></i>' : ""}${rangeName(all)}</button>`).join("")}</div>
+  return head("Metrics", "Activity and use of resources, over up to 30 days.", btn("savemetrics", sign("download") + "Download CSV"))
+    + `<div class="metrics">${TOLD}<div class="m-band controls"><div class="seg" role="group" aria-label="Time range">${Object.entries(RANGES).map(([r, all]) => `<button type="button" aria-label="${all[0]}" data-act="span" data-arg="${r}" aria-pressed="${!S.zoom && S.range === r}">${r === "live" ? '<i class="dot"></i>' : ""}${rangeName(all)}</button>`).join("")}</div>
 <button type="button" data-act="hold" ${live ? "" : "hidden"}>${S.paused ? "Resume" : "Pause"}</button><button type="button" id="unzoom" data-act="unzoom" ${S.zoom ? "" : "hidden"}>${sign("close")}Back to ${RANGES[S.range][0].toLowerCase()}</button>
 <span id="window" class="m-window">${windowText()}</span><label class="switch compare" ${comparable() ? "" : 'title="The server has not kept what was before this"'}><span>Compare<span> with ${beforeName()}</span></span><input type="checkbox" role="switch" data-change="compare" ${S.compare ? "checked" : ""} ${comparable() ? "" : "disabled"}></label></div>
 <div id="troubles">${troubleList(ills)}</div>
 <section class="lead"><div class="vitals" role="group" aria-label="What the large chart shows">${Object.keys(VITALS).map(v => `<button type="button" data-act="vital" data-arg="${v}" aria-pressed="${v === k}" id="v-${v}">${vital(v, ills)}</button>`).join("")}</div>
 <div class="stage"><div class="m-over"><div><h2>${c.title}</h2><p class="help">${helpOf(c)}</p></div><p class="help against" id="against">${against()}</p>${grow(k)}</div>${drawing(k, undefined, true, STRIP + '<div class="stats"></div>')}</div></section>
-${Object.entries(METRICS).map(([t, all]) => `<h2 class="group">${t}</h2><div class="m-grid of${all.length}">${all.map(chartCard).join("")}</div>`).join("")}
-<h2 class="group">Storage</h2><div class="m-grid of2"><section><h3>Disk</h3>${diskFacts()}</section><section><h3>Size of the databases</h3>${sizeBars()}</section></div></div>`;
+${Object.entries(METRICS).map(([t, all]) => [t, all.filter(x => x !== k)]).map(([t, all]) => `<h2 class="group">${t}</h2><div class="m-grid of${all.length}">${all.map(chartCard).join("")}</div>`).join("")}
+<h2 class="group">Storage</h2><div class="m-grid of2"><section><div class="head"><h3>Disk</h3></div>${diskFacts()}</section><section><div class="head"><h3>Size of the databases</h3><a class="more" href="#databases">Databases</a></div>${sizeBars()}</section></div></div>`;
 }
 /** Brings what changes up to date. */
 function showMetrics() {
