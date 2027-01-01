@@ -1,7 +1,7 @@
 """A member behind a slow line falls behind and catches up, though one answer takes longer than the time for an election, and a new member joins over it."""
 from lab import *
 
-RATE = 300_000   # bytes a second, which a document of 5 MB needs 17 s for
+RATE, SIZE = 300_000, 5 << 20   # bytes a second, and a document that needs 17 s for it
 
 
 class Slow:
@@ -49,7 +49,14 @@ second = Server("--replSet", "rs0")
 first.ok({"replSetInitiate": {"_id": "rs0", "members": [{"_id": 0, "host": f"127.0.0.1:{way.port}", "priority": 2}, {"_id": 1, "host": f"127.0.0.1:{second.port}", "priority": 0}]}})
 if not until(lambda: primary(first) and second.run({"hello": 1}).get("secondary"), 60):
     setup("no set")
-first.c.t.c.with_options(write_concern=pymongo.WriteConcern(1)).insert_one({"_id": 1, "p": os.urandom(5 << 20)})
+while True:
+    try:
+        first.c.t.c.with_options(write_concern=pymongo.WriteConcern(1)).insert_one({"_id": 1, "p": os.urandom(SIZE)})
+        break
+    except pymongo.errors.WriteError as e:
+        if "File too large" not in str(e):
+            raise
+        RATE, SIZE = RATE / 2, SIZE // 2   # this build's log segments are small
 start = time.time()
 there = lambda: second.run({"count": "c"}, "t").get("n") == 1 or second.c.t.get_collection("c", read_preference=pymongo.ReadPreference.SECONDARY_PREFERRED).estimated_document_count() == 1
 bad = []

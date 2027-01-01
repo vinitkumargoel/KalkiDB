@@ -61,13 +61,16 @@ impl Repl {
                 && (x.role == Role::Primary && !catching || order(&x.applied) > mine && x.source != *own)
                 && !(strict && (m.hidden && !c.members[me].hidden || m.delay > c.members[me].delay))
         };
-        let far = |strict: bool| (0..c.members.len()).filter(|&i| good(i, strict)).max_by_key(|&i| (order(&st.others[i].applied), -st.others[i].ping));
+        // after a first copy that failed another member is asked than before, as the fault may be with that one
+        let other = st.role == Role::Startup2 && st.kept.tries % 2 == 1 && !catching;
+        let other = other && (0..c.members.len()).any(|i| Some(i) != st.primary && good(i, true));
+        let far = |strict: bool| (0..c.members.len()).filter(|&i| good(i, strict) && !(other && Some(i) == st.primary)).max_by_key(|&i| (order(&st.others[i].applied), -st.others[i].ping));
         let i = if catching {
             Some(st.election.catching.as_ref().unwrap().from).filter(|&i| good(i, false)).or_else(|| far(false))
         } else {
             let asked = st.copies.asked.as_ref().and_then(|h| c.members.iter().position(|m| m.host == *h)).filter(|&i| good(i, false));
-            let first = st.primary.filter(|&p| p != me && good(p, false));
-            asked.or(first).or_else(|| if c.chaining || st.primary.is_none() { far(true).or_else(|| far(false)) } else { None })
+            let first = st.primary.filter(|&p| p != me && !other && good(p, false));
+            asked.or(first).or_else(|| if c.chaining || other || st.primary.is_none() { far(true).or_else(|| far(false)) } else { None })
         }?;
         Some(Source { id: c.members[me].id, host: c.members[i].host.clone(), moves: self.moves.load(Acquire) })
     }

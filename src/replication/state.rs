@@ -51,6 +51,8 @@ pub(super) struct Copies {
     /// Members whose log no longer goes back to where this one is, and whether this one has records that no other has.
     pub(super) gone: Vec<String>,
     pub(super) apart: bool,
+    /// Why its first copy failed, while it waits to begin another.
+    pub(super) failed: Option<String>,
 }
 /// What keeps this member from its work.
 #[derive(Default)]

@@ -48,6 +48,9 @@ impl Repl {
         if let Some(s) = &st.copies.source {
             o.str("syncSource", s);
         }
+        if let Some(why) = &st.copies.failed {
+            o.str("info", why);
+        }
         o.bool("data", !log.empty());
         o.bool("small", true);
         o.bool("undo", true);
@@ -110,6 +113,7 @@ impl Repl {
         x.full = opt_bool(d, "full", false);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
+        x.info = opt_str(d, "info").unwrap_or("").into();
         (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
         let (role, theirs, far) = (x.role, x.term, order(&x.applied));
         if role == Role::Primary && theirs == term && Some(i) != st.me {
