@@ -54,7 +54,7 @@ td>.a-who{min-width:max-content}.a-who .badge{margin-left:7px}#side .a-matrix td
 [data-power="1"] i:first-child{background:var(--error)}[data-power="2"] i:nth-child(-n+2){background:var(--warn)}[data-power="3"] i:nth-child(-n+3),[data-power="4"] i{background:var(--ok)}
 /* ---- agents ---- */
 main section.a-inbox{gap:0;border-color:color-mix(in srgb,var(--warn) 50%,var(--card));padding-bottom:0}main section.a-inbox>.head:first-child{background:color-mix(in srgb,var(--warn) 7%,var(--card))}
-.a-ask{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}.head+.a-ask{border-top:0}.a-ask b{font-weight:600}.a-ask p{font-size:13px}.a-ask p:first-child{font-size:14px}
+.a-ask{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}.a-inbox>.head+.a-ask{border-top:0}.a-ask b{font-weight:600}.a-ask p{font-size:13px}.a-ask p:first-child{font-size:14px}
 /* each agent is a row: who it is, what it may do, and how it is */
 .a-cards{background:var(--card);border:1px solid var(--line);border-radius:var(--r-card);overflow:hidden}
 .a-card{position:relative;display:grid;grid-template-columns:minmax(200px,1.1fr) minmax(0,2fr) 132px 28px;gap:12px 24px;align-items:start;padding:14px 10px 14px var(--in)}.a-card+.a-card{border-top:1px solid var(--line)}.a-card:hover{background:var(--hover)}.a-card.on{background:var(--panel)}
@@ -82,3 +82,4 @@ main section.a-inbox{gap:0;border-color:color-mix(in srgb,var(--warn) 50%,var(--
 td>.a-who>span:last-child{max-width:300px;min-width:0}td>.a-who>span:last-child>*{overflow:hidden;text-overflow:ellipsis}
 @media(max-width:760px){td>.a-who{min-width:0;max-width:calc(100% - 36px)}td>.a-who>span:last-child{max-width:none}td>.a-who>span:last-child>*{white-space:normal;overflow-wrap:anywhere}}
 @media(max-width:760px){.a-door .copy code{white-space:normal;overflow-wrap:anywhere}}
+@media(min-width:761px) and (max-width:1000px){td>.a-who>span:last-child{max-width:160px}td .a-right{max-width:200px}}
