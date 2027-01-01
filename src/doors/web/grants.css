@@ -1,6 +1,6 @@
 /* Finer rights for stored files (grants.js). Colours and what all pages share are in app.css. */
 .gr-page{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}.gr-page .help{font-weight:400}
-.gr-places{display:grid;gap:12px}.gr-place{display:grid;gap:12px;border:1px solid var(--line);border-radius:10px;padding:14px}.gr-places:empty{display:none}
+.gr-places{display:grid;gap:12px}.gr-place{display:grid;gap:12px;border:1px solid var(--line);border-radius:var(--r);padding:14px}.gr-places:empty{display:none}
 .gr-two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:end}.gr-drop{justify-self:start}
 .gr-can{display:grid;border-top:1px solid var(--line);padding-top:6px}.gr-can .switch{padding:7px 0}.gr-can[hidden]{display:none}
 .gr-picks{display:grid;gap:10px;max-height:240px;overflow-y:auto}
@@ -8,3 +8,5 @@
 .gr-says{list-style:none;margin:0;padding:0;display:grid}.gr-says li{display:grid;grid-template-columns:84px minmax(0,1fr);gap:12px;padding:10px 0;border-top:1px solid var(--line)}.gr-says li:first-child{border:0;padding-top:0}.gr-says li>div{display:grid;gap:2px;overflow-wrap:anywhere}.gr-says b{font-weight:500}
 @media(max-width:560px){.gr-says li{grid-template-columns:minmax(0,1fr);gap:4px}.gr-place{padding:12px}}
 @media(max-width:420px){.gr-two{grid-template-columns:minmax(0,1fr)}}
+.gr-page section>.head{flex-wrap:nowrap}.gr-page section>.head>.row{flex:none}
+@media(min-width:1241px){.gr-page{grid-template-columns:repeat(2,minmax(0,1fr));align-items:start}.gr-page>section:first-child{grid-column:1/-1}}

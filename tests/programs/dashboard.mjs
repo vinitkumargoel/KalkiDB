@@ -178,7 +178,7 @@ function standIn() {
 const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
 /** The page of all buckets, at one of its tabs. */
 const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
-const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Incomplete multipart uploads')") };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h3:text('Incomplete multipart uploads')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -2622,7 +2622,7 @@ const tests = {
     await p.waitForSelector("dialog:has-text('Copy the secret now')");
     const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
     await p.click("text=I have the secret");
-    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This bucket')");
     // a website: the browser's question is answered with yes from now on, and only for it
     const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
     same(await asks("https://shop.example"), 403);
