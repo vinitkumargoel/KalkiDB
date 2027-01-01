@@ -70,6 +70,8 @@ pub struct Db {
     /// The content of files, which is not in the log.
     pub blobs: Arc<crate::storage::blobs::Blobs>,
     pub maker: crate::storage::cols::Maker,
+    /// Makes what searches for near vectors look at first.
+    pub builder: crate::storage::vectors::Builder,
     /// The catalog's entries as last saved, by hash: collections by id, then users and roles.
     saved: Mutex<Saved>,
     /// What collections were called before, and the optime at which that ended, as far back as the log goes.

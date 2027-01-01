@@ -1,6 +1,6 @@
 //! The offsets of the documents: numbers that go up and lie near each other, in as few bytes as they need.
 use crate::storage::lazy::{self, Item, Table};
-use crate::storage::log::prefetch;
+use crate::base::cache::prefetch;
 use crate::storage::tight::Kind;
 
 /// The low bytes of a word: numbers of 3 to 8 bytes lie side by side, with enough behind the last to load 8 at once.

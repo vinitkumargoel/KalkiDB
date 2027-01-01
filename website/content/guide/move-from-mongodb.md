@@ -6,7 +6,7 @@ seo: "Migrate from MongoDB with mongodump | KalkiDB"
 
 Try KalkiDB beside MongoDB first, on a copy of your data. Nothing in steps 1 to 5 changes your MongoDB server. You need [KalkiDB](install.md), and `mongodump` and `mongorestore` from MongoDB's Database Tools.
 
-**Stay with MongoDB for now** if your application needs Queryable Encryption or FIPS mode, because they aren't there, or fast Atlas Search or `$vectorSearch` over large collections, because [each query reads the whole collection](search.md#search-with-atlass-commands). For anything else, [look up the feature](/mongodb-compatibility#features).
+**Stay with MongoDB for now** if your application needs Queryable Encryption or FIPS mode, because they aren't there, or fast Atlas Search over large collections, because [each query reads the whole collection](search.md#search-with-atlass-commands). For anything else, [look up the feature](/mongodb-compatibility#features).
 
 > [!NOTE]
 > Nobody has run KalkiDB in production yet. Keep MongoDB, or a copy of the data, until you are sure.

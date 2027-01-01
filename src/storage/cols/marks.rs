@@ -1,6 +1,6 @@
 //! Which records were written since the columns looked at them.
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 #[derive(Default)]
 pub(super) struct Changed {
@@ -19,10 +19,11 @@ impl Marks {
     #[inline(always)]
     pub fn touch(&mut self, rid: u32) {
         if rid < *self.upto.get_mut() {
-            self.note(rid);
+            self.note(rid, true);
         }
     }
-    fn note(&mut self, rid: u32) {
+    /// `ends`: with too many of them, none are kept.
+    fn note(&mut self, rid: u32, ends: bool) {
         let upto = *self.upto.get_mut() as usize;
         let c = self.changed.get_mut().unwrap();
         let (w, bit) = (rid as usize / 64, 1 << (rid % 64));
@@ -35,12 +36,46 @@ impl Marks {
         c.bits[w] |= bit;
         c.list.push(rid);
         // to read them all again takes no longer then
-        if c.list.len() > (upto / 4).max(1024) {
+        if ends && c.list.len() > (upto / 4).max(1024) {
             *c = Changed::default();
             *self.upto.get_mut() = 0;
         }
     }
     pub(super) fn any(&self) -> bool {
         !self.changed.lock().unwrap().list.is_empty()
+    }
+}
+
+/// The same for the vectors of a collection (storage/vectors.rs), which are never given up: to look at a document again takes no longer
+/// than to read it anew.
+#[derive(Default)]
+pub struct Touched(Marks);
+impl Touched {
+    #[inline(always)]
+    pub fn touch(&mut self, rid: u32) {
+        if rid < *self.0.upto.get_mut() {
+            self.0.note(rid, false);
+        }
+    }
+    pub(in crate::storage) fn upto(&self) -> u32 {
+        self.0.upto.load(Relaxed)
+    }
+    /// Records up to here have been looked at.
+    pub(in crate::storage) fn reach(&self, n: u32) {
+        self.0.upto.store(n, Relaxed);
+    }
+    pub(in crate::storage) fn len(&self) -> usize {
+        self.0.changed.lock().unwrap().list.len()
+    }
+    /// Those that take() gives next.
+    pub(in crate::storage) fn next(&self, most: usize) -> Vec<u32> {
+        self.0.changed.lock().unwrap().list.iter().rev().take(most).copied().collect()
+    }
+    /// One that has changed, which is then no longer marked.
+    pub(in crate::storage) fn take(&self) -> Option<u32> {
+        let mut c = self.0.changed.lock().unwrap();
+        let rid = c.list.pop()?;
+        c.bits[rid as usize / 64] &= !(1 << (rid % 64));
+        Some(rid)
     }
 }

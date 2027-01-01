@@ -1,5 +1,5 @@
 //! The memory map that all segments are read through.
-use crate::base::{fail, sys};
+use crate::base::{cache::prefetch, fail, sys};
 use crate::base::sys::{FileExt, names, private};
 use std::io;
 use std::fs::File;
@@ -11,17 +11,6 @@ use super::flush::note_end;
 use super::list::copy_start;
 use super::memory::COLD;
 
-/// Asks the processor to load the memory at p ahead of its use.
-#[inline]
-pub fn prefetch<T>(p: *const T) {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: a hint; any address will do.
-    unsafe {
-        std::arch::x86_64::_mm_prefetch(p.cast(), std::arch::x86_64::_MM_HINT_T0)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = p;
-}
 /// Where the newest log's files are mapped, for place_of().
 pub(super) static MAPPED: AtomicUsize = AtomicUsize::new(0);
 pub(super) static MAPPED_SLOTS: AtomicUsize = AtomicUsize::new(0);

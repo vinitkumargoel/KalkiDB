@@ -56,6 +56,7 @@ What to know before you move an application over. [compatibility.md](compatibili
   `db.serverStatus().kalkidb` tells how many pages of 4 KB there are (`changedPages`) and how many bytes such documents take (`resizedBytes`).
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.
+- **Vector search indexes are kept in memory:** one bit for each dimension of a vector and 12 bytes more, or about 50 in large collections. The values of their `filter` fields are kept as [columns](columns.md). They count as [indexes](search.md#search-by-meaning), and are not made when there is no room for them.
 - **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
 - **Stages that need all documents go to disk** when they outgrow their share of memory: a sort or `$sample` at 100 MB, and a `$group`, `$setWindowFields`, `$fill` or
   `$bucketAuto` at 400 MB, or any of them earlier on a small machine, at an eighth of its memory. They go on in a file without a name in the data folder, unless `allowDiskUse`

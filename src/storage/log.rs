@@ -65,7 +65,7 @@ mod window;
 pub use append::Hashed;
 pub use history::{Point, Points, Snap};
 pub use known::sign;
-pub use map::{place_of, prefetch};
+pub use map::place_of;
 pub use memory::{Asked, ago, ask, fetch, in_memory, millis, miss, missed, paced, urgent};
 pub use packed::alone;
 pub use patch::{LEAST, Patched, Tells, over_any};

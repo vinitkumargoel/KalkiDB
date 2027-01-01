@@ -8,7 +8,7 @@ use crate::commands::auth::WAYS;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::rights::On;
 use crate::commands::{admin, recent, seen, server, state, waiting};
-use crate::storage::{cols, store};
+use crate::storage::{cols, store, vectors};
 use crate::types::bson::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -271,6 +271,9 @@ fn put_storage(srv: &Server, v: &mut Values) {
         ("kalkidb/copyBytes", log.copied()[1]),
         ("kalkidb/flushes", log.fsyncs.load(Relaxed)),
         ("kalkidb/columnBytes", cols::used() as u64),
+        ("kalkidb/vectorBytes", vectors::used()),
+        ("kalkidb/vectorReads", vectors::READS.load(Relaxed)),
+        ("kalkidb/vectorReadsInPart", vectors::PARTS.load(Relaxed)),
         ("kalkidb/columnReads", cols::READS.load(Relaxed)),
         ("kalkidb/columnRowsFromFiles", cols::SEEDED.load(Relaxed)),
     ] {

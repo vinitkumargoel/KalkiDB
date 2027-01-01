@@ -20,7 +20,7 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 - **Light:** 12 MB of its own memory with a million documents loaded, where MongoDB uses 598 MB.
 - **Compatible:** 14,369 of 14,423 test cases give the same answer as a real MongoDB 9.0.9.
 
-"AI-first" means that agents work with the database itself, under permissions that you set. It is not a vector database: it can compare vectors document by document, but has no vector index.
+"AI-first" means that agents work with the database itself, under permissions that you set. It is not only for vectors, but it has [vector search](docs/search.md#search-by-meaning) with an index, beside your documents.
 
 > **Before you start:** a single server is ready for a trial beside MongoDB, not yet to replace it: nobody has run it in production.
 > Use data you have a copy of. [What to know first](#before-you-rely-on-it)

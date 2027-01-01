@@ -5,7 +5,7 @@
 use crate::base::work::Share;
 use crate::types::bson::*;
 use crate::types::collation;
-use crate::storage::cols::Marks;
+use crate::storage::cols::{Marks, Touched};
 use crate::storage::lazy::{self, Out, Pages, Table};
 use crate::storage::log::Log;
 use std::collections::VecDeque;
@@ -106,6 +106,8 @@ pub struct Ids {
     spans: Spans,
     /// Tells the columns made of these documents what has changed.
     pub marks: Marks,
+    /// The same for the bits made of their vectors.
+    pub vectors: Touched,
 }
 /// Chunks in a piece of the file, 8192 documents, and pages.
 const CHUNKS: usize = 32;
@@ -296,6 +298,12 @@ impl Ids {
         self.loc.resize(p + 1);
         p
     }
+    /// What is made of the documents has to look at this one again.
+    #[inline(always)]
+    fn touch(&mut self, rid: u32) {
+        self.marks.touch(rid);
+        self.vectors.touch(rid);
+    }
     /// Adds a document stored at off, under next_rid() or an id chosen elsewhere.
     pub fn add(&mut self, rid: u32, hash: u64, off: u64) {
         let p = self.place(rid);
@@ -311,7 +319,7 @@ impl Ids {
             self.widen(rid)
         };
         self.loc.set(p, Some(off >> 3));
-        self.marks.touch(rid);
+        self.touch(rid);
         self.link(rid, hash);
     }
     fn link(&mut self, rid: u32, hash: u64) {
@@ -378,7 +386,7 @@ impl Ids {
     /// A new version of the document is at this place in the log.
     pub fn changed(&mut self, rid: u32, off: u64) {
         self.moved(rid, off);
-        self.marks.touch(rid);
+        self.touch(rid);
     }
     /// `ts`: when that happened, 0 if there are no such times here.
     pub fn remove(&mut self, rid: u32, hash: u64, ts: u64) {
@@ -394,7 +402,7 @@ impl Ids {
             self.pack();
         }
         self.loc.set(self.place(rid), None);
-        self.marks.touch(rid);
+        self.touch(rid);
         self.count -= 1;
         self.tally();
         if self.count == 0 {
@@ -416,7 +424,7 @@ impl Ids {
         let old = self.off(rid);
         self.most = self.most.max(rid as usize + 1);
         if at.is_some() || old.is_some() {
-            self.marks.touch(rid);
+            self.touch(rid);
             let p = self.widen(rid);
             self.loc.set(p, at.map(|off| off >> 3));
         }
@@ -570,6 +578,7 @@ impl Ids {
             share: Share::default(),
             spans: Spans { of, blind: blind == 1 },
             marks: Marks::default(),
+            vectors: Touched::default(),
         };
         d.share.now(mem);
         sound.then_some(d)

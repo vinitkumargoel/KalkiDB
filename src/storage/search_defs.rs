@@ -43,6 +43,11 @@ pub fn list(db: &Db, c: &Coll) -> Res<Vec<Info>> {
         .collect())
 }
 pub fn save(db: &Db, c: &Coll, all: &[Info]) -> Res<()> {
+    let done = store(db, c, all);
+    db.builder.ring();
+    done
+}
+fn store(db: &Db, c: &Coll, all: &[Info]) -> Res<()> {
     let id = uuid_text(&c.uuid);
     if all.is_empty() {
         return keep(db, &id, None);
@@ -76,6 +81,20 @@ pub fn tidy(db: &Db) -> Res<()> {
     }
     let there: HashSet<String> = db.colls().iter().map(|c| uuid_text(&c.uuid)).collect();
     all.iter().filter(|id| !there.contains(*id)).try_for_each(|id| keep(db, id, None))
+}
+/// The definitions of all indexes for vectors, with the UUIDs of their collections.
+pub fn vectors(db: &Db) -> Res<Vec<([u8; 16], Vec<u8>)>> {
+    let Some(c) = db.coll(KEPT)? else { return Ok(vec![]) };
+    let d = c.look()?;
+    let mut all = vec![];
+    for x in (0..d.ids.len()).filter_map(|rid| d.doc(&db.log, rid as u32)) {
+        let id: Option<Vec<u8>> = opt_str(x, "_id").map(|s| s.replace('-', "")).and_then(|s| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect());
+        let Some(id) = id.and_then(|b| b.try_into().ok()) else { continue };
+        for i in get(x, b"indexes").iter().flat_map(|a| a.items()).filter(|i| opt_str(i.v, "type") == Some("vectorSearch")) {
+            all.push((id, opt_doc(i.v, "definition").to_vec()));
+        }
+    }
+    Ok(all)
 }
 fn one(db: &Db, id: &str) -> Res<Option<Vec<u8>>> {
     let Some(c) = db.coll(KEPT)? else { return Ok(None) };

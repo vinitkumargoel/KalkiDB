@@ -16,7 +16,7 @@ KalkiDB is an AI-first database, written in Rust, that gives you MongoDB-compati
 - **S3-compatible file storage.** Images, documents and backups, over the protocol of Amazon's S3.
 - **An HTTP API for serverless.** Cloudflare Workers, Vercel Functions, AWS Amplify and anything else that sends web requests can use the database.
 
-"AI-first" means that agents connect to the database itself, carefully. It does not mean a vector database: KalkiDB has [`$vectorSearch`](search.md#search-with-atlass-commands), but no vector index.
+"AI-first" means that agents connect to the database itself, carefully. It does not mean a database only for vectors, though KalkiDB has [`$vectorSearch`](search.md#search-with-atlass-commands) with an index.
 
 ## Five ways in
 

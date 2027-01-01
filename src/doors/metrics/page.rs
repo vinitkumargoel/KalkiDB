@@ -74,6 +74,7 @@ const OF_STATUS: &[Family] = &[
     ("kalkidb_storage_bytes", "gauge", "Size of the data files, and what of it is still in use.", &[("kind=\"files\"", "kalkidb.logBytes", 1.0), ("kind=\"live\"", "kalkidb.liveBytes", 1.0)]),
     ("kalkidb_flushes_total", "counter", "How often the data files were written to the disk for good.", &[("", "kalkidb.flushes", 1.0)]),
     ("kalkidb_column_memory_bytes", "gauge", "Memory for columns.", &[("", "kalkidb.columnBytes", 1.0)]),
+    ("kalkidb_vector_memory_bytes", "gauge", "Memory for vector search indexes.", &[("", "kalkidb.vectorBytes", 1.0)]),
     ("kalkidb_blobs", "gauge", "Contents of stored files.", &[("", "files.blobs", 1.0)]),
     ("kalkidb_blob_bytes", "gauge", "Size of the volumes with stored files, and what of it is still in use.", &[("kind=\"files\"", "files.volumeBytes", 1.0), ("kind=\"live\"", "files.bytes", 1.0)]),
     ("kalkidb_blobs_damaged", "gauge", "Contents of stored files that can't be read any more.", &[("", "files.damaged", 1.0)]),

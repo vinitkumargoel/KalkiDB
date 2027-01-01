@@ -24,7 +24,8 @@ use crate::storage::ids::Ids;
 use crate::storage::btree::Tree;
 use crate::storage::lazy::{self, Pages, Piece, long, num};
 use crate::storage::store::{Fast, id_def_of};
-use crate::base::sys;
+use crate::base::{chance::random_u64, sys};
+use crate::storage::vectors;
 
 pub(super) const TABLES: &[u8; 8] = b"KALKIDX2";
 const START: &[u8; 8] = b"KALKIST1";
@@ -256,8 +257,11 @@ impl Db {
         // for the collections that have no file of their own
         let mut small = vec![];
         let mut list: Vec<(u32, [u8; 16], Option<Piece>)> = vec![];
+        // tells whether the files for vectors were left together with that
+        let stamp = random_u64();
         for c in all {
             let d = c.read();
+            vectors::leave(&c, &d, &self.log, &self.dir, stamp);
             let mut k = d.kept.lock().unwrap();
             if quick(d.ids.count, d.bytes, &self.log) || self.log.tight() {
                 let there = k.mark.is_some();
@@ -302,7 +306,7 @@ impl Db {
             }
         }
         let to = self.dir.join("start");
-        let r = if whole { self.write_start(&to, &small, &list, written) } else { Ok(false) };
+        let r = if whole { self.write_start(&to, &small, &list, stamp, written) } else { Ok(false) };
         if let Err(e) = &r {
             eprintln!("noting where everything is failed: {e}. The next start may take longer");
         }
@@ -312,7 +316,7 @@ impl Db {
         }
     }
     /// False: something has changed, and there is no such file.
-    fn write_start(&self, to: &Path, small: &[Arc<Coll>], list: &[(u32, [u8; 16], Option<Piece>)], written: u64) -> io::Result<bool> {
+    fn write_start(&self, to: &Path, small: &[Arc<Coll>], list: &[(u32, [u8; 16], Option<Piece>)], stamp: u64, written: u64) -> io::Result<bool> {
         let new = to.with_extension("new");
         let mut o = lazy::Out::new(sys::private_to_write(&new)?);
         o.raw(&[0; HEAD])?;
@@ -345,6 +349,7 @@ impl Db {
                 }
             }
         }
+        b.extend_from_slice(&stamp.to_le_bytes());
         let at = o.put(&b)?;
         o.done(&head(START, &at))?;
         File::options().write(true).open(&new)?.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(time))?;
@@ -398,8 +403,10 @@ pub fn fast(dir: &Path) -> Option<Fast> {
         } else {
             return None;
         };
-        colls.insert(id, Left { uuid, at, small: part });
+        colls.insert(id, Left { uuid, at, small: part, stamp: 0 });
     }
+    let stamp = long(&mut b)?;
+    colls.values_mut().for_each(|c| c.stamp = stamp);
     let log = Log::open_known(dir, &mut facts).ok()??;
     Some(Fast { log, sessions, past, colls, from: f })
 }
@@ -408,10 +415,18 @@ pub struct Left {
     uuid: [u8; 16],
     at: Piece,
     small: Option<Vec<u8>>,
+    /// Files for vectors with this number are right.
+    stamp: u64,
 }
 impl Left {
     /// The data of a collection. None: this is not what was saved.
     pub fn load(self, c: &Coll, defs: &[Def], log: &Log, dir: &Path, start: &Arc<Pages>) -> Option<Data> {
+        let stamp = self.stamp;
+        let d = self.tables(c, defs, log, dir, start)?;
+        vectors::waiting(dir, c, stamp, &d);
+        Some(d)
+    }
+    fn tables(self, c: &Coll, defs: &[Def], log: &Log, dir: &Path, start: &Arc<Pages>) -> Option<Data> {
         if self.uuid != c.uuid {
             return None;
         }

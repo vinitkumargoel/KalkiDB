@@ -181,6 +181,7 @@ impl Server {
                     if let Some(t) = expiry {
                         self.expired.store(true, Release);
                         self.db.maker.stop();
+                        self.db.builder.stop();
                         t.thread().unpark();
                         _ = t.join();
                     }
