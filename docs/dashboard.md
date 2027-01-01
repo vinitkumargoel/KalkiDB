@@ -187,7 +187,7 @@ The pages work with or without `--s3`. Only links need that option, and programs
   only" and select a request to read why. The server keeps this in memory only, so it begins anew with a restart. Names of files are in it; whoever
   may read `kalkidb_files` sees it.
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
-- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list, or press
+- **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list (the large view has the files around it in a strip), or press
   `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
   The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
 - **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include

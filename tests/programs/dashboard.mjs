@@ -2604,7 +2604,7 @@ const tests = {
     await p.waitForSelector("dialog:has-text('Copy the secret now')");
     const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
     await p.click("text=I have the secret");
-    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This bucket')");
     // a website: the browser's question is answered with yes from now on, and only for it
     const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
     same(await asks("https://shop.example"), 403);

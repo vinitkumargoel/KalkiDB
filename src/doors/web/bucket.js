@@ -76,7 +76,7 @@ function bsKeys() {
   const rows = F.keys.flatMap((k, i) => {
     const here = grSame(k, F.bucket);
     if (!here) return [];
-    return [`<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(bsText(k.label || "Unnamed"))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td class="bk-gets">${here}${!k.access.some(a => a.bucket === F.bucket) && k.access.some(a => a.bucket == null) ? '<span class="help">All buckets</span>' : ""}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not yet</span>'}</td></tr>`];
+    return [`<tr data-act="s3key" data-arg="${i}"><td class="bk-two">${bkOpener(bsText(k.label || "Unnamed"))}<span class="mono help">${esc(k.id)}</span></td><td>${s3KeyState(k)}</td><td class="bk-gets">${here}${k.access.some(a => a.bucket === F.bucket) ? '<span class="help">This bucket</span>' : k.access.some(a => a.bucket == null) ? '<span class="help">All buckets</span>' : ""}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not yet</span>'}</td></tr>`];
   });
   return bsPart("Keys", help, btn("bskey", "Create key"), rows.length ? table(["Key", "State", "Permissions", "Last used"], rows, "", "bk-tall") : bsNone("api-keys", "No key may use this bucket."));
 }
