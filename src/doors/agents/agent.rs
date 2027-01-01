@@ -147,7 +147,7 @@ impl Agent {
         }
         let mut all = self.access.iter().filter(|a| a.db == db && a.coll.as_ref().is_none_or(|c| c == coll)).peekable();
         all.peek()?;
-        let mut hide: Vec<&str> = all.flat_map(|a| a.hide.iter().map(|h| &h[..])).collect();
+        let mut hide: Vec<&str> = all.flat_map(|a| a.hide.iter().map(|h| &h[..h.len().min(number_in(h).unwrap_or(h.len()))])).collect();
         // a path and one inside it can't both be taken out
         hide.sort_unstable();
         hide.dedup();
@@ -207,6 +207,11 @@ impl Agent {
         V::array(on.chain(own).map(|d| V::own(DOC, d))).b.into_owned()
     }
 }
+/// Where the path up to a place in an array ends, if it names one. Keys from before this was refused can have such a path, of which
+/// everything from there on is hidden.
+fn number_in(path: &str) -> Option<usize> {
+    path.match_indices('.').map(|x| x.0).find(|i| path[i + 1..].split('.').next().is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())))
+}
 fn accesses(d: &[u8]) -> Vec<Access> {
     let one = |e: El| {
         let hide = get(e.v, b"hide").iter().flat_map(|h| h.items()).filter_map(|h| h.as_str().map(str::to_string)).collect();
@@ -233,7 +238,7 @@ fn check_access(x: &Access, all: &[Access]) -> Res<()> {
     if let Some(h) = x.hide.iter().find(wrong) {
         return bad(format!("\"{h}\" is no name of a field."));
     }
-    if let Some(h) = x.hide.iter().find(|h| h.split('.').skip(1).any(|p| p.bytes().all(|c| c.is_ascii_digit()))) {
+    if let Some(h) = x.hide.iter().find(|h| number_in(h).is_some()) {
         return bad(format!("\"{h}\" has a number in it. Single items of an array can't be hidden: leave the number out, and the field is hidden in all of them, or hide the whole array."));
     }
     if x.hide.len() > MOST_HIDDEN {
@@ -268,6 +273,9 @@ mod tests {
         for (db, coll) in [("x", "z"), ("shop2", "orders"), ("admin", "users"), ("shop", "system.views"), ("SHOP", "orders")] {
             assert!(a.sees(db, coll).is_none(), "{db}.{coll}");
         }
+        // (a key of an earlier version)
+        let b = sees(&[("shop", None, &["card.0.number", "a.b.12", "a.b.c1"])]);
+        assert_eq!(b.sees("shop", "orders"), Some(vec!["a.b", "card"]));
         assert!(overlap("a.b", "a") && overlap("a", "a.b") && overlap("a", "a") && !overlap("ab", "a") && !overlap("a.b", "a.c"));
     }
     #[test]

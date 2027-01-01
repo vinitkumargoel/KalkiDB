@@ -158,6 +158,10 @@ pub fn update(c: &mut Call) -> Res<String> {
         return bad("update has to be made of operators such as {\"$set\": {...}}, or be a list of the stages $set, $unset and $replaceWith");
     }
     words(&change, false)?;
+    if list && tells_who(&change) {
+        // it would be the user and the roles of whoever approves it, for the agent to read
+        return bad("$$USER_ROLES can't be used in a change");
+    }
     let (ids, sample) = found(c, &db, &coll, &filter)?;
     let asked = text(&doc(|o| {
         o.doc("filter", &filter);
@@ -170,6 +174,10 @@ pub fn update(c: &mut Call) -> Res<String> {
         o.raw(ARRAY, b"ids", &V::array(ids).b);
     });
     settle(c, mode, Plan { kind: 1, act: "update", db, coll, run, asked, count, sample, on: EMPTY.to_vec() })
+}
+/// Does a list of stages ask who runs it?
+fn tells_who(v: &[u8]) -> bool {
+    iter(v).any(|e| e.key == b"$$USER_ROLES" || e.as_str().is_some_and(|s| s == "$$USER_ROLES" || s.starts_with("$$USER_ROLES.")) || matches!(e.t, DOC | ARRAY) && tells_who(e.v))
 }
 pub fn delete(c: &mut Call) -> Res<String> {
     let (db, coll, mode) = place(c, 2)?;
@@ -276,6 +284,7 @@ impl Plan {
             o.date("at", now_ms());
             o.str("agent", &c.agent.key.id);
             o.str("label", &c.agent.key.label);
+            o.str("keyMark", &c.agent.key.mark());
             o.str("client", &c.client);
             o.str("from", &c.from);
             o.i32("kind", self.kind as i32);

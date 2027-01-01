@@ -30,6 +30,8 @@ pub struct Other {
     pub source: String,
     pub ping: i64,
     pub message: String,
+    /// What it says that it waits for.
+    pub info: String,
     /// It knows records that tell only what is new in a document.
     pub small: bool,
     /// And those that say how to take a change back.
@@ -62,6 +64,7 @@ impl Other {
             source: String::new(),
             ping: 0,
             message: String::new(),
+            info: String::new(),
             small: false,
             undo: false,
             avoid: None,

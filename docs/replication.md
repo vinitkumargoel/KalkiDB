@@ -84,6 +84,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.
 - **A member that is of no use** copies everything again ([when](high-availability.md#copying-again-by-itself)). It says in its heartbeats whether its files are damaged, so that nobody relies on it.
 - **A first copy outlives its connection:** both sides are known by a number that each process draws, and as long as the source is the same process, every question can be asked again.
+  When it fails all the same, for example because the disk is too small, the member waits before it begins another, twice as long each time and up to five minutes, and then asks
+  another member if it can. Until then `rs.status()` has the reason in its `infoMessage`.
 - **New members with a vote** are marked `newlyAdded` in the configuration, which `replSetGetConfig` leaves out. The primary takes the mark away, one member at a time, once it sees that they have the data.
 - **After a rollback or a first copy** the server starts itself again, in the same process: reading the log from the start is a path that is
   tested by every crash, and nothing in memory can be left over from what was undone.

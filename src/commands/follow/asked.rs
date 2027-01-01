@@ -17,11 +17,16 @@ pub struct Asked {
     pub from: Option<Token>,
     /// Asked for by a router: this shard's number in its tokens.
     pub(super) at: u32,
+    /// Events of shards that are no longer there may be missing.
+    ignore_removed: bool,
 }
 impl Asked {
     /// Must updates be given with the document as it is now?
     pub fn looks(&self) -> bool {
         self.full == Full::Lookup
+    }
+    pub fn ignores_removed(&self) -> bool {
+        self.ignore_removed
     }
     pub fn read(dbname: &str, coll: Option<&str>, spec: &El) -> Res<Asked> {
         if spec.t != DOC {
@@ -32,7 +37,7 @@ impl Asked {
         if given("resumeAfter") && given("startAfter") {
             return err(50865, "Do not specify both 'resumeAfter' and 'startAfter' in a $changeStream stage");
         }
-        let mut a = Asked { all: false, full: Full::Default, same: false, before: Full::Default, expanded: false, system: false, raw: false, from: None, at: 0 };
+        let mut a = Asked { all: false, full: Full::Default, same: false, before: Full::Default, expanded: false, system: false, raw: false, from: None, at: 0, ignore_removed: false };
         let mut from: Vec<Token> = vec![];
         let at_shard = !matches!(crate::base::cluster_part::part(), Part::None | Part::Router);
         for e in iter(s) {
@@ -84,7 +89,8 @@ impl Asked {
             b"showSystemEvents" => self.system = on,
             b"showRawUpdateDescription" => self.raw = on,
             b"matchCollectionUUIDForUpdateLookup" => self.same = on,
-            b"showMigrationEvents" | b"showCommitTimestamp" | b"ignoreRemovedShards" => {} // there are none to tell of
+            b"ignoreRemovedShards" => self.ignore_removed = on,
+            b"showMigrationEvents" | b"showCommitTimestamp" => {} // there are none to tell of
             _ if on => return err(COMMAND_NOT_SUPPORTED, format!("the $changeStream option '{key}' is not supported")),
             _ => {}
         }

@@ -21,7 +21,7 @@ impl Read for Counted {
     }
 }
 /// `body.format`: "csv", "lines" or "document". With CSV `head` says whether the first line has the names, and `by` what is between fields.
-pub(super) fn query(files: &mut Files, card: &Card, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
+pub(super) fn query(files: &mut Files, card: &Card, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let input = match opt_str(body, "format") {
         Some("csv") => {
             let by = opt_str(body, "by").unwrap_or(",").as_bytes().to_vec();
@@ -34,7 +34,7 @@ pub(super) fn query(files: &mut Files, card: &Card, body: &[u8], o: &mut Vec<u8>
         Some(f @ ("lines" | "document")) => Input::Json { lines: f == "lines" },
         _ => return bad("The file is read as CSV or as JSON."),
     };
-    let Some(place) = Place::take() else { return bad("The server answers as many questions about files as it can at a time. Try again in a moment.") };
+    let Some(place) = Place::take(by) else { return bad("The server answers as many questions about files as it can at a time. Try again in a moment.") };
     let Some(mut content) = files.read(card, 0, card.size) else { return bad("This file is not there any more.") };
     let mut first = vec![];
     let unreadable = |_| fault(BAD_VALUE, "The content of this file can't be read.");

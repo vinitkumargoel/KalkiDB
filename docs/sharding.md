@@ -52,6 +52,8 @@ one branch per command for all of this and no memory.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
 - **Past the router:** at a shard itself, a user needs the right `issueDirectShardOperations` (the role `directShardOperations`) for everything that reads or changes data, or gets code 13.
   Such commands don't know which chunks are where, so they miss documents and see ones that are being moved.
+- **Config servers that can't be reached:** a router goes on for half a minute with the users and roles that it knows. Then it refuses everybody until it hears of
+  them again, because somebody may have lost their rights since.
 - **A shard's own first user** has to be made before `addShard`. Once it belongs to a cluster, the exception for the same machine is over, because others may be users of the cluster.
 
 ## Moving a chunk
@@ -115,5 +117,9 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - Unknown options of sharding commands are refused. MongoDB ignores some of them.
 - Commands about one replica set (`replSetGetStatus`, `fsync`, `createBackup`, `compact`, `profile`) are refused at a router: send them to the shard.
 - The events of sharding commands that `showExpandedEvents` adds (`shardCollection`, `refineCollectionShardKey`, `reshardCollection`) are not in change streams.
+- A document that gets a new shard key and so goes to another shard is two events in a change stream, a delete and an insert, with the same time. Which comes
+  first depends on the two shards. Whoever keeps a copy by `_id` should look the document up when such a delete comes, or ask for `fullDocument: "updateLookup"`.
+- A document with a MaxKey in every field of its shard key was not moved along by versions up to 0.1.71. It stays on the shard where it was, and no query finds it.
+  Stop the balancer during an upgrade. Later versions leave such a document alone, say so in the log, and show it again once `moveChunk` has brought the last chunk back to that shard.
 - A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
   10 seconds (error 262) and has to be tried again.

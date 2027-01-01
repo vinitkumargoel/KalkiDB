@@ -67,7 +67,7 @@ pub fn tag_of(js: &mut Js, v: Val) -> R<String> {
         v => {
             let o = js.to_object(v)?;
             if let Str(s) = js.get(Obj(o), TO_STRING_TAG)? {
-                return Ok(format!("[object {}]", js.string(s)));
+                return Ok(format!("[object {}]", js.string(s)?));
             }
             match &js.o(o).kind {
                 Kind::Native(_, Some(Class::MinKey)) => "MinKey",

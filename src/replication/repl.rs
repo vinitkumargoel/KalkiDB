@@ -178,7 +178,7 @@ impl Repl {
     /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
     pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
         let k = Kept::read(&from.join("replset"))?;
-        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: Copying::No, copied: None, led: false, ..k }.write(&to.join("replset"))
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: Copying::No, copied: None, tries: 0, led: false, ..k }.write(&to.join("replset"))
     }
     /// The optime behind which everything has to go when the data in a directory is opened.
     pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {

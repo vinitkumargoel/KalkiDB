@@ -33,7 +33,7 @@ impl<'a> Cx<'a> {
                 return err(KEY_NOT_FOUND, format!("Cache Reader No keys found for HMAC that is valid for time: {{ ts: Timestamp({}, {}) }} with id: {}", t >> 32, t as u32, opt_int(opt_doc(d.v, "signature"), "keyId", 0)));
             }
             // a time far ahead would leave no room for optimes
-            if (t >> 32) as i64 > clock::now_ms() / 1000 + 365 * 86400 {
+            if clock::too_far(t) {
                 return err(CLUSTER_TIME_FAILS_RATE_LIMITER, format!("New $clusterTime, {}, is too far from this node's wall clock time, {}.", t >> 32, clock::now_ms() / 1000));
             }
             if router::on() { self.srv.cluster().clock().hear(t) } else { self.srv.db.log.advance(t) }

@@ -70,8 +70,15 @@ impl Arm {
     fn head(&self) -> Option<&[u8]> {
         self.buf.get(self.pos..).filter(|b| !b.is_empty()).map(|b| &b[..rd32(b) as usize])
     }
+    /// Has the stream there come to its end, as its collection or database is gone? The event that says so may have been filtered out.
+    fn over(&self) -> bool {
+        self.id == 0 && self.upto.end && self.shard != CONFIG
+    }
     /// No event before this one can come from here. An event itself: it is the next one.
     fn next(&self) -> Token {
+        if self.head().is_none() && self.over() {
+            return self.upto;
+        }
         self.head().map_or(self.upto, |d| Token::of(d).unwrap_or(self.upto))
     }
     fn load(&mut self, d: &[u8]) -> Res<()> {
@@ -117,6 +124,7 @@ impl Flow {
         let looks = a.looks();
         // the lookups are the router's, and it goes by name
         let own = |k: &[u8]| matches!(k, b"resumeAfter" | b"startAfter" | b"startAtOperationTime") || looks && matches!(k, b"fullDocument" | b"matchCollectionUUIDForUpdateLookup");
+        let splits = matches!(list.last(), Some(s) if get(s, b"$changeStreamSplitLargeEvent").is_some());
         let spec = doc(|o| iter(e.v).filter(|e| !own(e.key)).for_each(|e| o.el(&e)));
         // the config servers know of every shard
         m.forget("admin");
@@ -138,20 +146,44 @@ impl Flow {
         };
         let mut f =
             Flow { srv: m.this(), db: db.into(), coll: coll.map(Into::into), spec, rest: if looks { vec![] } else { list.to_vec() }, options: options.to_vec(), looks, held: vec![], wide: 16, arms: vec![], token: from, ended: false };
+        if let Some(t) = a.from {
+            f.check_start(srv, &t, a.ignores_removed(), splits)?;
+        }
         let mut to = vec![(CONFIG.to_string(), from)];
-        for d in f.list(srv)? {
+        for d in f.list(srv, "shards")? {
             // what a set did before it became a shard does not count
-            let since = get(&d, b"topologyTime").map_or(0, |t| rd64(t.v));
+            let since = get(&d, b"topologyTime").filter(|t| t.t == TS).map_or(0, |t| rd64(t.v));
             to.push((opt_str(&d, "_id").unwrap_or("").into(), from.max(Token::before(since))));
         }
         f.arms = f.open_arms(srv, &to)?;
         Agg::follow(Box::new(f), if looks { rest } else { vec![] })
     }
-    /// The shards as the config servers have them.
-    fn list(&self, srv: &Server) -> Res<Vec<Vec<u8>>> {
+    /// Can a stream go on from there, with nothing missing?
+    fn check_start(&self, srv: &Server, t: &Token, ignore: bool, splits: bool) -> Res<()> {
+        if t.fragment > 0 && !splits {
+            return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage");
+        }
+        if ignore {
+            return Ok(());
+        }
+        let gone = self.list(srv, "removedShards")?;
+        if let Some(d) = gone.iter().find(|d| get(d, b"at").filter(|e| e.t == TS).is_some_and(|e| rd64(e.v) >= t.ts)) {
+            return err(
+                CHANGE_STREAM_HISTORY_LOST,
+                format!("Resume of change stream was not possible, as the shard {} has been removed since, and its events can't be read any more. With ignoreRemovedShards the stream goes on without them", opt_str(d, "_id").unwrap_or("")),
+            );
+        }
+        // (0: from before the set became a shard)
+        if t.event && t.at != 0 && t.at != follow::number(CONFIG) && !srv.cluster().shards().iter().any(|s| follow::number(s) == t.at) {
+            return err(CHANGE_STREAM_FATAL_ERROR, format!("cannot resume stream; the resume token was not found. {{_data: \"{}\"}}", t.hex()));
+        }
+        Ok(())
+    }
+    /// The shards as the config servers have them, or those that are gone.
+    fn list(&self, srv: &Server, which: &str) -> Res<Vec<Vec<u8>>> {
         let d = srv.cluster().config()?.ask(
             &doc(|o| {
-                o.str("find", "shards");
+                o.str("find", which);
                 srv.cluster().put_common(o, "config");
             }),
             mesh::PATIENCE,
@@ -171,7 +203,9 @@ impl Flow {
                     iter(&self.spec).for_each(|e| o.el(&e));
                 }
                 o.i64("_at", follow::number(shard) as i64);
-                o.str("_from", &from.hex());
+                // only where the event was can there be parts of it to leave out
+                let own = from.at == follow::number(shard);
+                o.str("_from", &if own { from } else { Token { fragment: 0, ..from } }.hex());
             });
             let first = doc(|o| o.doc("$changeStream", &spec));
             let more: &[Vec<u8>] = if config { &[] } else { &self.rest };
@@ -242,6 +276,9 @@ impl Flow {
                     Err(e) => return Err(e),
                 }
             }
+            if a.id == 0 && !a.over() && a.head().is_none() && !again.contains(&i) {
+                again.push(i); // a cursor that ended for no reason known here
+            }
             if a.head().is_none() && a.asked.is_none() && !again.contains(&i) {
                 match a.ask() {
                     Err(e) if passes(&e) => again.push(i),
@@ -262,12 +299,12 @@ impl Flow {
     fn first(&self) -> Option<usize> {
         let (i, _) = self.arms.iter().enumerate().map(|(i, a)| (i, a.next())).min_by_key(|x| x.1)?;
         // where it is only a promise, earlier ones may still come from there
-        self.arms[i].head().map(|_| i)
+        (self.arms[i].head().is_some() || self.arms[i].over()).then_some(i)
     }
     /// Has the shards that hold an event back write something, so that they are past it.
     fn pace(&mut self) -> Res<()> {
-        let Some(ts) = self.arms.iter().filter(|a| a.head().is_some()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
-        for a in self.arms.iter_mut().filter(|a| a.head().is_none() && a.upto.ts <= ts && a.paced.is_none()) {
+        let Some(ts) = self.arms.iter().filter(|a| a.head().is_some() || a.over()).map(Arm::next).min().map(|t| t.ts) else { return Ok(()) };
+        for a in self.arms.iter_mut().filter(|a| a.head().is_none() && !a.over() && a.upto.ts <= ts && a.paced.is_none()) {
             let ask = |wait| {
                 doc(|o| {
                     o.raw(TS, b"_pace", &ts.to_le_bytes());
@@ -360,7 +397,7 @@ impl Flow {
             }
             given += 1;
             self.token = Token::of(d).unwrap();
-            self.ended = opt_str(d, "operationType") == Some("invalidate");
+            self.ended = self.token.end; // what the event says of itself may have been changed by the pipeline
         }
         if n > 0 {
             self.wide = (n * BYTES / (out.len() - start)).clamp(1, AHEAD.min(2 * self.wide));
@@ -385,7 +422,14 @@ impl Feed for Flow {
         let (mut size, mut updates, mut last) = (0, 0, !self.held.is_empty());
         while let Some(i) = self.first().filter(|_| !last) {
             let a = &mut self.arms[i];
-            let d = a.head().unwrap().to_vec();
+            let Some(d) = a.head().map(<[u8]>::to_vec) else {
+                if !self.held.is_empty() {
+                    break; // first what happened before
+                }
+                (self.token, self.ended) = (self.token.max(a.upto), true);
+                self.arms.clear();
+                return Ok(Fed::End);
+            };
             if a.shard == CONFIG {
                 if !self.held.is_empty() {
                     break; // first what happened before
@@ -398,7 +442,7 @@ impl Feed for Flow {
             a.pos += d.len();
             size += d.len();
             updates += self.lacks(&d) as usize;
-            last = opt_str(&d, "operationType") == Some("invalidate") || updates >= self.wide || size > BYTES || self.held.len() + 1 >= AHEAD;
+            last = Token::of(&d).is_some_and(|t| t.end) || updates >= self.wide || size > BYTES || self.held.len() + 1 >= AHEAD;
             self.held.push(d);
         }
         if !self.held.is_empty() {
@@ -418,6 +462,9 @@ impl Feed for Flow {
     }
     fn ended(&self) -> bool {
         self.ended
+    }
+    fn splits(&self) -> bool {
+        !self.looks
     }
 }
 /// The fields of an event's documentKey.

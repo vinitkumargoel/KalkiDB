@@ -132,7 +132,11 @@ pub fn machine() -> u64 {
 }
 /// Memory of its own that this process has, in bytes: without the pages of files, which the system takes back when it needs them.
 fn own() -> u64 {
-    sys::own_memory() + UNPACKED.load(Relaxed) as u64
+    beside_unpacked() + UNPACKED.load(Relaxed) as u64
+}
+/// The same without the unpacked blocks of compressed data files.
+pub fn beside_unpacked() -> u64 {
+    sys::own_memory() + WINDOW.load(Relaxed) as u64
 }
 /// Is there room for n bytes that are needed at once, going by what the process really has?
 pub fn fits(n: usize) -> Res<()> {
@@ -160,6 +164,12 @@ static UNPACKED: AtomicUsize = AtomicUsize::new(0);
 /// Counts them as they come and go.
 pub fn unpacked(more: isize) {
     count(&UNPACKED, more);
+}
+/// Bytes of the log's window, which the system counts as a file's too, though there is no disk that they could go to.
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+/// Counts them as they come and go.
+pub fn window(more: isize) {
+    count(&WINDOW, more);
 }
 /// What all columns hold.
 static COLUMNS: AtomicUsize = AtomicUsize::new(0);
@@ -230,16 +240,25 @@ fn limit() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        groups.lines().flat_map(limits_of).filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).min().unwrap_or(u64::MAX)
+        groups.lines().flat_map(|l| limits_of(l, "memory", "memory.max", "memory.limit_in_bytes")).filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).min().unwrap_or(u64::MAX)
     })
 }
-/// The files with the memory limits for a line of /proc/self/cgroup: number, kinds, path.
-fn limits_of(line: &str) -> Vec<String> {
+/// How many threads and processes this one may have, with all of its group, if that is limited there.
+pub fn threads() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let here = ["/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"].map(String::from);
+        groups.lines().flat_map(|l| limits_of(l, "pids", "pids.max", "pids.max")).chain(here).filter_map(|f| std::fs::read_to_string(f).ok()?.trim().parse().ok()).min().unwrap_or(usize::MAX)
+    })
+}
+/// The files with the limits of this kind for a line of /proc/self/cgroup: number, kinds, path. `new`, `old`: what they are called in both versions.
+fn limits_of(line: &str, kind: &str, new: &str, old: &str) -> Vec<String> {
     let mut f = line.splitn(3, ':').skip(1);
     let (Some(kinds), Some(path)) = (f.next(), f.next()) else { return vec![] };
     let (root, file) = match kinds {
-        "" => ("/sys/fs/cgroup", "memory.max"),
-        k if k.split(',').any(|k| k == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+        "" => ("/sys/fs/cgroup".into(), new),
+        k if k.split(',').any(|k| k == kind) => (format!("/sys/fs/cgroup/{kind}"), old),
         _ => return vec![],
     };
     std::path::Path::new(path).ancestors().map(|p| format!("{root}{}/{file}", p.display().to_string().trim_end_matches('/'))).collect()
@@ -571,6 +590,7 @@ mod tests {
     use super::*;
     #[test]
     fn finds_the_limits_of_its_groups() {
+        let limits_of = |l| limits_of(l, "memory", "memory.max", "memory.limit_in_bytes");
         assert_eq!(limits_of("0::/a.slice/b.service"), ["/sys/fs/cgroup/a.slice/b.service/memory.max", "/sys/fs/cgroup/a.slice/memory.max", "/sys/fs/cgroup/memory.max"]);
         assert_eq!(limits_of("4:cpu,memory:/x"), ["/sys/fs/cgroup/memory/x/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]);
         assert!(limits_of("3:cpuset:/x").is_empty() && limits_of("").is_empty());

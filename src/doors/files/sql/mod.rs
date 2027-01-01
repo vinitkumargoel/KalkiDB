@@ -20,8 +20,8 @@ use json::{Got, Walk};
 use parse::Query;
 use std::borrow::Cow;
 use std::io::Read;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use crate::doors::web_server::lock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use value::Val;
 
@@ -48,19 +48,27 @@ fn bad<T>(code: &'static str, why: impl Into<String>) -> Done<T> {
 }
 
 /// One of the places for queries.
-pub struct Place(());
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+pub struct Place(String);
+/// Who has them.
+static RUNNING: Mutex<Vec<String>> = Mutex::new(vec![]);
 static MOST_RUNNING: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(4, |n| n.get()).max(2) * 2);
 impl Place {
-    /// None: too many queries run now.
-    pub fn take() -> Option<Place> {
-        let p = Place(()); // (which gives it back in any case)
-        (RUNNING.fetch_add(1, SeqCst) < *MOST_RUNNING).then_some(p)
+    /// None: too many queries run now, or too many of this key or user, who can have half of the places.
+    pub fn take(who: &str) -> Option<Place> {
+        let mut all = lock(&RUNNING);
+        if all.len() >= *MOST_RUNNING || all.iter().filter(|w| *w == who).count() >= *MOST_RUNNING / 2 {
+            return None;
+        }
+        all.push(who.into());
+        Some(Place(who.into()))
     }
 }
 impl Drop for Place {
     fn drop(&mut self) {
-        RUNNING.fetch_sub(1, SeqCst);
+        let mut all = lock(&RUNNING);
+        if let Some(n) = all.iter().position(|w| *w == self.0) {
+            all.swap_remove(n);
+        }
     }
 }
 

@@ -30,6 +30,14 @@ use std::time::{Duration, Instant};
 
 /// The directory inside the data directory that a restore works in. It is deleted when the restore ends.
 const STAGE: &str = "restore-stage";
+/// Deletes what a restore has left that was running when the server was killed.
+pub fn tidy(dir: &Path) {
+    match std::fs::remove_dir_all(dir.join(STAGE)) {
+        Ok(()) => crate::base::report::say('I', "COMMAND", "restore: deleted what an unfinished one had left in the data directory"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => crate::base::report::say('W', "COMMAND", &format!("{} is left of a restore and can't be deleted: {e}", dir.join(STAGE).display())),
+    }
+}
 /// Databases that are not restored: they are the server's own.
 const OWN: &[&str] = &["admin", "local", "config", "kalkidb_files"];
 /// Longest name of a database.

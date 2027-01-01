@@ -491,6 +491,9 @@ impl Rules {
             }
         };
         let Some(old) = d.doc(log, rid) else { return Ok(false) };
+        if !matches!(u, Update::Replace(..)) {
+            d.sound(log, rid)?;
+        }
         let Changed { doc: new, told, .. } = u.change(old, &M::True, log.replicated()).map_err(|e| self.failed(e))?;
         fits_in(&new)?;
         // (one that is replaced by the same without its _id in front is written again, and change streams tell of it)

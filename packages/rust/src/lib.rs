@@ -105,11 +105,19 @@ impl Client {
         if let Some(s) = session {
             s.apply(self, &mut command)?;
         }
-        let (mut sent, mut reply) = BUFFERS.take();
+        // none where the thread is ending and drops a cursor or a session that it kept
+        let kept = BUFFERS.try_with(|b| b.take());
+        let ending = kept.is_err();
+        let (mut sent, mut reply) = kept.unwrap_or_default();
         sent.clear();
         reply.clear();
         command.to_writer(&mut sent)?;
-        self.0.db.handle(&sent, list, embed::Pace::Any, &mut reply);
+        if ending {
+            // what the engine keeps for each thread is gone as well, so another one does it
+            std::thread::scope(|s| _ = s.spawn(|| self.0.db.handle(&sent, list, embed::Pace::Any, &mut reply)).join());
+        } else {
+            self.0.db.handle(&sent, list, embed::Pace::Any, &mut reply);
+        }
         let r = (|| {
             let d = RawDocument::from_bytes(&reply)?;
             let ok = match d.get("ok")? {
@@ -119,7 +127,7 @@ impl Client {
             if ok { f(d) } else { Err(Error::of(d.try_into()?)) }
         })();
         if reply.capacity() < 1 << 20 {
-            BUFFERS.set((sent, reply));
+            _ = BUFFERS.try_with(|b| b.replace((sent, reply)));
         }
         r
     }

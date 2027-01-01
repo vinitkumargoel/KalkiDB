@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
-use super::{OP, RHDR, SEG, SHDR, STAMP};
+use super::{OP, RESTORE, RHDR, SEG, SHDR, STAMP};
 use super::record::{Fold, checksum, fold, fold_1, sum_extras, sum_stamp};
 use super::recover::intact;
 use crate::base::own::{Own, own};
@@ -33,7 +33,7 @@ use super::pack::Last;
 use super::signal;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock, Weak};
+use std::sync::{Mutex, LazyLock, OnceLock, Weak};
 use std::thread::{JoinHandle, Thread};
 
 /// In a header: the file is packed. Programs that don't know it refuse the data.
@@ -246,10 +246,15 @@ const FEW: usize = 128;
 const MANY: usize = 1024;
 /// So much of their memory a thread keeps for the next command.
 const SPARE: usize = 128;
+/// The same on a small machine, where all threads together would take most of the memory: one such part of it at most.
+fn of_machine(blocks: usize, part: u64) -> usize {
+    static ALL: LazyLock<u64> = LazyLock::new(|| work::machine() / BLOCK);
+    blocks.min((*ALL / part) as usize)
+}
 /// For a command that reads a few documents. `pooled`: no other client waits for this thread.
 pub fn alone(pooled: bool) -> Alone {
     if ANY.load(Relaxed) {
-        ASIDE.with_borrow_mut(|a| a.left = if pooled { MANY } else { FEW });
+        ASIDE.with_borrow_mut(|a| a.left = of_machine(if pooled { MANY } else { FEW }, 128));
     }
     Alone(())
 }
@@ -265,7 +270,7 @@ impl Drop for Alone {
                     p.b.fill(0xDD); // who still reads it is to be found out
                 }
                 p.b.clear();
-                if a.spare.len() < SPARE {
+                if a.spare.len() < of_machine(SPARE, 512) {
                     a.spare.push(p.b);
                 }
             }
@@ -386,6 +391,8 @@ pub(super) struct Packs {
     most_runs: i64,
     /// What is damaged reads as zeros, for whoever is prepared for that. Else it ends the server.
     pub(super) lenient: AtomicBool,
+    /// Slots whose files nobody has read since the start, which trusted what the last one knew of them.
+    pub(super) unsure: Vec<AtomicBool>,
     queue: Mutex<VecDeque<u32>>,
     bell: Condvar,
     /// Can marks be used? And which chunks have had theirs: 0 not yet, 1 someone is at it, 2 yes.
@@ -476,6 +483,7 @@ impl Packs {
             runs: AtomicI64::new(0),
             most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
+            unsure: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             queue: Mutex::default(),
             bell: Condvar::new(),
             marks: OnceLock::new(),
@@ -566,7 +574,10 @@ impl Packs {
         let r = BLOCK_OF.with_borrow_mut(|out| {
             let (pack, sum) = self.files[b / BLOCKS].read().unwrap().clone().unwrap();
             if let Err(e) = pack.read(b % BLOCKS, sum, out) {
-                if !self.lenient.load(Relaxed) {
+                if self.unsure[b / BLOCKS].load(Relaxed) {
+                    // (who reads what was there finds that its checksum is wrong, and says so)
+                    eprintln!("data file {:05}.seg is damaged at byte {} of what it holds: {e}. Documents there can't be read. {RESTORE}", b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK);
+                } else if !self.lenient.load(Relaxed) {
                     return Err(e);
                 }
                 out.clear();
@@ -603,10 +614,11 @@ impl Packs {
             let all = (0..self.on.len()).filter(|s| self.is_packed(*s)).flat_map(|s| s * BLOCKS..(s + 1) * BLOCKS);
             self.runs.store(all.filter(|b| there(b) && (*b == 0 || !there(&(b - 1)))).count() as i64, Relaxed);
         }
-        if times % 1024 == 0 {
+        // on a small machine that is as soon as so much has come as it has little to spare
+        if times % (work::machine() / 128 / BLOCK).clamp(16, 1024) as u32 == 0 {
             self.divide();
         }
-        if times % 128 == 0 && work::free() < work::machine() / 8 {
+        if times % (work::machine() / 1024 / BLOCK).clamp(4, 128) as u32 == 0 && work::free() < work::machine() / 8 {
             self.leave(now / 2);
         }
     }
@@ -623,7 +635,9 @@ impl Packs {
         if cfg!(feature = "tiny-segments") {
             return (files, true);
         }
-        let (rest, least) = (all.saturating_sub(sys::own_memory() + all / 16), all / 16);
+        // What commands may take before this is asked again stays free. That does not shrink with the machine.
+        let aside = (all / 16).max((all / 4).min(96 << 20));
+        let (rest, least) = (all.saturating_sub(work::beside_unpacked() + aside), all / 16);
         let fits = files + least <= rest;
         // Without this much left, all blocks but a few would go again: see fill(), and measure() in base/work/memory.rs.
         let free = (files + self.plain.load(Relaxed)).max(all / 32 * 3);
@@ -634,6 +648,8 @@ impl Packs {
             _ if FAR.load(Relaxed) => least,
             _ => self.half as u64 * BLOCK,
         };
+        // (there is no disk that these blocks could go to, so the system ends the process when they are too many)
+        let most = most.min(rest);
         self.most.store(((most / BLOCK) as usize).clamp(16, self.half / 2 * 3), Relaxed);
         (files.min(rest.saturating_sub(most)), fits)
     }

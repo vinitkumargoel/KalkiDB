@@ -1,4 +1,5 @@
 //! The cluster time: the newest moment that this server has heard of, and what goes along with commands and answers.
+use crate::base::clock;
 use crate::commands::proof;
 use crate::storage::store::Db;
 use crate::types::bson::*;
@@ -29,7 +30,8 @@ impl Clock {
     pub fn hear(&self, t: u64) {
         match self {
             Clock::Log(db) => db.log.advance(t),
-            Clock::Own(own) => _ = own.fetch_max(t, Relaxed),
+            Clock::Own(own) if !clock::too_far(t) => _ = own.fetch_max(t, Relaxed),
+            Clock::Own(_) => {}
         }
     }
     /// Adds the time that the other side shall not be behind of.
@@ -44,7 +46,7 @@ impl Clock {
         if let Some(t) = get(opt_doc(d, "$clusterTime"), b"clusterTime").filter(|e| e.t == TS) {
             self.hear(rd64(t.v));
         }
-        if let Some(t) = get(d, b"operationTime").filter(|e| e.t == TS) {
+        if let Some(t) = get(d, b"operationTime").filter(|e| e.t == TS && !clock::too_far(rd64(e.v))) {
             HEARD.set(HEARD.get().max(rd64(t.v)));
         }
     }

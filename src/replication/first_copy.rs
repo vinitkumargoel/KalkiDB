@@ -33,7 +33,9 @@ impl Repl {
             set(if half { Copying::Half } else { Copying::Aside })?;
             start_over(srv, "making way for a copy of the set's data");
         }
-        set(Copying::Half)?;
+        // (written now, because a copy may fail for a disk without any room)
+        let tries = self.lock().kept.tries;
+        self.update(&mut self.lock(), |k| (k.copying, k.tries) = (Copying::Half, tries + 1))?;
         eprintln!("replication: copying everything from {}", src.host);
         let began = Instant::now();
         let process = process_of(peer)?;
@@ -47,11 +49,38 @@ impl Repl {
             db.log.keep(NOTE, 0, 0, &part)?;
         }
         copy.after = begin;
-        let end = copy.everything(catalog, begin).unwrap_or_else(|e| start_over(srv, &format!("the first copy from {} failed: {}", src.host, e.msg)));
+        let end = match copy.everything(catalog, begin) {
+            Ok(end) => end,
+            Err(e) => {
+                let why = format!("the first copy from {} failed: {}", src.host, e.msg);
+                self.rest(srv, &why, rest_after(tries))?;
+                start_over(srv, &why)
+            }
+        };
         db.log.sync();
-        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.led) = (Copying::No, Some(end.ts), false))?;
+        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.tries, k.led) = (Copying::No, Some(end.ts), 0, false))?;
         start_over(srv, &format!("copied {} documents", copy.documents))
     }
+    /// Waits before another copy, which costs the others as much as this one did, and tells the set why.
+    fn rest(&self, srv: &Server, why: &str, long: Duration) -> Res<()> {
+        eprintln!("replication: {why}; trying again in {} s", long.as_secs());
+        let mut st = self.lock();
+        st.copies.failed = Some(why.into());
+        self.beat_now(&mut st);
+        drop(st);
+        let began = Instant::now();
+        while began.elapsed() < long {
+            if srv.quit.load(Acquire) {
+                return err(INTERRUPTED_AT_SHUTDOWN, "the server is shutting down");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+}
+/// How long to wait after a first copy that failed, when so many have before it: each time twice as long, and never more than five minutes.
+fn rest_after(tries: i64) -> Duration {
+    Duration::from_secs((1 << tries.clamp(0, 9)).min(300))
 }
 const NOTHING: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
 
@@ -170,6 +199,7 @@ impl FirstCopy<'_> {
             let Ok(mut new) = Peer::dial(&self.src.host, Duration::from_secs(5)) else { continue };
             match process_of(&mut new) {
                 Ok(id) if id == self.process => {
+                    new.patient = true;
                     *self.peer = new;
                     eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
                     return Ok(());

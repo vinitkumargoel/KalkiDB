@@ -122,6 +122,20 @@ impl Store {
     }
     /// Looks at up to `most` documents that have changed, or are new to the columns of these fields. False: there are more.
     pub(super) fn follow(&mut self, d: &Data, log: &Log, paths: &[&str], most: usize) -> bool {
+        let before = work::hurt();
+        let all = self.go_on(d, log, paths, most);
+        let Some(off) = work::hurt() else {
+            before.into_iter().for_each(work::met_hurt);
+            return all;
+        };
+        // What it took from a damaged document is not to be told to those who don't read that one. Nobody gets to know which values those
+        // are, so all go, and for a while the documents themselves are read for these.
+        work::met_hurt(off);
+        self.clear();
+        self.dull.extend(paths.iter().map(|p| (p.to_string(), seconds() + IDLE)));
+        false
+    }
+    fn go_on(&mut self, d: &Data, log: &Log, paths: &[&str], most: usize) -> bool {
         if self.lost(d) {
             self.clear();
         }

@@ -185,10 +185,15 @@ impl Log {
     pub(super) fn sum(&self, off: u64) -> u32 {
         rd32(self.bytes((off / SEG) as usize, off % SEG + 12, off % SEG + 16))
     }
+    /// Is the document at off damaged, in a file that nobody has checked since the start? One that says so here is not to be built on.
+    #[inline]
+    pub fn is_hurt(&self, off: u64) -> bool {
+        self.info(off).unsure.load(Relaxed) && !self.intact(off)
+    }
     /// The document at off, for whoever shows it to someone. A damaged one makes the command fail, see work::hurt().
     #[inline]
     pub fn data(&self, off: u64) -> &[u8] {
-        if self.info(off).unsure.load(Relaxed) && !self.intact(off) {
+        if self.is_hurt(off) {
             work::met_hurt(off);
         } else if self.info(off).unsure.load(Relaxed) {
             self.info(off).asked.store(true, Relaxed);
@@ -204,11 +209,12 @@ impl Log {
         }
         self.rec_as_is(off)
     }
-    /// Does the record at off end before the segment does?
+    /// Does the record at off end before the segment does, and does it hold something, if it is one of a document?
     fn ends_in_time(&self, off: u64) -> bool {
         let (slot, pos) = ((off / SEG) as usize, off % SEG);
-        let n = rd32(self.bytes(slot, pos, pos + 4)) & 0xFFF_FFFF;
-        pos + rec_size(n as usize) <= self.segs[slot].used.load(Acquire) as u64
+        let a = rd32(self.bytes(slot, pos, pos + 4));
+        let n = a & 0xFFF_FFFF;
+        (n >= 5 || !matches!(a >> 28 & 3, PUT | PATCH)) && pos + rec_size(n as usize) <= self.segs[slot].used.load(Acquire) as u64
     }
     #[inline]
     fn rec_as_is(&self, off: u64) -> Rec<'_> {

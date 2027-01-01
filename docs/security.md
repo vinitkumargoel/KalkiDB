@@ -59,6 +59,9 @@ What a server needs before other machines may reach it, the most important first
 - **Keys and passwords in files:** the server says so when others on the machine can read one, and refuses a key file (`--keyFile`) like that. `chmod 400` helps.
 - **The log** shows the shape of slow queries without the values in them, and never passwords. The profiler (`system.profile`) keeps whole queries, so give few people the right to read it.
 
+- **After somebody has misused an account or a key,** look through what it may have left behind, because that goes on without it: file jobs of a user, copies of buckets, event targets, functions,
+  rules that delete files, and backups.
+
 ## Scripts
 
 `$where`, `$function`, `$accumulator` and `mapReduce` run JavaScript of clients in the server, with limits on its time and memory and no way to files or the network. If your applications don't use

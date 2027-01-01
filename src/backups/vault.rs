@@ -23,6 +23,8 @@ pub(super) struct Item {
 pub(super) trait Place: Send + Sync {
     /// Writes an object. It appears as a whole or not at all, and takes the place of one with the same name.
     fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()>;
+    /// Writes a small object if there is none with this name. False: there is one, which stays as it is.
+    fn put_new(&self, name: &str, b: &[u8]) -> io::Result<bool>;
     fn get(&self, name: &str) -> io::Result<Box<dyn Read>>;
     /// All objects whose names begin with this, which ends with a slash, in the order of their names.
     fn list(&self, under: &str) -> io::Result<Vec<Item>>;
@@ -64,6 +66,12 @@ pub(super) struct Vault {
 impl Vault {
     pub(super) fn put(&self, name: &str, from: &mut dyn Read) -> io::Result<()> {
         self.place.put(name, &mut Sealed::new(self.key.as_ref(), name, from)?)
+    }
+    /// A document as `put_doc` would write it.
+    pub(super) fn sealed(&self, name: &str, d: &[u8]) -> io::Result<Vec<u8>> {
+        let mut v = vec![];
+        Sealed::new(self.key.as_ref(), name, &mut &d[..])?.read_to_end(&mut v)?;
+        Ok(v)
     }
     pub(super) fn get(&self, name: &str) -> io::Result<Opened> {
         Opened::new(self.key.as_ref(), name, self.place.get(name)?)

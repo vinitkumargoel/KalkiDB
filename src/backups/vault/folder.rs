@@ -87,6 +87,24 @@ impl Place for Folder {
         }
         r
     }
+    fn put_new(&self, name: &str, b: &[u8]) -> io::Result<bool> {
+        let (to, part) = (self.root.join(name), self.root.join(format!(".{name}.{}.part", crate::base::hash::hex(&crate::types::bson::random_bytes::<6>()))));
+        let write = |at: &Path| {
+            let mut f = File::options().write(true).create_new(true).mode(0o600).open(at)?;
+            io::Write::write_all(&mut f, b)?;
+            f.sync_all()
+        };
+        let r = write(&part).and_then(|_| match std::fs::hard_link(&part, &to) {
+            // (not every disk has links)
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => write(&to),
+            r => r,
+        });
+        _ = std::fs::remove_file(&part);
+        match r {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            r => r.and_then(|_| sys::sync_dir(&self.root)).map(|_| true),
+        }
+    }
     fn get(&self, name: &str) -> io::Result<Box<dyn Read>> {
         // (whoever opens an archive asks for this one to see whether there is one)
         if name != "archive" {

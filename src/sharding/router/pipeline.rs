@@ -35,7 +35,7 @@ pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
 }
 /// Stages that look at one document at a time and read nothing else.
 pub(super) fn alone(name: &str) -> bool {
-    matches!(name, "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$redact")
+    matches!(name, "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$_hide" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$redact")
 }
 /// How many documents these stages need at most, in the order that they run in: there a limit already stands before the stages
 /// that give one document for each.

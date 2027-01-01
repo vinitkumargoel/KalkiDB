@@ -382,6 +382,13 @@ impl<'a> Cx<'a> {
             _ => err(IDL_FAILED_TO_PARSE, format!("BSON field '{}.{name}' is missing but a required field", self.name)),
         }
     }
+    /// The collections that a bulkWrite names, wherever in the message it does.
+    pub fn named_ns(&self) -> Vec<&'a str> {
+        let (seqs, body): (&'a [(&'a str, &'a [u8])], &'a [u8]) = (self.seqs, self.body);
+        let apart = seqs.iter().filter(|s| s.0 == "nsInfo").flat_map(|s| Docs::Seq(s.1));
+        let within = get(body, b"nsInfo").into_iter().flat_map(|l| l.items()).map(|n| n.v);
+        apart.chain(within).filter_map(|n| opt_str(n, "ns")).collect()
+    }
     pub fn vars(&self, from: &[u8]) -> Res<Vec<(String, V<'static>)>> {
         let one = |e: El| -> Res<(String, V<'static>)> {
             let k = key_str(e.key)?;

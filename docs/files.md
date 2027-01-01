@@ -328,7 +328,10 @@ db.adminCommand({ manageFileJobs: "list" })                                     
 - **A job is for the files that are there when it is made.** Those that come later stay as they are, so it never meets its own copies.
 - **`expire` deletes as a program would:** in a bucket that keeps versions, each file stays as an older version.
 - **A job has the rights of whoever makes it**, and asks for them again before each file. When they are gone, it ends.
-- Three jobs run at a time, those with a higher `priority` first.
+- Four jobs run at a time, and three of one key or user. The next one is of whoever has had the fewest turns, and among theirs the one with the highest `priority`.
+- One key or user can have 100 jobs that have not ended. A job that waits for somebody to confirm it is forgotten after 30 days.
+- A job goes on only while the key or user that made it may still do that. One made with a key ends when the key gets a new secret. One made by a user
+  goes on after a new password: stop it as well if somebody else may have known the old one.
 
 Programs for **S3 Batch Operations** can make copies too (`create_job` of boto3's `s3control`, with this server as `endpoint_url`): `S3PutObjectCopy` for the files of a CSV manifest or below one prefix, with `ConfirmationRequired`, priority,
 `describe_job`, `list_jobs` and `update_job_status`. Such a copy replaces what is there, as with Amazon. Other operations are refused, and so is a report as a file: send `"Report": {"Enabled": false}`. Account and role can be anything.
@@ -737,7 +740,7 @@ Start every member with `--s3`. An upload is answered when a majority has the fi
 
 - **Send uploads to the primary.** The others refuse them with the status 503 and name it. They answer reads, perhaps with a state that is a little old.
 - **A member that is cut off stops answering.** It can't know which files were closed and which keys deleted since. So when it hasn't had all that the primary has for about half a minute, it refuses everything with the status 503 until
-  it has: also where no primary is left, and always with `secondaryDelaySecs`. Programs should then ask another member.
+  it has: also where no primary is left, and always with `secondaryDelaySecs`. The HTTP API and the door for agents do the same, and the dashboard for all who may not look after the replica set. Programs should then ask another member.
 - **A new member**, or one that was away, copies the database first and then the files. Until it has all, `rs.status().files` says how many it lacks, and it reads those from the others.
 - **An upload takes longer** by the time the network needs to bring the file to the next member. With 100 Mbit/s and 20 ms there and back between three members, a small file takes 71 ms and one of 100 MB 18 s; with 10 Mbit/s and
   80 ms, a small one takes 0.25 s and one of 10 MB 17 s.

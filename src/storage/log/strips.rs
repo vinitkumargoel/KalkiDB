@@ -620,6 +620,9 @@ impl Log {
                         if pass == 0 {
                             *few.entry(r.coll).or_default() += 1;
                         } else if few[&r.coll] >= LEAST {
+                            if self.is_hurt(off) {
+                                return Err(false); // the documents are read, and whoever does so hears of it
+                            }
                             let m = all.entry(r.coll).or_insert_with(|| Making { coll: r.coll, rids: vec![], places: vec![], fields: vec![], next: vec![], whole: true });
                             // A large document may just get a patch, which goes over it in memory. The file has it as it was written, or not at all:
                             // a power cut may take the patch away again.

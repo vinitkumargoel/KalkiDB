@@ -91,6 +91,7 @@ impl Writer {
             Null => self.o.ascii(b"null"),
             Bool(b) => self.o.str(if b { "true" } else { "false" }),
             Str(s) => {
+                js.reads(s)?;
                 quote(js.flat(s), &mut self.o);
                 self.o.check(js)?;
             }
@@ -194,7 +195,7 @@ fn stringify(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     }
     w.gap = match a.at(js, 2) {
         Num(d) => " ".repeat(d.clamp(0.0, 10.0) as usize),
-        Str(s) => js.string(s).chars().take(10).collect(),
+        Str(s) => js.string(s)?.chars().take(10).collect(),
         _ => String::new(),
     };
     if !w.value(js, Undef, key::EMPTY, a.at(js, 0))? {

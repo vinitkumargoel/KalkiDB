@@ -110,7 +110,12 @@ pub fn to_base64(js: &mut Js, _: Val, a: &Args) -> R<Val> {
 }
 /// new Function(names.., body)
 pub fn function(js: &mut Js, a: &Args) -> R<Val> {
-    let mut v = (0..a.1).map(|i| js.display(a.at(js, i))).collect::<R<Vec<_>>>()?;
+    let (mut v, mut len) = (vec![], 0);
+    for i in 0..a.1 {
+        v.push(js.display(a.at(js, i))?);
+        len += v[i].len();
+        js.vm.fits(3 * len)?;
+    }
     let body = v.pop().unwrap_or_default();
     value_of(js, &format!("(function anonymous({}\n) {{\n{body}\n}})", v.join(",")))
 }

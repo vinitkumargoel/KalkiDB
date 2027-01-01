@@ -136,12 +136,16 @@ impl Log {
     /// Moves the clock on by one, to a time that no record will have.
     pub fn tick(&self) -> u64 {
         let mut t = self.tail.lock().unwrap();
-        t.clock += 1;
+        t.clock = t.clock.saturating_add(1);
         t.clock
     }
-    /// Moves the clock on to a time heard of elsewhere, so that later writes have later optimes.
+    /// Moves the clock on to a time heard of elsewhere, so that later writes have later optimes. One that is too far ahead
+    /// is not taken over, whoever says it.
     pub fn advance(&self, ts: u64) {
         let mut t = self.tail.lock().unwrap();
+        if ts > t.clock && crate::base::clock::too_far(ts) {
+            return;
+        }
         t.clock = t.clock.max(ts);
     }
     /// The first optime that no record and no snapshot has had yet.

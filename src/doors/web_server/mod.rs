@@ -17,7 +17,7 @@ pub use crowd::Who;
 pub use request::{Method, Request};
 pub use visit::{MAX_WASTE, Sent, Visit};
 
-use crate::base::report;
+use crate::base::{report, work};
 use crate::commands::admin::guesses::household;
 use crate::commands::cmd::Server;
 use crowd::{Crowd, Flow};
@@ -188,6 +188,9 @@ impl Site {
         // (each costs a thread, so a service with few places has few for strangers too)
         let rules = self.service.rules();
         let (most, most_each) = if rules.programs.is_some() { (MOST_NEW, MOST_NEW_EACH) } else { (rules.most.min(MOST_NEW), (rules.most / 2).min(MOST_NEW_EACH)) };
+        // (where the system allows few threads, all doors together leave half of them to others)
+        let few = (work::threads() / 12).max(4);
+        let (most, most_each) = (most.min(few), most_each.min(few / 2));
         let free = from.is_loopback() || self.service.trusts(from);
         let from = household(from);
         let mut all = lock(&self.strangers);

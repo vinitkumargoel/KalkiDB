@@ -6,7 +6,7 @@
 use crate::base::err::*;
 use crate::base::threads::{STACK, Vital};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{Builder, Scope};
 
@@ -160,6 +160,8 @@ struct Shared<'a, P> {
     ahead: usize,
     /// See Crew.
     most: usize,
+    /// What work::met_hurt() was told of by a helper, and 1 more. 0: nothing.
+    hurt: AtomicU64,
 }
 impl<P> Shared<'_, P> {
     fn put(&self, n: usize, s: Slice<P>) {
@@ -211,8 +213,8 @@ pub fn run<'h, P: Send>(
     own: &mut dyn FnMut(usize) -> Slice<P>,
     take: &mut dyn FnMut(usize, Option<P>) -> Res<bool>,
 ) -> Res<Option<usize>> {
-    let shared = Shared { desk: Mutex::new(Desk { next: 0, head: 0, end: usize::MAX, ready: BTreeMap::new() }), bell: Condvar::new(), stop, ahead: 3 * (crew.helpers + 1), most: crew.most };
-    std::thread::scope(|s| {
+    let shared = Shared { desk: Mutex::new(Desk { next: 0, head: 0, end: usize::MAX, ready: BTreeMap::new() }), bell: Condvar::new(), stop, ahead: 3 * (crew.helpers + 1), most: crew.most, hurt: AtomicU64::new(0) };
+    let r = std::thread::scope(|s| {
         let _close = Close(&shared);
         for _ in 0..std::mem::take(&mut crew.helpers) {
             let shared = &shared;
@@ -226,6 +228,7 @@ pub fn run<'h, P: Send>(
                 while let Some(n) = shared.next() {
                     let mut owed = Owed(shared, n, Some(Slice::Odd));
                     owed.2 = Some(f(n));
+                    crate::base::work::hurt().into_iter().for_each(|off| shared.hurt.store(off + 1, SeqCst));
                     drop(owed);
                     pace.keep();
                 }
@@ -254,7 +257,9 @@ pub fn run<'h, P: Send>(
             }
             d = shared.desk.lock().unwrap();
         }
-    })
+    });
+    shared.hurt.load(SeqCst).checked_sub(1).into_iter().for_each(crate::base::work::met_hurt);
+    r
 }
 /// A slice that a helper has begun. The command waits for it, so it gets one also when the helper fails.
 struct Owed<'a, 'b, P>(&'a Shared<'b, P>, usize, Option<Slice<P>>);

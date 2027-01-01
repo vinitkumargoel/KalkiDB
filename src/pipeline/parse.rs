@@ -32,6 +32,8 @@ impl In {
         }
     }
 }
+/// An $unset that the server itself puts in front of what somebody asks for who must not see some fields.
+pub const HIDE: &str = "$_hide";
 pub(super) const MAX_STAGES: usize = 1000;
 /// How many may wait for one another, pipelines within pipelines included.
 pub(super) const MAX_DEPTH: usize = 3000;
@@ -44,7 +46,7 @@ pub(super) fn shown(name: &str) -> &str {
     match name {
         "$querySettings" => "$_internalListQuerySettings",
         "$listClusterCatalog" => "$_internalListCollections",
-        "$unset" => "$project",
+        "$unset" | HIDE => "$project",
         "$count" | "$sortByCount" | "$bucket" => "$group",
         "$replaceWith" => "$replaceRoot",
         "$setWindowFields" | "$densify" | "$rankFusion" => "$sort",
@@ -296,6 +298,7 @@ pub(super) fn read(name: &str, e: &El, at: &At, v: &mut Vec<Stage>) -> Res<()> {
         "$project" => return err(15969, "$project specification must be an object"),
         "$addFields" | "$set" => Stage::Project(Proj::add_fields(e, name)?),
         "$unset" => Stage::Project(Proj::unset(e)?),
+        HIDE => Stage::Project(Proj::hide(e)?),
         "$group" => group(e)?,
         "$sort" if e.t != DOC => return err(15973, "the $sort key specification must be an object"),
         "$sort" if is_empty(e.v) => return err(15976, "$sort stage must have at least one sort key"),

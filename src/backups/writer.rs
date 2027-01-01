@@ -15,7 +15,9 @@ const QUICK: bool = cfg!(feature = "tiny-segments");
 const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
 const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
 /// Whoever takes over sees after this time whether another one has done so too. The last one has it.
-const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
+pub(super) const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
+/// Stands for what can't be read.
+const DAMAGED: &str = "damaged";
 /// What this member calls itself in the archive: its address in the set, which no other member has. (Several machines may well have the
 /// same host name, as copies of one have.)
 pub(super) fn own_name(srv: &Server) -> String {
@@ -43,6 +45,13 @@ impl Writer {
         }
         let d = match at.archive.vault.get_doc(&writer_of(&at.line)) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            // Nobody can be read from it. If another one is there it writes it anew before long, and else this one does
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                if self.since.is_none() || !opt_bool(&self.seen, DAMAGED, false) {
+                    say('W', "BACKUP", &format!("{e}. It only says which member saves the changes, and is written anew"));
+                }
+                doc(|o| o.bool(DAMAGED, true))
+            }
             r => r?,
         };
         let host = opt_str(&d, "host").unwrap_or("");

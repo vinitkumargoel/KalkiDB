@@ -169,13 +169,16 @@ impl<'a> Cx<'a> {
         }
         guard::restore(self);
         self.refresh()?;
+        if n != Need::None && cluster_part::part() == Part::Router && !self.sess.users.is_empty() {
+            crate::sharding::router::fresh(self)?;
+        }
         if cluster_part::part() == Part::Config && self.sess.ids.iter().any(auth::is_member) {
             guard::act_as(self)?;
         }
         let c = self.arg.as_str().unwrap_or("");
         if self.raw() && self.command.has(RAW) {
             let named = |s: &str| s.split_once('.').map(|(d, c)| (d.to_string(), c.to_string()));
-            let all = get(self.body, b"nsInfo").into_iter().flat_map(|l| l.items()).filter_map(|n| opt_str(n.v, "ns").and_then(named));
+            let all = self.named_ns().into_iter().filter_map(named);
             for (db, coll) in self.arg.as_str().map(|c| (self.db.to_string(), c.to_string())).into_iter().chain(all) {
                 self.need(On::Ns(&db, &coll), "performRawDataOperations")?;
             }

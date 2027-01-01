@@ -276,7 +276,7 @@ impl Shared {
         let old = loop {
             // (looking at one takes a call to the system: not under the lock)
             let Some(mut p) = self.lines.lock().unwrap().get_mut(host).and_then(|l| l.pop()) else { break None };
-            if p.quiet() {
+            if p.fresh() {
                 break Some(p);
             }
         };

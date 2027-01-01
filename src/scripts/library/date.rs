@@ -74,7 +74,7 @@ pub fn new_date(js: &mut Js, this: Val, a: &Args) -> R<Val> {
         1 => match a.at(js, 0) {
             Obj(o) if matches!(js.o(o).kind, Kind::Date(_)) => date_of(js, Obj(o), "getTime")?,
             v => match js.primitive(v, "default")? {
-                Str(s) => read(&js.string(s)),
+                Str(s) => read(&js.string(s)?),
                 v => js.to_number(v)?,
             },
         },
@@ -182,6 +182,10 @@ fn loose(s: &str) -> Option<f64> {
             i = after_comment(b, i);
         } else if c.is_ascii_digit() {
             i = d.number(s, i)?;
+            // (no date has so many numbers)
+            if d.nums.len() > 8 {
+                return None;
+            }
         } else if matches!(c, b'+' | b'-') && d.clock.is_some() && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
             i = d.offset(s, i)?;
         } else if c.is_ascii_alphabetic() {

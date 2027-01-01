@@ -145,7 +145,10 @@ pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Opt
     if shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
 }
 /// The document after the update, and whether that counts as a change even if it is the same. The oplog is told what the update did.
-pub(super) fn changed_by(d: &Target, u: &Update, old: &[u8], filter: &M) -> Res<(Vec<u8>, bool)> {
+pub(super) fn changed_by(d: &Target, u: &Update, rid: u32, old: &[u8], filter: &M) -> Res<(Vec<u8>, bool)> {
+    if !matches!(u, Update::Replace(..)) {
+        d.d.sound(&d.db.log, rid)?;
+    }
     let x = u.change(old, filter, d.db.log.replicated())?;
     if x.wrote || x.doc != old {
         oplog::told(x.told);
@@ -376,7 +379,7 @@ impl Change {
                             hits += 1;
                             return Ok(());
                         }
-                        let (new, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                        let (new, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
                         changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                         hits += 1;
                         Ok(())
@@ -387,7 +390,7 @@ impl Change {
                     if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         return Ok(did);
                     }
-                    let (new, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                    let (new, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
                     Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                 })
                 .map_err(|e| refused(e, by.0))?

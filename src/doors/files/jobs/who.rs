@@ -18,8 +18,8 @@ pub enum Who {
     /// Name, database and id: a new user with the same name is another one.
     User(Known),
     /// The id of the key, the token of a temporary one (which is of no use without its secret), from where it was used, and at which of this
-    /// machine's addresses.
-    Key(String, Option<String>, IpAddr, IpAddr),
+    /// machine's addresses. And what tells its secret from the next one: a key that got a new one does nothing more for whoever knew the old.
+    Key(String, Option<String>, IpAddr, IpAddr, String),
 }
 impl Who {
     pub(super) fn user(cx: &Cx) -> Who {
@@ -35,6 +35,14 @@ impl Who {
             Who::Key(id, ..) => id,
         }
     }
+    /// Whose share of the places his jobs take: temporary keys have that of the one they come from.
+    pub(super) fn owner(&self, srv: &Server) -> String {
+        match self {
+            Who::Anyone => String::new(),
+            Who::User(((name, db), _)) => format!("{name}@{db}"),
+            Who::Key(id, token, ..) => S3Key::any(srv, id, token.as_deref()).map_or(id.clone(), |k| k.behind()),
+        }
+    }
     pub(super) fn write(&self) -> Vec<u8> {
         doc(|o| match self {
             Who::Anyone => {}
@@ -43,8 +51,9 @@ impl Who {
                 o.str("db", db);
                 o.bin("id", 4, id);
             }
-            Who::Key(id, token, client, server) => {
+            Who::Key(id, token, client, server, mark) => {
                 o.str("key", id);
+                o.str("mark", mark);
                 token.iter().for_each(|t| o.str("token", t));
                 o.str("client", &client.to_string());
                 o.str("server", &server.to_string());
@@ -55,7 +64,7 @@ impl Who {
         let ip = |k| opt_str(d, k)?.parse().ok();
         Some(match (opt_str(d, "user"), opt_str(d, "key")) {
             (Some(u), _) => Who::User(((u.into(), opt_str(d, "db")?.into()), uuid_in(&get(d, b"id")?)?)),
-            (_, Some(k)) => Who::Key(k.into(), opt_str(d, "token").map(String::from), ip("client")?, ip("server")?),
+            (_, Some(k)) => Who::Key(k.into(), opt_str(d, "token").map(String::from), ip("client")?, ip("server")?, opt_str(d, "mark").unwrap_or("").into()),
             _ if is_empty(d) => Who::Anyone,
             _ => return None,
         })
@@ -75,8 +84,9 @@ impl Who {
                     if needs.iter().all(|n| r.has(n, &facts)) { Ok(()) } else { Err(gone()) }
                 })
             }
-            Who::Key(id, token, client, server) => {
-                let key = S3Key::any(srv, id, token.as_deref()).ok_or_else(gone)?;
+            Who::Key(id, token, client, server, mark) => {
+                // (older versions have not written it down)
+                let key = S3Key::any(srv, id, token.as_deref()).filter(|k| mark.is_empty() || k.mark() == *mark).ok_or_else(gone)?;
                 let peer = Peer { addr: format!("{client}:0"), client: *client, server: *server };
                 let facts = Facts::from(&peer).list(prefix);
                 key.still(srv, &peer, needs, facts)
@@ -110,7 +120,7 @@ mod tests {
     #[test]
     fn it_comes_back() {
         let ip = |s: &str| s.parse().unwrap();
-        for w in [Who::Anyone, Who::User((("a".into(), "admin".into()), [7; 16])), Who::Key("K".into(), None, ip("::1"), ip("127.0.0.1")), Who::Key("T".into(), Some("t".into()), ip("::1"), ip("::1"))] {
+        for w in [Who::Anyone, Who::User((("a".into(), "admin".into()), [7; 16])), Who::Key("K".into(), None, ip("::1"), ip("127.0.0.1"), "m".into()), Who::Key("T".into(), Some("t".into()), ip("::1"), ip("::1"), String::new())] {
             assert_eq!(Who::read(&w.write()), Some(w));
         }
         assert_eq!(Who::read(&doc(|o| o.str("other", "x"))), None);

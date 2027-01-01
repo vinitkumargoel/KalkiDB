@@ -84,7 +84,7 @@ pub fn new_long(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     let n = match a.1 {
         0 => 0,
         1 => match a.at(js, 0) {
-            Str(s) => match js.string(s).parse::<i64>() {
+            Str(s) => match js.string(s)?.parse::<i64>() {
                 Ok(n) => n,
                 Err(_) => return js.mongo_error(2, "could not convert string to long long"),
             },

@@ -87,7 +87,7 @@ impl Agg {
         let part = token.map_or(0, |t| t.fragment);
         match stages.last_mut().and_then(Stage::step_mut::<Split>) {
             Some(s) => s.skip = part,
-            _ if part > 0 => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
+            _ if part > 0 && !feed.splits() => return err(CHANGE_STREAM_FATAL_ERROR, "To resume from a split event, the $changeStream pipeline must include a $changeStreamSplitLargeEvent stage"),
             _ => {}
         }
         Ok(Agg { token, feed: Some(feed), ..Agg::new(stages) })

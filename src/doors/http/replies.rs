@@ -76,6 +76,12 @@ pub(super) fn busy(r: &Request) -> Answer {
     a.more.push_str("Retry-After: 1\r\n");
     a
 }
+/// For a member of a replica set that may not know who has lost his rights since.
+pub(super) fn behind(r: &Request) -> Answer {
+    let mut a = refuse(r, BUSY, NOT_READY, "This member of the replica set has not had the newest data for a while. Ask another one.");
+    a.more.push_str("Retry-After: 1\r\n");
+    a
+}
 /// Whether the server is there, for whoever looks after it. It tells programs too if a write that was sent twice is done once.
 pub(super) fn health(srv: &Server, r: &Request) -> Answer {
     write(

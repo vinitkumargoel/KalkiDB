@@ -144,6 +144,7 @@ fn serve() {
         // (the system has chosen one)
         o.port = listeners[0].local_addr().map_or(0, |a| a.port());
     }
+    backups::online::tidy(&srv.db.dir);
     let saving = o.backup.take().map(|plan| keeper::start(&srv, plan).unwrap_or_else(|e| bad(&o, e)));
     recent::watch(o.slow_ms);
     // (a router's folder is gone when it ends)

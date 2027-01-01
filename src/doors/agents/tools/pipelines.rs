@@ -4,6 +4,7 @@ use super::plans::{Plan, explained};
 use super::shape::shapes;
 use super::{Call, not_allowed, stage};
 use crate::base::err::*;
+use crate::pipeline::parse::HIDE;
 use crate::types::bson::*;
 
 /// A collection with more documents than this is not read from one end to the other, unless the agent may do that.
@@ -111,7 +112,7 @@ pub(super) fn arrange(hide: &[String], mut stages: Vec<Vec<u8>>) -> Vec<Vec<u8>>
     }
     let first = stages.first().and_then(|s| iter(s).next());
     let ahead = first.is_some_and(|e| e.key == b"$sample" || e.key == b"$match" && e.t == DOC && apart(e.v, hide));
-    stages.insert(ahead as usize, stage("$unset", ARRAY, &V::array(hide.iter().map(|h| V::str(h))).b));
+    stages.insert(ahead as usize, stage(HIDE, ARRAY, &V::array(hide.iter().map(|h| V::str(h))).b));
     stages
 }
 /// A pipeline as it is asked for, after all checks. `most`: documents that may come out of it.
@@ -151,7 +152,7 @@ pub(super) fn prepared(c: &mut Call, most: i64) -> Res<(String, String, Vec<Vec<
 }
 /// Does it end after so many documents, whatever the filter finds?
 pub(super) fn bounded(stages: &[Vec<u8>]) -> bool {
-    let before = ["$project", "$set", "$addFields", "$unset", "$replaceRoot", "$replaceWith", "$unwind", "$lookup"];
+    let before = [HIDE, "$project", "$set", "$addFields", "$unset", "$replaceRoot", "$replaceWith", "$unwind", "$lookup"];
     let small = |e: &El| e.as_i64().is_some_and(|n| n <= LARGE as i64 / 10);
     let next = stages.iter().filter_map(|s| iter(s).next()).find(|e| !(before.iter().any(|b| b.as_bytes() == e.key) || e.key == b"$skip" && small(e)));
     next.is_some_and(|e| e.key == b"$limit" && small(&e) || e.key == b"$sample" && (e.t != DOC || get(e.v, b"size").is_none_or(|n| small(&n))))
@@ -238,7 +239,7 @@ mod tests {
             r#"{"$sort":{"mail":1}}"#,
             r#"{"$project":{"mail":1}}"#,
         ] {
-            assert_eq!(first(after), "$unset", "{after}");
+            assert_eq!(first(after), HIDE, "{after}");
         }
     }
     #[test]

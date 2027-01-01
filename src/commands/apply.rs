@@ -242,6 +242,7 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         }
         (_, None) => return trouble(),
         (_, Some(rid)) => {
+            d.sound(log, rid)?;
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
             if get(&new, b"_id").is_some_and(|x| (x.t, x.v) != (id.t, id.v)) && d.doc(log, rid).and_then(|old| get(old, b"_id")).is_some_and(|x| (x.t, x.v) == (id.t, id.v)) {
                 return err(ID_MISMATCH, "in Collection::updateDocument _id mismatch");

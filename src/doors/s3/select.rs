@@ -187,7 +187,7 @@ pub fn select(c: &mut Call) -> Result<Answer, No> {
         return Err(wrong("UnsupportedRangeHeader", "A query has a ScanRange in its body, and no header Range."));
     }
     let q = Question::read(&body(c)?)?;
-    let place = Place::take().ok_or_else(busy)?;
+    let place = Place::take(&c.signed.key.behind()).ok_or_else(busy)?;
     let mut place = Some(place);
     for _ in 0..5 {
         let card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;

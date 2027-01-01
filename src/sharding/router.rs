@@ -26,6 +26,7 @@ pub use send::{again, at_first, command, know_shards, pass_on, send_all, sharded
 pub use session::{moment, options, options_of, resume};
 pub use catalog::{everywhere, spread};
 pub use pipeline::other;
+pub use super::permit::fresh;
 pub use write::{Act, write};
 use send::R;
 use session::keep_options;

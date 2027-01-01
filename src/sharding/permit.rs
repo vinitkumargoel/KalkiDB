@@ -3,14 +3,14 @@
 use crate::types::bson::*;
 use crate::commands::cmd::{self, Cx, Server};
 use crate::base::err::*;
-use crate::storage::people::{Role, User};
+use crate::storage::people::{BY_CERT, Role, User};
 use crate::pipeline::parse::{self, At};
 use crate::commands::rights::On;
 use crate::commands::table::{AtRouter, Need};
 use crate::commands::{admin, bulk, explain, upkeep, users};
 use std::hash::Hasher;
 use std::sync::atomic::Ordering::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// For a router: the users and roles, unless it has them.
 pub fn users_of(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
@@ -34,8 +34,12 @@ pub fn learn(srv: &Server) -> Res<()> {
         o.i64("_users", srv.cluster().rights.load(Acquire));
         srv.cluster().put_common(o, "admin");
     });
+    let asked = Instant::now();
     let d = srv.cluster().config()?.ask(&ask, Duration::from_secs(5))?;
-    let (Some(u), Some(r)) = (get(&d, b"users"), get(&d, b"roles")) else { return Ok(()) };
+    let (Some(u), Some(r)) = (get(&d, b"users"), get(&d, b"roles")) else {
+        *srv.cluster().rights_at.write().unwrap() = asked;
+        return Ok(());
+    };
     let odd = || Err { code: UNKNOWN_ERROR, msg: "the config servers have users or roles that this router does not understand".into(), extra: vec![] };
     let users: Vec<User> = u.items().map(|d| User::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
     let roles: Vec<Role> = r.items().map(|d| Role::parse(d.v)).collect::<Option<_>>().ok_or_else(odd)?;
@@ -45,7 +49,28 @@ pub fn learn(srv: &Server) -> Res<()> {
     let now = srv.db.catalog()?.users.clone();
     users::gone(srv, &old, &now);
     srv.cluster().rights.store(opt_int(&d, "ver", 0), Release);
+    *srv.cluster().rights_at.write().unwrap() = asked;
     Ok(())
+}
+/// For so long a router goes by the users and roles that it knows while it can't reach the config servers. Who was dropped or lost a role since
+/// must not go on for longer.
+const OLDEST: Duration = Duration::from_secs(30);
+/// Refuses to go by users and roles that are older than that, after another try.
+pub fn fresh(cx: &mut Cx) -> Res<()> {
+    let old = |srv: &Server| srv.cluster().rights_at.read().unwrap().elapsed() > OLDEST;
+    if !old(cx.srv) {
+        return Ok(());
+    }
+    cx.run.heavy()?;
+    match learn(cx.srv) {
+        Err(e) if old(cx.srv) => err(FAILED_TO_SATISFY_READ_PREFERENCE, format!("the config servers could not be reached for a while, so this router does not know whether the user still has its rights: {}", e.msg)),
+        _ => Ok(()),
+    }
+}
+/// The same when somebody signs in: the newest users, or for a while those that are known.
+fn meet(cx: &mut Cx) -> Res<()> {
+    cx.run.heavy()?;
+    if learn(cx.srv).is_err() { fresh(cx) } else { Ok(()) }
 }
 /// Says to the config servers who asks for a command.
 pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
@@ -63,6 +88,21 @@ pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
                 if let Some(id) = cx.sess.ids.get(i) {
                     o.bin("id", 4, id);
                 }
+                // nobody else knows what the certificate says, and this router has checked it
+                if cx.sess.ids == [BY_CERT]
+                    && let Some(c) = &cx.sess.cert
+                {
+                    let role = |r: &(String, String)| {
+                        V::own(
+                            DOC,
+                            doc(|o| {
+                                o.str("role", &r.0);
+                                o.str("db", &r.1);
+                            }),
+                        )
+                    };
+                    o.raw(ARRAY, b"roles", &V::array(c.roles.iter().map(role)).b);
+                }
             }),
         )
     });
@@ -75,15 +115,8 @@ pub fn put_user(cx: &Cx, o: &mut Vec<u8>) {
 pub fn check(cx: &mut Cx) -> Res<()> {
     let b = cx.body;
     match cx.name {
-        "saslStart" | "authenticate" => {
-            cx.run.heavy()?;
-            // when they cannot be reached, those known have to do
-            let _ = learn(cx.srv);
-        }
-        "hello" | "isMaster" if get(b, b"speculativeAuthenticate").is_some() => {
-            cx.run.heavy()?;
-            let _ = learn(cx.srv);
-        }
+        "saslStart" | "authenticate" => meet(cx)?,
+        "hello" | "isMaster" if get(b, b"speculativeAuthenticate").is_some() => meet(cx)?,
         _ if !cx.srv.auth => {}
         "aggregate" => {
             let at = At { db: cx.db, coll: cx.arg.as_str() };

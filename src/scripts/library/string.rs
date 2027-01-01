@@ -264,7 +264,7 @@ pub(super) static STRING_PROTO: &[Spec] = &[
     }),
     f("toWellFormed", 0, |js, this, _| {
         let s = text_of(js, this, "toWellFormed")?;
-        let t = js.string(s);
+        let t = js.string(s)?;
         js.str(&t)
     }),
     f("split", 2, matching::split),

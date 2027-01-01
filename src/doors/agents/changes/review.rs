@@ -148,6 +148,9 @@ fn may_decide(srv: &Server, sess: &mut Session, body: &[u8], d: &[u8], yes: bool
         if a.key.stopped || a.key.expired() {
             return bad("This agent has been stopped or its key has expired, so its changes can't be approved.");
         }
+        if opt_str(d, "keyMark").is_some_and(|m| m != a.key.mark()) {
+            return bad("This was asked for with a key that has been replaced since, perhaps because somebody else had it. Refuse it, and let the agent ask again.");
+        }
         if a.may_change(&db, &coll, opt_int(d, "kind", 9) as usize) == Mode::Off {
             return bad("This agent may not do that any more. Change what it may do first.");
         }

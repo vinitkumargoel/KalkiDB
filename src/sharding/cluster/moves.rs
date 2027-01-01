@@ -254,6 +254,7 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             &from,
             &doc(|o| {
                 o.str("drop", coll);
+                o.bool("_quiet", true);
                 put_majority(o);
                 o.str("$db", name);
             }),
@@ -331,7 +332,7 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
                 op.stop_writes()?;
             }
             let ns = format!("{db}.{}", e.name);
-            op.mark(from, &ns, &e.uuid, &key.end(false), &key.end(true), false)?;
+            op.mark(from, &ns, &e.uuid, &key.end(false), &key.end(true), false, false)?;
             fetch.push(Fetch { ns, into: None, from: from.into(), to: to.into(), uuid: e.uuid.clone(), range: range(&whole, &[(&key.end(false), &key.end(true))], false) });
         }
         moved.append(&mut new);

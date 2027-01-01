@@ -120,6 +120,10 @@ pub fn last() -> (u64, u32) {
 pub fn marks(marks: u32) -> u32 {
     NOW.with_borrow_mut(|n| std::mem::replace(&mut n.marks, marks))
 }
+/// The next change gives the whole document.
+pub fn whole() {
+    told(Told::Whole);
+}
 /// The next change is the one of which this was told.
 pub fn told(t: Told) {
     NOW.with_borrow_mut(|n| n.told = t);
@@ -452,6 +456,11 @@ pub fn indexed(c: &Coll, def: &[u8]) {
 }
 pub fn unindexed(c: &Coll, def: &[u8]) {
     about(c, "dropIndexes", Some(def.to_vec()), |o| o.str("index", opt_str(def, "name").unwrap_or("")));
+}
+/// Is this a note of commands that only take collections or indexes away? Then it makes room, as a delete does.
+pub fn only_drops(note: &[u8]) -> bool {
+    let first = |c: &El| get(c.v, b"o").and_then(|o| iter(o.v).next().map(|e| [&b"drop"[..], b"dropIndexes", b"dropDatabase"].contains(&e.key)));
+    get(note, b"cmds").is_some_and(|c| c.items().next().is_some() && c.items().all(|c| first(&c) == Some(true)))
 }
 /// Finds the record with this optime.
 pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {

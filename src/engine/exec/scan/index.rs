@@ -52,6 +52,9 @@ impl Scan {
             return err(QUERY_PLAN_KILLED, format!("query plan killed :: index '{name}' dropped"));
         };
         at.born = ix.born;
+        if ix.multikey && self.seen.is_none() {
+            self.seen = Some(HashSet::new()); // the first array has come after the plan was made
+        }
         if *skip > 0 && !at.begun {
             at.span = ix.hop(*skip, ranges, at.span.as_ref(), back);
             if at.span.as_ref().is_some_and(|(lo, hi)| lo >= hi) {

@@ -32,6 +32,8 @@ pub struct Kept {
     /// Where the first copy ended, until a majority has everything up to there. The documents were copied as they were at
     /// some time before that, so this member can't go back to an earlier place.
     pub copied: Option<u64>,
+    /// How many first copies have begun since one came to its end.
+    pub(super) tries: i64,
     /// It has been primary since then, so what it has may be nowhere else.
     pub led: bool,
     /// What replSetResizeOplog has set: megabytes and hours.
@@ -59,6 +61,7 @@ impl Kept {
             hours: get(d, b"hours").map(|v| v.as_f64()),
             copying: [Copying::No, Copying::Half].into_iter().find(|c| *c as i64 == opt_int(d, "copying", 0)).unwrap_or(Copying::Aside),
             copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64),
+            tries: opt_int(d, "tries", 0),
             led: opt_bool(d, "led", false),
         })
     }
@@ -90,6 +93,9 @@ impl Kept {
             if let Some(c) = self.copied {
                 o.i64("copied", c as i64);
                 o.bool("led", self.led);
+            }
+            if self.tries != 0 {
+                o.i64("tries", self.tries);
             }
             self.size.iter().for_each(|&n| o.i64("size", n));
             self.hours.iter().for_each(|&h| o.f64("hours", h));

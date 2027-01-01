@@ -527,7 +527,9 @@ pub fn after(sess: &Session, sent: Option<(&[u8], &[(&str, &[u8])])>, again: boo
         && let Some(m) = MET.take()
         && !again
     {
-        failed(sess, sent.unwrap_or((EMPTY, &[])), m, (recent::clock() - r.since) / 1000);
+        // (what could not be read has not run)
+        let ms = if r.since == 0 { 0 } else { (recent::clock() - r.since) / 1000 };
+        failed(sess, sent.unwrap_or((EMPTY, &[])), m, ms);
     }
 }
 fn ctx(sess: &Session) -> String {

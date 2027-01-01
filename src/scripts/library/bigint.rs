@@ -35,7 +35,7 @@ pub(super) fn to_big(js: &mut Js, v: Val) -> R<Val> {
         Num(d) => js.new_big(Some(d as i128).filter(|_| d.abs() < 1.7e38)),
         Bool(b) => js.new_big(Some(b as i128)),
         Str(s) => {
-            let t = js.string(s);
+            let t = js.string(s)?;
             match read_big(&t) {
                 Some(n) => js.new_big(Some(n)),
                 None => js.throw(Class::SyntaxError, "invalid BigInt syntax"),

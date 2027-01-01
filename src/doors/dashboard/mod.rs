@@ -20,6 +20,7 @@ use crate::commands::{history, kept, recent, status};
 use crate::doors::http::apps;
 use crate::network::proxies::Proxies;
 use crate::doors::run::{self, Known};
+use crate::doors::shares::Shares;
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::doors::{agents, http};
 use crate::storage::people::User;
@@ -40,6 +41,10 @@ const FILE: &str = "application/octet-stream";
 /// The name of its sessions, as other tools show it.
 const NAME: &str = "KalkiDB dashboard";
 const RULES: Rules = Rules { most: 32, most_idle: 4, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(10), programs: None };
+
+/// Requests that are on their way in, and answers on their way out.
+static HELD: Shares = Shares::new(8, 64 << 20, 1 << 30, MAX_MSG);
+const FULL: &str = "The server has too little memory left for this now. Try again in a few seconds.";
 
 /// Where agents and programs come in, for the dashboard to show.
 #[derive(Default)]
@@ -118,11 +123,19 @@ impl Service for Dashboard {
         if let Some(a) = another(r, user.as_ref()).filter(|_| r.path != "/api/state") {
             return Ok(a);
         }
+        let mut came = 0;
         let most = if srv.auth && user.is_none() { MAX_STRANGER } else { MAX_MSG };
         if r.len > most {
             return Ok(refuse("413 Content Too Large", "This is larger than the server takes."));
         }
-        let body = v.body(r.len)?;
+        // (small ones take no room, so that large ones can't keep them out)
+        let who = user.as_ref().map_or_else(|| v.peer().client.to_string(), |u| format!("{}@{}", u.0.0, u.0.1));
+        let mut share = HELD.of(who);
+        let body = v.body_within(r, most, &mut |n| {
+            came += n;
+            share.set(came.saturating_sub(MAX_STRANGER))
+        })?;
+        let Some(body) = body else { return Ok(refuse("503 Service Unavailable", FULL)) };
         let body = if r.len == 0 { EMPTY } else { &body[..] };
         v.stay(!r.last);
         if validate_sent(body).map_or(true, |d| d.len() != body.len()) {
@@ -130,7 +143,13 @@ impl Service for Dashboard {
         }
         let (peer, safe) = (self.peer(v, r), self.safe(v, r));
         let ask = Ask { board: self, srv: &srv, visit: v, peer, safe, r, body, local, user };
-        Ok(ask.answer())
+        let a = ask.answer();
+        // (an answer stays in memory until it is taken, and what was asked is done with)
+        if !share.set(a.body.len().saturating_sub(MAX_STRANGER)) {
+            return Ok(refuse("503 Service Unavailable", FULL));
+        }
+        v.hold(share);
+        Ok(a)
     }
 }
 
@@ -160,6 +179,9 @@ impl Dashboard {
         }
         let mut sess = run::session(&srv, NAME, &self.peer(v, r), user.as_ref());
         (sess.person, sess.safe) = (true, self.safe(v, r));
+        if let Some(a) = behind(&srv, &mut sess) {
+            return Ok(a);
+        }
         if !comes {
             return Ok(stored::send(v, r, &mut sess));
         }
@@ -198,6 +220,14 @@ impl Dashboard {
     }
 }
 
+/// The answer of a member that may not have heard yet who was dropped and what was closed. Whoever looks after the server still comes in, to see
+/// what is wrong with it.
+fn behind(srv: &Arc<Server>, sess: &mut Session) -> Option<Answer> {
+    if !srv.auth || !crate::replication::files::too_old(srv) || run::with_rights(srv, sess, EMPTY, "admin", |cx| cx.need(On::Cluster, "replSetGetStatus")).is_ok() {
+        return None;
+    }
+    Some(refuse("503 Service Unavailable", "This member of the replica set has not had the newest data for a while. Ask another one."))
+}
 /// A request for data, and who sent it.
 struct Ask<'a> {
     board: &'a Dashboard,
@@ -220,7 +250,12 @@ impl Ask<'_> {
             "/api/signin" => return self.sign_in(),
             "/api/first" => return self.first_user(),
             _ if self.srv.auth && self.user.is_none() => return refuse("401 Unauthorized", "Sign in first."),
-            _ => {}
+            "/api/signout" => {}
+            _ => {
+                if let Some(a) = behind(self.srv, &mut self.session()) {
+                    return a;
+                }
+            }
         }
         match &self.r.path[..] {
             "/api/command" => self.command(true),

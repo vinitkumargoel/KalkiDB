@@ -373,7 +373,7 @@ fn projection_of(stage: &[u8]) -> Option<Vec<u8>> {
     match (p.key, p.t) {
         (b"$project", DOC) => Some(p.v.to_vec()),
         (b"$unset", STR) => Some(doc(|o| o.i32(p.as_str().unwrap_or(""), 0))),
-        (b"$unset", ARRAY) => Some(doc(|o| p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)))),
+        (b"$unset" | b"$_hide", ARRAY) => Some(doc(|o| p.items().filter_map(|x| x.as_str()).for_each(|k| o.i32(k, 0)))),
         _ => None,
     }
 }

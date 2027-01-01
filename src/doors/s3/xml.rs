@@ -2,11 +2,9 @@
 use super::Call;
 use super::incoming::Incoming;
 use super::no::{No, busy, no};
+use crate::doors::shares::{Share, Shares};
 use crate::doors::web_server::{Answer, Method, answer};
-use crate::base::sys;
 use std::io::Read;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering::*};
 
 /// Can this stand in XML as it is? A name of a file can have others.
 pub fn fits(c: char) -> bool {
@@ -61,25 +59,8 @@ fn most(c: &Call) -> u64 {
 pub fn malformed() -> No {
     no("400 Bad Request", "MalformedXML", "The XML in this request can't be read, or is not what this kind of request has.")
 }
-/// The bodies that are in memory now, but for the first bytes of each.
-static HELD: AtomicU64 = AtomicU64::new(0);
-/// All together may have so much: a part of the memory of this machine.
-static MOST_HELD: LazyLock<u64> = LazyLock::new(|| (sys::memory() / 32).clamp(32 << 20, 256 << 20));
-/// The room of one of them.
-struct Share(u64);
-impl Share {
-    /// One that has so many bytes now. (Small ones take none, so that large ones can't keep them out.)
-    fn grow(&mut self, len: usize) -> bool {
-        let more = (len as u64).saturating_sub(MOST_TO_READ).saturating_sub(self.0);
-        self.0 += more;
-        more == 0 || HELD.fetch_add(more, Relaxed) + more <= *MOST_HELD
-    }
-}
-impl Drop for Share {
-    fn drop(&mut self) {
-        HELD.fetch_sub(self.0, Relaxed);
-    }
-}
+/// The bodies that are in memory now, but for the first bytes of each: small ones take none, so that large ones can't keep them out.
+static HELD: Shares = Shares::new(32, 32 << 20, 256 << 20, MOST as usize + (64 << 10));
 /// The body of a request as text.
 pub struct Text(String, #[allow(unused)] Share);
 impl std::ops::Deref for Text {
@@ -96,14 +77,15 @@ pub fn body(c: &mut Call) -> Result<Text, No> {
         return Err(large());
     }
     let mut from = Incoming::new(c.v, c.r, &c.signed)?;
-    let (mut b, mut share, mut part) = (vec![], Share(0), vec![0; 16 << 10]);
+    let who = if c.signed.key.id.is_empty() { c.peer.client.to_string() } else { c.signed.key.id.clone() };
+    let (mut b, mut share, mut part) = (vec![], HELD.of(who), vec![0; 16 << 10]);
     loop {
         let n = from.read(&mut part)?;
         if n == 0 {
             break;
         }
         // (as much as has come, not as was announced)
-        if !share.grow(b.len() + n) {
+        if !share.set((b.len() + n).saturating_sub(MOST_TO_READ as usize)) {
             return Err(busy());
         }
         b.extend_from_slice(&part[..n]);

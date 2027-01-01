@@ -198,19 +198,26 @@ pub fn explained(cx: &Cx, mut e: Err) -> Err {
 fn own_db(db: &str) -> bool {
     matches!(db, "admin" | "config" | "local")
 }
+/// Is this collection in another one?
+fn elsewhere(ns: &str) -> bool {
+    ns.split_once('.').is_some_and(|(db, _)| !own_db(db))
+}
 /// Does a command that is sent to one of those name a collection of another database?
 fn reaches_out(body: &[u8]) -> bool {
-    let other = |ns: &str| ns.split_once('.').is_some_and(|(db, _)| !own_db(db));
+    let other = elsewhere;
     fn names_db(d: &[u8]) -> bool {
         iter(d).any(|e| e.key == b"db" && e.as_str().is_some_and(|db| !own_db(db)) || matches!(e.t, DOC | ARRAY) && names_db(e.v))
     }
+    // one command may read the changes of all databases and name none
+    let follows_all = |p: &El| p.items().filter_map(|s| get(s.v, b"$changeStream")).any(|c| c.t == DOC && opt_bool(c.v, "allChangesForCluster", false));
     let Some(first) = iter(body).next() else { return false };
     let inner = if first.t == DOC { first.v } else { EMPTY };
     match first.key {
         b"explain" => opt_str(inner, "$db").is_some_and(|db| !own_db(db)) || reaches_out(inner),
+        // (what comes beside the body is looked at by who calls this)
         b"bulkWrite" => get(body, b"nsInfo").iter().flat_map(|a| a.items()).any(|n| opt_str(n.v, "ns").is_some_and(other)),
         b"renameCollection" => [first.as_str(), opt_str(body, "to")].into_iter().flatten().any(other),
-        b"aggregate" | b"mapReduce" | b"mapreduce" => iter(body).any(|e| matches!(e.key, b"pipeline" | b"out") && matches!(e.t, DOC | ARRAY) && names_db(e.v)),
+        b"aggregate" | b"mapReduce" | b"mapreduce" => iter(body).any(|e| matches!(e.key, b"pipeline" | b"out") && matches!(e.t, DOC | ARRAY) && (names_db(e.v) || follows_all(&e))),
         b"applyOps" => get(body, b"applyOps").iter().flat_map(|a| a.items()).any(|n| opt_str(n.v, "ns").is_some_and(other)),
         b"dataSize" | b"datasize" => first.as_str().is_some_and(other),
         _ => false,
@@ -221,7 +228,7 @@ fn reaches_out(body: &[u8]) -> bool {
 /// right that MongoDB has for that.
 fn past_the_router(cx: &Cx) -> Res<()> {
     const HARMLESS: [&str; 20] = ["getMore", "killCursors", "commitTransaction", "abortTransaction", "refreshSessions", "startSession", "endSessions", "killSessions", "logout", "whatsmyuri", "currentOp", "killOp", "buildInfo", "features", "listDatabases", "usersInfo", "rolesInfo", "validateDBMetadata", "profile", "manageApiKeys"];
-    if !cx.srv.auth || cx.own_server() || cx.sess.acts || own_db(cx.db) && !reaches_out(cx.body) || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
+    if !cx.srv.auth || cx.own_server() || cx.sess.acts || own_db(cx.db) && !reaches_out(cx.body) && !cx.named_ns().iter().any(|n| elsewhere(n)) || HARMLESS.contains(&cx.name) || cx.command.need() == Need::None {
         return Ok(());
     }
     if cx.srv.cluster().config().is_err() || cx.may(&On::Cluster, "issueDirectShardOperations") {

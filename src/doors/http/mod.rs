@@ -20,7 +20,7 @@ use crate::doors::web_server::{self, Answer, MAX_WASTE, Method, Peer, Programs, 
 use crate::types::bson::*;
 use apps::App;
 use places::{MAX_BODY, Places, Room, Running};
-use replies::{BSON, busy, health, reads, refuse, status, too_many, write};
+use replies::{BSON, behind, busy, health, reads, refuse, status, too_many, write};
 use runner::{COMMANDS, Caller, Runner, check, in_order, name_of};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -83,8 +83,12 @@ impl Door {
             }
             return Err(no("This is no key of this database."));
         };
-        let Some(barred) = a.key.barred(&cat, peer.client, peer.server) else { return Ok(a) };
+        let barred = a.key.barred(&cat, peer.client, peer.server);
         drop(cat);
+        let Some(barred) = barred else {
+            // (a key may have been deleted or stopped, and this member doesn't know of it)
+            return if crate::replication::files::too_old(srv) { Err(behind(r)) } else { Ok(a) };
+        };
         let why = match barred {
             Barred::Stopped => "This key has been stopped.",
             Barred::Expired => "This key has expired.",

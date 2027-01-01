@@ -44,7 +44,9 @@ pub const MOST: i64 = 7 * 86_400;
 pub const MOST_OF_USER: i64 = 12 * 3600;
 /// The longest policy, in characters, as in S3.
 pub const LONGEST: usize = 2048;
-/// So many can be ended early at a time.
+/// So many can be ended early at a time, of those of one key or user, and by all who end their own. Whoever looks after the keys can end
+/// as many again.
+const MOST_ENDED_EACH: usize = 250;
 const MOST_ENDED: usize = 5000;
 
 /// What a key has that is temporary.
@@ -242,10 +244,12 @@ struct Ended {
     at: i64,
     /// Nothing that is meant lasts longer.
     until: i64,
+    /// The parent of the temporary key, if this server knew it.
+    of: String,
 }
 fn ended(d: &[u8]) -> Vec<Ended> {
     let time = |e: &El, k: &[u8]| get(e.v, k).filter(|t| t.t == DATE).map_or(0, |t| t.millis());
-    get(d, b"ended").filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter_map(|e| Some(Ended { what: opt_str(e.v, "what")?.into(), at: time(&e, b"at"), until: time(&e, b"until") })).collect()
+    get(d, b"ended").filter(|l| l.t == ARRAY).iter().flat_map(|l| l.items()).filter_map(|e| Some(Ended { what: opt_str(e.v, "what")?.into(), at: time(&e, b"at"), until: time(&e, b"until"), of: opt_str(e.v, "of").unwrap_or("").into() })).collect()
 }
 fn is_ended(srv: &Server, id: &str, parent: &Parent, made: i64) -> Result<bool, No> {
     let cat = srv.db.catalog()?;
@@ -288,6 +292,9 @@ fn keep(srv: &Server, f: impl FnOnce(&mut Vec<Ended>) -> Res<()>) -> Res<()> {
                     o.str("what", &e.what);
                     o.date("at", e.at);
                     o.date("until", e.until);
+                    if !e.of.is_empty() {
+                        o.str("of", &e.of);
+                    }
                 }),
             )
         };
@@ -300,19 +307,26 @@ fn keep(srv: &Server, f: impl FnOnce(&mut Vec<Ended>) -> Res<()>) -> Res<()> {
     });
     ask_for_key(srv, &mut run::own_session(srv), &body).map(|_| ())
 }
-/// Ends one early, by its id, or all that this parent has now.
-pub fn end(srv: &Server, what: &str, until: i64) -> Res<()> {
-    keep(srv, |all| {
-        all.retain(|e| e.what != what);
-        if all.len() >= MOST_ENDED {
-            return bad(format!("{MOST_ENDED} temporary keys have been ended early already. Stop the key or change the user that they come from."));
-        }
-        all.push(Ended { what: what.into(), at: now_ms(), until });
-        Ok(())
-    })?;
+/// Ends one early, by its id, or all that this parent has now. `of`: the parent, if that is known. `own`: it is the parent who ends it.
+pub fn end(srv: &Server, what: &str, of: &str, own: bool, until: i64) -> Res<()> {
+    keep(srv, |all| add_ended(all, what, of, own, until))?;
     for (id, s) in lock(&SEEN).iter_mut() {
         s.ended |= id == what || s.parent.name() == what;
     }
+    Ok(())
+}
+
+fn add_ended(all: &mut Vec<Ended>, what: &str, of: &str, own: bool, until: i64) -> Res<()> {
+    let whole = what == of;
+    // (with all of them ended, nobody needs to remember single ones)
+    all.retain(|e| e.what != what && !(whole && e.of == of));
+    if !whole && !of.is_empty() && all.iter().filter(|e| e.of == of).count() >= MOST_ENDED_EACH {
+        return bad(format!("{MOST_ENDED_EACH} temporary keys of {of} have been ended early already. End all of them that there are now, with of: \"{of}\"."));
+    }
+    if all.len() >= if own { MOST_ENDED } else { 2 * MOST_ENDED } {
+        return bad(format!("{} temporary keys have been ended early already. Stop the key or change the user that they come from.", all.len()));
+    }
+    all.push(Ended { what: what.into(), at: now_ms(), until, of: of.into() });
     Ok(())
 }
 
@@ -356,6 +370,19 @@ pub fn tell(m: &Made, name: &str, parent: &Parent, from: IpAddr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nobody_keeps_others_from_ending_theirs() {
+        let mut all = vec![];
+        let mut ends = |what: &str, of: &str, own| add_ended(&mut all, what, of, own, i64::MAX).is_ok();
+        assert_eq!((0..MOST_ENDED_EACH + 50).filter(|n| ends(&format!("K{n}"), "eve@a", true)).count(), MOST_ENDED_EACH);
+        // (the others can, and so can eve, all at once)
+        assert!(ends("X", "ann@a", true) && ends("eve@a", "eve@a", true) && ends("K1", "eve@a", true));
+        assert_eq!(all.len(), 3);
+        for n in 0..MOST_ENDED {
+            _ = add_ended(&mut all, &format!("L{n}"), &format!("u{n}@a"), true, i64::MAX);
+        }
+        assert!(add_ended(&mut all, "M", "ann@a", true, i64::MAX).is_err() && add_ended(&mut all, "M", "ann@a", false, i64::MAX).is_ok());
+    }
     fn made(by: &[u8; 32], w: &Wish) -> Made {
         make(by, &Parent::Key("KALKIX".into()), [3; 16], MOST, None, w).unwrap_or_else(|e| panic!("{e:?}"))
     }

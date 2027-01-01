@@ -28,9 +28,17 @@ impl Reached {
         match w {
             W::N(n) => (0..self.0.len()).filter(|&i| there(i)).count() as i64 >= *n,
             W::Mode(m) if m == "majority" => false,
-            W::Mode(m) => c.modes.iter().find(|x| x.0 == *m).is_none_or(|x| tags(&x.1)),
+            W::Mode(m) => c.modes.iter().find(|x| x.0 == *m).is_some_and(|x| tags(&x.1)),
             W::Tags(t) => tags(t),
         }
+    }
+}
+
+/// A named concern has to be in the configuration.
+fn known_mode(c: &Config, w: &W) -> Res<()> {
+    match w {
+        W::Mode(m) if m != "majority" && !c.modes.iter().any(|x| x.0 == *m) => err(UNKNOWN_REPL_WRITE_CONCERN, format!("No write concern mode named '{m}' found in replica set configuration")),
+        _ => Ok(()),
     }
 }
 
@@ -93,6 +101,9 @@ impl Repl {
             return Some(err(STEPPED_DOWN, "Primary stepped down while waiting for replication"));
         }
         let c = st.kept.config.as_ref()?;
+        if let Err(e) = known_mode(c, &w.concern.w) {
+            return Some(Err(e)); // another configuration has taken it away since
+        }
         self.reached(srv, &st, w.concern.j).meets(c, &w.concern.w, w.ts).then_some(Ok(()))
     }
     /// There is something new to report.
@@ -135,8 +146,7 @@ impl Repl {
         match w {
             W::N(n) if *n > data.count() as i64 => short(),
             W::N(_) => Ok(()),
-            W::Mode(m) if m == "majority" || c.modes.iter().any(|x| x.0 == *m) => Ok(()),
-            W::Mode(m) => err(UNKNOWN_REPL_WRITE_CONCERN, format!("No write concern mode named '{m}' found in replica set configuration")),
+            W::Mode(_) => known_mode(c, w),
             W::Tags(t) => {
                 if let Some((k, _)) = t.iter().find(|t| values(&t.0) == 0) {
                     return err(NO_SUCH_KEY, format!("No replica set tag key {k} in config"));
@@ -213,5 +223,7 @@ mod tests {
         // two members in one room are one value of the tag
         assert!(at.meets(&c, &room(1), 7) && !at.meets(&c, &room(2), 7) && at.meets(&c, &room(2), 5));
         assert!(!at.meets(&c, &W::Mode("majority".into()), 1));
+        // nor does one that the configuration does not have
+        assert!(!at.meets(&c, &W::Mode("gone".into()), 1) && known_mode(&c, &W::Mode("gone".into())).is_err());
     }
 }

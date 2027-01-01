@@ -201,8 +201,14 @@ impl Ids {
                 assert!(!cfg!(feature = "tiny-segments") || !self.off(rid).is_some_and(|off| get(log.rec(off).data, b"_id").is_some_and(|e| e.same(id))), "an _id outside of its span");
                 continue;
             }
-            if self.off(rid).is_some_and(|off| get(log.rec(off).data, b"_id").is_some_and(|e| e.same(id))) {
-                return Some(rid);
+            if let Some(off) = self.off(rid) {
+                if get(log.rec(off).data, b"_id").is_some_and(|e| e.same(id)) {
+                    return Some(rid);
+                }
+                // (it may be the one, and nobody can tell)
+                if log.is_hurt(off) {
+                    crate::base::work::met_hurt(off);
+                }
             }
         }
         None

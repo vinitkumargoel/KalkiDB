@@ -246,7 +246,7 @@ fn place(ns: &str) -> Place<'_> {
 }
 impl Stream {
     pub fn open(db: &Db, past: Past, dbname: &str, coll: Option<&str>, spec: &El) -> Res<Stream> {
-        let Asked { all, full, same, before, expanded, system, raw, from, at } = Asked::read(dbname, coll, spec)?;
+        let Asked { all, full, same, before, expanded, system, raw, from, at, .. } = Asked::read(dbname, coll, spec)?;
         if !db.log.replicated() {
             return err(40573, "The $changeStream stage is only supported on replica sets");
         }
@@ -604,6 +604,9 @@ impl Feed for Stream {
     }
     fn ended(&self) -> bool {
         self.ended
+    }
+    fn splits(&self) -> bool {
+        self.at > 0 // the router does, which has the whole pipeline
     }
     /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
     fn watches(&self) -> Option<(&str, u64)> {

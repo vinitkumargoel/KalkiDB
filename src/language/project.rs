@@ -44,6 +44,8 @@ pub struct Proj {
     places: Places,
     /// See keep_places.
     leaves: bool,
+    /// What it takes out is for nobody to see, so a field whose own name has dots and reads like the path goes too.
+    whole: bool,
     /// The filters behind it of which a part stands in front of it already.
     pub led: Vec<String>,
 }
@@ -397,7 +399,7 @@ impl Proj {
         let mut all = vec![];
         let mut n = vec![];
         added(d.v, "", d, &mut all).and_then(|_| all.iter().try_for_each(|(p, e)| put(&mut n, p, Child::Expr(expr::parse(e)?)))).map_err(|e| invalid(stage, e))?;
-        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
+        Ok(Proj { mode: Mode::Add, n, first: false, last: vec![], places: Places::None, leaves: false, whole: false, led: vec![] })
     }
     pub fn unset(e: &El) -> Res<Proj> {
         const WANT: &str = "$unset specification must be a string or an array";
@@ -416,7 +418,23 @@ impl Proj {
         let mut n = vec![];
         let mut drop = |k: &str| positional(k).and_then(|_| put(&mut n, k, Child::Drop));
         v.iter().try_for_each(|x| drop(key_str(x.str_bytes())?)).map_err(|e| invalid("$unset", e))?;
-        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] })
+        Ok(Proj { mode: Mode::Exclude, n, first: false, last: vec![], places: Places::None, leaves: false, whole: false, led: vec![] })
+    }
+    /// For fields that are hidden from whoever asks.
+    pub fn hide(e: &El) -> Res<Proj> {
+        Ok(Proj { whole: true, ..Proj::unset(e)? })
+    }
+    /// The rule for a field whose name is several steps of a path in one.
+    fn joined<'n>(&self, n: &'n Node, key: &[u8]) -> Option<&'n Child> {
+        let at = key.iter().position(|b| *b == b'.')?;
+        match n.iter().find(|x| *x.0 == key[..at]) {
+            Some((_, Child::Drop)) => Some(&Child::Drop),
+            Some((_, Child::Sub(s))) => {
+                let rest = &key[at + 1..];
+                s.iter().find(|x| *x.0 == *rest).map(|x| &x.1).or_else(|| self.joined(s, rest))
+            }
+            _ => None,
+        }
     }
     /// `find` allows $slice, $elemMatch and positional projections.
     pub fn parse(d: &[u8], find: bool) -> Res<Proj> {
@@ -435,7 +453,7 @@ impl Proj {
         if include && c.id.is_none() && !n.iter().any(|x| &*x.0 == b"_id") {
             n.insert(0, (b"_id"[..].into(), Child::Keep));
         }
-        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![], places: Places::None, leaves: false, led: vec![] })
+        Ok(Proj { mode: if include { Mode::Include } else { Mode::Exclude }, n, first: c.first, last: vec![], places: Places::None, leaves: false, whole: false, led: vec![] })
     }
     pub fn positional(&self) -> bool {
         self.first
@@ -510,6 +528,10 @@ impl Proj {
                     t.get(e.key).copied()
                 }
                 None => n.iter().enumerate().find(|(_, x)| *x.0 == *e.key && !computed(x)).map(|(i, x)| (i, &x.1)),
+            };
+            let found = match found {
+                None if self.whole => self.joined(n, e.key).map(|c| (64, c)), // (none of the numbers that count)
+                f => f,
             };
             let Some((i, ch)) = found else {
                 if self.mode != Mode::Include {
@@ -698,6 +720,9 @@ impl Proj {
     }
     /// Its rules, if none is about what is inside a field. Where the fields then stand it doesn't tell.
     pub fn top(&self) -> Option<Vec<(&[u8], Top<'_>)>> {
+        if self.whole {
+            return None;
+        }
         let rule = |c| match c {
             &Child::Keep => Some(Top::Keep),
             &Child::Drop => Some(Top::Drop),
@@ -712,13 +737,13 @@ impl Proj {
     }
     /// What makes a document of nothing but these fields.
     pub fn made_of(f: Vec<(Box<[u8]>, Ex)>) -> Proj {
-        Proj { mode: Mode::Include, n: f.into_iter().map(|(k, x)| (k, Child::Expr(x))).collect(), first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
+        Proj { mode: Mode::Include, n: f.into_iter().map(|(k, x)| (k, Child::Expr(x))).collect(), first: false, last: vec![], places: Places::None, leaves: false, whole: false, led: vec![] }
     }
     /// An inclusion of these fields and _id.
     pub fn only(names: &[String]) -> Proj {
         let id = Some("_id").filter(|i| !names.iter().any(|n| n == i));
         let n = id.into_iter().chain(names.iter().map(String::as_str)).map(|k| (k.as_bytes().into(), Child::Keep)).collect();
-        Proj { mode: Mode::Include, n, first: false, last: vec![], places: Places::None, leaves: false, led: vec![] }
+        Proj { mode: Mode::Include, n, first: false, last: vec![], places: Places::None, leaves: false, whole: false, led: vec![] }
     }
     /// Adds the paths it computes. False: it is a kind of projection that only a find has.
     pub fn computed(&self, out: &mut Vec<String>) -> bool {

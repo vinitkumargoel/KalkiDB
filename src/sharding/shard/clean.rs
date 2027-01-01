@@ -5,9 +5,10 @@ use crate::commands::cmd::{Cx, Server};
 use crate::commands::{params, state};
 use crate::sharding::mesh::{self, Set, no_write_error};
 use crate::sharding::route::Key;
+use crate::storage::oplog;
 use crate::types::bson::*;
 use super::moved::tend_moved;
-use super::{Ends, RANGES, of, put_majority, ranges};
+use super::{Ends, RANGES, TOP, of, put_majority, ranges};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -88,7 +89,11 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             if m.shard.in_use(ns, uuid, &me, &[], &[]) {
                 return Ok(());
             }
-            srv.db.drop_coll(ns)?;
+            // it lives on elsewhere, or its end has been told of
+            oplog::hidden(true);
+            let r = srv.db.drop_coll(ns);
+            oplog::hidden(false);
+            r?;
         }
         return state::keep(&srv.db, RANGES, id, None);
     };
@@ -104,10 +109,21 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             return Ok(());
         }
         let own = own_set(srv)?;
+        // What an earlier version moved away lacks the documents at the very top, which then are only here. They stay, and are found
+        // again when the last chunk comes back
+        let top = opt_bool(d, TOP, false);
         for c in foreign {
             let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
             let max = if t.key.below(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
-            delete_range(&own, ns, &t.key, min, max)?;
+            if !top && t.key.is_top(max) {
+                let n = at_top(&own, ns, &t.key, min, max)?;
+                if n > 0 {
+                    crate::base::report::say('W', "SHARDING", &format!("{n} documents of {ns} with a MaxKey as their whole shard key were not moved by an earlier version. They stay here, and are found again once moveChunk has brought the last chunk back to {me}"));
+                }
+                delete_below(&own, ns, &t.key, min, max)?;
+            } else {
+                delete_range(&own, ns, &t.key, min, max)?;
+            }
         }
     }
     since.remove(id);
@@ -208,6 +224,21 @@ fn put_ranges(o: &mut Vec<u8>, key: &Key, all: &[(Vec<u8>, Vec<u8>)]) {
 }
 pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
     delete_in(own, ns, key, min, max, EMPTY)
+}
+/// The same without the documents that have a MaxKey in each field of the key.
+pub fn delete_below(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
+    delete_in(own, ns, key, min, max, &doc(|o| o.raw(ARRAY, b"$nor", &V::array([V::own(DOC, key.at_top())]).b)))
+}
+/// How many of those there are in this range, which ends at the top.
+pub fn at_top(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<i64> {
+    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
+    let body = doc(|o| {
+        o.str("count", coll);
+        o.doc("query", &key.at_top());
+        put_range(o, key, min, max);
+        o.str("$db", db);
+    });
+    Ok(opt_int(&own.ask(&body, Duration::from_secs(3600)).and_then(mesh::good)?, "n", 0))
 }
 /// Deletes those that match, without a word to change streams.
 fn delete_in(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8], q: &[u8]) -> Res<()> {

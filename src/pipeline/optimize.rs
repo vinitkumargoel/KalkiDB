@@ -487,9 +487,10 @@ fn unneeded(v: &mut Vec<Stage>) {
                     Stage::Root(e, _) => matches!(e, Ex::Obj(_)) && e.safe(),
                     _ => false,
                 };
-                if idle {
-                    v.remove(i);
+                if !idle {
+                    break; // it is given the documents, and may name in an error what the stages before it take out
                 }
+                v.remove(i);
             }
         }
         _ => {

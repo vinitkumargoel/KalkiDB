@@ -24,7 +24,7 @@ enum Behind {
 }
 fn behind(name: &str) -> Option<Behind> {
     Some(match name {
-        "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$limit" | "$skip" | "$sample" | "$lookup" | "$graphLookup" | "$unionWith" | "$redact" | "$fill" | "$score" | "$out" | "$merge" => Behind::Same,
+        "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$_hide" | "$replaceRoot" | "$replaceWith" | "$unwind" | "$limit" | "$skip" | "$sample" | "$lookup" | "$graphLookup" | "$unionWith" | "$redact" | "$fill" | "$score" | "$out" | "$merge" => Behind::Same,
         "$_internalInhibitOptimization" | "$_internalSplitPipeline" | "$changeStreamSplitLargeEvent" => Behind::Same,
         "$sort" | "$setWindowFields" | "$densify" | "$geoNear" => Behind::Sorted,
         "$group" | "$count" | "$sortByCount" | "$bucket" | "$bucketAuto" | "$facet" => Behind::New,
@@ -38,7 +38,7 @@ fn behind(name: &str) -> Option<Behind> {
 /// in both, and refused if only one has it.
 fn goes_into_union(name: &str, e: &El) -> bool {
     match name {
-        "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$replaceRoot" | "$replaceWith" | "$score" => true,
+        "$match" | "$project" | "$addFields" | "$set" | "$unset" | "$_hide" | "$replaceRoot" | "$replaceWith" | "$score" => true,
         "$fill" => e.t == DOC && get(e.v, b"output").is_some_and(|o| o.items().all(|x| get(x.v, b"method").is_none())),
         _ => false,
     }

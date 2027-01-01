@@ -110,7 +110,7 @@ impl Show {
         js.work(1)?;
         let o = match v {
             Str(s) => {
-                let s = js.string(s);
+                let s = js.string(s)?;
                 return Ok(self.text(&s));
             }
             Num(d) => return Ok(self.paint("33", if d == 0.0 && d.is_sign_negative() { "-0".into() } else { crate::scripts::number_text::show(d) })),
@@ -146,7 +146,7 @@ impl Show {
             }
             Kind::Func(_) | Kind::Native(..) | Kind::Bound(_) => {
                 let n = js.get(v, key::NAME)?;
-                let n = if let Str(s) = n { js.string(s) } else { String::new() };
+                let n = if let Str(s) = n { js.string(s)? } else { String::new() };
                 let what = if js.fn_text(o).starts_with("class") { "class" } else { "Function" };
                 return Ok(self.paint(
                     "36",
@@ -204,7 +204,7 @@ impl Show {
         let c = js.get(Obj(p), key::CONSTRUCTOR)?;
         let n = if js.callable(c) { js.get(c, key::NAME)? } else { Undef };
         Ok(match n {
-            Str(s) => format!("{} ", js.string(s)),
+            Str(s) => format!("{} ", js.string(s)?),
             _ => String::new(),
         })
     }

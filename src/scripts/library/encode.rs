@@ -11,7 +11,7 @@ pub fn encode(js: &mut Js, a: &Args, but: &str) -> R<Val> {
     {
         return js.throw(Class::URIError, "malformed URI sequence");
     }
-    let t = js.string(s);
+    let t = js.string(s)?;
     js.work(t.len() / 4)?;
     js.grow(t.len() * 3)?;
     let mut o = String::new();

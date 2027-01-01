@@ -38,6 +38,11 @@ pub fn may_create(cx: &mut Cx, name: &str) -> Res<()> {
 /// A view lets others read what its maker may read. So who could read the view may only make or change it with the rights to
 /// read what it shows.
 pub fn may_show(cx: &mut Cx, name: &str) -> Res<()> {
+    // (a null changes nothing, so it is as good as nothing: with one of the two alone, the other is that of the present view)
+    let given = |k: &[u8]| get(cx.body, k).is_some_and(|e| e.t != NULL);
+    if cx.srv.auth && cx.name == "collMod" && given(b"viewOn") != given(b"pipeline") {
+        return err(INVALID_OPTIONS, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
+    }
     let Some(on) = opt_str(cx.body, "viewOn").filter(|v| !v.is_empty()) else { return Ok(()) };
     if !cx.srv.auth || !cx.may(&On::Ns(cx.db, name), "find") {
         return Ok(());

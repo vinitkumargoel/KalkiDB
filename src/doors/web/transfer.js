@@ -24,10 +24,29 @@ function strict(v) {
   if (v instanceof Decimal) return `{"$numberDecimal":"${v.text}"}`;
   if (Array.isArray(v)) return `[${v.map(strict).join(",")}]`;
   if (v instanceof Map) return `{${[...v].map(([n, x]) => `${JSON.stringify(n)}:${strict(x)}`).join(",")}}`;
+  const rest = others(v);
+  if (rest) return rest;
   if (v.type === 5) return `{"$binary":{"base64":"${base64(v.bytes.subarray(5))}","subType":"${v.bytes[4].toString(16).padStart(2, "0")}"}}`;
   if (v.type === 11) { const [p, f] = text8.decode(v.bytes).split("\0"); return `{"$regularExpression":{"pattern":${JSON.stringify(p)},"options":${JSON.stringify(f)}}}` }
   if (v.type === 17) { const w = new DataView(v.bytes.buffer, v.bytes.byteOffset); return `{"$timestamp":{"t":${w.getUint32(4, true)},"i":${w.getUint32(0, true)}}}` }
   return v.type === 255 ? '{"$minKey":1}' : v.type === 127 ? '{"$maxKey":1}' : JSON.stringify(show(v));
+}
+/** The old types that hardly anybody uses, and times that a Date can't hold. Nothing: it is none of these, or can't be written so. */
+function others({ type, bytes }) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset), text = at => JSON.stringify(text8.decode(bytes.subarray(at + 4, at + 3 + view.getInt32(at, true))));
+  try {
+    switch (type) {
+      case 6: return '{"$undefined":true}';
+      case 9: return `{"$date":{"$numberLong":"${view.getBigInt64(0, true)}"}}`;
+      case 12: return `{"$dbPointer":{"$ref":${text(0)},"$id":{"$oid":"${hex(bytes.subarray(-12))}"}}}`;
+      case 13: return `{"$code":${text(0)}}`;
+      case 14: return `{"$symbol":${text(0)}}`;
+      case 15: {
+        const scope = bytes.subarray(8 + view.getInt32(4, true)), whole = joined(words32(scope.length + 8), [3, 115, 0], scope, [0]);
+        return `{"$code":${text(4)},"$scope":${strict(decode(whole, ["s"]).s)}}`;
+      }
+    }
+  } catch { /* text that is no UTF-8 */ }
 }
 /** A value as it stands in a cell of CSV. */
 const cellOf = v => v == null ? "" : typeof v === "string" ? harmless(v) : v instanceof Id ? v.hex : v instanceof Date ? v.toISOString() : v instanceof Decimal ? v.text : typeof v === "bigint" || typeof v === "boolean" ? String(v) : show(v);
@@ -141,6 +160,10 @@ async function* jsonTexts(file, read) {
   if (deep) bad("The file ends in the middle of a document.");
   if (list && !ended) bad("The file ends before the list does.");
 }
+/** A whole number, as a number or as text, and nothing that JavaScript would only take for one. */
+const whole = v => { if (typeof v !== "number" && typeof v !== "bigint" && !(v instanceof Double) && !/^[+-]?\d+$/.test(typeof v === "string" ? v : "")) throw Error(`${typeof v === "string" ? `"${v}"` : show(v)} is not a whole number`); return v };
+/** A text as it stands in the bytes of a value: its length, itself and a zero. */
+const textBytes = s => { if (typeof s !== "string") throw Error("A text is missing"); const b = utf8.encode(s); return joined(words32(b.length + 1), b, [0]) };
 /** A value as Extended JSON writes the types that JSON hasn't. */
 function typed(v) {
   if (Array.isArray(v)) return v.map(typed);
@@ -149,16 +172,30 @@ function typed(v) {
   if (v.size === 1) switch (key) {
     case "$oid": return CALLS.ObjectId(x);
     case "$uuid": return CALLS.UUID(x);
-    case "$numberInt": return CALLS.Int32(x);
-    case "$numberLong": return CALLS.Long(BigInt(x));
-    case "$numberDouble": return double(Number(x));
+    case "$numberInt": return CALLS.Int32(whole(x));
+    case "$numberLong": return CALLS.Long(whole(x));
+    case "$numberDouble":
+      if (typeof x === "string" && !/^(NaN|[+-]?(Infinity|(\d+\.?\d*|\.\d+)(e[+-]?\d+)?))$/i.test(x)) throw Error(`"${x}" is not a number`);
+      return CALLS.Double(typeof x === "boolean" ? "true" : x);
     case "$numberDecimal": return CALLS.Decimal128(x);
-    case "$date": { const at = typed(x); return CALLS.Date(typeof at === "bigint" ? Number(at) : at) }
+    case "$date": {
+      if (typeof x === "string") return CALLS.ISODate(x);
+      const ms = CALLS.Long(whole(x instanceof Map ? typed(x) : x)), far = ms > 8640000000000000n || ms < -8640000000000000n;
+      return far ? new Raw(9, new Uint8Array(new BigInt64Array([ms]).buffer)) : new Date(Number(ms));
+    }
+    case "$undefined": return new Raw(6, new Uint8Array());
+    case "$symbol": return new Raw(14, textBytes(x));
+    case "$code": return new Raw(13, textBytes(x));
+    case "$dbPointer": if (x instanceof Map) return new Raw(12, joined(textBytes(x.get("$ref")), unhex(typed(x.get("$id")).hex))); break;
     case "$minKey": return CALLS.MinKey();
     case "$maxKey": return CALLS.MaxKey();
-    case "$binary": if (x instanceof Map) return CALLS.BinData(parseInt(x.get("subType"), 16), x.get("base64")); break;
+    case "$binary": if (x instanceof Map) return CALLS.BinData(/^[0-9a-f]{1,2}$/i.test(x.get("subType")) ? parseInt(x.get("subType"), 16) : NaN, x.get("base64")); break;
     case "$regularExpression": if (x instanceof Map) return regex(x.get("pattern"), x.get("options")); break;
     case "$timestamp": if (x instanceof Map) return CALLS.Timestamp(x.get("t"), x.get("i")); break;
+  }
+  if (v.size === 2 && typeof v.get("$code") === "string" && v.get("$scope") instanceof Map) {
+    const code = textBytes(v.get("$code")), scope = encode(typed(v.get("$scope")));
+    return new Raw(15, joined(words32(4 + code.length + scope.length), code, scope));
   }
   return new Map([...v].map(([k, x]) => [k, typed(x)]));
 }

@@ -11,8 +11,8 @@ fn run(sql: &str, input: Input, output: Output, range: Option<Range>, file: &str
     let part = |from: u64| Box::new(std::io::Cursor::new(file.as_bytes()[from as usize..].to_vec())) as Box<dyn Read + Send>;
     let mut o = vec![];
     // (the test takes any place, however many there are)
-    let place = Place(());
-    RUNNING.fetch_add(1, SeqCst);
+    let place = Place("test".into());
+    lock(&RUNNING).push("test".into());
     let mut r = Run::new(sql, input.clone(), output, range, part(start(&input, range)), Some(part(0)), place, Duration::from_secs(60)).map_err(|e| e.code)?;
     while !r.is_over() {
         r.go_on(&mut o, 1 << 30, Instant::now() + Duration::from_secs(9)).map_err(|e| e.code)?;

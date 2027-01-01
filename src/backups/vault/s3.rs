@@ -517,6 +517,7 @@ impl Inner {
         match (a.code, code) {
             (404, "NoSuchBucket") => io::Error::other(m),
             (404, _) => io::Error::new(ErrorKind::NotFound, m),
+            (412, _) | (409, "ConditionalRequestConflict") => io::Error::new(ErrorKind::AlreadyExists, m),
             (301 | 400, "PermanentRedirect" | "AuthorizationHeaderMalformed") => io::Error::other(format!("{m} AWS_REGION names the region that the bucket is in")),
             // (its answers are pages, not S3's errors)
             (302 | 401 | 403, "") if a.header("server").is_some_and(|s| s.eq_ignore_ascii_case("cloudflare")) => {
@@ -644,6 +645,19 @@ impl Place for Bucket {
             let _ = self.inner.once("DELETE", &name, &format!("uploadId={}", escape(&id, false)), &[], b"");
         }
         r
+    }
+    fn put_new(&self, name: &str, b: &[u8]) -> io::Result<bool> {
+        let at = format!("{}{name}", self.prefix);
+        match self.inner.ask("PUT", &at, "", &[("if-none-match", "*".into()), ("x-amz-checksum-sha256", base64(&sha(b)))], b) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            // Some servers don't know this condition. Whoever asks looks again after a while
+            Err(e) => match self.inner.send("GET", &at, "", &[], b"") {
+                Err(g) if g.kind() == ErrorKind::NotFound => self.put(name, &mut &b[..]).map(|_| true),
+                Ok(_) => Ok(false),
+                Err(_) => Err(e),
+            },
+        }
     }
     fn get(&self, name: &str) -> io::Result<Box<dyn Read>> {
         let name = format!("{}{name}", self.prefix);
