@@ -178,7 +178,7 @@ function standIn() {
 const setting = (p, k) => p.evaluate(k => { const even = v => typeof v === "bigint" ? Number(v) : Array.isArray(v) ? v.map(even) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.entries(v).sort().map(([k, x]) => [k, even(x)])) : v; return even(bsIs(k)) ?? null }, k);
 /** The page of all buckets, at one of its tabs. */
 const bucketsTab = async (p, t) => { await p.screen("buckets"); await p.click(`[role=tab]:text-is('${t}')`) };
-const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h2:text('Incomplete multipart uploads')") };
+const settingsTab = async p => { await p.screen("files"); await p.click("[role=tab]:text('Settings')"); await p.waitForSelector("h3:text('Incomplete multipart uploads')") };
 
 const ended = p => { same(p.wrong, []); return p.context().close() };
 
@@ -424,7 +424,7 @@ const tests = {
     await p.waitForSelector("h1:has-text('shop')");
     // each kind of collection
     await make("series", "heat", async () => { await p.fill("[name=meta]", "sensor"); await p.fill("[name=keep]", "3") });
-    await p.waitForSelector("text=Time series by at, kept for 3 days");
+    await p.waitForSelector(".db-type:has-text('Time series by at, kept for 3 days')");
     await make("capped", "last", () => p.fill("[name=max]", "10"));
     await make("clustered", "ordered");
     await make("view", "seen", () => p.fill("[name=on]", "first"));
@@ -456,6 +456,7 @@ const tests = {
     await p.click("main [data-act=newindex]");
     await p.selectOption("dialog [name=at]", "shop.birds");
     await p.fill("dialog [name=field]", "c");
+    await p.waitForSelector("#db-index-tells:has-text('Finds by c'):has-text('c_1_a.b_1 begins with these fields')");
     await p.click("dialog summary");
     await p.fill("dialog [name=ttl]", "2");
     await p.click("dialog button.main");
@@ -482,6 +483,22 @@ const tests = {
     await p.waitForSelector("text=No collection matches");
     await p.click("[data-act=dbclear]");
     same(await row("").count(), 5);
+    // a file into a collection and out of it, from its menu
+    const [picker] = await Promise.all([p.waitForEvent("filechooser"), pick("birds", "Import a file")]);
+    await picker.setFiles({ name: "b.csv", mimeType: "text/csv", buffer: Buffer.from("name,c\nheron,2\nstork,3\n") });
+    await p.click("dialog button.main:text('Import')");
+    await p.toast("2 documents imported");
+    await p.waitForSelector("tr:has-text('birds') td[data-name=Documents] span:text-is('3')");
+    const [file] = await Promise.all([p.waitForEvent("download"), pick("birds", "Export as JSON")]);
+    same([file.suggestedFilename(), JSON.parse(readFileSync(await file.path(), "utf8")).map(d => d.name)], ["shop.birds.json", [null, "heron", "stork"].map(n => n ?? undefined)]);
+    // the collections of a database, in the list of all
+    await p.screen("databases");
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside:has-text('heat')");
+    same(await p.locator(".db-inside").count(), 5);
+    await p.click("[data-act=dbpeek][data-arg=shop]");
+    await p.waitForSelector(".db-inside", { state: "detached" });
+    await p.screen("databases/shop");
     // nothing goes without its name
     await pick("last", "Delete collection");
     same(await p.isDisabled("dialog button.danger"), true);
@@ -655,7 +672,7 @@ const tests = {
     await p.shot("wrong-password");
     await p.fill("[name=pwd]", "another password");
     await click("form button.main");
-    await p.waitForSelector(".who[aria-label*='reader']");
+    await p.waitForSelector(".who[aria-label*=reader]");
     await p.goto(server.base + "/");
     await p.waitForFunction(() => location.hash.startsWith("#collections"));   // the rest isn't for them
     for (const s of SCREENS) { await p.screen(s); same([s, /undefined|NaN|\[object/.test(await p.innerText("main"))], [s, false]) }
@@ -743,11 +760,11 @@ const tests = {
     await boss.screen("connections");
     await boss.reload();   // a page that has no history yet
     await boss.screen("connections");
-    await boss.route("**/api/past", async r => { await wait(400); await r.continue() });
+    await boss.route(/\/api\/past\?/, async r => { await wait(400); await r.continue() });
     await boss.screen("overview");
     const history = await boss.evaluate(() => D.live.length);
     if (history < 2) throw Error(`only ${history} points of history: the past was lost`);   // the past, and what happened since Connections
-    await boss.unroute("**/api/past");
+    await boss.unrouteAll();
     // the names are remembered, and read anew once a database has been made
     await boss.screen("users");
     await boss.screen("databases");
@@ -764,12 +781,13 @@ const tests = {
     // any one of the four that is refused is the screen's error
     const { encode } = require("../../src/doors/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
     boss.refused = true;
+    // (who is signed in stands behind the address, as ?as=…)
     for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
-      await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
+      await boss.route(u => u.pathname === "/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
       await boss.screen("connections");
       await boss.screen("overview");
       same([path, holds, await boss.locator("main .say.bad").count(), await boss.locator(".tiles").count()], [path, holds, 1, 0]);
-      await boss.unroute("**/api/" + path);
+      await boss.unrouteAll();
     }
     await ended(boss);
     // one who may see little sees the same refusals as ever, and Collections loads after Users has read the names
@@ -2671,7 +2689,7 @@ const tests = {
     await p.waitForSelector("dialog:has-text('Copy the secret now')");
     const key = (await p.locator("dialog .copy code").allTextContents()).slice(0, 2).map(s => s.trim());
     await p.click("text=I have the secret");
-    await p.waitForSelector("tr[data-act=s3key]:has-text('This one')");
+    await p.waitForSelector("tr[data-act=s3key]:has-text('This bucket')");
     // a website: the browser's question is answered with yes from now on, and only for it
     const asks = async (origin, method = "PUT") => (await fetch(`http://127.0.0.1:${free}/photos/a.jpg`, { method: "OPTIONS", headers: { Origin: origin, "Access-Control-Request-Method": method, "Access-Control-Request-Headers": "content-type" } })).status;
     same(await asks("https://shop.example"), 403);
@@ -3369,13 +3387,15 @@ const tests = {
 
   async "the overview: numbers that open charts, health, and what is stored"() {
     const server = await serve(), p = await open(server);
-    await p.waitForSelector("#app h2:text('No databases yet')");
-    await p.waitForSelector("#app h2:text('No buckets yet')");
+    // with nothing stored yet, it says how to begin
+    await p.waitForSelector(".ov-start h2:text('Your server is ready')");
+    same(await p.locator(".ov-start button").allInnerTexts(), ["Show the code", "New collection", "New bucket"]);
     same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
     await p.shot("overview-empty");
     await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
     await p.screen("users"); await p.screen("overview");
+    same(await p.locator(".ov-start").count(), 0);
     same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
     // each number opens its chart
     for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
