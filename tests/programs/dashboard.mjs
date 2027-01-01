@@ -676,11 +676,11 @@ const tests = {
     await boss.screen("connections");
     await boss.reload();   // a page that has no history yet
     await boss.screen("connections");
-    await boss.route("**/api/past", async r => { await wait(400); await r.continue() });
+    await boss.route(/\/api\/past\?/, async r => { await wait(400); await r.continue() });
     await boss.screen("overview");
     const history = await boss.evaluate(() => D.live.length);
     if (history < 2) throw Error(`only ${history} points of history: the past was lost`);   // the past, and what happened since Connections
-    await boss.unroute("**/api/past");
+    await boss.unrouteAll();
     // the names are remembered, and read anew once a database has been made
     await boss.screen("users");
     await boss.screen("databases");
@@ -697,12 +697,13 @@ const tests = {
     // any one of the four that is refused is the screen's error
     const { encode } = require("../../src/doors/web/bson.js"), refusal = Buffer.from(encode({ ok: 0, code: 13, errmsg: "no" }));
     boss.refused = true;
+    // (who is signed in stands behind the address, as ?as=…)
     for (const [path, holds] of [["past", ""], ["now", ""], ["look", "currentOp"], ["look", "top"]]) {
-      await boss.route("**/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
+      await boss.route(u => u.pathname === "/api/" + path, r => !r.request().postDataBuffer().includes(holds) ? r.continue() : path === "look" ? r.fulfill({ body: refusal }) : r.fulfill({ status: 403, body: "no" }));
       await boss.screen("connections");
       await boss.screen("overview");
       same([path, holds, await boss.locator("main .say.bad").count(), await boss.locator(".tiles").count()], [path, holds, 1, 0]);
-      await boss.unroute("**/api/" + path);
+      await boss.unrouteAll();
     }
     await ended(boss);
     // one who may see little sees the same refusals as ever, and Collections loads after Users has read the names
@@ -3302,13 +3303,15 @@ const tests = {
 
   async "the overview: numbers that open charts, health, and what is stored"() {
     const server = await serve(), p = await open(server);
-    await p.waitForSelector("#app h2:text('No databases yet')");
-    await p.waitForSelector("#app h2:text('No buckets yet')");
+    // with nothing stored yet, it says how to begin
+    await p.waitForSelector(".ov-start h2:text('Your server is ready')");
+    same(await p.locator(".ov-start button").allInnerTexts(), ["Show the code", "New collection", "New bucket"]);
     same(await p.locator("#health .ov-check:has-text('Sign-in is off') .warn").count(), 1);
     await p.shot("overview-empty");
     await p.run(`{ insert: "birds", documents: [${Array.from({ length: 50 }, (_, i) => `{ _id: ${i} }`)}] }`, "<b>zoo");
     await p.evaluate(() => askFiles("make", { bucket: "photos" }));
     await p.screen("users"); await p.screen("overview");
+    same(await p.locator(".ov-start").count(), 0);
     same([await p.locator("tr[data-act=ovdb] b").innerText(), await p.locator("#stored tr[data-act=storebucket] b").innerText()], ["<b>zoo", "photos"]);
     // each number opens its chart
     for (const [k, line] of [["time", "Reads"], ["net", "Out"], ["memory", "Own memory"]]) {
