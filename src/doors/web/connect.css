@@ -40,6 +40,6 @@ dialog.connect>.conn{display:grid;height:100%;grid-template:auto minmax(0,1fr) a
 .cmdline pre{white-space:pre-wrap;overflow-wrap:anywhere}.connwatch{grid-column:1;padding:0 16px}.connwatch .help{display:none}
 .connsteps>li{padding-left:0}.connsteps>li::after{display:none}.steph>div:first-child{flex:1 0 100%;padding-left:40px}.connsteps>li>.row{padding-left:40px}
 .within .connbody{padding-inline:16px}.within .langs{margin-inline:-16px;padding:12px 40px 12px 16px}}
-@media(pointer:coarse){.langs button{height:40px;min-height:40px}.code figcaption{height:44px}}
+@media(pointer:coarse){.langs button{height:44px;min-height:44px;min-width:44px}.code figcaption{height:44px}}
 @media(max-height:480px){dialog.connect{height:100dvh;margin-block:0;border-radius:0}.conn>header{padding-block:6px}.conn>header p,.connver{display:none}.connwatch{height:34px}.langs{position:static}}
 @media(prefers-reduced-motion:no-preference){dialog.connect[open]{animation:drop .12s ease-out}.c-dot:not(.on){animation:beat 1.6s ease-in-out infinite}@keyframes beat{50%{box-shadow:0 0 0 5px color-mix(in srgb,var(--warn) 22%,transparent)}}}
