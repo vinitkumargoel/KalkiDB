@@ -54,6 +54,7 @@ impl Fast {
             d.patch_again(&self.log, None).ok()??; // (its size is known already)
             let (d, mut to) = (d.0, c.write());
             (to.0.ids, to.0.patched, to.0.grown, to.0.idx, to.0.bytes, to.0.by_id, to.0.kept) = (d.ids, d.patched, d.grown, d.idx, d.bytes, d.by_id, d.kept);
+            to.0.vectors = d.vectors;
             c.note(&to);
             drop(to);
             cat.colls.insert(c.ns.clone(), Arc::new(c));
@@ -527,6 +528,7 @@ impl Db {
             dir: dir.into(),
             tidying: Mutex::default(),
             maker: Default::default(),
+            builder: Default::default(),
             saving: Mutex::default(),
             log: Arc::new(log),
             blobs,

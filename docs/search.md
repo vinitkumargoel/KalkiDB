@@ -39,15 +39,44 @@ db.products.aggregate([
 ])
 ```
 
-`similarity` is `cosine`, `euclidean` or `dotProduct`, with up to 8192 dimensions. Every vector that passes the filter is compared, so the
-result is always the true nearest ones: `numCandidates` is checked but changes nothing. `$rankFusion` and `$scoreFusion` combine both kinds of
-search.
+`similarity` is `cosine`, `euclidean` or `dotProduct`, with up to 8192 dimensions. `$rankFusion` and `$scoreFusion` combine both kinds of search.
+
+The server keeps one bit for each number of a vector in memory ([RaBitQ](https://arxiv.org/abs/2405.12497)), which tells about how near it is. A
+search goes through these bits, and compares only the documents that may be among the nearest, with all their numbers. So scores are exact, and
+in about one of a hundred places a slightly farther document stands where a nearer one was missed.
+
+| | 100,000 vectors | 1,000,000 vectors |
+| --- | --- | --- |
+| Speed, with 768 dimensions and 2 cores | 1.6 ms | 2.3 ms |
+| The same with a `filter` | 0.9 to 2.0 ms | 2.4 to 7.7 ms |
+| Found of the true 10 nearest | 99.6% | 99.1% |
+| The index is ready after | 1 s | 9 s, and after another minute it is as fast as above |
+
+These are texts from Wikipedia. [Beside MongoDB](benchmarks.md#vector-search) it is 2.5 to 27 times as fast, and 1.2 times with `exact: true`.
+
+- **With a `filter`, only documents that pass it are looked at.** The server keeps the values of the definition's `filter` fields in memory as
+  [columns](columns.md), so no other index is needed for them.
+- **From 131,072 documents on, similar vectors form groups,** and a search goes only through the groups that are nearest, until it has seen enough.
+  They are made in the background, about a minute for a million vectors. Until then a search goes through all bits, which takes 12 ms.
+- **`numCandidates` matters only there:** with more than 20 times `limit`, a search goes through more groups and misses less. How many documents have to
+  be compared shows on the way.
+- **Memory:** 108 bytes for each vector of 768 dimensions, one bit for each and 12 bytes, and with groups about 150. Vectors with fewer than 512
+  dimensions take as much as if they had 512. Making groups takes up to 400 MB more for a while. `vectorBytes` in `db.serverStatus().kalkidb` tells how much all take,
+  `vectorReads` how many searches used them, and `vectorReadsInPart` how many of these went only through some groups.
+- **All vectors are compared one by one** with `exact: true`, in collections with fewer than 2048 documents, in capped
+  collections, where many documents have several vectors at the path, when there is no memory to spare, and in a transaction or snapshot that no
+  longer sees the newest documents. Then the result is always the true nearest ones. With 100,000 vectors as above that took 28 ms for `float32`.
+  If the values of a `filter` can't be kept as columns, as in collections with fewer than 4096 documents, what passes it is found as for any other query, and all of that is compared.
+- **Store `float32` vectors.** They take about a third of the space of arrays and are compared several times as fast. In Python that is
+  `Binary.from_vector(v, BinaryVectorDtype.FLOAT32)`, in JavaScript `Binary.fromFloat32Array(new Float32Array(v))`.
+- **An index can be used at once.** Until its bits are there, about a second for 100,000 vectors, all vectors are compared. They
+  follow each write, and are saved when the server stops, so the next start has them. After a crash they are made anew.
 
 ## How it differs from Atlas
 
-- **There is no search engine beside the database.** A search index is only its definition. Each query reads the collection (`$search` twice, to
-  count how common the words are), so its time grows with the number of documents. On 4 cores, with 100,000 documents, `$search` over a field of
-  40 words took 1.4 s and `$vectorSearch` over vectors of 768 dimensions 0.7 s. A `filter` of a `$vectorSearch` can use an ordinary index.
+- **There is no search engine beside the database.** An index for `$search` is only its definition. Each query reads the collection twice, to
+  count how common the words are first, so its time grows with the number of documents. On 4 cores, with 100,000 documents, `$search` over a
+  field of 40 words took 1.4 s.
 - **Results are current.** A document can be found as soon as it is written, and an index is ready as soon as it is made.
 - **A `$search` or `$vectorSearch` that names an index that isn't there is an error,** where Atlas returns nothing.
 - **Not supported:** sharded clusters, custom analyzers, synonyms, `embeddedDocuments`, `moreLikeThis`, `queryString`, `geoShape` and `geoWithin`

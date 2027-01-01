@@ -95,7 +95,7 @@ By the end of a round it held several times as many documents, because it insert
 | Documents | JSON in a column, indexed by expression | native, with arrays indexed element by element |
 | Text search | FTS5 | text indexes |
 | Places on a map | R-Tree and Geopoly: boxes and polygons on a plane | points, lines and polygons on a sphere |
-| Vector search | an extension | [exact, with `$vectorSearch`](search.md) |
+| Vector search | an extension | [`$vectorSearch`, with an index in memory](search.md#search-by-meaning) |
 | Inside a program | yes | yes |
 | Clients over a network | no | yes, with TLS |
 | Users, roles and rights | no | yes, as a server |

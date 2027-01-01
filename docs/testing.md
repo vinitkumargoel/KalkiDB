@@ -72,6 +72,7 @@ An index must find what a scan finds, whatever is asked, and while others write.
 | Test | What it does |
 | --- | --- |
 | `tests/indexes/distinct.py` | `distinct` answered from an index must give the values of the documents, with writes in between |
+| `tests/indexes/vectors.py` | `$vectorSearch` must find 99 of 100 of the nearest documents that comparing all of them gives, with and without filters, and exactly those with `exact`: after changes, deletions and growth, in transactions and snapshots, beside writers, and after a restart, a kill and damage to the saved file |
 | `tests/indexes/geoscan.py` | geo indexes must find what a scan finds, and `$near` the order that distances give |
 | `tests/indexes/legscan.py` | a few values of an index's first fields, sorted by the next one, with a limit: only the first documents of each value are read, and the answer must be a full sort's, also among equals, in batches, in transactions, beside writers and while the index is dropped and made again |
 | `tests/indexes/restsort.py` | a sort without a limit begins along the index that gives its order and finds the rest by another one: every document once and in the same order as along the first index alone, also among equals, backwards, in batches, beside writers and when that index is dropped |

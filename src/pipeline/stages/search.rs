@@ -5,11 +5,14 @@ use crate::base::work::{self, Mem};
 use crate::language::{meta, query};
 use crate::pipeline::{agg::Agg, env::Env, parse::At, stage::{Need, Sink, Stage, Step}};
 use crate::base::cluster_part::{self, Part};
-use crate::search::{def::{SearchDef, VectorDef}, text::{self, Marks, Node, Stats}, vector};
+use crate::search::{def::SearchDef, text::{self, Marks, Node, Stats}};
 use crate::storage::search_defs::{self as defs, Info};
 use crate::types::bson::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+
+mod nearest;
+use nearest::Nearest;
 
 /// A router has no collections, and a shard has only a part of one, so neither could rank the results of a whole.
 pub fn here() -> bool {
@@ -18,9 +21,6 @@ pub fn here() -> bool {
 pub fn elsewhere<T>() -> Res<T> {
     err(crate::pipeline::parse::NEEDS_ATLAS, "Search indexes, $search and $vectorSearch are not supported in a sharded cluster")
 }
-/// The most results of a `$vectorSearch`, and candidates.
-const MOST_CANDIDATES: i64 = 10_000;
-
 #[derive(Clone)]
 enum Kind {
     /// The argument of `$search` or `$searchMeta`.
@@ -126,8 +126,9 @@ impl Step for Search {
                 _ => Ok(()),
             },
             Kind::Vector(a) => {
+                let Some(c) = &found else { return Ok(()) };
                 let q = Nearest::parse(a)?;
-                q.run(e, &coll, index(&indexes, &q.index, true, &self.ns)?, mem, sink)
+                q.run(e, c, &coll, index(&indexes, &q.index, true, &self.ns)?, mem, sink)
             }
             Kind::Search(a) | Kind::Meta(a) => {
                 let meta = matches!(self.kind, Kind::Meta(_));
@@ -168,6 +169,11 @@ struct Hit {
     doc: Vec<u8>,
     marks: Option<Vec<u8>>,
 }
+impl Hit {
+    fn size(&self) -> usize {
+        self.doc.len() + self.marks.as_ref().map_or(0, Vec::len) + size_of::<Hit>()
+    }
+}
 /// The best hits so far.
 struct Best {
     hits: Vec<Hit>,
@@ -199,9 +205,11 @@ impl Best {
     }
     fn add(&mut self, score: f64, at: u64, doc: &[u8], marks: Option<Vec<u8>>, mem: &mut Mem) -> Res<()> {
         let by = self.sort.iter().filter_map(|s| s.0.as_deref()).map(|p| text::values(doc, p).first().map_or(V::new(NULL, b""), |e| V::of(*e).owned())).collect();
-        let size = doc.len() + marks.as_ref().map_or(0, Vec::len) + size_of::<Hit>();
-        self.hits.push(Hit { score, by, at, doc: doc.to_vec(), marks });
-        mem.grow(size as isize)?;
+        self.take(Hit { score, by, at, doc: doc.to_vec(), marks }, mem)
+    }
+    fn take(&mut self, h: Hit, mem: &mut Mem) -> Res<()> {
+        mem.grow(h.size() as isize)?;
+        self.hits.push(h);
         if self.most > 0 && self.hits.len() >= self.most.saturating_mul(2).max(64) {
             self.cut(mem)?;
         }
@@ -211,11 +219,17 @@ impl Best {
         let sort = &self.sort;
         self.hits.sort_by(|a, b| Best::order(sort, a, b));
         if self.most > 0 && self.hits.len() > self.most {
-            let gone: usize = self.hits.drain(self.most..).map(|h| h.doc.len() + h.marks.map_or(0, |m| m.len()) + size_of::<Hit>()).sum();
+            let gone: usize = self.hits.drain(self.most..).map(|h| h.size()).sum();
             mem.grow(-(gone as isize))?;
             self.floor = self.hits.last().map_or(f64::NEG_INFINITY, |h| h.score);
         }
         Ok(())
+    }
+    /// Forgets them all.
+    fn empty(&mut self, mem: &mut Mem) -> Res<()> {
+        let gone: usize = self.hits.drain(..).map(|h| h.size()).sum();
+        self.floor = f64::NEG_INFINITY;
+        mem.grow(-(gone as isize))
     }
     /// Hands them on, the best first, with what `$meta` can ask of each.
     fn give(mut self, name: &str, env: &mut Env, mem: &mut Mem, sink: &mut Sink) -> Res<()> {
@@ -482,91 +496,4 @@ fn highlights(doc: &[u8], mut marks: Marks, wanted: &[String]) -> Vec<u8> {
     }
     o.end(a);
     o
-}
-
-// ---- $vectorSearch ----
-
-struct Nearest {
-    index: String,
-    path: String,
-    query: Vec<u8>,
-    limit: usize,
-    filter: Option<Vec<u8>>,
-}
-impl Nearest {
-    fn parse(a: &[u8]) -> Res<Nearest> {
-        if let Some(x) = iter(a).find(|x| ![&b"index"[..], b"path", b"queryVector", b"numCandidates", b"limit", b"filter", b"exact"].contains(&x.key)) {
-            return bad(format!("$vectorSearch: '{}' is not supported", String::from_utf8_lossy(x.key)));
-        }
-        let text = |k: &str| opt_str(a, k).map_or_else(|| bad(format!("$vectorSearch needs '{k}', a string")), |s| Ok(s.to_string()));
-        let exact = opt_bool(a, "exact", false);
-        let limit = opt_int(a, "limit", 0);
-        if !(1..=MOST_CANDIDATES).contains(&limit) {
-            return bad(format!("$vectorSearch: 'limit' must be from 1 to {MOST_CANDIDATES}"));
-        }
-        // every vector is compared, so this only has to make sense
-        match get(a, b"numCandidates") {
-            Some(n) if !exact && (!n.is_num() || !(limit..=MOST_CANDIDATES).contains(&n.whole())) => return bad(format!("$vectorSearch: 'numCandidates' must be from 'limit' to {MOST_CANDIDATES}")),
-            None if !exact => return bad("$vectorSearch needs 'numCandidates', or exact: true"),
-            _ => {}
-        }
-        let Some(q) = get(a, b"queryVector") else { return bad("$vectorSearch needs 'queryVector'") };
-        let query = doc(|o| o.raw(q.t, b"v", q.v));
-        let filter = match get(a, b"filter") {
-            None => None,
-            Some(f) if f.t == DOC => Some(f.v.to_vec()),
-            Some(_) => return bad("$vectorSearch: 'filter' must be a document"),
-        };
-        Ok(Nearest { index: text("index")?, path: text("path")?, query, limit: limit as usize, filter })
-    }
-    fn run(&self, env: &mut Env, coll: &str, index: &Info, mem: &mut Mem, sink: &mut Sink) -> Res<()> {
-        let def = VectorDef::parse(&index.definition)?;
-        let Some(&(_, dims, similarity)) = def.vectors.iter().find(|v| v.0 == self.path) else {
-            return bad(format!("$vectorSearch: '{}' is not a vector field of the index '{}'", self.path, self.index));
-        };
-        let q = vector::query(&get(&self.query, b"v").unwrap_or(El::MISSING), dims, similarity)?;
-        let filter = self.filter.as_deref().filter(|f| !is_empty(f));
-        if let Some(f) = filter {
-            allowed(f, &def.filters)?;
-        }
-        let mut best = Best::new(self.limit, vec![]);
-        let (mut at, mut v) = (0, vec![]);
-        scan(env, coll, filter, &mut |d| {
-            work::spend(1 + dims / 64)?;
-            for x in text::values_of(d, &self.path) {
-                if vector::read(&x, dims, &mut v)
-                    && let Some(score) = vector::score(&q, &v, similarity)
-                {
-                    // only what may still be among the best is worth a copy
-                    if score > best.floor {
-                        best.add(score, at, d, None, mem)?;
-                        at += 1;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        best.give("vectorSearchScore", env, mem, sink)
-    }
-}
-/// A filter of a `$vectorSearch` may only look at the fields its index has for that, in a few ways.
-fn allowed(filter: &[u8], fields: &[String]) -> Res<()> {
-    for e in iter(filter) {
-        match e.key {
-            b"$and" | b"$or" | b"$nor" => e.items().filter(|x| x.t == DOC).try_for_each(|x| allowed(x.v, fields))?,
-            k => {
-                let k = String::from_utf8_lossy(k);
-                if !fields.iter().any(|f| *f == k) {
-                    return bad(format!("$vectorSearch: the path '{k}' needs to be indexed as a filter field"));
-                }
-                if e.t == DOC && iter(e.v).next().is_some_and(|x| x.key.starts_with(b"$")) {
-                    let ok = |x: El| matches!(x.key, b"$eq" | b"$ne" | b"$gt" | b"$gte" | b"$lt" | b"$lte" | b"$in" | b"$nin" | b"$exists" | b"$not");
-                    if !iter(e.v).all(ok) {
-                        return bad(format!("$vectorSearch: only $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $exists and $not may filter '{k}'"));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
 }

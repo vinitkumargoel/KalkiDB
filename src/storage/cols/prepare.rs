@@ -237,12 +237,16 @@ impl Store {
         }
         all
     }
+    /// Was there no room for one of these lately?
+    pub(super) fn resting(&self, names: &[&str]) -> bool {
+        names.iter().any(|p| self.heat.get(*p).is_some_and(|h| h.1 > seconds()))
+    }
     /// Adds empty columns for those of these fields that have none. False: there is no room for the bytes they need.
-    fn begin(&mut self, names: &[&str], need: usize) -> bool {
+    pub(super) fn begin(&mut self, names: &[&str], need: usize) -> bool {
         let now = seconds();
         if !self.yield_some(names, need) {
             FULL.store(now, Relaxed);
-            names.iter().for_each(|p| _ = self.heat.get_mut(*p).map(|h| h.1 = now + 60));
+            names.iter().for_each(|p| self.heat.entry(p.to_string()).or_default().1 = now + 60);
             return false;
         }
         for p in names {
