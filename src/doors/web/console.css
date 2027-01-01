@@ -9,4 +9,4 @@ main section.con{display:grid;gap:10px}
 .con-type{display:flex;gap:10px;align-items:flex-end}.con-type label{font:600 13px/34px var(--mono);color:var(--muted);max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none;margin:0}
 .con-type textarea{flex:1;resize:none;min-height:34px;padding:6px 12px}
 @media(pointer:coarse){.con-type textarea{min-height:44px;padding:11px 12px;font-size:16px}.con-type label{line-height:44px}.con-keys{display:none}}
-@media(max-width:860px){.con-said{height:max(200px,calc(100dvh - 380px));margin:-14px -16px 0;padding:14px 16px}}
+@media(max-width:760px){.con-said{height:max(200px,calc(100dvh - 380px));margin:-14px -16px 0;padding:14px 16px}}

@@ -5,7 +5,7 @@ Change this file in the same commit as the design it describes.
 
 ## 1. Feel
 
-Plain, strong and fast, and at home beside the consoles that people know from their cloud. Grey does the work and one sharp red marks the thing that matters.
+Plain, strong and exact: a console for work, at home beside those that people know from their cloud. A bar of steel stands over white and grey, edges are sharp, lines do the work of shadows, and one sharp red marks the thing that matters.
 A screen with red in more than two or three places has too much of it.
 
 ## 2. Logo
@@ -35,20 +35,21 @@ Use the names, never the codes, in dashboard code. `Contrast` is against the pag
 
 | Name | Light | Contrast | Dark | Contrast | Use |
 | --- | --- | ---: | --- | ---: | --- |
-| `canvas` | `#f3f4f6` | | `#08090b` | | What the page lies on: the sidebar, and the margin around the page |
-| `page` | `#fbfbfc` | | `#0c0e11` | | Page background |
-| `card` | `#ffffff` | | `#161a1f` | | Cards, tables, inputs |
-| `float` | `#ffffff` | | `#1c2127` | | Menus, dialogs, the side panel |
-| `panel` | `#f2f3f5` | | `#20252b` | | What is selected, tracks of bars, tags |
+| `page` | `#f4f5f7` | | `#0c0e11` | | Page background. `canvas` is the same |
+| `band` | `#ffffff` | | `#111418` | | The sidebar, and the head of a page with its tabs |
+| `card` | `#ffffff` | | `#15191e` | | Cards, tables, inputs |
+| `thead` | `#f8f9fa` | | `#181c22` | | The heads of tables, the foot of a card |
+| `float` | `#ffffff` | | `#1a1f25` | | Menus, dialogs, the side panel |
+| `panel` | `#eff1f4` | | `#20252c` | | What is selected, tracks of bars, tags |
 | `hover` | 4% of ink | | 5% of ink | | What is under the pointer, on whatever it lies |
-| `line` | `#e5e7eb` | | `#272d35` | | Borders and dividers, decoration only |
-| `edge` | `#d0d4db` | | `#3d4550` | | Borders of buttons |
-| `field` | `#8d95a1` | 2.9 | `#67707e` | 3.9 | Borders of inputs, which nothing else tells from what is around them |
-| `ink` | `#12151a` | 17.7 | `#f1f3f6` | 17.4 | Text, main buttons |
-| `muted` | `#59616d` | 6.1 | `#9ba4b1` | 7.7 | Labels, help text, icons |
+| `line` | `#dfe2e7` | | `#272d35` | | Borders and dividers, decoration only |
+| `edge` | `#c6cbd3` | | `#3d4550` | | Borders of buttons |
+| `field` | `#868e9a` | 3.0 | `#67707e` | 3.9 | Borders of inputs, which nothing else tells from what is around them |
+| `ink` | `#14181f` | 16.3 | `#f1f3f6` | 17.4 | Text, main buttons, with `on-ink` on them |
+| `muted` | `#565e6a` | 6.0 | `#9ba4b1` | 7.7 | Labels, help text, icons |
 | `accent` | `#d01f3a` | 5.2 | `#ff5166` | 6.1 | The icon of the page one is on, the line under the selected tab, focus |
 
-The names are light and dark in one, with `light-dark()`. Only the panel beside the sign-in form is `steel`, `#101317`, in both themes.
+The names are light and dark in one, with `light-dark()`. `steel`, `#101317`, is the same in both themes: the bar on top, the panel beside the sign-in form, and code with a title. What lies on it has `color-scheme: dark`, so that the names give their dark colours.
 The greys lean a little to blue, as steel does.
 
 ### Status
@@ -72,19 +73,20 @@ The greys lean a little to blue, as steel does.
 - **Geist** for everything in the dashboard: titles, labels, tables and numbers. Weights 400, 500 and 600; page titles use 600. The bundled file has basic Latin letters, digits and a few signs, so other scripts show in the fallback: `system-ui, sans-serif`.
 - **Geist Mono** for documents, queries, ids and shell commands, with `ui-monospace, Menlo, Consolas, monospace` behind it.
 - Both are under the SIL Open Font License, so they can be bundled with the server. Together they are 21 KB.
-- Sizes: 24 the number of a tile, 22 page title, 16 the title of a group of cards and of a dialog, 15 the title of a card, 14 all else, 13 labels, help text and code, 12 the names of groups in the sidebar, badges, key names and tips. Nothing smaller.
+- Sizes: 22 the number of a tile, 20 page title, 16 the title of a group of cards and of a dialog, 14 the title of a card and all else, 13 tables, labels, help text and code, 12 the heads of tables, the names of groups in the sidebar, badges, key names and tips. Nothing smaller.
 - Line height 1.5 for text and 1.3 for titles. Numbers in tables and tiles use `font-variant-numeric: tabular-nums`.
 - Sentence case everywhere: "New collection", not "New Collection".
 
 ## 5. Layout
 
 - Spacing in steps of 4 px: 4, 8, 12, 16, 20, 24, 32, 48.
-- **The sidebar lies on the canvas, and the page is a sheet beside it,** with corners of 14 px. The sidebar is 248 px, or 60 when it is folded (`Ctrl B`, and by itself in a window of up to 1080 px); then it has icons only, and their names as tips. On top is the server with a menu of what one does with it, then the search, then the pages in groups: Monitor, Database, Storage, Access, System. At the bottom is who is signed in, with the theme and the way out.
-- **On a phone,** up to 860 px, four pages and "Menu" stand at the bottom, in reach of the thumb. "Menu" brings all pages up in a sheet. Dialogs and the side panel come from the bottom too. Every page works down to 360 px.
-- The bar on top says where one is, and has light or dark and how to connect.
-- A page starts with its title, one line of help or numbers, and its buttons at the right. Tabs come under that.
-- What belongs together is a card: `card` background, a `line` border, corners of 12 px. Buttons and inputs have corners of 8 px.
-- Shadows are barely there, except under what floats over the page. Don't put a card inside a card.
+- **The bar on top is steel,** 52 px (`--bar`), and stays. At its left is the way to where one is: KalkiDB, the server with a menu of what one does with it, the page, and what is open in it. At its right are the search, how to connect, light or dark, and who is signed in.
+- **The sidebar is under it,** 224 px, or 56 when it is folded (`Ctrl B`, and by itself in a window of up to 1080 px, as on a tablet); then it has icons only, and their names as tips. It has the pages in groups: Monitor, Database, Storage, Access, System. The page one is on has a red edge.
+- **A page starts with its head,** `head()`, the first thing in `main`: its title, one line of help or numbers, and its buttons at the right. Tabs come right after it. Both lie on a white band over the whole width, and the cards under it on grey. Nothing stands between the head and its tabs.
+- **On a phone,** up to 760 px, four pages and "Menu" stand at the bottom, in reach of the thumb. "Menu" brings all pages up in a sheet. Dialogs and the side panel come from the bottom too. Every page works down to 360 px.
+- What sticks while the page moves stands at `top: var(--bar)`. The margin of a page is `--pad` (32, 24, 16 px), that of a card `--in` (16 px).
+- What belongs together is a card: `card` background, a `line` border, corners of 8 px. Its title stands over a line with its buttons at the right; so does a `.toolbar` with what filters the table under it. Buttons and inputs have corners of 6 px.
+- Nothing has a shadow except what floats over the page. Don't put a card inside a card.
 
 ## 6. Components
 
@@ -92,7 +94,7 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 
 | What | Function | When |
 | --- | --- | --- |
-| Button | `btn(act, text, cls, arg)` | `main` once in a view, `danger`, `ghost`, `small`, `link`; a sign before the text: `sign("plus") + "New bucket"`. 34 px high, 44 on touch screens |
+| Button | `btn(act, text, cls, arg)` | `main` once in a view, `danger`, `ghost`, `small`, `link`; a sign before the text: `sign("plus") + "New bucket"`. 32 px high, 44 on touch screens |
 | Icon button | `signBtn(act, sign, name)` | Where many repeat, or everybody knows the icon. Its name shows as a tip |
 | Menu | `menuBtn(items, { text })`, `openMenu(at, items)` | Three dots at the end of a row, more actions of a page, a right click |
 | Popover | `openPop(button, html)` | A small form that needs no dialog, such as a filter |
@@ -100,13 +102,15 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 | Dialog | `ask(title, body, yes, done)`, `sure(…)` | A question or a short form. `{ shape: "sheet" }` for a long form: it stands at the right edge |
 | Side panel | `openSide(title, body, from, { cls, right })` | One thing out of a list, while the list stays |
 | Card | `card(title, body, { help, right, foot })` | A part of a page |
-| Table | `table(heads, rows)`, `sortHead(…)` | 42 px rows, numbers at the right. On a phone each row becomes a list with the names of its columns, except for documents, which scroll sideways |
+| Table | `table(heads, rows)`, `sortHead(…)` | 40 px rows, 13 px text, numbers at the right. On a phone each row becomes a list with the names of its columns, except for documents, which scroll sideways |
 | Tile | `tile(name, value, help, line)` in `.tiles` | A label, one number, one line about it. `.tiles.strip` puts them in one frame |
 | Numbers that open charts | the page Overview | The tiles stand in one strip, and the selected one opens its chart under them |
 | Health | the page Overview | One line for each thing that can go wrong, and where it leads. Problems come first. What is only switched off is grey, not a warning |
 | Status | `state(kind, text)`, `badge(text, kind)`, `alert(html, kind)`, `checks(list)` | How something is, always with a sign; a word on a tint; a message about the page; a list of what is fine and what is not |
 | Choice | `seg(…)`, `toggle(…)`, `choice(…)`, `setting(…)` | A few views; on or off; one of some cards; a row of settings |
 | Parts of a whole | `split(parts)`, `meter(share)`, `bar(share)` | |
+| Code with a title | `codeBox(title, text, html)` | A command or a file to copy, on steel. `copy(text)` is one line without a title |
+| Not yet here | `soon()` | Grey fields in place of what the server has not answered yet |
 | Nothing yet | `empty(sign, title, text, buttons)` | Says what goes here, and has the one action that fills it |
 
 - **Search** is one field, the kinds under it, results in groups at the left and what the chosen one is at the right. Whatever a person can go to or start is in it: add
