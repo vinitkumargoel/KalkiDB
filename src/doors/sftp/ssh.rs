@@ -5,13 +5,16 @@ use super::wire::MOST;
 use crate::base::report;
 use crate::base::threads::STACK;
 use crate::commands::cmd::Server;
+use crate::doors::limits::Meter;
 use crate::doors::web_server::{Peer, lock};
+use crate::network::passed::{self, Head};
+use crate::network::proxies::Proxies;
 use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session, start_stream};
 use russh::{Channel, ChannelId, ChannelStream, Disconnect, Pty};
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,6 +32,8 @@ const SESSIONS_EACH: usize = 64;
 pub const CHANNELS: usize = 10;
 /// So long has a program to sign in, and after that to begin a session.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// So long has a tunnel to say where a connection comes from.
+const GREETING: Duration = Duration::from_secs(5);
 /// So long may it take to read an answer.
 const SLOWEST: Duration = Duration::from_secs(300);
 /// So much may a program ask ahead while it doesn't take the answers.
@@ -40,15 +45,19 @@ pub struct Door {
     srv: Arc<Server>,
     config: Arc<Config>,
     rt: Handle,
+    /// What passes on connections, and has to say first on each where it comes from.
+    proxies: Proxies,
     all: AtomicUsize,
+    /// Connections passed on that have not said yet where they come from.
+    asked: AtomicUsize,
     /// Those that have not signed in, by their address.
     new: Mutex<HashMap<IpAddr, usize>>,
     /// Sessions, by the id of their guest.
     sessions: Mutex<HashMap<String, usize>>,
 }
 impl Door {
-    pub fn new(srv: Arc<Server>, config: Config, rt: Handle) -> Door {
-        Door { srv, config: Arc::new(config), rt, all: AtomicUsize::new(0), new: Mutex::default(), sessions: Mutex::default() }
+    pub fn new(srv: Arc<Server>, config: Config, rt: Handle, proxies: Proxies) -> Door {
+        Door { srv, config: Arc::new(config), rt, proxies, all: AtomicUsize::new(0), asked: AtomicUsize::new(0), new: Mutex::default(), sessions: Mutex::default() }
     }
 }
 /// One more under this name, if there may be one: so many of all names, and of this one.
@@ -109,13 +118,54 @@ pub async fn accept(door: Arc<Door>, l: TcpListener) {
             continue;
         }
         let client = from.ip().to_canonical();
-        if door.all.fetch_add(1, AcqRel) >= MOST_ALL || !enter(&door.new, client, MOST_NEW, MOST_NEW_EACH) {
-            door.all.fetch_sub(1, AcqRel);
+        if !door.proxies.has(client) {
+            admit(&door, sock, from);
             continue;
         }
-        let server = sock.local_addr().map_or(client, |a| a.ip().to_canonical());
-        let line = Arc::new(Line { door: door.clone(), peer: Peer { addr: from.to_string(), client, server }, new: AtomicBool::new(true), sessions: AtomicUsize::new(0), idle: Mutex::new(Instant::now()) });
-        tokio::spawn(serve(line, sock));
+        if door.asked.fetch_add(1, AcqRel) >= MOST_NEW {
+            door.asked.fetch_sub(1, AcqRel);
+            continue;
+        }
+        let door = door.clone();
+        tokio::spawn(async move {
+            let mut sock = sock;
+            let said = timeout(GREETING, sender(&mut sock)).await;
+            door.asked.fetch_sub(1, AcqRel);
+            match said {
+                Ok(Some(real)) => admit(&door, sock, real.unwrap_or(from)),
+                _ => untold(client),
+            }
+        });
+    }
+}
+/// Lets a connection in that comes from there, if there is room.
+fn admit(door: &Arc<Door>, sock: TcpStream, from: SocketAddr) {
+    let client = from.ip().to_canonical();
+    if door.all.fetch_add(1, AcqRel) >= MOST_ALL || !enter(&door.new, client, MOST_NEW, MOST_NEW_EACH) {
+        door.all.fetch_sub(1, AcqRel);
+        return;
+    }
+    let server = sock.local_addr().map_or(client, |a| a.ip().to_canonical());
+    let line = Arc::new(Line { door: door.clone(), peer: Peer { addr: from.to_string(), client, server }, new: AtomicBool::new(true), sessions: AtomicUsize::new(0), idle: Mutex::new(Instant::now()) });
+    tokio::spawn(serve(line, sock));
+}
+/// What a tunnel says of where a connection comes from, without a byte of what follows. Inside, None: from the tunnel itself. Outside: it
+/// says nothing of the kind.
+async fn sender(sock: &mut TcpStream) -> Option<Option<SocketAddr>> {
+    let mut b = Vec::with_capacity(128);
+    loop {
+        match passed::head(&b) {
+            Head::Part => b.push(sock.read_u8().await.ok()?),
+            Head::Whole(_, from) => return Some(from),
+            Head::None | Head::Broken => return None,
+        }
+    }
+}
+/// Tells the log that one of --sftpProxy doesn't say whose connections it brings.
+fn untold(by: IpAddr) {
+    static TOLD: LazyLock<Mutex<Meter>> = LazyLock::new(Mutex::default);
+    if lock(&TOLD).tells() {
+        report::say('W', "ACCESS", &format!("sftp: closed a connection from {by}, which --sftpProxy names: it did not begin with a header of the PROXY protocol (docs/tunnels.md)"));
     }
 }
 async fn serve(line: Arc<Line>, sock: TcpStream) {

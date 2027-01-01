@@ -2,7 +2,8 @@
 //!
 //! The environment says the rest, under the names that Amazon's own tools use: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
 //! AWS_SESSION_TOKEN, AWS_REGION, and AWS_ENDPOINT_URL_S3 for a service that is not Amazon's. Without keys the machine's or
-//! container's role is asked for some.
+//! container's role is asked for some. CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET are the service token that lets it through Cloudflare
+//! Access, where that stands before such a service.
 //!
 //! Every upload carries a SHA-256 of its bytes. The service checks it, and buckets that lock their objects ask for one.
 use super::seal::read_full;
@@ -21,6 +22,8 @@ use std::time::{Duration, Instant};
 const PART: usize = 8 << 20;
 const CONNECT: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(60);
+/// A connection is given up when nothing confirms for so long that what was sent has come, as when a tunnel or a network in between is cut.
+const DEAF: Duration = Duration::from_secs(30);
 /// So long a request and its answer may take in all, apart from what they carry: for that there is a second more for each of so many bytes.
 const PATIENCE: Duration = Duration::from_secs(120);
 const SLOWEST: u64 = 16 << 10;
@@ -56,6 +59,7 @@ impl Paced {
         let patience = patience.unwrap_or(PATIENCE);
         let s = TcpStream::connect_timeout(a, CONNECT.min(patience))?;
         s.set_nodelay(true)?;
+        crate::base::sys::give_up_after(&s, DEAF);
         Ok(Paced { s, patience, waited: Duration::ZERO, bytes: 0 })
     }
     fn left(&self) -> io::Result<Option<Duration>> {
@@ -384,6 +388,8 @@ struct Inner {
     root: String,
     bucket: String,
     region: String,
+    /// What lets requests through to the service, beside their signature, which doesn't cover it: whoever asks for it takes it out.
+    pass: Vec<(String, String)>,
     keys: Mutex<Option<Keys>>,
     idle: Mutex<Vec<(Conn, Instant)>>,
 }
@@ -433,6 +439,18 @@ pub(crate) fn signed(k: &Keys, region: &str, host: &str, method: &str, path: &st
     h.push(("authorization".into(), format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={names}, Signature={sum}", k.id)));
     h
 }
+/// The headers that Cloudflare Access wants to see from a program, if it was given a service token.
+fn access(id: Option<String>, secret: Option<String>) -> Result<Vec<(String, String)>, String> {
+    let (id, secret) = match (id, secret) {
+        (None, None) => return Ok(vec![]),
+        (Some(id), Some(secret)) => (id, secret),
+        _ => return Err("CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET have to be set together".into()),
+    };
+    if [&id, &secret].iter().any(|v| v.chars().any(|c| !c.is_ascii_graphic())) {
+        return Err("CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET have to be as Cloudflare shows them, without the names of the headers".into());
+    }
+    Ok(vec![("cf-access-client-id".into(), id), ("cf-access-client-secret".into(), secret)])
+}
 /// What stands between two tags, the first time.
 pub(crate) fn tag<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let rest = xml.split_once(&format!("<{name}>"))?.1;
@@ -456,7 +474,8 @@ impl Inner {
     fn once(&self, method: &str, name: &str, query: &str, headers: &[(&str, String)], body: &[u8]) -> io::Result<Answer> {
         let path = format!("{}/{}", self.root, escape(name, true));
         let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
-        let h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, &hex(&sha(body)), headers, crate::base::clock::now_ms());
+        let mut h = signed(&self.keys()?, &self.region, &self.host.header(), method, &path, query, &hex(&sha(body)), headers, crate::base::clock::now_ms());
+        h.extend(self.pass.iter().cloned());
         loop {
             let old = {
                 let mut idle = self.idle.lock().unwrap();
@@ -465,11 +484,12 @@ impl Inner {
             };
             // one that the other end has just closed says nothing about a new one
             match old {
-                Some((c, _)) => {
-                    if let Ok(a) = ask(c, method, &target, &h, body) {
-                        return Ok(a);
-                    }
-                }
+                Some((c, _)) => match ask(c, method, &target, &h, body) {
+                    Ok(a) => return Ok(a),
+                    // (but where nobody answers, the others would only take as long to find that out)
+                    Err(e) if e.kind() == ErrorKind::TimedOut => self.idle.lock().unwrap().clear(),
+                    Err(_) => {}
+                },
                 None => return ask(self.host.connect()?, method, &target, &h, body),
             }
         }
@@ -498,6 +518,10 @@ impl Inner {
             (404, "NoSuchBucket") => io::Error::other(m),
             (404, _) => io::Error::new(ErrorKind::NotFound, m),
             (301 | 400, "PermanentRedirect" | "AuthorizationHeaderMalformed") => io::Error::other(format!("{m} AWS_REGION names the region that the bucket is in")),
+            // (its answers are pages, not S3's errors)
+            (302 | 401 | 403, "") if a.header("server").is_some_and(|s| s.eq_ignore_ascii_case("cloudflare")) => {
+                io::Error::other(format!("{m} If Cloudflare Access protects it, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET have to hold a service token that its policy lets in"))
+            }
             _ => io::Error::other(m),
         }
     }
@@ -558,7 +582,10 @@ impl Bucket {
             return Err(format!("s3://{at}: {bucket:?} is no name of a bucket"));
         }
         let region = env("AWS_REGION").or_else(|| env("AWS_DEFAULT_REGION")).unwrap_or("us-east-1".into());
-        let (host, root) = match env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL")) {
+        let own = env("AWS_ENDPOINT_URL_S3").or_else(|| env("AWS_ENDPOINT_URL"));
+        // (Amazon has no use for it, and it is a secret)
+        let pass = if own.is_some() { access(env("CF_ACCESS_CLIENT_ID"), env("CF_ACCESS_CLIENT_SECRET"))? } else { vec![] };
+        let (host, root) = match own {
             Some(url) => {
                 let (h, path) = Host::read(&url)?;
                 (h, format!("{}/{bucket}", path.trim_end_matches('/')))
@@ -572,7 +599,7 @@ impl Bucket {
         };
         let prefix = prefix.trim_matches('/');
         let prefix = if prefix.is_empty() { String::new() } else { format!("{prefix}/") };
-        Ok(Bucket { inner: Arc::new(Inner { host, root, bucket: bucket.into(), region, keys: Mutex::new(None), idle: Mutex::default() }), prefix })
+        Ok(Bucket { inner: Arc::new(Inner { host, root, bucket: bucket.into(), region, pass, keys: Mutex::new(None), idle: Mutex::default() }), prefix })
     }
     /// Goes through a list, page by page.
     fn pages(&self, under: &str, groups: bool, each: &mut dyn FnMut(&str)) -> io::Result<()> {
@@ -717,5 +744,15 @@ mod tests {
         assert_eq!(of("http://127.0.0.1:9000/x/"), Ok((false, "127.0.0.1:9000".into(), 9000, "/x/".into())));
         assert!(of("a.b").is_err() && of("http://").is_err() && of("http://a:b").is_err());
         assert!(Bucket::open("No/x").is_err() && Bucket::open("").is_err() && Bucket::open("a..?").is_err());
+    }
+    /// A service token for Cloudflare Access: both halves or none, and nothing that would add a header of its own.
+    #[test]
+    fn service_tokens() {
+        let of = |id: Option<&str>, secret: Option<&str>| access(id.map(String::from), secret.map(String::from));
+        assert_eq!(of(None, None), Ok(vec![]));
+        assert_eq!(of(Some("a.access"), Some("b")).unwrap(), [("cf-access-client-id".to_string(), "a.access".to_string()), ("cf-access-client-secret".into(), "b".into())]);
+        for (id, secret) in [(Some("a"), None), (None, Some("b")), (Some("CF-Access-Client-Id: a"), Some("b")), (Some("a"), Some("b\r\nx: y"))] {
+            assert!(of(id, secret).is_err(), "{id:?} {secret:?}");
+        }
     }
 }

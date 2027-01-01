@@ -13,11 +13,12 @@ mod stored;
 use crate::base::err::*;
 use crate::commands::auth::Check;
 use crate::commands::cmd::{Cx, MAX_STRANGER, Server, Session};
+use crate::commands::first;
 use crate::commands::rights::On;
 use crate::commands::admin::{guesses, refused};
-use crate::commands::{history, kept, params, recent, status};
+use crate::commands::{history, kept, recent, status};
 use crate::doors::http::apps;
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{self, Answer, Method, Peer, Request, Rules, Service, Visit, answer, not_understood, refuse};
 use crate::doors::{agents, http};
@@ -335,10 +336,17 @@ impl Ask<'_> {
     }
     /// Someone at the machine itself may make the first user.
     fn may_make_first(&self) -> bool {
-        self.srv.auth && self.local && !self.srv.settled.load(Relaxed) && params::on("enableLocalhostAuthBypass")
+        self.may_come() && first::may_come()
+    }
+    /// The same, if nothing on this machine could bring in others.
+    fn may_come(&self) -> bool {
+        self.srv.auth && self.local && !self.srv.settled.load(Relaxed) && !self.board.proxies.has(self.visit.peer().client)
     }
     fn first_user(&self) -> Answer {
         if !self.may_make_first() {
+            if let Some(why) = first::refusal().filter(|_| self.may_come()) {
+                return refuse("403 Forbidden", &why);
+            }
             return refuse("403 Forbidden", "The first user has been made already, or this browser is not on the server's own machine.");
         }
         let text = |k| opt_str(self.body, k).unwrap_or("");
@@ -583,7 +591,7 @@ pub fn make_root(srv: &Server, name: &str, pw: &str) -> Res<()> {
     let here: Peer = run::here();
     let mut sess = run::session(srv, NAME, &here, None);
     sess.local = true;
-    match run::command(srv, &mut sess, &body) {
+    match first::as_server(|| run::command(srv, &mut sess, &body)) {
         None => bad("The name or password can't be read"),
         Some(o) if get(&o, b"ok").is_some_and(|x| x.truthy()) => Ok(()),
         Some(o) => err(opt_int(&o, "code", 1) as i32, opt_str(&o, "errmsg").unwrap_or("")),

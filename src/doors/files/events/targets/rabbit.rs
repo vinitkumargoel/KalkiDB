@@ -3,7 +3,7 @@
 use super::pipe::{ODD, Pipe, Reader, UNSAFE, down, said};
 use super::settings::Target;
 use super::{Note, Sent, Talk, Trouble};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 
 pub(super) struct Rabbit {
     p: Pipe,

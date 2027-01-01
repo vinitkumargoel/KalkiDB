@@ -32,7 +32,7 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
 - **It needs `--replSet`,** if only as a set of one member (then `rs.initiate()` once). Without it there is no log of changes, and only the full backups are made.
 - **A full backup sends only the data files that have changed** since the last one, and everything is compressed.
 - **Give all members of a replica set the same `--backupTo`,** if they can all reach it. One of them saves, and when it is lost, another goes on after one and a half minutes. Only what a majority has is saved, so a restore never brings back what a failover had undone.
-- **When the place can't be reached,** the database goes on, says so, and catches up later. The log holds the last `--oplogSize` megabytes of changes (990). If more are
+- **When the place can't be reached,** the database goes on, says so, and catches up later. An `s3://` place that falls silent is noticed within about a minute. The log holds the last `--oplogSize` megabytes of changes (990). If more are
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
 - **Make a full backup now,** before something risky: `db.adminCommand({ createBackup: 1 })`.
@@ -53,7 +53,8 @@ The bucket must exist. What follows its name is a folder of your choice in it. E
 | --- | --- |
 | `AWS_REGION` | the region of the bucket. Needed for Amazon |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | who it is. Without them the server asks for the role of its EC2 machine, ECS task or EKS pod (Pod Identity), which is safer: there is no secret to lose |
-| `AWS_ENDPOINT_URL_S3` | the address of another service that speaks S3, such as `https://minio.example.com:9000`. Tested with versitygw, not with others |
+| `AWS_ENDPOINT_URL_S3` | the address of another service that speaks S3, such as `https://minio.example.com:9000`. Tested with versitygw and [another KalkiDB](tunnels.md#a-backup-on-another-server), not with others |
+| `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET` | a service token, if Cloudflare Access stands before that other service |
 
 - **Rights it needs:** `s3:ListBucket` on the bucket, and `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on `my-bucket/shop/*`.
 - **Against attackers and mistakes, turn on versioning** and let the server have no right to `s3:DeleteObjectVersion`. What it deletes can then still be brought back, by someone with another key.

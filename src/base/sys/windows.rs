@@ -954,6 +954,21 @@ pub fn keep_alive(sock: &TcpStream) {
     set(ws::IPPROTO_TCP, ws::TCP_KEEPINTVL, 15);
     set(ws::IPPROTO_TCP, ws::TCP_KEEPCNT, 5);
 }
+/// Has the system end a connection when the other side has confirmed nothing for so long, though there was something to confirm.
+pub fn give_up_after(sock: &TcpStream, silent: Duration) {
+    /// How many seconds what was sent may go unconfirmed.
+    const TCP_MAXRT: i32 = 5;
+    let set = |level: i32, name: i32, v: i32| {
+        // SAFETY: v outlives the call. Failing is harmless: then it takes longer until the same is noticed.
+        unsafe { ws::setsockopt(self::sock(sock), level, name, (&raw const v).cast(), 4) };
+    };
+    let ask = (silent.as_secs() as i32 / 3).max(1);
+    set(ws::SOL_SOCKET, ws::SO_KEEPALIVE, 1);
+    set(ws::IPPROTO_TCP, ws::TCP_KEEPIDLE, ask);
+    set(ws::IPPROTO_TCP, ws::TCP_KEEPINTVL, (ask / 2).max(1));
+    set(ws::IPPROTO_TCP, ws::TCP_KEEPCNT, 4);
+    set(ws::IPPROTO_TCP, TCP_MAXRT, silent.as_secs() as i32);
+}
 /// The length of a queue is fixed once the socket listens.
 pub fn lengthen_queue(_: &TcpListener) {}
 

@@ -1,0 +1,38 @@
+# KalkiDB in a Tailscale network. It adds to compose.yaml, which has to be beside it: docs/tunnels.md explains it.
+# docker compose -f compose.yaml -f compose.tailscale.yaml up -d --wait
+services:
+  kalkidb:
+    # all services are open to the Tailscale network, whose access rules say who may reach which port
+    command:
+      - --dashboard=0.0.0.0:28017
+      - --http=0.0.0.0:30017
+      - --s3=0.0.0.0:31017
+      - --mcp=0.0.0.0:29017
+      - --metrics=0.0.0.0:32017
+      - --sftp=0.0.0.0:33017
+  tailscale:
+    image: ghcr.io/tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+    restart: unless-stopped
+    # it gives the database's container an address in the Tailscale network
+    network_mode: service:kalkidb
+    depends_on:
+      kalkidb: { condition: service_started, restart: true }
+    environment:
+      TS_AUTHKEY: file:/run/secrets/tailscale-key
+      TS_HOSTNAME: kalkidb
+      TS_STATE_DIR: /var/lib/tailscale
+      # with a network device of its own. Without one, all connections would seem to come from the database's own machine
+      TS_USERSPACE: "false"
+      TS_AUTH_ONCE: "true"
+    secrets: [tailscale-key]
+    volumes:
+      - tailscale:/var/lib/tailscale
+    devices: [/dev/net/tun]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  tailscale:
+secrets:
+  tailscale-key:
+    file: ./tailscale-key

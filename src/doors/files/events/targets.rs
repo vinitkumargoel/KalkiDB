@@ -13,7 +13,7 @@ mod scram;
 mod settings;
 
 use super::post::{Fate, REFUSED};
-use crate::doors::proxies::Proxies;
+use crate::network::proxies::Proxies;
 pub(super) use settings::{CHANGING, all, find};
 pub use settings::{KEEPER, arn, command, of_arn};
 use settings::Target;

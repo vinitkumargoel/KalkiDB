@@ -117,6 +117,10 @@ impl Strangers {
     }
 }
 impl Entry {
+    /// The same one, now that it is known that it comes from there.
+    pub(super) fn comes_from(&self, from: IpAddr) -> Entry {
+        self.of.enter(self.one.fd, from)
+    }
     /// So many bytes of its next message wait for the rest. `waits`: the server does so too, with nothing else to do for it.
     pub(super) fn has(&self, bytes: usize, waits: bool) {
         let (s, now) = (&self.of, self.of.now());

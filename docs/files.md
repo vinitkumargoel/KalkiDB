@@ -366,7 +366,7 @@ aws s3api delete-bucket-policy --bucket photos      # private again, from the ne
 - `aws s3api put-public-access-block` with `BlockPublicPolicy=true` keeps a bucket from being opened, and `RestrictPublicBuckets=true` closes one whatever its policy says.
 - `acl public-read` is refused: use a policy.
 - The key needs the level `manage`. On the dashboard it takes the right to manage the database `kalkidb_files`, as `dbAdmin` there or `root` has it, not only the right to write files. The log names who has opened a bucket.
-- Downloads that are running go on when a bucket is closed, and copies in browsers and proxies stay as long as `Cache-Control` says.
+- Downloads that are running go on when a bucket is closed. Browsers and proxies ask again each time (`Cache-Control: no-cache`), and get no content if nothing has changed. Store a file with a `Cache-Control` of its own to have copies kept: they stay for as long as it says, also when the file is deleted or the bucket closed.
 - People without a key can't take all connections: [how many they get](#who-gets-a-connection).
 
 ### A policy of a bucket, for some
@@ -564,7 +564,7 @@ def upper():
 
 ### Behind a proxy or a tunnel
 
-The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone. It must not add headers that begin with `x-amz-`. Start the server with
+The signature covers the address, so a proxy has to pass on the header `Host` as it came, with its port, and leave the path alone. It may replace `Accept-Encoding`, as Cloudflare does. It must not add headers that begin with `x-amz-`. Start the server with
 `--s3Proxy 127.0.0.1`, the proxy's address. Without that all requests seem to come from the proxy: keys that are bound to addresses don't work, and behind a proxy on another machine all people without a key share the few connections of one address.
 
 nginx:
@@ -604,7 +604,7 @@ Apache, with the modules `ssl`, `proxy` and `proxy_http`:
 </VirtualHost>
 ```
 
-Caddy and Traefik pass on what is needed by themselves. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above send them by themselves.
+Caddy and Traefik pass on what is needed by themselves. Cloudflare takes requests of up to 100 MB on its Free and Pro plans: larger files have to come in parts, as the programs above send them by themselves. [More about Cloudflare and Tailscale](tunnels.md)
 
 ### Buckets in the name of the host
 

@@ -30,6 +30,8 @@ With `--metrics`, a port of its own answers [Prometheus](https://prometheus.io) 
 
    With TLS, add `scheme: https`.
 
+Behind a web server or a [tunnel](tunnels.md), name it with `--metricsProxy 127.0.0.1`, so that wrong passwords and limits by address count for who sends them.
+
 Without `--auth`, only the machine itself gets the numbers, as `localhost`, and needs no password. In a replica set or a sharded cluster, give each server the option, and Prometheus all of the addresses.
 
 Wrong passwords are slowed down as elsewhere: after ten of them within a minute, each further one for that user waits a second or two, and the right password too. Where more than a few wait, they are told to come back later (429).
