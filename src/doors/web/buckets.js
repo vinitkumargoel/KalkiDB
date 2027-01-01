@@ -45,7 +45,7 @@ V.buckets = {
     F.all = Object.keys(BUCKETS_AT).find(k => name && BUCKETS_AT[k] === name) || "buckets";
     await Promise.all([loadBuckets(), ({ keys: () => Promise.all([loadS3Keys(), tempKeys.load()]), access: () => loadS3Keys().then(() => grLoad(true)), functions: fnLoad, use: () => null, jobs: loadJobs, tiers: loadTiers }[F.all] || loadStorage)()]);
   },
-  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", "Create key", "main") : "" : F.all === "tiers" ? BT.all?.length ? btn("btnew", "Add storage", "main") : "" : F.all === "jobs" ? BJ.all?.length && bjMay() ? btn("bjnew", "New job", "main") : "" : F.all === "access" ? grTop() : F.all === "functions" ? fnRight() : F.makes && F.buckets?.length && F.all !== "use" ? btn("newbucket", "Create bucket", "main") : "")
+  html: () => atSettings() ? bucketFrame("settings", bucketTab) : head("Buckets", "Object storage beside your database, for any program that speaks S3.", F.all === "keys" ? ME.auth && F.keys?.length ? btn("news3key", sign("plus") + "Create key", "main") : "" : F.all === "tiers" ? BT.all?.length ? btn("btnew", sign("plus") + "Add storage", "main") : "" : F.all === "jobs" ? BJ.all?.length && bjMay() ? btn("bjnew", sign("plus") + "New job", "main") : "" : F.all === "access" ? grTop() : F.all === "functions" ? fnRight() : F.makes && F.buckets?.length && F.all !== "use" ? btn("newbucket", sign("plus") + "Create bucket", "main") : "")
     + tabsOf(BUCKETS_TABS, F.all) + { buckets: bucketList, overview: storagePage, jobs: jobsPage, tiers: tiersPage, keys: () => s3KeysPage() + tempKeys.part(), access: grPage, functions: fnPage, use: usePage }[F.all](),
   crumbs: () => atSettings() ? F.bucket ? [[F.bucket, placeUrl(F.bucket, F.folder)], "Settings"] : [F.lost] : F.all === "buckets" ? [] : [BUCKETS_TABS[F.all]],
   get tick() { return atSettings() ? undefined : { overview: storageTick, jobs: jobsTick, keys: tempKeys.tick }[F.all] },
@@ -53,15 +53,11 @@ V.buckets = {
 };
 const noBuckets = () => empty("buckets", "There are no buckets yet", `A bucket holds files such as images, backups and exports. ${F.makes ? "Create one here, or let a program do it over S3." : "Your user may not make one."}`, F.makes ? btn("newbucket", "Create bucket", "main") : "");
 
-/** Numbers of all buckets, and which of them take the most room. */
+/** Numbers of all buckets. */
 function bkSummary() {
   const all = F.buckets.map(b => F.stats.get(b.name)).filter(Boolean), counts = all.length && all.every(s => s.files != null), sum = f => all.reduce((n, s) => n + f(s), 0), left = storeLeft(), total = sum(bkRoom), old = sum(s => storeSum(s, "oldBytes"));
   if (!all.length) return "";
-  return `<section class="bk-sum">${bkTiles([["Storage used", counts ? size(total) : "Counting", counts && old ? `${size(old)} in older versions` : ""], ["Files", counts ? num(sum(s => Number(s.files))) : "Counting"], ["Buckets", num(F.buckets.length), (n => n ? `${num(n)} public` : "All private")(all.filter(s => s.public).length)], left != null && ["Free space", size(left), storeTight() ? state("warn", "Running low") : ""]])}${counts ? bkSplit(all, total) : ""}</section>`;
-}
-function bkSplit(all, total) {
-  const big = all.filter(bkRoom).sort((a, b) => bkRoom(b) - bkRoom(a)), top = big.slice(0, big.length > 5 ? 4 : 5), others = big.slice(top.length), part = (name, n) => ({ name, value: n, text: `${size(n)} <span class="help">${bkShare(100 * n / total)}</span>` });
-  return big.length < 2 ? "" : split([...top.map(s => part(esc(s.name), bkRoom(s))), ...others.length ? [{ ...part(many(others.length, "other bucket"), others.reduce((n, s) => n + bkRoom(s), 0)), color: "-rest" }] : []]);
+  return `<section class="bk-sum">${bkTiles([["Storage used", counts ? size(total) : "Counting", counts && old ? `${size(old)} in older versions` : ""], ["Files", counts ? num(sum(s => Number(s.files))) : "Counting"], ["Buckets", num(F.buckets.length), (n => n ? `${num(n)} public` : "All private")(all.filter(s => s.public).length)], left != null && ["Free space", size(left), storeTight() ? state("warn", "Running low") : ""]])}</section>`;
 }
 const bkShare = p => p > 0 && p < 1 ? "<1%" : `${num(p)}%`;
 
@@ -71,19 +67,21 @@ function bkShown() {
   const all = F.buckets.filter(b => b.name.includes(q) && (B.see === "all" || (B.see === "public") === !!of(b)?.public)).sort((a, b) => { const x = by(a, of(a)), y = by(b, of(b)); return x < y ? -1 : x > y ? 1 : 0 });
   return B.down ? all.reverse() : all;
 }
-function bkLimit(s) {
-  const of = s && storeLimit(s), m = s?.most || {};
-  return of == null ? '<span class="help">No limit</span>' : `<div class="bk-limit"><span>${bkShare(of)} of ${m.bytes && 100 * bkRoom(s) / Number(m.bytes) >= of - 1e-9 ? size(m.bytes) : many(m.files, "file")}</span>${meter(of)}</div>`;
+/** How much a bucket holds and, where it has a limit, how near it is to that. */
+function bkHeld(s) {
+  if (s?.bytes == null) return "";
+  const of = storeLimit(s), m = s.most || {};
+  return `<div class="bk-held"><span><b>${size(bkRoom(s))}</b>${of == null ? "" : ` <span class="help">${bkShare(of)} of ${m.bytes && 100 * bkRoom(s) / Number(m.bytes) >= of - 1e-9 ? size(m.bytes) : many(m.files, "file")}</span>`}</span>${of == null ? "" : meter(of)}</div>`;
 }
 function bkRows() {
   const has = s => [s?.versions === "on" && bkBadge("", "history", "Versioning"), s?.rules && bkBadge("", "trash", many(s.rules, "lifecycle rule"))].filter(Boolean).join("");
-  const rows = bkShown().map(b => { const s = F.stats.get(b.name), n = esc(b.name); return `<tr data-act="storebucket" data-arg="${n}"><td class="bk-name" title="${n}"><span class="named"><span class="bk-tile">${sign("buckets")}</span>${bkLink(placeUrl(b.name, ""), n)}</span></td><td>${bkAccess(s)}</td><td class="n">${!s ? "" : s.files == null ? '<span class="help">Counting</span>' : `${num(s.files)}<span class="bk-unit"> ${Number(s.files) === 1 ? "file" : "files"}</span>`}</td><td class="n">${s?.bytes == null ? "" : size(bkRoom(s))}</td><td class="wide ${s && storeLimit(s) == null ? "bk-less" : ""}">${bkLimit(s)}</td><td class="bk-has">${has(s)}</td><td class="nowrap bk-less">${b.at ? day(b.at) : ""}</td><td class="n">${menuBtn([{ text: "Open files", act: "storebucket", arg: b.name, sign: "files" }, { text: "Settings", act: "bksettings", arg: b.name, sign: "settings" }, { text: "Copy S3 address", act: "copy", arg: bkUrl(b.name), sign: "copy" }, ...F.writes ? ["-", { text: "Delete", act: "dropbucket", arg: b.name, sign: "trash", danger: true }] : []], { name: `More for ${n}` })}</td></tr>` });
+  const rows = bkShown().map(b => { const s = F.stats.get(b.name), n = esc(b.name); return `<tr data-act="storebucket" data-arg="${n}"><td class="bk-name" title="${n}"><span class="named"><span class="bk-tile ${s?.public ? "open" : ""}">${sign("buckets")}</span>${bkLink(placeUrl(b.name, ""), n)}</span></td><td>${bkAccess(s)}</td><td class="n">${!s ? "" : s.files == null ? '<span class="help">Counting</span>' : `${num(s.files)}<span class="bk-unit"> ${Number(s.files) === 1 ? "file" : "files"}</span>`}</td><td class="bk-size">${bkHeld(s)}</td><td class="bk-has">${has(s)}</td><td class="nowrap bk-less">${b.at ? day(b.at) : ""}</td><td class="n">${menuBtn([{ text: "Open files", act: "storebucket", arg: b.name, sign: "files" }, { text: "Settings", act: "bksettings", arg: b.name, sign: "settings" }, { text: "Copy S3 address", act: "copy", arg: bkUrl(b.name), sign: "copy" }, ...F.writes ? ["-", { text: "Delete", act: "dropbucket", arg: b.name, sign: "trash", danger: true }] : []], { name: `More for ${n}` })}</td></tr>` });
   const by = (k, text, n) => sortHead(text, "bksort", k, B.sort === k ? B.down ? -1 : 1 : 0, n);
-  return table([by("name", "Name"), "Access", by("files", "Files", true), by("size", "Size", true), "Limit", "Features", by("at", "Created"), ""], rows, B.q || B.see !== "all" ? "No bucket matches." : "", "bk-list");
+  return table([by("name", "Name"), "Access", by("files", "Files", true), by("size", "Size"), "Protection", by("at", "Created"), ""], rows, B.q || B.see !== "all" ? "No bucket matches." : "", "bk-list");
 }
 function bucketList() {
   if (!F.buckets.length) return noBuckets();
-  return `${bkSummary()}<div class="toolbar">${searchBox("bkq", "Find a bucket", B.q)}${seg("Access", "bksee", { all: "All", private: "Private", public: "Public" }, B.see)}</div><div id="bklist">${bkRows()}</div>`;
+  return `${bkSummary()}<section class="bk-all-of" aria-label="Buckets"><div class="toolbar">${searchBox("bkq", "Find a bucket", B.q)}${seg("Access", "bksee", { all: "All", private: "Private", public: "Public" }, B.see)}</div><div id="bklist">${bkRows()}</div></section>`;
 }
 document.addEventListener("input", e => { if (e.target.id === "bkq") { B.q = e.target.value; put("bklist", bkRows()) } });
 
