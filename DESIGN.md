@@ -113,9 +113,9 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 | Not yet here | `soon()` | Grey fields in place of what the server has not answered yet |
 | Nothing yet | `empty(sign, title, text, buttons)` | Says what goes here, and has the one action that fills it |
 
-- **Search** is one field, the kinds under it, results in groups at the left and what the chosen one is at the right. Whatever a person can go to or start is in it: add
+- **Search** is one field, the kinds at the left (above the results in a window of up to 960 px), results in groups, and what the chosen one is at the right; on a phone, three dots at a result bring that up. Whatever a person can go to or start is in it: add
   a page to `ABOUT` and a command to `COMMANDS` in `search.js`.
-- **Steps**, as in Connect, are numbered: a title, one line of help and at most one block of code, with its file or program above it. What is to be filled in is marked.
+- **Steps**, as in Connect, are numbered: a title, one line of help and at most one block of code, with its file or program above it. What is to be filled in is marked. What is filled into them stands beside them, and is folded into one line on a phone.
 - **Icons:** lines of 1.7 on a grid of 24, 16 px large, from the list `SIGNS`.
 - **Fields** have their label above, and errors under them, in words.
 - **Focus:** a 2 px `accent` ring, 2 px away from the control; around a field an `ink` border with a soft ring, because a red field looks like an error. Never remove it.
