@@ -20,11 +20,11 @@ function whose() {
 async function send(doc, signal) {
   let r, body;
   try {
-    r = await fetch("/api/console", { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode({ id: C.id, db: C.db, ...doc }), signal });
+    r = await fetch(`/api/console?${asMe()}`, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode({ id: C.id, db: C.db, ...doc }), signal });
     body = new Uint8Array(await r.arrayBuffer());
   } catch (e) { if (e.name === "AbortError") throw e; throw new Refused("Can't reach the server. Check that it is running.", "gone") }
   if (r.ok) return answered(decode(body));
-  if (r.status === 401 && ME.user) { ME = await api("state"); draw() }
+  await notMe(r.status);
   throw new Refused(new TextDecoder().decode(body), r.status);
 }
 

@@ -564,6 +564,82 @@ fn by_chance(rounds: usize) {
     let when = story.join("\n");
     w.check(&when);
 }
+/// Drives that missed something are back at a start, and one of the others can't be read in that moment.
+#[test]
+fn an_error_at_a_start_costs_no_file() {
+    for (drives, spare) in [(2, 1), (4, 2)] {
+        let mut w = World::on(drives, spare);
+        w.put(1000).unwrap();
+        let late: Vec<usize> = (drives - spare..drives).collect();
+        w.away(&late, true);
+        w.look();
+        w.put(50_000).unwrap();
+        w.blobs = None;
+        w.away(&late, false);
+        w.sim.faint("d0", true);
+        w.start().unwrap();
+        w.sim.faint("d0", false);
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(3));
+            w.tend();
+        }
+        w.check("the error is over");
+        w.again();
+        w.settle("after another start");
+        w.check("after another start");
+    }
+}
+/// The power went in the middle of a write, one drive is new, and on another the beginning of a part is damaged: both are made good.
+#[test]
+fn a_damaged_beginning_is_healed() {
+    for fuse in 1..60 {
+        let mut w = World::on(6, 3);
+        w.put(50_000).unwrap();
+        w.sim.fuse.store(fuse, Release);
+        for _ in 0..40 {
+            if w.sim.off.load(Acquire) {
+                break;
+            }
+            _ = w.put(30_000);
+        }
+        w.blobs = None;
+        w.sim.crash();
+        w.sim.scar("d1");
+        w.sim.wipe("d0");
+        w.start().unwrap();
+        w.check("damaged");
+        let id = w.b().shown_drives().unwrap().drives.iter().find(|d| d.place == "d0").unwrap().id;
+        w.b().replace_drive(id, "d0").unwrap();
+        w.settle(&format!("healed, {fuse}"));
+        w.check("healed");
+        // so others may fail now
+        w.away(&[3, 4, 5], true);
+        w.again();
+        w.check("on the two and one more");
+    }
+}
+#[test]
+fn a_flush_that_never_returns_is_given_up() {
+    let w = World::on(4, 2);
+    w.sim.stuck("d0", true);
+    let (b, (tell, hear)) = (w.b().clone(), std::sync::mpsc::channel());
+    std::thread::spawn(move || {
+        let mut x = b.begin();
+        x.add(&[1; 1000]).unwrap();
+        _ = tell.send(x.finish().is_ok());
+    });
+    // (the drive does all else that it is asked for)
+    let since = Instant::now();
+    let done = loop {
+        w.tend();
+        if let Ok(r) = hear.recv_timeout(Duration::from_millis(100)) {
+            break r;
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "a file still waits for one drive of four");
+    };
+    w.sim.stuck("d0", false);
+    assert!(done);
+}
 #[test]
 fn whatever_happens() {
     let rounds = std::env::var("SPREAD_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(400);

@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 /// Copiers at work at a time, for one place and for all.
 const COPIERS: usize = 8;
 const MOST_COPIERS: usize = 32;
+/// The first one of a place doesn't wait for those of others to end, up to so many more.
+const FIRST: usize = 256;
 /// Marks that are read at a time.
 const PAGE: i32 = 200;
 /// The longest pause when the other side is away, and for a file that is refused, in seconds.
@@ -450,7 +452,8 @@ fn begin(srv: &Arc<Server>, l: &Arc<Lane>) {
             lock(&back.known).comparing = false;
         }
     }
-    if WORKING.fetch_add(1, AcqRel) >= MOST_COPIERS {
+    let most = if lock(&l.known).copiers == 0 { MOST_COPIERS + FIRST } else { MOST_COPIERS };
+    if WORKING.fetch_add(1, AcqRel) >= most {
         WORKING.fetch_sub(1, AcqRel);
         return;
     }

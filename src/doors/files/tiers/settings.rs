@@ -22,6 +22,7 @@ use crate::types::convert_bin::unhex;
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 
 /// The user that keeps the settings. S3 keys have names with this beginning too.
 pub const KEEPER: &str = "s3.tiers";
@@ -225,6 +226,8 @@ pub(super) fn cloud(srv: &Server, name: &str) -> Res<Option<Arc<Cloud>>> {
 
 // ---- the command ----
 
+/// Whoever has a tier tried waits no longer than this for each answer of it.
+const TRIAL: Duration = Duration::from_secs(10);
 const ACTIONS: [&str; 6] = ["create", "list", "update", "delete", "test", "takeOver"];
 
 /// The command manageFileTiers. It tells no secret, not even to whoever has set it. Nothing that it doesn't understand passes silently.
@@ -298,7 +301,12 @@ fn manage(srv: &Arc<Server>, what: &str, by: &str, body: &[u8], o: &mut Vec<u8>)
         }
         "update" => {
             let t = &mut tiers[there()?];
+            let was = t.endpoint();
             t.set(body)?;
+            // (whoever may change a tier has not been told its secret, and another server would be shown what it opens)
+            if t.endpoint() != was && opt_str(body, "secret").is_none_or(|s| s.trim().is_empty()) {
+                return bad("The secret goes only to the address that it was given for. Send it again with the new one.");
+            }
             // (whatever has changed: the files that are there have to be found there)
             try_out(t, left::one_of(&mut files, name)?)?;
             "changed"
@@ -366,7 +374,9 @@ fn list(srv: &Server, files: &mut Files, o: &mut Vec<u8>) -> Res<()> {
 /// Puts a small object there, reads it and deletes it. `there`: a file that has to be there.
 fn try_out(t: &Tier, there: Option<String>) -> Res<()> {
     let no = |doing: &str, e: io::Error| fault(BAD_VALUE, format!("{} can't be used: {doing}, {e}.", t.name));
-    let c = Arc::new(Cloud::new(t.clone()).map_err(|e| fault(BAD_VALUE, e))?);
+    let mut c = Cloud::new(t.clone()).map_err(|e| fault(BAD_VALUE, e))?;
+    c.patience = Some(TRIAL);
+    let c = Arc::new(c);
     let (name, text) = (format!("kalkidb-test-{}", hex(&random_bytes::<8>())), b"KalkiDB can write here, and read.");
     c.put(&name, text.len() as u64, &mut |a, b| Ok(text[a as usize..b as usize].to_vec()), &mut |_| Ok(())).map_err(|e| no("when a test file was put there", e))?;
     let read = Reader::open(&c, &name, 8, text.len() as u64).and_then(Reader::all);

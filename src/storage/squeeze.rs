@@ -21,6 +21,11 @@ pub struct Dict {
 }
 /// Those in use.
 static ALL: Mutex<Vec<Weak<Dict>>> = Mutex::new(vec![]);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&ALL, vec![]);
+}
 impl Dict {
     /// The one with this content, which `get` gives when it is not in memory yet.
     pub fn find(hash: u64, get: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<Dict>> {

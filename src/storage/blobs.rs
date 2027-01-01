@@ -48,6 +48,13 @@ use std::sync::atomic::{AtomicBool, Ordering::*};
 use clean::Needs;
 use volume::Volume;
 
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    packing::forked();
+    read::forked();
+    shared::forked();
+}
 /// Of a blob. The first four bytes are the second it was begun in, as in an ObjectId.
 pub type Id = [u8; 12];
 /// The directory of the volumes, in the data directory.

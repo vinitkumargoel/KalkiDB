@@ -103,10 +103,10 @@ struct Near<'a> {
     care: f64,
 }
 impl Near<'_> {
-    /// Gives the score of each vector in a document, but for those that are surely below `floor`. Gives whether there are any vectors.
+    /// Gives the score of a document, that of its best vector, unless it is surely below `floor`. Gives whether there are any vectors.
     fn each(&self, d: &[u8], v: &mut Vec<f64>, floor: f64, f: &mut dyn FnMut(f64) -> Res<()>) -> Res<bool> {
         work::spend(1 + self.dims / 64)?;
-        let mut any = false;
+        let (mut any, mut best) = (false, None::<f64>);
         for x in text::values_of(d, self.path) {
             if self.asked.below(&x, floor) {
                 any = true;
@@ -114,9 +114,10 @@ impl Near<'_> {
                 && let Some(score) = self.asked.score(v)
             {
                 any = true;
-                f(score)?;
+                best = Some(best.map_or(score, |b| b.max(score)));
             }
         }
+        best.map_or(Ok(()), f)?;
         Ok(any)
     }
     /// Compares all documents of a large collection, with several threads. False: that is for one to do, and nothing has been read.

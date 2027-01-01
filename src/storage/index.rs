@@ -67,8 +67,9 @@ impl Def {
         if sparse && partial.is_some() {
             return err(CANNOT_CREATE_INDEX, "cannot mix \"partialFilterExpression\" and \"sparse\" options");
         }
-        let ttl = spec::ttl(d, iter(k.v).count())?;
         let text = matches!(kind, Kind::Text(_));
+        // (data files may hold such a text index from before these were refused, and nothing expires by it)
+        let ttl = if text { None } else { spec::ttl(d, iter(k.v).count())? };
         let key_doc = match &kind {
             Kind::Text(t) => t.spec.key.clone(),
             // the index on _id, however its 1 is written
@@ -199,6 +200,8 @@ pub struct Index {
     pub made: u64,
     /// Its tree is being made from all documents at once: what changes meanwhile.
     pub late: Option<Late>,
+    /// Another command than the one that has built it has said that it is there.
+    pub told: bool,
 }
 pub const SEEN_I32: u8 = 1;
 pub const SEEN_I64: u8 = 2;
@@ -262,7 +265,7 @@ impl Index {
     pub fn new(def: Def) -> Index {
         let seen = def.key.iter().map(|_| AtomicU8::new(0)).collect();
         static BORN: AtomicU64 = AtomicU64::new(0);
-        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::language::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX, made: 0, late: None }
+        Index { def, tree: Tree::default(), multikey: false, arrays: vec![], cut: false, paths: vec![], seen, uses: AtomicU64::new(0), since: crate::language::expr::now(), upto: NO_RID, born: BORN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, from: u64::MAX, made: 0, late: None, told: false }
     }
     pub fn keys(&self, doc: &[u8]) -> Res<Keys> {
         self.def.keys(doc)

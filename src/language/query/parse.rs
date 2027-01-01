@@ -22,6 +22,15 @@ fn where_of(e: &El) -> Res<Func> {
 pub fn parse_filter(f: &[u8]) -> Res<M> {
     with_where(None, || parse_query(f))
 }
+/// The fields that a filter says are equal to something, as it is written: an upsert gives them to its document. The filter that is carried
+/// out may have lost them, or have got others, because what it says twice or against itself is made simpler.
+pub fn given(f: Option<El>) -> Res<Vec<(String, V<'static>)>> {
+    let mut v = vec![];
+    if let Some(f) = f.filter(|f| f.t == DOC) {
+        crate::language::meta::knowing(crate::language::meta::ANY | crate::language::meta::UNTOLD, || parse_filter(f.v))?.equalities(&mut v);
+    }
+    Ok(v)
+}
 /// A filter for a place that cannot order documents by distance, and so takes no $near.
 pub fn parse(f: &[u8]) -> Res<M> {
     let m = unordered(level(f, true)?)?;

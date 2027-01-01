@@ -487,8 +487,11 @@ class Cursor {
       try {
         this.take(await this.client.run(this.ns.slice(0, dot), c, this.options), "nextBatch");
       } catch (e) {
+        const { id } = this;
         this.id = undefined;
         this.closed = true;
+        // (the server keeps it, unless it says otherwise or is gone itself. The user hears of the error without waiting for this)
+        if (e?.code !== 43 && !e?.resumable) this.kill(id);
         throw e;
       }
     } else return false;
@@ -541,10 +544,12 @@ class Cursor {
     this.closed = true;
     this.id = undefined;
     this.at = this.docs?.length ?? 0;
-    if (id !== undefined) {
-      const dot = this.ns.indexOf(".");
-      await this.client.run(this.ns.slice(0, dot), { killCursors: this.ns.slice(dot + 1), cursors: [typeof id === "bigint" ? id : Long.fromValue(id)] }, undefined, undefined, false).catch(() => {});
-    }
+    if (id !== undefined) await this.kill(id);
+  }
+  /** Lets the server forget it. */
+  async kill(id) {
+    const dot = this.ns.indexOf(".");
+    await this.client.run(this.ns.slice(0, dot), { killCursors: this.ns.slice(dot + 1), cursors: [typeof id === "bigint" ? id : Long.fromValue(id)] }, undefined, undefined, false).catch(() => {});
   }
   rewind() {
     this.close();

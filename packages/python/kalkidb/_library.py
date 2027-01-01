@@ -77,7 +77,10 @@ class Handle:
     def __init__(self, path: str | os.PathLike, flags: int):
         self._db = None
         db, why = c_void_p(), ctypes.create_string_buffer(1024)
-        if _open(os.fsencode(path), flags, byref(db), why, len(why)):
+        place = os.fsencode(path)
+        if b"\0" in place:
+            raise ValueError("embedded null byte")  # the library would take it for the end
+        if _open(place, flags, byref(db), why, len(why)):
             raise OSError(why.value.decode(errors="replace"))
         self._db = db.value
         self._spare = Spare()

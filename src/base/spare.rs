@@ -10,6 +10,11 @@ const MOST: usize = 8;
 /// What comes after the last document of a reply takes less.
 const REST: usize = 1024;
 static KEPT: Mutex<Vec<Vec<u8>>> = Mutex::new(vec![]);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&KEPT, vec![]);
+}
 /// One was asked for since the last tidy().
 static USED: AtomicBool = AtomicBool::new(false);
 

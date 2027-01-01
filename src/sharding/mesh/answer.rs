@@ -7,6 +7,19 @@ use super::set::Set;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The answer to a command whose `put_majority` says that it has to be on a majority: without that it has failed, as another primary may know
+/// nothing of it.
+pub fn safe(body: &[u8], d: Vec<u8>) -> Res<Vec<u8>> {
+    let d = good(d)?;
+    let w = opt_doc(body, "writeConcern");
+    if opt_str(w, "w") == Some("majority")
+        && get(w, b"wtimeout").is_none()
+        && let Some(e) = get(&d, b"writeConcernError")
+    {
+        return err(opt_int(e.v, "code", 64) as i32, opt_str(e.v, "errmsg").unwrap_or("a write did not reach a majority"));
+    }
+    Ok(d)
+}
 /// Did the connection fail, so that nobody knows what became of the command?
 pub fn lost(code: i32) -> bool {
     matches!(code, HOST_UNREACHABLE | HOST_NOT_FOUND | NETWORK_TIMEOUT | SOCKET_EXCEPTION)
@@ -34,6 +47,26 @@ pub fn listing(at: &Arc<Set>, ns: &str, most: Duration) -> Res<Option<Vec<u8>>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_majority_that_was_asked_for_has_to_have_it() {
+        let answer = || {
+            doc(|o| {
+                o.i32("ok", 1);
+                o.doc("writeConcernError", &doc(|o| o.i32("code", STEPPED_DOWN)));
+            })
+        };
+        let asked = |most: Option<i32>| {
+            doc(|o| {
+                o.doc("writeConcern", &doc(|o| {
+                    o.str("w", "majority");
+                    most.into_iter().for_each(|n| o.i32("wtimeout", n));
+                }))
+            })
+        };
+        assert!(safe(&asked(None), answer()).is_err_and(|e| deposed(e.code)));
+        // who sets a limit looks for itself
+        assert!(safe(&asked(Some(5)), answer()).is_ok() && safe(&doc(|o| o.i32("x", 1)), answer()).is_ok());
+    }
     #[test]
     fn batches() {
         let answer = |name: &str| {

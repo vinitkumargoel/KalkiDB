@@ -69,6 +69,11 @@ pub(super) struct Dict {
     pub(super) to_read: DDict<'static>,
 }
 static READ: std::sync::Mutex<Vec<Arc<Dict>>> = std::sync::Mutex::new(vec![]);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub(super) fn forked() {
+    crate::base::fork::renew(&READ, vec![]);
+}
 impl Dict {
     /// The one with this hash, which `get` gives when it is not in memory. Those used last stay there.
     pub(super) fn find(hash: u64, get: impl FnOnce() -> Option<Vec<u8>>) -> Option<Arc<Dict>> {

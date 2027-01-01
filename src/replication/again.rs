@@ -31,7 +31,7 @@ pub fn make_way(dir: &std::path::Path, copying: Copying) -> std::io::Result<()> 
             std::fs::remove_file(f.path())?; // of no use without the rest
             continue;
         }
-        if !(name.ends_with(".seg") || name == "list" || name == "reached" || name == "snapshots" || name.starts_with("catalog")) {
+        if !(name.ends_with(".seg") || name == "list" || name == "reached" || name == "snapshots" || name == crate::storage::txn::KEPT || name.starts_with("catalog")) {
             continue;
         }
         if copying == Copying::Half {

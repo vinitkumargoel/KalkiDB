@@ -81,6 +81,8 @@ pub(super) struct Engine {
     maker: Option<JoinHandle<()>>,
     builder: Option<JoinHandle<()>>,
     path: PathBuf,
+    /// See `which`.
+    at: Option<(u64, u64)>,
     forks: usize,
 }
 /// What one command at a time needs.
@@ -148,6 +150,9 @@ impl Database {
                     own::enter(e.own);
                     return Err(fail::error().into());
                 }
+                if which(&path) != e.at {
+                    return Err(io::Error::other("the directory that was opened under this name has been moved, and is still open; close it first"));
+                }
                 if options.transactions && e.srv.repl.is_none() {
                     return Err(io::Error::other("the database is open without transactions; close it first"));
                 }
@@ -158,7 +163,10 @@ impl Database {
         open.get_or_insert_default().insert(path.clone(), Weak::new());
         drop(open);
         // it must come off the list however this ends, or others would wait for it forever
-        let e = std::panic::catch_unwind(|| Engine::start(path.clone(), options)).unwrap_or_else(|_| Err(io::Error::other("internal error while opening the database"))).map(Arc::new);
+        let e = Stack::new()
+            // (a thread of the application may have very little of its own)
+            .and_then(|mut s| s.run(|| std::panic::catch_unwind(|| Engine::start(path.clone(), options)).unwrap_or_else(|_| Err(io::Error::other("internal error while opening the database")))))
+            .map(Arc::new);
         match &e {
             Ok(e) => _ = all().get_or_insert_default().insert(path, Arc::downgrade(e)),
             Err(_) => _ = all().get_or_insert_default().remove(&path),
@@ -270,6 +278,19 @@ fn refuse(e: &Err, reply: &mut Vec<u8>) {
     cmd::write_error(e, reply);
     reply.end(at);
 }
+/// What a command can have, as a server takes it.
+const MAX_BODY: usize = MAX_DOC + 16384;
+/// The size of the lists in a command that a driver sends beside it. An application may leave them in.
+fn lists(body: &[u8]) -> usize {
+    iter(body).filter(|e| e.t == ARRAY && matches!(e.key, b"documents" | b"updates" | b"deletes" | b"ops")).map(|e| e.v.len()).sum()
+}
+/// Which directory is at this path? Another one may get the same path.
+fn which(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    return std::fs::metadata(path).ok().map(|m| (std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+    #[cfg(not(unix))]
+    path.as_os_str().is_empty().then_some((0, 0))
+}
 /// Does the command read only what cannot be lost any more? In a transaction it reads the latest, and the commit sees to that.
 fn settled(body: &[u8]) -> bool {
     matches!(opt_str(opt_doc(body, "readConcern"), "level"), Some("majority" | "snapshot")) && get(body, b"autocommit").is_none()
@@ -336,7 +357,7 @@ impl Engine {
             Some(r) => r.alone(&srv)?,
             None => out::sweep(&srv.db),
         }
-        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, builder: None, path: path.clone(), forks: fork::count() };
+        let mut e = Engine { srv: ManuallyDrop::new(srv), own, seats: (0..SEATS).map(|_| Mutex::default()).collect(), news, flushing: Mutex::default(), sync: None, chores: None, expiry: None, maker: None, builder: None, at: which(&path), path: path.clone(), forks: fork::count() };
         e.sync = Some(e.thread("kalkidb-sync", 256 << 10, |srv| srv.db.log.sync_loop(|| srv.repl.iter().for_each(|r| r.commit(srv))))?);
         e.chores = Some(e.thread("kalkidb-tidy", STACK, |srv| srv.chores(None, || {}))?);
         e.expiry = Some(e.thread("kalkidb-ttl", crate::network::expire::STACK, |srv| crate::network::expire::run(&srv.db, &srv.expired))?);
@@ -361,6 +382,9 @@ impl Engine {
     fn handle(&self, gone: &Arc<AtomicBool>, body: &[u8], list: Option<(&str, &[u8])>, quick: bool, reply: &mut Vec<u8>) -> Res<Ran> {
         if body.len() + list.map_or(0, |l| l.1.len()) > MAX_MSG {
             return err(BSON_OBJECT_TOO_LARGE, format!("a command can have {} bytes at most", MAX_MSG));
+        }
+        if body.len() > MAX_BODY && body.len() - lists(body) > MAX_BODY {
+            return err(BSON_OBJECT_TOO_LARGE, format!("a command can have {MAX_BODY} bytes at most beside the list of what it writes"));
         }
         own::enter(self.own);
         fail::check()?;
@@ -487,6 +511,13 @@ impl Engine {
             waits::waited(waits::Why::Disk, start);
         }
         self.srv.repl.iter().for_each(|r| r.commit(&self.srv));
+    }
+}
+impl Engine {
+    /// In a process that a fork has made: the lock on the directory is the other process's alone.
+    pub(super) fn let_go_of_lock(&self) {
+        #[cfg(unix)]
+        self.srv.db.forget_lock();
     }
 }
 impl Drop for Engine {

@@ -43,6 +43,7 @@ you need users, replicas or shards. You can change your mind: close the one, and
 
 - **One process at a time** can have a directory open. A second one, library or server, gets an error at once. Threads share a handle freely, and one
   process can have several directories open.
+- **Limits and parameters are those of the process,** not of a directory: what `setParameter` changes on one handle holds for all that the process has open.
 - **Safety:** when your program crashes, everything it wrote is still there. A power cut can take the last tenth of a second. Flush, or write with `j: true`,
   for what must not be lost. The server's drivers wait for the disk by default when transactions are on; the library does not.
 - **Transactions, change streams and retryable writes** are an option when you open the directory, because they need a log of all changes: up to 990 MB of

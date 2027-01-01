@@ -19,6 +19,8 @@ pub struct Applier {
     pub settings: bool,
     /// Indexes that take long are built beside what follows, so that writes that wait for this member don't wait for them.
     pub beside: Option<Arc<Db>>,
+    /// The users as they were before the last changes, if those changed them.
+    pub users: Option<Vec<crate::storage::people::User>>,
 }
 /// Collections with more documents get their indexes in this way.
 const LARGE: usize = if cfg!(feature = "tiny-segments") { 5_000 } else { 50_000 };
@@ -238,7 +240,8 @@ impl Applier {
             now.insert(id, db.follow(cat, here, new, &defs, ts)?);
         }
         if let Some(u) = delta.users.take() {
-            cat.users = u;
+            let old = std::mem::replace(&mut cat.users, u);
+            self.users.get_or_insert(old);
         }
         if let Some(r) = delta.roles.take() {
             cat.roles = r;

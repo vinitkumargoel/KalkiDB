@@ -311,6 +311,10 @@ pub fn check(d: &[u8], def: &Def) -> Res<()> {
 }
 fn refused(d: &[u8], def: &Def) -> Res<()> {
     let k = opt_doc(d, "key");
+    if matches!(def.kind, Kind::Text(_)) {
+        // it has two fields of its own, whatever it was asked for with
+        ttl(d, 2)?;
+    }
     if let Some(e) = iter(k).next().filter(|e| iter(k).count() == 1 && e.key == b"_id" && e.t == DOUBLE && e.as_f64().trunc() != e.as_f64() && e.as_f64().trunc().abs() == 1.0) {
         return bad(format!("The field 'key' for an _id index must be {{_id: 1}}, but got {{ {} }}", format_args!("_id: {}", json(&e))));
     }

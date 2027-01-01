@@ -398,6 +398,11 @@ impl<T> Mutex<T> {
     pub fn is_poisoned(&self) -> bool {
         self.0.is_poisoned()
     }
+    /// See `fork::renew`.
+    #[cfg(feature = "embed")]
+    pub fn renew(&'static self, new: T) {
+        super::fork::renew(&self.0, new);
+    }
 }
 
 #[cfg(test)]

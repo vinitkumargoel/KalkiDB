@@ -16,6 +16,7 @@ services:
       - data:/data
     mem_limit: 1g # indexes have to fit in three quarters of it
     stop_grace_period: 1m
+    ulimits: { core: 0 } # no copy of the memory on the disk after a crash
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

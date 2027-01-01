@@ -2,15 +2,25 @@
 // What all pages work with: the server, what came from it, and what clicks and keys do. Loaded last. Everything the pages show comes from the server's commands, see api() and cmd(); src/doors/dashboard answers them.
 
 // ---- the server ----
+/** Who signs in or out does so in all tabs of this browser. The others begin anew then, so that none shows what another user may not see. */
+const signedIn = new BroadcastChannel("signed-in");
+signedIn.onmessage = () => location.reload();
+/** For whom the page asks. The server refuses it if someone else has signed in meanwhile. */
+const asMe = () => ME.user ? `as=${encodeURIComponent(`${ME.db}.${ME.user}`)}` : "";
+/** What an answer says of who is signed in, if that is not the one whom this page shows. */
+async function notMe(status) {
+  if (status === 409) location.reload();
+  if (status === 401 && ME.user) { ME = await api("state"); draw() }
+}
 class Refused extends Error { constructor(text, code) { super(text); this.code = code } }
 async function api(path, doc = {}, asMaps) {
   let r, body;
   try {
-    r = await fetch("/api/" + path, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) });
+    r = await fetch(`/api/${path}?${asMe()}`, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) });
     body = new Uint8Array(await r.arrayBuffer());
   } catch { throw new Refused("Can't reach the server. Check that it is running.", "gone") }
   if (r.ok) return decode(body, asMaps);
-  if (r.status === 401 && ME.user) { ME = await api("state"); draw() }
+  await notMe(r.status);
   throw new Refused(new TextDecoder().decode(body), r.status);
 }
 const answered = r => { if (r.ok) return r; throw new Refused(r.errmsg, r.code) };

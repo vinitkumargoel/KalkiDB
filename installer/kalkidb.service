@@ -17,6 +17,8 @@ RestartSec=2
 TimeoutStopSec=120
 TimeoutStartSec=infinity
 LimitNOFILE=64000
+# no copy of the memory on the disk after a crash: it has data and keys
+LimitCORE=0
 TasksMax=infinity
 UMask=0077
 NoNewPrivileges=true

@@ -77,6 +77,8 @@ class Batch extends BaseClient {
   #parent;
   #how;
   #waiting = [];
+  #going = new Set(); // what an operation wants after its first command
+  #failed = false; // so nothing after it runs
   constructor(parent, how) {
     super(parent.options);
     this.#parent = parent;
@@ -87,18 +89,49 @@ class Batch extends BaseClient {
     if (options?.session) return Promise.reject(new MongoAPIError("a batch has no sessions: use its option transaction"));
     if (this.#how.transaction && (!waiting || list?.more)) return Promise.reject(new MongoAPIError("this operation needs more than one command, so it can't be in a transaction of one request"));
     // whatever an operation still wants after its first command
-    if (!waiting) return this.#parent.run(db, command, options, list, check);
+    if (!waiting) {
+      const p = this.#parent.run(db, command, options, list, check);
+      const note = p.then((r) => { if (r.writeErrors?.length) this.#failed = true; }, () => { this.#failed = true; }).finally(() => this.#going.delete(note));
+      this.#going.add(note);
+      return p;
+    }
     return new Promise((yes, no) => waiting.push({ db, command, options, list, check, yes, no }));
   }
   drop() {
     for (const w of this.#waiting) w.no(new MongoAPIError("the batch was not sent"));
     this.#waiting = undefined;
   }
-  async send(send, number, giveBack) {
+  async send(...way) {
     const all = this.#waiting;
-    const { transaction = false, ordered = true, signal } = this.#how;
+    const { ordered = true } = this.#how;
     this.#waiting = undefined;
     if (!all.length) return;
+    let wrong;
+    for (let from = 0; from < all.length; ) {
+      if (this.#failed && ordered) {
+        for (const w of all.slice(from)) w.no(new MongoAPIError("this command didn't run, because one before it failed"));
+        break;
+      }
+      // an operation that takes more than one command does all of them before the next one begins
+      const long = all.findIndex((w, i) => i >= from && w.list?.more);
+      const end = long < 0 ? all.length : long + 1;
+      try {
+        if (all.length > MOST) throw new MongoAPIError(`a batch can have ${MOST} commands, and this one has ${all.length}`);
+        await this.#sendSome(all.slice(from, end), ...way);
+      } catch (e) {
+        if (!(e instanceof MongoServerError)) {
+          for (const w of all) w.no(e);
+          return;
+        }
+        wrong ??= e;
+      }
+      from = end;
+      if (from < all.length) for (await wait(0); this.#going.size; await wait(0)) await Promise.all(this.#going);
+    }
+    if (wrong) throw wrong; // all is done, but not confirmed as asked
+  }
+  async #sendSome(all, send, number, giveBack) {
+    const { transaction = false, ordered = true, signal } = this.#how;
     const own = [];
     let lost = false;
     try {
@@ -108,7 +141,6 @@ class Batch extends BaseClient {
         const c = this.encode(db, command, options);
         return list ? withList(c, list.name, list.docs) : c;
       });
-      if (commands.length > MOST) throw new MongoAPIError(`a batch can have ${MOST} commands, and this one has ${commands.length}`);
       const harmless = all.every(({ command }) => isHarmless(Object.keys(command)[0], command));
       const numbered = !transaction && all.every(({ command }) => command.txnNumber !== undefined || isHarmless(Object.keys(command)[0], command));
       const signals = [signal, ...all.map((w) => w.options?.signal)].filter(Boolean);
@@ -124,9 +156,13 @@ class Batch extends BaseClient {
       }
       all.forEach((w, i) => {
         try {
-          if (i < r.results.length) w.yes(this.decode(r.results[i], w.options, w.check));
-          else w.no(new MongoAPIError("this command didn't run, because one before it failed"));
+          if (i < r.results.length) {
+            const d = this.decode(r.results[i], w.options, w.check);
+            if (d.writeErrors?.length) this.#failed = true;
+            w.yes(d);
+          } else w.no(new MongoAPIError("this command didn't run, because one before it failed"));
         } catch (e) {
+          this.#failed = true;
           w.no(e);
         }
       });
@@ -134,8 +170,7 @@ class Batch extends BaseClient {
       if (w) throw new MongoServerError(BSON.deserialize(w));
     } catch (e) {
       lost = !(e instanceof MongoServerError);
-      for (const w of all) w.no(e);
-      if (e instanceof MongoServerError) throw e; // all is done, but not confirmed as asked
+      throw e;
     } finally {
       if (!lost) for (const s of own) if (s) giveBack(s);
     }

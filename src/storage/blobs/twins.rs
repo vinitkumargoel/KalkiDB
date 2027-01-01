@@ -14,8 +14,8 @@ impl Known {
     /// The place that counts, if it is not safe yet.
     fn other(&self, t: &Twin) -> Option<Spot> {
         let s = *self.blobs.get(&t.id)?.spots.get(t.n as usize)?;
-        let hurt = |vol| self.volumes.get(&vol).is_some_and(|v| v.doubt || v.file.spread().is_some_and(|x| x.is_hurt()));
-        (s != t.spot && self.volumes.contains_key(&{ t.spot.vol }) && hurt(s.vol)).then_some(s)
+        let hurt = |s: &Spot| self.volumes.get(&{ s.vol }).is_some_and(|v| v.doubt || v.file.spread().is_some_and(|x| x.is_hurt() || x.lacks_some(s.off, s.stored)));
+        (s != t.spot && self.volumes.contains_key(&{ t.spot.vol }) && hurt(&s)).then_some(s)
     }
     pub(super) fn have_twins(&mut self, all: Vec<Twin>) {
         let all: Vec<Twin> = all.into_iter().filter(|t| self.other(t).is_some()).collect();
@@ -29,9 +29,9 @@ impl Known {
     pub(super) fn tend_twins(&mut self) {
         let mut all = std::mem::take(&mut self.twins);
         all.retain(|t| self.other(t).is_some());
-        let can = |k: &Known, vol| k.volumes.get(&vol).is_some_and(|v| v.file.spread().is_none_or(|s| s.spare_left().is_some()));
+        let can = |k: &Known, s: &Spot| k.volumes.get(&{ s.vol }).is_some_and(|v| v.file.spread().is_none_or(|x| x.spare_left().is_some() && !x.lacks_some(s.off, s.stored)));
         for t in &mut all {
-            let Some(s) = self.other(t).filter(|s| !can(self, s.vol) && can(self, t.spot.vol)) else { continue };
+            let Some(s) = self.other(t).filter(|s| !can(self, s) && can(self, &t.spot)) else { continue };
             self.opened(&t.spot);
             self.settle(&[t.spot], true);
             self.release(&[s]);

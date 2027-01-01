@@ -1,7 +1,7 @@
 //! What becomes of open databases when the application forks. Threads and locks do not survive one, so in the new process nothing
 //! that was open can be used, but databases can be opened there.
 use crate::embedded::embed::{FAILED, OPEN, Open};
-use crate::{base, commands, types};
+use crate::{backups, base, commands, storage, types};
 use std::cell::UnsafeCell;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
@@ -26,14 +26,25 @@ extern "C" fn child() {
     FORKS.fetch_add(1, SeqCst);
     // SAFETY: see Held.
     if let Some(mut g) = unsafe { (*HELD.0.get()).take() } {
+        for e in g.iter().flat_map(|open| open.values()).filter_map(std::sync::Weak::upgrade) {
+            e.let_go_of_lock();
+            // (never the last one to let go of it: that would close what the other process has open)
+            std::mem::forget(e);
+        }
         *g = None; // these are open in the other process
     }
     base::fork::renew(&FAILED, None);
     types::collation::forked();
     base::crew::forked();
+    base::spare::forked();
     base::fail::forked();
     base::report::forked();
+    backups::online::forked();
+    storage::forked();
     commands::failpoint::forked();
+    commands::kept::forked();
+    commands::search_indexes::forked();
+    commands::users::forked();
     commands::params::forked();
     commands::recent::forked();
     commands::server::forked();

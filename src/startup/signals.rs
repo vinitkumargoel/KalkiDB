@@ -42,6 +42,7 @@ pub fn handlers() -> u64 {
         a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
         libc::sigaction(libc::SIGBUS, &a, std::ptr::null_mut());
     }
+    sys::no_dumps();
     sys::raise_files()
 }
 #[cfg(windows)]

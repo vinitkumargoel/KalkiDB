@@ -40,6 +40,8 @@ pub const RANGES: &str = "config.rangeDeletions";
 const SEEN: &str = "config.shardVersions";
 /// How long a command waits for a change of place before it asks whether that is still going on.
 const HELD: Duration = Duration::from_secs(10);
+/// How long a transaction that has written elsewhere does so before it makes way.
+const YIELD: Duration = Duration::from_millis(300);
 
 /// A command that only other servers of the cluster send.
 const fn for_members(name: &'static str, run: Handler, options: &'static [&'static str]) -> Command {
@@ -248,6 +250,7 @@ impl Shard {
     /// Lets a command into a namespace, once nothing holds it back.
     fn pass(&self, srv: &Server, ns: &str, writes: bool) -> Res<Option<Pass>> {
         let slot = self.slot(ns);
+        let began = Instant::now();
         loop {
             let mut s = slot.st.lock().unwrap();
             let held = s.block.as_ref().filter(|b| b.reads || writes).map(|b| b.since);
@@ -278,6 +281,10 @@ impl Shard {
                     slot.cv.notify_all();
                 }
                 continue;
+            }
+            if writes && open_elsewhere() && began.elapsed() > YIELD {
+                // the change may be waiting for what this transaction has written at another shard
+                return err(WRITE_CONFLICT, format!("Caused by :: {ns} is being moved :: Please retry your operation or multi-document transaction."));
             }
             let _wait = crate::base::waits::wait(crate::base::waits::Why::Migration, 0, false);
             drop(slot.cv.wait_timeout(s, Duration::from_millis(50)).unwrap());

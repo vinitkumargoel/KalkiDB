@@ -878,6 +878,10 @@ pub fn find_bytes(p: &[u8], s: &[u8]) -> Option<usize> {
 pub fn sock(s: &impl AsRawSocket) -> Sock {
     s.as_raw_socket() as usize
 }
+/// There is no such limit here.
+pub fn scarce(_: &impl AsRawSocket, _: u64) -> bool {
+    false
+}
 #[inline]
 pub fn read_spare(sock: &TcpStream, v: &mut Vec<u8>, want: usize) -> io::Result<usize> {
     v.reserve(want);

@@ -210,7 +210,8 @@ pub(super) fn made_of(cx: &Cx, s: &[u8], new: Option<&Update>) -> Res<Vec<u8>> {
         vars.push((crate::types::bson::key_str(e.key)?.to_string(), V::new(e.t, e.v)));
     }
     u.bind(&vars);
-    let mut f = cx.filter(get(s, b"q").or_else(|| get(s, b"query")))?;
+    let q = get(s, b"q").or_else(|| get(s, b"query"));
+    let mut f = cx.filter(q)?;
     f.bind(&vars);
-    new.unwrap_or(&u).upsert(&f)
+    new.unwrap_or(&u).upsert(&f, &crate::language::query::given(q)?)
 }

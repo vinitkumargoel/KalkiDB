@@ -443,6 +443,8 @@ db.adminCommand({ manageFileEvents: "renew", bucket: "photos", id: "4f0c…" }) 
 db.adminCommand({ manageFileEvents: "delete", bucket: "photos", id: "4f0c…" })
 ```
 
+In `list`, what stands behind a `?` in an address is shown only to those who may set addresses. It is stored in the database `kalkidb_files`, though, where whoever may read that sees it: go by the signature, and keep passwords out of the address.
+
 **To Kafka, Redis, PostgreSQL or RabbitMQ,** or to one web address for many buckets: make an [event target](event-targets.md), and name it in S3's own setting (`put-bucket-notification-configuration`).
 Amazon's queues, topics and functions are refused there, as the server can't reach them.
 
@@ -701,7 +703,8 @@ db.getSiblingDB("kalkidb_files").objects.find({ b: "photos", n: { $gt: 100e6 } }
 - **A start** takes about as long with many files as with few, as each full volume has a list of what is in it.
 - **Deleted files** give their room back without a restart. A volume goes at once when nothing in it is needed any more, and one that is more than half empty is written anew within seconds to minutes, slowly, so that others hardly notice.
   So the volumes take up to twice what the files in them have, and the one that is written to now keeps what is dead in it until it is full (256 MB) or nothing in it is needed. With `--backupTo`, a volume stays until the backup has it, and the
-  members of a replica set keep deleted files for an hour or two: another one may have to go on with the backup, and one that was away still has to fetch what it saves.
+  members of a replica set keep deleted files for an hour or two: another one may have to go on with the backup, and one that was away still has to fetch what it saves. No limit of a bucket counts them, but there is an end to it: of more than a tenth of the disk, or 1 GB
+  if that is more, the oldest go at once, and all of them when the disk is nearly full. A backup that had not saved one of them by then says so, and lacks it for the time before it was deleted.
   After a restart, what was deleted shortly before counts as stored again for a minute, and then goes. In a replica set of several members that takes an hour or two.
 - **When the disk or the system fails** in the middle of something, that upload or delete is refused or the server ends with a reason in the log. What was confirmed before stays whole.
 - **When the disk is full**, uploads are refused with the status 507, while reading, deleting and the database go on. That begins when about 384 MB are left, and for files of up to 64 KB later. Delete files, and uploads work again: one that comes meanwhile waits up

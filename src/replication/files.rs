@@ -14,6 +14,7 @@
 mod drops;
 mod lacking;
 mod mend;
+pub mod waiting;
 
 pub use drops::{drop_told, dropped};
 pub(super) use drops::told;
@@ -71,10 +72,11 @@ const GIVE_UP: Duration = Duration::from_secs(30);
 
 /// Where a card is: its collection and its record.
 type Place = (u32, u32);
-/// A blob that this member lacks: a card that names it, and how long to wait if nobody has it.
-#[derive(Clone, Copy)]
+/// A blob that this member lacks: the cards that name it or have named it, and how long to wait if nobody has it.
+#[derive(Clone)]
 struct Lack {
-    card: Place,
+    /// The latest is the last. (The content of a part becomes that of the whole file, and then the card of the part goes.)
+    cards: Vec<Place>,
     pause: Duration,
 }
 #[derive(Default)]
@@ -89,6 +91,17 @@ struct Lacks {
     looked: bool,
     /// Blobs that some thread fetches now. Nobody else does then.
     taken: HashSet<Id>,
+}
+impl Lacks {
+    /// Puts one back among those to fetch. What is known of it since goes before what was known then.
+    fn add(&mut self, id: Id, old: Lack) {
+        let Some(lack) = self.now.get_mut(&id) else {
+            self.now.insert(id, old);
+            return;
+        };
+        let more: Vec<_> = old.cards.into_iter().filter(|c| !lack.cards.contains(c)).collect();
+        lack.cards.splice(0..0, more);
+    }
 }
 /// What a member knows of files that the others have.
 #[derive(Default)]
@@ -433,7 +446,11 @@ impl Shared {
         let none: Vec<Id> = named(d).filter(|i| srv.db.blobs.len(i).is_none()).collect();
         if !none.is_empty() {
             let mut l = self.lacks.lock().unwrap();
-            l.now.extend(none.into_iter().map(|i| (i, Lack { card, pause: AGAIN.0 })));
+            for id in none {
+                let lack = l.now.entry(id).or_insert_with(|| Lack { cards: vec![], pause: AGAIN.0 });
+                lack.cards.retain(|c| *c != card);
+                lack.cards.push(card);
+            }
             drop(l);
             self.news.notify_all();
         }
@@ -466,7 +483,7 @@ impl Shared {
         let now = Instant::now();
         while let Some(e) = l.later.first_entry().filter(|e| e.key().0 <= now) {
             let ((_, id), lack) = e.remove_entry();
-            l.now.entry(id).or_insert(lack);
+            l.add(id, lack);
         }
         let next = l.now.pop_last();
         l.going += next.is_some() as usize;
@@ -475,9 +492,13 @@ impl Shared {
     fn done(&self, id: Id, lack: Lack, here: bool) {
         let mut l = self.lacks.lock().unwrap();
         l.going -= 1;
-        if !here && !l.now.contains_key(&id) {
-            l.later.insert((Instant::now() + lack.pause, id), Lack { pause: (lack.pause * 2).min(AGAIN.1), ..lack });
+        if here {
+            return;
         }
+        if l.now.contains_key(&id) {
+            return l.add(id, lack); // (another card has come to name it meanwhile)
+        }
+        l.later.insert((Instant::now() + lack.pause, id), Lack { pause: (lack.pause * 2).min(AGAIN.1), ..lack });
     }
     /// Fetches what is lacking, for as long as the server runs.
     fn work(&self, r: &Repl, srv: &Server) {
@@ -488,8 +509,9 @@ impl Shared {
             };
             // the file may have been replaced or deleted since. A member that may save the changes fetches it all the same, as long as
             // somebody has it: the backup has the changes that named it
-            let card = cards(srv).into_iter().find(|c| c.id == lack.card.0);
-            let wanted = card.is_some_and(|c| c.read().doc(&srv.db.log, lack.card.1).is_some_and(|d| named(d).any(|i| i == id)));
+            let all = cards(srv);
+            let names = |(coll, rid): &Place| all.iter().find(|c| c.id == *coll).is_some_and(|c| c.read().doc(&srv.db.log, *rid).is_some_and(|d| named(d).any(|i| i == id)));
+            let wanted = lack.cards.iter().rev().any(names);
             let heir = srv.db.blobs.is_heir();
             let here = !wanted && !heir
                 || self.bring(r, srv, &id, None, false).unwrap_or_else(|e| {

@@ -24,6 +24,7 @@ impl Files {
     /// Makes one card in OBJECTS of the other. False: it is not there any more as it was.
     pub(super) fn write_difference(&mut self, old: &Card, new: &Card) -> Res<bool> {
         if new == old {
+            self.confirm()?;
             return Ok(true);
         }
         let r = self.write(|o| {

@@ -138,6 +138,9 @@ impl Repl {
         if !self.stand(srv, true, "it is alone") {
             return err(NOT_PRIMARY, format!("the configuration of the replica set '{}' does not let its only member be primary", self.name));
         }
+        if !srv.db.log.can_write() {
+            return err(NOT_PRIMARY, "the database could not begin to take commands: is its disk full?");
+        }
         crate::pipeline::stages::out::sweep(&srv.db);
         Ok(())
     }
@@ -277,7 +280,9 @@ pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
     let force = opt_bool(cx.body, "force", false);
-    if !force && r.primary() && !r.wait_for(cx, |st| r.spread(st) && (st.role != Role::Primary || r.has_all(cx.srv, st)))? {
+    let new = if cx.arg.t == DOC { Config::read(cx.arg.v).ok() } else { None };
+    let sure = |st: &State| st.role != Role::Primary || r.has_all(cx.srv, st) || new.as_ref().is_some_and(|n| r.left_have_all(cx.srv, st, n));
+    if !force && r.primary() && !r.wait_for(cx, |st| r.spread(st) && sure(st))? {
         return err(
             CURRENT_CONFIG_NOT_COMMITTED_YET,
             "Cannot run replSetReconfig because the current config is not majority committed, or a majority of its members does not have all writes that were confirmed before it.",

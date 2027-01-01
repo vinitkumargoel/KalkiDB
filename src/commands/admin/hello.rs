@@ -14,6 +14,7 @@ use crate::commands::status;
 use std::sync::LazyLock;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
+use super::guesses;
 use super::signin::put_certified;
 
 /// How long clients are told a session lasts without use. txn.rs and across.rs end idle transactions by their own `IDLE`.
@@ -165,7 +166,8 @@ fn sign_in_early(cx: &mut Cx, cat: &Catalog, step: &El, o: &mut Vec<u8>) -> Res<
     let r = if get(s, b"saslStart").is_some() && mech == X509 {
         auth::certificate_step(cat, cx.sess, opt_str(s, "db").unwrap_or(""), s, o)
     } else if get(s, b"saslStart").is_some() {
-        Scram::start(cat, opt_str(s, "db").unwrap_or(""), cx.sess.line, s, o).map(|x| cx.sess.scram = Some(x))
+        // (after as many wrong passwords as a connection may send, saslStart ends it)
+        if cx.sess.wrong >= guesses::EACH { auth::auth_failed() } else { Scram::start(cat, opt_str(s, "db").unwrap_or(""), cx.sess.line, s, o).map(|x| cx.sess.scram = Some(x)) }
     } else if get(s, b"authenticate").is_some() && mech == X509 {
         auth::certificate(cat, cx.sess, "$external", opt_str(s, "user")).map(|n| put_certified(&n, o))
     } else {

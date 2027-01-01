@@ -66,7 +66,16 @@ const read = (address, options = {}) => {
   const m = /^mongodb:\/\/(?:([^/?]*)@)?([^/?@]+)(?:\/([^?]*))?(?:\?(.*))?$/s.exec(address);
   if (!m) throw new TypeError("the address looks like mongodb://localhost:27017. A directory is opened by the package in packages/node, and https:// by the one in packages/http");
   const [, who, hosts, db, query] = m;
-  const s = { ...DEFAULTS, hosts: [...new Set(hosts.split(",").map(place))], db: db ? plain(db, "database") : undefined };
+  // a password with a / or ? ends where the servers would begin: say so, and not what it is
+  const rest = `${db ?? ""}?${query ?? ""}`;
+  let all;
+  try {
+    all = hosts.split(",").map(place);
+  } catch (e) {
+    if (!rest.includes("@")) throw e;
+  }
+  if (!all || rest.split("=")[0].includes("@")) throw new TypeError("the address has an @ after a / or ?. In a user name and a password, / is written as %2F, ? as %3F and @ as %40");
+  const s = { ...DEFAULTS, hosts: [...new Set(all)], db: db ? plain(db, "database") : undefined };
   if (who !== undefined) {
     const at = who.indexOf(":");
     s.user = plain(at < 0 ? who : who.slice(0, at), "user name");

@@ -587,7 +587,10 @@ impl Files {
         fits.extend_from_slice(&old[4..]);
         let n = fits.len() as u32;
         fits[..4].copy_from_slice(&n.to_le_bytes());
-        let Some(d) = self.kept(bucket, key, &fits, 1)?.pop() else { return Ok(None) };
+        let Some(d) = self.kept(bucket, key, &fits, 1)?.pop() else {
+            self.confirm()?;
+            return Ok(None);
+        };
         let c = read(&d)?;
         if !good(&c) {
             return Ok(None);

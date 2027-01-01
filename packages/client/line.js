@@ -44,6 +44,7 @@ class Line {
   #need = 0;
   #idle = 0; // of this thread, when the server last had something new to do
   since = 0; // and when that was
+  heard = 0; // when anything last came
   closed = false;
   /** Its owner may set `answered(line, waiter)`, `timed(waiter, count, waited, idle)` and `ended(line)`: told of each answer, of how long it
    * took for `count` that came together, with the first of them, and that the connection is gone. */
@@ -107,6 +108,7 @@ class Line {
     this.#idle = idle();
   }
   #take(d) {
+    this.heard = now();
     if (this.#parts) {
       this.#parts.push(d);
       this.#have += d.length;
@@ -211,7 +213,13 @@ const open = (place, settings, most = settings.connectTimeoutMS) => {
   const socket = reach(place, settings);
   const line = new Line(socket);
   line.place = place;
-  const timer = most ? setTimeout(() => line.close(new Error(`no answer within ${Math.round(most)} ms`)), most) : undefined;
+  // somebody took the connection, and then ended it: so the server is there, but has no room for more, say
+  let met = false, late = false;
+  socket.once("connect", () => (met = true));
+  const timer = most ? setTimeout(() => {
+    late = true;
+    line.close(new Error(`no answer within ${Math.round(most)} ms`));
+  }, most) : undefined;
   return (async () => {
     try {
       await new Promise((yes, no) => {
@@ -224,10 +232,13 @@ const open = (place, settings, most = settings.connectTimeoutMS) => {
       const began = now();
       line.hello = await line.command({ hello: 1, helloOk: true, client: about, ...(settings.user === undefined ? {} : { saslSupportedMechs: `${settings.authSource}.${settings.user}` }), $db: "admin" });
       line.trip = now() - began;
-      if (settings.user !== undefined && !line.hello.arbiterOnly) await signIn(line, settings, line.hello.saslSupportedMechs);
+      // (an arbiter has no users. It can't show that it is the server it says it is either, so it gets no commands: see `proven`)
+      line.proven = settings.user === undefined || !line.hello.arbiterOnly;
+      if (settings.user !== undefined && line.proven) await signIn(line, settings, line.hello.saslSupportedMechs);
       return line;
     } catch (e) {
       line.close(e);
+      e.met = met && !late;
       throw e;
     } finally {
       clearTimeout(timer);

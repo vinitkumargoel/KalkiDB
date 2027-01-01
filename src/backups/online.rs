@@ -56,6 +56,11 @@ struct State {
     error: Option<String>,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&STATE, None);
+}
 fn note(change: impl FnOnce(&mut State)) {
     if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         change(s);

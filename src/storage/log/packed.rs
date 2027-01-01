@@ -410,6 +410,11 @@ unsafe impl Sync for Packs {}
 
 /// All logs with packed segments.
 static ALL: Mutex<Vec<Weak<Packs>>> = Mutex::new(vec![]);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&ALL, vec![]);
+}
 static ANY: AtomicBool = AtomicBool::new(false);
 fn each(mut f: impl FnMut(&Arc<Packs>)) {
     if ANY.load(Relaxed) {

@@ -481,13 +481,10 @@ impl Update {
             _ => Ok(()),
         }
     }
-    /// The document an upsert inserts.
-    pub fn upsert(&self, filter: &M) -> Res<Vec<u8>> {
+    /// The document an upsert inserts. `given`: see `query::given`.
+    pub fn upsert(&self, filter: &M, given: &[(String, V<'static>)]) -> Res<Vec<u8>> {
         self.one_id()?;
-        let mut eq = vec![];
-        if !filter.never() {
-            filter.equalities(&mut eq);
-        }
+        let mut eq = given.to_vec();
         if matches!(self, Update::Replace(..)) {
             if let Some(e) = eq.iter().find(|e| e.0.starts_with("_id.")) {
                 return err(NOT_EXACT_VALUE_FIELD, format!("field at '_id' must be exactly specified, field at sub-path '{}'found", e.0));
@@ -500,10 +497,7 @@ impl Update {
         let items: Vec<Item> = eq.into_iter().map(|(p, v)| Item { segs: split(&p), op: Op::Set(v), insert_only: false }).collect();
         let mut order: Vec<&Item> = items.iter().collect();
         order.sort_by(|a, b| path_cmp(&a.segs, &b.segs));
-        if let Some(w) = order.windows(2).find(|w| w[1].segs.starts_with(&w[0].segs)) {
-            let (a, b) = (joined(&w[0].segs), joined(&w[1].segs));
-            return err(NOT_SINGLE_VALUE_FIELD, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") });
-        }
+        single(order.iter().map(|i| &i.segs))?;
         let mut start = Vec::new();
         edit(&Cx::new(EMPTY, &[], true, false), None, EMPTY, false, &order, 0, &mut start)?;
         let new = self.apply(&start, filter, true)?.0;
@@ -518,6 +512,19 @@ impl Update {
         o.end(d);
         Ok(o)
     }
+}
+/// Refuses fields of a filter of which one is the other, or inside it. They come in the order of `path_cmp`.
+fn single<'a>(paths: impl Iterator<Item = &'a Segs>) -> Res<()> {
+    let all: Vec<&Segs> = paths.collect();
+    let Some(w) = all.windows(2).find(|w| w[1].starts_with(w[0])) else { return Ok(()) };
+    let (a, b) = (joined(w[0]), joined(w[1]));
+    err(NOT_SINGLE_VALUE_FIELD, if a == b { format!("cannot infer query fields to set, path '{a}' is matched twice") } else { format!("cannot infer query fields to set, both paths '{b}' and '{a}' are matched") })
+}
+/// Could an upsert take its fields from what a filter gives?
+pub fn inferable(given: &[(String, V<'static>)]) -> Res<()> {
+    let mut all: Vec<Segs> = given.iter().map(|g| split(&g.0)).collect();
+    all.sort_by(|a, b| path_cmp(a, b));
+    single(all.iter())
 }
 const NO_ITEM: &str = "The positional operator did not find the match needed from the query.";
 /// A path that an update cannot go to, and why. What is wrong at a path before it is told in its place.

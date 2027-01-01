@@ -451,7 +451,7 @@ async function saveDoc() {
     if (o.at == null) {
       const v = parse(o.text.trim() || "{}"), docs = Array.isArray(v) ? v : [v];
       if (!docs.length || !docs.every(d => d instanceof Map)) throw Error("A document starts with {, and a list of them has nothing else in it.");
-      await cmd(S.db, { insert: S.coll, documents: docs.map(d => new Map([["_id", d.has("_id") ? d.get("_id") : newId()], ...d])) });
+      await cmd(S.db, { insert: S.coll, documents: docs.map((d, i) => new Map([["_id", d.has("_id") ? d.get("_id") : (o.ids ??= [])[i] ??= newId()], ...d])) /* (the same ids again, if the answer was lost) */ });
       X.doc = null; showDoc(); await refresh(); return say(docs.length === 1 ? "Document added." : `${num(docs.length)} documents added.`);
     }
     const d = o.text != null ? parseDoc(o.text) : o.now, old = o.old, at = o.at;

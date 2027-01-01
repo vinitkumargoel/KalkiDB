@@ -64,11 +64,11 @@ impl Account {
         put_base64(&sum, true, &mut o);
         Ok(String::from_utf8_lossy(&o).trim_end_matches('=').to_string())
     }
-    fn pass(&self) -> io::Result<Pass> {
+    fn pass(&self, patience: Option<Duration>) -> io::Result<Pass> {
         let (host, path) = Host::read(&self.url).map_err(io::Error::other)?;
         let body = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={}", self.letter(now_ms() / 1000)?);
         let headers = [("host", host.header()), ("content-type", "application/x-www-form-urlencoded".into())].map(|(k, v)| (k.to_string(), v));
-        let mut a = ask(connect(&host)?, "POST", path, &headers, body.as_bytes())?;
+        let mut a = ask(connect(&host, patience)?, "POST", path, &headers, body.as_bytes())?;
         let mut b = vec![];
         a.by_ref().take(256 << 10).read_to_end(&mut b)?;
         let d = read_sent(&b).unwrap_or(EMPTY.to_vec());
@@ -90,7 +90,7 @@ pub(super) fn signed(cloud: &Cloud, q: &Ask) -> io::Result<Vec<(String, String)>
     let pass = {
         let mut held = lock(&cloud.pass);
         if held.as_ref().is_none_or(|p| p.1 <= Instant::now()) {
-            *held = Some(Account::read(&cloud.tier.secret).map_err(io::Error::other)?.pass()?);
+            *held = Some(Account::read(&cloud.tier.secret).map_err(io::Error::other)?.pass(cloud.patience)?);
         }
         held.as_ref().map(|p| p.0.clone()).unwrap_or_default()
     };

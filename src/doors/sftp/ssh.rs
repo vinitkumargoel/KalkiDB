@@ -105,6 +105,9 @@ pub async fn accept(door: Arc<Door>, l: TcpListener) {
         if door.srv.quit.load(Acquire) {
             return;
         }
+        if crate::base::sys::scarce(&sock, 8) {
+            continue;
+        }
         let client = from.ip().to_canonical();
         if door.all.fetch_add(1, AcqRel) >= MOST_ALL || !enter(&door.new, client, MOST_NEW, MOST_NEW_EACH) {
             door.all.fetch_sub(1, AcqRel);

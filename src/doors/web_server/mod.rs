@@ -148,6 +148,7 @@ pub fn start(srv: &Arc<Server>, all: Vec<TcpListener>, name: &str, service: impl
         std::thread::Builder::new().name(name.into()).stack_size(64 << 10).spawn(move || {
             loop {
                 match l.accept() {
+                    Ok((sock, _)) if crate::base::sys::scarce(&sock, 8) => std::thread::sleep(Duration::from_millis(5)), // (and it is closed)
                     Ok((sock, from)) => visit::meet(&site, sock, from),
                     Err(_) => std::thread::sleep(Duration::from_millis(50)), // out of descriptors, most likely
                 }

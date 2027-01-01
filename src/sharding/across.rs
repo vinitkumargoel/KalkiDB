@@ -43,6 +43,8 @@ pub struct Txn {
     used: Instant,
     /// Has it taken a document from one shard and given it to another?
     homed: bool,
+    /// Those that only read have ended their part. After that the others may have committed.
+    read: bool,
 }
 #[derive(Default)]
 pub struct Txns(Mutex<HashMap<Key, Arc<Mutex<Txn>>>>);
@@ -131,7 +133,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
                 o.raw(TS, b"atClusterTime", &now.to_le_bytes());
             }
         });
-        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now(), homed: false }));
+        let t = Arc::new(Mutex::new(Txn { num, state: State::Open, shards: vec![], concern, began: now, used: Instant::now(), homed: false, read: false }));
         all.lock().unwrap().insert(key, t.clone());
         NOW.set(Some(t));
         return transactions::fits(cx);
@@ -308,16 +310,28 @@ pub fn end(cx: &mut Cx, m: &Mesh, o: &mut Vec<u8>) -> Res<()> {
     }
     // sent again, it leads to the same answer
     t.lock().unwrap().state = State::Committed;
-    let r = commit(cx, m, num, &readers, &writers, o);
-    if let Err(e) = &r
-        && matches!(e.code, NO_SUCH_TRANSACTION | crate::base::err::WRITE_CONFLICT)
+    let over = |e: &Err| matches!(e.code, NO_SUCH_TRANSACTION | crate::base::err::WRITE_CONFLICT);
+    let b = commit_command(cx, num);
+    // sent again after that, it must not ask them once more: they may have forgotten it, and say so
+    if !t.lock().unwrap().read
+        && let Err(e) = end_reads(m, &b, &readers)
     {
+        if over(&e) {
+            t.lock().unwrap().state = State::Aborted;
+            abort(cx, &[writers, readers].concat(), num);
+        }
+        return Err(e);
+    }
+    t.lock().unwrap().read = true;
+    let r = commit(cx, m, num, b, &writers, o);
+    if r.as_ref().is_err_and(over) {
         t.lock().unwrap().state = State::Aborted;
     }
     r
 }
-fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o: &mut Vec<u8>) -> Res<()> {
-    let b = doc(|o| {
+/// What ends a transaction on a shard that decides for itself.
+fn commit_command(cx: &Cx, num: i64) -> Vec<u8> {
+    doc(|o| {
         o.i32("commitTransaction", 1);
         put_session(cx, o, num);
         for k in ["writeConcern", "maxTimeMS", "comment"] {
@@ -326,12 +340,14 @@ fn commit(cx: &Cx, m: &Mesh, num: i64, readers: &[String], writers: &[String], o
             }
         }
         cx.srv.cluster().put_common(o, "admin");
-    });
-    // those that only read can fail without harm
-    let to: Vec<(&str, Vec<u8>)> = readers.iter().map(|s| (&s[..], b.clone())).collect();
-    for r in router::send_all(m, &to, false) {
-        r.and_then(mesh::good)?;
-    }
+    })
+}
+/// Ends it where it only read, which can fail without harm.
+fn end_reads(m: &Mesh, b: &[u8], readers: &[String]) -> Res<()> {
+    let to: Vec<(&str, Vec<u8>)> = readers.iter().map(|s| (&s[..], b.to_vec())).collect();
+    router::send_all(m, &to, false).into_iter().try_for_each(|r| r.and_then(mesh::good).map(|_| ()))
+}
+fn commit(cx: &Cx, m: &Mesh, num: i64, b: Vec<u8>, writers: &[String], o: &mut Vec<u8>) -> Res<()> {
     match writers {
         [] => Ok(()),
         [one] => {

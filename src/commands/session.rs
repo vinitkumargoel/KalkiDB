@@ -397,6 +397,14 @@ fn pattern(who: &Whose) -> Vec<u8> {
     .b
     .to_vec()
 }
+/// Refuses a session that is said to be somebody else's. Only the members of a cluster may name whose it is: for all others the command
+/// would act on a session of their own with that id.
+fn own_session(cx: &Cx, s: &El) -> Res<()> {
+    match get(s.v, b"uid").filter(|u| u.t == BIN) {
+        Some(u) if cx.srv.auth && u.v.get(5..) != Some(&txn::owner(&cx.sess.users, s.v)[..]) => err(UNAUTHORIZED, "Unauthorized to set user digest in LogicalSessionId"),
+        _ => Ok(()),
+    }
+}
 /// endSessions and killSessions. Users reach only their own.
 pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let of = if cx.name == "endSessions" { "endSessions.endSessionsFromClient" } else { "KillSessionsCmd.killSessions" };
@@ -404,6 +412,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let mut keys = vec![];
     for s in &all {
         check_id(s, of)?;
+        own_session(cx, s)?;
         keys.push(txn::key(&cx.sess.users, s.v)?);
     }
     if cx.name == "endSessions" {
@@ -419,7 +428,7 @@ pub fn end(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub fn refresh(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let of = "refreshSessions.refreshSessionsFromClient";
     let all = named(cx, of)?;
-    all.iter().try_for_each(|s| check_id(s, of))?;
+    all.iter().try_for_each(|s| check_id(s, of).and_then(|_| own_session(cx, s)))?;
     all.iter().for_each(|s| seen::note(cx, uuid_of(raw_id(s))));
     Ok(())
 }

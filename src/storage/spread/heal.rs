@@ -184,7 +184,7 @@ impl Spread {
             // (one on another drive, which leaves, is not needed any more)
             if let Some(o) = old.filter(|o| o.drive.id != n.drive.id) {
                 let part = n.part;
-                drop(o.drive.ask_if(o.drive.reads(), move |p| p.remove(&name(vol, part))));
+                drop(o.drive.ask_if(o.drive.reads(), move |p| delete(p, &name(vol, part))));
             }
             made += 1;
         }

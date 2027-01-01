@@ -373,7 +373,7 @@ impl<'a> Turn<'a> {
 pub(super) fn enlist<'a>(cx: &mut Cx<'a>, before: Duration) -> Listed<'a> {
     let (srv, killed) = (cx.srv, Arc::new(AtomicBool::new(false)));
     cx.run.limits.killed = Some(killed.clone());
-    cx.run.limits.gone = cx.command.has(ENDS_WITH_CLIENT).then(|| cx.sess.gone.clone());
+    cx.run.limits.gone = (cx.command.has(ENDS_WITH_CLIENT) || cx.name == "mapReduce" && get(opt_doc(cx.body, "out"), b"inline").is_some()).then(|| cx.sess.gone.clone());
     let whole = if matches!(cx.name, "aggregate" | "currentOp") { "$cmd.aggregate" } else { "$cmd" };
     let coll = if cx.name == "getMore" { opt_str(cx.body, "collection") } else { cx.arg.as_str().filter(|_| cx.name != "drop") };
     srv.ops.enlist(|id| OpInfo {

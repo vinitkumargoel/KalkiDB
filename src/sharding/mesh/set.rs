@@ -4,7 +4,7 @@ use crate::base::work;
 use crate::language::expr;
 use crate::network::peer::Peer;
 use crate::types::bson::*;
-use super::answer::{deposed, good, lost};
+use super::answer::{deposed, lost, safe};
 use super::choice::{Choice, News, Prefer, Want};
 use super::common::{Common, GivenUp};
 use std::collections::HashMap;
@@ -313,11 +313,11 @@ impl Set {
         if self.id == OWN {
             // work that this member began ends when it is not primary any more
             let h = self.hosts().first().cloned().unwrap_or_default();
-            return self.send(&h, body, &[])?.answer(most).and_then(good);
+            return self.send(&h, body, &[])?.answer(most).and_then(|d| safe(body, d));
         }
         let end = Instant::now() + most;
         loop {
-            let r = self.primary(end).and_then(|h| self.send(&h, body, &[])).and_then(|s| s.answer(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)))).and_then(good);
+            let r = self.primary(end).and_then(|h| self.send(&h, body, &[])).and_then(|s| s.answer(end.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)))).and_then(|d| safe(body, d));
             match r {
                 Err(e) if (lost(e.code) || deposed(e.code)) && Instant::now() < end && !crate::base::stop::stopped() => {
                     work::look()?;

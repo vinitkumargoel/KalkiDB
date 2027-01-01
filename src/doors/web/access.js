@@ -69,6 +69,7 @@ async function enter(path, f) {
     setTimeout(() => $("input", field).focus()); // (after submit() has given the button back)
     return;
   }
+  signedIn.postMessage("in");
   location.reload();
 }
 /** After too many wrong passwords: the button counts down until the server listens again. */
@@ -188,7 +189,7 @@ const KEY_LIMITS = [["seconds", "Seconds for a command", 30], ["minute", "Comman
 const keyPlace = a => a.coll == null ? `All of ${a.db}` : `${a.db}.${a.coll}`;
 const keyState = k => k.stopped ? '<span class="tag">Paused</span>' : k.expires && k.expires <= Date.now() ? state("warn", "Expired") : ME.httpPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
 const keyUrl = () => urlOf(ME.httpAt, ME.httpPort || ME.port + 3000, "/v1/command");
-const keyTable = () => table(["Key", "Access", ">Commands", "Last used", "Expires", "State"], (D.keys || []).map((k, i) => `<tr data-act="apikey" data-arg="${i}" tabindex="0"><td>${titled(pic("api-keys"), esc(k.label), `<span class="mono">kalki_api_${esc(k.id.slice(0, 6))}…</span>`)}</td><td>${tagsOf(k.access.map(a => `${keyPlace(a)}: ${KEY_MAY[a.level].toLowerCase()}`), 2)}</td><td class="n">${num(k.calls)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since restart</span>'}</td><td class="nowrap">${ends(k.expires)}</td><td>${keyState(k)}</td></tr>`));
+const keyTable = () => table(["Key", "Access", ">Commands", "Last used", "Expires", "State"], (D.keys || []).map(k => `<tr data-act="apikey" data-arg="${esc(k.id)}" tabindex="0"><td>${titled(pic("api-keys"), esc(k.label), `<span class="mono">kalki_api_${esc(k.id.slice(0, 6))}…</span>`)}</td><td>${tagsOf(k.access.map(a => `${keyPlace(a)}: ${KEY_MAY[a.level].toLowerCase()}`), 2)}</td><td class="n">${num(k.calls)}</td><td class="nowrap">${k.last ? since(k.last) : '<span class="help">Not since restart</span>'}</td><td class="nowrap">${ends(k.expires)}</td><td>${keyState(k)}</td></tr>`));
 const keyNumbers = () => { const all = D.keys || [], on = all.filter(working).length, soon = endingSoon(all); return numberRow([["Active keys", num(on), all.length - on ? `${num(all.length - on)} paused or expired` : "none paused or expired"], ["Commands", num(all.reduce((n, k) => n + Number(k.calls), 0)), "since the server started"], ["Expiring soon", num(soon), "within 14 days"]]) };
 function apiKeys() {
   const top = "Let programs such as Cloudflare Workers use this database over HTTP, with only the access you give.";
@@ -230,10 +231,13 @@ function showApiKey(title, key, access) {
 }
 const manageRow = (...all) => `<div class="row a-manage">${all.join("")}</div>`;
 const limitsText = all => all.filter(Boolean).join("<br>");
+/** The one with this id. Lists change while a panel is open, so a place in one of them says nothing later. */
+const withId = (all, id, what) => all?.find(x => x.id === id) || (() => { throw Error(`This ${what} isn't there any more. Someone may have deleted it.`) })();
+const keyOf = id => withId(D.keys, id, "key"), agentOf = id => withId(D.agents, id, "agent");
 function openKey(i, tr) {
-  const k = D.keys[i];
+  const k = keyOf(i);
   openSide(esc(k.label), `<div class="a-id">${pic("api-keys")}<div>${keyState(k)}<p class="help mono">kalki_api_${esc(k.id)}_…</p></div></div>
-${manageRow(btn("editkey", "Edit", "", i), btn("stopkey", k.stopped ? "Resume" : "Pause", "", i), btn("renewkey", "Replace key", "", i), btn("delkey", "Delete", "danger", i))}
+${manageRow(btn("editkey", "Edit", "", i), btn("stopkey", k.stopped ? "Resume" : "Pause", "", `${i} ${k.stopped ? "" : "stop"}`), btn("renewkey", "Replace key", "", i), btn("delkey", "Delete", "danger", i))}
 ${numberRow([["Commands", num(k.calls), "since restart"], ["Last used", k.last ? since(k.last) : "Not yet", k.last ? "" : "since restart"]])}
 <section><h3>Access</h3>${k.access.map(a => `<div class="a-line">${sign(a.coll == null ? "databases" : "collections")}<b>${esc(keyPlace(a))}</b><span class="help">${KEY_MAY[a.level]}</span></div>`).join("")}</section>
 <section><h3>Details</h3>${facts([["Expires", k.expires ? day(k.expires) : "Never"], ["Limits", limitsText([`${many(k.limits.seconds, "second")} for a command`, `${many(k.limits.minute, "command")} a minute`, `${num(k.limits.once)} at a time`])], ["Addresses", k.from.length ? esc(k.from.join(", ")) : "Any"], ["Created", `${day(k.created)} by ${esc(k.owner)}`]])}</section>`, tr);
@@ -312,7 +316,7 @@ const modes = a => ACTS.map(([k]) => a.may?.[k] || "off"), writesOf = a => a.acc
 const ABLE = { insert: "add", update: "change", delete: "delete", create: "create", drop: "drop" };
 /** What an agent may do in one place. */
 function shortMay(x) { const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask"); return [yes ? `Read, ${yes}` : ask ? "Read" : "Read only", ask && `asks to ${ask}`, x.hide.length && `${x.hide.join(", ")} hidden`].filter(Boolean).join(" · ") }
-const agentCards = () => (D.agents || []).length ? `<div class="a-cards">${D.agents.map((a, i) => { const waits = (D.waits4me || []).filter(w => w.agent === a.id).length; return `<article class="a-card" data-agent="${esc(a.id)}"><div class="head">${titled(face(a.label), btn("agent", esc(a.label), "link", i), a.last ? `Last call ${since(a.last)}` : "Has never called")}${agentState(a)}</div>
+const agentCards = () => (D.agents || []).length ? `<div class="a-cards">${D.agents.map(a => { const waits = (D.waits4me || []).filter(w => w.agent === a.id).length; return `<article class="a-card" data-agent="${esc(a.id)}"><div class="head">${titled(face(a.label), btn("agent", esc(a.label), "link", a.id), a.last ? `Last call ${since(a.last)}` : "Has never called")}${agentState(a)}</div>
 <ul class="a-uses">${a.access.slice(0, 2).map(x => `<li>${sign(x.coll == null ? "databases" : "collections")}<b class="cut">${esc(keyPlace(x))}</b><span class="help">${esc(shortMay(x))}</span></li>`).join("")}${a.perf ? `<li>${sign("metrics")}<b>Server performance</b><span class="help">${a.values ? "With" : "Without"} values of queries</span></li>` : ""}${a.log ? `<li>${sign("server")}<b>Server log</b><span class="help">Read only</span></li>` : ""}${a.access.length > 2 ? `<li class="help">and ${num(a.access.length - 2)} more</li>` : ""}</ul>
 <footer><span><b>${num(a.calls)}</b> ${Number(a.calls) === 1 ? "call" : "calls"}</span>${waits ? `<span>${state("info", `${num(waits)} waiting`)}</span>` : ""}<span>${a.expires ? ends(a.expires).replace("In ", "Ends in ") : "Never ends"}</span></footer></article>` }).join("")}</div>` : blank("agents", "No agents yet", "Give each agent a key of its own. It can only read until you allow more, and you can have it ask you before every change.", btn("newagent", "Create an agent"));
 const OUTCOME = { ok: () => state("ok", "Done"), asked: () => state("info", "Asked"), refused: e => `<span title="${esc(e.why || "")}">${state("warn", "Refused")}</span>`, failed: e => `<span title="${esc(e.why || "")}">${state("bad", "Failed")}</span>` };
@@ -367,9 +371,9 @@ function showKey(title, key) {
     ["Cursor and others", "Add this to .cursor/mcp.json, or where the program keeps its MCP servers:", JSON.stringify({ mcpServers: { kalkidb: { url, headers: { Authorization: `Bearer ${key}` } } } }, null, 2)]]);
 }
 async function openAgent(i, b) {
-  const a = D.agents[i], [{ log }, { writes }] = await Promise.all([askAgents("log", { id: a.id, recent: true }), askAgents("writes", { agent: a.id, most: 50 })]);
+  const a = agentOf(i), [{ log }, { writes }] = await Promise.all([askAgents("log", { id: a.id, recent: true }), askAgents("writes", { agent: a.id, most: 50 })]);
   openSide(esc(a.label), `<div class="a-id">${face(a.label)}<div>${agentState(a)}<p class="help">${a.last ? `Last call ${since(a.last)}` : "Has never called"}, ${many(a.calls, "call")} in all.</p></div></div>
-${manageRow(btn("editagent", "Edit", "", i), btn("stopagent", a.stopped ? "Resume" : "Pause", "", i), btn("rekey", "Replace key", "", i), btn("delagent", "Delete", "danger", i))}
+${manageRow(btn("editagent", "Edit", "", i), btn("stopagent", a.stopped ? "Resume" : "Pause", "", `${i} ${a.stopped ? "" : "stop"}`), btn("rekey", "Replace key", "", i), btn("delagent", "Delete", "danger", i))}
 <section><h3>Access</h3>${a.access.map(x => `<div class="a-line">${sign(x.coll == null ? "databases" : "collections")}<b>${esc(keyPlace(x))}</b><span class="help">${esc(shortMay(x))}</span></div>`).join("")}${a.perf ? `<div class="a-line">${sign("metrics")}<b>How the server performs</b><span class="help">${a.values ? "With values" : "Without values"}</span></div>` : ""}${a.log ? `<div class="a-line">${sign("server")}<b>The server's log</b><span class="help"></span></div>` : ""}</section>
 <section><h3>What it changed</h3>${writes.filter(w => w.kind != null).map(w => `<div class="did"><div class="row">${btn("write", WRITE[w.act] || esc(w.act), "link", w._id)}<span>${esc(plain(placeOf(w)))}</span>${wstate(w)}</div><p class="help">${since(w.at)}${w.done == null ? "" : ` · ${many(w.done, "document")}`}</p></div>`).join("") || '<p class="help">Nothing yet.</p>'}</section>
 <section><h3>Calls</h3>${doneList(log)}</section>
@@ -495,7 +499,7 @@ Object.assign(V, {
 });
 Object.assign(FORMS, { signin: f => enter("signin", f), first: f => enter("first", f) });
 Object.assign(ACT, {
-  signout: async () => { await api("signout"); const all = ["theme", "nav", "explorer.saved.filter", "explorer.saved.pipe"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); location.reload() },
+  signout: async () => { await api("signout"); const all = ["theme", "nav", "explorer.saved.filter", "explorer.saved.pipe"].map(k => [k, kept(k)]); localStorage.clear(); for (const [k, v] of all) if (v) kept(k, v); signedIn.postMessage("out"); location.reload() },
   peek: (_, b) => { const e = $("input", b.parentNode), on = e.type === "password"; e.type = on ? "text" : "password"; b.setAttribute("aria-pressed", on) },
   makepwd: (_, b) => { const form = b.closest("form"), e = $("[name=pwd]", form), p = randomPassword(); e.value = p; e.type = "text"; $("[data-act=peek]", form).setAttribute("aria-pressed", true); showStrength(e); navigator.clipboard?.writeText(p).then(() => say("Copied. Keep it in a safe place."), () => {}); e.focus(); e.select() },
   way: (i, b) => { $$("[role=tab]", b.parentNode).forEach(t => t.setAttribute("aria-selected", t === b)); $$(".a-way", dlg).forEach((w, n) => w.hidden = n !== +i) },
@@ -525,20 +529,20 @@ Object.assign(ACT, {
 
   newkey: async () => { await formNames(); askLong("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }) },
   apikey: openKey,
-  editkey: async i => { const k = D.keys[i]; await formNames(); askLong(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
-  stopkey: async i => { const k = D.keys[i]; await askKeys("stop", { id: k.id, stopped: !k.stopped }); await again(); say(k.stopped ? "Resumed. The key works again." : "Paused. The next command is refused.") },
-  renewkey: i => { const k = D.keys[i]; ask("Replace the key?", `<p>The key that ${esc(k.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askKeys("key", { id: k.id }); await again(); showApiKey(`New key of ${esc(k.label)}`, r.key, k.access) }) },
-  delkey: i => { const k = D.keys[i]; sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
+  editkey: async i => { const k = keyOf(i); await formNames(); askLong(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
+  stopkey: async a => { const [id, stop] = a.split(" "), k = keyOf(id); await askKeys("stop", { id: k.id, stopped: !!stop }); await again(); say(!stop ? "Resumed. The key works again." : "Paused. The next command is refused.") },
+  renewkey: i => { const k = keyOf(i); ask("Replace the key?", `<p>The key that ${esc(k.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askKeys("key", { id: k.id }); await again(); showApiKey(`New key of ${esc(k.label)}`, r.key, k.access) }) },
+  delkey: i => { const k = keyOf(i); sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
   addkeyplace: (a, b) => b.parentNode.insertAdjacentHTML("beforebegin", keyRow()),
 
   agenttab: k => { S.agenttab = k; draw(); $("[role=tab][aria-selected=true]")?.focus() },
   newagent: async () => { await formNames(); askLong("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }) },
   agent: openAgent,
-  editagent: async i => { const a = D.agents[i]; await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
-  stopagent: async i => { const a = D.agents[i]; await askAgents("stop", { id: a.id, stopped: !a.stopped }); await again(); say(a.stopped ? "Resumed. The agent can call again." : "Paused. Its next call is refused.") },
+  editagent: async i => { const a = agentOf(i); await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
+  stopagent: async arg => { const [id, stop] = arg.split(" "), a = agentOf(id); await askAgents("stop", { id: a.id, stopped: !!stop }); await again(); say(!stop ? "Resumed. The agent can call again." : "Paused. Its next call is refused.") },
   stopagents: () => ask("Pause all agents?", "<p>Their next calls are refused. You can resume each one, with the key that it has.</p>", "Pause all", async () => { await askAgents("stopAll"); await again(); say("All agents are paused.") }),
-  rekey: i => { const a = D.agents[i]; ask("Replace the key?", `<p>The key that ${esc(a.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askAgents("key", { id: a.id }); await again(); showKey(`New key of ${esc(a.label)}`, r.key) }) },
-  delagent: i => { const a = D.agents[i]; sure(`Delete agent ${esc(a.label)}?`, "Its key stops working at once. What it did stays on this page.", a.label, "Delete agent", async () => { await askAgents("delete", { id: a.id }); await again(); say("Agent deleted.") }) },
+  rekey: i => { const a = agentOf(i); ask("Replace the key?", `<p>The key that ${esc(a.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askAgents("key", { id: a.id }); await again(); showKey(`New key of ${esc(a.label)}`, r.key) }) },
+  delagent: i => { const a = agentOf(i); sure(`Delete agent ${esc(a.label)}?`, "Its key stops working at once. What it did stays on this page.", a.label, "Delete agent", async () => { await askAgents("delete", { id: a.id }); await again(); say("Agent deleted.") }) },
   addplace: (_, b) => b.parentNode.insertAdjacentHTML("beforebegin", placeRow()),
   dropplace: (_, b) => b.closest(".place").remove(),
   write: async (id, tr) => {

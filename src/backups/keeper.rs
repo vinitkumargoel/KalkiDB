@@ -225,10 +225,12 @@ pub struct Running {
     keeper: Arc<Keeper>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
-/// Starts saving. The place is looked at once before, so that a wrong option is noticed at the start.
+/// Starts saving. A directory is looked at once before, so that a wrong option is noticed at the start.
 pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
-    // the database is needed even while the place is not there
-    let error = Archive::open(&plan.to, plan.key.clone()).err().map(|e| e.to_string());
+    // the database is needed even while the place is not there. Nobody knows how long another server takes to answer
+    let far = plan.to.contains("://");
+    let error = if far { None } else { Archive::open(&plan.to, plan.key.clone()).err().map(|e| e.to_string()) };
+    let waits = far.then(|| "the place has not answered yet".to_string());
     if crate::base::sys::same_disk(Path::new(&plan.to), &srv.db.dir) {
         say('W', "BACKUP", &format!("{} is on the same disk as the data: if that disk is lost, so is the backup", plan.to));
     }
@@ -238,7 +240,7 @@ pub fn start(srv: &Arc<Server>, plan: Plan) -> io::Result<Running> {
     if let Some(e) = &error {
         Told::default().failed(&plan, e);
     }
-    let status = Mutex::new(Status { error, ..Status::default() });
+    let status = Mutex::new(Status { error, waits, ..Status::default() });
     let keeper = Arc::new(Keeper { plan, status, reach: Mutex::default(), asked: AtomicBool::new(false), saved: Mutex::default(), reusing: Mutex::new(false), trimming: Mutex::default(), over: AtomicBool::new(false), end: Mutex::default() });
     let _ = srv.saving.set(keeper.clone());
     let changes: fn(&Keeper, &Server) = |k, srv| Follower::new(k, srv).run();

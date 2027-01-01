@@ -20,6 +20,11 @@ struct Watched {
 }
 static FIRST: AtomicPtr<Watched> = AtomicPtr::new(null_mut());
 static CHANGING: Mutex<()> = Mutex::new(());
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub fn forked() {
+    crate::base::fork::renew(&CHANGING, ());
+}
 static FAULT: Fault = Fault::new(libc::SIGSEGV);
 
 fn each() -> impl Iterator<Item = &'static Watched> {

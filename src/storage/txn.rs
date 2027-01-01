@@ -5,9 +5,10 @@ use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Snap, Stamp};
 use crate::storage::mvcc::View;
 use crate::storage::oplog::{self, SessionPart, TXN};
-use crate::storage::store::Db;
+use crate::storage::store::{Db, write_doc, sealed};
 use std::any::Any;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,6 +31,8 @@ pub static MOST_OPEN: AtomicUsize = AtomicUsize::new(10_000);
 /// Bytes that Sessions::export() writes for a statement, and how many of these one record of the log takes.
 const ROW: usize = 72;
 const ROWS: usize = 10_000;
+/// What is known of sessions from before the oldest record of the log.
+pub const KEPT: &str = "sessions";
 
 /// Session id and hash of its user.
 pub type Key = [u8; 48];
@@ -89,6 +92,12 @@ impl Kind {
         }
         if let Kind::Writes(v) = self {
             v.push(d);
+        }
+    }
+    /// The same, unless it is known already.
+    fn add_new(&mut self, d: Done) {
+        if self.find(d.stmt).is_none_or(|old| old.ts != d.ts) {
+            self.add(d);
         }
     }
     fn find(&self, stmt: i32) -> Option<Done> {
@@ -231,7 +240,7 @@ impl Sessions {
             st.kind = Kind::Committed(s.ts);
         } else if let Some(stmt) = p.stmt {
             let d = Done { stmt, ts: s.ts, flags: s.flags };
-            st.kind.add(d);
+            st.kind.add_new(d);
         }
     }
     /// What is known of the sessions, for a member that begins with a copy of this one's data. Without it, that member would
@@ -259,6 +268,33 @@ impl Sessions {
         }
         doc(|d| d.bin("sessions", 0, &o))
     }
+    /// Keeps what the log is about to let go of in a file beside it: what a command that is sent again has to find, also after a crash.
+    /// `goes`: does the log let go of what was written at this time?
+    pub fn keep(&self, dir: &Path, goes: impl Fn(u64) -> bool) -> Res<()> {
+        let all = self.export();
+        let all = get(&all, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]);
+        let old: Vec<u8> = all.chunks_exact(ROW).filter(|r| goes(rd64(&r[56..]))).flatten().copied().collect();
+        if old.is_empty() {
+            return Ok(());
+        }
+        let d = doc(|d| d.bin("sessions", 0, &old));
+        Ok(write_doc(&dir.join(KEPT), &d)?)
+    }
+    /// Reads that back before the log is read. `upto`: what was written later is taken out of the log.
+    pub fn recall(&self, dir: &Path, upto: Option<u64>) -> std::io::Result<()> {
+        let b = match std::fs::read(dir.join(KEPT)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            b => b?,
+        };
+        let Some(d) = sealed(&b) else {
+            eprintln!("{} is damaged. A write that was sent before the last start may be carried out again if it is sent again", dir.join(KEPT).display());
+            return Ok(());
+        };
+        let rows = get(d, b"sessions").and_then(|s| s.v.get(5..)).unwrap_or(&[]).chunks_exact(ROW);
+        let old: Vec<u8> = rows.filter(|r| upto.is_none_or(|t| rd64(&r[56..]) <= t)).flatten().copied().collect();
+        self.take_in(&doc(|d| d.bin("sessions", 0, &old)));
+        Ok(())
+    }
     /// Is there a transaction that has promised to commit?
     pub fn promised(&self) -> bool {
         !self.promises.none() || self.parts.iter().flat_map(all).any(|(_, s)| matches!(s.lock().unwrap().kind, Kind::Prepared(_)))
@@ -269,11 +305,14 @@ impl Sessions {
             let st = self.get(r.first_chunk().unwrap());
             let mut st = st.lock().unwrap();
             let num = rd64(&r[48..]) as i64;
+            if num < st.num {
+                continue;
+            }
             if num > st.num {
                 (st.num, st.kind) = (num, Kind::None);
             }
             let d = Done { ts: rd64(&r[56..]), flags: rd32(&r[64..]), stmt: rd32(&r[68..]) as i32 };
-            if d.flags & TXN != 0 { st.kind = Kind::Committed(d.ts) } else { st.kind.add(d) }
+            if d.flags & TXN != 0 { st.kind = Kind::Committed(d.ts) } else { st.kind.add_new(d) }
         }
     }
     /// A number for a transaction, by which others know its claims.

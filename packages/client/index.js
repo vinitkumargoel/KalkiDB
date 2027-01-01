@@ -53,6 +53,24 @@ const shape = (filter) => {
   }
   return s;
 };
+/** Waits for something, but no longer than until the user has had enough. */
+const unless = (signal, p) => {
+  if (!signal) return p;
+  return new Promise((yes, no) => {
+    const stop = () => no(signal.reason);
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    p.then(yes, no).finally(() => signal.removeEventListener("abort", stop));
+  });
+};
+/** The members that a server names, without what can't be read as a place. */
+const places = (list) => list.flatMap((h) => {
+  try {
+    return h ? [address.place(h)] : [];
+  } catch {
+    return [];
+  }
+});
 const words = (o) => (o === undefined ? "" : JSON.stringify(o instanceof Map ? [...o] : o));
 /** What a command is like, for server.js. Undefined: it needs a connection of its own. */
 const kindOf = (name, db, command, list) => {
@@ -160,13 +178,14 @@ class MongoClient extends BaseClient {
           const h = line.hello;
           if (done) return line.close();
           if (replicaSet !== undefined && h.setName !== replicaSet) said.set(place, new Error(h.setName === undefined ? "it is not in a replica set" : `its replica set is ${h.setName}, not ${replicaSet}`));
+          else if (!line.proven || (h.arbiterOnly && !directConnection)) said.set(place, new Error("it is an arbiter"));
           else if (directConnection || h.isWritablePrimary) {
             done = true;
-            if (h.hosts && !directConnection) this.#hosts = [...new Set([...h.hosts.map(address.place), ...this.#settings.hosts])];
+            if (h.hosts && !directConnection) this.#hosts = [...new Set([...places(h.hosts), ...this.#settings.hosts])];
             return yes(line);
           } else {
             said.set(place, new Error("it is not the primary"));
-            for (const p of [h.primary, ...(h.hosts ?? [])]) if (p) ask(address.place(p));
+            places([h.primary, ...(h.hosts ?? [])]).forEach(ask);
           }
           line.close();
         }).catch((e) => {
@@ -197,13 +216,15 @@ class MongoClient extends BaseClient {
     server.beat();
     if (!server.waits(every)) return;
     this.#checking = true;
+    const began = now();
     try {
       const line = await open(server.place, this.#settings, connectTimeoutMS || every);
       const primary = line.hello.isWritablePrimary;
       line.close();
       if (!primary && !this.#settings.directConnection) server.leave();
     } catch (e) {
-      if (!e.reply) server.end(e);
+      // one that had no room for another connection is still at work for those that are there, and so is one that has said something meanwhile
+      if (!e.reply && !e.met && !server.heard(began)) server.end(e);
     } finally {
       this.#checking = false;
     }
@@ -234,7 +255,7 @@ class MongoClient extends BaseClient {
     const ends = ENDS.has(name);
     const inside = open_ && !ends;
     const { retryReads, retryWrites } = this.#settings;
-    let server = this.#server ?? (await this.#find());
+    let server = this.#server ?? (await unless(signal, this.#find()));
     let own;
     if (retryWrites && server.numbers && !open_ && (list?.once || name === "findAndModify")) {
       // not in the user's session: commands that are on their way together can pass each other, and it takes numbers in order only
@@ -268,7 +289,7 @@ class MongoClient extends BaseClient {
           if (this.#closed) throw this.#lost("the client was closed", e, fate);
           // what never left can go to the next one, whatever it is
           if (e.sent ? !again || tries++ : now() >= end) throw this.#lost(`the connection to the database was lost: ${e.message}`, e, fate);
-          server = await this.#next(e, fate, tries > 0);
+          server = await this.#next(e, fate, tries > 0, signal);
           continue;
         }
         try {
@@ -277,7 +298,7 @@ class MongoClient extends BaseClient {
           const doubt = own && r.writeConcernError;
           if (doubt && (AWAY.has(Number(doubt.code)) || r.errorLabels?.includes("RetryableWriteError")) && !tries++) {
             if (AWAY.has(Number(doubt.code))) server.leave();
-            server = await this.#next(new MongoServerError({ ...doubt, errorLabels: r.errorLabels }), fate, false);
+            server = await this.#next(new MongoServerError({ ...doubt, errorLabels: r.errorLabels }), fate, false, signal);
             continue;
           }
           return r;
@@ -289,7 +310,7 @@ class MongoClient extends BaseClient {
             e.resumable = true;
           }
           if ((away || e.hasErrorLabel("RetryableWriteError")) && again && !tries++) {
-            server = await this.#next(e, fate, false);
+            server = await this.#next(e, fate, false, signal);
             continue;
           }
           throw e;
@@ -303,10 +324,11 @@ class MongoClient extends BaseClient {
     }
   }
   /** The server for another try. If there is none, the error is that of the first one, when the command may have been done. */
-  async #next(e, fate, sent) {
+  async #next(e, fate, sent, signal) {
     try {
-      return this.#server ?? (await this.#find());
+      return this.#server ?? (await unless(signal, this.#find()));
     } catch (none) {
+      if (signal?.aborted) throw signal.reason;
       if (e instanceof MongoServerError) throw e;
       throw sent ? this.#lost(`the connection to the database was lost: ${e.message}, and ${none.message}`, e, fate) : none;
     }

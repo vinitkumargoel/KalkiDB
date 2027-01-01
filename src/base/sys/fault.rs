@@ -38,6 +38,7 @@ impl Fault {
         unsafe {
             let before = &*(*self.before.get()).as_ptr();
             match before.sa_sigaction {
+                libc::SIG_IGN if at == 0 => {} // as if nobody had come between
                 libc::SIG_DFL | libc::SIG_IGN => {
                     let mut a: libc::sigaction = std::mem::zeroed();
                     a.sa_sigaction = libc::SIG_DFL;

@@ -23,11 +23,19 @@ fn name_of(def: &[u8]) -> &str {
 }
 
 impl Coll {
-    /// Takes back indexes that a command has built which failed after all.
-    pub fn take_back(&self, names: &[String]) {
+    /// Takes back indexes that a command has built which failed after all. Those that others count on by now stay: gives what defines them.
+    pub fn take_back(&self, names: &[String]) -> Vec<Vec<u8>> {
         let mut d = self.write();
-        d.0.idx.retain(|i| !names.contains(&i.def.name));
+        let mut stay = vec![];
+        d.0.idx.retain(|i| {
+            let mine = i.done() && names.contains(&i.def.name);
+            if mine && i.told {
+                stay.push(i.def.to_doc());
+            }
+            !mine || i.told
+        });
         self.note(&d);
+        stay
     }
     /// Gives a collection that is new and empty its indexes.
     pub(super) fn start_with(&self, defs: &[Vec<u8>]) -> Res<()> {
@@ -94,6 +102,8 @@ impl Db {
         let before = c.read_defs();
         // with their places, as they come back when the catalog can't be written
         let (mut out, mut i) = (vec![], 0);
+        // (one that is being built is in no catalog yet. Whoever builds it sees that it is gone)
+        d.0.idx.retain(|i| i.done() || !names.contains(&i.def.name));
         while i < d.idx.len() {
             if d.idx[i].done() && names.contains(&d.idx[i].def.name) {
                 out.push((i, d.0.idx.remove(i)));

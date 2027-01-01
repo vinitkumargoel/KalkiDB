@@ -121,6 +121,7 @@ impl Tending {
                 continue;
             }
             others::drop_told(&self.srv);
+            others::waiting::look(&self.srv);
             let r = hurt::look(&self.srv);
             self.tell("mending damaged files", r);
             let blobs = self.srv.db.blobs.clone();

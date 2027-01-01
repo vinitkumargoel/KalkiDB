@@ -28,6 +28,11 @@ pub struct Reader {
 }
 /// Buffers for pieces, for the next who reads or writes. To get a fresh one from the system and give it back costs more than to read a piece into it.
 static SPARE: Mutex<Vec<Vec<u8>>> = Mutex::new(vec![]);
+/// See fork::renew.
+#[cfg(feature = "embed")]
+pub(super) fn forked() {
+    crate::base::fork::renew(&SPARE, vec![]);
+}
 const MOST_SPARE: usize = 16;
 /// One of them for a piece of so many bytes, with anything in it. Small ones are not worth it.
 pub(super) fn buffer(len: usize) -> Vec<u8> {

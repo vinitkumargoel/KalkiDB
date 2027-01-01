@@ -36,6 +36,7 @@ class MongoClient extends BaseClient {
   constructor(path, options = {}) {
     super(options);
     if (typeof path !== "string" || !path) throw new MongoAPIError("the first argument is the directory of the database");
+    if (path.includes("\0")) throw new MongoAPIError("the directory of the database has a zero byte in its name");
     if (/^mongodb(\+srv)?:/.test(path)) throw new MongoAPIError("this package opens a directory; MongoDB's own driver connects to servers");
     this.path = path;
   }

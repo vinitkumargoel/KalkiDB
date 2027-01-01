@@ -6,7 +6,7 @@ use crate::base::sys;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How a drive is.
@@ -39,6 +39,8 @@ impl How {
 /// So long may a drive take for one thing while it gets nothing else done either. (A disk with a bad place may try for half a minute, and one that sleeps takes ten
 /// seconds to turn again.)
 const ANSWER: Duration = Duration::from_secs(if cfg!(debug_assertions) { 6 } else { 30 });
+/// And so many times that for one thing while others get done.
+const STUCK: u32 = 2;
 /// How long nothing is written to a drive after an error: the first time, and at most.
 const REST: (Duration, Duration) = if cfg!(test) {
     (Duration::from_millis(5), Duration::from_millis(20))
@@ -151,10 +153,15 @@ impl Drive {
     pub(super) fn ask<T: Send + 'static>(self: &Arc<Self>, work: impl FnOnce(&dyn Place) -> io::Result<T> + Send + 'static) -> Wait<T> {
         let (tell, hear) = sync_channel(1);
         let place = self.place.clone();
-        let job = move || _ = tell.send(work(&*place));
+        let begun = Arc::new(OnceLock::new());
+        let at = begun.clone();
+        let job = move || {
+            _ = at.set(Instant::now());
+            _ = tell.send(work(&*place))
+        };
         let crew = lock(&self.crew).clone();
         crew.take(Box::new(job), self.id);
-        Wait { hear, drive: self.clone(), crew, since: Instant::now() }
+        Wait { hear, drive: self.clone(), crew, since: Instant::now(), begun }
     }
     /// The same, unless it can't be used: then the error comes at once.
     pub(super) fn ask_if<T: Send + 'static>(self: &Arc<Self>, may: bool, work: impl FnOnce(&dyn Place) -> io::Result<T> + Send + 'static) -> Wait<T> {
@@ -163,7 +170,7 @@ impl Drive {
     fn ask_nobody<T>(self: &Arc<Self>) -> Wait<T> {
         let (tell, hear) = sync_channel(1);
         _ = tell.send(Err(io::Error::new(ErrorKind::WouldBlock, "the drive can't be used")));
-        Wait { hear, drive: self.clone(), crew: Default::default(), since: Instant::now() }
+        Wait { hear, drive: self.clone(), crew: Default::default(), since: Instant::now(), begun: Default::default() }
     }
     /// How much room it has. None: it can't be used.
     pub(super) fn room(self: &Arc<Self>) -> Option<Room> {
@@ -199,6 +206,8 @@ pub(super) struct Wait<T> {
     drive: Arc<Drive>,
     crew: Arc<Crew>,
     since: Instant,
+    /// When it was taken up.
+    begun: Arc<OnceLock<Instant>>,
 }
 impl<T> Wait<T> {
     /// Waits for it, but not for longer than one can wait for a drive.
@@ -206,7 +215,8 @@ impl<T> Wait<T> {
         loop {
             // (as long as it gets other things done it is busy, not dead)
             let since = self.since.max(lock(&self.crew.q).last.unwrap_or(self.since));
-            let left = ANSWER.saturating_sub(since.elapsed());
+            // (but one thing may hang for good while all else gets done, and whoever waits for that waits no longer than this)
+            let left = ANSWER.saturating_sub(since.elapsed()).min(self.begun.get().map_or(ANSWER, |t| (ANSWER * STUCK).saturating_sub(t.elapsed())));
             match self.hear.recv_timeout(left.max(Duration::from_millis(1))) {
                 Ok(r) => return r,
                 Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("a thread that worked on a drive failed")),

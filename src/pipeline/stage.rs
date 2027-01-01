@@ -56,6 +56,10 @@ pub trait Step: Any + Send + Sync {
     fn source(&self) -> bool {
         false
     }
+    /// Does it look for documents with an index of its own, as `$search` does?
+    fn searches(&self) -> bool {
+        false
+    }
     /// Looks at what it will need, before anything is read.
     fn open(&mut self, _env: &mut Env) -> Res<()> {
         Ok(())
@@ -150,6 +154,9 @@ impl Stage {
     /// Does it make its own documents?
     pub fn source(&self) -> bool {
         matches!(self, Stage::Source(..)) || matches!(self, Stage::Step(s) if s.source())
+    }
+    pub(super) fn searches(&self) -> bool {
+        matches!(self, Stage::Step(s) if s.searches())
     }
     /// What `$meta` can tell of its documents that it could not before.
     pub(super) fn tells(&self) -> u8 {

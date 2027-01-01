@@ -67,6 +67,8 @@ These are texts from Wikipedia. [Beside MongoDB](benchmarks.md#vector-search) it
   collections, where many documents have several vectors at the path, when there is no memory to spare, and in a transaction or snapshot that no
   longer sees the newest documents. Then the result is always the true nearest ones. With 100,000 vectors as above that took 28 ms for `float32`.
   If the values of a `filter` can't be kept as columns, as in collections with fewer than 4096 documents, what passes it is found as for any other query, and all of that is compared.
+- **A document is found once,** with the score of its nearest vector, if it has several at the path.
+- **Vectors that are far from zero and hardly differ** are compared one by one, as the bits can't tell them apart.
 - **Store `float32` vectors.** They take about a third of the space of arrays and are compared several times as fast. In Python that is
   `Binary.from_vector(v, BinaryVectorDtype.FLOAT32)`, in JavaScript `Binary.fromFloat32Array(new Float32Array(v))`.
 - **An index can be used at once.** Until its bits are there, about a second for 100,000 vectors, all vectors are compared. They

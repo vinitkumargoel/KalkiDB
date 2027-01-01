@@ -10,6 +10,9 @@ use std::sync::Arc;
 /// Checks what the stages of a view on this namespace say.
 pub(super) fn view_stages(stages: &El, ns: &str) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
+    if let Some(s) = stages.items().next().and_then(|s| s.items().next()).filter(|s| matches!(s.key, b"$vectorSearch" | b"$search" | b"$searchMeta" | b"$listSearchIndexes")) {
+        return err(OPTION_NOT_SUPPORTED_ON_VIEW, format!("{} is not supported in a view definition", String::from_utf8_lossy(s.key)));
+    }
     crate::pipeline::parse::parse(stages, &crate::pipeline::parse::At { db, coll: Some(name) }).map(|_| ())
 }
 /// The views of the database, with what each reads.

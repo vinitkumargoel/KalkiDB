@@ -3,7 +3,6 @@ use super::names::{check_ns, valid_ns};
 use super::{Catalog, Changing, Coll, Data, Db};
 use crate::base::err::*;
 use crate::base::work;
-use crate::storage::index::Index;
 use crate::storage::oplog;
 use crate::storage::options::Options;
 use crate::types::bson::*;
@@ -30,15 +29,30 @@ impl Drop for Waits<'_> {
         self.0.fetch_sub(1, AcqRel);
     }
 }
+/// A collection whose indexes are being built keeps its name and its limits until that is done: their builder would lose all that it has.
+fn unbuilt(c: &Coll, d: &Data) -> Res<()> {
+    match d.idx.iter().find(|i| !i.done()) {
+        Some(i) => err(BACKGROUND_OPERATION_IN_PROGRESS_FOR_NAMESPACE, format!("cannot perform operation: an index build is currently running for collection '{}': {}", c.ns, i.def.name)),
+        None => Ok(()),
+    }
+}
 impl Db {
+    /// A new collection, or the one that has this name already.
     pub fn create(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
+        self.create_or(ns, options, |c| Ok(c.clone()))
+    }
+    /// A new collection, for who is going to fill it: never one that somebody else has made.
+    pub fn create_new(&self, ns: &str, options: Options) -> Res<Arc<Coll>> {
+        self.create_or(ns, options, |_| err(NAMESPACE_EXISTS, format!("a collection {ns} already exists")))
+    }
+    fn create_or(&self, ns: &str, options: Options, there: impl FnOnce(&Arc<Coll>) -> Res<Arc<Coll>>) -> Res<Arc<Coll>> {
         check_ns(ns).or_else(|e| err(INVALID_NAMESPACE, e))?;
         if work::movable() {
             return err(OFFLOAD, ""); // this waits for the disk
         }
         let mut cat = self.change_catalog();
         if let Some(c) = cat.colls.get(ns) {
-            return Ok(c.clone());
+            return there(c);
         }
         cat.other_case(ns)?;
         let view = options.view.is_some();
@@ -228,9 +242,14 @@ impl Db {
             }
         }
     }
+    /// Puts a collection in the place of another one, under its name. Both are locked, and no open transaction uses them.
+    pub fn take_place(&self, (new, n): (&Coll, &mut Data), (old, o): (&Coll, &Data)) -> Res<()> {
+        self.move_to(new, n, &old.ns, None, true, Some((old, o.ids.count as i64)))
+    }
     /// Gives a collection new limits. Without `indexes` it loses all but the one on _id.
     pub fn limit(&self, c: &Coll, capped: (i64, i64), indexes: bool) -> Res<()> {
         let mut d = self.take(c)?;
+        unbuilt(c, &d)?;
         let idx = if indexes { vec![] } else { std::mem::take(&mut d.0.idx) };
         let r = self.move_to(c, &mut d, &c.ns, Some(capped), true, Some((c, 0)));
         if r.is_ok()
@@ -254,14 +273,13 @@ impl Db {
         if cat.colls.contains_key(to) && !replace {
             return err(NAMESPACE_EXISTS, "target namespace exists");
         }
+        unbuilt(c, d)?;
         // (they can change until the catalog is locked)
         let mut options = c.options();
         if capped.is_some() {
             Arc::make_mut(&mut options).capped = capped;
         }
         d.drop_half_by_id();
-        // Their builders find them gone from the old Coll and give up; the new one would hold them half built for good.
-        d.0.idx.retain(Index::done);
         let here = cat.colls.remove(&c.ns);
         let old = cat.colls.remove(to);
         let new = Arc::new(Coll::new(c.id, to, c.uuid, options, std::mem::take(d)));

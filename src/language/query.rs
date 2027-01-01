@@ -19,7 +19,7 @@ use std::collections::HashMap;
 mod hints;
 mod parse;
 use parse::{count, dec_whole, natural, truncated};
-pub use parse::{NO_WHERE, among, elem_shown, is_ops, item, orderless, parse, parse_filter, parse_match, plain, regex_of, unordered, unordered_too, whole};
+pub use parse::{NO_WHERE, among, elem_shown, given, is_ops, item, orderless, parse, parse_filter, parse_match, plain, regex_of, unordered, unordered_too, whole};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cmp {
