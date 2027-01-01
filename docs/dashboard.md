@@ -229,7 +229,7 @@ edit, such as permissions on the server as a whole, is kept and can only be remo
 
 ## What it costs
 
-It adds 1% to the program and about 1 MB of memory while in use, with a browser that unpacks its files itself, as all do. No library was added for it.
+It adds 1% to the program and 1 to 2 MB of memory while in use, with a browser that unpacks its files itself, as all do. No library was added for it.
 
 - The server keeps numbers for the last day, and the slow queries, in memory only. It keeps the slow ones with the dashboard off too. Each of these is cut to about 1 KB and can hold values that
   someone looked for; only users who may see running operations see them. Commands that carry passwords are left out.

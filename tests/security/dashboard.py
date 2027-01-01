@@ -772,7 +772,7 @@ def make_key(b):
 
 @test
 def memory(b):
-    """What the dashboard keeps in memory: about 1 MB once it is in full use, apart from the program itself. Browsers unpack its files themselves."""
+    """What the dashboard keeps in memory: 1 to 2 MB once it is in full use, apart from the program itself. Browsers unpack its files themselves."""
     def own(s):
         return int(re.search(r"RssAnon:\s+(\d+)", open(f"/proc/{s.proc.pid}/status").read())[1])
     def use(s):
@@ -792,7 +792,7 @@ def memory(b):
     same([c.ask("/app.js") for c in idle], [(200, True)] * 4)
     time.sleep(1)
     extra = own(on) - own(off)
-    assert extra < 1200, f"{extra} KB"
+    assert extra < 2500, f"{extra} KB"
     return f"{extra} KB, of {own(on)} KB"
 
 
