@@ -4,7 +4,7 @@
 #   --build-arg FOR=aarch64-unknown-linux-gnu   the same on 64-bit ARM, also built on x86-64
 #   --build-arg FOR=x86_64-unknown-linux-musl   for Alpine: one file that needs no library at all
 
-FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust
+FROM rust:1.101-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97 AS rust
 # runs the ARM program while it is tuned on another processor
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS qemu
 RUN apt-get update -qq && apt-get install -qq --no-install-recommends qemu-user >/dev/null
