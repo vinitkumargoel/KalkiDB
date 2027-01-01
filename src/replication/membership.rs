@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::{none, repl};
-use crate::replication::config::Config;
+use crate::replication::config::{Config, MOST_ASKED, Member};
 use crate::replication::kept::Copying;
 use crate::replication::member::Other;
 use crate::replication::repl::Repl;
@@ -166,8 +166,9 @@ impl Repl {
         });
         if bad.is_empty() { Ok(()) } else { err(NODE_NOT_FOUND, format!("replSetInitiate quorum check failed because not all proposed set members responded affirmatively: {}", bad.join(", "))) }
     }
-    /// Asks the servers that a configuration adds whether they belong to another set. One that does not answer may come later.
-    fn meet(&self, c: &Config, old: &Config) -> Res<()> {
+    /// Asks the servers that a configuration adds whether they belong to another set. One that does not answer may come later. Gives the
+    /// hosts of those that did.
+    fn meet(&self, c: &Config, old: &Config) -> Res<Vec<String>> {
         const MOST: Duration = Duration::from_secs(3);
         let ask = doc(|o| {
             o.str("replSetHeartbeat", &self.name);
@@ -175,15 +176,30 @@ impl Repl {
             o.str("$db", "admin");
         });
         let new = c.members.iter().filter(|m| !old.members.iter().any(|x| x.host == m.host));
-        let bad: Vec<String> = std::thread::scope(|s| {
+        let (bad, rest): (Vec<_>, Vec<_>) = std::thread::scope(|s| {
             let all: Vec<_> = new.map(|m| (m, s.spawn(|| Peer::dial(&m.host, MOST).and_then(|mut p| p.call(&ask, MOST))))).collect();
             let other = |r: &Res<Vec<u8>>| match r {
                 Ok(d) => c.is_other(get(d, b"setId").map(|e| e.v)),
                 Err(e) => matches!(e.code, INVALID_REPLICA_SET_CONFIG | INCONSISTENT_REPLICA_SET_NAMES),
             };
-            all.into_iter().filter_map(|(m, t)| t.join().is_ok_and(|r| other(&r)).then(|| m.host.clone())).collect()
+            all.into_iter().filter_map(|(m, t)| Some((m.host.clone(), t.join().ok()?))).partition(|(_, r)| other(r))
         });
-        if bad.is_empty() { Ok(()) } else { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} belongs to another replica set. Its data would be replaced: empty its data directory first if that is what you want", bad.join(", "))) }
+        let names = |v: Vec<(String, Res<Vec<u8>>)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
+        if bad.is_empty() { Ok(names(rest.into_iter().filter(|x| x.1.is_ok()).collect())) } else { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} belongs to another replica set. Its data would be replaced: empty its data directory first if that is what you want", names(bad).join(", "))) }
+    }
+    /// Would a majority of those who vote in a new configuration be there? Without it the primary would have to step down at once, and nobody
+    /// could be chosen. `met`: new hosts that have answered.
+    fn majority_there(&self, st: &State, c: &Config, me: usize, met: &[String]) -> Res<()> {
+        let limit = st.timeout();
+        let up = |m: &Member| met.contains(&m.host) || st.others.iter().any(|x| x.host == m.host && x.up(limit));
+        let there: Vec<&str> = c.members.iter().enumerate().filter(|(i, m)| m.vote() && (*i == me || up(m))).map(|(_, m)| &m.host[..]).collect();
+        if there.len() >= c.majority() {
+            return Ok(());
+        }
+        err(
+            NODE_NOT_FOUND,
+            format!("Quorum check failed because not enough voting nodes responded; required {} but only the following {} voting nodes responded: {}", c.majority(), there.len(), there.join(", ")),
+        )
     }
     /// Puts a new configuration in force. A primary notes it in the log.
     fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
@@ -203,7 +219,7 @@ impl Repl {
         let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return };
         let limit = st.timeout();
         let ready = |i: usize| c.members[i].fresh && st.others[i].up(limit) && st.others[i].role == Role::Secondary && st.others[i].applied.ts > 0;
-        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| self.spread(st) && self.has_all(srv, st)) else { return };
+        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| c.version < i32::MAX as i64 && self.spread(st) && self.has_all(srv, st)) else { return };
         let mut c = c.clone();
         c.members[i].fresh = false;
         (c.version, c.term) = (c.version + 1, st.kept.term);
@@ -242,6 +258,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             o.raw(ARRAY, b"members", &V::array([V::new(DOC, &m)]).b);
         }))?
     };
+    may_go_on(&c)?;
     c.term = 0;
     if c.id.is_none() {
         c.id = Some(crate::types::bson::new_oid());
@@ -261,6 +278,10 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(ALREADY_INITIALIZED, "already initialized");
     }
     r.found(cx.srv, &mut st, c, me)
+}
+/// Later changes, also those that the members make themselves, need higher versions.
+fn may_go_on(c: &Config) -> Res<()> {
+    if c.version > MOST_ASKED { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("the version of the configuration would be {}, but must be <= {MOST_ASKED}, so that changes can follow", c.version)) } else { Ok(()) }
 }
 pub fn get_config(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(e) = get(cx.body, b"commitmentStatus").filter(|e| e.t != BOOL && !e.is_num()) {
@@ -308,16 +329,20 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if force {
         c.version = c.version.max(old.version) + 10_000 + (rd32(&random_bytes::<4>()) % 90_000) as i64;
     }
+    may_go_on(&c)?;
     c.id = c.id.or(old.id);
     c.welcome(&old, force);
     c.may_follow(&old, force)?;
     let Some(me) = r.find_me(cx.srv, &c) else {
         return err(NODE_NOT_FOUND, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
-    r.meet(&c, &old)?;
+    let met = r.meet(&c, &old)?;
     let mut st = r.lock();
     if st.kept.config.as_ref() != Some(&old) || st.kept.term != term {
         return err(CONFIGURATION_IN_PROGRESS, "Cannot run replSetReconfig because the node is currently updating its configuration");
+    }
+    if !force {
+        r.majority_there(&st, &c, me, &met)?;
     }
     let able = c.members[me].electable();
     r.change(cx.srv, &mut st, c, me)?;

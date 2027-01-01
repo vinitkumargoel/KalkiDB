@@ -590,12 +590,16 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     for (r, s) in send(srv, shards, LONG, &ask("_prepare")).into_iter().zip(shards) {
         match r {
             Ok(d) => {
-                let from = get(&d, b"at").map_or(0, |e| rd64(e.v));
+                let from = get(&d, b"at").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
                 own |= from > 0 && *s == me;
                 at = at.max(from);
             }
             Err(e) => _ = no.get_or_insert(e),
         }
+    }
+    if crate::base::clock::too_far(at) {
+        // nobody would take it over, and the promises would stay
+        no.get_or_insert(Err { code: CLUSTER_TIME_FAILS_RATE_LIMITER, msg: "the clock of a shard is too far ahead".into(), extra: vec![] });
     }
     if let Some(e) = no {
         // whoever asks from now on hears that it is not committed
@@ -728,7 +732,7 @@ pub fn tend(srv: &Server) -> Res<()> {
         let d = r?;
         if opt_bool(&d, "aborted", false) {
             carry_out(srv, &part, None, term)?;
-        } else if let Some(t) = get(&d, b"at").map(|e| rd64(e.v)).filter(|t| *t > 0) {
+        } else if let Some(t) = get(&d, b"at").filter(|e| e.t == TS).map(|e| rd64(e.v)).filter(|t| *t > 0) {
             carry_out(srv, &part, Some(t), term)?;
         }
     }

@@ -198,7 +198,7 @@ fn brief(body: &[u8]) -> bool {
             let Some(e) = iter(s.v).next().filter(|_| s.t == DOC) else { return false };
             match e.key {
                 b"$match" => plain_filter(&e),
-                b"$project" | b"$set" | b"$addFields" | b"$unset" => no_operators(&e),
+                b"$project" | b"$set" | b"$addFields" | b"$unset" | b"$_hide" => no_operators(&e),
                 b"$changeStreamSplitLargeEvent" => true,
                 _ => false,
             }

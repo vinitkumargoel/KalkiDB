@@ -170,6 +170,7 @@ impl FirstCopy<'_> {
             let Ok(mut new) = Peer::dial(&self.src.host, Duration::from_secs(5)) else { continue };
             match process_of(&mut new) {
                 Ok(id) if id == self.process => {
+                    new.patient = true;
                     *self.peer = new;
                     eprintln!("replication: the first copy goes on after {} s", since.elapsed().as_secs());
                     return Ok(());

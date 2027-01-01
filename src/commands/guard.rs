@@ -21,7 +21,16 @@ pub fn act_as(cx: &mut Cx) -> Res<()> {
     s.ids = mine.iter().map(|u| u.id).collect();
     s.local = opt_bool(a.v, "local", false);
     s.makes_keys = opt_bool(a.v, "makesKeys", false);
-    let roles: Vec<_> = mine.iter().flat_map(|u| u.roles.iter().cloned()).collect();
+    let mut roles: Vec<_> = mine.iter().flat_map(|u| u.roles.iter().cloned()).collect();
+    // one whose certificate says what it may do is not among the users that are kept
+    if let [w] = who[..]
+        && get(w, b"id").is_some_and(|id| uuid_in(&id) == Some(auth::BY_CERT))
+        && let (Some(user), Some(db)) = (opt_str(w, "user"), opt_str(w, "db"))
+    {
+        s.users = vec![(user.into(), db.into())];
+        s.ids = vec![auth::BY_CERT];
+        roles = get(w, b"roles").iter().flat_map(|r| r.items()).filter_map(|r| Some((opt_str(r.v, "role")?.to_string(), opt_str(r.v, "db")?.to_string()))).collect();
+    }
     s.privs = rights::privileges(&cat, &roles);
     Ok(())
 }

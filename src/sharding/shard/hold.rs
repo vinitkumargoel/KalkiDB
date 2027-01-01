@@ -3,6 +3,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::Cx;
 use crate::commands::state;
+use crate::sharding::mesh::Set;
 use crate::types::bson::*;
 use super::{Block, OWN, SEEN};
 use std::time::{Duration, Instant};
@@ -14,6 +15,14 @@ pub(super) fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         && n != name
     {
         return err(ILLEGAL_OPERATION, format!("this server is the shard {n} already"));
+    }
+    // once it belongs to a cluster, only the members of that cluster's config servers may be others: with wrong ones it finds nothing any more
+    let (set, hosts) = Set::read(config)?;
+    if let Some(d) = state::one(&cx.srv.db, OWN, "shardIdentity")?
+        && let Ok((was, known)) = Set::read(opt_str(&d, "config").unwrap_or(""))
+        && (was != set || !hosts.iter().any(|h| known.contains(h) || m.config().is_ok_and(|c| c.at().split(['/', ',']).any(|k| k == h))))
+    {
+        return err(ILLEGAL_OPERATION, format!("this server belongs to the cluster of the config servers {was} already"));
     }
     state::keep(
         &cx.srv.db,

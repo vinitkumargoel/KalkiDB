@@ -10,6 +10,7 @@ use super::temp::{self, Parent, Temp};
 use crate::base::clock::now_ms;
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
+use crate::base::hash::{hex, sha256};
 use crate::base::report;
 use crate::base::threads::STACK;
 use crate::commands::auth;
@@ -91,6 +92,10 @@ impl S3Key {
     }
     fn empty(id: String, by: &str) -> S3Key {
         S3Key { id: id.clone(), secret: String::new(), key: Key::with(&KIND, id, by), rights: Rights::default(), places: vec![], policies: vec![], groups: vec![], temp: None }
+    }
+    /// Tells its secret from the one before or after it, and nothing else of it.
+    pub fn mark(&self) -> String {
+        hex(&sha256(format!("{}\n{}", self.id, self.secret).as_bytes())[..8])
     }
     pub fn label(&self) -> &str {
         &self.key.label

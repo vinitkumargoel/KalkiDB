@@ -186,6 +186,10 @@ impl Key {
     pub fn expired(&self) -> bool {
         self.expires.is_some_and(|t| t <= now_ms())
     }
+    /// Tells this key from the one before or after it, and nothing else of it.
+    pub fn mark(&self) -> String {
+        hex(&digest::digest(&digest::SHA256, &self.sum).as_ref()[..8])
+    }
     /// This key as its user has it now. None: it has been replaced or deleted since it was looked at.
     pub fn now(&self, cat: &Catalog) -> Option<Key> {
         let now = self.kind.user(cat, &self.id).ok().and_then(|u| Key::of(self.kind, u, self.kind.settings(u)?));

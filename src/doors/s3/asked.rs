@@ -122,7 +122,7 @@ pub const FORM: Asks = PUT;
 pub const COPY: Asks = Asks { words: &[], headers: &[&FILE, &LOCK, &SOURCE, &TAGS, &["checksum-algorithm", "metadata-directive", "object-annotation-directive", "tagging-directive"]] };
 pub const RENAME: Asks =
     Asks { words: &["renameObject"], headers: &[&["client-token", "rename-source", "rename-source-if-match", "rename-source-if-modified-since", "rename-source-if-none-match", "rename-source-if-unmodified-since"]] };
-pub const BEGIN: Asks = Asks { words: &["uploads"], headers: &[&FILE, &LOCK, &TAGS, &["checksum-algorithm", "checksum-type"]] };
+pub const BEGIN: Asks = Asks { words: &["uploads"], headers: &[&FILE, &LOCK, &TAGS, &["checksum-algorithm", "checksum-type", "metadata-directive"]] };
 pub const PART: Asks = Asks { words: &["partNumber", "uploadId"], headers: &[&FILE, &SUMS] };
 pub const PART_COPY: Asks = Asks { words: &["partNumber", "uploadId"], headers: &[&FILE, &SOURCE, &["copy-source-range"]] };
 pub const FINISH: Asks = Asks { words: &["uploadId"], headers: &[&FILE, &SUMS, &["checksum-type", "mp-object-size"]] };
@@ -206,6 +206,10 @@ fn check_values(c: &Call) -> Result<(), No> {
     // (some programs send it empty with every request, which asks for nothing)
     } else if r.header("x-amz-acl").is_some_and(|v| !v.is_empty()) {
         return Err(refused("acl"));
+    }
+    // (s3fs says it when it begins a copy in parts. The headers of this request are those of the new file, whichever it is)
+    if !matches!(r.header("x-amz-metadata-directive"), None | Some("" | "COPY" | "REPLACE")) {
+        return Err(invalid("x-amz-metadata-directive is COPY or REPLACE."));
     }
     if r.method == Method::Put && r.header("content-range").is_some() {
         return Err(not_here("writing a part of a file (Content-Range)"));

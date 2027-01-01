@@ -103,6 +103,7 @@ impl Log {
             i.checked.store(s.checked, Relaxed);
             i.seq.store(s.seq, Relaxed);
             i.unsure.store(true, Relaxed);
+            log.packs.unsure[s.slot].store(true, Relaxed);
             taken[s.slot] = true;
             if s.seq == k.seq {
                 last = Some((s.slot, s.seq, k.pos, f));
@@ -208,6 +209,7 @@ impl Log {
     pub(super) fn checked(&self, slot: usize) {
         self.segs[slot].checked.store(now(), Relaxed);
         self.segs[slot].unsure.store(false, Relaxed);
+        self.packs.unsure[slot].store(false, Relaxed);
     }
 }
 struct Seg {

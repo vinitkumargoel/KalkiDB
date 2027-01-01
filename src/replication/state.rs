@@ -22,6 +22,8 @@ pub struct State {
     /// A newer configuration, from another member.
     pub(super) offer: Option<Config>,
     pub(super) election: Election,
+    /// How far others have moved the term on since this server began, and when that was.
+    pub(super) moved: (i64, Instant),
     pub(super) copies: Copies,
     pub(super) health: Health,
     pub(super) news: News,
@@ -31,8 +33,10 @@ pub struct State {
 }
 /// Older than this must not be what a member gives to those who can't know how old it is (doors/s3).
 const OLDEST: Duration = Duration::from_secs(30);
-/// More elections than this cannot have passed since a member last heard of the others.
+/// More elections than this cannot have passed since a member last heard of the others. It is also the most that others can move the term on
+/// while this server runs, beyond some for each second: many smaller steps would use up the terms as well.
 const LEAP: i64 = 1 << 24;
+const LEAP_A_SECOND: i64 = 10;
 fn unlikely(term: i64) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| eprintln!("replication: another member speaks of term {term}, which cannot be: that is ignored"));
@@ -96,7 +100,7 @@ pub(super) struct Beats {
 impl State {
     /// What a member knows that has just started.
     pub(super) fn new(kept: Kept) -> State {
-        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), copies: Copies::default(), health: Health::default(), news: News::default(), beats: Beats::default(), tell: 0 }
+        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), moved: (0, Instant::now()), copies: Copies::default(), health: Health::default(), news: News::default(), beats: Beats::default(), tell: 0 }
     }
     /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
     /// its documents wants them whole.
@@ -136,11 +140,14 @@ impl State {
     }
     /// Another member is in a later term.
     pub(super) fn see_term(&mut self, r: &Repl, srv: &Server, term: i64) {
-        if term > MOST_TERM || term - self.kept.term > LEAP {
+        let by = term.saturating_sub(self.kept.term).max(0);
+        let most = LEAP + self.moved.1.elapsed().as_secs() as i64 * LEAP_A_SECOND;
+        if term > MOST_TERM || by > LEAP || self.moved.0 + by > most {
             // each election adds one. Taking this over would use up the terms that there are, for the whole set
             return unlikely(term);
         }
         if term > self.kept.term {
+            self.moved.0 += by;
             (self.kept.term, self.kept.vote) = (term, None);
             if self.role == Role::Primary {
                 r.step_down(srv, self);

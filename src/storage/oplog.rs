@@ -120,6 +120,10 @@ pub fn last() -> (u64, u32) {
 pub fn marks(marks: u32) -> u32 {
     NOW.with_borrow_mut(|n| std::mem::replace(&mut n.marks, marks))
 }
+/// The next change gives the whole document.
+pub fn whole() {
+    told(Told::Whole);
+}
 /// The next change is the one of which this was told.
 pub fn told(t: Told) {
     NOW.with_borrow_mut(|n| n.told = t);

@@ -115,7 +115,7 @@ fn simple(js: &mut Js, name: &[u8], v: Val, was: Option<&El>, depth: usize, o: &
             }
         }
         Str(s) => {
-            let s = js.string(s);
+            let s = js.string(s)?;
             if s.len() > 16 << 20 {
                 return Err(Err { code: BSON_OBJECT_TOO_LARGE, msg: format!("RCString too large. Size {} exceeds maximum 16777216", s.len()), extra: vec![] }.into());
             }

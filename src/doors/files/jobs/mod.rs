@@ -28,8 +28,11 @@ const JOBS: &str = "jobs";
 const FAILED: &str = "jobsFailed";
 /// So many of them are named. The others are only counted.
 pub const MOST_NAMED: i64 = 10_000;
-/// Jobs that have not ended.
-const MOST_OPEN: usize = 100;
+/// Jobs that have not ended, of all and of one key or user.
+const MOST_OPEN: usize = 500;
+const MOST_OPEN_EACH: usize = 100;
+/// Nobody has said for so many days that it may begin: then it doesn't.
+const ASKS: i64 = 30;
 /// Ended jobs are forgotten after so many days, as with S3.
 const KEPT: i64 = 90;
 const DAY: i64 = 86_400_000;
@@ -100,6 +103,8 @@ pub struct Job {
     pub list: Option<Manifest>,
     pub label: String,
     pub who: Who,
+    /// The user, or the lasting key behind a temporary one: whose share of the places it takes.
+    pub owner: String,
     pub state: State,
     pub why: String,
     pub priority: i64,
@@ -139,6 +144,7 @@ impl Job {
             days: None,
             list: None,
             label: String::new(),
+            owner: who.name().into(),
             who,
             state: State::Waits,
             why: String::new(),
@@ -190,6 +196,7 @@ impl Job {
         self.put_progress(o, all);
         if all {
             o.doc("who", &self.who.write());
+            o.str("owner", &self.owner);
         }
     }
     fn put_progress(&self, o: &mut Vec<u8>, all: bool) {
@@ -217,6 +224,7 @@ impl Job {
             _ => return None,
         };
         let list = get(d, b"list").map(|l| Manifest { bucket: opt_str(l.v, "bucket").unwrap_or("").into(), key: opt_str(l.v, "key").unwrap_or("").into(), etag: opt_str(l.v, "etag").unwrap_or("").into() });
+        let who = Who::read(opt_doc(d, "who"))?;
         Some(Job {
             id: opt_str(d, "_id")?.into(),
             to,
@@ -228,7 +236,8 @@ impl Job {
             days: number("days"),
             list,
             label: text("label"),
-            who: Who::read(opt_doc(d, "who"))?,
+            owner: opt_str(d, "owner").unwrap_or(who.name()).into(),
+            who,
             state: STATES.iter().find(|s| Some(s.0) == opt_str(d, "state"))?.1,
             why: text("why"),
             priority: number("priority").unwrap_or(0),
@@ -299,7 +308,7 @@ fn in_states(all: &[State]) -> Vec<u8> {
     doc(|o| o.doc("state", &doc(|o| o.raw(ARRAY, b"$in", &V::array(all.iter().map(|s| V::str(s.word()))).b))))
 }
 /// Makes a job, once it is clear that it can be. Gives it back as it is kept.
-pub fn make(files: &mut Files, job: Job) -> Res<Job> {
+pub fn make(files: &mut Files, mut job: Job) -> Res<Job> {
     job.check().map_err(|why| fault(BAD_VALUE, why))?;
     job.who.may(&files.srv, job.needs(), &job.prefix)?;
     for b in [Some(&job.bucket), job.to.as_ref().map(|t| &t.bucket)].into_iter().flatten() {
@@ -307,8 +316,11 @@ pub fn make(files: &mut Files, job: Job) -> Res<Job> {
             return err(NS_NOT_FOUND, format!("There is no bucket {b}."));
         }
     }
-    if find(files, JOBS, &in_states(&[State::Asks, State::Waits, State::Runs]), &[("_id", 1)], MOST_OPEN)?.len() >= MOST_OPEN {
-        return bad(format!("{MOST_OPEN} jobs have not ended yet. Wait for one of them, or stop it."));
+    job.owner = job.who.owner(&files.srv);
+    let open = find(files, JOBS, &in_states(&[State::Asks, State::Waits, State::Runs]), &[("_id", 1)], MOST_OPEN)?;
+    let own = open.iter().filter(|d| opt_str(d, "owner") == Some(&job.owner)).count();
+    if own >= MOST_OPEN_EACH || open.len() >= MOST_OPEN {
+        return bad(format!("{} jobs have not ended yet. Wait for one of them, or stop it.", if own >= MOST_OPEN_EACH { own } else { open.len() }));
     }
     let new = doc(|o| job.write(o, true));
     files.write(|o| {

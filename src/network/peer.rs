@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 /// How often a wait looks whether it still makes sense.
 const LOOK: Duration = Duration::from_millis(50);
+/// The longest silence in the middle of an answer that is waited for patiently.
+const SILENT: Duration = Duration::from_secs(10);
+/// A connection that nothing has come over for so long is not used again. Something in between may have forgotten it without a word, as
+/// firewalls do, and then a question to it waits for nothing.
+const STALE: Duration = Duration::from_secs(4);
 /// The largest answer taken from another member.
 const MOST: usize = 128 << 20;
 
@@ -16,6 +21,10 @@ pub struct Peer {
     line: Line,
     /// The other side sends another answer without being asked, once it has one.
     pub more: bool,
+    /// An answer that has begun may take as long as it likes, so long as more of it comes: it can be large, and the line slow.
+    pub patient: bool,
+    /// When something last came over it.
+    used: Instant,
 }
 enum Line {
     Plain(TcpStream),
@@ -90,7 +99,15 @@ pub fn failure(d: &[u8]) -> Option<Err> {
     Some(Err { code: opt_int(d, "code", 0) as i32, msg: opt_str(d, "errmsg").unwrap_or("failed").into(), extra })
 }
 pub fn good(d: Vec<u8>) -> Res<Vec<u8>> {
-    failure(&d).map_or(Ok(d), Err)
+    if let Some(e) = failure(&d) {
+        return Err(e);
+    }
+    // whoever goes through a batch takes each item for a document
+    let c = opt_doc(&d, "cursor");
+    if [&b"firstBatch"[..], b"nextBatch"].iter().filter_map(|k| get(c, k)).any(|b| b.items().any(|e| e.t != DOC)) {
+        return err(INVALID_BSON, "another server sent a damaged answer: there is something else than documents in a batch");
+    }
+    Ok(d)
 }
 impl Peer {
     pub fn dial(host: &str, most: Duration) -> Res<Peer> {
@@ -104,7 +121,7 @@ impl Peer {
                         Ok(t) => Line::Tls(Box::new(t)),
                         Err(sock) => Line::Plain(sock),
                     };
-                    let mut p = Peer { line, more: false };
+                    let mut p = Peer { line, more: false, patient: false, used: Instant::now() };
                     let own = if let Line::Tls(t) = &mut p.line { Some(crate::network::tls::bound_out(t).or_else(lost)?) } else { None };
                     crate::commands::auth::join(own, &mut |b| p.call(b, most))?;
                     return Ok(p);
@@ -122,7 +139,7 @@ impl Peer {
             Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(HOST_UNREACHABLE, e))?)),
             None => Line::Plain(sock),
         };
-        Ok(Peer { line, more: false })
+        Ok(Peer { line, more: false, patient: false, used: Instant::now() })
     }
     /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
     pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -178,6 +195,7 @@ impl Peer {
     pub fn recv(&mut self, end: Instant, go: &dyn Fn() -> bool) -> Res<Vec<u8>> {
         let mut head = [0; 21];
         self.fill(&mut head, end, go)?;
+        let end = if self.patient { end.max(Instant::now() + SILENT) } else { end };
         let len = rd32(&head) as usize;
         if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
             return err(HOST_UNREACHABLE, "the other side answered something else than a message");
@@ -193,6 +211,10 @@ impl Peer {
     pub fn fd(&self) -> sys::Sock {
         sys::sock(self.line.sock())
     }
+    /// Can one that was kept for the next time be used for it?
+    pub fn fresh(&mut self) -> bool {
+        self.used.elapsed() < STALE && self.quiet()
+    }
     /// Is an idle connection still open, with nothing in it?
     pub fn quiet(&mut self) -> bool {
         // TLS may have read a second answer along with the first
@@ -207,7 +229,7 @@ impl Peer {
         let _ = s.set_nonblocking(false);
         matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     }
-    fn fill(&mut self, mut b: &mut [u8], end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
+    fn fill(&mut self, mut b: &mut [u8], mut end: Instant, go: &dyn Fn() -> bool) -> Res<()> {
         while !b.is_empty() {
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -219,7 +241,13 @@ impl Peer {
             self.line.sock().set_read_timeout(Some(left.min(LOOK))).or_else(lost)?;
             match self.line.read(b) {
                 Ok(0) => return err(HOST_UNREACHABLE, "connection closed"),
-                Ok(n) => b = &mut b[n..],
+                Ok(n) => {
+                    b = &mut b[n..];
+                    self.used = Instant::now();
+                    if self.patient {
+                        end = end.max(self.used + SILENT);
+                    }
+                }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut) => {}
                 Err(e) => return lost(e),
             }
@@ -231,6 +259,35 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A slow line makes an answer late, and only silence says that none will come.
+    #[test]
+    fn a_slow_answer_is_waited_for() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let d = doc(|o| o.f64("ok", 1.0));
+                let mut m = vec![];
+                for n in [d.len() as u32 + 21, 1, 1, 2013, 0] {
+                    m.extend_from_slice(&n.to_le_bytes());
+                }
+                m.push(0);
+                m.extend_from_slice(&d);
+                for b in m.chunks(8) {
+                    std::thread::sleep(Duration::from_millis(60));
+                    let _ = s.write_all(b);
+                }
+            }
+        });
+        let ask = |patient| {
+            let mut p = Peer::over(TcpStream::connect(at).unwrap(), None).unwrap();
+            p.patient = patient;
+            p.recv(Instant::now() + Duration::from_millis(150), &|| true).is_ok()
+        };
+        assert_eq!((ask(true), ask(false)), (true, false));
+        t.join().unwrap();
+    }
     /// The number for this is another one on each system, and libc's for Windows is not what its sockets give.
     #[test]
     fn a_machine_without_a_server_refuses() {

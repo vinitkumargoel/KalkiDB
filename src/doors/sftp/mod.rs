@@ -16,6 +16,7 @@ mod wire;
 use crate::base::report;
 use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
+use crate::doors::shares::Shares;
 use crate::doors::web_server::lock;
 use russh::MethodKind;
 use russh::keys::HashAlg;
@@ -34,6 +35,9 @@ const SILENT: Duration = Duration::from_secs(120);
 /// It is asked so often.
 const ASKED: Duration = Duration::from_secs(30);
 
+/// What sessions keep in memory for later: parts of files that came before their turn, and what was asked while the answers were not taken.
+static HELD: Shares = Shares::new(16, 32 << 20, 1 << 30, 16 << 20);
+
 /// Lets programs in from now on, at the address that it returns and the others.
 pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> {
     let first = all[0].local_addr()?;
@@ -47,6 +51,8 @@ pub fn open(srv: &Arc<Server>, all: Vec<TcpListener>) -> io::Result<SocketAddr> 
     config.auth_rejection_time = Duration::from_millis(300);
     config.auth_rejection_time_initial = Some(Duration::ZERO);
     config.max_channels = ssh::CHANNELS;
+    // (so many packets wait for a session that is busy)
+    config.channel_buffer_size = 16;
     config.inactivity_timeout = Some(SILENT);
     config.keepalive_interval = Some(ASKED);
     config.nodelay = true;

@@ -112,9 +112,6 @@ fn tell(c: &Coll, b: &[u8], limits: Option<&Limits>, index: Option<&IndexChange>
     });
 }
 pub(super) fn coll_mod(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
-    if cx.srv.auth && get(cx.body, b"viewOn").is_some() != get(cx.body, b"pipeline").is_some() {
-        return err(INVALID_OPTIONS, "Must specify both 'viewOn' and 'pipeline' when modifying a view and auth is enabled");
-    }
     users::may_show(cx, cx.arg.as_str().unwrap_or(""))?;
     let (ns, b) = (cx.ns()?, cx.body);
     let c = cx.srv.db.any(&ns)?;

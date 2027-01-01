@@ -19,6 +19,7 @@ use crate::storage::oplog;
 use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 mod chunks;
@@ -251,7 +252,7 @@ impl<'a> Boss<'a> {
             o.bool("ok", true);
         });
         self.write(&set("pending", &with_id(ns), &d))?;
-        let op = Op { boss: self, id, ns: ns.into(), from, committed: false };
+        let op = Op { boss: self, id, ns: ns.into(), from, committed: false, top: AtomicBool::new(true) };
         let told = op.tell(|o| o.bool("tell", true))?;
         // a question from a later primary than the one that was told ends the change
         let terms: Vec<(String, i64)> = op.from.iter().zip(&told).map(|(s, d)| (hex(s.as_bytes()), opt_int(d, "term", 0))).collect();
@@ -349,6 +350,8 @@ struct Op<'a> {
     ns: String,
     from: Vec<String>,
     committed: bool,
+    /// Everything that was fetched had the documents at the very top with it (`Phase::top`).
+    top: AtomicBool,
 }
 impl Op<'_> {
     fn tell(&self, f: impl Fn(&mut Vec<u8>)) -> Res<Vec<Vec<u8>>> {
@@ -365,7 +368,7 @@ impl Op<'_> {
     }
     /// Holds writes back. Gives the optime of each shard's last one. Has to be repeated while it is to last.
     fn stop_writes(&self) -> Res<Vec<u64>> {
-        Ok(self.tell(|_| ())?.iter().map(|d| get(d, b"operationTime").map_or(1, |t| rd64(t.v))).collect())
+        Ok(self.tell(|_| ())?.iter().map(|d| get(d, b"operationTime").filter(|t| t.t == TS).map_or(1, |t| rd64(t.v))).collect())
     }
     /// Lets nobody read or write until the change is through. A time taken after this is later than any that somebody may be
     /// reading at where the data was.
@@ -445,7 +448,11 @@ impl Op<'_> {
                 o.i32("most", 500);
                 o.str("$db", "admin");
             });
-            Ok(opt_bool(&self.boss.ask(&t.to, &d, SHORT)?, done, false))
+            let d = self.boss.ask(&t.to, &d, SHORT)?;
+            if opt_bool(&d, "done", false) && !opt_bool(&d, shard::TOP, false) {
+                self.top.store(false, Relaxed);
+            }
+            Ok(opt_bool(&d, done, false))
         };
         for t in all {
             while !wait(t, 0, "steady")? {
@@ -478,7 +485,7 @@ impl Op<'_> {
         Ok(())
     }
     /// Has a shard remember that the documents of a range stop being its own with this change.
-    fn mark(&self, at: &str, ns: &str, uuid: &[u8], min: &[u8], max: &[u8], now: bool) -> Res<String> {
+    fn mark(&self, at: &str, ns: &str, uuid: &[u8], min: &[u8], max: &[u8], now: bool, top: bool) -> Res<String> {
         let id = format!("{}/{ns}", self.id);
         let d = doc(|o| {
             o.str("_id", &id);
@@ -488,6 +495,7 @@ impl Op<'_> {
             o.doc("min", min);
             o.doc("max", max);
             o.bool("pending", true);
+            o.bool(shard::TOP, top);
             o.str("whenToClean", if now { "now" } else { "delayed" });
         });
         let s = self.boss.m.set(at)?;

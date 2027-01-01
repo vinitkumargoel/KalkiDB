@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
 #[cfg(not(feature = "embed"))]
 pub use memory::limit_indexes;
-pub use memory::{
+pub use memory::{threads,
     Bulky, Idle, MAX_VALUE, Mem, Share, bulky, columns, crowded, fits, free, freed, grow, grow_much, handed, holds, idle_too_much, in_columns, indexed, keep, large, machine, mine, on_crowd, on_shortage, part, relief, room, room_for_thread, scarce, shrunk, spare, trim, unpacked, value, value_gone, was_big,
 };
 

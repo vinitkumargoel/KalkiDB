@@ -19,6 +19,8 @@ use std::sync::Mutex;
 pub const DIR: &str = "changes";
 /// A file is this large at most. There are two: the one that is written, and the one before it.
 const MOST: u64 = 8 << 20;
+/// No entry is as long.
+const MOST_ENTRY: usize = 16 << 10;
 /// Commands that change who may do what, what there is, or how the server runs. They are noted whoever sends them.
 const ALWAYS: &[&str] = &[
     "createUser", "updateUser", "dropUser", "dropAllUsersFromDatabase", "grantRolesToUser", "revokeRolesFromUser", "twoStep", "createRole", "updateRole", "dropRole", "dropAllRolesFromDatabase",
@@ -60,6 +62,22 @@ fn whole(b: &[u8]) -> (Vec<&[u8]>, usize) {
     }
     (all, at)
 }
+/// Is this the beginning of an entry, which was being written when the server ended? Then there is nothing behind it.
+fn is_torn(b: &[u8]) -> bool {
+    b.len() < 4 || b.len() < MOST_ENTRY && rd32(b) as usize > b.len() && rd32(b) as usize <= MOST_ENTRY && readable(b).is_empty()
+}
+/// All entries, also those behind a damaged part.
+fn readable(mut b: &[u8]) -> Vec<&[u8]> {
+    let mut all = vec![];
+    loop {
+        let (some, len) = whole(b);
+        all.extend(some);
+        b = &b[len..];
+        // (each begins with its time, behind its length)
+        let Some(next) = (1..b.len().saturating_sub(7)).find(|&i| b[i + 4..].starts_with(b"\x09t\0") && !whole(&b[i..]).0.is_empty()) else { return all };
+        b = &b[next..];
+    }
+}
 
 fn appended(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).mode(0o600).open(path)
@@ -84,14 +102,23 @@ impl History {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         close_to_others(dir)?;
         let path = dir.join("changes.bson");
-        let file = appended(&path)?;
+        let mut file = appended(&path)?;
         for p in [&path, &dir.join("changes.old.bson")].into_iter().filter(|p| p.exists()) {
             close_to_others(p)?;
         }
         let old = fs::read(&path)?;
-        let len = whole(&old).1;
-        if len < old.len() {
+        let mut len = whole(&old).1;
+        if is_torn(&old[len..]) {
             file.set_len(len as u64)?;
+        } else if len < old.len() {
+            // all that can be read goes on, and the file stays beside it
+            let (left, aside) = (readable(&old).concat(), format!("changes.damaged-{}.bson", now_ms()));
+            fs::rename(&path, dir.join(&aside))?;
+            file = appended(&path)?;
+            file.write_all(&left)?;
+            file.sync_all()?;
+            eprintln!("The log of changes is damaged at byte {len}. What can be read of it goes on, and the damaged file is kept as {}", dir.join(&aside).display());
+            len = left.len();
         }
         Ok(History { dir: dir.into(), open: Mutex::new(Open { file, len: len as u64 }) })
     }
@@ -132,7 +159,7 @@ impl History {
         let (mut found, mut passed) = (vec![], 0);
         for name in ["changes.bson", "changes.old.bson"] {
             let bytes = fs::read(self.dir.join(name)).unwrap_or_default();
-            for d in whole(&bytes).0.into_iter().rev().filter(|d| holds(d)) {
+            for d in readable(&bytes).into_iter().rev().filter(|d| holds(d)) {
                 if passed < skip {
                     passed += 1;
                 } else if found.len() < most {

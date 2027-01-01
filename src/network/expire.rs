@@ -4,6 +4,7 @@ use crate::base::events;
 use crate::base::events::Event;
 use crate::base::clock::now_ms;
 use crate::types::bson::*;
+use crate::types::collation::{self, Rule};
 use crate::base::err::*;
 use crate::engine::exec::{self, Limits, Query, Run, Target, check_live};
 use crate::storage::index::Def;
@@ -42,24 +43,26 @@ struct Job {
     index: Option<Vec<u8>>,
     secs: i64,
     filter: M,
+    /// How the index compares text, which decides what is in it. What is not in it doesn't expire.
+    rule: Rule,
     /// The records that were found, and how many of them have had their turn.
     found: Option<Vec<u32>>,
     at: usize,
 }
 impl Job {
-    fn new(c: &Arc<Coll>, index: Option<Vec<u8>>, field: &str, secs: i64, mut filter: Vec<M>) -> Job {
+    fn new(c: &Arc<Coll>, index: Option<Vec<u8>>, field: &str, secs: i64, mut filter: Vec<M>, rule: Rule) -> Job {
         let due = match &c.options().series {
             Some(s) if s.time == field => s.due(secs),
             _ => now_ms() - secs * 1000,
         };
         filter.push(M::Path(Path::new(field), P::Cmp(Cmp::Lte, V::date(due))));
-        Job { c: c.clone(), index, secs, filter: M::And(filter), found: None, at: 0 }
+        Job { c: c.clone(), index, secs, filter: M::And(filter), rule, found: None, at: 0 }
     }
     fn all(c: &Arc<Coll>) -> Vec<Job> {
         let part = |d: &Def| d.partial.iter().map(|p| p.1.clone()).collect();
-        let mut v: Vec<Job> = c.read().ready().filter_map(|i| Some(Job::new(c, Some(i.def.to_doc()), &i.def.key[0].0.s, i.def.ttl?, part(&i.def)))).collect();
+        let mut v: Vec<Job> = c.read().ready().filter_map(|i| Some(Job::new(c, Some(i.def.to_doc()), &i.def.key[0].0.s, i.def.ttl?, part(&i.def), i.def.rule))).collect();
         let o = c.options();
-        v.extend(o.expire.map(|t| Job::new(c, None, o.series.as_ref().map_or("_id", |s| &s.time), t, vec![])));
+        v.extend(o.expire.map(|t| Job::new(c, None, o.series.as_ref().map_or("_id", |s| &s.time), t, vec![], None)));
         v
     }
     /// Does the rule still stand? Others have their turns in between, and meanwhile somebody may have changed it.
@@ -79,7 +82,7 @@ impl Job {
         let found = match &mut self.found {
             Some(f) => f,
             None => {
-                let f = exec::list(db, c, &Query { filter: self.filter.clone(), ..Default::default() }, &mut run);
+                let f = collation::under(self.rule, || exec::list(db, c, &Query { filter: self.filter.clone(), ..Default::default() }, &mut run));
                 events::note(Event::TtlKeysSeen, run.count.keys);
                 events::note(Event::TtlDocsSeen, run.count.docs);
                 self.found.insert(f?)
@@ -101,7 +104,7 @@ impl Job {
                 // it may be gone by now, or have been given more time
                 let Some(doc) = d.doc(&db.log, rid) else { continue };
                 size = doc.len();
-                if !exec::matches(&self.filter, doc)? {
+                if !collation::under(self.rule, || exec::matches(&self.filter, doc))? {
                     continue;
                 }
                 let keys = |d: &Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();

@@ -25,7 +25,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// So many jobs run at a time, and so many files of each.
-const JOBS_AT_ONCE: usize = 3;
+const JOBS_AT_ONCE: usize = 4;
+/// Of one key or user: a place is left for somebody else.
+const JOBS_EACH: usize = 3;
 const FILES_AT_ONCE: usize = 4;
 /// So many files are done before it is written down how far a job is.
 const BATCH: usize = 64;
@@ -39,6 +41,7 @@ const LINE: u64 = 8 << 10;
 /// A job that runs here.
 #[derive(Default)]
 struct Live {
+    owner: String,
     stop: AtomicBool,
     counts: Mutex<Option<super::Counts>>,
 }
@@ -98,6 +101,13 @@ fn look_for_jobs(srv: &Arc<Server>) {
 }
 fn forget_old(srv: &Arc<Server>) -> Res<()> {
     let mut files = Files::lasting(srv);
+    for job in all(&mut files, &[State::Asks])?.iter().filter(|j| j.at < now_ms() - super::ASKS * super::DAY) {
+        set(&mut files, &job.id, &[State::Asks], |o| {
+            o.str("state", State::Stopped.word());
+            o.str("why", "Nobody has said in time that it may begin.");
+            o.date("ended", now_ms());
+        })?;
+    }
     let old = doc(|o| {
         iter(&in_states(&[State::Done, State::Failed, State::Stopped])).for_each(|e| o.el(&e));
         o.doc("ended", &doc(|o| o.date("$lt", now_ms() - KEPT * super::DAY)));
@@ -111,15 +121,15 @@ fn begin_some(srv: &Arc<Server>) -> Res<()> {
     let mut left = all(&mut Files::lasting(srv), &[State::Waits, State::Runs])?;
     // (one that has begun goes on first)
     left.sort_by_key(|j| (j.state != State::Runs, -j.priority, j.at));
-    for job in left {
+    while !left.is_empty() {
         let mut live = lock(&LIVE);
         if live.len() >= JOBS_AT_ONCE {
             break;
         }
-        if live.contains_key(&job.id) {
-            continue;
-        }
-        let (srv, id, mine) = (srv.clone(), job.id.clone(), Arc::new(Live::default()));
+        left.retain(|j| !live.contains_key(&j.id));
+        let Some(n) = next_of(&left, |owner| live.values().filter(|l| l.owner == owner).count()) else { break };
+        let job = left.remove(n);
+        let (srv, id, mine) = (srv.clone(), job.id.clone(), Arc::new(Live { owner: job.owner.clone(), ..Live::default() }));
         live.insert(id.clone(), mine.clone());
         drop(live);
         let run = move || {
@@ -140,6 +150,11 @@ fn begin_some(srv: &Arc<Server>) -> Res<()> {
         }
     }
     Ok(())
+}
+/// Which of these goes next. They stand in the order that their owners have given them, which counts only among those of one owner: first comes
+/// one of whoever has the fewest that run.
+fn next_of(left: &[Job], runs: impl Fn(&str) -> usize) -> Option<usize> {
+    left.iter().enumerate().map(|(n, j)| (runs(&j.owner), n)).filter(|x| x.0 < JOBS_EACH).min().map(|x| x.1)
 }
 /// A file to do: its key, and the version, if a list names one. An error: the line of the list can't be read.
 struct Item {
@@ -485,6 +500,15 @@ pub(super) fn count(files: &mut Files, job: &Job, most: i64, goes_on: &dyn Fn() 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owners_take_turns() {
+        let job = |owner: &str| Job { owner: owner.into(), ..Job::new(Default::default()) };
+        let left = [job("eve"), job("eve"), job("ann"), job("eve")];
+        assert_eq!(next_of(&left, |_| 0), Some(0));
+        assert_eq!(next_of(&left, |o| (o == "eve") as usize), Some(2));
+        assert_eq!(next_of(&left[..2], |_| 2), Some(0));
+        assert_eq!(next_of(&left[..2], |_| JOBS_EACH), None);
+    }
     #[test]
     fn lines_of_a_list() {
         let of = |l: &str| {

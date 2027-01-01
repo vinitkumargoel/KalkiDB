@@ -149,6 +149,7 @@ pub(super) fn sorted(js: &mut Js, mut v: Vec<Val>, f: Val, msg: &str) -> R<Vec<V
         for x in &v {
             let s = js.to_string(*x)?;
             js.vm.temp.push(Str(s));
+            js.reads(s)?;
             js.flat(s);
             t.push((s, *x));
         }
@@ -286,6 +287,7 @@ pub(super) fn join_items(js: &mut Js, o: Id, sep: &Text) -> R<Val> {
             && !matches!(v, Undef | Null)
         {
             let s = js.holding(b.bytes(), |js| js.to_string(v))?;
+            js.reads(s)?;
             b.text(js.flat(s));
         }
         b.check(js)?;

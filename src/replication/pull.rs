@@ -90,7 +90,10 @@ impl Repl {
                 s
             };
             let limit = self.lock().timeout();
-            let r = Peer::dial(&src.host, limit).and_then(|mut p| self.stream(srv, &src, &mut p));
+            let r = Peer::dial(&src.host, limit).and_then(|mut p| {
+                p.patient = true;
+                self.stream(srv, &src, &mut p)
+            });
             if let Err(e) = r {
                 let msg = format!("copying from {}: {}", src.host, e.msg);
                 if said != msg {

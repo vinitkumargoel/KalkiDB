@@ -112,8 +112,12 @@ impl Door {
             }
             return Err(no("No agent has this key."));
         };
-        let Some(barred) = a.key.barred(&cat, peer.client, peer.server) else { return Ok(a) };
+        let barred = a.key.barred(&cat, peer.client, peer.server);
         drop(cat);
+        let Some(barred) = barred else {
+            // (an agent may have been stopped, and this member doesn't know of it)
+            return if crate::replication::files::too_old(srv) { Err(refuse("503 Service Unavailable", "This member of the replica set has not had the newest data for a while. Ask another one.")) } else { Ok(a) };
+        };
         let why = match barred {
             Barred::Stopped => "This agent has been stopped in the dashboard.",
             Barred::Expired => "This agent's key has expired. It can get a new one in the dashboard.",

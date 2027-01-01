@@ -20,7 +20,7 @@ mod clean;
 mod hold;
 mod moved;
 mod place;
-pub use clean::{clear, delete_range, orphans, own_set, put_range};
+pub use clean::{at_top, clear, delete_below, delete_range, orphans, own_set, put_range};
 #[cfg(not(feature = "embed"))]
 pub use clean::run;
 pub use moved::{moved_on, note_moved};
@@ -35,6 +35,8 @@ use moved::carried_out;
 pub const OWN: &str = crate::base::cluster_part::IDENTITY;
 /// Ranges whose documents are not, or not yet, this shard's.
 pub const RANGES: &str = "config.rangeDeletions";
+/// What a note of such a range has if the move took the documents at the very top with it, as earlier versions did not.
+pub const TOP: &str = "top";
 
 /// The newest version of a collection that a shard has seen a move out in, for its secondaries.
 const SEEN: &str = "config.shardVersions";

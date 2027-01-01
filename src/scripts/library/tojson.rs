@@ -43,7 +43,10 @@ fn write(js: &mut Js, v: Val, look: &Look, depth: usize, o: &mut Buf) -> R<()> {
     o.check(js)?;
     let Obj(id) = v else {
         match v {
-            Str(s) => quote(js.flat(s), o),
+            Str(s) => {
+                js.reads(s)?;
+                quote(js.flat(s), o)
+            }
             Sym(_) => return js.throw(Class::Error, "tojson can't handle type symbol"),
             Big(_) => return js.throw(Class::Error, "tojson can't handle type bigint"),
             v => o.str(&js.display(v)?),

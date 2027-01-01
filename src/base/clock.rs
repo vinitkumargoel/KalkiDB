@@ -5,6 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
+/// Is this cluster time, seconds since 1970 in its upper half, so far ahead that it can't be meant? It would stay in the log for good, and
+/// leave no room for what comes later.
+pub fn too_far(ts: u64) -> bool {
+    (ts >> 32) as i64 > now_ms() / 1000 + 365 * 86400
+}
 /// A moment in the form of ISO 8601, in UTC.
 pub fn iso(ms: i64) -> String {
     let (y, m, d) = civil(ms.div_euclid(DAY));

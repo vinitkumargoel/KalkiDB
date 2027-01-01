@@ -343,9 +343,13 @@ pub fn give(boss: &Boss, t: &Table, ns: &str, c: &crate::sharding::route::Chunk,
         return Ok(String::new());
     }
     let op = boss.begin(ns, vec![from.clone()])?;
-    let mark = op.mark(&from, ns, &t.uuid, &c.min, &c.max, now)?;
+    let mark = op.mark(&from, ns, &t.uuid, &c.min, &c.max, now, false)?;
     let f = Fetch { ns: ns.into(), into: None, from: from.clone(), to: to.into(), uuid: t.uuid.clone(), range: range(&t.key.doc, &[(&c.min, &c.max)], true) };
     op.fetch(&[f], false)?;
+    if op.top.load(std::sync::atomic::Ordering::Relaxed) && t.key.is_top(&c.max) {
+        // the documents at the very top have come over as well, so they can go here
+        op.mark(&from, ns, &t.uuid, &c.min, &c.max, now, true)?;
+    }
     let v = t.version + 1;
     op.still()?;
     let now = now_ts(boss.srv).to_le_bytes();

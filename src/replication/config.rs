@@ -10,6 +10,9 @@ const MAX_VOTERS: usize = 7;
 
 /// The last term there can be. The log keeps no more than 32 bits of it.
 pub const MOST_TERM: i64 = u32::MAX as i64;
+/// The last version that a member reads, and the last one that a client may bring about: the servers themselves go on from there.
+const MOST_VERSION: i64 = i32::MAX as i64;
+pub const MOST_ASKED: i64 = MOST_VERSION - 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
@@ -56,7 +59,7 @@ fn number(e: &El, name: &str, least: i64, most: i64) -> Res<i64> {
     }
     let shown = || crate::types::show::json(e);
     let n = e.as_f64();
-    if n < least as f64 {
+    if n.is_nan() || n < least as f64 {
         return no(if least == 1 && name != "protocolVersion" {
             format!("BSON field '{name}' value must be > 0, actual value '{}'", shown())
         } else {
@@ -81,8 +84,10 @@ fn object<'a>(e: &El<'a>, field: &str) -> Res<&'a [u8]> {
     if e.t != DOC { no(format!("BSON field '{field}' is the wrong type '{}', expected type 'object'", type_name(e.t))) } else { Ok(e.v) }
 }
 impl Member {
-    fn parse(d: &[u8]) -> Res<Member> {
+    /// `kept`: it comes from this server's own disk, where an older version may have let something stand that is refused now.
+    fn parse(d: &[u8], kept: bool) -> Res<Member> {
         let mut m = Member { id: -1, host: String::new(), arbiter: false, build_indexes: true, hidden: false, priority: 1.0, tags: vec![], delay: 0, votes: 1, fresh: false };
+        let mut odd = false;
         for k in ["_id", "host"] {
             if get(d, k.as_bytes()).is_none() {
                 return no(format!("BSON field 'MemberConfig.{k}' is missing but a required field"));
@@ -107,6 +112,7 @@ impl Member {
                 b"arbiterOnly" => m.arbiter = flag(&e, "MemberConfig.arbiterOnly")?,
                 b"buildIndexes" => m.build_indexes = flag(&e, "MemberConfig.buildIndexes")?,
                 b"hidden" => m.hidden = flag(&e, "MemberConfig.hidden")?,
+                b"priority" if kept && e.as_f64().is_nan() => odd = true,
                 b"priority" => {
                     number(&e, "priority", 0, 1000)?;
                     m.priority = e.as_f64();
@@ -128,6 +134,9 @@ impl Member {
             if m.votes == 0 {
                 return no("Arbiter must vote (cannot have 0 votes)");
             }
+            m.priority = 0.0;
+        }
+        if odd && (m.votes == 0 || m.delay > 0 || m.hidden || !m.build_indexes) {
             m.priority = 0.0;
         }
         let why = [(m.votes == 0, "non-voting (votes:0)"), (m.delay > 0, "secondaryDelaySecs is used"), (m.hidden, "hidden=true"), (!m.build_indexes, "buildIndexes=false")];
@@ -212,7 +221,8 @@ impl Config {
         for e in iter(d) {
             match e.key {
                 b"_id" => c.name = text(&e, "ReplSetConfig._id")?,
-                b"version" => c.version = number(&e, "version", 1, i32::MAX as i64)?,
+                b"version" if part.is_none() && e.as_f64() > MOST_VERSION as f64 => c.version = MOST_ASKED - 1_000_000, // as older versions could leave it
+                b"version" => c.version = number(&e, "version", 1, MOST_VERSION)?,
                 b"term" => c.term = number(&e, "term", -1, MOST_TERM)?,
                 b"protocolVersion" => _ = number(&e, "protocolVersion", 1, 1)?,
                 b"writeConcernMajorityJournalDefault" => c.journal = flag(&e, "ReplSetConfig.writeConcernMajorityJournalDefault")?,
@@ -230,7 +240,7 @@ impl Config {
                         if m.t != DOC {
                             return no(format!("BSON field 'ReplSetConfig.members.{}' is the wrong type '{}', expected type 'object'", String::from_utf8_lossy(m.key), type_name(m.t)));
                         }
-                        c.members.push(Member::parse(m.v).map_err(|mut x| {
+                        c.members.push(Member::parse(m.v, part.is_none()).map_err(|mut x| {
                             if x.extra.is_empty() {
                                 x.msg = format!("member: {} :: caused by :: {}", crate::types::show::json(&m), x.msg);
                             }
@@ -340,11 +350,12 @@ impl Config {
         Ok(())
     }
     /// Members with a vote that `old` lacks have to get the data first, except arbiters, which have none. Until the primary sees that
-    /// they do, they count like members without a vote. A member whose address changes is no new one. What a client sends says nothing of this.
+    /// they do, they count like members without a vote; so do those that had no vote until now. A member whose address changes is no new one. What a
+    /// client sends says nothing of this.
     pub fn welcome(&mut self, old: &Config, force: bool) {
         for m in &mut self.members {
             let was = old.members.iter().find(|x| x.id == m.id);
-            m.fresh = m.votes > 0 && !m.arbiter && was.map_or(!force, |w| w.fresh);
+            m.fresh = m.votes > 0 && !m.arbiter && was.map_or(!force, |w| w.fresh || w.votes == 0 && !force);
         }
     }
     /// What clients are shown.
@@ -522,6 +533,38 @@ mod tests {
         let mut moved = Config::parse(&doc(&[(0, "x:1", 1), (1, "y:1", 1), (2, "z:1", 1)])).unwrap();
         moved.welcome(&old, false);
         assert!(moved.voters() == 3);
+    }
+    #[test]
+    fn what_is_no_number_is_refused_but_read_from_the_disk() {
+        let of = |priority: f64, votes: i32| {
+            crate::types::bson::doc(|o| {
+                o.str("_id", "rs");
+                o.i64("version", if votes == 1 { 1 } else { i64::MAX });
+                let m = |id: i32, votes: i32, priority: f64| {
+                    crate::types::bson::doc(|o| {
+                        o.i32("_id", id);
+                        o.str("host", &format!("h{id}:1"));
+                        o.i32("votes", votes);
+                        o.f64("priority", priority);
+                    })
+                };
+                let all = [m(0, 1, 1.0), m(1, votes, priority)];
+                o.raw(ARRAY, b"members", &V::array(all.iter().map(|d| V::new(DOC, d))).b);
+            })
+        };
+        assert!(Config::parse(&of(f64::NAN, 1)).is_err() && Config::parse(&of(f64::INFINITY, 1)).is_err());
+        assert_eq!(Config::stored(&of(f64::NAN, 1)).unwrap().members[1].priority, 1.0);
+        let c = Config::stored(&of(f64::NAN, 0)).unwrap();
+        assert!(c.members[1].priority == 0.0 && c.version < MOST_ASKED && c == c.clone());
+    }
+    #[test]
+    fn a_member_that_gets_a_vote_has_to_have_the_data_first() {
+        let old = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 0)])).unwrap();
+        let mut c = Config::parse(&doc(&[(0, "a:1", 1), (1, "b:1", 1), (2, "c:1", 1)])).unwrap();
+        c.welcome(&old, false);
+        assert!(c.members[2].fresh && c.voters() == 2);
+        c.welcome(&old, true);
+        assert!(!c.members[2].fresh);
     }
     #[test]
     fn only_one_voter_may_change_at_a_time() {

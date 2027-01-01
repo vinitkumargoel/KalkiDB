@@ -304,8 +304,17 @@ impl Set {
             Err { msg: format!("{} at {host}", e.msg), ..e }
         };
         let named = with_roles(body);
+        // What the other side does because of this command must come after all that this server knows of: a cluster is restored to one
+        // moment, by these times. (Most commands bring theirs)
+        let body = named.as_deref().unwrap_or(body);
+        let timed = (self.id != OWN && get(body, b"$clusterTime").is_none()).then(|| {
+            doc(|o| {
+                iter(body).for_each(|e| o.el(&e));
+                self.common.clock.put(o);
+            })
+        });
         let mut p = self.take(host, Duration::from_secs(5)).map_err(fail)?;
-        p.send(named.as_deref().unwrap_or(body), seqs, Duration::from_secs(60)).map_err(fail)?;
+        p.send(timed.as_deref().unwrap_or(body), seqs, Duration::from_secs(60)).map_err(fail)?;
         Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), first: false })
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.

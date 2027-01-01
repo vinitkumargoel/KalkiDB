@@ -140,10 +140,18 @@ impl Key {
     /// MaxKey in each field is still below it.
     pub fn below(&self, d: &[u8]) -> Vec<u8> {
         let mut b = self.bound(d);
-        if iter(d).count() == self.fields.len() && iter(d).all(|e| e.t == MAXKEY) {
+        if self.is_top(d) {
             b.push(0xff);
         }
         b
+    }
+    /// Is this the highest bound of all?
+    pub fn is_top(&self, d: &[u8]) -> bool {
+        iter(d).count() == self.fields.len() && iter(d).all(|e| e.t == MAXKEY)
+    }
+    /// A query for the documents with a MaxKey in each field of the key.
+    pub fn at_top(&self) -> Vec<u8> {
+        doc(|o| self.fields.iter().for_each(|(p, _)| o.raw(MAXKEY, p.s.as_bytes(), b"")))
     }
     /// The bound of a chunk that begins with this document's key.
     pub fn bound_of(&self, d: &[u8]) -> Res<Vec<u8>> {

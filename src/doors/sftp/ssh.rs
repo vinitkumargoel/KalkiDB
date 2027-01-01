@@ -5,6 +5,7 @@ use super::wire::MOST;
 use crate::base::report;
 use crate::base::threads::STACK;
 use crate::commands::cmd::Server;
+use crate::doors::shares::Share;
 use crate::doors::web_server::{Peer, lock};
 use russh::server::{Auth, ChannelOpenHandle, Config, Handler, Msg, Session, start_stream};
 use russh::{Channel, ChannelId, ChannelStream, Disconnect, Pty};
@@ -211,7 +212,7 @@ impl Handler for Visitor {
         }
         self.line.sessions.fetch_add(1, AcqRel);
         let place = Seat { line: self.line.clone(), who };
-        let talk = Conversation { talk: Talk::new(guest), rt: self.line.door.rt.clone(), line: channel.into_stream(), over: false, ssh: session.handle(), id, _seat: place };
+        let talk = Conversation { talk: Talk::new(guest), rt: self.line.door.rt.clone(), line: channel.into_stream(), over: false, ssh: session.handle(), id, share: super::HELD.of(place.who.clone()), _seat: place };
         // (when it can't begin, its place is given back)
         match std::thread::Builder::new().name("sftp session".into()).stack_size(STACK).spawn(move || {
             // (the end of a channel is told to the client by a task, and a task needs to know its runtime)
@@ -245,6 +246,8 @@ struct Conversation {
     over: bool,
     ssh: russh::server::Handle,
     id: ChannelId,
+    /// For what was asked ahead.
+    share: Share,
     _seat: Seat,
 }
 impl Conversation {
@@ -280,6 +283,10 @@ impl Conversation {
             }
             came.drain(..at);
             at = 0;
+            if came.len() <= TOGETHER {
+                came.shrink_to(TOGETHER * 2);
+                self.share.set(0);
+            }
             if !self.send(&mut o, &mut came) {
                 return false;
             }
@@ -309,13 +316,15 @@ impl Conversation {
             return true;
         }
         let (mut from, mut to) = tokio::io::split(&mut self.line);
-        let (over, rt) = (&mut self.over, &self.rt);
+        let (over, rt, share) = (&mut self.over, &self.rt, &mut self.share);
         let both = async {
             let mut write = std::pin::pin!(to.write_all(o));
             loop {
+                // (without room for more it waits, which ends when the other side takes its answers, or after a while)
+                let more = !*over && came.len() < AHEAD && (came.len() < TOGETHER || share.set(came.len() * 2));
                 tokio::select! {
                     sent = &mut write => return sent.is_ok(),
-                    n = from.read_buf(came), if !*over && came.len() < AHEAD => match n {
+                    n = from.read_buf(came), if more => match n {
                         Ok(0) => *over = true,
                         Ok(_) => {}
                         Err(_) => return false,

@@ -185,7 +185,7 @@ impl<'a> Js<'a> {
     pub fn show(&mut self, v: Val) -> String {
         match v {
             Str(s) => {
-                let s = self.string(s);
+                let s = self.string(s).unwrap_or_default();
                 format!("{s:?}")
             }
             Obj(o) => match &self.o(o).kind {
@@ -201,7 +201,7 @@ impl<'a> Js<'a> {
     }
     pub fn display(&mut self, v: Val) -> R<String> {
         let s = self.to_string(v)?;
-        Ok(self.string(s))
+        self.string(s)
     }
     pub fn no_prop<T>(&mut self, v: Val, k: Key) -> R<T> {
         let what = if v == Null { "null" } else { "undefined" };

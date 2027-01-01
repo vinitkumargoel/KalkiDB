@@ -65,8 +65,9 @@ impl Tail {
     pub(super) fn next(&mut self, n: u32) -> Res<Stamp> {
         let Some(term) = self.writing else { return err(crate::base::err::NOT_PRIMARY, "not primary") };
         let now = crate::base::clock::now_ms();
-        let ts = ((now / 1000) as u64).wrapping_shl(32).max(self.last.ts.max(self.clock)) + 1;
-        self.clock = ts + n as u64 - 1;
+        let ts = ((now / 1000) as u64).wrapping_shl(32).max(self.last.ts.max(self.clock)).checked_add(1);
+        let Some((ts, end)) = ts.and_then(|ts| Some((ts, ts.checked_add(n as u64)? - 1))) else { return err(crate::base::err::OVERFLOW, "there is no cluster time left for another record") };
+        self.clock = end;
         Ok(Stamp { ts, wall: now.max(self.last.wall), term, flags: 0 })
     }
 }

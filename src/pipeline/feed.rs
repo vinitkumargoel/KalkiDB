@@ -40,6 +40,10 @@ pub trait Feed: Send {
     fn ended(&self) -> bool {
         false
     }
+    /// Are large events cut into parts elsewhere, or is a part of one no business of this pipeline?
+    fn splits(&self) -> bool {
+        false
+    }
     /// The place where something has to happen before there is more.
     fn watches(&self) -> Option<(&str, u64)> {
         None

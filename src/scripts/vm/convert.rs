@@ -101,7 +101,7 @@ impl Js<'_> {
             Undef | Hole | Cell(_) => f64::NAN,
             Null => 0.0,
             Bool(b) => b as u8 as f64,
-            Str(s) => number_text::read(&self.string(s)),
+            Str(s) => number_text::read(&self.string(s)?),
             Sym(_) => return self.type_error("can't convert symbol to number"),
             Big(_) => return self.type_error("can't convert BigInt to number"),
             Obj(_) => {
@@ -119,6 +119,7 @@ impl Js<'_> {
             Num(d) if (0.0..1e9).contains(&d) && d.fract() == 0.0 => Key::index(d as u32),
             Sym(k) => k,
             Str(s) => {
+                self.reads(s)?;
                 self.flat(s);
                 let Chars::Flat(t) = &self.vm.strs[s as usize].s else { unreachable!() };
                 if let Some(i) = t.index() {

@@ -6,7 +6,7 @@ use super::{Coll, Data, Made};
 use crate::base::err::*;
 use crate::base::work;
 use crate::storage::index::{Index, Keys};
-use crate::storage::log::{DEL, Edit, Hashed, LEAST, Log, PUT, Patched, Place, Rec, Tells, rec_size, splice};
+use crate::storage::log::{DEL, Edit, Hashed, LEAST, Log, PUT, Patched, Place, Rec, SEG, Tells, rec_size, splice};
 use crate::storage::mvcc::{Extra, id_key_of, only_id, unique_key};
 use crate::storage::oplog;
 use crate::storage::spec::Kind;
@@ -71,6 +71,14 @@ impl Data {
             _ => Ok(()),
         }
     }
+    /// Nothing is made of a damaged document: what comes of it would get a checksum of its own, and pass for intact from then on.
+    pub fn sound(&self, log: &Log, rid: u32) -> Res<()> {
+        self.ids.off(rid).filter(|off| log.is_hurt(*off)).map_or(Ok(()), Self::hurt)
+    }
+    fn hurt(off: u64) -> Res<()> {
+        work::met_hurt(off);
+        err(DAMAGED, format!("data file {:05}.seg is damaged at byte {}: the document there can't be read", off / SEG, off % SEG))
+    }
     /// Has another transaction given this key to a document (`added`), or changed it in any way?
     pub(super) fn key_claimed(x: &Option<Box<Extra>>, me: u64, added: bool, k: impl FnOnce() -> Vec<u8>) -> Res<()> {
         match x {
@@ -112,6 +120,12 @@ impl Data {
             (hash, if self.loose { None } else { self.ids.find(log, &id, hash) })
         };
         let (hash, there) = self.by_rule(find);
+        // (nor can anyone tell whose _id it is that a damaged document had)
+        if there.is_none() && !self.loose && at.is_none() {
+            let mut bad = None;
+            self.by_rule(|| self.ids.among(&id, hash, |_, off| bad = bad.or(log.is_hurt(off).then_some(off))));
+            bad.map_or(Ok(()), Self::hurt)?;
+        }
         // Whoever has the _id now keeps it as far as others are told, whatever an open transaction does with it: nobody waits to hear that
         if there.is_some() {
             return Err(self.taken(&c.ns, doc));
@@ -319,6 +333,7 @@ impl Data {
         if c.capped.is_some() || !told && self.extra.is_some() {
             return Ok(false);
         }
+        self.sound(log, rid)?;
         let (flags, extras) = if told { oplog::noted(PUT, |f, e| (f, e.to_vec())) } else { (0, vec![]) };
         let tells = if told { Tells::Others(flags, &extras) } else { Tells::None };
         if !self.trees(rid).all(|i| i.def.apart(paths)) {
@@ -333,6 +348,15 @@ impl Data {
     /// Swaps a document for its new version (same _id).
     pub fn replace(&mut self, log: &Log, c: &Coll, rid: u32, doc: &[u8]) -> Res<()> {
         self.claimed(rid, 0)?;
+        // a damaged one is written anew as a whole: nothing of it is a base for what is new
+        if self.ids.off(rid).is_some_and(|off| log.is_hurt(off)) {
+            if log.replicated() {
+                // (nobody can say what it was before)
+                oplog::whole();
+                oplog::describe(c, Some(doc), Some(doc), false, &[]);
+            }
+            return self.replace_how(log, c, rid, doc, 0, &[], Tells::None, |k, r, d| log.put(k, c.id, r, d));
+        }
         let told = log.replicated();
         // of a large document only what is new, if that is not much
         let old = self.doc(log, rid).unwrap();

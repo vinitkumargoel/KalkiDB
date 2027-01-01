@@ -12,6 +12,7 @@ use crate::doors::files::room::{Coming, What};
 use crate::doors::files::{Card, Files, Piece};
 use crate::doors::s3::allow::{Act, need};
 use crate::doors::s3::traffic::{Sum, Trace};
+use crate::doors::shares::Share;
 use crate::doors::web_server::Sent;
 use crate::storage::blobs::Writer;
 use std::collections::BTreeMap;
@@ -19,6 +20,8 @@ use std::io::Read;
 
 /// So much may wait for what belongs before it.
 const WAITING: usize = 8 << 20;
+/// What each part that waits takes beside its bytes.
+const BESIDE: usize = 64;
 /// Where a program leaves something out, as at the end of a file that it makes longer, there are zeros. More of them would only be there to
 /// fill the disk.
 const ZEROS: u64 = 64 << 20;
@@ -99,6 +102,7 @@ pub struct Writing {
     /// What has come too early, by its place.
     early: BTreeMap<u64, Vec<u8>>,
     waiting: usize,
+    share: Share,
     /// How many zeros stand where nothing was sent.
     zeros: u64,
     /// Something is different from the old file.
@@ -134,7 +138,8 @@ impl Writing {
         }
         f(self).inspect_err(|no| {
             self.failed = Some(no.clone());
-            (self.blob, self.early) = (None, BTreeMap::new());
+            (self.blob, self.early, self.waiting) = (None, BTreeMap::new(), 0);
+            self.share.set(0);
             self.room = Coming::default();
         })
     }
@@ -150,12 +155,15 @@ impl Writing {
                 return failure("A file is written from its beginning to its end here. Write it anew as a whole.");
             }
             if at > w.at {
+                if !w.share.set(w.waiting + data.len() + (w.early.len() + 1) * BESIDE) {
+                    return failure("Too much of the files that are being written waits for what belongs before it. Write each from its beginning on.");
+                }
                 w.waiting += data.len();
                 if let Some(old) = w.early.insert(at, data.to_vec()) {
                     w.waiting -= old.len();
                 }
                 // (each has its own room beside its bytes)
-                if w.waiting + w.early.len() * 64 <= WAITING {
+                if w.waiting + w.early.len() * BESIDE <= WAITING {
                     return Ok(());
                 }
                 // nothing came for the gap, so nothing is meant to
@@ -176,6 +184,7 @@ impl Writing {
             }
             self.add(&data)?;
         }
+        self.share.set(self.waiting + self.early.len() * BESIDE);
         Ok(())
     }
     fn add(&mut self, mut data: &[u8]) -> Did<()> {
@@ -233,6 +242,7 @@ impl Writing {
             if size == 0 {
                 (w.at, w.blob, w.md5, w.waiting) = (0, None, Md5::new(), 0);
                 w.early.clear();
+                w.share.set(0);
                 let ids: Vec<_> = w.pieces.drain(..).map(|p| p.id).collect();
                 w.files.drop_blobs(&ids);
             } else if size < w.attrs().size.unwrap_or(0) {
@@ -443,6 +453,7 @@ impl Talk {
             md5: Md5::new(),
             early: BTreeMap::new(),
             waiting: 0,
+            share: super::HELD.of(self.guest.id()),
             zeros: 0,
             changed: false,
             room: Coming::default(),

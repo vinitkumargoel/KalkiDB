@@ -54,7 +54,7 @@ pub static GLOBALS: &[Spec] = &[
     f("isFinite", 1, |js, _, a| Ok(Bool(js.to_number(a.at(js, 0))?.is_finite()))),
     f("eval", 1, |js, this, a| match a.at(js, 0) {
         Str(s) => {
-            let t = js.string(s);
+            let t = js.string(s)?;
             program::eval(js, this, &t)
         }
         v => Ok(v),

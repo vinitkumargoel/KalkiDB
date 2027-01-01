@@ -93,7 +93,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     }
                     o.truncate(at);
                 }
-                let (doc, wrote) = changed_by(d, u, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                let (doc, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
                 o.raw(DOC, b"value", &[]);
                 exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;

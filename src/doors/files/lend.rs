@@ -221,7 +221,7 @@ impl Link {
         });
         let old = loop {
             let Some(mut p) = lock(&self.idle).pop() else { break None };
-            if p.quiet() {
+            if p.fresh() {
                 break Some(p);
             }
         };

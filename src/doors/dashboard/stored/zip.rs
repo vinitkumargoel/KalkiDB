@@ -13,15 +13,17 @@ use crate::doors::s3::{self, crc32};
 use crate::doors::web_server::{Answer, Visit, lock, refuse};
 use crate::types::bson::random_bytes;
 use crate::types::date::DAY;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// So many files a zip can have: their names are in memory until it is sent.
 const MOST: usize = 50_000;
-/// Zips that a browser was told of and has not taken yet: how many, and how long they can wait.
+/// Zips that a browser was told of and has not taken yet: how many of one user, how many files all of them can have together, and how long
+/// they can wait.
 const WAITING: usize = 4;
+const WAITING_FILES: usize = 8 * MOST;
 const WAITS: Duration = Duration::from_secs(120);
 /// What doesn't fit into 32 bits, or 16, stands in a longer field elsewhere.
 const FULL: u64 = 0xffff_ffff;
@@ -125,11 +127,27 @@ pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base
     let (id, n) = (hex(&random_bytes::<16>()), plan.files.len());
     let mut plans = lock(&PLANS);
     plans.retain(|p| p.1.elapsed() < WAITS);
-    if plans.len() >= WAITING {
-        plans.remove(0);
-    }
     plans.push((id.clone(), Instant::now(), Arc::new(plan)));
+    make_room(&mut plans);
     Ok((id, n, len))
+}
+type Plans = Vec<(String, Instant, Arc<Plan>)>;
+/// Lets go of what is too much, the oldest first: of a user who has too many, and then of whoever has most.
+fn make_room(plans: &mut Plans) {
+    // (one without files takes some room too)
+    let size = |p: &Plan| p.files.len() + 100;
+    loop {
+        let mut of: HashMap<String, (usize, usize)> = HashMap::new();
+        for p in plans.iter() {
+            let u = of.entry(p.2.by.clone()).or_default();
+            (u.0, u.1) = (u.0 + 1, u.1 + size(&p.2));
+        }
+        let whole = plans.iter().map(|p| size(&p.2)).sum::<usize>();
+        let much = of.iter().find(|u| u.1.0 > WAITING).or_else(|| of.iter().filter(|_| whole > WAITING_FILES).max_by_key(|u| u.1.1));
+        let Some((by, _)) = much else { return };
+        let Some(n) = plans.iter().position(|p| p.2.by == *by) else { return };
+        plans.remove(n);
+    }
 }
 /// GET /file?zip=..
 pub(super) fn send(v: &mut Visit, srv: &Arc<Server>, may: May, by: &str, id: &str) -> Answer {
@@ -381,6 +399,22 @@ mod tests {
     }
     fn entry(name: &str, size: u64) -> Entry {
         Entry { key: name.into(), name: name.into(), size, at: 1_767_225_600_000 }
+    }
+    #[test]
+    fn users_keep_their_zips() {
+        let zip = |by: &str, files: usize| {
+            let files: Vec<Entry> = (0..files).map(|_| entry("a", 1)).collect();
+            (by.to_string(), Instant::now(), Arc::new(Plan { by: by.into(), bucket: String::new(), name: String::new(), files, len: 0 }))
+        };
+        let mut all = vec![zip("ann", 1)];
+        for _ in 0..50 {
+            all.push(zip("eve", 1));
+            make_room(&mut all);
+        }
+        assert_eq!((all.len(), &all[0].0[..]), (1 + WAITING, "ann"));
+        all.extend((0..9).map(|n| zip(&format!("u{n}"), MOST)));
+        make_room(&mut all);
+        assert!(all[0].0 == "ann" && all.iter().map(|p| p.2.files.len() + 100).sum::<usize>() <= WAITING_FILES);
     }
     #[test]
     fn names_stay_inside() {

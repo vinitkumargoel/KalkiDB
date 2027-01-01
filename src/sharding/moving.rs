@@ -8,7 +8,7 @@ use crate::base::err::*;
 use crate::sharding::mesh::{self, Set};
 use crate::storage::oplog::{self, SessionPart};
 use crate::sharding::route::Key;
-use crate::sharding::shard::{self, RANGES, put_majority};
+use crate::sharding::shard::{self, RANGES, TOP, put_majority};
 use crate::{commands::state, base::work};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -50,6 +50,8 @@ struct Phase {
     /// Documents and bytes copied.
     docs: i64,
     bytes: i64,
+    /// The other side gives the documents at the very top as well. Earlier versions did not.
+    top: bool,
 }
 /// Begins to fetch a chunk.
 pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -147,6 +149,7 @@ pub fn taken(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     o.bool("steady", s.steady);
     o.bool("done", s.done);
+    o.bool(TOP, s.top);
     o.i64("docs", s.docs);
     o.i64("bytes", s.bytes);
     Ok(())
@@ -194,6 +197,9 @@ impl Take {
         let Some(one) = get(&self.range, b"ranges").and_then(|a| a.items().next()) else { return bad("a move needs a range") };
         let (min, max) = (opt_doc(one.v, "min"), opt_doc(one.v, "max"));
         let key = Key::parse(opt_doc(&self.range, "key"));
+        // Documents at the very top that no note tells of were left here alone by a move of an earlier version: they are not cleared away
+        let known = || -> Res<bool> { Ok(shard::ranges(srv, &self.ns)?.any(|d| opt_bool(&d, TOP, false) && key.is_top(opt_doc(&d, "max")))) };
+        let alone = key.is_top(max) && !known()? && shard::at_top(own, &self.ns, &key, min, max)? > 0;
         // nobody can be reading these as this shard's: it had none of them until now
         let mark = doc(|o| {
             o.str("_id", &self.id);
@@ -203,6 +209,7 @@ impl Take {
             o.doc("min", min);
             o.doc("max", max);
             o.bool("pending", true);
+            o.bool(TOP, !alone);
         });
         put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
         shard.coming(&self.ns);
@@ -220,7 +227,7 @@ impl Take {
             self.stopped()?;
             std::thread::sleep(Duration::from_millis(20));
         }
-        shard::delete_range(own, &self.ns, &key, min, max)?;
+        if alone { shard::delete_below(own, &self.ns, &key, min, max)? } else { shard::delete_range(own, &self.ns, &key, min, max)? }
         // older marks go; this one stays, so queries go on looking at whose a document is
         for d in state::rows(srv, RANGES, vec![])? {
             let within = key.bound(opt_doc(&d, "min")) >= lo && key.below(opt_doc(&d, "max")) <= hi;
@@ -394,6 +401,7 @@ impl Copy<'_> {
             }
             if upto == 0 {
                 upto = opt_int(&d, "now", 0) as u64;
+                self.t.st.lock().unwrap().top = opt_bool(&d, TOP, false);
             }
             if !opt_bool(&d, "more", false) {
                 return Ok(upto);
@@ -552,6 +560,7 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(c) = db.coll(&format!("{}.{}", cx.db, cx.arg.as_str().unwrap_or("")))? else { return Ok(()) };
     let ours = in_ranges(cx.body);
     o.i64("now", db.log.last().ts as i64);
+    o.bool(TOP, true);
     let list = db.sessions.written(opt_int(cx.body, "after", 0) as u64);
     let (mut i, mut n, mut last) = (0, 0, 0);
     let from = o.len();

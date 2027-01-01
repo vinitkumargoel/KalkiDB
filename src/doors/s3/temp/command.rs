@@ -132,7 +132,8 @@ fn end_some(srv: &Server, sess: &mut Session, me: Option<&User>, body: &[u8]) ->
         (None, Some(of)) if !of.is_empty() => (of, Some(of.to_string())),
         _ => return bad("\"end\" takes the id of a temporary key, or of: a key's id or name@database."),
     };
-    if whose.is_none() || whose != me.map(name_of) {
+    let own = whose.is_some() && whose == me.map(name_of);
+    if !own {
         run::with_rights(srv, sess, body, "$external", |cx| cx.need(On::Db("$external"), "changeCustomData"))?;
     }
     let there = of.is_none_or(|of| {
@@ -144,7 +145,7 @@ fn end_some(srv: &Server, sess: &mut Session, me: Option<&User>, body: &[u8]) ->
     // (of an id that this server has not seen it isn't known how long it lasts, nor whether a user is behind it)
     let most = if of.is_some_and(|o| o.contains('@')) { MOST_OF_USER } else { MOST };
     let ends = id.and_then(|i| lock(&SEEN).get(i).map(|s| s.ends)).unwrap_or(now_ms() + most * 1000);
-    end(srv, what, ends)?;
+    end(srv, what, whose.as_deref().unwrap_or(""), own, ends)?;
     let by = me.map_or(String::new(), |u| format!(" by {}", u.name));
     report::say('I', "ACCESS", &format!("temporary S3 key{} {what} ended early{by}", if id.is_some() { "" } else { "s of" }));
     Ok(())

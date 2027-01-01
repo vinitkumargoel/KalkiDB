@@ -118,7 +118,12 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.i64("jumboChunks", 0);
         o.end(r);
     } else {
-        boss.write(&unset("shards", &with_id(id)))?;
+        // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)
+        let gone = doc(|o| {
+            o.str("_id", id);
+            o.raw(TS, b"at", &now_ts(cx.srv).to_le_bytes());
+        });
+        boss.commit(None, &[unset("shards", &with_id(id)), set("removedShards", &with_id(id), &gone)])?;
         o.str("msg", "removeshard completed successfully");
         o.str("state", "completed");
         o.str("shard", id);

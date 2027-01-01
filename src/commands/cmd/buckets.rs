@@ -19,7 +19,7 @@ impl Cx<'_> {
             return Ok(());
         }
         let own = self.arg.as_str().or_else(|| iter(inner).next().and_then(|e| e.as_str())).map(|c| format!("{}.{c}", self.db));
-        let all = get(self.body, b"nsInfo").into_iter().flat_map(|l| l.items()).filter_map(|n| opt_str(n.v, "ns").map(String::from));
+        let all = self.named_ns().into_iter().map(String::from);
         for ns in own.into_iter().chain(all) {
             if exec::find_any(&self.srv.db, &self.run, &ns)?.is_some_and(|c| c.series) {
                 return err(INVALID_OPTIONS, format!("Command {} does not support the rawData option on the time-series collection {ns}, whose measurements this server does not store in buckets", self.name));

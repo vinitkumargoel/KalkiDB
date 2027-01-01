@@ -466,6 +466,14 @@ impl Log {
     /// patch belongs to another one.
     pub fn patch_again(&self, off: u64, patch: u64) -> io::Result<Option<Option<Vec<u8>>>> {
         let (slot, base) = ((off / SEG) as usize, self.rec(off));
+        // What comes of it has no checksum that would tell. A damaged document stays as it is, and whoever reads it hears of that.
+        // Without its patch it would pass for the one that it was before: then all of the log is read, as after a crash.
+        if self.info(patch).unsure.load(Relaxed) && !self.intact(patch) {
+            return Ok(None);
+        }
+        if self.info(off).unsure.load(Relaxed) && !self.intact(off) {
+            return Ok(Some(None));
+        }
         let this = Patch::read(self.rec(patch).patch()).filter(|p| (p.sum, p.len as usize) == (self.sum(off), base.data.len()));
         let Some(this) = this else { return Ok(None) };
         if !this.level() || self.replicated() || !sys::OWN_PAGES {

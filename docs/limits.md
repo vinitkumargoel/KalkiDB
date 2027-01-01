@@ -57,7 +57,7 @@ What to know before you move an application over. [compatibility.md](compatibili
 - **Older versions can't open the data** once such a change was made. They say so and change nothing. `--repairTo` of this version writes a copy without such changes, which they can open.
 - **Fields that whole collections are searched by take memory too**, up to an eighth of the machine's: [columns](columns.md) say when, and how to change it.
 - **Vector search indexes are kept in memory:** one bit for each dimension of a vector and 12 bytes more, or about 50 in large collections. The values of their `filter` fields are kept as [columns](columns.md). They count as [indexes](search.md#search-by-meaning), and are not made when there is no room for them.
-- **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced or deleted.
+- **A damaged document keeps its data file.** The cleaner names it in the log and leaves the file as it is, until the document is replaced as a whole or deleted. Until then reading it is an error, and so is an update of some of its fields.
 - **Stages that need all documents go to disk** when they outgrow their share of memory: a sort or `$sample` at 100 MB, and a `$group`, `$setWindowFields`, `$fill` or
   `$bucketAuto` at 400 MB, or any of them earlier on a small machine, at an eighth of its memory. They go on in a file without a name in the data folder, unless `allowDiskUse`
   is false. On a `mongos` router they can't.
@@ -131,6 +131,8 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **One user can't take all threads:** when others wait, users take turns, and one gets three quarters of the threads at most.
 - **Set `defaultMaxTimeMS`**, for example `db.adminCommand({setClusterParameter: {defaultMaxTimeMS: {readOperations: 60000}}})`, when users can start queries of their own. There is no limit otherwise, as in MongoDB.
 - **Sessions** take up to 1/32 of the memory (`maxSessions` sets a number). Beyond that, new ones are refused with code 261. They are forgotten after 30 minutes without use.
+- **Who shares the doors** for files, programs and agents shares what they have: one key or user can't have all the memory there, all places for queries over files, or all file jobs that wait.
+  Transactions are the exception, as in MongoDB: a user can open as many as the server allows.
 - **Open cursors** have no fixed limit. Where MongoDB would keep them all, the ones that have been idle longest are ended when a command would otherwise fail for lack of memory; their clients get code 43.
 - **Transactions:** `maxConcurrentMultiDocumentTransactions` is obeyed. One more is refused with an error that drivers try again.
 - **Wrong passwords:** after 10 for one name from one address within a minute, each further one for that name waits 1 to 2 seconds before it is looked at, a right one too. After 30 from the

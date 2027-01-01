@@ -16,6 +16,7 @@ pub mod run;
 pub mod s3;
 #[cfg(not(feature = "embed"))]
 pub mod sftp;
+mod shares;
 pub mod web_server;
 
 use crate::commands::table::{ADMIN, Command, Need, QUIET, SECRET, row};

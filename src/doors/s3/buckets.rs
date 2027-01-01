@@ -1,4 +1,5 @@
 //! Buckets: making, deleting and listing them, and the settings that programs ask for.
+use super::allow::Act;
 use super::list::{most, token, untoken};
 use super::no::{No, invalid, no, no_bucket, not_here};
 use super::xml::{all as elements, body as rest, page, put};
@@ -166,6 +167,11 @@ fn nothing_to_delete(c: &mut Call) -> Result<Answer, No> {
 }
 /// The same for a file.
 fn of_file(c: &mut Call) -> Result<Answer, No> {
+    // (they tell what is in the file, so whoever may not read that gets none of them either)
+    if c.about == "attributes" {
+        let act = if c.q.get("versionId").is_some() { Act::GetObject.of_version() } else { Act::GetObject };
+        c.allow(act, &c.bucket, &c.key)?;
+    }
     let card = versions::find(&mut c.files, &c.bucket, &c.key, c.q.get("versionId"))?;
     match (c.r.method, c.about) {
         (Method::Get | Method::Head, about) => {

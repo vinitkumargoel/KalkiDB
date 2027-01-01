@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::time::{Duration, Instant};
-use super::{OP, RHDR, SEG, SHDR, STAMP};
+use super::{OP, RESTORE, RHDR, SEG, SHDR, STAMP};
 use super::record::{Fold, checksum, fold, fold_1, sum_extras, sum_stamp};
 use super::recover::intact;
 use crate::base::own::{Own, own};
@@ -386,6 +386,8 @@ pub(super) struct Packs {
     most_runs: i64,
     /// What is damaged reads as zeros, for whoever is prepared for that. Else it ends the server.
     pub(super) lenient: AtomicBool,
+    /// Slots whose files nobody has read since the start, which trusted what the last one knew of them.
+    pub(super) unsure: Vec<AtomicBool>,
     queue: Mutex<VecDeque<u32>>,
     bell: Condvar,
     /// Can marks be used? And which chunks have had theirs: 0 not yet, 1 someone is at it, 2 yes.
@@ -476,6 +478,7 @@ impl Packs {
             runs: AtomicI64::new(0),
             most_runs: (sys::mappings().saturating_sub(16 << 10) / 2).max(16) as i64,
             lenient: AtomicBool::new(true),
+            unsure: (0..slots).map(|_| AtomicBool::new(false)).collect(),
             queue: Mutex::default(),
             bell: Condvar::new(),
             marks: OnceLock::new(),
@@ -566,7 +569,10 @@ impl Packs {
         let r = BLOCK_OF.with_borrow_mut(|out| {
             let (pack, sum) = self.files[b / BLOCKS].read().unwrap().clone().unwrap();
             if let Err(e) = pack.read(b % BLOCKS, sum, out) {
-                if !self.lenient.load(Relaxed) {
+                if self.unsure[b / BLOCKS].load(Relaxed) {
+                    // (who reads what was there finds that its checksum is wrong, and says so)
+                    eprintln!("data file {:05}.seg is damaged at byte {} of what it holds: {e}. Documents there can't be read. {RESTORE}", b / BLOCKS, b as u64 % BLOCKS as u64 * BLOCK);
+                } else if !self.lenient.load(Relaxed) {
                     return Err(e);
                 }
                 out.clear();

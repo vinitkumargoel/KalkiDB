@@ -184,22 +184,41 @@ impl Archive {
         }
         Ok(Some(Archive { id: opt_str(d, "id").unwrap_or("").into(), vault }))
     }
+    /// Begins an archive, or opens the one that another member has begun just now: all of them may start with the same option, and only
+    /// one may say what this place is. Nothing that is there is written over.
     pub(super) fn begin(at: &str, key: Option<Key>) -> io::Result<Archive> {
         let vault = Vault { place: vault::open(at)?, key };
         let id = crate::base::hash::hex(&crate::types::bson::new_oid());
-        let about = "This is a backup of a KalkiDB database. Do not change or rename anything in here.\nTo see what it holds:  kalkidb backup list --from <this place>\nTo bring it back:      kalkidb restore --from <this place> --dbpath <new directory>\nIf it is encrypted, both need --backupKey <file with the secret>.\n";
-        vault.place.put("README.txt", &mut about.as_bytes())?;
-        if vault.key.is_some() {
-            vault.put_doc("key", &doc(|o| o.str("id", &id)))?;
-        }
         let d = doc(|o| {
             o.i64("format", FORMAT);
             o.str("id", &id);
             o.bool("encrypted", vault.key.is_some());
             o.date("made", now_ms());
         });
-        vault.place.put("archive", &mut &[&hash_bytes(7, &d).to_le_bytes(), &d[..]].concat()[..])?;
-        Ok(Archive { vault, id })
+        if vault.place.put_new("archive", &[&hash_bytes(7, &d).to_le_bytes(), &d[..]].concat())? {
+            let about = "This is a backup of a KalkiDB database. Do not change or rename anything in here.\nTo see what it holds:  kalkidb backup list --from <this place>\nTo bring it back:      kalkidb restore --from <this place> --dbpath <new directory>\nIf it is encrypted, both need --backupKey <file with the secret>.\n";
+            vault.place.put("README.txt", &mut about.as_bytes())?;
+        }
+        // where the place can't tell whether it was there already, the last one has it
+        std::thread::sleep(crate::backups::writer::SURE);
+        Archive::settle(&vault)?;
+        Archive::open(at, vault.key)?.ok_or_else(|| wrong(format!("what has just been written to {at} is not there")))
+    }
+    /// Notes which secret this archive is made with, if that is still open: whoever began it may have been stopped before it did.
+    pub(super) fn settle(vault: &Vault) -> io::Result<()> {
+        if vault.key.is_none() || !matches!(vault.place.get("key"), Err(e) if e.kind() == io::ErrorKind::NotFound) || !vault.place.groups("")?.is_empty() {
+            return Ok(());
+        }
+        let mut b = vec![];
+        match vault.place.get("archive") {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            r => r?.read_to_end(&mut b)?,
+        };
+        let Some(d) = crate::storage::store::sealed(&b).filter(|d| opt_bool(d, "encrypted", false)) else { return Ok(()) };
+        let id = doc(|o| o.str("id", opt_str(d, "id").unwrap_or("")));
+        vault.place.put_new("key", &vault.sealed("key", &id)?)?;
+        std::thread::sleep(crate::backups::writer::SURE);
+        Ok(())
     }
     /// Its lines, the one that began first in front. One that can't be used is left out, with a word about it.
     pub(super) fn lines(&self) -> io::Result<Vec<Line>> {

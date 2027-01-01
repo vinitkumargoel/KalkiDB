@@ -88,7 +88,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
             may.need(if version.is_empty() { Act::GetObject } else { Act::GetObjectVersion }, bucket, text("key"))?;
             let c = if version.is_empty() { files.card(bucket, text("key"))? } else { files.version(bucket, text("key"), version)?.filter(|c| !c.gone) };
             match c {
-                Some(c) => query::query(&mut files, &c, body, o),
+                Some(c) => query::query(&mut files, &c, by, body, o),
                 None => bad("This file is not there any more."),
             }
         }

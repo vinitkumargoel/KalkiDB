@@ -2,6 +2,7 @@
 use crate::backups::archive::{Archive, Line, Part, wrong};
 use crate::backups::keeper::{Keeper, Reach, Told, write_own};
 use crate::backups::moment::{second_of, time};
+use crate::backups::vault::{self, Vault};
 use crate::backups::volumes::Sender;
 use crate::backups::writer::Writer;
 use crate::base::clock::now_ms;
@@ -264,6 +265,11 @@ fn open(k: &Keeper, srv: &Server) -> io::Result<Arc<Archive>> {
     let known = srv.db.dir.join(KNOWN);
     let was = std::fs::read_to_string(&known).unwrap_or_default();
     let (id, to) = was.split_once('\n').unwrap_or(("", ""));
+    if !was.is_empty() && to == plan.to || plan.key.is_none() {
+        // (it is known already, or there is no secret to note)
+    } else {
+        Archive::settle(&Vault { place: vault::open(&plan.to)?, key: plan.key.clone() })?;
+    }
     let a = match Archive::open(&plan.to, plan.key.clone())? {
         Some(a) => a,
         None if to == plan.to => {
@@ -427,7 +433,10 @@ impl Finding<'_> {
                 return Ok(at);
             }
         }
-        let id = format!("{}-{}", crate::base::hash::hex(&own), mine.len() + 1);
+        // (one that can't be read has its number all the same, and nothing may be written into it)
+        let name = format!("{}-", crate::base::hash::hex(&own));
+        let last = self.archive.vault.place.groups("lines/")?.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
+        let id = format!("{name}{}", last + 1);
         self.archive.vault.put_doc(&format!("lines/{id}/about"), &self.about(&own, set.map_or("", |s| &s.name)))?;
         let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
         say('I', "BACKUP", &format!("begins to save this database in {}", self.keeper.plan.to));

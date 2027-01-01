@@ -59,13 +59,25 @@ impl<'a> Js<'a> {
     pub fn goes_through(&mut self, n: usize) -> R<()> {
         if n < 64 { Ok(()) } else { self.work(n / 16) }
     }
+    /// The same before the text of a string is looked at, by whatever part of the library does that for one after the other: each may be in
+    /// pieces still, which take next to nothing, and has to have room once it is put together.
+    pub fn reads(&mut self, s: Id) -> R<()> {
+        let n = self.len(s);
+        if n < 64 {
+            return Ok(());
+        }
+        self.vm.fits(if let Chars::Cat(..) = self.strs[s as usize].s { 2 * n } else { 0 })?;
+        self.work(n / 16)
+    }
     /// The text of a string to keep or to look at while the Vm goes on.
     pub fn copy_of(&mut self, s: Id) -> R<Text> {
-        self.goes_through(self.len(s))?;
+        self.reads(s)?;
+        self.vm.fits(2 * self.len(s))?;
         Ok(self.flat(s).clone())
     }
-    pub fn string(&mut self, s: Id) -> String {
-        self.flat(s).string()
+    pub fn string(&mut self, s: Id) -> R<String> {
+        self.reads(s)?;
+        Ok(self.flat(s).string())
     }
     pub fn concat(&mut self, a: Id, b: Id) -> R<Id> {
         let (x, y) = (self.len(a), self.len(b));
@@ -111,15 +123,20 @@ impl<'a> Js<'a> {
         if self.len(a) != self.len(b) {
             return Ok(false);
         }
-        self.goes_through(self.len(a))?;
+        self.reads(a)?;
         self.flat(a);
+        self.reads(b)?;
         self.flat(b);
         Ok(self.peek(a) == self.peek(b))
     }
     pub fn cmp_text(&mut self, a: Id, b: Id) -> R<std::cmp::Ordering> {
         self.goes_through(self.len(a).min(self.len(b)))?;
-        self.flat(a);
-        self.flat(b);
+        for s in [a, b] {
+            if let Chars::Cat(..) = self.strs[s as usize].s {
+                self.reads(s)?;
+                self.flat(s);
+            }
+        }
         Ok(match (self.peek(a), self.peek(b)) {
             (Text::A(p), Text::A(q)) => p.cmp(q),
             (p, q) => (0..p.len()).map(|i| p.at(i)).cmp((0..q.len()).map(|i| q.at(i))),
