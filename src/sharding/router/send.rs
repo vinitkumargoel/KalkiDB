@@ -119,8 +119,15 @@ impl<'a> R<'a, '_> {
     }
     /// Where a collection is, or is going to be: its database is made if there is none, or none any more.
     pub(super) fn made(&self, ns: &str) -> Res<Arc<Route>> {
-        have_db(self.m, ns)?;
-        self.route(ns)
+        loop {
+            have_db(self.m, ns)?;
+            let r = self.route(ns)?;
+            // (none: it was dropped just now)
+            if r.home.is_some() {
+                return Ok(r);
+            }
+            work::look()?;
+        }
     }
     /// The command as it goes to a shard.
     pub(super) fn body(&self, r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -177,6 +184,9 @@ pub fn sharded(srv: &Server, ns: &str) -> Res<Option<(Vec<u8>, collation::Rule)>
 pub fn at_first(srv: &Server, ns: &str, body: &[u8]) -> Res<Vec<u8>> {
     let m = srv.cluster();
     let r = route(m, ns)?;
+    if r.home.is_none() {
+        return err(NS_NOT_FOUND, format!("ns does not exist: {ns}"));
+    }
     m.set(r.table.as_ref().map_or(r.seat(), |t| t.owners()[0]))?.ask(body, LONG)
 }
 /// Runs a command as if a client had sent it, for one that takes several. Gives the whole answer.

@@ -55,7 +55,7 @@ impl Full {
     pub(super) fn name(line: &str, wall: i64, end: &Stamp) -> String {
         format!("lines/{line}/full/{wall:013}-{}", show_place(end))
     }
-    fn read(name: String) -> Option<Full> {
+    pub(super) fn read(name: String) -> Option<Full> {
         let (wall, end) = name.rsplit('/').next()?.split_once('-')?;
         Some(Full { wall: wall.parse().ok()?, end: read_place(end)?, name })
     }
@@ -98,7 +98,7 @@ pub(super) struct Piece {
 }
 impl Piece {
     /// Is the name one that this program gives (vault/seal.rs)? The list may be made up.
-    fn is_named(&self) -> bool {
+    pub(super) fn is_named(&self) -> bool {
         self.name.len() >= 3 && self.name.bytes().all(|c| c.is_ascii_alphanumeric())
     }
     fn read(d: &[u8]) -> Piece {

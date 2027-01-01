@@ -402,7 +402,10 @@ impl Db {
                 std::fs::hard_link(&file, keep)?;
             }
         }
-        write_doc(&file, &o)?;
+        write_doc(&file, &o).or_else(|e| {
+            // On a full disk this may be what makes room. The file for a quick start is of no more use once the server runs.
+            if crate::base::sys::no_space(&e) && std::fs::remove_file(self.dir.join("start")).is_ok() { write_doc(&file, &o) } else { Err(e) }
+        })?;
         cat.colls.values().zip(filed).for_each(|(c, h)| c.filed.store(h, Release));
         self.filed.store(ts, Release);
         self.behind.store(false, Release);

@@ -1,5 +1,5 @@
 //! `kalkidb backup`: what is in an archive, and whether all of it is still what was written.
-use crate::backups::archive::{Archive, Line, Piece, object_of, cut_off, spans};
+use crate::backups::archive::{Archive, Full, Line, Piece, cut_off, object_of, spans};
 use crate::backups::common::{Place, common};
 use crate::backups::moment::{cluster_moment, second_of};
 use crate::backups::vault::Key;
@@ -118,6 +118,9 @@ fn list(a: &Archive) -> io::Result<()> {
         if let Some(w) = a.whole(&l.id).filter(|w| parts.last().is_some_and(|p| p.to.ts > w.ts)) {
             println!("  Not all stored files are there yet: some that changed after {} may lack their content", moment(&w));
         }
+        if said.is_none() && !parts.is_empty() {
+            println!("  WARNING: what says how far this line goes is missing. If its newest changes are missing too, nothing else tells");
+        }
         println!("  Full backups: {}", fulls.len());
         for f in &fulls {
             let bytes = a.vault.get_doc(&f.name).map(|d| size(opt_int(&d, "bytes", 0) as u64)).unwrap_or_else(|e| format!("can't be read: {e}"));
@@ -141,7 +144,7 @@ struct Check<'a> {
     bytes: u64,
     fulls: usize,
     parts: usize,
-    /// Each file once, by its name, and the full backups that need it.
+    /// Each file once, by its name, and the full backups that need it, by the names of their objects.
     needed: HashMap<String, (Piece, Vec<String>)>,
     /// Volumes of stored files.
     volumes: usize,
@@ -150,8 +153,13 @@ struct Check<'a> {
 fn verify(a: &Arc<Archive>) -> io::Result<usize> {
     let start = Instant::now();
     let mut c = Check { archive: a, bad: 0, bytes: 0, fulls: 0, parts: 0, needed: HashMap::new(), volumes: 0 };
-    for l in a.lines()? {
-        c.line(&l)?;
+    let (lines, bad) = a.all_lines()?;
+    bad.into_iter().for_each(|m| c.wrong(m));
+    for l in &lines {
+        c.line(l)?;
+    }
+    if c.bad == 0 && c.fulls == 0 && !a.vault.place.list("files/")?.is_empty() {
+        c.wrong("there are data files, but no full backup that says what they are".into());
     }
     c.files()?;
     c.stored()?;
@@ -163,21 +171,32 @@ fn verify(a: &Arc<Archive>) -> io::Result<usize> {
         c.needed.len(),
         c.parts,
         if c.volumes > 0 { format!(", and {} volumes of stored files", c.volumes) } else { String::new() },
-        if c.bad == 0 { "All is as it was written.".into() } else { format!("{} of them are damaged.", c.bad) }
+        if c.fulls == 0 && c.bad == 0 { "There is no full backup yet, so nothing can be brought back.".into() } else if c.bad == 0 { "All is as it was written.".into() } else { format!("{} of them are damaged.", c.bad) }
     );
     Ok(c.bad)
 }
 impl Check<'_> {
-    /// Notes what is wrong, if it is about one object, so that the others can still be looked at.
-    fn note<T>(&mut self, what: impl FnOnce() -> String, r: io::Result<T>) -> io::Result<Option<T>> {
+    /// Notes what is wrong, if it is about one object, so that the others can still be looked at. `of`: the objects that it belongs to.
+    fn note<T>(&mut self, of: &[String], what: impl FnOnce() -> String, r: io::Result<T>) -> io::Result<Option<T>> {
         match r {
             Ok(x) => Ok(Some(x)),
+            // a server that still writes to the backup deletes what is too old
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.is_over(of)? => Ok(None),
             Err(e) if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) => {
                 self.wrong(format!("{}: {e}", what()));
                 Ok(None)
             }
             Err(e) => Err(e),
         }
+    }
+    /// Have all these objects been deleted since they were listed?
+    fn is_over(&self, of: &[String]) -> io::Result<bool> {
+        for n in of {
+            if self.archive.vault.place.list(&n[..=n.rfind('/').unwrap_or(0)])?.iter().any(|i| i.name == *n) {
+                return Ok(false);
+            }
+        }
+        Ok(!of.is_empty())
     }
     fn wrong(&mut self, m: String) {
         self.bad += 1;
@@ -186,23 +205,23 @@ impl Check<'_> {
     /// The changes of a line, and the lists of its full backups.
     fn line(&mut self, l: &Line) -> io::Result<()> {
         let a = self.archive;
-        let said = self.note(|| format!("what says how far the changes of line {} have been saved", l.id), a.saved_to(&l.id))?;
+        let said = self.note(&[], || format!("what says how far the changes of line {} have been saved", l.id), a.saved_to(&l.id))?;
         let (fulls, parts) = (a.fulls(&l.id)?, a.parts(&l.id)?);
         if said.is_some_and(|s| s.is_none()) && !parts.is_empty() {
             self.wrong(format!("what says how far the changes of line {} have been saved is missing", l.id));
         }
         for f in &fulls {
             self.fulls += 1;
-            let pieces = self.note(|| format!("the full backup of {}", time(f.wall)), a.pieces(&f.name))?;
+            let pieces = self.note(std::slice::from_ref(&f.name), || format!("the full backup of {}", time(f.wall)), a.pieces(&f.name))?;
             for p in pieces.unwrap_or_default() {
-                self.needed.entry(p.name.clone()).or_insert((p, vec![])).1.push(time(f.wall));
+                self.needed.entry(p.name.clone()).or_insert((p, vec![])).1.push(f.name.clone());
             }
-            self.note(|| format!("the full backup of {}, or the changes after it", time(f.wall)), volumes::needed(a, &l.id, f))?;
+            self.note(std::slice::from_ref(&f.name), || format!("the full backup of {}, or the changes after it", time(f.wall)), volumes::needed(a, &l.id, f))?;
         }
         for (p, b) in parts.iter().zip(a.ahead(parts.iter().map(|p| p.name.clone()).collect())) {
             self.parts += 1;
             let what = || format!("the changes from {} to {}", moment(&p.from), moment(&p.to));
-            let Some(b) = self.note(what, b)? else { continue };
+            let Some(b) = self.note(std::slice::from_ref(&p.name), what, b)? else { continue };
             self.bytes += b.len() as u64;
             let good = records::get_recs(&b).is_ok_and(|r| r.last().and_then(|r| r.stamp()).is_some_and(|s| order(&s) == order(&p.to)));
             if !good {
@@ -223,12 +242,16 @@ impl Check<'_> {
         let a = self.archive;
         let needed = std::mem::take(&mut self.needed);
         for (name, (p, of)) in &needed {
-            let what = || format!("{}, which the full backups of {} need", p.file, of.join(", "));
-            let Some(from) = self.note(what, a.vault.get(&object_of(name)))? else { continue };
+            let what = || format!("{}, which the full backups of {} need", p.file, of.iter().filter_map(|n| Full::read(n.clone())).map(|f| time(f.wall)).collect::<Vec<_>>().join(", "));
+            if !p.is_named() {
+                self.wrong(what());
+                continue;
+            }
+            let Some(from) = self.note(of, what, a.vault.get(&object_of(name)))? else { continue };
             let mut from = Counted { from, n: 0 };
             let is = a.vault.name_of(&mut from);
             self.bytes += from.n;
-            if self.note(what, is)?.is_some_and(|x| x != *name || from.n != p.bytes) {
+            if self.note(of, what, is)?.is_some_and(|x| x != *name || from.n != p.bytes) {
                 self.wrong(format!("{}, is not what was saved", what()));
             }
         }
@@ -243,6 +266,7 @@ impl Check<'_> {
         for (id, ranges) in volumes::all(a)? {
             self.volumes += 1;
             let s = Saved { ranges };
+            let names: Vec<String> = s.ranges.iter().map(|r| r.name.clone()).collect();
             let what = || format!("volume {id:016x} of the stored files");
             if !s.whole() {
                 self.wrong(format!("{}: there are only {} bytes of it without a gap", what(), s.end()));
@@ -250,7 +274,7 @@ impl Check<'_> {
             }
             self.bytes += s.end();
             let mut has = vec![];
-            let Some(found) = self.note(what, sound(id, &mut BufReader::with_capacity(1 << 20, Joined::new(a, &s)), &mut |p| has.push(p)))? else { continue };
+            let Some(found) = self.note(&names, what, sound(id, &mut BufReader::with_capacity(1 << 20, Joined::new(a, &s)), &mut |p| has.push(p)))? else { continue };
             if let Some(m) = volumes::wrong_list(a, lists.get(&id).map_or(&[], |l| &l[..]), s.end(), &has)? {
                 self.wrong(format!("the list of {}: {m}", what()));
             }

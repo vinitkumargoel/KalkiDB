@@ -441,14 +441,12 @@ impl<'a> R<'a, '_> {
         let db = self.cx.db.to_string();
         // before any answer that tells whether there is such a database
         let own = self.cx.srv.auth && crate::commands::admin::sees_own(self.cx)?;
-        let r = self.route(&db)?;
-        if r.home.is_none() {
-            return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o);
-        }
-        let mut g = repeat(self.m, &[&db], true, || {
+        // (it may be dropped between two tries)
+        let g = repeat(self.m, &[&db], true, || {
             let r = self.route(&db)?;
-            open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)
+            r.home.as_ref().map(|_| open(self.m, &[(r.seat(), self.body(&r, &[], |_| ()))], vec![], 0, 0, false)).transpose()
         })?;
+        let Some(mut g) = g else { return cmd::open_cursor(self.cx, Kind::List(vec![], 0), format!("{db}.$cmd.listCollections"), 0, true, false, o) };
         let n = get(opt_doc(self.cx.body, "cursor"), b"batchSize").and_then(|e| e.as_i64()).map_or(usize::MAX, |n| n.max(0) as usize);
         let kind = if own {
             let mut v = vec![];
