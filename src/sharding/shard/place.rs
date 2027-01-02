@@ -81,8 +81,10 @@ pub fn leave() -> Vec<Pass> {
     MANY.set(false);
     NOW.take().passes
 }
+/// Where a collection's documents are, as a command knows it.
+pub type Place = Arc<Route>;
 /// What the running command goes by to tell which documents are this shard's.
-pub fn route() -> Option<Arc<Route>> {
+pub fn route() -> Option<Place> {
     if ON.get() { NOW.with_borrow(|n| n.route.clone()) } else { None }
 }
 /// Refuses what was read by a place of documents that were being removed meanwhile: this member has not answered when the primary asked whether

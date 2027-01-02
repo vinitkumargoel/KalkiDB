@@ -25,7 +25,7 @@ pub use clean::{Goal, at_top, begins, clear, in_own, orphans, own_set, put_range
 pub use clean::run;
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
-pub use place::{go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, route, stays, still, tell_rule};
+pub use place::{Place, go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, route, stays, still, tell_rule};
 
 use clean::clear_for;
 use hold::{be_shard, block, sharding_state, unblock};

@@ -36,7 +36,7 @@ pub enum Kind {
 /// An open cursor between batches.
 pub struct Cur {
     /// On a shard: what it goes by to tell which documents are the shard's.
-    place: Option<Arc<crate::sharding::route::Route>>,
+    place: Option<shard::Place>,
     pub kind: Kind,
     pub ns: String,
     pub(super) db: String,
