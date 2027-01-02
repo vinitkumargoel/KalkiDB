@@ -13,7 +13,7 @@ async function loadReplication() {
   was.set = await look("admin", { replSetGetStatus: 1 }).catch(e => { if (!(was.fresh = e.code === 94)) throw e; return null });
   if (was.fresh) return void Object.assign(D, was, { conf: null });
   const end = d => may(list("local", { find: "oplog.rs", sort: { $natural: d }, limit: 1, projection: { ts: 1 }, singleBatch: true })), secs = x => new DataView(x[0].ts.bytes.buffer).getUint32(4, true);
-  const [conf, first, last, stats] = await Promise.all([may(look("admin", { replSetGetConfig: 1 })), end(1), end(-1), may(look("local", { collStats: "oplog.rs" }))]);
+  const [conf, first, last, stats] = await Promise.all([may(look("admin", { replSetGetConfig: 1 })), end(1), end(-1), may(look("local", { collStats: "oplog.rs" })), D.sizes ? null : loadSizes()]);
   was.conf = conf?.config;
   if (first?.length && last?.length) was.oplog = { secs: secs(last) - secs(first), from: secs(first) * 1000, stats };
   Object.assign(D, was); // all at once: the page may be drawn while this waits
@@ -42,46 +42,99 @@ const behind = m => {
   if (!first || m === first || !m.optimeDate || !reached(m) || m.stateStr === "ARBITER") return null;
   return Number(m.optimeDate) >= Number(first.optimeDate) ? 0 : Math.max(0, (of(first) - of(m)) / 1000);
 };
+/** Waits until another member is primary, and says how long it took. Meanwhile the page shows that it is under way. */
+async function handover(from, done) {
+  const began = Date.now(); MOVE.from = from; MOVE.at = began;
+  try {
+    while (Date.now() - began < 30000) {
+      await new Promise(r => setTimeout(r, 700));
+      if (await may(loadReplication().then(() => true)) && primary() && done(primary())) { say(`${primary().name} is primary now, after ${span(Math.max(1, (Date.now() - began) / 1000))}.`); return }
+      if (where() === "replication" && D.shown === "replication" && D.set) put("rs", body());
+    }
+    say("No other member has taken over yet. This page goes on looking.");
+  } finally { MOVE.at = 0; await may(again()) }
+}
+const MOVE = { at: 0 };
 const after = async (text, wait = 800) => { await new Promise(r => setTimeout(r, wait)); await again(); say(text) };
 
-const KINDS = [["full", "Full member", "Has the data, votes, and can become primary."], ["secondary", "Never primary", "Has the data and votes. For a copy in a far place."], ["hidden", "Hidden copy", "Programs don't see it. For backups and reports."], ["arbiter", "Arbiter", "Only votes, and keeps no data."]];
+// ---- what a change or a failure would do ----
+/** How many of these members may fail while the rest still chooses a primary, when all of them are up. */
+const mayLose = all => { const n = all.filter(votes).length; return n - Math.floor(n / 2) - 1 };
+const electable = m => Number(m.priority) > 0 && !m.arbiterOnly && votes(m);
+/** Who becomes primary when `down` (hosts) have failed: the highest priority first, then who has the newest data. null: nobody can. */
+function heir(all, down = new Set()) {
+  const here = all.filter(m => !down.has(m.host) && (!status(m.host) || up(status(m.host))));
+  if (here.filter(votes).length * 2 <= all.filter(votes).length) return null;
+  const now = primary(), lag = m => behind(status(m.host)) ?? 0;
+  const can = here.filter(electable).sort((a, b) => Number(b.priority) - Number(a.priority) || (b.host === now?.name) - (a.host === now?.name) || lag(a) - lag(b));
+  return can[0]?.host || null;
+}
+/** What the set is like with these members instead of those it has: for the dialogs that change it. */
+function effects(next) {
+  const was = D.conf.members, a = mayLose(was), b = mayLose(next), n = next.filter(votes).length, order = next.filter(electable).sort((x, y) => Number(y.priority) - Number(x.priority)), top = order.filter(m => Number(m.priority) === Number(order[0]?.priority)), fails = k => k > 0 ? `Writes go on when ${many(k, "member")} ${k === 1 ? "fails" : "fail"}` : "Writes stop when any voting member fails", first = primary()?.name;
+  return checks([
+    { kind: b < a ? "bad" : b ? "ok" : "warn", title: fails(b), help: a === b ? "As it is now." : `Now: ${fails(a).replace(/^W/, "w")}.` },
+    n % 2 === 0 && { kind: "warn", title: `${many(n, "vote")} ${n === 1 ? "is" : "are"} no safer than ${num(n - 1)}`, help: "An odd number is best: one more member that votes, or one vote less." },
+    !order.length ? { kind: "bad", title: "No member could be primary", help: "At least one needs a vote and a priority above 0." } : { kind: "info", title: top.length === 1 ? `${esc(top[0].host)} is preferred as primary` : "No member is preferred as primary", help: top.length === 1 ? order.length > 1 ? `Then ${esc(order[1].host)}.` : "No other can take over." : `Any of ${many(top.length, "member")} with the same priority takes over.` },
+    first && top.length === 1 && top[0].host !== first && { kind: "warn", title: "The primary changes", help: "Writes pause for some seconds, and programs connect again." }]);
+}
+/** A member's settings as lines, to compare. */
+const asLines = m => [`host: ${m.host}`, `priority: ${Number(m.priority)}`, `votes: ${Number(m.votes)}`, `hidden: ${!!m.hidden}`, m.arbiterOnly && "arbiterOnly: true", `secondaryDelaySecs: ${Number(m.secondaryDelaySecs || 0)}`, ...Object.entries(m.tags || {}).map(([k, v]) => `tags.${k}: ${v}`)].filter(Boolean).join("\n");
+
+const KINDS = [["full", "Full member", "Has the data, votes, and can become primary."], ["secondary", "Never primary", "Has the data and votes. For a copy in a far place."], ["hidden", "Hidden copy", "Programs don't see it. For backups and reports."], ["delayed", "Delayed copy", "Hidden, and one hour behind. For a look at the time before a mistake."], ["arbiter", "Arbiter", "Only votes, and keeps no data."]];
+/** The new member of the dialog, as the set will have it. */
+function fresh(f) {
+  const kind = f.get("kind"), full = D.conf.members.filter(votes).length >= MOST_VOTERS, m = { _id: Math.max(...D.conf.members.map(m => Number(m._id))) + 1, host: f.get("host").trim(), priority: 1, votes: 1 };
+  if (kind !== "full") m.priority = 0;
+  if (kind === "hidden" || kind === "delayed") m.hidden = true;
+  if (kind === "delayed") Object.assign(m, { secondaryDelaySecs: 3600, votes: 0 });
+  if (kind === "arbiter") m.arbiterOnly = true;
+  return full && kind !== "arbiter" ? Object.assign(m, { votes: 0, priority: 0 }) : m;
+}
 function add() {
-  const full = D.conf.members.filter(votes).length >= MOST_VOTERS;
-  const local = D.conf.members.some(m => /^(localhost|127\.|\[::1\])/.test(m.host));
-  ask("Add member", `<ol class="y-steps"><li><div><h3>Start the new server</h3><p class="help">With an empty data folder, and the name of this set.</p>${copy(`kalkidb --replSet ${quoted(ME.set)} --port 27017 --dbpath /data`)}</div></li>
-<li><div><h3>Give its address</h3><label><span class="hidden">Address</span><input name="host" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="other-machine:27017" required><span class="help">As the other members reach it.${local ? " This set uses addresses of this machine only, so the new one has to as well." : ""}</span></label></div></li>
-<li><div><h3>Choose what it is for</h3><div class="choices">${KINDS.map(([k, t, help]) => choice("kind", k, t, help, k === "full")).join("")}</div>${full ? `<p class="help">The set has ${MOST_VOTERS} voting members, the most there can be, so this one won't vote and can't become primary.</p>` : ""}</div></li></ol>`, "Add member", async f => {
-    const host = f.get("host").trim(), kind = f.get("kind");
-    if (!host) throw Error("Give the address of the new server.");
-    await reconfig(c => {
-      const m = { _id: Math.max(...c.members.map(m => Number(m._id))) + 1, host };
-      if (kind === "secondary" || kind === "hidden") m.priority = 0;
-      if (kind === "hidden") m.hidden = true;
-      if (kind === "arbiter") m.arbiterOnly = true;
-      else if (full) Object.assign(m, { votes: 0, priority: 0 });
-      c.members.push(m);
-    });
-    await after(`${host} added. It copies the data now.`);
-  }, "main", { shape: "sheet" });
+  const full = D.conf.members.filter(votes).length >= MOST_VOTERS, local = D.conf.members.some(m => /^(localhost|127\.|\[::1\])/.test(m.host));
+  const typed = f => { const host = f.get("host").trim(); if (!host) throw Error("Give the address of the new server."); if (!/^(\[[\da-f:.]+\]|[\w.-]+)(:\d{1,5})?$/i.test(host)) throw Error("Give a name or an address, and a port: other-machine:27017."); if (conf(host) || conf(`${host}:27017`)) throw Error(`${host} is in the set already.`) };
+  guide("Add member", [
+    { name: "Server", title: "Start the new server", help: "With an empty data folder, and the name of this set.", html: `${copy(`kalkidb --replSet ${/^[\w.-]+$/.test(ME.set) ? ME.set : sh(ME.set)}${local ? "" : " --bind_ip 0.0.0.0 --keyFile /etc/kalkidb/set.key"} --port 27017 --dbpath /data`)}${local ? "" : '<p class="help">All members need the same key file. It is how they know each other.</p>'}<label>Its address<input name="host" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="other-machine:27017" required><span class="help">As the other members reach it.${local ? " This set uses addresses of this machine only, so the new one has to as well." : ""}</span></label>`, check: typed },
+    { name: "Role", title: "What is it for?", html: `<div class="choices">${KINDS.filter(k => !full || k[0] !== "arbiter").map(([k, t, help]) => choice("kind", k, t, help, k === "full")).join("")}</div>${full ? `<p class="help">The set has ${MOST_VOTERS} voting members, the most there can be, so this one won't vote and can't become primary.</p>` : ""}` },
+    { name: "Check", title: "What changes", html: f => { const m = fresh(f), all = D.sizes?.reduce((n, d) => n + Number(d.sizeOnDisk), 0); return `${effects([...D.conf.members, m])}${facts([["New member", `<b class="mono">${esc(m.host)}</b>`], ["Role", KINDS.find(k => k[0] === f.get("kind"))[1]], !m.arbiterOnly && ["Copies first", all ? `About ${size(all)}, from a member that has it` : "All data, from a member that has it"]])}` } },
+  ], "Add member", async f => {
+    const m = fresh(f);
+    try { await reconfig(c => c.members.push(m)) } catch (e) { throw Object.assign(e, { step: 0 }) }
+    await after(m.arbiterOnly ? `${m.host} added.` : `${m.host} added. It copies the data now.`);
+  });
 }
 function remove(host) {
-  const rest = D.conf.members.filter(m => m.host !== host), can = spare(rest), left = rest.filter(votes).length, here = rest.filter(m => votes(m) && up(status(m.host))).length;
-  const after_ = here <= left / 2 ? "<b>The members that are left would not reach a majority, so writes would stop.</b>" : can ? `The set will then still take writes when ${many(can, "member")} fails.` : "The set will then stop taking writes when one more member fails.";
-  sure(`Remove ${esc(host)}?`, `It stops being part of the set and gets no more changes. Its data stays on its disk. ${after_}`, host, "Remove member", async () => {
+  const rest = D.conf.members.filter(m => m.host !== host), stops = !heir(rest);
+  sure(`Remove ${esc(host)}?`, `It stops being part of the set and gets no more changes. Its data stays on its disk.${stops ? " <b>The members that are left would not reach a majority, so writes would stop.</b>" : ""}</p>${effects(rest)}<p>`, host, "Remove member", async () => {
     await reconfig(c => c.members = c.members.filter(m => m.host !== host));
     await after(`${host} removed.`);
   });
 }
+/** The settings of a member, and beside them what the change would do. */
+const tagsOf = text => Object.fromEntries(text.split(",").map(t => t.trim()).filter(Boolean).map(t => { const [, k, v] = /^([^:]+):\s*(.+)$/.exec(t) || []; if (!k) throw Error("Write tags as name: value, with commas between them."); return [k.trim(), v.trim()] }));
+function edited(m, f) {
+  const text = f.get("priority").trim(), priority = Number(text), delay = f.get("delay").trim() || "0";
+  if (!text || !(priority >= 0 && priority <= 1000)) throw Error("Give a priority from 0 to 1000.");
+  if (!/^\d{1,8}$/.test(delay)) throw Error("Give the delay in whole minutes.");
+  const now = { ...m, priority, votes: f.has("votes") ? 1 : 0, hidden: f.has("hidden"), tags: tagsOf(f.get("tags")), secondaryDelaySecs: +delay === Math.round(Number(m.secondaryDelaySecs || 0) / 60) ? Number(m.secondaryDelaySecs || 0) : +delay * 60 };
+  if (priority && !now.votes) throw Error("A member that doesn't vote needs priority 0.");
+  if (priority && now.hidden) throw Error("A hidden member needs priority 0.");
+  if (priority && now.secondaryDelaySecs) throw Error("A member that stays behind needs priority 0.");
+  return now;
+}
 function settings(host) {
-  const m = conf(host), self = status(host)?.self;
-  ask(`Settings of ${esc(host)}`, `<label>Priority<input name="priority" inputmode="decimal" autocomplete="off" value="${Number(m.priority)}"><span class="help">0 to 1000. The highest one is preferred as primary. 0 never becomes primary.</span></label>
-${toggle("votes", votes(m), "Votes in elections", "A member that doesn't vote needs priority 0.")}${toggle("hidden", !!m.hidden, "Hidden from programs", "A hidden member needs priority 0.")}
-<p class="help">${self ? "If the change keeps this member from being primary, it hands over, and writes pause for some seconds." : "A member with a higher priority than the primary takes over after some seconds, and writes pause meanwhile."}</p>`, "Save", async f => {
-    const text = f.get("priority").trim(), priority = Number(text);
-    if (!text || !(priority >= 0 && priority <= 1000)) throw Error("Give a priority from 0 to 1000.");
-    await reconfig(c => Object.assign(c.members.find(x => x.host === host), { priority, votes: f.has("votes") ? 1 : 0, hidden: f.has("hidden") }));
+  const m = conf(host), tags = Object.entries(m.tags || {}).map(([k, v]) => `${k}: ${v}`).join(", ");
+  ask(`Settings of ${esc(host)}`, `<div class="y-form"><div class="fields"><label>Priority<input name="priority" inputmode="decimal" autocomplete="off" value="${Number(m.priority)}"><span class="help">0 to 1000. The highest one is preferred as primary. 0 never becomes primary.</span></label>
+${toggle("votes", votes(m), "Votes in elections")}${toggle("hidden", !!m.hidden, "Hidden from programs", "For backups and reports.")}
+<label>Stays behind by, in minutes<input name="delay" inputmode="numeric" autocomplete="off" value="${Math.round(Number(m.secondaryDelaySecs || 0) / 60)}"><span class="help">0 follows at once. A copy of an hour ago helps after a mistake.</span></label>
+<label>Tags<input name="tags" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(tags)}" placeholder="region: eu, disk: ssd"><span class="help">Programs can ask for members with certain tags.</span></label></div><div class="y-effects" id="rs-effects" role="status"></div></div>`, "Save", async f => {
+    const now = edited(m, f);
+    await reconfig(c => { const x = c.members.find(x => x.host === host); Object.assign(x, { priority: now.priority, votes: now.votes, hidden: now.hidden, tags: now.tags, secondaryDelaySecs: now.secondaryDelaySecs }) });
     await after("Saved.");
-  });
+  }, "main", { shape: "wide y-short" });
+  const show = () => { let html; try { const now = edited(m, new FormData($("form", dlg))); html = `<h3>What changes</h3>${effects(D.conf.members.map(x => x === m ? now : x))}${textDiff(asLines(m), asLines(now), { title: esc(host), same: "You haven't changed anything yet." })}` } catch (e) { html = `<h3>What changes</h3>${alert(esc(e.message), "warn")}` } $("#rs-effects").innerHTML = html };
+  $("form", dlg).addEventListener("input", show); show();
 }
 /** The member gets the highest priority, and takes over by itself. */
 function prefer(host) {
@@ -89,20 +142,21 @@ function prefer(host) {
   ask(`Make ${esc(host)} primary?`, `<p>It gets a higher priority than the others, and takes over in about ${span(Number(D.conf.settings.electionTimeoutMillis) / 1000)}. Writes pause for a moment, and programs connect again.</p><p class="help">It stays the preferred primary until you change the priorities.</p>`, "Make primary", async () => {
     if (top >= 1000) throw Error("Another member has priority 1000, the highest there is. Lower it first in its settings.");
     await reconfig(c => { const m = c.members.find(x => x.host === host); if (!(Number(m.priority) > top)) m.priority = top + 1 });
-    await after(`${host} takes over shortly. Refresh to see it.`);
+    handover(primary().name, p => p.name === host);
   });
 }
 function stepdown() {
   const me = conf(primary().name), back = D.conf.members.some(m => m.host !== me.host && Number(m.priority) > 0 && Number(m.priority) < Number(me.priority));
   ask("Hand over the primary?", `<p>This server stops being primary, and another member that has all the data takes over. Writes pause for some seconds, and programs connect again.</p><p class="help">It can't be primary again for one minute.${back ? " It has a higher priority than others, so it may take over again after that." : ""}</p>`, "Hand over", async () => {
+    const from = primary().name;
     await cmd("admin", { replSetStepDown: 60 });
-    await after("Handed over.", 1500);
+    handover(from, p => p.name !== from);
   });
 }
 function stepup() {
   ask("Make this member primary?", "<p>This server asks the others to choose it now. Writes pause for some seconds, and programs connect again.</p><p class=\"help\">A member with a higher priority takes over again after a while.</p>", "Make primary", async () => {
     await cmd("admin", { replSetStepUp: 1 });
-    await after("This member is primary now.", 1500);
+    handover("", p => p.self);
   });
 }
 async function begin() {
@@ -112,9 +166,6 @@ async function begin() {
     await after("The set has begun.", 1500);
   });
 }
-Object.assign(ACT, { rsadd: add, rsremove: remove, rssettings: settings, rsprefer: prefer, rsstepdown: stepdown, rsstepup: stepup, rsbegin: begin });
-
-
 // ---- the page ----
 const ROLES = { PRIMARY: "Primary", SECONDARY: "Secondary", ARBITER: "Arbiter", RECOVERING: "Recovering", STARTUP: "Starting", STARTUP2: "Copying the data", ROLLBACK: "Undoing writes", REMOVED: "Removed", DOWN: "Away", UNKNOWN: "Not known" };
 const roleOf = m => reached(m) ? ROLES[m.stateStr] || esc(m.stateStr) : "Away";
@@ -148,6 +199,7 @@ function follower(m) {
 /** How the set is as a whole: kind, title, what it means. */
 function verdict() {
   const all = D.set.members, first = primary(), away = all.filter(m => !reached(m)).length, can = canLose();
+  if (MOVE.at) return ["info", "The primary is changing", `For ${span(Math.max(1, (Date.now() - MOVE.at) / 1000))}. Writes wait until another member has taken over.`];
   if (!first) return ["bad", "Nothing can be written", "There is no primary. More than half of the votes have to reach each other to choose one."];
   if (all.length === 1) return ["info", "The set has one member", "Nothing takes over when it fails. Add two more, and one of three may fail."];
   const still = can ? `Writes go on if ${can === 1 ? "one more member fails" : `${num(can)} more members fail`}.` : "If one more member fails, writes stop.";
@@ -165,10 +217,23 @@ function quorum() {
 function body() {
   const r = D.set, first = primary(), others = r.members.filter(m => m !== first), [kind, title, text] = verdict(), o = D.oplog, used = o?.stats?.maxSize ? 100 * Number(o.stats.size) / Number(o.stats.maxSize) : null, c = D.conf?.settings;
   return `<section class="y-set"><div class="y-verdict is-${kind}"><span class="y-sign">${icon(kind)}</span><div><h2>${title}</h2><p class="help">${text}</p></div>${quorum()}</div>
-<div class="y-tree ${first ? "" : "loose"} ${others.length ? "" : "alone"}">${first ? first_(first) : ""}${others.length ? `<div class="y-rest">${others.map(follower).join("")}</div>` : ""}</div>${note()}</section>
+<div class="y-tree ${first ? "" : "loose"} ${others.length ? "" : "alone"}">${first ? first_(first) : ""}${others.length ? `<div class="y-rest">${others.map(follower).join("")}</div>` : ""}</div>${note()}</section>${trial()}
 <div class="two">${o ? card("Oplog", `<p class="y-amount"><b>${o.secs < 60 ? "Just begun" : span(o.secs)}</b> ${o.secs < 60 ? "" : "of changes"}</p>${used == null ? "" : meter(used)}<p class="help">${o.stats ? `${size(o.stats.size)}${o.stats.maxSize ? ` of ${size(o.stats.maxSize)}` : ""}. ` : ""}A member that is away for longer than the oplog goes back has to copy everything again.</p>`) : ""}
 ${card("Elections", facts([first?.electionDate && ["Last election", `${since(first.electionDate)}, won by <b>${esc(first.name)}</b>`], ["Term", num(r.term)], c && ["Called after", `${span(Number(c.electionTimeoutMillis) / 1000)} without a primary`], c && ["Members ask each other", `Every ${span(Number(c.heartbeatIntervalMillis) / 1000)}`], ["A majority write waits for", many(r.writeMajorityCount ?? r.majorityVoteCount, "member")]]))}</div>`;
 }
+/** Members that the person has failing in the trial, which changes nothing in the set. */
+const FAIL = new Set();
+function trial() {
+  const all = D.conf?.members || [], n = all.filter(votes).length;
+  if (all.length < 2) return "";
+  for (const h of FAIL) if (!conf(h)) FAIL.delete(h);
+  const down = m => FAIL.has(m.host), gone = m => !up(status(m.host)), left = all.filter(m => votes(m) && !down(m) && !gone(m)).length, need = Math.floor(n / 2) + 1, next = heir(all, FAIL), first = primary()?.name;
+  const [kind, title, text] = !FAIL.size ? ["info", "Nothing fails", "Select the members that should fail."] : next ? ["ok", next === first ? "Writes go on without a pause" : "Writes go on after a short pause", next === first ? `${esc(next)} stays primary, with ${num(left)} of ${many(n, "vote")}.` : `${esc(next)} takes over in about ${span(Number(D.conf.settings?.electionTimeoutMillis || 10000) / 1000)}, with ${num(left)} of ${many(n, "vote")}.`]
+    : ["bad", "Writes stop", left < need ? `${num(left)} of ${many(n, "vote")} ${left === 1 ? "is" : "are"} left, and ${num(need)} are needed. Reading goes on where programs allow it. ${need - left === 1 ? "One of them has" : `${num(need - left)} of them have`} to come back.` : "No member that is left may be primary."];
+  return card("Try out a failure", `<div class="y-trial"><div class="y-fails" role="group" aria-label="Members that fail">${all.map(m => `<button type="button" data-act="rsfail" data-arg="${esc(m.host)}" aria-pressed="${down(m)}" ${gone(m) ? "disabled" : ""}><span class="y-box" aria-hidden="true">${down(m) ? sign("close") : ""}</span><span><b>${esc(m.host)}</b><span class="help">${gone(m) ? "Away already" : down(m) ? "Fails" : m.host === first ? "Primary" : m.arbiterOnly ? "Arbiter" : "Secondary"}${votes(m) ? "" : ", no vote"}</span></span></button>`).join("")}</div>
+<div class="y-outcome is-${kind}" role="status"><span class="y-sign">${icon(kind)}</span><div><h3>${title}</h3><p class="help">${text}</p></div></div></div>`, { help: "This only shows what would happen. Nothing in the set changes.", right: FAIL.size ? btn("rsfailnone", "Start over", "small") : "" });
+}
+Object.assign(ACT, { rsfail: h => { if (!FAIL.delete(h)) FAIL.add(h); put("rs", body()) }, rsfailnone: () => { FAIL.clear(); put("rs", body()) } });
 /** For a member that isn't the primary: where changes are made. */
 function note() {
   const first = primary(), me = D.set.members.find(m => m.self);
