@@ -593,17 +593,41 @@ const tests = {
     await p.screen("logs");
     await p.click("[data-act=lkind]:has-text('Errors')");
     // alike ones are one line, until somebody wants each
-    const line = "[data-act=lopen]:has-text('E11000')";
+    const line = "#lrows [data-act=lopen]:has-text('E11000')";
     await p.waitForSelector(`${line}:has-text('× 2')`);
     await p.click(line);
-    await p.waitForSelector(".log-more:has-text('DuplicateKey')");
+    await p.waitForSelector("#log-one:has-text('DuplicateKey')");
     await p.shot("log-line");
+    // any value in it narrows the lines, or leaves them out, and stands in the address
+    await p.click(".log-fields div:has(dt:text-is('Error')) [aria-label='Only lines with this']");
+    await p.waitForSelector("#lset .p-chip:has-text('DuplicateKey')");
+    await p.waitForFunction(() => decodeURIComponent(location.hash).includes('["errName","is","DuplicateKey"]'));
+    await p.click("#lset .p-chip button:first-child");
+    await p.waitForSelector("#lset .p-chip:has-text('not DuplicateKey')");
+    same(await p.locator(line).count(), 0);
+    await p.click("#lset .p-chip [aria-label^=Remove]");
+    await p.waitForSelector(line);
+    // the minute around it has the lines of every kind, and leads to the other pages
+    await p.click("#log-one [data-act=laround]");
+    await p.waitForSelector("#lpart button:has-text('Same time in')");
+    same(await p.locator("[data-act=lkind][data-arg=''][aria-pressed=true]").count(), 1);
+    await p.click("#side [data-act=close]");
+    // the same time in the metrics has the errors that came then, and the way back
+    await p.click("#lpart [aria-haspopup=menu]");
+    await p.click("#pop [data-act=sametime]:has-text('Metrics')");
+    await p.waitForSelector("#m-near li:has-text('E11000')");
+    await p.shot("metrics-moment");
+    await p.click("#m-near a:has-text('Open in Logs')");
+    await p.click("#lpart [data-act=ltime]");
+    await p.click("[data-act=lkind]:has-text('Errors')");
+    await p.click(line);
     // what comes in while a line is being read waits for a button, and a click still opens the line that it is on
     await twice();
     await p.click("[data-act=lnew]");
     await p.waitForSelector(`${line}:has-text('× 3')`);
-    await p.click(line);
-    await p.click("[data-act=lsame]");
+    await p.click(line, { position: { x: 40, y: 12 } });   // (the panel covers the middle of it)
+    await p.click("#log-one [data-act=lsame]");
+    await p.click("#side [data-act=close]");
     same(await p.locator(line).count(), 3);
     // the lines of one part of the server, which stands in the address too
     await p.click("[data-act=larea]:has-text('Commands')");
@@ -4003,6 +4027,13 @@ const tests = {
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
+    // all about it, and about the program that it comes from
+    await p.click("tr:has-text('while (true)') [data-act=cxop]");
+    await p.waitForSelector("#cx-op:has-text('Waits for a lock')");
+    await p.click("#side [data-act=close]");
+    await p.click("[data-act=cxpick]:not([data-arg=all])");
+    await p.waitForSelector(".p-picks:has-text('1 operation')");
+    await p.click("[data-act=cxnone]");
     await p.click("tr:has-text('while (true)') [data-act=stop]");
     await p.shot("stop");
     await p.click("dialog button.danger, dialog button.main");
@@ -4020,15 +4051,18 @@ const tests = {
     await p.waitForSelector(".empty:has-text('Nobody is told yet')");
     await p.fill("[name=value_disk]", "1");
     await p.uncheck("[name=on_backup]");
-    await p.waitForSelector("#al-saved:has-text('Not saved yet')");
+    // what a limit would do shows before it is saved
+    await p.waitForSelector("#al-see-disk:has-text('Over the limit')");
+    await p.waitForSelector(".p-keep:has-text('2 changes not saved')");
     await p.click("[data-form=alrules] button.main");
     await p.toast("Saved");
     await p.waitForSelector("[data-almark=backup]:has-text('Off')");
-    same(await p.locator("#al-saved:has-text('Not saved')").count(), 0);
+    same(await p.locator(".p-keep:visible").count(), 0);
     await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
     await p.click("#pop [data-act=aladd][data-arg=webhook]");
     await p.fill("dialog [name=name]", "Desk");
     await p.fill("dialog [name=url]", "http://127.0.0.1:9/alerts");
+    await p.uncheck("dialog [name=test]");
     await p.click("dialog button.main");
     await p.click("dialog:has-text('Signing secret') button.main");
     // nobody listens there: the channel says so, and its menu changes it
@@ -4039,6 +4073,22 @@ const tests = {
     await p.click("#pop [data-act=aldelete]");
     await p.click("dialog button.danger");
     await p.waitForSelector(".empty:has-text('Nobody is told yet')");
+    // one for email asks in steps, and shows all of it before it is saved
+    await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aladd][data-arg=email]");
+    await p.fill("dialog [name=host]", "127.0.0.1");
+    await p.fill("dialog [name=port]", "9");
+    await p.click("dialog .end button.main");
+    await p.fill("dialog [name=to]", "nobody");
+    await p.fill("dialog [name=from]", "kalkidb@example.com");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector("dialog .err:has-text('nobody is not an email address')");
+    await p.fill("dialog [name=to]", "ops@example.com, me@example.com");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector("dialog dd:has-text('ops@example.com, me@example.com')");
+    await p.shot("alerts-email");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(".al-went:has-text('Not delivered')");
     await ended(p);
   },
 
