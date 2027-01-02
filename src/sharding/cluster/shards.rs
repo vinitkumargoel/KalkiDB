@@ -144,7 +144,7 @@ pub fn follow_members(srv: &Server) -> Res<()> {
 /// A shard says where its members are. It does so as soon as they change: when all of them have been replaced before anybody asked, nobody would
 /// find them by what was known.
 pub(super) fn at(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
-    let (Some(id), Some(now)) = (cx.arg.as_str(), opt_str(cx.body, "host")) else { return bad("_at needs a shard and where it is") };
+    let (Some(id), Some(now)) = (cx.arg.as_str(), opt_str(cx.body, "host")) else { return bad("_shardAt needs a shard and where it is") };
     let boss = Boss::new(cx.srv)?;
     let Some((_, was)) = boss.shards()?.into_iter().find(|s| s.0 == id) else { return err(SHARD_NOT_FOUND, format!("Shard {id} not found")) };
     if Set::read(&was)?.0 != Set::read(now)?.0 {
@@ -155,7 +155,7 @@ pub(super) fn at(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 /// Tells the shards where the config servers are, each time that those change.
 pub fn tell_members(srv: &Server) -> Res<()> {
     let boss = Boss::new(srv)?;
-    srv.cluster().tell_members(srv, "config", || Ok(boss.shards()?.into_iter().filter_map(|s| boss.m.set(&s.0).ok()).collect()))
+    srv.cluster().tell_members(srv, ("_at", "config"), || Ok(boss.shards()?.into_iter().filter_map(|s| boss.m.set(&s.0).ok()).collect()))
 }
 /// Do other shards still need this one, or this one the others, for transactions that are decided, or about to be? Says what is missing.
 /// `lost`: whoever asks says that the shard will never answer again, so what it knows is not waited for.

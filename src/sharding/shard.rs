@@ -396,7 +396,7 @@ pub fn each(srv: &Arc<Server>, f: fn(&Server) -> Res<()>, tell: fn(&Server) -> R
 /// Tells the config servers where the members of this shard are, each time that those change.
 pub fn tell_members(srv: &Server) -> Res<()> {
     let m = srv.cluster();
-    m.tell_members(srv, &m.shard.name(srv)?, || Ok(vec![m.config()?]))
+    m.tell_members(srv, ("_shardAt", &m.shard.name(srv)?), || Ok(vec![m.config()?]))
 }
 /// The config servers say where they are.
 fn at(cx: &mut crate::commands::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {

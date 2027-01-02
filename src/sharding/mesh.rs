@@ -122,8 +122,9 @@ impl Mesh {
         }
         Ok(())
     }
-    /// Tells other sets of the cluster where the members of this one are, if that has changed since they were told. `id`: what it is to them.
-    pub fn tell_members(&self, srv: &Server, id: &str, to: impl FnOnce() -> Res<Vec<Arc<Set>>>) -> Res<()> {
+    /// Tells other sets of the cluster where the members of this one are, if that has changed since they were told. `id`: what it is to them, and
+    /// `name` the command that says so there.
+    pub fn tell_members(&self, srv: &Server, (name, id): (&str, &str), to: impl FnOnce() -> Res<Vec<Arc<Set>>>) -> Res<()> {
         let Some((r, c)) = srv.repl.as_ref().and_then(|r| Some((r, r.config()?))) else { return Ok(()) };
         // (hidden ones are not for others, as `hello` has it)
         let at = format!("{}/{}", r.name, c.members.iter().filter(|m| !m.arbiter && !m.hidden).map(|m| m.host.clone()).collect::<Vec<_>>().join(","));
@@ -134,7 +135,7 @@ impl Mesh {
             }
         }
         let d = doc(|o| {
-            o.str("_at", id);
+            o.str(name, id);
             o.str("host", &at);
             o.str("$db", "admin");
         });
