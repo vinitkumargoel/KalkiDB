@@ -72,7 +72,7 @@ async function loadS3Keys() {
 function openNamed(name) {
   if (!F.buckets.some(b => b.name === name)) { openBucket(""); F.lost = name } else if (name !== F.bucket) openBucket(name);
 }
-const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.lost) await loadFolder() };
+const loadFiles = async () => { F.tab = "files"; await loadBuckets(); if (!F.lost) { await loadFolder(); growTree() } };
 
 // ---- what it looks like ----
 /** The page of one bucket has the first two, the page of all of them the others. */

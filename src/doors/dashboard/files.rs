@@ -70,6 +70,7 @@ const FILES: &[File] = &[
     ("/connections.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/connections.js.z")),
     ("/buckets.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/buckets.js.z")),
     ("/tiers.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/tiers.js.z")),
+    ("/rules.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/rules.js.z")),
     ("/jobs.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/jobs.js.z")),
     ("/tempkeys.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/tempkeys.js.z")),
     ("/browser.js", "text/javascript; charset=utf-8", include_bytes!("../web/packed/browser.js.z")),
