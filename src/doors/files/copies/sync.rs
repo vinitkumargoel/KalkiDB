@@ -2,11 +2,10 @@
 //! left alone, so it does no harm to look at a file for nothing.
 use super::remote::{Body, Look, Remote, There, Wrong, about};
 use super::settings::Target;
-use super::{COPIES, FREE, STATE, events, id_of};
-use crate::base::clock::now_ms;
+use super::{COPIES, FREE, FREED, STATE, events, id_of};
 use crate::base::err::*;
 use crate::base::hash::{Md5, hex, md5};
-use crate::doors::files::locks::Mode;
+use crate::doors::files::locks::{self, Mode};
 use crate::doors::files::{Card, Files};
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
@@ -43,6 +42,8 @@ pub(super) struct Sync<'a> {
     pub(super) key: &'a str,
     /// May it go on?
     pub(super) goes_on: &'a dyn Fn() -> bool,
+    /// The hold of the file was taken off here since it was last right there.
+    pub(super) freed: bool,
     /// How many bytes are over, of how many.
     pub(super) progress: &'a dyn Fn(u64, u64),
 }
@@ -88,6 +89,7 @@ impl Sync<'_> {
                 return Err(Wrong::Later);
             }
             let card = self.card()?;
+            self.freed = opt_bool(&mark, FREED, false);
             if let d @ (Did::Sent(_) | Did::Deleted) = self.bring(card.as_ref(), &mark)? {
                 did = d;
             }
@@ -146,7 +148,7 @@ impl Sync<'_> {
         Ok(now)
     }
     fn bring(&mut self, card: Option<&Card>, mark: &[u8]) -> Result<Did, Wrong> {
-        let begun = opt_str(mark, "up").filter(|_| card.is_none_or(|c| opt_str(mark, "of") != Some(&identity(c))));
+        let begun = opt_str(mark, "up").filter(|u| !u.is_empty()).filter(|_| card.is_none_or(|c| opt_str(mark, "of") != Some(&identity(c))));
         if let Some(id) = begun {
             // (of a file that is not there any more)
             self.there.abort(self.key, id);
@@ -171,6 +173,8 @@ impl Sync<'_> {
                 self.there.put(c, &Body { len: c.size, open: &|| self.part_of(c, 0, c.size) })?;
             }
             Some(ends) => {
+                // (what an older version has moved is read in parts here, and none of those could be compared)
+                let c = &self.files.proven(c).map_err(|e| if e.code == NO_MATCHING_DOCUMENT { Wrong::Later } else { Wrong::File(e.msg.to_string()) })?;
                 let begun = opt_str(mark, "up").filter(|u| begun.is_none() && !u.is_empty());
                 self.in_parts(c, &ends, begun)?;
                 // The upload was begun with the tags and the lock that the file had then. What is there now is what was sent, whatever ETag it has
@@ -212,19 +216,20 @@ impl Sync<'_> {
         Ok(locked || !same)
     }
     /// Locks the file there at least as long and as firmly as here. A lock there that lasts longer stays: whoever set it may have meant that.
-    /// (Some servers keep only whole seconds.) True: something was missing.
+    /// So does a hold there, unless it was taken off here. (Some servers keep only whole seconds.) True: something was missing.
     fn lock(&self, c: &Card, t: &There) -> Result<bool, Wrong> {
-        let missing = c.lock.until.filter(|u| u.1 > now_ms()).filter(|(mode, end)| t.lock.until.is_none_or(|(m, e)| e + 999 < *end || m == Mode::Governance && *mode == Mode::Compliance));
+        let missing = c.lock.until.filter(|u| u.1 > locks::now()).filter(|(mode, end)| t.lock.until.is_none_or(|(m, e)| e + 999 < *end || m == Mode::Governance && *mode == Mode::Compliance));
         if let Some((mode, end)) = missing {
             // (neither the mode nor the time goes back)
-            let was = t.lock.until.filter(|u| u.1 > now_ms());
+            let was = t.lock.until.filter(|u| u.1 > locks::now());
             let mode = if was.is_some_and(|w| w.0 == Mode::Compliance) { Mode::Compliance } else { mode };
             self.there.lock_until(self.key, (mode, was.map_or(end, |w| w.1.max(end))))?;
         }
-        if c.lock.held != t.lock.held {
+        let hold = c.lock.held != t.lock.held && (c.lock.held || self.freed);
+        if hold {
             self.there.hold(self.key, c.lock.held)?;
         }
-        Ok(missing.is_some() || c.lock.held != t.lock.held)
+        Ok(missing.is_some() || hold)
     }
     fn part_of(&self, c: &Card, from: u64, to: u64) -> Option<Box<dyn Read>> {
         if from == to { Some(Box::new(std::io::empty())) } else { self.files.read(c, from, to).map(|r| r as Box<dyn Read>) }
@@ -246,7 +251,7 @@ impl Sync<'_> {
         r.map(|_| ()).map_err(here)
     }
     fn in_parts(&mut self, c: &Card, ends: &[u64], begun: Option<&str>) -> Result<(), Wrong> {
-        let there = match begun.filter(|b| !b.is_empty()) {
+        let there = match begun {
             Some(id) => self.there.parts(self.key, id, self.goes_on)?.map(|all| (id.to_string(), all)),
             None => None,
         };
@@ -258,35 +263,44 @@ impl Sync<'_> {
                 (id, Default::default())
             }
         };
-        let (mut from, mut etags, mut sums) = (0, vec![], Some(vec![]));
+        // What was sent before may have got lost there, or may be of an older version that couldn't compare it. Its ETags tell, if those of this
+        // place are MD5s: where files are encrypted with keys of the owner they are not, which the parts show that are sent now.
+        let (mut from, mut etags, mut sums, mut old, mut tells) = (0, vec![], vec![], false, None);
         for (i, to) in ends.iter().enumerate() {
             if !(self.goes_on)() {
                 return Err(Wrong::Later);
             }
             (self.progress)(from, c.size);
             let n = i as u32 + 1;
-            let sum = Cell::new(None);
-            etags.push(match has.get(&n).filter(|p| p.0 == to - from) {
+            let md5_of = |etag: &str| {
+                let (e, mut md5) = (etag.trim_matches('"'), [0; 16]);
+                (e.len() == 32 && unhex(e.as_bytes(), &mut md5).is_ok()).then_some(md5)
+            };
+            let (etag, sum) = match has.get(&n).filter(|p| p.0 == to - from) {
                 Some(p) => {
-                    // (an ETag that is no MD5 says nothing)
-                    let mut md5 = [0; 16];
-                    sum.set((p.1.trim_matches('"').len() == 32 && unhex(p.1.trim_matches('"').as_bytes(), &mut md5).is_ok()).then_some(md5));
-                    p.1.clone()
+                    old = true;
+                    (p.1.clone(), md5_of(&p.1))
                 }
-                None => self.there.part(self.key, &id, n, &Body { len: to - from, open: &|| Some(Box::new(Summed { from: self.part_of(c, from, *to)?, left: to - from, md5: Md5::new(), sum: &sum })) })?,
-            });
-            sums = sums.zip(sum.get()).map(|(all, s)| [all, s.to_vec()].concat());
+                None => {
+                    let sum = Cell::new(None);
+                    let etag = self.there.part(self.key, &id, n, &Body { len: to - from, open: &|| Some(Box::new(Summed { from: self.part_of(c, from, *to)?, left: to - from, md5: Md5::new(), sum: &sum })) })?;
+                    tells = Some(tells != Some(false) && md5_of(&etag) == sum.get());
+                    (etag, sum.get())
+                }
+            };
+            etags.push(etag);
+            sums.push(sum);
             from = *to;
         }
-        // Content that an older version has moved to cheaper storage can't be compared part by part (tiers/proof.rs). And what was sent before
-        // may have got lost there. So all of it is compared before it becomes a file.
-        if let Some(all) = sums
+        let whole = sums.into_iter().collect::<Option<Vec<_>>>().filter(|_| !old || tells != Some(false));
+        if let Some(all) = whole
             && c.etag.contains('-')
-            && c.etag != format!("{}-{}", hex(&md5(&all)), ends.len())
+            && c.etag != format!("{}-{}", hex(&md5(&all.concat())), ends.len())
         {
             self.there.abort(self.key, &id);
             self.begun("", "")?;
-            return Err(Wrong::File("What was sent is not what was stored here. It is sent anew when the file changes, or when all files are compared.".into()));
+            // (then all parts are sent in one go, and what they are is known for sure)
+            return Err(if old { Wrong::Later } else { Wrong::File("What was sent is not what was stored here. It is sent anew when the file changes, or when all files are compared.".into()) });
         }
         self.there.finish(self.key, &id, &etags)
     }

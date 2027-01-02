@@ -8,7 +8,7 @@ use crate::base::base64::base64;
 use crate::base::clock::{iso, now_ms};
 use crate::base::hash::{hex, md5};
 use crate::doors::files::events::post;
-use crate::doors::files::locks::{Lock, Mode};
+use crate::doors::files::locks::{self, Lock, Mode};
 use crate::doors::files::{Card, HEADERS};
 use crate::doors::s3::time_of_lock;
 use crate::doors::web_server::lock;
@@ -88,7 +88,7 @@ fn xml(s: &str) -> String {
 const LOCK: [&str; 3] = ["x-amz-object-lock-mode", "x-amz-object-lock-retain-until-date", "x-amz-object-lock-legal-hold"];
 fn locked(l: &Lock) -> Vec<(String, String)> {
     let mut o = vec![];
-    if let Some((mode, t)) = l.until.filter(|u| u.1 > now_ms()) {
+    if let Some((mode, t)) = l.until.filter(|u| u.1 > locks::now()) {
         o.push((LOCK[0].into(), mode.name().to_ascii_uppercase()));
         o.push((LOCK[1].into(), iso(t).replace("+00:00", "Z")));
     }
@@ -377,7 +377,8 @@ impl Remote {
                 return Ok(None);
             }
             let t = self.good(a)?;
-            self.ended(&t, "ListPartsResult")?;
+            // (this is about one file, and no reason to let all others wait)
+            self.ended(&t, "ListPartsResult").map_err(|w| if let Wrong::Down(why) = w { Wrong::File(why) } else { w })?;
             for p in t.split("<Part>").skip(1) {
                 if let (Some(n @ 1..=MOST_PARTS), Some(size), Some(etag)) = (tag(p, "PartNumber").and_then(|n| n.parse().ok()), tag(p, "Size").and_then(|n| n.parse().ok()), tag(p, "ETag")) {
                     all.insert(n, (size, unescape(etag)));
@@ -409,7 +410,9 @@ impl Remote {
     }
     /// (If this fails, the other side gives the upload up by itself some day.)
     pub(super) fn abort(&self, key: &str, id: &str) {
-        if let Ok(a) = self.small("DELETE", key, &format!("uploadId={}", escape(id, false)), &[], b"") {
+        // (a service could take a DELETE without an id for one of the file itself)
+        if !id.is_empty()
+            && let Ok(a) = self.small("DELETE", key, &format!("uploadId={}", escape(id, false)), &[], b"") {
             _ = self.read(a);
         }
     }

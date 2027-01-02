@@ -6,7 +6,7 @@
 use super::look::{TIME, of_card};
 use super::talk::Talk;
 use super::wire::{self, Attrs, Did, MOST_DATA, No, denied, failure, missing};
-use crate::base::clock::now_ms;
+use crate::base::clock::{dated, now_ms};
 use crate::base::hash::{Md5, hex};
 use crate::doors::files::room::{Coming, What};
 use crate::doors::files::{Card, Files, Piece, tiers};
@@ -17,7 +17,7 @@ use crate::doors::web_server::Sent;
 use crate::doors::web_server::lock;
 use crate::storage::blobs::{PIECE as PART, Writer};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ const BESIDE: usize = 64;
 /// fill the disk. This is for all files of one key or user together, and comes back little by little in this time.
 const ZEROS: u64 = 64 << 20;
 const AGAIN: Duration = Duration::from_secs(3600);
+/// What a connection to cheaper storage takes.
+const LINE: usize = 1 << 17;
 /// A file that nobody reads from for so long gives back the memory that made the next read faster.
 const IDLE: Duration = Duration::from_secs(5);
 /// A blob has so many bytes at the most, as when it comes over S3.
@@ -57,6 +59,10 @@ pub struct Reading {
     from: Option<(Box<dyn Read + Send>, u64)>,
     /// Of a file in cheaper storage: the block that was read last, which is right, and where it begins.
     block: Option<(u64, Vec<u8>)>,
+    /// The block that was found right without being kept, for lack of room: where it begins.
+    sure: Option<u64>,
+    /// Its card is as `Files::proven` gives it.
+    proven: bool,
     kept: Share,
     used: Instant,
     trace: Trace,
@@ -64,7 +70,7 @@ pub struct Reading {
 }
 impl Reading {
     fn new(files: Files, card: Card, trace: Trace, who: String) -> Reading {
-        Reading { files, card, from: None, block: None, kept: super::KEPT.of(who), used: Instant::now(), trace, sent: 0 }
+        Reading { files, card, from: None, block: None, sure: None, proven: false, kept: super::KEPT.of(who), used: Instant::now(), trace, sent: 0 }
     }
     /// Gives back what it has in memory, if it was not used just now.
     pub fn rest(&mut self) {
@@ -85,15 +91,18 @@ impl Reading {
             return Ok(None);
         }
         let mut b = vec![0; (len.min(MOST_DATA) as u64).min(self.card.size - at) as usize];
-        let holds = 2 * self.card.size.min(PART as u64) as usize;
+        // (what comes from elsewhere isn't read in pieces)
+        let holds = if self.card.far.is_some() { LINE } else { 2 * self.card.size.min(PART as u64) as usize };
         self.used = Instant::now();
         // (what comes back from there is known to be right at the end of a block, and a program may never read as far as that)
-        if let Some(n) = tiers::block_of(&self.card)
-            && self.kept.set(holds + n as usize)
-        {
-            self.read_blocks(at, &mut b, n)?;
-            self.sent += b.len() as u64;
-            return Ok(Some(b));
+        if let Some(n) = tiers::block_of(&self.card) {
+            if self.kept.set(holds + n as usize) {
+                self.read_blocks(at, &mut b, n)?;
+                self.sent += b.len() as u64;
+                return Ok(Some(b));
+            }
+            self.block = None;
+            self.make_sure(at, at + b.len() as u64, n)?;
         }
         let mut from = self.take(at)?;
         from.read_exact(&mut b)?;
@@ -113,6 +122,27 @@ impl Reading {
             Some((from, _)) => Ok(from),
             None => self.files.read(&self.card, at, self.card.size).map_or_else(|| failure("The file was replaced or deleted while it was read. Read it again."), Ok),
         }
+    }
+    /// Reads the blocks of this length that the bytes from..to are in, and keeps nothing of them: they are right, or this is an error.
+    fn make_sure(&mut self, from: u64, to: u64, len: u64) -> Did<()> {
+        for begin in (from / len * len..to).step_by(len as usize) {
+            let end = (begin + len).min(self.card.size);
+            if self.sure != Some(begin) {
+                let Some(mut all) = self.files.read(&self.card, begin, end) else { return failure("The file was replaced or deleted while it was read. Read it again.") };
+                if io::copy(&mut all, &mut io::sink())? < end - begin {
+                    return failure("The file is shorter than it was.");
+                }
+                self.sure = Some(begin);
+            }
+        }
+        Ok(())
+    }
+    /// Its bytes go into another file, so from now on each block of them can be compared.
+    fn prove(&mut self) -> Did<()> {
+        if !self.proven {
+            (self.card, self.proven) = (self.files.proven(&self.card)?, true);
+        }
+        Ok(())
     }
     /// Fills `b` from whole blocks of this length.
     fn read_blocks(&mut self, mut at: u64, mut b: &mut [u8], len: u64) -> Did<()> {
@@ -301,6 +331,7 @@ impl Writing {
             if at < kept
                 && let Some(old) = &mut self.old
             {
+                old.prove()?;
                 let Some(b) = old.read(at, (kept - at).min(MOST_DATA as u64) as usize)? else { return failure("The old file is shorter than it was.") };
                 self.add(&b)?;
                 continue;
@@ -384,7 +415,7 @@ impl Writing {
             size: self.at,
             etag: hex(&std::mem::replace(&mut self.md5, Md5::new()).done()),
             kind: kind(&self.key).into(),
-            at: now_ms(),
+            at: dated(),
             pieces: std::mem::take(&mut self.pieces),
             ..Card::default()
         };

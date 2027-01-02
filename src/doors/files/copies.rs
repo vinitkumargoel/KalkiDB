@@ -66,6 +66,8 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 /// A key is no longer held.
 static FREE: Condvar = Condvar::new();
+/// The field of a mark that says that the file is held no longer here, so that it is let go there too.
+const FREED: &str = "f";
 /// There is something for the keeper.
 static NEWS: Condvar = Condvar::new();
 /// So many marks wait in memory at most.
@@ -199,6 +201,27 @@ pub(super) fn before<'k>(files: &mut Files, d: Option<&[u8]>, bucket: &str, keys
         lock(&STATE).late.extend(marks);
     }
     copying
+}
+
+/// Notes that the hold of this file is taken off, in its marks that `before` has just written. Without that a hold there stays: someone else may
+/// have set it.
+pub(super) fn freed(files: &mut Files, d: Option<&[u8]>, key: &str) -> Res<()> {
+    let to: Vec<Target> = d.map(targets).unwrap_or_default().into_iter().filter(|t| t.may_want(key)).collect();
+    if to.is_empty() || files.replica {
+        return Ok(());
+    }
+    let one = |t: &Target| {
+        doc(|o| {
+            o.doc("q", &doc(|o| o.str("_id", &id_of(&t.id, key))));
+            o.doc("u", &doc(|o| o.doc("$set", &doc(|o| o.bool(FREED, true)))));
+        })
+    };
+    let all = V::array(to.iter().map(|t| V::own(DOC, one(t)))).b;
+    events::write(files, |o| {
+        o.str("update", COPIES);
+        o.raw(ARRAY, b"updates", &all);
+    })
+    .map(|_| ())
 }
 
 /// How far the copies of a file are, in S3's word for it. None: nobody copies it. `d`: the document of its bucket.

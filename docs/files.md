@@ -472,7 +472,7 @@ More fields: `prefix` copies only names that begin so. `deletes: true` deletes t
 - **If the other server refuses a file**, the rest goes on, and that file is tried again, at last every 15 minutes. `list` and the dashboard say which and why.
 - **Files that only the other server has** are never touched. `compare` looks through all files and sends what is missing or different there. It compares content, not headers and tags.
 - **Two servers may copy to each other.** What came as a copy is not copied on, so nothing goes in circles, nor from a second server to a third. If the same file is changed on both within moments, it can end up different on each: write it on one side.
-- **Locks** go along if the bucket there has locks too; otherwise it refuses locked files. A lock there never becomes shorter. For legal holds, the key there has to have the level `manage`.
+- **Locks** go along if the bucket there has locks too; otherwise it refuses locked files. A lock there never becomes shorter, and a legal hold that was put on the copy there stays; one that is taken off here is taken off there. For legal holds, the key there has to have the level `manage`.
 - **Only public addresses**, as for events. `--bucketCopiesTo 10.0.0.0/8` names private ones that are allowed.
 - The secret is kept as those of S3 keys are, and never shown. A copy of the server that is made from a backup copies to the same places: start it without a way to them, if you only want to look at it.
 

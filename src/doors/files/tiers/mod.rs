@@ -22,14 +22,15 @@ mod settings;
 pub use mover::start;
 pub use settings::{KEEPER, STANDARD, all, command};
 
-use super::{Card, Far};
+use super::{Card, Far, Files};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
 use crate::doors::web_server::lock;
 use std::io::{self, ErrorKind, Read};
-use std::sync::{LazyLock, Mutex};
+use std::collections::BTreeSet;
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 /// What someone hears who wants a file that can't be had now. The log and the page of the tiers say more.
 pub const AWAY: &str = "This file is in cheaper storage, which doesn't give it at the moment. Try again later.";
@@ -65,6 +66,54 @@ pub(super) fn read(srv: &Server, card: &Card, far: &Far, from: u64, to: u64) -> 
     mover::fails(&far.tier, &why);
     tell(&format!("a file in the cheaper storage {} could not be read: {why}", far.tier));
     err(HOST_UNREACHABLE, AWAY)
+}
+impl Files {
+    /// The card of content that bytes from its middle can be taken of for good: each block of it can be compared. What an older version has
+    /// moved has only its ETag, so it is read once as a whole, and gets the checksums of its blocks by that. If nothing says what the whole
+    /// was, the card comes back as it is. An error with NO_MATCHING_DOCUMENT: the file was replaced meanwhile.
+    pub fn proven(&mut self, card: &Card) -> Res<Card> {
+        static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+        static DONE: Condvar = Condvar::new();
+        struct Alone<'a>(&'a str);
+        impl Drop for Alone<'_> {
+            fn drop(&mut self) {
+                lock(&BUSY).remove(self.0);
+                DONE.notify_all();
+            }
+        }
+        let Some(far) = card.far.as_ref().filter(|_| block_of(card).is_none() && proof::ends_by_etag(card).is_some() && card.size > 0) else { return Ok(card.clone()) };
+        let mut busy = lock(&BUSY);
+        let waited = busy.contains(&far.name);
+        while busy.contains(&far.name) {
+            busy = DONE.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        busy.insert(far.name.clone());
+        drop(busy);
+        let _alone = Alone(&far.name);
+        // (whoever was first has read it for all)
+        if waited
+            && let Some(now) = self.version(&card.bucket, &card.key, card.version_id())?
+            && now.far.as_ref().is_some_and(|f| f.name == far.name)
+            && block_of(&now).is_some()
+        {
+            return Ok(now);
+        }
+        let mut all = self.open(card, 0, card.size)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "it was changed meanwhile"))?;
+        let (mut sums, mut b, mut left) = (proof::Sums::new(card.size), vec![0; 1 << 18], card.size);
+        while left > 0 {
+            let n = all.read(&mut b)?;
+            if n == 0 {
+                return err(DAMAGED, "the content of this file is shorter than its card says");
+            }
+            sums.add(&b[..n]);
+            left = left.saturating_sub(n as u64);
+        }
+        let (sums, block) = sums.done();
+        let far = Far { sums, block, ..far.clone() };
+        // (they are right also where they can't be noted, as on a member that isn't primary: then the next one reads it all again)
+        _ = self.swap_content(card, far.clone());
+        Ok(Card { far: Some(far), ..card.clone() })
+    }
 }
 fn told(e: &io::Error) -> String {
     match e.kind() {

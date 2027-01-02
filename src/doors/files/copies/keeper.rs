@@ -513,7 +513,7 @@ fn copy(srv: &Arc<Server>, l: &Arc<Lane>) {
                 *b = (n, of);
             }
         };
-        busy.3 = Some(Sync { files: &mut files, to: &l.to, there, bucket: &l.bucket, key: &key, goes_on: &|| l.goes_on(srv), progress: &progress }.run());
+        busy.3 = Some(Sync { files: &mut files, to: &l.to, there, bucket: &l.bucket, key: &key, goes_on: &|| l.goes_on(srv), freed: false, progress: &progress }.run());
     }
 }
 

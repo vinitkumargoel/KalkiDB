@@ -2,7 +2,7 @@
 //! all when the file is brought back and the object is deleted after that.
 //!
 //! A checksum of each block is in the card (`Far::sums`). Files that were moved before there were these have their ETag alone, which needs the
-//! whole content. The last bytes of a block are given out only when it is right, so whoever wants all of them gets an error instead. Who wants
+//! whole content: `Files::proven` gives them checksums of their blocks before anything of their middle is stored elsewhere. The last bytes of a block are given out only when it is right, so whoever wants all of them gets an error instead. Who wants
 //! some bytes from the middle of one has all of it read (`Within`).
 use super::super::Card;
 use crate::base::hash::{Md5, hex};
