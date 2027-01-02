@@ -93,13 +93,13 @@ function outHalf() {
   const rows = !p ? `<div class="x-empty"><span class="mark">${sign("stages")}</span><h2>Run the pipeline to see what comes out</h2><p class="help">You see the first 20 documents. ${inText() ? "" : "The eye beside a stage shows what it hands on. "}It stops after ${READ_TIME / 1000} seconds.</p></div>`
     : p.err ? `<div class="x-pad">${alert(esc(p.err))}</div>`
     : !p.docs.length ? `<div class="x-empty"><span class="mark">${sign("search")}</span><h2>No results</h2><p class="help">${P.after == null ? "The pipeline gives no documents." : "Nothing comes out here."}</p></div>`
-    : S.shape === "json" ? `<div class="x-cards">${p.docs.map((d, i) => X.docCard(d, i, false)).join("")}</div>` : `<div class="x-grid">${X.grid(p.docs, X.columnsOf(p.docs), false)}</div>`;
+    : S.shape === "json" ? `<div class="x-cards">${p.docs.map((d, i) => X.docCard(d, i, false)).join("")}</div>` : `<div class="x-grid">${X.grid(p.docs, X.columnsOf(p.docs, { hide: [], split: ['["_id"]'], wide: {}, first: [] }), false)}</div>`;
   return rows + (p && !p.err ? `<div class="pl-foot"><span class="help">${p.more ? `The first ${p.docs.length} documents` : many(p.docs.length, "document")} · ${num(Math.max(1, p.ms))} ms</span>${!inText() && P.list.some(s => s.on) && !P.counts ? `<button type="button" class="small x-with" data-act="plcount">${sign("sigma")}Count after each stage</button>` : ""}</div>` : "");
 }
 const outTop = () => `<h2>${shownName()}</h2><span class="x-gap"></span>${seg("Show results as", "plshape", { table: "Table", json: "JSON" }, S.shape === "json" ? "json" : "table")}`;
 function redrawOut() { const e = $("#piped"); if (!e) return; e.innerHTML = outHalf(); finish(e); $("#pltop").innerHTML = outTop() }
 
-const html = () => `<div class="pl"><form class="pl-form" data-form="pipe">${editHalf()}</form><section class="pl-out" aria-label="Result"><div class="x-bar" id="pltop">${outTop()}</div><div id="piped">${outHalf()}</div></section></div>`;
+const html = () => `<div class="pl">${panes("pipeline", `<form class="pl-form" data-form="pipe">${editHalf()}</form>`, `<section class="pl-out" aria-label="Result"><div class="x-bar" id="pltop">${outTop()}</div><div id="piped">${outHalf()}</div></section>`, { size: 460, least: 360, most: 900, name: "Width of the stages" })}</div>`;
 
 // ---- running ----
 const reads = all => all.filter(s => !/^\$(out|merge)$/.test([...s.keys()][0]));

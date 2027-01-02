@@ -1162,10 +1162,12 @@ const tests = {
     await p.run(`{ insert: "orders", documents: [${Array.from({ length: 90 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i} }`)}] }`, "shop");
     await p.screen("collections/shop/orders/pipeline");
     const stage = i => `.pl-stage[data-at="${i}"]`, run = () => p.click("button.main:text('Run')"), rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n);
+    await p.click(`${stage(0)} .pl-raw`);
     await p.fill(`${stage(0)} textarea`, '{ status: "paid" }');
     // another kind of stage for the second one, and one after it
     await p.click(`${stage(1)} .pl-op`);
     await p.click("#pop [data-arg='$group']");
+    await p.click(`${stage(1)} .pl-raw`);
     await p.fill(`${stage(1)} textarea`, '{ _id: "$status", n: { $sum: 1 } }');
     await p.click("[data-act=pladd]");
     await p.click("#pop [data-arg='$addFields']");
@@ -1218,6 +1220,13 @@ const tests = {
     await p.keyboard.press("Enter");
     await p.waitForSelector(".ds-hit mark:text('rain')");
     same([await p.locator(".ds-hit").count(), await p.locator(".ds-hit b:not(.ds-score b)").count()], [1, 0]);
+    await p.fill(".ds-bar [name=q]", "keeps light"); await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=1");
+    await p.selectOption(".ds-bar [name=how]", "all"); await p.waitForSelector(".x-empty:has-text('Nothing found')");
+    await p.fill(".ds-bar [name=q]", "cold days"); await p.selectOption(".ds-bar [name=how]", "phrase"); await p.waitForSelector(".ds-hit:has-text('Wool coat')");
+    await p.click("[data-act=dsonly]"); await p.fill("dialog .cb-field", "name"); await p.fill("dialog .cb-value", "Desk lamp"); await p.click("dialog .end button.main");
+    await p.waitForSelector(".x-empty:has-text('remove the filter')");
+    await p.click("[data-act=dsall]"); await p.waitForSelector(".ds-hit:has-text('Wool coat')");
     await p.run(`{ createSearchIndexes: "products", indexes: [{ name: "near", type: "vectorSearch", definition: { fields: [{ type: "vector", path: "v", numDimensions: 3, similarity: "cosine" }] } }] }`, "shop");
     await p.reload();
     await p.waitForSelector(".ds-bar");
@@ -1253,6 +1262,138 @@ const tests = {
     await q.waitForSelector(".x-other:has-text('products')");
     await q.waitForSelector(".x-item:has-text('Rain jacket')");
     await ended(q);
+  },
+
+  async "a filter with groups is built, and stages are filled in as forms"() {
+    const server = await serve(), p = await open(server), flat = t => t.replace(/\s+/g, " ");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i}, at: ISODate("2026-0${1 + i % 3}-05T00:00:00Z"), buyer: ${i % 5}, items: [{ sku: "s${i % 4}", n: ${i % 7} }, { sku: "s9", n: 1 }] }`)}] }`, "shop");
+    await p.run(`{ insert: "buyers", documents: [{ _id: 0, name: "Ada" }, { _id: 1, name: "Bo" }, { _id: 2, name: "Cy" }, { _id: 3, name: "Di" }, { _id: 4, name: "Ed" }] }`, "shop");
+    await p.screen("collections/shop/orders");
+    await p.waitForSelector("tr[data-row]");
+    // a filter goes through the tree unchanged, and what it can't show is not guessed
+    const round = t => p.evaluate(t => { const { treeOfFilter, filterOfTree } = V.collections.parts.filters, a = treeOfFilter(parseDoc(t)); return a && show(filterOfTree(a)) }, t);
+    for (const t of ['{ status: "paid", $or: [{ total: { $gt: 5 } }, { gift: true, n: 1 }] }', '{ $nor: [{ a: 1 }] }', '{ items: { $elemMatch: { sku: "s1", n: { $gte: 2 } } } }', '{ $and: [{ $or: [{ a: 1 }, { b: 2 }] }, { $or: [{ c: 3 }, { d: 4 }] }] }', '{ a: RegExp("^ab", "i") }', '{ tags: { $all: ["x", "y"] }, list: { $size: 2 } }'])
+      same(flat(await p.evaluate(t => show(parseDoc(t)), await round(t))).replace(/^\{ \$or: (.*), \$and: \[\{ \$or: (.*) \}\] \}$/, "{ $and: [{ $or: $1 }, { $or: $2 }] }"), t);
+    for (const t of ['{ $expr: { $eq: ["$a", 1] } }', '{ a: { $not: { $gt: 1 } } }', '{ $or: [{ $where: "1" }] }', '{ a: { $elemMatch: { $gt: 1 } } }']) same([t, await round(t)], [t, null]);
+    // built by hand: paid, and either over 50 or with an item of which there are at least 6
+    await p.click("#xbar [data-act=cbopen]");
+    const row = at => `dialog .cb-row[data-cbpath="${at}"]`, put = async (at, field, op, value) => { await p.fill(`${row(at)} .cb-field`, field); if (op) await p.selectOption(`${row(at)} .cb-op`, op); await p.fill(`${row(at)} .cb-value`, value) };
+    await put("0", "status", "", "paid");
+    await p.click("dialog [data-act=cbgroup][data-arg='sheet ']");
+    await put("1.0", "total", "gt", "50");
+    await p.click(`${row("1.1")} .cb-x`);
+    await p.click("dialog [data-act=cbitem][data-arg='sheet 1']");
+    await put("1.1.0", "n", "gte", "6");
+    await p.waitForSelector("#cbcount:has-text('6 of 60 documents match')");
+    await p.shot("filter-builder");
+    await p.fill(`${row("1.0")} .cb-value`, "many");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(`${row("1.0")} .err:has-text('whole number')`);
+    await p.fill(`${row("1.0")} .cb-value`, "50");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(".cb-chip");
+    same(await p.evaluate(() => S.filter), '{ status: "paid", $or: [{ total: { $gt: 50 } }, { items: { $elemMatch: { n: { $gte: 6 } } } }] }');
+    await p.waitForFunction(() => D.rows?.length === 6);
+    await p.click(".cb-chip [data-act=xunchip]");
+    await p.waitForFunction(() => D.rows?.length === 20);
+    // the values of a field are offered
+    await p.click(".x-chip >> nth=0"); await p.waitForSelector("#xoften :text('open')"); await p.keyboard.press("Escape");
+
+    // a pipeline without a line of text
+    await p.screen("collections/shop/orders/pipeline");
+    const stage = i => `.pl-stage[data-at="${i}"]`, field = (i, k) => `${stage(i)} [data-sf="${k}"]`, rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n), text = i => p.evaluate(i => parse(S.pipe)[i] && show(parse(S.pipe)[i]), i).then(flat);
+    await p.fill(`${stage(0)} .cb-field`, "total"); await p.selectOption(`${stage(0)} .cb-op`, "gte"); await p.fill(`${stage(0)} .cb-value`, "30");
+    same(await text(0), "{ $match: { total: { $gte: 30 } } }");
+    await p.click(`${stage(1)} .pl-op`); await p.click("#pop [data-arg='$group']");
+    await p.fill(field(1, "by 0 field"), "at"); await p.selectOption(field(1, "by 0 unit"), "month");
+    await p.click(`${stage(1)} [data-act=sfadd][data-arg="1 out"]`);
+    await p.fill(field(1, "out 1 field"), "total");
+    same(await p.inputValue(field(1, "out 1 name")), "sum_total");
+    await p.fill(field(1, "out 1 name"), "revenue");
+    same(await text(1), '{ $group: { _id: { $dateTrunc: { date: "$at", unit: "month" } }, count: { $sum: 1 }, revenue: { $sum: "$total" } } }');
+    await p.click("[data-act=pladd]"); await p.click("#pop [data-arg='$sort']");
+    same(await p.evaluate(() => [...document.querySelectorAll('.pl-stage[data-at="2"] datalist option')].map(o => o.value)), ["_id", "count", "revenue"]);
+    await p.fill(field(2, "rows 0 field"), "revenue");
+    await p.click("button.main:text('Run')"); await rows(3);
+    await p.shot("pipeline-forms");
+    // one that is not complete says so, and nothing runs
+    await p.fill(field(1, "out 1 name"), "");
+    await p.click("button.main:text('Run')");
+    await p.waitForSelector(`${stage(1)}.wrong .err:has-text('Name the result')`);
+    await p.fill(field(1, "out 1 name"), "revenue");
+    await p.waitForSelector(`${stage(1)}.wrong`, { state: "detached" });
+    // dragged by its number, from the third place to the first
+    const from = await p.locator(`${stage(2)} .pl-grip`).boundingBox(), to = await p.locator(stage(0)).boundingBox();
+    await p.mouse.move(from.x + 8, from.y + 8); await p.mouse.down(); await p.mouse.move(from.x + 8, to.y + 60, { steps: 4 }); await p.mouse.move(from.x + 8, to.y + 4, { steps: 4 }); await p.mouse.up();
+    same(await p.evaluate(() => parse(S.pipe).map(s => [...s.keys()][0])), ["$sort", "$match", "$group"]);
+    // joined with another collection, whose fields are offered
+    await p.evaluate(() => ACT.xpipeline("[{ $lookup: { from: 'orders', localField: 'buyer', foreignField: '_id', as: 'who' } }, { $unwind: '$who' }]"));
+    await p.selectOption(field(0, "from"), "buyers");
+    await p.waitForSelector("#sfo-0 option[value=name]", { state: "attached" });
+    await p.click("button.main:text('Run')"); await rows(20);
+    await p.waitForSelector("#piped :text('Ada')");
+    // what a form can't say stays text
+    await p.evaluate(() => ACT.xpipeline("[{ $group: { _id: null, n: { $sum: { $multiply: ['$total', 2] } } } }]"));
+    await p.waitForSelector(`${stage(0)} textarea`);
+    await p.click(`${stage(0)} .pl-raw`); await p.toast("more than the form can show");
+    await ended(p);
+  },
+
+  async "two people change one document, and changes to many are undone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20 }, (_, i) => `{ _id: ${i}, status: "open", total: ${i}, tags: ["a"], who: { name: "Ada", city: "Oslo", tel: "1", mail: "m", a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 } }`)}] }`, "shop");
+    await p.screen("collections/shop/orders");
+    const one = (id, coll = "orders") => p.evaluate(async ([id, coll]) => { const d = (await cmd("shop", { find: coll, filter: { _id: id } })).cursor.firstBatch[0]; return d ? show(d) : null }, [id, coll]), value = k => `#xdoc [data-value='${k}']`;
+    await p.waitForSelector("tr[data-row]");
+    await p.evaluate(() => act("doc", "1"));
+    // a field is found, and one is added in its place
+    await p.fill("#xdocq", "oslo");
+    same(await p.locator("#xdocfields [data-value]").count(), 1);
+    await p.fill("#xdocq", "");
+    await p.click("#xdocfields [data-act=xaddfield] >> nth=-1");
+    await p.fill(".x-new [name=name]", "total"); await p.keyboard.press("Enter");
+    await p.waitForSelector(".x-new .err:has-text('already')");
+    await p.fill(".x-new [name=name]", "note"); await p.keyboard.press("Enter");
+    await p.fill(value('["note"]'), "mine");
+    await p.fill(value('["status"]'), "paid");
+    await p.click("[data-act=xreview]");
+    await p.waitForSelector("dialog .p-diff ins:has-text('note')");
+    await p.click("dialog .end [data-act=cancel]");
+    // meanwhile someone else has changed it: both are kept, and where both changed the same the person chooses
+    await p.run(`{ update: "orders", updates: [{ q: { _id: 1 }, u: { $set: { status: "sent", total: 99 } } }] }`, "shop");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector("dialog .x-merge fieldset:has-text('sent')");
+    await p.shot("document-merge");
+    await p.check("dialog [value=theirs]");
+    await p.click("dialog .end button.main");
+    await p.toast("with the changes of both");
+    const now = await one(1);
+    same([/status: "sent"/.test(now), /total: 99/.test(now), /note: "mine"/.test(now)], [true, true, true]);
+    await p.click("[data-act=xclosedoc]");
+    // chosen documents are changed together, and it is undone; one that was changed since stays
+    for (const i of [2, 3, 4]) await p.evaluate(i => document.querySelector(`[data-mark="${i}"]`).click(), i);
+    await p.click("[data-act=bulkmarked]");
+    await p.selectOption(".bulk-row [name=does]", "$push"); await p.fill(".bulk-row [name=field]", "tags"); await p.fill(".bulk-row [name=value]", "vip");
+    await p.waitForSelector("#bulkseen ins:has-text('vip')");
+    await p.click("dialog .end button.main"); await p.toast("3 documents changed");
+    same(/tags: \["a", "vip"\]/.test(await one(3)), true);
+    await p.click("#toast [data-act=xundo]"); await p.toast("Undone");
+    same(/tags: \["a"\]/.test(await one(3)), true);
+    // a pipeline is tried by the server before it is run
+    await p.evaluate(() => ACT.xquery("{ total: { $gte: 18 } }", "")); await p.waitForFunction(() => D.rows?.length === 3);
+    await p.click(".bulk-open"); await p.click("#pop [data-act=bulkupdate]");
+    await p.click("[data-act=bulkway][data-arg=text]"); await p.fill("[name=change]", "[{ $set: { twice: { $multiply: ['$total', 2] } } }]");
+    await p.waitForSelector("#bulkseen ins:has-text('198')");
+    await p.click("dialog [data-act=cancel] >> nth=0");
+    // what was deleted comes back
+    await p.click(".bulk-open"); await p.click("#pop [data-act=bulkdelete]");
+    await p.fill("dialog [name=name]", "orders"); await p.click("dialog .end button.danger"); await p.toast("3 documents deleted");
+    same(await one(18), null);
+    await p.click("#toast [data-act=xundo]"); await p.toast("Undone");
+    same((await one(18)) != null, true);
+    await ended(p);
   },
 
   async "documents come in from JSON and CSV files, and all of them go out again"() {

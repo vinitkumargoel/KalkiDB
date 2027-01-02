@@ -7,7 +7,7 @@ const X = V.collections.parts, KEEP = 25;
 SIGNS.alike ??= '<circle cx="8" cy="9" r="4.500"/><circle cx="16.500" cy="15.500" r="4"/><path d="M11.800 11.500l1.500 1.500"/>';
 SIGNS.dice ??= '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8.500 8.500v.01M15.500 8.500v.01M12 12v.01M8.500 15.500v.01M15.500 15.500v.01" stroke-width="2.400"/>';
 /** What is asked and what came. `hits`: { doc, score, marks } of each; the documents alone are D.rows, which is where the panel finds them. */
-const fresh = place => ({ place, kind: "", index: "", text: "", path: "", fuzzy: true, like: "", filter: "", hits: null, wrong: "", ms: 0, of: null, asked: null });
+const fresh = place => ({ place, kind: "", index: "", text: "", path: "", how: "any", fuzzy: true, like: "", filter: "", hits: null, wrong: "", ms: 0, of: null, asked: null });
 let Q = fresh("");
 const indexes = kind => (D.si?.at === ns() ? D.si.all : []).filter(i => !kind || i.type === kind);
 const indexNow = () => indexes(Q.kind).find(i => i.name === Q.index) || indexes(Q.kind)[0];
@@ -32,7 +32,9 @@ async function question() {
   const i = indexNow(), beside = (score, more = {}) => ({ $project: { _id: 0, doc: "$$ROOT", score: { $meta: score }, ...more } });
   if (i.type === "search") {
     const path = Q.path || { wildcard: "*" };
-    return [{ $search: { index: i.name, text: { query: Q.text, path, ...Q.fuzzy && { fuzzy: { maxEdits: 1, prefixLength: 2 } } }, highlight: { path } } }, { $limit: KEEP }, beside("searchScore", { marks: { $meta: "searchHighlights" } })];
+    const filter = parseDoc(Q.filter, "A filter"), text = query => ({ query, path, ...Q.fuzzy && { fuzzy: { maxEdits: 1, prefixLength: 2 } } }), words = Q.text.match(/[\p{L}\p{N}]+/gu) || [Q.text];
+    const how = Q.how === "phrase" ? { phrase: { query: Q.text, path } } : Q.how === "all" && words.length > 1 ? { compound: { must: words.map(w => ({ text: text(w) })) } } : { text: text(Q.text) };
+    return [{ $search: { index: i.name, ...how, highlight: { path } } }, ...filter.size ? [{ $match: filter }] : [], { $limit: KEEP }, beside("searchScore", { marks: { $meta: "searchHighlights" } })];
   }
   const v = vectorAt(i), filter = parseDoc(Q.filter, "A filter");
   let queryVector, of = null;
@@ -47,6 +49,7 @@ async function question() {
   Q.of = of;
   return [{ $vectorSearch: { index: i.name, path: v.path, queryVector, numCandidates: 20 * KEEP, limit: KEEP + (of ? 1 : 0), ...filter.size && { filter } } }, beside("vectorSearchScore")];
 }
+const only1 = text => anew(() => { Q.filter = text; bar2(); return Q.kind === "search" ? Q.text && seek() : Q.like && seek() });
 let turn = 0;
 async function ask1() {
   const mine = ++turn, place = ns(), from = performance.now();
@@ -85,14 +88,16 @@ function answers() {
   }
   const near = Q.of && X.titleOf(Q.of);
   const line = `<div class="ds-line"><span class="help">${Q.hits.length === KEEP ? `The best ${KEEP}` : many(Q.hits.length, "document")}${near ? ` most like <b>${near.html}</b>` : ""} · ${num(Math.max(1, Q.ms))} ms</span><button type="button" class="link small" data-act="dspipe">Open as a pipeline</button></div>`;
-  if (!Q.hits.length) return `<div class="x-empty"><span class="mark">${sign("search")}</span><h2>Nothing found</h2><p class="help">${Q.kind !== "search" ? "No other document has a vector there that passes the filter." : Q.fuzzy ? "Try another word, or look in all fields." : "Try another word, or allow typing errors."}</p></div>`;
+  if (!Q.hits.length) return `<div class="x-empty"><span class="mark">${sign("search")}</span><h2>Nothing found</h2><p class="help">${Q.kind !== "search" ? "No other document has a vector there that passes the filter." : Q.filter ? "Try another word, or remove the filter." : Q.how !== "any" ? "Try any of the words instead." : Q.fuzzy ? "Try another word, or look in all fields." : "Try another word, or allow typing errors."}</p></div>`;
   return `${line}${Q.hits.map((h, i) => hit(h, i, Q.hits[0].score)).join("")}`;
 }
+const HOWS = { any: "any of the words", all: "all of the words", phrase: "exactly this phrase" };
+const inWords = text => { try { return X.filters.inShort(X.filters.treeOfFilter(parseDoc(text))) } catch { return text } };
 function bar1() {
   const i = indexNow(), kinds = [["search", "Words"], ["vectorSearch", "Similar"]].filter(([k]) => indexes(k).length), all = indexes(Q.kind), words = Q.kind === "search", filters = filtersOf(i);
   const pick = all.length > 1 ? `<label class="ds-pick"><span>Index</span><select name="index" data-dsindex>${all.map(x => `<option ${x === i ? "selected" : ""}>${esc(x.name)}</option>`).join("")}</select></label>` : "";
   return `<form class="ds-bar" data-form="dsfind"><div class="ds-ask">${kinds.length > 1 ? seg("Search by", "dskind", Object.fromEntries(kinds), Q.kind) : ""}<label class="with">${sign(words ? "search" : "alike")}<input type="search" name="q" value="${esc(words ? Q.text : Q.like)}" placeholder="${words ? `Words in ${esc(plain(S.coll))}` : "The _id of a document, or a vector: [0.1, …]"}" aria-label="${words ? "Words to search for" : "A document or a vector"}" autocomplete="off" spellcheck="false"></label>${words ? "" : signBtn("dsany", "dice", "Take a random document", "", "ds-any")}<button class="main">Search</button></div>
-<div class="ds-how">${words ? `<label class="ds-pick"><span>In</span><select name="path"><option value="">all fields</option>${wordFields(i).map(f => `<option value="${esc(f)}" ${f === Q.path ? "selected" : ""}>${esc(plain(f))}</option>`).join("")}</select></label>` : ""}${pick}${words ? `<label class="check"><input type="checkbox" name="fuzzy" ${Q.fuzzy ? "checked" : ""}>Allow typing errors</label>` : filters.length ? `<label class="ds-filter"><span>Only where</span><input name="filter" class="mono" value="${esc(Q.filter)}" placeholder="{ ${esc(filters[0])}: … }" title="By ${esc(filters.join(", "))}" autocomplete="off" spellcheck="false"></label>` : `<span class="help">Compares ${esc(plain(vectorAt(i)?.path || ""))}, ${num(Number(vectorAt(i)?.numDimensions || 0))} numbers each</span>`}</div></form>`;
+<div class="ds-how">${words ? `<label class="ds-pick"><span>In</span><select name="path"><option value="">all fields</option>${wordFields(i).map(f => `<option value="${esc(f)}" ${f === Q.path ? "selected" : ""}>${esc(plain(f))}</option>`).join("")}</select></label>` : ""}${pick}${words ? `<label class="ds-pick"><span>Find</span><select name="how">${Object.entries(HOWS).map(([k, t]) => `<option value="${k}" ${k === Q.how ? "selected" : ""}>${t}</option>`).join("")}</select></label>` : ""}${words || filters.length ? Q.filter ? `<span class="ds-only x-chip"><button type="button" data-act="dsonly" aria-haspopup="dialog" title="${esc(Q.filter)}">Only where <b>${esc(plain(inWords(Q.filter)))}</b></button><button type="button" data-act="dsall" aria-label="Remove the filter">${sign("close")}</button></span>` : `<button type="button" class="small ghost x-with" data-act="dsonly" aria-haspopup="dialog">${sign("filter")}Only where…</button>` : ""}${words ? `<label class="check"><input type="checkbox" name="fuzzy" ${Q.fuzzy && Q.how !== "phrase" ? "checked" : ""} ${Q.how === "phrase" ? "disabled" : ""}>Allow typing errors</label>` : `<span class="help">Compares ${esc(plain(vectorAt(i)?.path || ""))}, ${num(Number(vectorAt(i)?.numDimensions || 0))} numbers each</span>`}</div></form>`;
 }
 function redraw() { const e = $("#dshits"); if (!e) return; e.removeAttribute("aria-busy"); e.innerHTML = answers(); finish(e) }
 function html() {
@@ -101,21 +106,24 @@ function html() {
   return `<div class="x-docs ds"><div class="x-left">${bar1()}<div class="ds-hits" id="dshits">${answers()}</div></div>${X.docAside()}</div>`;
 }
 
-const keepWords = f => { if (!f) return; const q = f.elements.q.value.trim(); if (Q.kind === "search") { Q.text = q; Q.path = f.elements.path.value; Q.fuzzy = f.elements.fuzzy.checked } else { Q.like = q; Q.filter = f.elements.filter?.value.trim() || "" } };
+const keepWords = f => { if (!f) return; const q = f.elements.q.value.trim(); if (Q.kind === "search") { Q.text = q; Q.path = f.elements.path.value; Q.how = f.elements.how.value; if (!f.elements.fuzzy.disabled) Q.fuzzy = f.elements.fuzzy.checked } else Q.like = q };
 const bar2 = () => { const f = $(".ds-bar"); if (f) { f.outerHTML = bar1(); finish($(".ds")) } };
 /** The results go when something else is asked for; what was changed in the panel isn't lost without a word. */
 const anew = then => X.leave(() => { X.closeDoc(); return then() });
 FORMS.dsfind = () => { const f = $(".ds-bar"); keepWords(f); if (!(Q.kind === "search" ? Q.text : Q.like)) return f.elements.q.focus(); return anew(seek) };
 Object.assign(ACT, {
-  dskind: k => anew(() => { keepWords($(".ds-bar")); ++turn; Q.kind = k; Q.index = ""; Q.hits = Q.asked = null; Q.wrong = ""; D.rows = null; bar2(); redraw(); $(".ds-bar [name=q]").focus() }),
-  dslike: i => anew(() => { const id = Q.hits[i].doc.get("_id"); Q.kind = "vectorSearch"; Q.index = ""; Q.like = id instanceof Id ? id.hex : typeof id === "string" ? id : show(id); bar2(); return seek() }),
+  dskind: k => anew(() => { keepWords($(".ds-bar")); ++turn; Q.kind = k; Q.index = Q.filter = ""; Q.hits = Q.asked = null; Q.wrong = ""; D.rows = null; bar2(); redraw(); $(".ds-bar [name=q]").focus() }),
+  dslike: i => anew(() => { const id = Q.hits[i].doc.get("_id"); if (Q.kind !== "vectorSearch") Q.filter = ""; Q.kind = "vectorSearch"; Q.index = ""; Q.like = id instanceof Id ? id.hex : typeof id === "string" ? id : show(id); bar2(); return seek() }),
   dsany: () => anew(async () => { keepWords($(".ds-bar")); const path = vectorAt(indexNow())?.path, d = (await siSample()).find(d => d.has("_id") && isVector(getPath(d, path))); if (!d) return say(`None of 20 random documents has a vector in ${path}.`); const id = d.get("_id"); Q.like = id instanceof Id ? id.hex : typeof id === "string" ? id : show(id); bar2(); return seek() }),
+  dsonly: () => { keepWords($(".ds-bar")); return X.filters.open({ title: "Only where", text: Q.filter, yes: "Use this filter", only: Q.kind === "search" ? null : filtersOf(indexNow()), done: text => only1(text) }) },
+  dsall: () => { keepWords($(".ds-bar")); return only1("") },
   dspipe: async () => { const p = await question(); p[p.length - 1] = { $addFields: { score: p.at(-1).$project.score } }; X.pipeTools.use(`[\n${p.map(s => "  " + show(s)).join(",\n")}\n]`); return ACT.xtab("pipeline") },
 });
 document.addEventListener("change", e => {
   const t = e.target, f = t.form;
   if (!f?.matches(".ds-bar") || t.name === "q") return;
   if (t.name === "index") { const to = t.value; keepWords(f); Q.index = to; Q.path = Q.filter = ""; bar2() }
+  else if (t.name === "how") { keepWords(f); bar2(); $(".ds-bar [name=how]").focus() }
   if ($(".ds-bar [name=q]").value.trim()) FORMS.dsfind();
 });
 X.redrawHits = () => { if (S.tab === "search" && Q.hits) { Q.hits.forEach((h, i) => h.doc = D.rows[i] || h.doc); redraw() } };
