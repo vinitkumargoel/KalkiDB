@@ -114,6 +114,19 @@ They are functions in `src/doors/web/ui.js` that return HTML, with their look in
 | Not yet here | `soon()` | Grey fields in place of what the server has not answered yet |
 | Nothing yet | `empty(sign, title, text, buttons)` | Says what goes here, and has the one action that fills it |
 
+For screens that ask or show a lot, `parts.js` has more, with its look in `parts.css`:
+
+| What | Function | When |
+| --- | --- | --- |
+| Dialog in steps | `guide(title, pages, yes, done)` | More than about six fields, or answers that decide what is asked next. The last step shows all of it once more. Each step is checked when one leaves it |
+| Parts of a form | `formPart(title, help, body, { now })` | A long form: what it is about at the left, its fields at the right. With `now` it is folded, and that text says what is set in it |
+| Not saved yet | `<form data-form="…" data-keep>` with `keepBar()` at its end | Settings on a page. It counts what has changed, and nobody loses that by going elsewhere |
+| Two panes | `panes(key, a, b, { side, size, fold })` | A list or a tree beside what it opens. The browser keeps the width |
+| Selected | `pickBar(n, word, actions, off)` | What one can do with the rows that are ticked |
+| Filters | `chipRow(all, clear)` | What a list is filtered by, each with a cross |
+| What changes | `textDiff(before, after)` | Before a document, a policy or settings are saved |
+| One after another | `stepList(steps)` | A few numbered things to do, or that will happen |
+
 - **Search** is one field, the kinds at the left (above the results in a window of up to 960 px), results in groups, and what the chosen one is at the right; on a phone, three dots at a result bring that up. Whatever a person can go to or start is in it: add
   a page to `ABOUT` and a command to `COMMANDS` in `search.js`.
 - **Steps**, as in Connect, are numbered: a title, one line of help and at most one block of code, with its file or program above it. What is to be filled in is marked. What is filled into them stands beside them, and is folded into one line on a phone.
