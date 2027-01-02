@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::engine::exec::document::{key_met, told};
+use crate::engine::exec::later::Later;
 use crate::engine::exec::find::matches;
 use crate::engine::exec::near::Rings;
 use crate::engine::exec::planning::{aim, make_plan};
@@ -44,6 +45,8 @@ pub struct Cursor {
     careful: bool,
     /// It gives a random part of the collection.
     lot: Option<Box<Lot>>,
+    /// Its documents are tested or used when the collection is no longer locked.
+    pub(super) later: Option<Box<Later>>,
 }
 /// What a sort has left to a cursor, and what a $near adds to while it is read.
 #[derive(Default)]
@@ -76,7 +79,7 @@ impl Cursor {
     /// One that gives all that this way leads to.
     fn new(c: Arc<Coll>, q: Query, plan: Plan, scan: Scan) -> Cursor {
         let pace = Pace { seen: 0, told: 0, next: cols::LEAST as u64 / 4, resumed: false };
-        Cursor { c, q, plan, quick: None, scan, order: Order::default(), skip: 0, left: -1, rids: false, done: false, size: (usize::MAX, usize::MAX), pace, careful: work::careful(), lot: None }
+        Cursor { c, q, plan, quick: None, scan, order: Order::default(), skip: 0, left: -1, rids: false, done: false, size: (usize::MAX, usize::MAX), pace, careful: work::careful(), lot: None, later: None }
     }
     pub fn open(db: &Db, c: Arc<Coll>, q: Query, run: &mut Run) -> Res<Cursor> {
         Cursor::joined(db, c, q, run, None)
@@ -105,6 +108,7 @@ impl Cursor {
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
+        let later = Later::of(&mut q);
         let mut plan = make_plan(db, &c, &q, run)?;
         let only = join.map(|j| j.pick(db, &c, &q, &plan, run)).transpose()?.flatten();
         let mut scan = Scan::new(plan.access.clone(), &q);
@@ -121,7 +125,7 @@ impl Cursor {
             Box::new(m)
         });
         let (skip, left) = (q.skip, if q.limit > 0 { q.limit } else { -1 });
-        let mut cu = Cursor { quick, skip, left, ..Cursor::new(c, q, plan, scan) };
+        let mut cu = Cursor { quick, skip, left, later, ..Cursor::new(c, q, plan, scan) };
         if let Some(other) = cu.plan.other.take() {
             cu.attempt(db, run, *other)?;
             if cu.order.list.is_some() {
@@ -175,7 +179,7 @@ impl Cursor {
     /// whoever reads the newest versions on the strength of this asks outdated() again under each lock.
     pub fn places(&self, run: &Run) -> Res<Option<usize>> {
         let Cursor { scan, order: Order { list, rings, .. }, skip, left, rids, .. } = self;
-        let plain = matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
+        let plain = self.later.is_none() && matches!(scan.access[..], [Access::Scan { back: false }]) && list.is_none() && rings.is_none() && !scan.tail && !scan.keys && !scan.sorts;
         let fresh = !scan.at.begun && !matches!(scan.access[..], [Access::Records(_)]) && scan.branch == 0 && !scan.done && !self.done;
         let all = *skip == 0 && *left == -1 && !rids && !self.tells();
         if !plain || !fresh || !all || self.c.capped.is_some() {
@@ -218,7 +222,7 @@ impl Cursor {
     pub fn leap(&mut self, path: &str, last: bool, run: &mut Run) -> Res<()> {
         let Cursor { q, scan, .. } = self;
         let [Access::Index { name, dedup: false, .. }] = &scan.access[..] else { return Ok(()) };
-        if run.view.is_some() || self.order.list.is_some() || self.skip > 0 || self.left >= 0 || scan.keys || q.asks != 0 || q.filter.has_expr() || !plan::filter_fields(&q.filter, &mut vec![]) {
+        if run.view.is_some() || self.later.is_some() || self.order.list.is_some() || self.skip > 0 || self.left >= 0 || scan.keys || q.asks != 0 || q.filter.has_expr() || !plan::filter_fields(&q.filter, &mut vec![]) {
             return Ok(());
         }
         let d = self.c.look()?;
@@ -284,9 +288,13 @@ impl Cursor {
         }
         err(QUERY_PLAN_KILLED, format!("collection dropped. UUID {uuid}"))
     }
-    /// Gives matching documents to f until it says stop or the query ends (then `done` is set).
-    pub fn each(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
-        let _as_begun = work::Careful::is(self.careful);
+    pub(super) fn as_begun(&self) -> work::Careful {
+        work::Careful::is(self.careful)
+    }
+    /// Gives matching documents to f until it says stop or the query ends (then `done` is set), with the collection locked while f looks at
+    /// one. See `each`.
+    pub(super) fn each_locked(&mut self, db: &Db, run: &mut Run, f: &mut dyn FnMut(u32, &[u8]) -> Res<bool>) -> Res<()> {
+        let _as_begun = self.as_begun();
         self.move_on();
         let mut go = true;
         let tell = self.tells();

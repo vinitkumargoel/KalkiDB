@@ -4,7 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::aggregate::may_modify;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
 use crate::commands::cmd::context::Cx;
-use crate::commands::cmd::writes::{changed_by, modification, no_expr, put, refused, series, tweak, upsert, writable};
+use crate::commands::cmd::writes::{Ahead, changed_by, modification, no_expr, put, refused, series, tweak, upsert, writable};
 use crate::commands::cmd::find::fits_positional;
 use crate::engine::exec::{self, Query, find_coll};
 use crate::engine::search::absent;
@@ -56,6 +56,25 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         oplog::marks(if new { oplog::MODIFY | oplog::AFTER } else { oplog::MODIFY });
     }
     let (changed, largest) = (std::cell::Cell::new(false), cx.sess.largest);
+    let tells = cx.srv.db.log.replicated();
+    // the new document, and what the answer shows of it or of the old one
+    let make = |old: &[u8]| {
+        let x = u.as_ref().map(|u| u.change(old, &q.filter, tells)).transpose()?;
+        let (shown, by) = match &x {
+            Some(x) if new => (&x.doc[..], &M::True),
+            _ => (old, &q.filter),
+        };
+        if let Some(most) = largest.filter(|n| x.as_ref().is_some_and(|x| x.doc.len() > *n)) {
+            return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {most}, which is the most that the trail of changes can hold"));
+        }
+        let mut value = vec![];
+        if proj.is_some() {
+            exec::emit(shown, &proj, by, &mut value)?;
+        }
+        let size = x.as_ref().map_or(0, |x| x.doc.len()) + value.len();
+        Ok(((x, value), size))
+    };
+    let ahead = Ahead::new(u.as_ref().map_or(0, |u| u.load()).saturating_add(proj.as_ref().map_or(0, |p| p.load())), b.len(), &make);
     loop {
         let mark = o.len();
         let mut hit = false;
@@ -63,7 +82,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         absent(&q.filter, coll.as_ref(), &ns)?;
         if let Some(c) = coll {
             let db = &cx.srv.db;
-            hit = exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| {
+            hit = exec::change_one(db, &c, &q, &mut cx.run, &ahead, &mut |d, rid, old| {
                 o.truncate(mark); // it may have had to wait and start over
                 let l = o.begin_el(DOC, b"lastErrorObject");
                 o.i32("n", 1);
@@ -72,13 +91,13 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 }
                 o.end(l);
                 let Some(u) = &u else {
-                    o.raw(DOC, b"value", &[]);
-                    exec::emit(old, &proj, &q.filter, o)?;
+                    let value = if proj.is_some() { ahead.take(rid, old)?.1 } else { vec![] };
+                    o.raw(DOC, b"value", if proj.is_some() { &value } else { old });
                     return d.remove(rid, old);
                 };
                 // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
                 // refuse the command has to come before the change.
-                if largest.is_none() && (!new || proj.is_none()) {
+                if largest.is_none() && (!new || proj.is_none()) && !(proj.is_some() && exec::Ahead::long(&ahead, old)) {
                     let at = o.len();
                     if !new {
                         o.raw(DOC, b"value", &[]);
@@ -93,13 +112,15 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                     }
                     o.truncate(at);
                 }
-                let (doc, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
-                if let Some(most) = largest.filter(|n| doc.len() > *n) {
-                    return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {most}, which is the most that the trail of changes can hold"));
-                }
+                let mut value = vec![];
+                let made = || {
+                    let (x, v) = ahead.take(rid, old)?;
+                    value = v;
+                    x.map_or_else(|| bad("there is no update"), Ok)
+                };
+                let (doc, wrote) = changed_by(d, u, rid, old, made).map_err(|e| refused(e, by.0))?;
                 changed.set(doc != old);
-                o.raw(DOC, b"value", &[]);
-                exec::emit(if new { &doc } else { old }, &proj, if new { &M::True } else { &q.filter }, o)?;
+                o.raw(DOC, b"value", if proj.is_some() { &value } else if new { &doc } else { old });
                 put(d, rid, old, &doc, (wrote, u.replaces(old)), by)?;
                 Ok(())
             })

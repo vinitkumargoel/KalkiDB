@@ -602,6 +602,15 @@ impl Ex {
         let own = match self {
             Ex::Js(_) => MUCH,
             Ex::Call(f) if matches!(f.op.name, "$map" | "$filter" | "$reduce" | "$range") => MUCH,
+            // each goes through the whole of a large array or text, and some compare all that is in it
+            Ex::Call(f)
+                if matches!(
+                    f.op.name,
+                    "$sortArray" | "$setUnion" | "$setIntersection" | "$setDifference" | "$setEquals" | "$setIsSubset" | "$zip" | "$regexFindAll" | "$regexFind" | "$regexMatch" | "$replaceAll" | "$split" | "$objectToArray" | "$arrayToObject"
+                ) =>
+            {
+                MUCH / 8
+            }
             _ => 1,
         };
         self.parts().into_iter().fold(own, |n, x| n.saturating_add(x.load()))

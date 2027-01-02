@@ -18,10 +18,10 @@ use crate::storage::spec::Kind;
 use crate::storage::store::{Coll, Data, Db, Step};
 use crate::types::bson::*;
 use crate::types::collation;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-
+use std::time::{Duration, Instant};
 
 /// Transactions can't write to capped collections.
 fn no_capped(c: &Coll) -> Res<()> {
@@ -125,20 +125,114 @@ fn may_go(db: &Db, d: &Data, rid: u32) -> Res<()> {
 fn sure() -> Res<()> {
     if work::careful() && !work::named() { work::intact() } else { Ok(()) }
 }
+/// What a command makes of a document before it changes it, while the collection is not locked: that can take long.
+pub trait Ahead {
+    /// Could it take long for this one?
+    fn long(&self, doc: &[u8]) -> bool;
+    /// Has it been made already, of these very bytes?
+    fn has(&self, rid: u32, doc: &[u8]) -> bool;
+    /// Makes it, and keeps it for when the document is changed. Gives how many bytes that takes.
+    fn make(&self, rid: u32, doc: Vec<u8>) -> Res<usize>;
+}
+/// There is nothing to make.
+impl Ahead for () {
+    fn long(&self, _: &[u8]) -> bool {
+        false
+    }
+    fn has(&self, _: u32, _: &[u8]) -> bool {
+        true
+    }
+    fn make(&self, _: u32, _: Vec<u8>) -> Res<usize> {
+        Ok(0)
+    }
+}
+/// How often that is begun anew because others have changed the document meanwhile. Then it is done under the lock, or it might never end.
+const ANEW: usize = 20;
+/// Documents and bytes of them, what may be made of them, and the time for it, before the collection is locked for these.
+const GROUP: usize = 64;
+const GROUP_BYTES: usize = 1 << 20;
+const GROUP_MADE: usize = 4 << 20;
+const GROUP_TIME: Duration = Duration::from_millis(100);
+/// From this size on a document is no work for a network thread.
+const HEAVY: usize = 64 << 10;
+/// What is done with documents before the lock.
+struct Before<'a> {
+    filter: &'a M,
+    ahead: &'a dyn Ahead,
+    passed: Passed,
+    /// The filter can take long.
+    slow: bool,
+    tries: usize,
+}
+impl<'a> Before<'a> {
+    fn of(filter: &'a M, ahead: &'a dyn Ahead) -> Before<'a> {
+        Before { filter, ahead, passed: Passed::of(filter), slow: filter.is_slow(), tries: 0 }
+    }
+    /// Is there something to do for this document that must not be done under the lock?
+    fn lacks(&self, rid: u32, doc: &[u8]) -> bool {
+        self.tries < ANEW && (self.slow && !self.passed.knows(rid, doc) || self.ahead.long(doc) && !self.ahead.has(rid, doc))
+    }
+    /// Does it, with nothing locked. None: the document does not match.
+    fn ready(&mut self, rid: u32, doc: Vec<u8>, run: &mut Run) -> Res<Option<usize>> {
+        run.tick(0)?;
+        if doc.len() >= HEAVY {
+            run.heavy()?;
+        }
+        if self.slow && !self.passed.knows(rid, &doc) {
+            if !matches(self.filter, &doc)? {
+                return Ok(None);
+            }
+            self.passed.note(rid, &doc);
+        }
+        if self.ahead.long(&doc) && !self.ahead.has(rid, &doc) { self.ahead.make(rid, doc).map(Some) } else { Ok(Some(0)) }
+    }
+    /// The same for the next of these records. Gives those that do not match.
+    fn group(&mut self, db: &Db, c: &Coll, view: Option<&View>, rids: &[u32], run: &mut Run) -> Res<HashSet<u32>> {
+        let (mut all, mut size) = (vec![], 0);
+        {
+            let d = c.look()?;
+            for &rid in rids.iter().take(GROUP) {
+                let doc = match view {
+                    Some(v) => doc_in(db, c, &d, v, rid),
+                    None => d.doc(&db.log, rid).map(<[u8]>::to_vec),
+                };
+                let Some(doc) = doc.filter(|d| self.lacks(rid, d)) else { continue };
+                size += doc.len();
+                all.push((rid, doc));
+                if size >= GROUP_BYTES {
+                    break;
+                }
+            }
+        }
+        self.tries += 1;
+        let (start, mut made, mut out) = (Instant::now(), 0, HashSet::new());
+        for (rid, doc) in all {
+            match self.ready(rid, doc, run)? {
+                Some(n) => made += n,
+                None => _ = out.insert(rid),
+            }
+            if made >= GROUP_MADE || start.elapsed() >= GROUP_TIME {
+                break;
+            }
+        }
+        Ok(out)
+    }
+}
 /// Finds the first match in order and changes it, all under one write lock.
 /// `f` gets the locked data, the record and its document.
-pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, ahead: &dyn Ahead, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     may_change(c, run)?;
     let _named = work::Named::is(work::named() || names_them(&q.filter));
     if q.filter.has_text() && !q.filter.aimed() {
         let mut filter = q.filter.clone();
         aim(c, &mut filter)?;
-        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), asks: q.asks, ..Default::default() }, run, f);
+        return change_one(db, c, &Query { filter, sort: q.sort.clone(), skip: q.skip, limit: q.limit, hint: q.hint.clone(), asks: q.asks, ..Default::default() }, run, ahead, f);
     }
     if let Some(v) = run.view.clone() {
-        return change_seen(db, c, q, run, &v, f);
+        return change_seen(db, c, q, run, &v, ahead, f);
     }
     let mut tries = 0;
+    let mut before = Before::of(&q.filter, ahead);
     // Straight to one document: the common case.
     while let Some(id) = single_id(&q.filter).filter(|_| q.hint.is_none() && q.asks == 0) {
         let mut d = c.change()?;
@@ -160,7 +254,16 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.count.keys += 1;
         run.count.docs += 1;
         let doc = d.doc(&db.log, rid).unwrap();
-        if !matches!(q.filter, M::Path(..)) && !matches(&q.filter, doc)? {
+        if before.lacks(rid, doc) {
+            let doc = doc.to_vec();
+            drop(d);
+            before.tries += 1;
+            if before.ready(rid, doc, run)?.is_none() {
+                return Ok(None);
+            }
+            continue;
+        }
+        if !matches!(q.filter, M::Path(..)) && !before.passed.still(&q.filter, rid, doc)? {
             return Ok(None);
         }
         run.free(&c.ns)?;
@@ -174,13 +277,13 @@ pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut d
         run.writes.changes += 1;
         return r.map(Some);
     }
-    change_first(db, c, q, run, f)
+    change_first(db, c, q, run, before, f)
 }
-fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, mut before: Before, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     loop {
         let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), asks: q.asks, ..Default::default() };
         let (mut hit, mut what) = (NO_RID, vec![]);
-        let mut passed = Passed::of(&q.filter);
+        let passed = &mut before.passed;
         let found = Cursor::open(db, c.clone(), q2, run).and_then(|mut cu| {
             cu.each(db, run, &mut |rid, doc| {
                 passed.note(rid, doc);
@@ -203,11 +306,21 @@ fn change_first<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn
             }
             return Ok(None);
         }
-        let mut d = c.change()?;
-        check_live(c)?;
+        let mut fits = true;
+        let mut d = loop {
+            let d = c.change()?;
+            check_live(c)?;
+            let Some(doc) = d.doc(&db.log, hit).filter(|doc| before.lacks(hit, doc)).map(<[u8]>::to_vec) else { break d };
+            drop(d);
+            before.tries += 1;
+            fits = meta::with(what.clone(), || before.ready(hit, doc, run))?.is_some();
+            if !fits {
+                break c.change()?;
+            }
+        };
         // someone may have changed it between the locks: look again then
         let found = match d.doc(&db.log, hit) {
-            Some(doc) if passed.still(&q.filter, hit, doc)? => Some(doc),
+            Some(doc) if fits && before.passed.still(&q.filter, hit, doc)? => Some(doc),
             _ => None,
         };
         let Some(doc) = found else {
@@ -232,7 +345,7 @@ fn doc_in(db: &Db, c: &Coll, d: &Data, v: &View, rid: u32) -> Option<Vec<u8>> {
     Seen { d, log: &db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid).map(<[u8]>::to_vec)
 }
 /// change_one() inside a transaction, where nobody else can change what it sees.
-fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
+fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, ahead: &dyn Ahead, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     let q2 = Query { filter: q.filter.clone(), sort: q.sort.clone(), skip: q.skip, limit: 1, hint: q.hint.clone(), asks: q.asks, ..Default::default() };
     let (mut hit, mut what) = (NO_RID, vec![]);
     Cursor::open(db, c.clone(), q2, run)?.each(db, run, &mut |rid, _| {
@@ -241,6 +354,11 @@ fn change_seen<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, v: &View, f:
     })?;
     if hit == NO_RID {
         return Ok(None);
+    }
+    let seen = doc_in(db, c, &*c.look()?, v, hit);
+    if let Some(doc) = seen.filter(|d| ahead.long(d)) {
+        run.tick(0)?;
+        meta::with(what.clone(), || ahead.make(hit, doc))?;
     }
     let mut d = c.change()?;
     let Some(doc) = doc_in(db, c, &d, v, hit) else { return Ok(None) };
@@ -299,7 +417,7 @@ fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passe
 }
 /// The records that match, if an index or their _ids lead to them soon and they are few.
 fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed: &mut Passed) -> Res<Option<Vec<u32>>> {
-    if q.filter.has_text() || q.filter.near().is_some() {
+    if q.filter.has_text() || q.filter.near().is_some() || q.filter.is_slow() {
         return Ok(None);
     }
     let few = {
@@ -342,12 +460,16 @@ fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed
     Ok(fits.then_some(rids))
 }
 /// The documents that a filter with random parts has matched, by their records. A write must not test such a document again while
-/// it is the same, as another draw would turn many of them down.
+/// it is the same, as another draw would turn many of them down. Nor one that takes long to test, as the collection is locked then.
 struct Passed(Option<HashMap<u32, u64>>);
 impl Passed {
     fn of(m: &M) -> Passed {
         // (no saying what a script draws)
-        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if e.draws())).then(HashMap::new))
+        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if e.draws()) || m.is_slow()).then(HashMap::new))
+    }
+    /// Has it been found to match as it is now?
+    fn knows(&self, rid: u32, doc: &[u8]) -> bool {
+        self.0.as_ref().is_some_and(|p| p.get(&rid) == Some(&hash_bytes(0, doc)))
     }
     fn note(&mut self, rid: u32, doc: &[u8]) {
         if let Some(p) = &mut self.0 {
@@ -363,18 +485,22 @@ impl Passed {
     }
 }
 /// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
-pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
+pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, ahead: &dyn Ahead, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     may_change(c, run)?;
     let _named = work::Named::is(work::named() || names_them(&q.filter));
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
-    let mut passed = Passed::of(&filter);
-    let (rids, quick) = find_many(db, c, &q, run, few, &mut passed)?;
+    let mut before = Before::of(&filter, ahead);
+    let (rids, quick) = find_many(db, c, &q, run, few, &mut before.passed)?;
     let (mut left, mut ready) = (&rids[..], 0);
     let view = run.view.clone();
+    let (mut lacks, mut out) = (false, HashSet::new());
     while !left.is_empty() {
         warm(db, c, left, &mut ready, run)?;
+        if std::mem::take(&mut lacks) {
+            out = before.group(db, c, view.as_ref(), left, run)?;
+        }
         let mut d = c.change()?;
         if view.is_none() {
             check_live(c)?;
@@ -389,6 +515,10 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
             n += 1;
             if let Some(v) = &view {
                 let Some(doc) = doc_in(db, c, &d, v, rid) else { continue };
+                if before.lacks(rid, &doc) {
+                    (n, lacks) = (n - 1, true);
+                    break;
+                }
                 size = doc.len();
                 run.free(&c.ns)?;
                 f(&mut Target::new(&mut d, db, c, Some(v)), rid, &doc)?;
@@ -396,8 +526,15 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
                 continue;
             }
             let Some(doc) = d.doc(&db.log, rid) else { continue };
+            if out.remove(&rid) {
+                continue;
+            }
+            if before.lacks(rid, doc) {
+                (n, lacks) = (n - 1, true);
+                break;
+            }
             size = doc.len();
-            if !passed.still(&filter, rid, doc)? {
+            if !before.passed.still(&filter, rid, doc)? {
                 continue;
             }
             run.free(&c.ns)?;
@@ -411,6 +548,9 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
             run.writes.changes += 1;
         }
         drop(d);
+        if n > 0 {
+            before.tries = 0;
+        }
         left = &left[n..];
         ready = ready.saturating_sub(n);
         if wait {
@@ -474,9 +614,29 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
     let _named = work::Named::is(work::named() || names_them(&q.filter));
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
-    let mut passed = Passed::of(&filter);
-    let (rids, quick) = find_many(db, c, &q, run, FEW, &mut passed)?;
-    let (mut left, mut ready) = (&rids[..], 0);
+    let mut before = Before::of(&filter, &());
+    let (mut rids, quick) = find_many(db, c, &q, run, FEW, &mut before.passed)?;
+    loop {
+        let changed = remove_these(db, c, &rids, quick, &before, run, n)?;
+        if changed.is_empty() {
+            return sure();
+        }
+        // (others have changed them since they were found, and to test them takes long)
+        rids.clear();
+        for rid in changed {
+            let doc = c.look()?.doc(&db.log, rid).map(<[u8]>::to_vec);
+            if let Some(doc) = doc
+                && before.ready(rid, doc, run)?.is_some()
+            {
+                rids.push(rid);
+            }
+        }
+        before.tries += 1;
+    }
+}
+/// Gives those that were not removed because nobody knows whether they still match.
+fn remove_these(db: &Db, c: &Arc<Coll>, rids: &[u32], quick: bool, before: &Before, run: &mut Run, n: &mut i64) -> Res<Vec<u32>> {
+    let (mut left, mut ready, mut changed) = (rids, 0, vec![]);
     while !left.is_empty() {
         warm(db, c, left, &mut ready, run)?;
         let had = left.len();
@@ -491,9 +651,10 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             while at < left.len() && some.len() < 10 {
                 let rid = left[at];
                 at += 1;
-                if let Some(doc) = d.doc(&db.log, rid)
-                    && passed.still(&filter, rid, doc)?
-                {
+                let Some(doc) = d.doc(&db.log, rid) else { continue };
+                if before.lacks(rid, doc) {
+                    changed.push(rid);
+                } else if before.passed.still(before.filter, rid, doc)? {
                     some.push(rid);
                 }
             }
@@ -527,7 +688,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             c.give_way();
         }
     }
-    sure()
+    Ok(changed)
 }
 /// Is there a match? Asked with the write lock held, before an upsert inserts.
 pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> Res<bool> {

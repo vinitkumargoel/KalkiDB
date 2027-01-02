@@ -96,6 +96,7 @@ impl Merge {
         let (mut first, mut alone) = (None, false);
         let mut docs = docs::docs(&self.batch).peekable();
         let mut again = None; // a transaction was in its way
+        let mut apart = Apart::default();
         while again.is_some() || docs.peek().is_some() {
             self.r.any_fit(env, &self.batch)?;
             let Some(c) = self.r.target(env)? else {
@@ -116,10 +117,14 @@ impl Merge {
                         (doc, if self.r.lets.is_empty() { None } else { docs.next() })
                     }
                 };
-                match self.r.put(env, &c, &mut d, which, self.pipe.as_deref(), doc, vars) {
+                match self.r.put(env, &c, &mut d, which, self.pipe.as_deref(), doc, vars, &mut apart) {
                     Ok(true) => env.run.writes.changes += 1,
                     Ok(false) => alone = true,
                     Err(e) if e.code == WAIT => {
+                        again = Some((doc, vars));
+                        break;
+                    }
+                    Err(_) if apart.asked => {
                         again = Some((doc, vars));
                         break;
                     }
@@ -128,7 +133,9 @@ impl Merge {
                 }
             }
             drop(d);
-            if again.is_some() {
+            if apart.asked {
+                apart.make()?;
+            } else if again.is_some() {
                 env.db.wait()?;
             }
             env.run.tick(0)?;
@@ -211,6 +218,48 @@ impl Merge {
             None if alone && self.r.missed == Missed::Fail => err(MERGE_STAGE_NO_MATCHING_DOCUMENT, format!("{NAME} could not find a matching document in the target collection for at least one document in the source collection")),
             None => Ok(()),
         }
+    }
+}
+/// A pipeline that can take long for one document makes the new one while the target is not locked.
+#[derive(Default)]
+struct Apart {
+    /// There is one to be made.
+    asked: bool,
+    /// The document that it is made of, and how. Then what came of it.
+    of: Option<(Vec<u8>, Update, bool)>,
+    made: Option<(Vec<u8>, Res<Changed>)>,
+    /// How often others have changed the document meanwhile.
+    tries: usize,
+}
+impl Apart {
+    /// What the update makes of a document, if that is known or will not take long. Otherwise it is noted, for `make`.
+    fn change(&mut self, u: Update, old: &[u8], tells: bool) -> Res<Changed> {
+        if let Some((of, made)) = self.made.take()
+            && of == old
+        {
+            self.tries = 0;
+            return made;
+        }
+        let load = u.load();
+        if (load < expr::MUCH && load.saturating_mul(old.len()) < 4 << 20) || self.tries >= 20 {
+            self.tries = 0;
+            return u.change(old, &M::True, tells);
+        }
+        (self.asked, self.of) = (true, Some((old.to_vec(), u, tells)));
+        err(OFFLOAD, "")
+    }
+    fn make(&mut self) -> Res<()> {
+        self.asked = false;
+        self.tries += 1;
+        let Some((old, u, tells)) = self.of.take() else { return Ok(()) };
+        let made = u.change(&old, &M::True, tells);
+        if let Err(e) = &made
+            && (e.code <= 0 || matches!(e.code, TIMEOUT | INTERRUPTED))
+        {
+            return Err(e.clone());
+        }
+        self.made = Some((old, made));
+        Ok(())
     }
 }
 /// The first of these variables that a pipeline refers to, by its number.
@@ -466,7 +515,8 @@ impl Rules {
     }
     /// Writes one document. False: there was none to match it, which only matters when that is refused.
     #[allow(clippy::too_many_arguments)]
-    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Rewrite]>, doc: &[u8], vars: Option<&[u8]>) -> Res<bool> {
+    #[allow(clippy::too_many_arguments)]
+    fn put(&self, env: &mut Env, c: &Coll, d: &mut Data, which: Option<usize>, pipe: Option<&[Rewrite]>, doc: &[u8], vars: Option<&[u8]>, apart: &mut Apart) -> Res<bool> {
         let log = &env.db.log;
         env.run.writes.stored.get_or_insert(0);
         self.known(vars)?;
@@ -516,10 +566,11 @@ impl Rules {
         if !matches!(u, Update::Replace(..)) {
             d.sound(log, rid)?;
         }
-        let Changed { doc: new, told, .. } = u.change(old, &M::True, log.replicated()).map_err(|e| self.failed(e))?;
+        let replaces = u.replaces(old);
+        let Changed { doc: new, told, .. } = apart.change(u, old, log.replicated()).map_err(|e| self.failed(e))?;
         fits_in(&new)?;
         // (one that is replaced by the same without its _id in front is written again, and change streams tell of it)
-        if new != old || u.replaces(old) {
+        if new != old || replaces {
             oplog::told(told);
             store(c, d, log, Some((rid, old)), &new, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
         }

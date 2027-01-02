@@ -214,6 +214,10 @@ impl Update {
             p.iter_mut().for_each(|r| r.bind(vars));
         }
     }
+    /// How much it may make of one document, see `Ex::load`. Operators don't count: each goes through it once.
+    pub fn load(&self) -> usize {
+        if let Update::Pipe(p) = self { p.iter().fold(0, |n, r| n.saturating_add(r.load())) } else { 0 }
+    }
     /// Reads an update that is no pipeline.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {
         let filters = array_filters(filters)?;

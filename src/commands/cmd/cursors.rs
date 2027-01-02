@@ -269,7 +269,7 @@ impl Cur {
         let db = &cx.srv.db;
         let more = match &mut self.kind {
             Kind::Find(c, p) => {
-                let m = if p.is_some() { c.q.filter.clone() } else { M::True };
+                let m = if p.is_some() { c.filter().clone() } else { M::True };
                 let rids = c.rids;
                 if !self.held.is_empty() {
                     o.raw(DOC, &idx(i), &self.held);

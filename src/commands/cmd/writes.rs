@@ -11,13 +11,15 @@ use crate::engine::exec::{self, Query, Target, check_live, find_coll};
 use crate::engine::search::absent;
 use crate::language::{expr, meta};
 use crate::language::query::{self, M};
-use crate::language::update::Update;
+use crate::language::update::{Changed, Update};
 use crate::pipeline::update::{self, early};
 use crate::sharding::shard;
 use crate::storage::oplog;
 use crate::storage::options::invalid;
 use crate::storage::store::Coll;
 use crate::types::bson::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Past this much in the writeErrors of one reply, further entries come without their details (errInfo): one for each document
@@ -141,16 +143,51 @@ pub(super) fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, u
 pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Option<bool>> {
     if shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
 }
-/// The document after the update, and whether that counts as a change even if it is the same. The oplog is told what the update did.
-pub(super) fn changed_by(d: &Target, u: &Update, rid: u32, old: &[u8], filter: &M) -> Res<(Vec<u8>, bool)> {
+/// The document after the update, which `make` gives, and whether that counts as a change even if it is the same. The oplog is told what
+/// the update did.
+pub(super) fn changed_by(d: &Target, u: &Update, rid: u32, old: &[u8], make: impl FnOnce() -> Res<Changed>) -> Res<(Vec<u8>, bool)> {
     if !matches!(u, Update::Replace(..)) {
         d.d.sound(&d.db.log, rid)?;
     }
-    let x = u.change(old, filter, d.db.log.replicated())?;
+    let x = make()?;
     if x.wrote || x.doc != old {
         oplog::told(x.told);
     }
     Ok((x.doc, x.wrote))
+}
+/// What a command makes of documents before the collection is locked, if that may take long: their new versions, and what it answers.
+pub(super) struct Ahead<'a, T> {
+    /// How much it makes of one document, see `Ex::load`.
+    load: usize,
+    make: &'a dyn Fn(&[u8]) -> Res<(T, usize)>,
+    made: RefCell<HashMap<u32, (Vec<u8>, T)>>,
+}
+impl<'a, T> Ahead<'a, T> {
+    /// `text`: how long the command's own part is, which can have large constants.
+    pub fn new(load: usize, text: usize, make: &'a dyn Fn(&[u8]) -> Res<(T, usize)>) -> Ahead<'a, T> {
+        Ahead { load: if load == 0 { 0 } else { load + text / 1024 }, make, made: RefCell::default() }
+    }
+    /// What was made of this document, or is made of it now.
+    pub fn take(&self, rid: u32, doc: &[u8]) -> Res<T> {
+        let was = self.made.borrow_mut().remove(&rid).filter(|m| m.0 == doc);
+        was.map_or_else(|| (self.make)(doc).map(|m| m.0), |m| Ok(m.1))
+    }
+}
+impl<T> exec::Ahead for Ahead<'_, T> {
+    fn long(&self, doc: &[u8]) -> bool {
+        // (some expressions go through all of a document without being slow for a small one)
+        const ALL: usize = 4 << 20;
+        self.load >= expr::MUCH || self.load.saturating_mul(doc.len()) >= ALL
+    }
+    fn has(&self, rid: u32, doc: &[u8]) -> bool {
+        self.made.borrow().get(&rid).is_some_and(|m| m.0 == doc)
+    }
+    fn make(&self, rid: u32, doc: Vec<u8>) -> Res<usize> {
+        let (m, size) = (self.make)(&doc)?;
+        let size = size + doc.len();
+        self.made.borrow_mut().insert(rid, (doc, m));
+        Ok(size)
+    }
 }
 /// Stores a document's new version, and says whether it changed. `by`: the command, and whether it may leave documents invalid.
 /// `wrote`: it counts as a change even when the document is the same. The oplog and change streams then tell it.
@@ -201,7 +238,7 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query, given: &[(Str
         {
             let mut d = c.change()?;
             new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
-            if q.hint.is_some() {
+            if q.hint.is_some() && !q.filter.is_slow() {
                 exec::exists_locked(db, &c, &d, q, &mut cx.run)?; // which looks for the index
             }
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new).map_err(|e| refused(e, by))?;
@@ -219,7 +256,9 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query, given: &[(Str
             new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
             fits = true;
         }
-        let there = exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
+        // (nobody waits for a filter that may take long with each document: as in MongoDB, two at once may both insert then, unless an index
+        // forbids it)
+        let there = !q.filter.is_slow() && exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
         (cx.run.count.keys, cx.run.count.docs) = looked; // this second look is our own
         if there {
             oplog::marks(was); // it will be changed instead
@@ -299,6 +338,8 @@ struct Change {
     given: Vec<(String, V<'static>)>,
     /// With `many`: may the update of a single document take long?
     slow: bool,
+    /// The bytes of the statement.
+    size: usize,
     unchecked: bool,
 }
 impl Change {
@@ -355,11 +396,18 @@ impl Change {
         natural(&sort, s)?;
         let q = Query { filter, hint: hint(s)?, sort, asks, ..Default::default() };
         let slow = many && (kind.0 || long);
-        Ok(Change { q, u, supplied, many, upsert: up, given, slow, unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
+        Ok(Change { q, u, supplied, many, upsert: up, given, slow, size: s.len() + get(cx.body, b"let").map_or(0, |l| l.v.len()), unchecked: opt_bool(cx.body, "bypassDocumentValidation", false) })
     }
     fn carry_out(&self, cx: &mut Cx, ns: &str) -> Res<Wrote> {
         let (q, u) = (&self.q, &self.u);
         let by = ("update", self.unchecked);
+        let tells = cx.srv.db.log.replicated();
+        let make = |old: &[u8]| {
+            let x = u.change(old, &q.filter, tells)?;
+            let size = x.doc.len();
+            Ok((x, size))
+        };
+        let ahead = Ahead::new(u.load(), self.size, &make);
         loop {
             let (mut hits, mut modified) = (0, 0);
             let coll = find_coll(&cx.srv.db, &cx.run, ns)?;
@@ -371,24 +419,24 @@ impl Change {
                     let mut changed = 0;
                     // these may take long for each document
                     let few = if self.slow { 1 } else { exec::FEW };
-                    exec::change_many(db, &c, q2, &mut cx.run, few, &mut |d, rid, old| {
+                    exec::change_many(db, &c, q2, &mut cx.run, few, &ahead, &mut |d, rid, old| {
                         if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                             changed += did as i64;
                             hits += 1;
                             return Ok(());
                         }
-                        let (new, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                        let (new, wrote) = changed_by(d, u, rid, old, || ahead.take(rid, old)).map_err(|e| refused(e, by.0))?;
                         changed += (put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote) as i64;
                         hits += 1;
                         Ok(())
                     })
                     .map_err(|e| refused(e, by.0))?;
                     modified = changed;
-                } else if let Some(x) = exec::change_one(db, &c, q, &mut cx.run, &mut |d, rid, old| {
+                } else if let Some(x) = exec::change_one(db, &c, q, &mut cx.run, &ahead, &mut |d, rid, old| {
                     if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
                         return Ok(did);
                     }
-                    let (new, wrote) = changed_by(d, u, rid, old, &q.filter).map_err(|e| refused(e, by.0))?;
+                    let (new, wrote) = changed_by(d, u, rid, old, || ahead.take(rid, old)).map_err(|e| refused(e, by.0))?;
                     Ok(put(d, rid, old, &new, (wrote, u.replaces(old)), by)? | wrote)
                 })
                 .map_err(|e| refused(e, by.0))?
@@ -517,13 +565,13 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
                 return err(ILLEGAL_OPERATION, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }
             if !many {
-                *n += exec::change_one(db, &c, &q, &mut cx.run, &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
+                *n += exec::change_one(db, &c, &q, &mut cx.run, &(), &mut |d, rid, old| d.remove(rid, old)).map_err(|e| refused(e, "delete"))?.is_some() as i64;
                 return Ok(());
             }
             if db.log.replicated() && cx.run.view.is_none() && c.capped.is_none() && !c.local() && !c.images() {
                 return exec::remove_many(db, &c, q, &mut cx.run, n);
             }
-            exec::change_many(db, &c, q, &mut cx.run, exec::FEW, &mut |d, rid, old| {
+            exec::change_many(db, &c, q, &mut cx.run, exec::FEW, &(), &mut |d, rid, old| {
                 d.remove(rid, old)?;
                 *n += 1;
                 Ok(())

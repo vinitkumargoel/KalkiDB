@@ -17,6 +17,13 @@ impl Rewrite {
             Rewrite::Root(e, _) => e.bind(vars),
         }
     }
+    /// See `Ex::load`.
+    pub fn load(&self) -> usize {
+        match self {
+            Rewrite::Project(p) => p.load(),
+            Rewrite::Root(e, _) => e.load(),
+        }
+    }
     fn apply(&self, doc: &[u8]) -> Res<Vec<u8>> {
         match self {
             Rewrite::Project(p) => {

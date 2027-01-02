@@ -507,6 +507,26 @@ impl M {
             _ => vec![],
         }
     }
+    /// The same, but leaves those in their place that an index can find candidates for, as far as it can.
+    pub fn take_slow(&mut self) -> Option<M> {
+        let late = self.without_slow();
+        if late.is_empty() {
+            return None;
+        }
+        let late = M::And(late);
+        let hints = match late.clone().with_expr_hints() {
+            M::And(v) => v.into_iter().filter(|m| !m.is_slow()).collect(),
+            _ => vec![],
+        };
+        *self = match std::mem::replace(self, M::True) {
+            M::True if hints.is_empty() => M::True,
+            M::True => M::And(hints),
+            M::And(v) if v.is_empty() && hints.is_empty() => M::True,
+            M::And(v) => M::And(v.into_iter().chain(hints).collect()),
+            m => M::And([m].into_iter().chain(hints).collect()),
+        };
+        Some(late)
+    }
     fn has_near(&self) -> bool {
         self.any(&|m| matches!(m, M::Near(_)))
     }

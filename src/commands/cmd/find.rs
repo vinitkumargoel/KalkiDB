@@ -184,27 +184,15 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
     cx.run.on_disk = opt_bool(b, "allowDiskUse", params::on("allowDiskUseByDefault"));
-    let slow = q.filter.is_slow() || proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH);
-    if slow && !tail && !rids && !q.keys && q.bounds.is_none() && q.asks == 0 && !proj.as_ref().is_some_and(Proj::positional) {
-        let a = slowly(cx, q, proj).map_err(|e| e.sorting("find", &ns))?;
-        return open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch.max(0) as usize, single, false, o);
-    }
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
+    if proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH) {
+        cu.used_slowly();
+    }
     if tail {
         cu.follow()?;
     }
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
-}
-/// A find with expressions that can take long for one document. A pipeline works them out on copies, so that nobody who writes waits for them.
-fn slowly(cx: &mut Cx, q: Query, proj: Option<Proj>) -> Res<Agg> {
-    let mut stages = vec![Stage::Match(q.filter)];
-    stages.extend((!q.sort.is_empty()).then_some(Stage::Sort(q.sort)));
-    stages.extend((q.skip > 0).then_some(Stage::Skip(q.skip)));
-    stages.extend((q.limit != 0).then_some(Stage::Limit(q.limit.abs())));
-    stages.extend(proj.map(Stage::Project));
-    let mut env = cx.srv.env(&mut cx.run, cx.db);
-    Agg::open(&mut env, cx.arg.as_str(), stages, q.hint, &mut |_, _| Ok(vec![]))
 }
 /// Refuses what no aggregation can do, for a find that becomes one.
 fn only_simple(b: &[u8], oplog: bool) -> Res<()> {

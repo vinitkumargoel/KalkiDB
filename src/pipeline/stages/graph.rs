@@ -153,6 +153,9 @@ impl Graph {
         if some && matches!(cu.plan.access, Access::Scan { .. }) {
             return Ok(false);
         }
+        if self.only.is_slow() {
+            cu.used_slowly();
+        }
         // the query finds documents without the field for null
         let null = links.iter().any(|v| v.t == NULL);
         cu.each(env.db, env.run, &mut |rid, doc| {
@@ -181,7 +184,10 @@ impl Graph {
         // the records are read as the transaction or snapshot has them, which is how the table was made
         let view = env.run.view.clone();
         let over = view.as_ref().and_then(|v| v.txn.as_ref()?.over(c.id));
+        // (nobody who writes there waits for what takes long)
+        let slow = self.only.is_slow();
         for v in links {
+            let mut later = vec![];
             let v = v.el();
             let h = v.hash() >> 32;
             let d = c.look()?;
@@ -194,13 +200,23 @@ impl Graph {
                         Some(v) => Seen { d: &d, log: &env.db.log, ts: v.snap.ts, over: over.as_deref() }.doc(rid),
                     }
                     && self.holds(doc, &v)
-                    && self.only.check(doc)?
+                    && (slow || self.only.check(doc)?)
                 {
+                    if slow {
+                        later.push((rid, doc.to_vec()));
+                        continue;
+                    }
                     env.run.count.docs += 1;
                     self.reach(w, rid, doc, level)?;
                 }
             }
             drop(d);
+            for (rid, doc) in later {
+                if !w.seen.contains(&rid) && self.only.check(&doc)? {
+                    env.run.count.docs += 1;
+                    self.reach(w, rid, &doc, level)?;
+                }
+            }
             env.run.tick(1)?;
         }
         Ok(())

@@ -137,20 +137,7 @@ impl Agg {
         asks |= asked(&mut stages);
         let mut q = Query { hint, asks, filter: filter(&mut stages), ..Default::default() };
         // What takes long is asked of a copy, when the collection is no longer locked. An index may still find candidates for it.
-        let late = q.filter.without_slow();
-        if !late.is_empty() {
-            let late = M::And(late);
-            let hints = match late.clone().with_expr_hints() {
-                M::And(v) => v.into_iter().filter(|m| !m.is_slow()).collect(),
-                _ => vec![],
-            };
-            q.filter = match std::mem::replace(&mut q.filter, M::True) {
-                M::True if hints.is_empty() => M::True,
-                M::True => M::And(hints),
-                M::And(v) if v.is_empty() && hints.is_empty() => M::True,
-                M::And(v) => M::And(v.into_iter().chain(hints).collect()),
-                m => M::And([m].into_iter().chain(hints).collect()),
-            };
+        if let Some(late) = q.filter.take_slow() {
             stages.insert(0, Stage::Match(late));
             aside = true;
         }

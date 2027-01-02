@@ -44,7 +44,9 @@ pub fn count(db: &Db, c: &Arc<Coll>, q: Query, run: &mut Run) -> Res<i64> {
     if let Some(n) = cu.reckon(db, run)? {
         return Ok(n);
     }
-    cu.scan.only_counts();
+    if cu.later.is_none() {
+        cu.scan.only_counts();
+    }
     cu.each(db, run, &mut |_, _| {
         n += 1;
         Ok(true)
@@ -61,7 +63,7 @@ impl Cursor {
         const ROWS: usize = 32;
         /// The same when the columns need not be made, and the index would be read key by key: it can't just tell the records.
         const MADE: usize = 128;
-        let asked = q.hint.is_some() || q.bounds.is_some() || !q.sort.is_empty() || scan.keys || self.rids || self.skip != 0 || self.left != -1 || self.tells();
+        let asked = self.later.is_some() || q.hint.is_some() || q.bounds.is_some() || !q.sort.is_empty() || scan.keys || self.rids || self.skip != 0 || self.left != -1 || self.tells();
         let begun = self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.done || scan.leap.is_some() || scan.branch > 0 || scan.at.n > 0 || scan.at.begun;
         if asked || begun || self.c.capped.is_some() {
             return Ok(false);
@@ -109,7 +111,7 @@ impl Cursor {
     pub fn records(&self, d: &Data, run: &mut Run, at: &mut Option<(usize, Vec<u8>)>, most: usize, out: &mut Vec<u32>) -> bool {
         let Cursor { scan, q, .. } = self;
         let [Access::Index { name, ranges, skip: 0, back: false, dedup: false, covered: false, .. }] = &scan.access[..] else { return false };
-        let fresh = self.skip == 0 && self.left == -1 && !self.rids && !self.tells() && !self.done && self.order.list.is_none() && self.order.rings.is_none() && !scan.done && scan.leap.is_none() && scan.seen.is_none() && scan.branch == 0 && scan.at.n == 0 && !scan.at.begun && !scan.keys;
+        let fresh = self.later.is_none() && self.skip == 0 && self.left == -1 && !self.rids && !self.tells() && !self.done && self.order.list.is_none() && self.order.rings.is_none() && !scan.done && scan.leap.is_none() && scan.seen.is_none() && scan.branch == 0 && scan.at.n == 0 && !scan.at.begun && !scan.keys;
         let Some(ix) = d.idx.iter().find(|i| i.def.name == *name).filter(|_| fresh && !self.outdated(d, run)) else { return false };
         while let Some((r, key)) = at {
             let Some((lo, hi)) = ranges.get(*r) else {
@@ -135,7 +137,7 @@ impl Cursor {
         const STEP: usize = 1 << 18; // about 0.1 ms, as writers wait meanwhile
         let Cursor { scan, q, left, .. } = self;
         let [Access::Index { name, ranges, skip: 0, dedup, .. }] = &scan.access[..] else { return Ok(None) };
-        if self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
+        if self.later.is_some() || self.done || self.order.list.is_some() || self.order.rings.is_some() || scan.leap.is_some() || scan.done || scan.branch > 0 || scan.at.n > 0 || scan.at.begun {
             return Ok(None);
         }
         let skip = self.skip.max(0) as usize;

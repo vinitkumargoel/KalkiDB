@@ -29,7 +29,7 @@ impl Cursor {
     /// Is it about to read a whole collection, with nothing but its filter to go by?
     pub(super) fn scans(&self, run: &Run) -> bool {
         let Cursor { scan, order: Order { list, rings, .. }, .. } = self;
-        matches!(scan.access[..], [Access::Scan { .. }]) && scan.branch == 0 && !scan.done && !self.done && list.is_none() && rings.is_none() && !scan.tail && run.view.is_none() && self.c.capped.is_none()
+        self.later.is_none() && matches!(scan.access[..], [Access::Scan { .. }]) && scan.branch == 0 && !scan.done && !self.done && list.is_none() && rings.is_none() && !scan.tail && run.view.is_none() && self.c.capped.is_none()
     }
     /// How many documents it will give, when columns can tell. None: nothing has been read yet.
     pub fn reckon(&self, db: &Db, run: &mut Run) -> Res<Option<i64>> {

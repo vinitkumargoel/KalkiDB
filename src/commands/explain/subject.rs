@@ -8,6 +8,7 @@ use crate::commands::{admin, mapreduce, state, table, users};
 use crate::engine::exec::{Cursor, Limits, Query, Run, find_any};
 use crate::engine::plan::{Access, Plan};
 use crate::engine::{distinct, search};
+use crate::language::expr::MUCH;
 use crate::language::geo::Near;
 use crate::language::meta;
 use crate::language::project::Proj;
@@ -289,7 +290,10 @@ impl<'a> Subject<'a> {
         let db = &cx.srv.db;
         let filter = self.query.filter.clone();
         let mut cu = Cursor::open(db, c.clone(), std::mem::take(&mut self.query), r)?;
-        let leap = if self.name == "distinct" { distinct::leap(db, c, &cu.plan, (&cu.q.filter, cu.q.hint.is_some()), is_empty(&self.filter), opt_str(self.body, "key").unwrap_or(""), r)? } else { None };
+        if self.proj.as_ref().is_some_and(|p| p.load() >= MUCH) {
+            cu.used_slowly();
+        }
+        let leap = if self.name == "distinct" && !cu.is_late() { distinct::leap(db, c, &cu.plan, (&cu.q.filter, cu.q.hint.is_some()), is_empty(&self.filter), opt_str(self.body, "key").unwrap_or(""), r)? } else { None };
         self.shape.leaps = leap.is_some();
         // whether an error came from the projection
         let mut late = false;
