@@ -1,58 +1,19 @@
 """A document whose shard key changes all the time is there all the time: whoever updates it by its _id finds it or gets an error that says why, also when connections between the servers break, no upsert makes a second one, and no new shard key is refused because of a document that isn't there."""
 import collections, random
-from lab import *
+from relay_lab import *
 from door_lab import check, done
 
 N, SHARE, on, broken = 6, random.Random(1), [False], [0]
 
 
-def relay(to):
-    """A way to a server that breaks some of the connections over which a router asks what there was at one moment."""
-    def pipe(a, b, asks):
-        try:
-            while d := a.recv(1 << 16):
-                if asks and on[0] and b"atClusterTime" in d and b"find" in d and SHARE.random() < .3:
-                    broken[0] += 1
-                    break
-                b.sendall(d)
-        except OSError:
-            pass
-        for s in (a, b):
-            attempt_to(lambda: s.shutdown(2))
-
-    def attempt_to(f):
-        try:
-            return f()
-        except OSError:
-            return None
-
-    def run():
-        while True:
-            a, _ = door.accept()
-            b = attempt_to(lambda: socket.create_connection(("127.0.0.1", to)))
-            if not b:
-                a.close()
-                continue
-            for s in (a, b):
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            for x in ((a, b, True), (b, a, False)):
-                threading.Thread(target=pipe, args=x, daemon=True).start()
-    door = socket.create_server(("127.0.0.1", 0), backlog=200)
-    threading.Thread(target=run, daemon=True).start()
-    return door.getsockname()[1]
+def looks(d):
+    """Some of the connections break over which a router asks what there was at one moment."""
+    if on[0] and b"atClusterTime" in d and b"find" in d and SHARE.random() < .3:
+        broken[0] += 1
+        return True
 
 
-class Relayed(Cluster):
-    def _set(self, name, role):
-        if role == "--configsvr":
-            return super()._set(name, role)
-        s = self.servers[name] = Server(role, "--replSet", name)
-        s.name, s.port = name, relay(s.port)
-        initiate([s], name)
-        return s
-
-
-with Relayed(2, routers=2) as c:
+with Relayed(looks, routers=2) as c:
     A = c.r.admin
     A.command("enableSharding", "d", primaryShard="s0")
     names = ("up", "one", "modify")

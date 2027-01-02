@@ -670,6 +670,8 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
                     o.doc("collation", &doc(|o| o.str("locale", "simple"))); // whatever the collection has
                     o.end(x);
                     o.end(a);
+                    // (should this come late, it makes no collection that nobody knows of)
+                    o.bool("_there", true);
                     put_majority(o);
                     o.str("$db", ns.split('.').next().unwrap());
                 }),

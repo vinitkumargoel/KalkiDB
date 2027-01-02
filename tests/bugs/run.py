@@ -48,7 +48,7 @@ def main():
     program = os.path.abspath(a.program)
     if not os.access(program, os.X_OK):
         args.error(f"no program at {a.program}")
-    there = sorted(f[:-3] for f in os.listdir(FOLDER) if f.endswith(".py") and f not in ("lab.py", "guarded.py", "bucket_lab.py", "door_lab.py", "tls_kit.py", "s3_lab.py", "set_lab.py", "run.py"))
+    there = sorted(f[:-3] for f in os.listdir(FOLDER) if f.endswith(".py") and f not in ("lab.py", "guarded.py", "bucket_lab.py", "door_lab.py", "tls_kit.py", "s3_lab.py", "set_lab.py", "relay_lab.py", "run.py"))
     names = [n.removesuffix(".py") for n in a.name]
     if unknown := [n for n in names if n not in there]:
         args.error(f"no such program: {', '.join(unknown)}")

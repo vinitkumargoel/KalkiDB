@@ -249,6 +249,16 @@ impl Shard {
         slot.st.lock().unwrap().writers += 1;
         Pass(slot)
     }
+    /// For an order that makes something here for a change of the cluster: `id` is the note by which this shard removes it again if nothing comes of
+    /// that. Once the note has gone, nobody would, so the order came too late. Nothing is removed while the result is held.
+    pub fn noted(&self, srv: &Server, id: &str) -> Res<std::sync::MutexGuard<'_, ()>> {
+        crate::base::work::pool()?;
+        let one = self.cleaning.lock().unwrap();
+        if state::one(&srv.db, RANGES, id)?.is_none() {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the change that the note {id} is of is over"));
+        }
+        Ok(one)
+    }
     /// Does a query still go by a time when this range was this shard's? The collection may have had another name then.
     pub fn in_use(&self, ns: &str, uuid: &[u8], me: &str, lo: &[u8], hi: &[u8]) -> bool {
         !self.users(ns, uuid, me, &|_| (lo.to_vec(), hi.to_vec())).is_empty()

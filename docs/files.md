@@ -469,6 +469,8 @@ More fields: `prefix` copies only names that begin so. `deletes: true` deletes t
   keeps versions, it keeps its own.
 - **Uploads never wait** for the other server. If it is away, what changed is remembered, across restarts, kills and a change of the primary, and is copied when it is back. A large file goes on where it broke off. A file
   that changed many times meanwhile is sent once.
+- **A request without an answer may still be carried out later**, as when the other server hung, or when another member is primary now. Each one says which file it expects to find there, so that it does no harm to a newer one on servers that
+  heed `If-Match` and `If-None-Match`. Such a file also counts as waiting for half a minute more, in which it is looked at again. After a restart or a change of the primary this goes for all that waited.
 - **If the other server refuses a file**, the rest goes on, and that file is tried again, at last every 15 minutes. `list` and the dashboard say which and why.
 - **Files that only the other server has** are never touched. `compare` looks through all files and sends what is missing or different there. It compares content, not headers and tags.
 - **Two servers may copy to each other.** What came as a copy is not copied on, so nothing goes in circles, nor from a second server to a third. If the same file is changed on both within moments, it can end up different on each: write it on one side.

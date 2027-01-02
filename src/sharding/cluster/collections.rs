@@ -375,8 +375,9 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         for s in shards.iter().filter(|s| s.0 != home && parts.iter().any(|p| p.2 == s.0)) {
             // should this end before it is through, the shard finds by this what has been made there, and removes it
-            marks.push((s.0.clone(), op.mark(&s.0, ns, &uuid, &key.end(false), &key.end(true), true, true)?));
-            moving::make(&boss.m.set(&home)?, &boss.m.set(&s.0)?, ns, ns, &uuid, None)?;
+            let id = op.mark(&s.0, ns, &uuid, &key.end(false), &key.end(true), true, true)?;
+            marks.push((s.0.clone(), id.clone()));
+            moving::make(&boss.m.set(&home)?, &boss.m.set(&s.0)?, ns, ns, &uuid, None, Some(&id))?;
         }
     }
     let mut w = route.table.as_ref().map_or(vec![], |t| vec![unset("chunks", &of_uuid(&t.uuid))]);

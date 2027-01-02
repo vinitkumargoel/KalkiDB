@@ -220,7 +220,7 @@ impl Take {
             self.series.store(kind.is_some_and(|d| opt_str(&d, "type") == Some("timeseries")), Relaxed);
             // the mark comes first: should this end here, what has been made is found by it and goes
             let room = if self.into == self.ns { Some(self.mark(srv, &own)?) } else { None };
-            let (look, new) = make(&self.from, &own, &self.ns, &self.into, &self.uuid, Some(self.term))?;
+            let (look, new) = make(&self.from, &own, &self.ns, &self.into, &self.uuid, Some(self.term), None)?;
             *self.look.lock().unwrap() = look;
             if let Some(alone) = room {
                 self.make_room(srv, &own, alone, new)?;
@@ -911,19 +911,28 @@ fn looks(d: &[u8], mut ix: Vec<V<'static>>, altered: i64) -> Vec<V<'static>> {
     ix
 }
 /// Makes a collection that another shard has, with the same id, options and indexes. Gives what it is like, and whether there was none yet.
-/// `term`: the one in which the shard that gets it may do so. Under another name it is a copy that several shards fill, and each of them may have
+/// `term`: the one in which the shard that gets it may do so. `note`: the one by which that shard removes it again if nothing comes of it, so without
+/// the note it is not made. Under another name it is a copy that several shards fill, and each of them may have
 /// an index that others lack.
-pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8], term: Option<i64>) -> Res<(Vec<V<'static>>, bool)> {
+pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8], term: Option<i64>, note: Option<&str>) -> Res<(Vec<V<'static>>, bool)> {
     let ((db, coll), new) = (ns.split_once('.').unwrap_or((ns, "")), into.split_once('.').map_or("", |x| x.1));
     let have = |at: &Arc<Set>, coll: &str| mesh::listing(at, &format!("{db}.{coll}"), LONG);
     let tell = |body: &dyn Fn(&mut Vec<u8>)| {
-        let d = doc(|o| {
-            body(o);
-            term.iter().for_each(|t| o.i64("_term", *t));
-            put_majority(o);
-            o.str("$db", db);
-        });
-        to.ask(&d, LONG).map(|_| ())
+        let order = |note: Option<&str>| {
+            doc(|o| {
+                body(o);
+                term.iter().for_each(|t| o.i64("_term", *t));
+                note.iter().for_each(|n| o.str("_note", n));
+                put_majority(o);
+                o.str("$db", db);
+            })
+        };
+        match to.ask(&order(note), LONG) {
+            // (a shard of an earlier version doesn't know it)
+            Err(e) if e.code == IDL_UNKNOWN_FIELD && note.is_some() => to.ask(&order(None), LONG),
+            r => r,
+        }
+        .map(|_| ())
     };
     let first = match indexes(from, ns) {
         Err(e) if e.code == NS_NOT_FOUND => 0,
@@ -982,6 +991,7 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8], t
             tell(&|o| {
                 o.str("createIndexes", new);
                 o.raw(ARRAY, b"indexes", &all.b);
+                o.bool("_there", true);
                 o.bool("_quiet", true);
             })?;
         }

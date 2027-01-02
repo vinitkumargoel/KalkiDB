@@ -315,6 +315,10 @@ impl<'a> Turn<'a> {
         {
             shard::going(cx.srv, op)?;
         }
+        let _noted = match opt_str(cx.body, "_note").filter(|_| self.part == Part::Shard) {
+            Some(id) => Some(cx.srv.cluster().shard.noted(cx.srv, id)?),
+            None => None,
+        };
         // What these read they store again. (an update asks of each document that it changes)
         if cx.writes() && matches!(cx.name, "aggregate" | "mapReduce" | "cloneCollectionAsCapped" | "convertToCapped") {
             work::be_careful();
