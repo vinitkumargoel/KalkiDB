@@ -367,6 +367,10 @@ impl Ops {
     pub fn find(&self, wanted: impl Fn(&OpInfo) -> bool) -> Option<Arc<OpInfo>> {
         self.running.lock().unwrap().values().find(|i| wanted(i)).cloned()
     }
+    /// Nobody waits for any of them any more: the server stops. One that has a collection locked for long would keep it from that.
+    pub fn end(&self) {
+        self.running.lock().unwrap().values().for_each(|i| i.killed.store(true, Relaxed));
+    }
     pub fn those(&self, wanted: impl Fn(&OpInfo) -> bool) -> Vec<Arc<OpInfo>> {
         self.running.lock().unwrap().values().filter(|i| wanted(i)).cloned().collect()
     }

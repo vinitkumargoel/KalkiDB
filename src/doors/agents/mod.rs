@@ -171,7 +171,7 @@ impl Service for Door {
         let peer = Peer { client: self.proxies.sender(&r.via, from.client), ..from };
         match self.admit(&srv, r, &peer) {
             // (one agent can't have all places, whatever it does with them)
-            Ok(a) if !v.known_as(Who::Key(a.key.id.clone()))? => Ok(refuse("503 Service Unavailable", "You have too many requests under way. Try again.")),
+            Ok(a) if !v.known_as(Who::Key(a.key.id.clone()))? => Ok(refuse("503 Service Unavailable", "Too many requests are under way. Try again.")),
             Ok(a) => {
                 let (mut share, mut came) = (HELD.of(&a.key.id), 0);
                 let body = v.body_within(r, MAX_BODY, &mut |n| {

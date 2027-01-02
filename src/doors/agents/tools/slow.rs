@@ -60,7 +60,7 @@ fn missing(c: &Call, d: &[u8]) -> Option<Index> {
         let mut have = iter(def);
         key.iter().all(|(k, dir)| have.next().is_some_and(|e| e.key == k.as_bytes() && e.as_i64() == Some(*dir as i64)))
     };
-    let made = coll.read().idx.iter().any(|i| same(&i.def.key_doc));
+    let made = coll.look().ok()?.idx.iter().any(|i| same(&i.def.key_doc));
     (!made).then_some(key)
 }
 fn index_doc(key: &[(String, i32)]) -> Vec<u8> {

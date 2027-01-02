@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::keys::{Key, Kind, Limit, can_open, check_db, is_closed, limits_from, limits_of, put_limits};
 use crate::storage::people::User;
-use crate::storage::store::Catalog;
+use crate::storage::store::{Catalog, TEMP};
 use crate::types::bson::*;
 
 pub static KIND: Kind = Kind { user: "agent.", key: "kalki_", field: "agent", gone: "There is no such agent any more." };
@@ -50,6 +50,11 @@ pub struct Agent {
     /// It may read large collections from one end to the other.
     pub scans: bool,
     limits: [i64; 6],
+}
+/// Collections that the server makes for itself: what it knows of the others, and what is to become one of them in a moment. What is said
+/// of that one, such as its hidden fields, would not count for it before it has its name.
+fn is_inner(coll: &str) -> bool {
+    coll.starts_with("system.") || coll.starts_with(TEMP)
 }
 /// Is one of these paths the other, or inside it?
 pub fn overlap(a: &str, b: &str) -> bool {
@@ -142,7 +147,7 @@ impl Agent {
     }
     /// The fields it must not see of this collection. None: it must not see any of it.
     pub fn sees(&self, db: &str, coll: &str) -> Option<Vec<&str>> {
-        if is_closed(db) || coll.starts_with("system.") {
+        if is_closed(db) || is_inner(coll) {
             return None;
         }
         let mut all = self.access.iter().filter(|a| a.db == db && a.coll.as_ref().is_none_or(|c| c == coll)).peekable();
@@ -270,7 +275,7 @@ mod tests {
         assert_eq!(a.sees("shop", "orders"), Some(vec!["card"]));
         assert_eq!(a.sees("shop", "users"), Some(vec!["card", "cards", "mail"]));
         assert_eq!(a.sees("x", "y"), Some(vec![]));
-        for (db, coll) in [("x", "z"), ("shop2", "orders"), ("admin", "users"), ("shop", "system.views"), ("SHOP", "orders")] {
+        for (db, coll) in [("x", "z"), ("shop2", "orders"), ("admin", "users"), ("shop", "system.views"), ("shop", "tmp.agg_out.1-2"), ("SHOP", "orders")] {
             assert!(a.sees(db, coll).is_none(), "{db}.{coll}");
         }
         // (a key of an earlier version)
@@ -291,7 +296,7 @@ mod tests {
         assert_eq!(all(&a, "other"), [Allow, Allow, Ask, Off, Ask]);
         assert_eq!(all(&a, "orders"), [Ask, Off, Allow, Off, Off]);
         assert_eq!(all(&a, "users"), [Off; 5]);
-        assert_eq!((a.may_change("admin", "x", 0), a.may_change("shop", "system.views", 0), a.may_change("shop", "other", 9)), (Off, Off, Off));
+        assert_eq!((a.may_change("admin", "x", 0), a.may_change("shop", "system.views", 0).min(a.may_change("shop", "tmp.agg_out.1-2", 0)), a.may_change("shop", "other", 9)), (Off, Off, Off));
         let b = Agent { access: accesses(&a.to_doc()), ..sees(&[]) };
         assert_eq!(all(&b, "other"), all(&a, "other"));
         // rights are only for what needs no approval

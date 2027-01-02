@@ -134,6 +134,24 @@ impl Agg {
         let mut aside = stages.iter().any(Stage::aside);
         asks |= asked(&mut stages);
         let mut q = Query { hint, asks, filter: filter(&mut stages), ..Default::default() };
+        // What takes long is asked of a copy, when the collection is no longer locked. An index may still find candidates for it.
+        let late = q.filter.without_slow();
+        if !late.is_empty() {
+            let late = M::And(late);
+            let hints = match late.clone().with_expr_hints() {
+                M::And(v) => v.into_iter().filter(|m| !m.is_slow()).collect(),
+                _ => vec![],
+            };
+            q.filter = match std::mem::replace(&mut q.filter, M::True) {
+                M::True if hints.is_empty() => M::True,
+                M::True => M::And(hints),
+                M::And(v) if v.is_empty() && hints.is_empty() => M::True,
+                M::And(v) => M::And(v.into_iter().chain(hints).collect()),
+                m => M::And([m].into_iter().chain(hints).collect()),
+            };
+            stages.insert(0, Stage::Match(late));
+            aside = true;
+        }
         if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
@@ -577,6 +595,13 @@ fn order(env: &mut Env, c: &Arc<Coll>, stages: &mut Vec<Stage>, q: &mut Query) -
     if let Some(Stage::Sort(s)) = stages.first() {
         q.sort = s.clone();
         stages.remove(0);
+    }
+    // the same behind a filter that waits until the collection is unlocked, if an index has that order
+    if let [Stage::Match(_), Stage::Sort(by), ..] = &stages[..]
+        && crate::engine::exec::in_order(c, q, by, env.run)?
+    {
+        q.sort = by.clone();
+        stages.remove(1);
     }
     loop {
         match stages.first() {

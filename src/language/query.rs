@@ -5,7 +5,7 @@ use crate::types::bson::*;
 use crate::types::collation;
 use crate::types::dec::Dec;
 use crate::base::err::*;
-use crate::language::expr::{self, Ex};
+use crate::language::expr::{self, Ex, MUCH};
 use crate::language::geo::{self, Near};
 use crate::scripts::function::Func;
 use crate::language::logic::Rel;
@@ -481,6 +481,30 @@ impl M {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter().any(M::scripts),
             M::Not(m) => m.scripts(),
             _ => false,
+        }
+    }
+    /// Can one document take long? See `Ex::load`.
+    pub fn is_slow(&self) -> bool {
+        let all = std::cell::Cell::new(0usize);
+        self.any(&|m| {
+            all.set(all.get().saturating_add(match m {
+                M::Expr(e) => e.load(),
+                M::Where(_) => MUCH,
+                _ => 0,
+            }));
+            all.get() >= MUCH
+        })
+    }
+    /// Takes out those of the conditions that can take long.
+    pub fn without_slow(&mut self) -> Vec<M> {
+        match self {
+            M::And(v) => {
+                let (slow, quick) = std::mem::take(v).into_iter().partition(M::is_slow);
+                *v = quick;
+                slow
+            }
+            m if m.is_slow() => vec![std::mem::replace(m, M::True)],
+            _ => vec![],
         }
     }
     fn has_near(&self) -> bool {

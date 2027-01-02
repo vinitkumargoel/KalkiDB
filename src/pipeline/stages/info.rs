@@ -227,6 +227,9 @@ fn bin_name(v: &[u8]) -> &'static str {
 #[derive(Clone)]
 pub struct Given(pub Vec<u8>);
 impl Step for Given {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
@@ -250,6 +253,9 @@ impl Step for Given {
 #[derive(Clone)]
 pub struct Documents(pub Ex);
 impl Step for Documents {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
@@ -303,6 +309,9 @@ fn of_coll(ask: Ask) -> Stage {
     Stage::of(OfColl { ask, ns: String::new() })
 }
 impl Step for OfColl {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

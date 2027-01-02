@@ -19,6 +19,9 @@ pub struct Sample {
     pub(in crate::pipeline) known: Option<u64>,
 }
 impl Step for Sample {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

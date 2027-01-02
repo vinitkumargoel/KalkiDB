@@ -184,12 +184,27 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
     cx.run.on_disk = opt_bool(b, "allowDiskUse", params::on("allowDiskUseByDefault"));
+    let slow = q.filter.is_slow() || proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH);
+    if slow && !tail && !rids && !q.keys && q.bounds.is_none() && q.asks == 0 && !proj.as_ref().is_some_and(Proj::positional) {
+        let a = slowly(cx, q, proj).map_err(|e| e.sorting("find", &ns))?;
+        return open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch.max(0) as usize, single, false, o);
+    }
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
     if tail {
         cu.follow()?;
     }
     open_cursor(cx, Kind::Find(Box::new(cu), proj), ns, batch as usize, single, light, o)
+}
+/// A find with expressions that can take long for one document. A pipeline works them out on copies, so that nobody who writes waits for them.
+fn slowly(cx: &mut Cx, q: Query, proj: Option<Proj>) -> Res<Agg> {
+    let mut stages = vec![Stage::Match(q.filter)];
+    stages.extend((!q.sort.is_empty()).then_some(Stage::Sort(q.sort)));
+    stages.extend((q.skip > 0).then_some(Stage::Skip(q.skip)));
+    stages.extend((q.limit != 0).then_some(Stage::Limit(q.limit.abs())));
+    stages.extend(proj.map(Stage::Project));
+    let mut env = cx.srv.env(&mut cx.run, cx.db);
+    Agg::open(&mut env, cx.arg.as_str(), stages, q.hint, &mut |_, _| Ok(vec![]))
 }
 /// Refuses what no aggregation can do, for a find that becomes one.
 fn only_simple(b: &[u8], oplog: bool) -> Res<()> {
@@ -245,8 +260,14 @@ fn find_by_id(cx: &mut Cx, id: &El, coll: Option<Arc<Coll>>, ns: &str, o: &mut V
         if let Some(rid) = d.find_id(log, id) {
             cx.run.count.keys = 1;
             o.raw(DOC, b"0", &[]);
-            let doc = d.doc(log, rid).unwrap();
+            let mut doc = d.doc(log, rid).unwrap();
             crate::base::spare::room(o, doc.len() + 64);
+            let copy;
+            if proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH) {
+                copy = doc.to_vec();
+                drop(d);
+                doc = &copy;
+            }
             exec::emit(doc, &proj, &M::True, o).map_err(|e| e.during("find", ns))?;
             cx.run.count.docs = 1;
             cx.tally.nret = 1;
@@ -312,7 +333,7 @@ pub(super) fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, unordered: true, ..Default::default() };
     fits(&q.filter, coll.as_deref(), &ns, false)?;
     let n = match coll {
-        Some(c) if c.is_view() || c.series && cx.raw() => {
+        Some(c) if c.is_view() || c.series && cx.raw() || q.filter.is_slow() => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
             through(cx, &c, q.filter, &mut |_| {
                 n += 1;
@@ -373,7 +394,7 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         fits()
     };
     let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view() || c.series && cx.raw(), c.series));
-    if let Some(c) = coll.as_ref().filter(|_| view) {
+    if let Some(c) = coll.as_ref().filter(|_| view || q.filter.is_slow()) {
         through(cx, c, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
     } else if let Some(c) = coll {
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;

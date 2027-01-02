@@ -78,6 +78,11 @@ fn places(v: &mut [Stage]) {
     let (mut run, mut other) = (vec![], false);
     for s in v {
         match s {
+            // What is hidden from somebody must not come back, and neither must the place where it was: that tells that it was there.
+            Stage::Project(p) if p.hides() => {
+                keep_places(&mut std::mem::take(&mut run));
+                other = true;
+            }
             Stage::Project(p) => run.push((std::mem::take(&mut other), p)),
             Stage::Match(_) | Stage::Sort(_) | Stage::Limit(_) | Stage::Skip(_) => {}
             Stage::Unwind(_) | Stage::Lookup(_) => other = true,

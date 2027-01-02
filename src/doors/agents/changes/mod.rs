@@ -11,7 +11,7 @@ pub use trail::keep_days;
 
 use super::tools::{Call, guard, index_name, quoted_data, short, words};
 use super::{Agent, Mode};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::commands::cmd::Server;
@@ -31,7 +31,7 @@ pub(super) fn managed(srv: &Server, a: &Agent, by: &str, what: &str, settings: b
     let id = hex(&random_bytes::<8>());
     let e = doc(|o| {
         o.str("_id", &id);
-        o.date("at", now_ms());
+        o.date("at", dated());
         o.str("agent", &a.key.id);
         o.str("label", &a.key.label);
         o.str("act", what);
@@ -40,7 +40,7 @@ pub(super) fn managed(srv: &Server, a: &Agent, by: &str, what: &str, settings: b
             o.str("asked", &text(&doc(|o| a.put_settings(o))));
         }
         o.str("state", "running");
-        o.date("began", now_ms());
+        o.date("began", dated());
         o.str("boot", boot());
     });
     add(srv, WRITES, vec![e])?;
@@ -72,6 +72,7 @@ struct Plan {
 /// Which collection or view has this name, and which index: another one may have it when a person approves something.
 pub(super) fn target(srv: &Server, db: &str, coll: &str, index: Option<&str>) -> Res<Vec<u8>> {
     let Some(found) = srv.db.any(&format!("{db}.{coll}"))? else { return Ok(EMPTY.to_vec()) };
+    let spec = index.map(|name| found.look().map(|d| d.idx.iter().find(|i| i.def.name == name).map_or(EMPTY.to_vec(), |i| i.def.to_doc()))).transpose()?;
     Ok(doc(|o| {
         match &found.options().view {
             Some(v) => o.doc("view", &doc(|o| {
@@ -80,9 +81,9 @@ pub(super) fn target(srv: &Server, db: &str, coll: &str, index: Option<&str>) ->
             })),
             None => crate::storage::oplog::uuid(o, "uuid", &found.uuid),
         }
-        if let Some(name) = index {
+        if let (Some(name), Some(spec)) = (index, &spec) {
             o.str("index", name);
-            o.doc("spec", &found.read().idx.iter().find(|i| i.def.name == name).map_or(EMPTY.to_vec(), |i| i.def.to_doc()));
+            o.doc("spec", spec);
         }
     }))
 }
@@ -250,7 +251,7 @@ pub fn drop_any(c: &mut Call) -> Res<String> {
     let to = coll.clone();
     let Some(found) = c.srv.db.any(&format!("{db}.{coll}"))? else { return err(NS_NOT_FOUND, format!("There is no collection {db}.{coll}")) };
     if let Some(index) = c.text("index")?.map(str::to_string) {
-        if index == "_id_" || !found.read().idx.iter().any(|i| i.def.name == index) {
+        if index == "_id_" || !found.look()?.idx.iter().any(|i| i.def.name == index) {
             return bad(format!("{db}.{coll} has no index \"{index}\" that can be dropped"));
         }
         let asked = doc(|o| o.str("index", &index));
@@ -263,7 +264,7 @@ pub fn drop_any(c: &mut Call) -> Res<String> {
             }),
         );
     }
-    let (count, uuid) = (if found.is_view() { 0 } else { found.read().ids.count as i64 }, (!found.is_view()).then_some(found.uuid));
+    let (count, uuid) = (if found.is_view() { 0 } else { found.look()?.ids.count as i64 }, (!found.is_view()).then_some(found.uuid));
     drop(found);
     settle(
         c,
@@ -285,7 +286,7 @@ impl Plan {
     fn entry(&self, c: &Call, id: &str, waits: bool) -> Vec<u8> {
         doc(|o| {
             o.str("_id", id);
-            o.date("at", now_ms());
+            o.date("at", dated());
             o.str("agent", &c.agent.key.id);
             o.str("label", &c.agent.key.label);
             o.str("keyMark", &c.agent.key.mark());
@@ -301,7 +302,7 @@ impl Plan {
             o.raw(BIN, b"run", &[&(self.run.len() as u32).to_le_bytes()[..], &[0], &self.run].concat());
             o.str("state", if waits { "waiting" } else { "running" });
             o.str("boot", boot());
-            o.date("began", now_ms());
+            o.date("began", dated());
             o.bool("approval", waits);
         })
     }
@@ -357,8 +358,9 @@ fn settle(c: &mut Call, mode: Mode, mut p: Plan) -> Res<String> {
         c.asks = true;
         return Ok(waiting(&id));
     }
-    let until = Instant::now() + Duration::from_secs(c.agent.seconds() as u64);
-    let (r, ended) = make(srv, &mut c.sess, &Change { id: &id, db: &p.db, coll: &p.coll, act: p.act, run: &p.run, until: Some(until) });
+    let step = Duration::from_secs(c.agent.seconds() as u64);
+    let until = Instant::now() + step;
+    let (r, ended) = make(srv, &mut c.sess, &Change { id: &id, db: &p.db, coll: &p.coll, act: p.act, run: &p.run, until: Some(until), step });
     c.docs = r.done as usize;
     match r.trouble(ended) {
         None => Ok(said(p.act, &r)),

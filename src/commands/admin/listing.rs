@@ -38,7 +38,7 @@ pub(super) fn list_databases(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     sizes.extend(["admin", "config", "local"].map(|n| (n.to_string(), 0)));
     let list: Vec<Arc<Coll>> = cx.srv.db.catalog()?.colls.values().cloned().collect();
     for c in list {
-        let d = c.read();
+        let d = c.look()?;
         *sizes.entry(c.db_name().into()).or_default() += disk(&d) + index_sizes(&d).iter().map(|x| x.1).sum::<i64>();
     }
     let a = o.begin_el(ARRAY, b"databases");

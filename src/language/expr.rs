@@ -43,6 +43,8 @@ pub enum Ex {
     Meta(&'static str),
     Js(Box<crate::language::js_use::Call>),
 }
+/// Expressions with a load like this are not worked out while a collection is locked: one document could hold up its writers for very long.
+pub const MUCH: usize = 64;
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::language::query::Path, bool)>;
 
@@ -594,6 +596,15 @@ impl Ex {
     /// Is there JavaScript in it?
     pub fn scripts(&self) -> bool {
         matches!(self, Ex::Js(_)) || self.parts().into_iter().any(Ex::scripts)
+    }
+    /// How much one document can make of it, by what it is: a count of its operators, or MUCH where one may go round and round.
+    pub fn load(&self) -> usize {
+        let own = match self {
+            Ex::Js(_) => MUCH,
+            Ex::Call(f) if matches!(f.op.name, "$map" | "$filter" | "$reduce" | "$range") => MUCH,
+            _ => 1,
+        };
+        self.parts().into_iter().fold(own, |n, x| n.saturating_add(x.load()))
     }
     /// May it give something else the next time, for the same document?
     pub fn draws(&self) -> bool {

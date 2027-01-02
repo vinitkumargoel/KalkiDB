@@ -1,6 +1,6 @@
 //! The stages of a pipeline, as they are written: what each reads, writes and needs.
 use crate::base::{cluster_part::{self, Part}, err::*, work::Mem};
-use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, meta, project::Proj, query::M};
+use crate::language::{acc::AccDef, expr::{self, Ex, MUCH, SortSpec}, meta, project::Proj, query::M};
 use crate::types::bson::*;
 use std::any::Any;
 use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::lookup::Lookup, stages::unwind::Unwind};
@@ -73,6 +73,10 @@ pub trait Step: Any + Send + Sync {
     /// Must no lock be held on the collection being read?
     fn aside(&self) -> bool {
         false
+    }
+    /// Does it work out expressions, so that one document can take long?
+    fn slow(&self) -> bool {
+        true
     }
     /// Adds the fields it reads; false when it may need whole documents.
     fn deps(&self, _out: &mut Vec<String>) -> bool {
@@ -222,7 +226,18 @@ impl Stage {
     /// Must no lock be held on the collection being read? Either because others are read too, or because one document
     /// can lead to very much work.
     pub(super) fn aside(&self) -> bool {
-        self.needs_db() || matches!(self, Stage::Unwind(_) | Stage::Facet(_))
+        self.needs_db() || self.slow() || matches!(self, Stage::Unwind(_) | Stage::Facet(_))
+    }
+    /// Can its expressions take long for one document?
+    fn slow(&self) -> bool {
+        match self {
+            Stage::Match(m) => m.is_slow(),
+            Stage::Project(p) => p.load() >= MUCH,
+            Stage::Root(e, _) => e.load() >= MUCH,
+            Stage::Group(k, a) => a.iter().fold(k.ex().load(), |n, a| n.saturating_add(a.arg.load())) >= MUCH,
+            Stage::Step(s) => s.slow(),
+            _ => false,
+        }
     }
 }
 pub type Sink<'s> = dyn FnMut(&[u8], &mut Option<Env>) -> Res<bool> + 's;
