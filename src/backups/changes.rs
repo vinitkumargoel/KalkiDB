@@ -194,7 +194,7 @@ impl<'a> Follower<'a> {
         }
         if set.is_some() {
             if at.next == NOWHERE {
-                find_next(k, srv, at, limit)?;
+                find_next(k, srv, at, limit, &mut self.writer)?;
             }
             if cluster_part::part() == cluster_part::Part::Config {
                 // (first of all, so that no change is saved from after the last look at the shards)
@@ -296,7 +296,7 @@ fn open(k: &Keeper, srv: &Server) -> io::Result<Arc<Archive>> {
     Ok(Arc::new(a))
 }
 /// Looks where the log goes on behind what is saved: others have written meanwhile.
-fn find_next(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Result<(), Halt> {
+fn find_next(k: &Keeper, srv: &Server, at: &mut At, limit: u64, writer: &mut Writer) -> Result<(), Halt> {
     let parts = at.archive.parts(&at.line)?;
     let end = parts.iter().map(|p| p.to).max_by_key(order).unwrap_or(at.done);
     if order(&end) > order(&at.done) {
@@ -305,6 +305,7 @@ fn find_next(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Result<(), Ha
     match records::place(&srv.db.log, &at.done) {
         Place::Here(p) => at.next = p,
         _ if at.done.ts > limit => return Err(Halt::Waits(LACKS.into())),
+        Place::Gone if writer.give_up(srv, at)? => return Err(Halt::Waits("this member's log no longer goes back to what is saved: another member is asked to go on".into())),
         _ => skip(k, srv, at, limit),
     }
     Ok(())
@@ -351,8 +352,8 @@ fn note_shards(srv: &Server, at: &mut At) -> Res<()> {
 }
 /// Saves all that there is up to `limit`.
 fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
-    while at.done.ts < limit {
-        let Some(f) = collect(k, srv, at, limit)? else { break };
+    while at.done.ts < limit && at.next != NOWHERE {
+        let Some(f) = collect(srv, at, limit)? else { break };
         for (s, before) in &f.leaps {
             at.archive.vault.put_doc(&Leap::name(&at.line, s, *before, s.wall), &doc(|o| o.date("before", *before)))?;
         }
@@ -367,7 +368,7 @@ fn save(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<()> {
     Ok(())
 }
 /// The records after what is saved.
-fn collect(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<Option<Found>> {
+fn collect(srv: &Server, at: &mut At, limit: u64) -> Res<Option<Found>> {
     let log = &srv.db.log;
     // (a name in the archive has no clock time, and the log may no longer have that change)
     let mut wall = if at.done.wall != 0 { at.done.wall } else { oplog::find(log, at.done.ts, |r| r.stamp().map(|s| s.wall)).unwrap_or(0) };
@@ -406,8 +407,8 @@ fn collect(k: &Keeper, srv: &Server, at: &mut At, limit: u64) -> Res<Option<Foun
         return err(DAMAGED, srv.db.told(off));
     }
     if !there {
-        // cleaned away since the last round
-        skip(k, srv, at, limit);
+        // cleaned away since the last round: the next one looks who can go on
+        at.next = NOWHERE;
     }
     Ok(None)
 }
@@ -510,11 +511,8 @@ impl Finding<'_> {
         };
         match records::place(&srv.db.log, &end) {
             Place::Here(p) if self.is_same(last.as_ref())? => return Ok(Some(self.at(l.id.clone(), end, p))),
-            Place::Gone => {
-                let mut at = self.at(l.id.clone(), end, NOWHERE);
-                skip(self.keeper, srv, &mut at, self.limit);
-                return Ok(Some(at));
-            }
+            // (whoever saves looks whether another member can go on)
+            Place::Gone => return Ok(Some(self.at(l.id.clone(), end, NOWHERE))),
             // a secondary may only be late
             Place::Differs if end.ts > srv.db.log.last().ts && srv.repl.as_ref().is_some_and(|r| r.several()) && !self.primary => return Err(Halt::Waits(LACKS.into())),
             _ => {}

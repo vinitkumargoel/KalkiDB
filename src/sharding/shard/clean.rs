@@ -7,7 +7,7 @@ use crate::sharding::mesh::{self, Set, no_write_error};
 use crate::sharding::route::Key;
 use crate::storage::oplog;
 use crate::types::bson::*;
-use super::moved::tend_moved;
+use super::moved::{Notes, tend_moved};
 use super::{CLEANING, Ends, RANGES, TOP, of, put_majority, ranges};
 use crate::storage::log::in_term;
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
     let mut said: HashMap<String, Instant> = HashMap::new();
-    let mut old = Instant::now();
+    let mut old = Notes::new();
     let mut temps = Temps::default();
     while !crate::base::stop::stopped() {
         srv.db.window.go_along(&srv.db.log);

@@ -166,7 +166,12 @@ impl Mesh {
             }
         }
         let mut s = self.sets.write().unwrap();
+        let had = s.len();
         s.retain(|k, _| shards.iter().any(|x| x.0 == *k));
+        if s.len() < had {
+            // (what is known of places may name one that is no more)
+            self.routes.write().unwrap().clear();
+        }
         for (id, at) in shards {
             // another address is another shard that was added under the same name
             if !s.get(id).is_some_and(|x| x.told == *at) {

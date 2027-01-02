@@ -38,14 +38,19 @@ pub struct Promises {
     pub copying: Mutex<()>,
 }
 impl Promises {
-    /// Waits until it is known what came of everything promised for a time up to this one.
+    /// Waits until it is known what came of everything promised for a time up to this one. A member that stops being primary meanwhile may not hear of
+    /// that for long, where another one can answer.
     pub fn decided(&self, db: &Db, upto: u64) -> Res<()> {
+        let began = db.log.can_write();
         loop {
             // (one that stops being primary puts its promises by after it has stopped to write)
             let first = db.log.can_write();
             let open = if first { self.n.load(Acquire) > 0 && self.open.lock().unwrap().values().any(|p| p.from <= upto) } else { noted(db, upto)? };
             if !open && db.log.can_write() == first {
                 return Ok(());
+            }
+            if began && !db.log.can_write() {
+                return err(NOT_PRIMARY, "not primary any more");
             }
             db.wait()?;
         }

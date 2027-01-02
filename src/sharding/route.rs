@@ -208,7 +208,51 @@ impl Key {
         Some(pre.into_iter().map(|b| (b.clone(), bounds::after(&b))).collect())
     }
 }
+/// A range of a shard key's order: where it begins and where it ends, as keys and as the bounds of chunks.
+#[derive(Clone)]
+pub struct Span {
+    pub lo: Vec<u8>,
+    pub hi: Vec<u8>,
+    min: Vec<u8>,
+    max: Vec<u8>,
+}
+impl Span {
+    pub fn meets(&self, o: &Span) -> bool {
+        self.lo < o.hi && o.lo < self.hi
+    }
+    pub fn to_v(&self) -> V<'static> {
+        V::own(DOC, doc(|o| {
+            o.doc("min", &self.min);
+            o.doc("max", &self.max);
+        }))
+    }
+    /// What is left of some ranges when others are taken out. Both are in order.
+    pub fn without(all: Vec<Span>, out: &[Span]) -> Vec<Span> {
+        let mut left: Vec<Span> = vec![];
+        let mut first = 0;
+        for mut s in all {
+            first += out[first..].partition_point(|o| o.hi <= s.lo);
+            for o in out[first..].iter().take_while(|o| o.lo < s.hi) {
+                if s.lo < o.lo {
+                    left.push(Span { hi: o.lo.clone(), max: o.min.clone(), ..s.clone() });
+                }
+                (s.lo, s.min) = (o.hi.clone(), o.max.clone());
+                if s.lo >= s.hi {
+                    break;
+                }
+            }
+            if s.lo < s.hi {
+                left.push(s);
+            }
+        }
+        left
+    }
+}
 impl Table {
+    /// Its chunks, in order, each with its range.
+    pub fn spans(&self) -> impl Iterator<Item = (&Chunk, Span)> {
+        self.chunks.iter().map(|c| (c, Span { lo: c.lo.clone(), hi: self.key.below(&c.max), min: c.min.clone(), max: c.max.clone() }))
+    }
     pub fn at(&self, key: &[u8]) -> &Chunk {
         &self.chunks[self.chunks.partition_point(|c| *c.lo <= *key).max(1) - 1]
     }

@@ -359,6 +359,14 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot.clone(), came)))),
         None => None,
     };
+    // a part of the collection's other documents has been seen to already
+    let only = match (get(b, b"_within").filter(|e| e.t == ARRAY), route.sharded()) {
+        (Some(w), Some(t)) => {
+            let all = w.items().map(|x| (t.key.bound(opt_doc(x.v, "min")), t.key.below(opt_doc(x.v, "max")))).collect();
+            Some(Piece::Ranges(t.key.clone(), all, Some(Box::new(Piece::Own(route.clone(), me.clone(), None)))))
+        }
+        _ => only,
+    };
     MANY.set(false);
     NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes });
     Ok(())

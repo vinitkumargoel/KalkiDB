@@ -4,6 +4,7 @@ use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
 use crate::types::bson::*;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Statements of retryable writes that gave a document a shard key of another shard, with the document before and after:
@@ -55,20 +56,36 @@ pub(super) fn carried_out(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 
+/// When the notes of moved documents were looked at last, and since when each has been here: by what has passed, as sessions do it, and not by the
+/// clock, which may leap.
+pub(super) struct Notes {
+    last: Instant,
+    since: HashMap<String, Instant>,
+}
+impl Notes {
+    pub(super) fn new() -> Notes {
+        Notes { last: Instant::now(), since: HashMap::new() }
+    }
+}
 /// Keeps the notes of moved documents as long as sessions last. Their collection is there before a transaction needs it.
-pub(super) fn tend_moved(srv: &Server, last: &mut Instant) -> Res<()> {
+pub(super) fn tend_moved(srv: &Server, notes: &mut Notes) -> Res<()> {
     if srv.db.coll(MOVED_ON)?.is_none() {
         srv.db.create(MOVED_ON, crate::storage::options::Options::default())?;
     }
-    if last.elapsed() < Duration::from_secs(60) {
+    if notes.last.elapsed() < Duration::from_secs(60) {
         return Ok(());
     }
-    *last = Instant::now();
-    let end = crate::base::clock::now_ms() - 30 * 60 * 1000;
+    notes.last = Instant::now();
+    let mut still = HashMap::new();
     for d in state::rows(srv, MOVED_ON, vec![])? {
-        if get(&d, b"at").is_some_and(|t| (rd64(t.v) as i64) < end) {
-            state::keep(&srv.db, MOVED_ON, opt_str(&d, "_id").unwrap_or(""), None)?;
+        let id = opt_str(&d, "_id").unwrap_or("");
+        let since = notes.since.get(id).copied().unwrap_or(notes.last);
+        if since.elapsed() > crate::storage::txn::IDLE {
+            state::keep(&srv.db, MOVED_ON, id, None)?;
+        } else {
+            still.insert(id.to_string(), since);
         }
     }
+    notes.since = still;
     Ok(())
 }

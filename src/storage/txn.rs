@@ -20,7 +20,7 @@ pub use held::{Asked, Held, braced};
 pub use promises::{PROMISED, Promise, Promises, agreed, agreed_for, let_go, piece, put_by};
 
 /// A session nobody has used for this long is forgotten.
-const IDLE: Duration = Duration::from_secs(30 * 60);
+pub const IDLE: Duration = Duration::from_secs(30 * 60);
 /// Longest a transaction may stay open.
 pub static LIFETIME: AtomicU64 = AtomicU64::new(60);
 /// Milliseconds a transaction waits for a collection that is being dropped or renamed; -1: as long as it takes.
