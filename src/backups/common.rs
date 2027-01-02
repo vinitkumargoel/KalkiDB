@@ -48,8 +48,9 @@ pub(super) struct Place {
 struct Past {
     line: Line,
     fulls: Vec<Full>,
-    /// The first moment that it has, and its last change, whether restore takes it for them or a newer one.
-    from: u64,
+    /// Where it began, whatever has been deleted of it since.
+    began: u64,
+    /// Its last change, whether restore takes it for that or a newer one.
     end: u64,
     /// Where it is the one that restore takes: a newer one that goes back far enough comes first.
     moments: Vec<Moments>,
@@ -78,7 +79,8 @@ impl Set {
             let moments = spans.iter().map(Moments::from).filter(|m| m.first < upto).map(|m| Moments { last: m.last.min(upto - 1), ..m }).collect();
             upto = spans.first().map_or(upto, |s| upto.min(s.from.ts + 1));
             let (from, end) = (spans.first().map_or(u64::MAX, |s| s.from.ts), spans.last().map_or(0, |s| s.to.ts));
-            pasts.push(Past { line, fulls, from, end, moments });
+            let began = if line.first > 0 { line.first } else { parts.first().map_or(from, |p| from.min(p.from.ts)) };
+            pasts.push(Past { line, began, fulls, end, moments });
         }
         if pasts.iter().all(|x| x.moments.is_empty()) {
             return Err(wrong(format!("{} holds no full backup yet with the changes after it", p.at)));
@@ -115,10 +117,15 @@ impl Set {
         let lists = self.archive.shard_lists(&p.line.id).unwrap_or_default();
         if let Some(mut had) = read(lists.iter().rfind(|l| l.0 < t).map(|l| l.1.clone())) {
             // (it is written down some time after it has changed)
-            let soon = read(lists.iter().find(|l| l.0 >= t && (l.0 >> 32) < (t >> 32) + LATE).map(|l| l.1.clone()));
-            let sure = soon.is_none();
-            had.extend(soon.into_iter().flatten());
-            return (had, sure);
+            let Some(next) = lists.iter().find(|l| l.0 >= t) else { return (had, true) };
+            let until = self.archive.right_until(&next.1);
+            if until.is_some_and(|u| t <= u + 1) {
+                return (had, true);
+            }
+            if until.is_some() || (next.0 >> 32) < (t >> 32) + LATE {
+                had.extend(read(Some(next.1.clone())).into_iter().flatten());
+            }
+            return (had, false);
         }
         // an older version only said so in full backups
         let after = p.fulls.iter().find(|f| f.end.ts >= t).map(|f| f.name.clone()).or_else(|| (past == 0).then(|| writer_of(&p.line.id)));
@@ -195,7 +202,8 @@ fn meant(sets: &[Set], ms: i64) -> io::Result<u64> {
     let near = all.iter().filter(|x| (x.0 >> 32).abs_diff(middle >> 32) <= 2);
     Ok(near.min_by_key(|x| x.1).map_or(middle, |x| x.0))
 }
-/// Leaves out the sets of shards that the cluster did not have at that moment.
+/// Leaves out the sets of shards that the cluster did not have at that moment, and that hold nothing from then. One that does is never left out: the
+/// cluster may have had it.
 fn of_then(sets: &mut Vec<Set>, t: u64) {
     let Some(known) = sets.iter().find_map(|s| {
         let past = s.past(t).filter(|p| s.pasts[*p].line.part == "config")?;
@@ -204,8 +212,8 @@ fn of_then(sets: &mut Vec<Set>, t: u64) {
         return;
     };
     sets.retain(|s| {
-        let line = &s.pasts[s.past(t).unwrap_or(0)].line;
-        let then = line.part != "shard" || known.contains(&line.name);
+        let line = &s.pasts[0].line;
+        let then = s.past(t).is_some() || line.part != "shard" || known.contains(&line.name);
         if !then {
             println!("{} is left out: the cluster did not have the shard {} at that moment", s.at, line.name);
         }
@@ -233,28 +241,50 @@ fn shared(sets: &[Set]) -> Vec<Shared> {
     both.sort_by_key(|m| m.moments.first);
     both
 }
+/// Why histories are of different pasts of the cluster.
+struct Apart {
+    /// A set of the new one.
+    set: usize,
+    /// It was brought back to this moment, and no other set was, or not as often. So it may have been restored alone, and that will do once the others
+    /// have gone on for a while.
+    alone: Option<u64>,
+}
 /// Are these histories of different pasts of the cluster? When all of it was restored, each set began a new one, and not at the same time:
-/// until the last one had, some were in the new past and others still in the old one. Gives a set of the new one. A set that was restored alone,
-/// as after the loss of its disks, is no such case: the others went on.
-fn apart(sets: &[Set], pasts: &[usize]) -> Option<usize> {
+/// until the last one had, some were in the new past and others still in the old one. A set that was restored alone, as after the loss of its disks, is
+/// no such case: the others went on.
+fn apart(sets: &[Set], pasts: &[usize]) -> Option<Apart> {
     let line = |i: usize| &sets[i].pasts[pasts[i]];
     // how many it has had before
     let n = |i: usize| sets[i].pasts.len() - 1 - pasts[i];
     if (0..sets.len()).any(|i| n(i) > 0 && line(i).line.back.is_none()) {
         // (an older version did not say what it was brought back to)
-        return (0..sets.len()).find(|&b| n(b) > 0 && (0..sets.len()).any(|a| pasts[a] > 0 && n(a) < n(b)));
+        return (0..sets.len()).find(|&b| n(b) > 0 && (0..sets.len()).any(|a| pasts[a] > 0 && n(a) < n(b))).map(|set| Apart { set, alone: None });
     }
-    let back = |p: &Past, t: u64| p.line.back.iter().flatten().any(|x| *x == t);
-    (0..sets.len()).find(|&b| {
-        line(b).line.back.iter().flatten().any(|&t| {
-            // (a shard that came later was never brought back to it)
-            let old = |a: usize| a != b && !back(line(a), t) && line(a).from < line(b).from;
-            let others = || (0..sets.len()).filter(|a| *a != b);
-            // a cluster is brought back to one moment as a whole: others have been too, or may be about to
-            let together = || others().any(|a| sets[a].pasts.iter().any(|p| back(p, t))) || others().all(|a| sets[a].end() >> 32 < (line(b).from >> 32) + TOGETHER);
-            (0..sets.len()).any(old) && together()
-        })
-    })
+    // how often it has been brought back to a moment: when all sets are restored to one again, each of them has been once more
+    let times = |p: &Past, t: u64| p.line.back.iter().flatten().filter(|x| x.to == t).map(|x| x.again).max().unwrap_or(0);
+    let of = |b: usize, to: u64, again: u32| {
+        // (a shard that came later was never brought back to it)
+        let old = |a: usize| a != b && times(line(a), to) < again && line(a).began < line(b).began;
+        if !(0..sets.len()).any(old) {
+            return None;
+        }
+        // a cluster is brought back to one moment as a whole: others have been too, or may be about to
+        let others = || (0..sets.len()).filter(|a| *a != b);
+        let too = others().any(|a| sets[a].pasts.iter().any(|p| times(p, to) >= again));
+        (too || others().all(|a| sets[a].end() >> 32 < (line(b).began >> 32) + TOGETHER)).then_some(Apart { set: b, alone: (!too).then_some(to) })
+    };
+    (0..sets.len()).find_map(|b| line(b).line.back.iter().flatten().find_map(|x| of(b, x.to, x.again)))
+}
+/// What to do about a set that may have been restored alone.
+fn told_alone(sets: &[Set], x: &Apart) -> Option<String> {
+    let (s, to) = (&sets[x.set], x.alone?);
+    let began = s.pasts.iter().filter(|p| p.line.back.iter().flatten().any(|b| b.to == to)).map(|p| p.began).max()?;
+    Some(format!(
+        "{} was brought back to {}, and the others were not. If all of them are being restored, go on with that, and ask again when each has made a full backup. If it was restored alone, moments after that can be used from {} on, an hour after it began anew",
+        s.at,
+        ts(to),
+        at(began + (TOGETHER << 32))
+    ))
 }
 /// Finds a moment that all sets of a cluster can be brought back to, or sees whether they can be to this one.
 pub(super) fn common(all: Vec<Place>, before: Option<Before>) -> io::Result<()> {
@@ -275,7 +305,8 @@ pub(super) fn common(all: Vec<Place>, before: Option<Before>) -> io::Result<()> 
     let all = shared(&sets);
     let good: Vec<&Shared> = all.iter().filter(|m| apart(&sets, &m.pasts).is_none()).collect();
     let Some(t) = before.or(good.last().map(|m| m.moments.last)) else {
-        return Err(wrong("there is no moment yet that all of these can be brought back to: each needs a full backup, and the changes up to the newest of those"));
+        let why = all.last().and_then(|m| apart(&sets, &m.pasts)).and_then(|x| told_alone(&sets, &x)).unwrap_or("each needs a full backup, and the changes up to the newest of those".into());
+        return Err(wrong(format!("there is no moment yet that all of these can be brought back to: {why}")));
     };
     println!("{}  {} (--before {})", if before.is_some() { "The moment asked for:                      " } else { "The newest moment that all have in common: " }, by_time.map_or_else(|| at(t), time), ts(t));
     println!("Any moment can be brought back:");
@@ -289,12 +320,10 @@ pub(super) fn common(all: Vec<Place>, before: Option<Before>) -> io::Result<()> 
         return Err(lacks.map_or_else(|| wrong("the sets do not have that moment in common"), |s| s.lacks(t)));
     };
     let picked = &has.pasts;
-    if let Some(i) = apart(&sets, picked) {
-        return Err(wrong(format!(
-            "{} had begun a new line before {}, and others began theirs later: they would be of different histories. Use a moment that is listed above",
-            sets[i].at,
-            ts(t)
-        )));
+    if let Some(x) = apart(&sets, picked) {
+        return Err(wrong(told_alone(&sets, &x).unwrap_or_else(|| {
+            format!("{} had begun a new line before {}, and others began theirs later: they would be of different histories. Use a moment that is listed above", sets[x.set].at, ts(t))
+        })));
     }
     for s in &sets {
         if let Some((from, to)) = s.cut {
@@ -313,7 +342,8 @@ pub(super) fn common(all: Vec<Place>, before: Option<Before>) -> io::Result<()> 
             }
         }
         if t < sets.iter().map(Set::end).min().unwrap_or(0) {
-            println!("WARNING: each of them has newer moments, but not one that all have. A set that was restored needs a full backup of its new line");
+            let why = all.iter().rfind(|m| m.moments.last > t).and_then(|m| apart(&sets, &m.pasts)).and_then(|x| told_alone(&sets, &x));
+            println!("WARNING: each of them has newer moments, but not one that all have. {}", why.unwrap_or("A set that was restored needs a full backup of its new line".into()));
         }
     }
     let names: Vec<&str> = sets.iter().zip(picked).map(|(s, i)| &s.pasts[*i].line.name[..]).collect();
@@ -326,10 +356,9 @@ pub(super) fn common(all: Vec<Place>, before: Option<Before>) -> io::Result<()> 
     println!("Restore each of them to it:");
     let lines: Vec<&Line> = sets.iter().zip(picked).map(|(s, i)| &s.pasts[*i].line).collect();
     for (s, l) in sets.iter().zip(&lines) {
-        if sure && l.part == "shard" && !known.contains(&l.name) {
-            println!("  {} is left out: the cluster did not have the shard {} at that moment", s.at, l.name);
-        } else {
-            s.tell(l, t);
+        s.tell(l, t);
+        if l.part == "shard" && !known.is_empty() && !known.contains(&l.name) {
+            println!("    WARNING: as far as the config servers had noted it, the cluster {} the shard {} at that moment. If it was added later, leave this one out", if sure { "did not have" } else { "may not have had" }, l.name);
         }
     }
     if lines.iter().filter(|l| l.part == "config").count() != 1 {

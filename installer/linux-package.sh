@@ -106,7 +106,8 @@ SH
 cat "$work/before" "$work/aside" | script preinst
 { echo 'if [ "$1" = configure ]; then'; cat "$work/back"; cat "$work/after"; echo 'if [ -z "${2:-}" ]; then'; cat "$work/hint"; echo fi; echo fi; } | script postinst
 { echo 'if [ "$1" = remove ]; then'; cat "$work/leave"; echo fi; } | script prerm
-{ echo 'if [ "$1" = abort-install ]; then'; cat "$work/back"; echo fi; cat "$work/gone"; } | script postrm
+# (removed before it was ever set up, it still has them aside)
+{ echo 'if [ "$1" = abort-install ] || [ "$1" = remove ]; then'; cat "$work/back"; echo fi; echo 'if [ "$1" = purge ]; then rm -f /etc/kalkidb/kalkidb.conf.kept; fi'; cat "$work/gone"; } | script postrm
 find "$root" "$deb" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 # (xz, because Ubuntu 18.04 and Debian 10 and 11 don't know zstd)
 dpkg-deb --root-owner-group -Zxz --build "$deb" "$to.deb" >/dev/null

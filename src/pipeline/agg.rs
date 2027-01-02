@@ -61,6 +61,8 @@ thread_local! {
     /// Since when, and how long streams have read on this thread since then.
     static READ: Cell<(Option<Instant>, Duration)> = const { Cell::new((None, Duration::ZERO)) };
 }
+/// What a feed gives at once should not take longer than this: whoever asked may take the server for dead.
+const LONG: Duration = Duration::from_secs(4);
 /// How long a stream may read now.
 fn turn() -> Duration {
     let (since, all) = READ.get();
@@ -281,8 +283,12 @@ impl Agg {
         source.want(goal.docs.saturating_sub(pipe.out.n));
         while !end && goal.wants(&pipe.out) {
             let mut part = vec![];
+            let begun = since.elapsed();
             let step = source.fill(env, &mut part)?;
             push(pipe, &part, source.tagged(), env)?;
+            if since.elapsed() - begun > LONG {
+                source.slow();
+            }
             match step {
                 Fed::More => {
                     end = pipe.closed;

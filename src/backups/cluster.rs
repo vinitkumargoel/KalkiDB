@@ -42,6 +42,13 @@ pub(super) fn settle(db: &Db, hosts: &[String], set: Option<&str>) -> Res<Settle
         }
         notes.push(format!("--hosts also names {}, which this shard does not know of. The config servers do, if that is right.", others.join(", ")));
     }
+    let left: Vec<&str> = shards.iter().filter_map(|d| opt_str(d, "host")).map(set_of).filter(|s| !hosts.iter().any(|h| set_of(h) == *s)).collect();
+    if !hosts.is_empty() && !left.is_empty() {
+        notes.push(format!(
+            "WARNING: --hosts does not say where {} is from now on, so this cluster uses it where it was. If a server of the old cluster still runs there, what is written here changes the data of that one too, and if none does, a part of the data is missing. Restore all shards",
+            left.join(", ")
+        ));
+    }
     notes.push("If one of them has moved, restore with --hosts.".into());
     Ok(Settled { part: Some(if own.is_some() { "shard" } else { "config" }), notes })
 }

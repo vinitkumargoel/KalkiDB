@@ -1,5 +1,5 @@
 //! Restores from what a server saved with --backupTo: the newest full backup before the moment, and the changes after it.
-use crate::backups::archive::{Archive, Full, Line, Part, chain};
+use crate::backups::archive::{Archive, Back, Full, Line, Part, chain};
 use crate::backups::content::{self, Fetcher, Listed};
 use crate::backups::forward::{Replay, describe};
 use crate::backups::moment::{Before, Turn, time, when};
@@ -153,8 +153,11 @@ impl Wanted {
         }
         if logged {
             Repl::alone_from_here(stage, stage, term)?;
-            let to = self.before.and_then(|b| if let Before::Optime(t) = b { Some(t) } else { None });
-            done.back = l.back.iter().flatten().copied().chain(to).collect();
+            if let Some(Before::Optime(to)) = self.before {
+                let tries = a.lines()?.iter().filter(|x| x.set == l.set || x.name == l.name).flat_map(|x| x.back.iter().flatten()).filter(|b| b.to == to).map(|b| b.again).max();
+                done.back.push(Back { to, again: tries.unwrap_or(0) + 1 });
+            }
+            done.back.splice(..0, l.back.iter().flatten().copied());
         }
         Ok(done)
     }

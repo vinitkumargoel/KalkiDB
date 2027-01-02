@@ -1,6 +1,6 @@
 //! Saves the changes to an archive, seconds after they were made.
-use crate::backups::archive::{Archive, BACK, Leap, Line, Part, show_place, wrong};
-use crate::backups::cluster::shards_known;
+use crate::backups::archive::{Archive, BACK, Back, Leap, Line, Part, TRIES, UNTIL, show_place, wrong};
+use crate::backups::cluster::{KNOWN as LIST, shards_known};
 use crate::backups::keeper::{Keeper, Reach, Told, write_own};
 use crate::backups::moment::{second_of, time};
 use crate::backups::restore::brought_back;
@@ -56,6 +56,8 @@ pub(super) struct At {
     files: Option<Sender>,
     /// What config servers have last noted of the shards there are.
     shards: Option<Vec<u8>>,
+    /// Up to this optime that was so.
+    right: u64,
 }
 impl At {
     fn reach(&self) -> Reach {
@@ -184,7 +186,7 @@ impl<'a> Follower<'a> {
         if srv.repl.as_ref().is_some_and(|r| r.several()) && !self.writer.is_me(srv, at, primary)? {
             k.set_reach(None);
             // where it goes on from is looked for again when it is this one's turn
-            (at.next, at.files, at.whole) = (NOWHERE, None, None);
+            (at.next, at.files, at.whole, at.shards) = (NOWHERE, None, None, None);
             srv.db.blobs.hold(None);
             let upto = archive.told(&at.line);
             k.note(|s| (s.upto, s.changes, s.left) = (upto, 0, 0));
@@ -193,6 +195,10 @@ impl<'a> Follower<'a> {
         if set.is_some() {
             if at.next == NOWHERE {
                 find_next(k, srv, at, limit)?;
+            }
+            if cluster_part::part() == cluster_part::Part::Config {
+                // (first of all, so that no change is saved from after the last look at the shards)
+                note_shards(srv, at)?;
             }
             if at.files.is_none() {
                 // as long as it is not known what of them is there
@@ -215,9 +221,6 @@ impl<'a> Follower<'a> {
                 self.writer.write(srv, at, 0)?;
             }
             save(k, srv, at, limit)?;
-            if cluster_part::part() == cluster_part::Part::Config {
-                note_shards(srv, at)?;
-            }
             if at.whole.is_none() && was.is_some() {
                 self.writer.forget();
             }
@@ -326,16 +329,24 @@ fn send_files(k: &Keeper, srv: &Server, at: &mut At) -> Result<bool, Halt> {
 /// Writes down which shards the cluster has, when that is not what was last said: one may come and go between two full backups, and whoever brings
 /// back a moment has to know whose data belongs to it (common.rs).
 fn note_shards(srv: &Server, at: &mut At) -> Res<()> {
+    let before = srv.db.log.last().ts;
     let now = doc(|o| shards_known(o, &srv.db));
     if at.shards.is_none() {
+        // (whoever saved up to here has looked before)
+        at.right = at.done.ts;
         let last = at.archive.shard_lists(&at.line)?.pop();
         // (one that is damaged is as good as none)
         at.shards = Some(last.and_then(|l| at.archive.vault.get_doc(&l.1).ok()).unwrap_or_else(|| EMPTY.to_vec()));
     }
-    if at.shards.as_ref() != Some(&now) {
-        at.archive.vault.put_doc(&format!("lines/{}/shards/{}", at.line, show_place(&srv.db.log.last())), &now)?;
-        at.shards = Some(now);
+    if at.shards.as_ref().is_none_or(|l| get(l, LIST.as_bytes()).map(|l| l.v) != get(&now, LIST.as_bytes()).map(|l| l.v)) {
+        let list = doc(|o| {
+            iter(&now).for_each(|e| o.el(&e));
+            o.raw(TS, UNTIL.as_bytes(), &at.right.to_le_bytes());
+        });
+        at.archive.vault.put_doc(&format!("lines/{}/shards/{}", at.line, show_place(&srv.db.log.last())), &list)?;
+        at.shards = Some(list);
     }
+    at.right = at.right.max(before);
     Ok(())
 }
 /// Saves all that there is up to `limit`.
@@ -451,7 +462,7 @@ struct Finding<'a> {
 }
 impl Finding<'_> {
     fn at(&self, line: String, done: Stamp, next: Next) -> At {
-        At { archive: self.archive.clone(), line, done, next, whole: None, files: None, shards: None }
+        At { archive: self.archive.clone(), line, done, next, whole: None, files: None, shards: None, right: 0 }
     }
     /// Finds the line, or begins a new one. It waits if the server lacks something that others have saved.
     fn line(&self, set: Option<&Standing>) -> Result<At, Halt> {
@@ -476,7 +487,8 @@ impl Finding<'_> {
         let name = format!("{}-", crate::base::hash::hex(&own));
         let last = there.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
         let id = format!("{name}{}", last + 1);
-        let (file, about) = (format!("lines/{id}/about"), self.about(&own, set.map_or("", |s| &s.name), &lines, mine.last().and_then(|l| l.back.clone())));
+        let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
+        let (file, about) = (format!("lines/{id}/about"), self.about(done.ts, &own, set.map_or("", |s| &s.name), &lines, mine.last().and_then(|l| l.back.clone())));
         let first = vault.place.put_new(&file, &vault.sealed(&file, &about)?)?;
         if self.srv.repl.as_ref().is_some_and(|r| r.several()) {
             // where the place can't tell whether it was there already, the last one has it
@@ -485,7 +497,6 @@ impl Finding<'_> {
                 return Err(Halt::Waits("another member has just begun to save this replica set".into()));
             }
         }
-        let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
         say('I', "BACKUP", &format!("begins to save this database in {}", self.keeper.plan.to));
         Ok(self.at(id, done, next))
     }
@@ -528,11 +539,15 @@ impl Finding<'_> {
         let recs = records::get_recs(&b)?;
         Ok(recs.last().and_then(|r| r.stamp()).is_none_or(|s| records::same_time(&self.srv.db.log, &s)))
     }
-    fn about(&self, own: &[u8], name: &str, lines: &[Line], before: Option<Vec<u64>>) -> Vec<u8> {
+    fn about(&self, first: u64, own: &[u8], name: &str, lines: &[Line], before: Option<Vec<Back>>) -> Vec<u8> {
         let back = brought_back(&self.srv.db.dir).or(before).unwrap_or_default();
         doc(|o| {
             o.i64("number", 1 + lines.iter().map(|l| l.number).max().unwrap_or(0) as i64);
-            o.raw(ARRAY, BACK.as_bytes(), &V::array(back.iter().map(|t| V::new(TS, &t.to_le_bytes()).owned())).b);
+            o.raw(ARRAY, BACK.as_bytes(), &V::array(back.iter().map(|b| V::new(TS, &b.to.to_le_bytes()).owned())).b);
+            if back.iter().any(|b| b.again > 1) {
+                o.raw(ARRAY, TRIES.as_bytes(), &V::array(back.iter().map(|b| V::i32(b.again as i32))).b);
+            }
+            o.raw(TS, b"first", &first.to_le_bytes());
             o.str("archive", &self.archive.id);
             o.bin("set", 0, own);
             o.str("name", name);

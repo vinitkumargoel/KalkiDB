@@ -20,6 +20,8 @@ const CONFIG: &str = "config";
 const HOLD: i64 = 10_000;
 /// How much later than that its answer may come, at first. It may be gone without a word.
 const LATE: Duration = Duration::from_secs(5);
+/// And at most, if those before came late too.
+const LATEST: Duration = Duration::from_secs(60);
 /// How much is taken from the shards' batches at once.
 const AHEAD: usize = 256;
 const BYTES: usize = 1 << 20;
@@ -264,6 +266,7 @@ impl Flow {
     /// Takes the answers that are there.
     fn receive(&mut self, srv: &Server) -> Res<()> {
         let mut again = vec![];
+        let hold = Duration::from_millis(HOLD as u64);
         for (i, a) in self.arms.iter_mut().enumerate() {
             if a.paced.as_mut().is_some_and(Sent::ready)
                 && let Some(s) = a.paced.take()
@@ -276,17 +279,17 @@ impl Flow {
             {
                 let took = s.age();
                 match s.answer(mesh::PATIENCE).and_then(mesh::good).and_then(|d| a.load(&d)) {
-                    // one that needed longer may do so again: what it had done would be thrown away each time
-                    Ok(()) if took > LATE / 2 => {}
+                    // one that needed longer may do so again: what it had done would be thrown away each time. (Where nothing happens, each
+                    // comes at the end of its time)
+                    Ok(()) if took > LATE / 2 + if a.head().is_some() { Duration::ZERO } else { hold } => {}
                     Ok(()) => a.patience = LATE.max(a.patience / 2),
                     Err(e) if passes(&e) => again.push(i),
                     Err(e) => return Err(e),
                 }
             }
-            let hold = Duration::from_millis(HOLD as u64);
             if let Some(s) = a.asked.take_if(|s| s.overdue(hold + a.patience)) {
                 s.give_up();
-                a.patience *= 2;
+                a.patience = (a.patience * 2).min(LATEST);
                 again.push(i);
             }
             // (without an answer to this, the wish is uttered again)

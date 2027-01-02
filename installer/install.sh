@@ -108,16 +108,18 @@ fi
 [ -d "$data" ] || { mkdir -p "$data"; chown kalkidb:kalkidb "$data"; chmod 700 "$data"; }
 if [ ! -e "$conf" ]; then
     mkdir -p "${conf%/*}"
-    # dnf gives the settings of a package that it removes another name. They say where the data is
+    # dnf gives the settings of a package that it removes another name, and the .deb puts those that it finds aside until it is set up.
+    # They say where the data is
     # (it may hold a password)
-    if [ -e "$conf.rpmsave" ]; then
-        place "$conf.rpmsave" "$conf" 600
-        # one that stays would pass for newer settings when the package comes back
-        rm -f "$conf.rpmsave"
-        echo "Took over the settings of the package, which were in $conf.rpmsave"
-    else
-        place "$here/kalkidb.conf" "$conf" 600
-    fi
+    for was in "$conf.rpmsave" "$conf.kept"; do
+        if [ ! -e "$conf" ] && [ -e "$was" ]; then
+            place "$was" "$conf" 600
+            # one that stays would pass for newer settings when the package comes back
+            rm -f "$was"
+            echo "Took over the settings of the package, which were in $was"
+        fi
+    done
+    [ -e "$conf" ] || place "$here/kalkidb.conf" "$conf" 600
 fi
 
 if [ -n "$old" ]; then echo "Updated: $old -> $version"; else echo "Installed: $version"; fi
