@@ -89,7 +89,7 @@ function settingsTab() {
   const row = ([k, name, help, unit, times = 1]) => typeof p[k] === "boolean" ? `<div class="setting y-set-row">${toggle(k, p[k], name, `${help}<br><code>${k}</code>${keptNote(k)}`)}</div>`
     : setting(`<label for="set-${k}">${name}</label>`, `${help}<br><code>${k}</code>${keptNote(k)}`, `<span class="y-number"><input id="set-${k}" name="${k}" class="n" inputmode="numeric" pattern="\\d{1,9}" required value="${Number(p[k]) / times}" autocomplete="off" title="A whole number"><span class="help">${unitOf(unit)}</span></span>`);
   return `<form data-form="tuning" data-keep>${TUNE.map(([t, all]) => [t, all.filter(([k]) => p[k] != null)]).filter(([, all]) => all.length).map(([t, all]) => card(t, `<div class="settings-list">${all.map(row).join("")}</div>`)).join("")}
-<p class="help">Changes apply at once and stay after a restart. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>${keepBar("Review changes")}</form>`
+<p class="help">Changes apply at once and stay after a restart. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>${keepBar("Review")}</form>`
     + (options.length ? card("Startup options", table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono y-path">${v === true ? '<span class="help">On</span>' : `<span>${esc(v)}</span>`}</td></tr>`)), { help: "From the command that started the server. Changing one needs a restart.", right: btn("srvplan", "Plan a change", "small", 0) }) : "");
 }
 /** Shows what differs, and saves one setting after another. One that fails ends it: those before it are saved. */
