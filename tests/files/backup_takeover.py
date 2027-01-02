@@ -4,6 +4,8 @@ what is there. The place is a small S3 server in this file, with a slow line for
 - What is sent stays within 1.3 times the files.
 - The database's changes are in the backup within seconds, also while a member has much to send.
 - Any moment comes back whole. One whose files had not come yet comes back with their names.
+- The newest data comes back wherever in a file the backup ends.
+- What was replaced, and waits for the backup, doesn't fill small disks, also when members are restarted (needs root).
 - The same while old backups are deleted all the time, and in a place that an older version has begun.
 
 Run: python3 tests/files/backup_takeover.py [part of a test's name]. With KALKIDB_BEFORE, the path of an older version, it also has that one
@@ -131,7 +133,11 @@ class Member(Server):
     def __init__(self, *more, exe=EXE):
         self.host, self.exe = None, exe
         options = "--replSet", "rs0", "--keyFile", KEY, "--backupTo", PLACE, "--backupEvery", "1", *more
-        super().__init__(*options, dir=tempfile.mkdtemp(dir=HOME), env=ENV)
+        dir = tempfile.mkdtemp(dir=HOME)
+        if SMALL:
+            subprocess.run(["mount", "-t", "tmpfs", "-o", f"size={SMALL}m", "none", dir], check=True)
+            os.chmod(dir, 0o700)
+        super().__init__(*options, dir=dir, env=ENV)
 
     def start(self):
         server.EXE = self.exe
@@ -315,6 +321,8 @@ def three(*more, exe=EXE, env={}):
         yield
     finally:
         [m.stop(kill=True) for m in members]
+        if SMALL:
+            [subprocess.run(["umount", "-l", m.dir]) for m in members]
         members.clear()
         place.shutdown()
 
@@ -389,6 +397,61 @@ def over_a_slow_line(load):
         assert code == 0, said
         restored(None, 0, more.files, exe=BEFORE)
     return len(named)
+
+
+def cut_within_a_file():
+    """All are lost while small files are on their way, each a single piece. Wherever in such a piece the backup ends, the newest data comes back and names what had not come yet."""
+    with three():
+        find(lambda m: saves(m) and status(m).get("lastFullBackup"))
+        quiet()
+        place.speed, files, p = 1.5e6, {}, primary()
+        for i in range(300):
+            b = os.urandom(R.randrange(40_000, 60_000))
+            p.s3.put_object(Bucket="bucket", Key=f"s{i}", Body=b)
+            files[f"s{i}"] = hash(b)
+        # (the changes are ahead of the files, and more than one part of these is there)
+        until(lambda: any(m.tells(lambda: status(m).get("fileBytesToSend", 0) > 1e6 and status(m)["changesSavedUpTo"] > status(m)["savedUpTo"]) for m in members))
+        until(lambda: place.came > 6e6)
+        [m.stop(kill=True) for m in members]
+        ranges = lambda: sorted((f"{d}/{f}" for d, _, fs in os.walk(f"{STORE}/one/volumes") for f in fs if not f.startswith(".")), key=lambda f: f.split("/")[-2:])
+        ends = []
+        while len(ranges()) > 1 and len(ends) < 4:
+            ends.append(len(restored(None, 0, files, late=True)))
+            os.remove(ranges()[-1])  # as if they had been lost a little sooner
+        assert len(ends) == 4 and ends == sorted(ends) and ends[0] > 0, ends
+        return f"{ends} of {len(files)} files named, by where the backup ends"
+
+
+def replaced_on_small_disks():
+    """One file is replaced again and again, and all members are restarted now and then. What they keep for the backup stays within a tenth of their disks, also what was replaced before a restart."""
+    global SMALL
+    if os.name != "posix" or os.geteuid() or os.environ.get("KALKIDB_DRIVES"):
+        return "NOT RUN: it needs root, for small disks, and files on one drive"
+    SMALL = 300
+    try:
+        with three():
+            held = lambda: [sum(os.path.getsize(f"{m.dir}/files/{f}") for f in os.listdir(f"{m.dir}/files")) / 1e6 for m in members]
+            most = []
+            for n in range(4):
+                for _ in range(45):
+                    b = os.urandom(1_000_000)
+                    primary().s3.put_object(Bucket="bucket", Key="one", Body=b)
+                quiet()
+                end = time.time() + 15  # (room is won back every ten seconds)
+                while max(held()) > 50 and time.time() < end:
+                    time.sleep(0.5)
+                most.append(max(held()))
+                [m.stop(kill=n % 2) for m in members]
+                [m.start() for m in members]
+                until(lambda: all(m.tells(lambda: m.db.admin.command("replSetGetStatus")["myState"] in (1, 2)) for m in members))
+            assert primary().s3.get_object(Bucket="bucket", Key="one")["Body"].read() == b
+            quiet()
+            restored(None, 0, {"one": hash(b)})
+            said = f"{4 * 45} MB replaced, and the members had {', '.join(f'{x:.0f}' for x in most)} MB of it before each restart"
+            assert most[-1] <= 50, said
+            return said
+    finally:
+        SMALL = None
 
 
 def replaced_while_away():
@@ -523,8 +586,8 @@ def after(load):
 
 with open(KEY, "w", opener=lambda p, f: os.open(p, f, 0o600)) as f:
     f.write("onlyForThisTest")
-members, place, ENV, all_said = [], None, {}, []
-for t in takeovers, old_ones_go, replaced_while_away, begun_by_an_older_version:
+members, place, ENV, SMALL, all_said = [], None, {}, None, []
+for t in takeovers, old_ones_go, replaced_while_away, cut_within_a_file, replaced_on_small_disks, begun_by_an_older_version:
     if len(sys.argv) < 2 or sys.argv[1] in t.__name__:
         start = time.time()
         said = t()

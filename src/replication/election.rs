@@ -348,7 +348,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut st = r.lock();
     let log = &cx.srv.db.log;
     let mine = log.last();
-    let mut refusal = who.refusal(&r.name, &st, &mine, log.stuck());
+    let mut refusal = who.refusal(&r.name, &st, &mine, cx.srv.db.stuck());
     if who.primary_ended {
         r.beat_now(&mut st); // to see for itself, before it is asked again
     }
@@ -367,7 +367,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.bool("voteGranted", refusal.is_none());
     o.str("reason", refusal.as_deref().unwrap_or(""));
     // (whoever wins need not wait for what a dead disk holds)
-    if st.role.whole() && log.stuck() <= UNHEARD {
+    if st.role.whole() && cx.srv.db.stuck() <= UNHEARD {
         put_stamp(o, "applied", &mine);
     }
     Ok(())

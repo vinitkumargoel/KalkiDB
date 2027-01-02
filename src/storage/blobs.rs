@@ -8,6 +8,7 @@
 //! Where a blob is stands nowhere but in the volumes: ids are the same on all members of a replica set, places are not.
 //!
 //! Locks, in this order: `sync`, `tail`, `known`. None is held while a reader waits for a client.
+mod busy;
 mod check;
 mod clean;
 mod drives;
@@ -174,6 +175,8 @@ pub struct Blobs {
     tail: Mutex<Tail>,
     /// Held during a flush: whoever comes meanwhile waits, and often finds that his bytes went along.
     sync: Mutex<()>,
+    /// Since when the disk is at the same write or flush.
+    since: busy::Since,
     /// New pieces are compressed, and old ones by and by (`--compress`).
     packs: AtomicBool,
     /// What new files have in common with others, and what is known for the next such dictionary. (`learned` is taken before all others.)

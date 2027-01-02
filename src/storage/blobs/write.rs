@@ -123,6 +123,7 @@ impl Blobs {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let _busy = self.at_tail(&t);
         if let Some(s) = with {
             let known = vol.shared.lock().unwrap().get(&s.hash).copied();
             let at = match known {
@@ -173,6 +174,7 @@ impl Blobs {
             (_, true) => (spare_of_log(all) + SIZE / 8).min(spare(all)),
             _ => spare(all),
         };
+        let _busy = self.at_tail(t);
         if self.disk()?.is_some_and(|(all, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -212,6 +214,7 @@ impl Blobs {
         if std::mem::replace(&mut t.looked, true) {
             return Ok(());
         }
+        let _busy = self.at_tail(t);
         let newest = self.known(|k| {
             let newest = k.volumes.values().max_by_key(|v| v.id);
             // (not with one that has a second name: a backup shares it)
@@ -229,6 +232,7 @@ impl Blobs {
     /// Nothing is added to the last volume any more. If it can't be flushed it stays without `synced`, and whoever has written to it
     /// finds that out in the end.
     pub(super) fn close(&self, t: &mut Tail) -> io::Result<()> {
+        let _busy = self.at_tail(t);
         let Some(v) = t.vol.take() else { return Ok(()) };
         let r = v.close();
         self.known(|k| {
@@ -251,7 +255,10 @@ impl Blobs {
             return if vol.synced() >= pos { Ok(()) } else { Err(unsafe_volume()) };
         }
         let upto = vol.end();
-        if let Err(e) = vol.sync() {
+        let busy = self.at_flush(&vol);
+        let r = vol.sync();
+        drop(busy);
+        if let Err(e) = r {
             let mut t = self.tail.lock().unwrap();
             if t.vol.as_ref().is_some_and(|v| v.id == vol.id) {
                 t.vol = None;

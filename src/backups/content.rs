@@ -67,6 +67,8 @@ pub(super) struct Fetcher<'a> {
     listed: Listed,
     /// What there is and has not been fetched yet, by volume.
     there: BTreeMap<u64, Vec<Range>>,
+    /// Where the backup ends of each volume that was fetched.
+    ends: HashMap<u64, u64>,
     /// What could not be fetched as it should be.
     bad: Vec<String>,
 }
@@ -76,7 +78,7 @@ impl<'a> Fetcher<'a> {
         for r in archive.vault.place.list("volumes/")?.into_iter().filter_map(|i| Range::read(i.name)) {
             there.entry(r.vol).or_default().push(r);
         }
-        Ok(Fetcher { archive, stage, listed, there, bad: vec![] })
+        Ok(Fetcher { archive, stage, listed, there, ends: HashMap::new(), bad: vec![] })
     }
     /// Fetches what the cards of the data need. `until`: the moment it is of, in milliseconds. `late`: content of the newest files may not
     /// have been saved yet, which is no reason to stop if nothing else is wrong. Gives what there is to say about it, and whether files were
@@ -108,7 +110,7 @@ impl<'a> Fetcher<'a> {
                 hurt = check(self.stage, &needed)?;
             }
         }
-        let late = late && self.bad.is_empty() && is_absent(self.stage, &hurt, &needed)?;
+        let late = late && self.bad.is_empty() && is_absent(self.stage, &self.ends, &hurt, &needed)?;
         let mut notes: Vec<String> = verdict(db, &hurt, &self.bad, even, late)?.into_iter().collect();
         if hurt.is_empty() && !self.bad.is_empty() {
             notes.push(format!("WARNING: the backup is damaged, but no file that was restored needs what is lost: {}", self.bad.join("; ")));
@@ -162,6 +164,7 @@ impl<'a> Fetcher<'a> {
             at = at.max(r.to);
             new
         });
+        self.ends.insert(vol, at);
         if let Some(n) = self.listed.get(&vol).filter(|n| **n > at) {
             self.bad.push(format!("volume {vol:016x} ends at byte {at} in the backup, and should have {n}"));
         }
@@ -262,13 +265,14 @@ fn check(data: &Path, needed: &[(Id, u64)]) -> Res<HashSet<Id>> {
     })?;
     Ok(hurt.into_inner().unwrap())
 }
-/// Are these not here, or only the beginning of them, as of what was on its way? Else some are damaged.
-fn is_absent(data: &Path, hurt: &HashSet<Id>, needed: &[(Id, u64)]) -> Res<bool> {
+/// Are these not here, or only the beginning of them, as of what was on its way? Else some are damaged. `ends`: where the backup ends of each volume. Opening the newest
+/// one makes it longer if that is in the middle of a piece, as after a crash, and then the piece seems to be there.
+fn is_absent(data: &Path, ends: &HashMap<u64, u64>, hurt: &HashSet<Id>, needed: &[(Id, u64)]) -> Res<bool> {
     if hurt.is_empty() {
         return Ok(true);
     }
     let blobs = Blobs::open(data)?;
-    Ok(needed.iter().filter(|n| hurt.contains(&n.0)).all(|(id, len)| blobs.len(id).is_none_or(|have| have < *len)))
+    Ok(needed.iter().filter(|n| hurt.contains(&n.0)).all(|(id, len)| blobs.len(id).is_none_or(|have| have < *len) || blobs.is_cut_off(id, ends)))
 }
 /// Says which files are hurt, as an error or, if the restore is to go on `even` so, as a note. `late`: they had not been saved yet.
 /// None: all is well.
