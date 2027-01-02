@@ -277,6 +277,8 @@ impl Tending {
     /// that was cut off.
     fn collect(&self, files: &mut Files, coll: &'static str, named: &mut Named, marked: &mut Vec<(String, String)>, lacking: &mut Vec<Lacking>) -> Res<()> {
         let mut last: Option<Vec<u8>> = None;
+        // what no card names is deleted
+        let _cards = crate::base::work::Careful::on();
         loop {
             let start = Instant::now();
             let r = files.ask(|o| {
@@ -347,13 +349,13 @@ fn give_up(files: &mut Files) -> Res<()> {
     for (bucket, key, id) in files.uploads_of_none()? {
         files.drop_upload(&bucket, &key, &id)?;
     }
-    let mut last: Id = [0; 12];
+    let (mut last, before): (Id, i64) = ([0; 12], locks::now() - GIVEN_UP * DAY);
     loop {
         let r = files.ask(|o| {
             o.str("find", UPLOADS);
             let old = doc(|o| {
                 o.doc("_id", &doc(|o| o.raw(OID, b"$gt", &last)));
-                o.doc("at", &doc(|o| o.date("$lt", now_ms() - GIVEN_UP * DAY)));
+                o.doc("at", &doc(|o| o.date("$lt", before)));
             });
             o.doc("filter", &old);
             o.doc("sort", &doc(|o| o.i32("_id", 1)));

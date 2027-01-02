@@ -8,7 +8,7 @@ use crate::base::err::*;
 use crate::base::{base64, report, work};
 use crate::commands::cmd::Server;
 use crate::doors::run;
-use crate::doors::web_server::{Answer, Peer, Request};
+use crate::doors::web_server::{Answer, Peer, Request, Visit};
 use crate::types::bson::*;
 use crate::types::json_text;
 use std::time::Instant;
@@ -95,7 +95,7 @@ fn client_name(info: Option<El>) -> Option<String> {
 }
 
 /// Answers a message of an agent whose key is right.
-pub(super) fn answer(door: &Door, srv: &Server, a: &Agent, r: &Request, from: &Peer, body: &[u8]) -> Answer {
+pub(super) fn answer(door: &Door, v: &Visit, a: &Agent, r: &Request, from: &Peer, body: &[u8]) -> Answer {
     work::begin(false, None, vec![]);
     let Ok(m) = json_text::read(body, DOC) else {
         let list = body.trim_ascii_start().starts_with(b"[");
@@ -146,7 +146,7 @@ pub(super) fn answer(door: &Door, srv: &Server, a: &Agent, r: &Request, from: &P
         "tools/list" => format!(r#"{{"tools":{}{kept}{every}}}"#, tools::list(a)),
         "tools/call" => {
             let client = client_name(get(meta, format!("{META}clientInfo").as_bytes())).or_else(|| door.client(a)).unwrap_or_else(|| r.agent.clone());
-            match call(door, srv, a, from, &client, params) {
+            match call(door, v, a, from, &client, params) {
                 Ok((text, failed)) => format!(r#"{{"content":[{{"type":"text","text":{}}}],"isError":{failed}{every}}}"#, quoted(&text)),
                 Err(w) => return wrong(&id, w),
             }
@@ -158,9 +158,9 @@ pub(super) fn answer(door: &Door, srv: &Server, a: &Agent, r: &Request, from: &P
 /// An answer can have so many bytes more than its data, and an error so many letters.
 const ROOM: usize = 4000;
 /// Uses a tool and writes that into the log. The text of the answer, and whether it says that something failed.
-fn call(door: &Door, srv: &Server, a: &Agent, from: &Peer, client: &str, params: &[u8]) -> Result<(String, bool), Wrong> {
+fn call(door: &Door, v: &Visit, a: &Agent, from: &Peer, client: &str, params: &[u8]) -> Result<(String, bool), Wrong> {
     let Some(name) = opt_str(params, "name") else { return Err(Wrong::new(BAD, PARAMS, "params.name is needed")) };
-    let start = Instant::now();
+    let (srv, start): (&Server, _) = (v.server(), Instant::now());
     let ticket = match door.begin(a) {
         Ok(t) => t,
         Err(why) => {
@@ -171,6 +171,8 @@ fn call(door: &Door, srv: &Server, a: &Agent, from: &Peer, client: &str, params:
         }
     };
     let sess = run::session(srv, &format!("KalkiDB agent {}", a.key.label), from, Some(&a.key.known()));
+    // (its place is free again once nobody waits for the answer)
+    v.tell_gone(&sess.gone);
     let mut c = Call::new(srv, a, sess);
     (c.client, c.from) = (client.chars().filter(|c| !c.is_control()).take(100).collect(), from.client.to_string());
     let known = tools::known(a, name);

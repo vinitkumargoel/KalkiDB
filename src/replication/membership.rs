@@ -1,6 +1,7 @@
 //! Which configuration is in force, and how it changes: a set is started, members come and go.
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
+use crate::commands::state;
 use crate::network::peer::Peer;
 use crate::replication::commands::{none, repl};
 use crate::replication::config::{Config, Member, next_version};
@@ -12,32 +13,56 @@ use crate::replication::state::State;
 use crate::storage::log::NOTE;
 use crate::storage::oplog;
 use crate::types::bson::*;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::*;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 impl Repl {
-    /// Which member of a configuration is this process? Asks each of them.
-    pub(super) fn find_me(&self, srv: &Server, c: &Config) -> Option<usize> {
-        let ask = doc(|o| {
-            o.i32("_isSelf", 1);
-            o.str("$db", "admin");
-        });
-        let mine = |h: &str| {
-            let mut p = Peer::dial(h, Duration::from_secs(5)).ok()?;
-            let r = p.call(&ask, Duration::from_secs(5)).ok()?;
-            (get(&r, b"id")?.v == self.process).then_some(())
-        };
-        // those with this server's port are the likely ones
-        let port = format!(":{}", srv.port);
-        let (a, b): (Vec<usize>, Vec<usize>) = (0..c.members.len()).partition(|&i| c.members[i].host.ends_with(&port));
-        a.into_iter().chain(b).find(|&i| mine(&c.members[i].host).is_some())
+    /// Which member of a configuration is this process? Asks those hosts that `known` does not name as somebody else's. None can also mean that
+    /// it could not be reached by its own address at the moment.
+    pub(super) fn find_me(&self, c: &Config, known: &[&str]) -> Option<usize> {
+        let hosts: Vec<&str> = c.members.iter().map(|m| &m.host[..]).filter(|h| !known.contains(h)).collect();
+        let host = ask_who(&hosts, Duration::from_secs(5)).find(|(_, id)| id.as_deref() == Some(&self.process[..]))?.0;
+        c.members.iter().position(|m| m.host == host)
+    }
+    /// The place of this member in a configuration that has its address as the one in force does. Then there is nothing to ask: whoever can't
+    /// reach itself for a moment stays a member.
+    pub(super) fn same_place(&self, st: &State, c: &Config) -> Option<usize> {
+        let own = &st.kept.config.as_ref()?.members[st.me?].host;
+        c.members.iter().position(|m| m.host == *own)
+    }
+    /// Who is behind the addresses that a change brings in? Gives the place of this member, and the ids under which there is another server than
+    /// before. A new name for a server that answers by the old one too is no other server.
+    fn places(&self, c: &Config, old: &Config, me: Option<usize>) -> Res<(Option<usize>, Vec<i64>)> {
+        let was = |m: &Member| old.members.iter().find(|o| o.id == m.id).filter(|o| o.host != m.host);
+        let mut hosts: Vec<&str> = c.members.iter().map(|m| &m.host[..]).collect();
+        if let Some(me) = me
+            && hosts.iter().all(|h| old.members.iter().any(|o| o.host == *h))
+        {
+            return Ok((c.members.iter().position(|m| m.host == old.members[me].host), vec![]));
+        }
+        hosts.extend(c.members.iter().filter_map(was).map(|o| &o.host[..]));
+        hosts.sort_unstable();
+        hosts.dedup();
+        let said: HashMap<String, Vec<u8>> = ask_who(&hosts, Duration::from_secs(3)).filter_map(|(h, id)| Some((h, id?))).collect();
+        let of = |host: &str| if me.is_some_and(|i| old.members[i].host == host) { Some(&self.process[..]) } else { said.get(host).map(|id| &id[..]) };
+        for (i, a) in c.members.iter().enumerate() {
+            if let Some(b) = c.members[i + 1..].iter().find(|b| of(&a.host).is_some_and(|id| !id.is_empty() && Some(id) == of(&b.host))) {
+                return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} and {} are the same server, which can be only one member", a.host, b.host));
+            }
+        }
+        let others = c.members.iter().filter(|m| was(m).is_some_and(|o| of(&m.host).is_none_or(|id| id.is_empty() || Some(id) != of(&o.host)))).map(|m| m.id).collect();
+        Ok((c.members.iter().position(|m| of(&m.host) == Some(&self.process[..])), others))
     }
     /// Takes over a configuration in which this member has the given place, or none.
     pub(super) fn adopt(&self, srv: &Server, st: &mut State, c: Config, me: Option<usize>) -> Res<()> {
         let mut next = st.kept.clone();
         next.config = Some(c);
         self.keep(&next)?;
-        let was = st.me;
+        // (whether it has data can't change but by taking it out and adding it again, of which it may not have heard)
+        let arbiter = |st: &State, i: Option<usize>| Some(st.kept.config.as_ref()?.members.get(i?)?.arbiter);
+        let was = arbiter(st, st.me);
         let host = |st: &State, i: Option<usize>| Some(st.kept.config.as_ref()?.members[i?].host.clone());
         let primary = host(st, st.primary);
         st.kept = next;
@@ -52,13 +77,20 @@ impl Repl {
         self.several.store(c.members.len() > 1, Release);
         srv.db.log.alone.store(c.members.len() < 2, Relaxed);
         match me {
-            Some(_) if was.is_some() => st.me = me,
-            Some(_) => self.join(srv, st, me),
+            Some(_) if was.is_some() && was == arbiter(st, me) => st.me = me,
+            Some(_) => {
+                if st.role == Role::Primary {
+                    self.step_down(srv, st);
+                }
+                self.join(srv, st, me);
+            }
             None => {
                 if st.role == Role::Primary {
                     self.step_down(srv, st);
                 }
-                eprintln!("replication: this server is no longer a member");
+                if st.role != Role::Removed {
+                    eprintln!("replication: this server is no longer a member");
+                }
                 (st.me, st.role, st.primary) = (None, Role::Removed, None);
             }
         }
@@ -194,7 +226,7 @@ impl Repl {
         let up = |m: &Member| met.contains(&m.host) || st.others.iter().any(|x| x.host == m.host && x.up(limit));
         let there: Vec<&str> = c.members.iter().enumerate().filter(|(i, m)| m.vote() && (*i == me || up(m))).map(|(_, m)| &m.host[..]).collect();
         if there.len() >= c.majority() {
-            return Ok(());
+            return c.can_lead(|i, m| i == me || up(m));
         }
         err(
             NODE_NOT_FOUND,
@@ -229,12 +261,38 @@ impl Repl {
             Err(e) => eprintln!("replication: cannot store that the vote of {host} counts: {}", e.msg),
         }
     }
+    /// Has another configuration taken the place of this one, which did not reach a majority in time? One that came after it has all it has.
+    fn undone(&self, st: &State, c: &Config) -> bool {
+        let same = |now: &Config| {
+            let all = |c: &Config| c.members.iter().map(|m| Member { fresh: false, ..m.clone() }).collect::<Vec<_>>();
+            now.version >= c.version && (now.term == c.term || all(now) == all(c))
+        };
+        st.kept.config.as_ref().is_none_or(|now| !same(now))
+    }
     /// Is the configuration in force on a majority?
     fn spread(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return true };
         let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.vote() && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
         n >= c.majority()
     }
+}
+/// Asks servers which process each one is, all at the same time, and gives the answers as they come: nothing if there was none, and no bytes if the
+/// server is in no set.
+fn ask_who(hosts: &[&str], most: Duration) -> impl Iterator<Item = (String, Option<Vec<u8>>)> + use<> {
+    let (tx, rx) = mpsc::channel();
+    for h in hosts {
+        let (tx, host) = (tx.clone(), h.to_string());
+        let ask = move || {
+            let d = doc(|o| {
+                o.i32("_isSelf", 1);
+                o.str("$db", "admin");
+            });
+            let r = Peer::dial(&host, most).and_then(|mut p| p.call(&d, most)).ok();
+            _ = tx.send((host, r.map(|r| get(&r, b"id").map_or(vec![], |e| e.v.to_vec()))));
+        };
+        _ = std::thread::Builder::new().name("who".into()).stack_size(2 << 20).spawn(ask);
+    }
+    rx.into_iter()
 }
 pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let r = repl(cx)?;
@@ -263,7 +321,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if c.id.is_none() {
         c.id = Some(crate::types::bson::new_oid());
     }
-    let Some(me) = r.find_me(cx.srv, &c) else {
+    let Some(me) = r.find_me(&c, &[]) else {
         return err(INVALID_REPLICA_SET_CONFIG, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     if !c.members[me].electable() {
@@ -324,9 +382,15 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     c.term = if force { -1 } else { term };
     c.version = next_version(c.version, old.version, force)?;
     c.id = c.id.or(old.id);
-    c.welcome(&old, force);
-    c.may_follow(&old, force)?;
-    let Some(me) = r.find_me(cx.srv, &c) else {
+    let was = old_place(&r.lock(), &old);
+    let (me, others) = r.places(&c, &old, was)?;
+    c.welcome(&old, force, &others);
+    c.may_follow(&old, force, &others)?;
+    c.can_lead(|_, _| true)?;
+    if !force && c.is_thin() && !old.is_thin() && !state::has_write_default() {
+        return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, "Reconfig attempted to install a config that would change the implicit default write concern: with this arbiter, writes would be confirmed by one member alone, and could be lost when it fails. Use the setDefaultRWConcern command to set a cluster-wide write concern and try the reconfig again.");
+    }
+    let Some(me) = me else {
         return err(NODE_NOT_FOUND, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     let met = r.meet(&c, &old)?;
@@ -338,7 +402,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         r.majority_there(&st, &c, me, &met)?;
     }
     let able = c.members[me].electable();
-    r.change(cx.srv, &mut st, c, me)?;
+    r.change(cx.srv, &mut st, c.clone(), me)?;
     if st.role == Role::Primary {
         cx.reply.lsn = cx.srv.db.log.written();
         if !able {
@@ -346,8 +410,16 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
     }
     drop(st);
-    if !force && !r.wait_for(cx, |st| r.spread(st))? {
-        return err(TIMEOUT, "Reconfig finished but failed to propagate to a majority");
+    if force {
+        return Ok(());
     }
-    Ok(())
+    let done = r.wait_for(cx, |st| r.undone(st, &c) || r.spread(st))?;
+    if r.undone(&r.lock(), &c) {
+        return err(CONFIGURATION_IN_PROGRESS, "The change did not stay: the other members did not take it over in time, and the configuration of another primary has taken its place. See replSetGetConfig for what is in force");
+    }
+    if done { Ok(()) } else { err(TIMEOUT, "Reconfig finished but failed to propagate to a majority") }
+}
+/// This member's place in the configuration that it has in force.
+fn old_place(st: &State, c: &Config) -> Option<usize> {
+    st.me.filter(|_| st.kept.config.as_ref() == Some(c))
 }

@@ -25,14 +25,6 @@ impl Before {
         }
         crate::types::date_text::read(s.as_bytes(), None, &crate::types::zone::Zone::Utc).map(Before::Time).map_err(|_| wrong())
     }
-    /// The moment that means the same on all servers of a cluster: an optime.
-    #[cfg(not(feature = "embed"))]
-    pub(super) fn in_cluster(self) -> u64 {
-        match self {
-            Before::Optime(t) => t,
-            Before::Time(ms) => ((ms / 1000) as u64) << 32,
-        }
-    }
     /// By a clock, to the second at least, and not too early.
     pub(super) fn ms(self) -> i64 {
         match self {

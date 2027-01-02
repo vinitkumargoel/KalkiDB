@@ -124,8 +124,10 @@ impl Elsewhere for Others {
     }
 }
 
-/// A session for commands of the server's own.
+/// A session for commands of the server's own. What it does for a user has been looked at before.
 pub fn session() -> Session {
     // it speaks for the server: from this machine, and has said hello
-    Session::new(std::sync::Arc::new(crate::commands::cmd::Who { addr: String::new(), ..Default::default() }), true, true)
+    let mut s = Session::new(std::sync::Arc::new(crate::commands::cmd::Who { addr: String::new(), ..Default::default() }), true, true);
+    s.privs = crate::commands::rights::all();
+    s
 }

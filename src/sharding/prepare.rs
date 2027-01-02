@@ -10,24 +10,23 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::base::hash::hex;
-use crate::storage::log::{NOTE, Snap};
+use crate::storage::log::{NOTE, Snap, in_term};
 use crate::sharding::mesh;
 use crate::storage::mvcc::{Change, Changes, Seen, View};
 use crate::storage::oplog::{self, SessionPart, part_number, session_part};
 use crate::sharding::shard::put_majority;
 use crate::commands::state;
 use crate::storage::store::{Coll, Db};
-use crate::storage::txn::{self, Key, Kind, Open, Promise, put_by};
+use crate::storage::txn::{self, Key, Kind, Open, PROMISED, Promise, agreed, piece, put_by};
 use crate::commands::transactions;
 use crate::base::clock::now_ms;
-use crate::base::work;
+use crate::base::{report, work};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering::*;
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
-/// What a shard has promised, and what it has decided about transactions it is in charge of.
-const PROMISED: &str = "config.promisedTransactions";
+/// What a shard has decided about transactions it is in charge of. What it has promised is in `PROMISED`.
 const DECIDED: &str = "config.decidedTransactions";
 /// Bytes of a transaction's changes in one document.
 const PIECE: usize = 12 << 20;
@@ -94,7 +93,17 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 s.kind = k;
                 match s.kind {
                     Kind::Prepared(_) => {
+                        let newer = db.sessions.promises.term(&part).is_some_and(|t| t < term);
                         let Some(from) = db.sessions.promises.again(&part, term) else { return gone(&part) };
+                        if newer {
+                            // (busy instead of locked: it may wait)
+                            s.busy = true;
+                            drop(s);
+                            let r = add(db, &part, |o| o.i64("term", term));
+                            state.lock().unwrap().done();
+                            db.one_ended();
+                            r?;
+                        }
                         o.raw(TS, b"at", &from.to_le_bytes());
                         return Ok(());
                     }
@@ -124,7 +133,7 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let r = match r {
         Ok(0) => {
-            s.kind = Kind::Committed(db.log.last().ts);
+            s.kind = Kind::Committed(0);
             Ok(0)
         }
         Ok(_) if doomed => {
@@ -176,12 +185,13 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
                 put_part(o, "txn", part);
                 o.raw(TS, b"from", &from.to_le_bytes());
                 o.str("by", &by);
+                o.i64("term", term);
                 o.i32("pieces", n as i32);
                 o.raw(BIN, b"changes", &[&(b.len() as u32).to_le_bytes()[..], &[0], b].concat());
             });
             state::keep(db, PROMISED, &piece(part, i), Some(&d))?;
         }
-        Ok(from)
+        Ok(db.sessions.promises.stands(&db.log, part))
     })();
     if r.is_err() {
         held.iter().for_each(|x| x.unpromise());
@@ -190,8 +200,16 @@ fn promise(db: &Arc<Db>, part: &SessionPart, open: &Open, by: String, term: i64)
     }
     r
 }
-fn piece(part: &SessionPart, i: usize) -> String {
-    format!("{}.{i}", hex(part))
+/// Notes something more about a promise, in its first document.
+fn add(db: &Db, part: &SessionPart, what: impl FnOnce(&mut Vec<u8>)) -> Res<()> {
+    let id = piece(part, 0);
+    let Some(d) = state::one(db, PROMISED, &id)? else { return err(NOT_PRIMARY, "the promise is not there any more") };
+    let new = doc(|o| {
+        iter(&d).filter(|e| !matches!(e.key, b"term" | b"at")).for_each(|e| o.el(&e));
+        get(&d, b"at").iter().for_each(|e| o.el(e));
+        what(o);
+    });
+    state::keep(db, PROMISED, &id, Some(&new))
 }
 /// A transaction's changes, for `reopen`.
 fn written(c: &Changes, colls: &[Arc<Coll>]) -> Vec<u8> {
@@ -229,7 +247,12 @@ pub fn decide(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(NOT_PRIMARY, "not primary");
     }
     let at = get(cx.body, b"at").filter(|e| e.t == TS).map(|e| rd64(e.v));
-    carry_out(cx.srv, &part, at, opt_int(cx.body, "term", i64::MAX))
+    let now = carry_out(cx.srv, &part, at, opt_int(cx.body, "term", i64::MAX))?;
+    if at.is_some() && !now {
+        // who asks forgets the transaction after this answer. So it has to be as certain here as if it had been done just now
+        sure(cx.srv)?;
+    }
+    Ok(())
 }
 /// Ends the transaction if it is open and has promised nothing.
 fn give_up(srv: &Server, part: &SessionPart) -> Res<()> {
@@ -251,7 +274,8 @@ fn give_up(srv: &Server, part: &SessionPart) -> Res<()> {
     db.one_ended();
     Ok(())
 }
-fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Res<()> {
+/// Gives whether there was anything left to do.
+fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Res<bool> {
     let db = &srv.db;
     let state = db.sessions.get(session(part));
     let open = loop {
@@ -261,8 +285,15 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             db.wait()?;
             continue;
         }
+        if at.is_some() && !matches!(s.kind, Kind::Prepared(_)) {
+            // Is it done, or has this member only put the promise by because it is not primary any more? (It ceases to write before it does that)
+            let done = s.num == part_number(part) && matches!(s.kind, Kind::Committed(_));
+            if !done && state::one(db, PROMISED, &piece(part, 0))?.is_some() || !db.log.can_write() {
+                return err(NOT_PRIMARY, "this member is not the one that keeps the promise");
+            }
+        }
         if s.num != part_number(part) {
-            return Ok(()); // long over
+            return Ok(false); // long over
         }
         match std::mem::take(&mut s.kind) {
             Kind::Prepared(x) => {
@@ -284,11 +315,11 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
                 s.done();
                 drop(s);
                 db.one_ended();
-                return Ok(());
+                return Ok(true);
             }
             k => {
                 s.kind = k;
-                return if at.is_some() && matches!(s.kind, Kind::Open(_)) { err(NO_SUCH_TRANSACTION, "the transaction has not promised to commit") } else { Ok(()) };
+                return if at.is_some() && matches!(s.kind, Kind::Open(_) | Kind::Aborted) { err(NO_SUCH_TRANSACTION, "the transaction has not promised to commit") } else { Ok(false) };
             }
         }
     };
@@ -297,7 +328,12 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
             db.log.advance(t);
             let c = open.view.txn.as_ref().unwrap();
             let colls = c.changed();
-            txn::reach(&db.log, t, "commit").and_then(|_| c.commit(db, open.view.snap.ts, part, Some(t))).inspect(|_| {
+            // (other members learn from this at which time it is there, and a later primary what was decided)
+            let noted = || if agreed(db, part).is_some() { Ok(()) } else { add(db, part, |o| {
+                db.sessions.promises.term(part).iter().for_each(|n| o.i64("term", *n));
+                o.raw(TS, b"at", &t.to_le_bytes());
+            }) };
+            txn::reach(&db.log, t, "commit").and_then(|_| noted()).and_then(|_| c.commit(db, open.view.snap.ts, part, Some(t))).inspect(|_| {
                 colls.iter().for_each(|x| x.unpromise());
                 db.sessions.promises.drop(part);
                 db.sessions.committed.fetch_add(1, Relaxed);
@@ -315,7 +351,7 @@ fn carry_out(srv: &Server, part: &SessionPart, at: Option<u64>, term: i64) -> Re
         Ok(ts) => {
             s.kind = if at.is_some() { Kind::Committed(ts) } else { Kind::Aborted };
             forget(db, part);
-            Ok(())
+            Ok(true)
         }
         Err(e) if db.log.can_write() => {
             s.kind = Kind::Prepared(open);
@@ -358,7 +394,8 @@ pub fn reopen(srv: &Server) -> Res<()> {
         let Some(snap) = db.log.snapshot(None) else { continue };
         let changes: Vec<u8> = docs.iter().filter_map(|d| get(d, b"changes")).flat_map(|e| e.v[5..].to_vec()).collect();
         let open = again(srv, snap, &changes)?;
-        let p = Promise { from: get(&docs[0], b"from").map_or(0, |e| rd64(e.v)), by: opt_str(&docs[0], "by").unwrap_or("").into(), term: 0 };
+        let from = get(&docs[0], b"from").map_or(0, |e| rd64(e.v));
+        let p = Promise { from, told: db.log.last().ts.max(from), by: opt_str(&docs[0], "by").unwrap_or("").into(), term: opt_int(&docs[0], "term", 0) };
         db.sessions.promises.take_up(&part, p);
         (s.num, s.kind) = (part_number(&part), Kind::Prepared(Box::new(open)));
         s.done();
@@ -439,6 +476,8 @@ fn to(d: &[u8]) -> Vec<String> {
 struct Charge<'a> {
     srv: &'a Server,
     part: SessionPart,
+    /// The term in which it got the right. In another one it has to ask anew: another member may have decided in between.
+    term: u32,
     /// It is committed: what the note says.
     note: Option<Vec<u8>>,
 }
@@ -459,9 +498,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
     let Some(p) = srv.mesh.as_ref().map(|m| &m.shard.verdicts) else { return gone(part) };
     let mut runs = p.runs.lock().unwrap();
     loop {
-        if !db.log.can_write() {
-            return err(NOT_PRIMARY, "not primary");
-        }
+        let Some(term) = db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
         match runs.get(part) {
             Some(Run::Going) => {
                 drop(p.ended.wait_timeout(runs, Duration::from_millis(50)).unwrap());
@@ -481,7 +518,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
             let state = db.sessions.get(session(part));
             let s = state.lock().unwrap();
             let here = s.num == part_number(part);
-            if here && matches!(s.kind, Kind::Committed(_)) {
+            if here && matches!(s.kind, Kind::Committed(1..)) {
                 drop((s, runs));
                 sure(srv)?;
                 return Ok(None);
@@ -491,7 +528,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
                 let promised = here && matches!(s.kind, Kind::Prepared(_)) && db.sessions.promises.by(part).is_some_and(|(by, _)| srv.cluster().shard.name(srv).is_ok_and(|me| me != by));
                 if here && s.busy || promised {
                     drop((s, runs));
-                    std::thread::sleep(Duration::from_millis(5));
+                    crate::base::waits::pause(Duration::from_millis(5));
                     work::look()?;
                     runs = p.runs.lock().unwrap();
                     continue;
@@ -520,20 +557,24 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
             }
         }
         runs.insert(*part, Run::Going);
-        return Ok(Some(Charge { srv, part: *part, note }));
+        return Ok(Some(Charge { srv, part: *part, term, note }));
     }
 }
 /// Waits until a majority has everything that this member has, which proves that it is still the one to decide.
 fn sure(srv: &Server) -> Res<()> {
-    let term = srv.repl.as_ref().map_or(0, |r| r.term());
-    let ts = srv.db.log.put(NOTE, 0, 0, &oplog::notice("what is said of a transaction has to be certain"))?.ts;
+    let Some(term) = srv.db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
+    sure_in(srv, term)
+}
+/// The same for what was worked out in this term.
+fn sure_in(srv: &Server, term: u32) -> Res<()> {
+    let ts = in_term(term, || srv.db.log.put(NOTE, 0, 0, &oplog::notice("what is said of a transaction has to be certain")))?.ts;
     common(srv, ts, term)
 }
-fn common(srv: &Server, ts: u64, term: i64) -> Res<()> {
+fn common(srv: &Server, ts: u64, term: u32) -> Res<()> {
     srv.db.log.ask_sync(srv.db.log.written());
     let mut n = 0;
     loop {
-        if !srv.db.log.can_write() || srv.repl.as_ref().is_some_and(|r| r.term() != term) {
+        if srv.db.log.writing() != Some(term) {
             return err(NOT_PRIMARY, "not primary any more");
         }
         if srv.db.committed() >= ts {
@@ -541,7 +582,7 @@ fn common(srv: &Server, ts: u64, term: i64) -> Res<()> {
         }
         work::look()?;
         n += 1;
-        std::thread::sleep(Duration::from_micros(if n < 50 { 100 } else { 1000 }));
+        crate::base::waits::pause(Duration::from_micros(if n < 50 { 100 } else { 1000 }));
     }
 }
 /// Sends a command to several shards at once, and again to those whose primary changed meanwhile.
@@ -569,7 +610,7 @@ fn send(srv: &Server, shards: &[String], most: Duration, body: &[u8]) -> Vec<Res
 /// Asks all shards for their promises, and notes what came of it. Gives the time of the commit.
 fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
     let (db, part) = (&srv.db, &run.part);
-    let term = srv.repl.as_ref().map_or(0, |r| r.term());
+    let term = run.term;
     let me = srv.cluster().shard.name(srv)?;
     let ask = |name: &str| {
         doc(|o| {
@@ -577,7 +618,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
             if name == "_prepare" {
                 o.str("by", &me);
             }
-            o.i64("term", term);
+            o.i64("term", term as i64);
             put_majority(o);
             srv.cluster().clock().put(o);
             o.str("$db", "admin");
@@ -602,14 +643,26 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
         no.get_or_insert(Err { code: CLUSTER_TIME_FAILS_RATE_LIMITER, msg: "the clock of a shard is too far ahead".into(), extra: vec![] });
     }
     if let Some(e) = no {
-        // whoever asks from now on hears that it is not committed
-        srv.cluster().shard.verdicts.runs.lock().unwrap().insert(*part, Run::Refused(Instant::now()));
-        sure(srv)?;
+        // whoever asks from now on hears that it is not committed. (Not if another member may have decided meanwhile: a new term clears what was
+        // refused under this lock)
+        let mut runs = srv.cluster().shard.verdicts.runs.lock().unwrap();
+        if db.log.writing() != Some(term) {
+            return err(NOT_PRIMARY, "not primary any more");
+        }
+        runs.insert(*part, Run::Refused(Instant::now()));
+        drop(runs);
+        sure_in(srv, term)?;
         send(srv, shards, Duration::from_secs(5), &ask("_decide"));
         return if transactions::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
     }
     if at == 0 {
-        return Ok(0); // nobody had anything to change
+        // nobody had anything to change. That is an answer about all of it
+        let state = db.sessions.get(session(part));
+        let mut s = state.lock().unwrap();
+        if s.num == part_number(part) && matches!(s.kind, Kind::Committed(0)) {
+            s.kind = Kind::Committed(db.log.last().ts.max(1));
+        }
+        return Ok(0);
     }
     let d = doc(|o| {
         o.str("_id", &hex(part));
@@ -620,7 +673,7 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
             o.bool("stays", true);
         }
     });
-    state::keep(db, DECIDED, &hex(part), Some(&d))?;
+    in_term(term, || state::keep(db, DECIDED, &hex(part), Some(&d)))?;
     // up to here it could still be no; if this fails, nobody can tell until a new primary has looked
     common(srv, db.log.last().ts, term)?;
     Ok(at)
@@ -637,7 +690,8 @@ fn tell(srv: &Server, part: &SessionPart, at: u64, shards: &[String]) -> bool {
         srv.cluster().clock().put(o);
         o.str("$db", "admin");
     });
-    let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.is_ok());
+    // (one that has been removed from the cluster has nothing of it any more)
+    let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.as_ref().err().is_none_or(|e| e.code == SHARD_NOT_FOUND));
     if all {
         let note = state::one(&srv.db, DECIDED, &hex(part)).ok().flatten().filter(|d| opt_bool(d, "stays", false)).map(|d| {
             doc(|o| {
@@ -665,7 +719,17 @@ pub fn outcome(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.raw(TS, b"at", &at.to_le_bytes());
             Ok(())
         }
-        Ok(None) => Ok(()),
+        // (its note is gone, as all were said to know: one that asks all the same has to hear when)
+        Ok(None) => {
+            let state = cx.srv.db.sessions.get(session(&part));
+            let s = state.lock().unwrap();
+            if let Kind::Committed(ts @ 1..) = s.kind
+                && s.num == part_number(&part)
+            {
+                o.raw(TS, b"at", &ts.to_le_bytes());
+            }
+            Ok(())
+        }
         Err(e) if e.code == NO_SUCH_TRANSACTION => {
             o.bool("aborted", true);
             Ok(())
@@ -682,35 +746,83 @@ pub fn tend(srv: &Server) -> Res<()> {
     work::begin(false, None, vec![]);
     oplog::begin(None);
     let some = |ns: &str| -> Res<bool> { Ok(db.coll(ns)?.is_some_and(|c| c.look().is_ok_and(|d| d.ids.count > 0))) };
+    // one that cannot be settled does not hold up the others
+    let mut first = Ok(());
+    let mut note = |r: Res<()>| {
+        if first.is_ok() {
+            first = r;
+        }
+    };
     if some(DECIDED)? {
         for d in state::rows(srv, DECIDED, vec![])? {
-            let Some(part) = get(&d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| v.try_into().ok()) else { continue };
-            if srv.cluster().shard.verdicts.runs.lock().unwrap().contains_key(&part) {
-                continue;
-            }
-            if let Some(t) = told(&d) {
-                let newer = db.sessions.pick(|s| s.num > part_number(&part)).iter().any(|(k, _)| k == session(&part));
-                if newer || now_ms() - t > KEPT.as_millis() as i64 {
-                    state::keep(db, DECIDED, &hex(&part), None)?;
-                }
-                continue;
-            }
-            if let Some(run) = begin(srv, &part, false)?
-                && let Some(d) = &run.note
-            {
-                sure(srv)?;
-                tell(srv, &part, get(d, b"at").map_or(0, |e| rd64(e.v)), &to(d));
-            }
+            note(tend_decided(srv, &d));
         }
     }
     for (k, state) in db.sessions.pick(|s| !s.busy && matches!(s.kind, Kind::Prepared(_)) && s.used.elapsed() > QUIET) {
+        note(tend_promised(srv, &k, &state));
+    }
+    tell_of_old(srv);
+    note(tidy(srv, some(PROMISED)?));
+    first
+}
+/// Says in the log which promises nobody has come back to for long. Others wait for them, and nothing else points to the cause.
+fn tell_of_old(srv: &Server) {
+    const OLD: Duration = Duration::from_secs(60);
+    const AGAIN: Duration = Duration::from_secs(600);
+    /// Since when each has been seen, and when it was told of.
+    static SEEN: Mutex<BTreeMap<SessionPart, (Instant, Option<Instant>)>> = Mutex::new(BTreeMap::new());
+    let db = &srv.db;
+    let open: Vec<SessionPart> = db.sessions.pick(|s| matches!(s.kind, Kind::Prepared(_))).iter().filter_map(|(k, s)| s.lock().ok().map(|s| session_part(k, s.num))).collect();
+    let mut seen = SEEN.lock().unwrap();
+    seen.retain(|p, _| open.contains(p));
+    for p in open {
+        let (since, told) = seen.entry(p).or_insert((Instant::now(), None));
+        if since.elapsed() > OLD && told.is_none_or(|t| t.elapsed() > AGAIN) {
+            *told = Some(Instant::now());
+            let by = db.sessions.promises.by(&p).map_or_else(|| "the shard in charge".into(), |b| format!("the shard {}", b.0));
+            report::say('W', "SHARDING", &format!("a transaction over several shards promised to commit here {} s ago, and {by} has not said yet what became of it. Other transactions wait for it", since.elapsed().as_secs()));
+        }
+    }
+}
+/// Tells the shards that have yet to hear of a decision, and removes the note of one that is long past.
+fn tend_decided(srv: &Server, d: &[u8]) -> Res<()> {
+    let db = &srv.db;
+    let Some(part) = get(d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| v.try_into().ok()) else { return Ok(()) };
+    if srv.cluster().shard.verdicts.runs.lock().unwrap().contains_key(&part) {
+        return Ok(());
+    }
+    if let Some(t) = told(d) {
+        let newer = db.sessions.pick(|s| s.num > part_number(&part)).iter().any(|(k, _)| k == session(&part));
+        // (the clock may have leapt just before this member started)
+        if newer || now_ms() - t > KEPT.as_millis() as i64 && db.started.elapsed() > KEPT {
+            state::keep(db, DECIDED, &hex(&part), None)?;
+        }
+        return Ok(());
+    }
+    if let Some(run) = begin(srv, &part, false)?
+        && let Some(d) = &run.note
+    {
+        sure(srv)?;
+        tell(srv, &part, get(d, b"at").map_or(0, |e| rd64(e.v)), &to(d));
+    }
+    Ok(())
+}
+/// Asks the shard in charge what has become of a transaction that has promised to commit here.
+fn tend_promised(srv: &Server, k: &txn::Key, state: &Mutex<txn::State>) -> Res<()> {
+    let db = &srv.db;
+    {
         let mut s = state.lock().unwrap();
         if s.busy || !matches!(s.kind, Kind::Prepared(_)) {
-            continue;
+            return Ok(());
         }
-        let part = session_part(&k, s.num);
+        let part = session_part(k, s.num);
         // until the answer is here, or lost for good, this shard promises nothing again
-        let Some((by, term)) = db.sessions.promises.by(&part) else { continue };
+        let Some((by, term)) = db.sessions.promises.by(&part) else { return Ok(()) };
+        if let Some(t) = agreed(db, &part) {
+            // (the primary before this one was about to carry it out)
+            drop(s);
+            return carry_out(srv, &part, Some(t), term).map(|_| ());
+        }
         let kind = std::mem::take(&mut s.kind);
         s.busy = true;
         drop(s);
@@ -736,7 +848,12 @@ pub fn tend(srv: &Server) -> Res<()> {
             carry_out(srv, &part, Some(t), term)?;
         }
     }
-    if some(PROMISED)? {
+    Ok(())
+}
+/// Removes what is left of promises that are over. `any`: are there some?
+fn tidy(srv: &Server, any: bool) -> Res<()> {
+    let db = &srv.db;
+    if any {
         let rows = state::rows(srv, PROMISED, vec![])?;
         let part_of = |d: &[u8]| get(d, b"txn").and_then(|e| e.v.get(5..)).and_then(|v| SessionPart::try_from(v).ok());
         let mut count: BTreeMap<SessionPart, i64> = BTreeMap::new();

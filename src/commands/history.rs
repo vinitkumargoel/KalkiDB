@@ -92,6 +92,19 @@ fn whole(b: &[u8]) -> (Vec<&[u8]>, usize) {
 fn is_torn(b: &[u8]) -> bool {
     b.len() < 4 || b.len() < MOST_ENTRY && rd32(b) as usize > b.len() && rd32(b) as usize <= MOST_ENTRY && readable(b).is_empty()
 }
+/// Has the file from there on nothing to read, and a place where its length reached the disk before what belongs there? Entries are not flushed
+/// one by one, so a power cut may leave that, which reads as zeros.
+fn never_written(all: &[u8], from: usize) -> bool {
+    const SECTOR: usize = 512;
+    let mut at = from;
+    let mut gap = false;
+    while at < all.len() && !gap {
+        let end = (at / SECTOR + 1) * SECTOR;
+        gap = all[at..end.min(all.len())].iter().all(|b| *b == 0);
+        at = end;
+    }
+    gap && readable(&all[from..]).is_empty()
+}
 /// All entries, also those behind a damaged part.
 fn readable(mut b: &[u8]) -> Vec<&[u8]> {
     let mut all = vec![];
@@ -134,7 +147,7 @@ impl History {
         }
         let old = fs::read(&path)?;
         let mut len = whole(&old).1;
-        if is_torn(&old[len..]) {
+        if is_torn(&old[len..]) || never_written(&old, len) {
             file.set_len(len as u64)?;
         } else if len < old.len() {
             // all that can be read goes on, and the file stays beside it

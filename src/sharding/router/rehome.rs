@@ -80,7 +80,7 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
                     // the shard that it is to go to may have given that chunk away
                     m.forget(ns);
                 }
-                std::thread::sleep(Duration::from_millis((turn * 3).min(50)));
+                crate::base::waits::pause(Duration::from_millis((turn * 3).min(50)));
             }
             r => return r,
         }

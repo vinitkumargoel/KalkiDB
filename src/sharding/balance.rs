@@ -129,15 +129,18 @@ struct Plan {
 /// What should move first, if anything. `size`: how much moves at once.
 fn plan(boss: &Boss, t: &Table, ns: &str, all: &[Shards], zones: &[Range], size: i64) -> Res<Option<Plan>> {
     let find = |id: &str| all.iter().find(|s| s.id == id);
+    // One that is down gives nothing and takes nothing. That is no reason for the others to wait.
+    let down: Vec<&str> = all.iter().filter(|s| boss.srv.cluster().set(&s.id).and_then(|x| x.primary(std::time::Instant::now())).is_err()).map(|s| &s.id[..]).collect();
+    let up = |s: &str| !down.contains(&s);
     let may = |s: &Shards, z: Option<&str>| !s.draining && z.is_none_or(|z| s.zones.iter().any(|x| x == z));
     let wrong = t.chunks.iter().enumerate().filter_map(|(i, c)| {
         let (s, z) = (find(&c.shard)?, zone_of(zones, c));
         // where no shard may have it, it stays
-        if may(s, z) || !all.iter().any(|x| may(x, z)) { None } else { Some((if s.draining { Why::Draining } else { Why::Zone }, i, z)) }
+        if !up(&s.id) || may(s, z) || !all.iter().any(|x| up(&x.id) && may(x, z)) { None } else { Some((if s.draining { Why::Draining } else { Why::Zone }, i, z)) }
     });
     let wrong = wrong.min_by_key(|w| w.0 as u8);
     let mut have = vec![];
-    for s in all.iter().filter(|s| wrong.is_none() || !s.draining) {
+    for s in all.iter().filter(|s| up(&s.id) && (wrong.is_none() || !s.draining)) {
         let (n, one) = if t.chunks.iter().any(|c| *c.shard == s.id) { size_at(boss, t, ns, &s.id)? } else { (0, 1) };
         have.push((s, n * one));
     }
@@ -239,7 +242,7 @@ pub fn run(srv: &Arc<Server>) {
     while !crate::base::stop::stopped() {
         let until = std::time::Instant::now() + wait;
         while std::time::Instant::now() < until && !crate::base::stop::stopped() {
-            std::thread::sleep(Duration::from_millis(200));
+            crate::base::waits::pause(Duration::from_millis(200));
         }
         wait = SOON;
         work::begin(false, None, vec![]);
@@ -274,7 +277,7 @@ pub fn switch(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     boss.write(&set("settings", &with_id("automerge"), &put(&|o| o.bool("enabled", on))))?;
     while !on && cx.srv.cluster().balancer.busy.load(SeqCst) {
         work::look()?;
-        std::thread::sleep(Duration::from_millis(20));
+        crate::base::waits::pause(Duration::from_millis(20));
     }
     Ok(())
 }

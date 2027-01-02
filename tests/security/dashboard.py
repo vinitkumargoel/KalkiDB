@@ -187,6 +187,26 @@ def signing_in(b):
 
 
 @test
+def cookies_of_others(b):
+    """Without TLS another server on the machine can put cookies of our name before ours."""
+    s, port = b.start("--auth")
+    Wire(s.port, ("boss", PW)).run({"createUser": "guest", "pwd": PW, "roles": [], "$db": "admin"})
+    w, other = Web(port), Web(port)
+    same((w.sign_in(), other.sign_in("guest")), ("ok", "ok"))
+    mine, theirs = w.cookie, other.cookie
+    name = mine.split("=")[0]
+    w.cookie = "; ".join([f"{name}={i:064x}" for i in range(60)] + [f"{name}=nonsense", mine])
+    same(w.run({"ping": 1}), "ok")   # what belongs to nobody is passed over
+    w.cookie = f"{theirs}; {mine}"
+    same(w.run({"ping": 1}), 401)    # two users, and nobody says which one is meant
+    who = lambda user: w.run({"connectionStatus": 1}, path=f"command?as=admin.{user}")
+    same((who("boss"), who("guest"), who("nobody")), ("ok", "ok", 401))
+    r = w.ask("command?as=admin.boss", {"connectionStatus": 1, "$db": "admin"})
+    same(r["authInfo"]["authenticatedUsers"][0]["user"], "boss")
+    same([c for c in ("/api/command", "/api/files", "/api/console") if f"Path={c};" not in str(w.send("/api/signin", bson.encode({"user": "boss", "pwd": PW}))[1])], [])
+
+
+@test
 def a_sign_in_ends_with_its_user(b):
     s, port = b.start("--auth")
     db = Wire(s.port, ("boss", PW))

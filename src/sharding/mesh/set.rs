@@ -47,7 +47,14 @@ pub(super) struct Ill {
     pub(super) slow: bool,
     /// It did not. From this moment on it is asked again, by a thread that no read waits for.
     pub(super) failed: Option<Instant>,
+    /// How many times in a row.
+    misses: u32,
+    /// When it last answered, or didn't, and when somebody last asked the others who leads in its place.
+    heard: Option<Instant>,
+    sought: Option<Instant>,
 }
+/// Whoever has waited so long for an answer has the member asked whether it is there at all, and so often from then on.
+const DOUBT: Duration = Duration::from_secs(3);
 
 /// The time the running command has left, for the one it sends on.
 pub fn put_left(o: &mut Vec<u8>) {
@@ -68,6 +75,8 @@ pub struct Sent {
     at: Instant,
     /// It opens a transaction there.
     pub first: bool,
+    /// It went to the primary, as far as was known.
+    led: bool,
 }
 impl Sent {
     /// When the answer comes, commands that wait for news run again.
@@ -82,7 +91,16 @@ impl Sent {
     }
     /// Has there been no answer for longer than that? Whoever asked gives it up, as the way there or the member itself may be gone.
     pub fn overdue(&self, most: Duration) -> bool {
-        self.at.elapsed() > most
+        self.age() > most
+    }
+    pub fn age(&self) -> Duration {
+        self.at.elapsed()
+    }
+    /// Nobody waits for the answer any more. If that took long, the next command is not to run out of time in the same way.
+    fn unheard(&self) {
+        if self.age() > HELLO / 2 && !crate::base::stop::stopped() {
+            self.set.doubt(&self.host);
+        }
     }
     /// Gives it up, with all connections that wait for the next command to this member.
     pub fn give_up(self) {
@@ -92,11 +110,22 @@ impl Sent {
     pub fn answer(mut self, most: Duration) -> Res<Vec<u8>> {
         let mut p = self.peer.take().unwrap();
         // who is given up loses the connection, which ends the work at the other side
-        let d = match p.recv(Instant::now() + most, &going) {
+        let gone = std::cell::Cell::new(false);
+        let worth = || {
+            gone.set(!self.set.worth_waiting(&self.host, self.at, self.led));
+            !gone.get()
+        };
+        let d = match p.recv(Instant::now() + most, &|| going() && worth()) {
             Ok(d) => d,
             Err(e) => {
-                work::look()?;
+                if let Err(over) = work::look() {
+                    self.unheard();
+                    return Err(over);
+                }
                 self.set.lose(&self.host);
+                if gone.get() {
+                    return err(HOST_UNREACHABLE, format!("no answer from {}, which does not react any more", self.host));
+                }
                 return err(e.code, format!("{} at {}", e.msg, self.host));
             }
         };
@@ -109,6 +138,14 @@ impl Sent {
         }
         self.set.give(&self.host, p);
         Ok(d)
+    }
+}
+
+impl Drop for Sent {
+    fn drop(&mut self) {
+        if self.peer.is_some() {
+            self.unheard();
+        }
     }
 }
 
@@ -193,14 +230,39 @@ impl Set {
         self.give(host, p);
         Ok(d)
     }
+    /// What a member says of itself.
+    pub fn hello_of(&self, host: &str, most: Duration) -> Res<Vec<u8>> {
+        self.hello(host, most)
+    }
+    /// Asks the primary who the members are now. Gives their addresses, as `at` does.
+    pub fn renewed(&self) -> Res<String> {
+        let mut h = self.primary(Instant::now())?;
+        let mut d = self.hello(&h, HELLO);
+        if d.is_err() {
+            // (the one that was primary may be gone)
+            self.lose(&h);
+            h = self.primary(Instant::now())?;
+            d = self.hello(&h, HELLO).inspect_err(|_| self.lose(&h));
+        }
+        let d = d?;
+        if !opt_bool(&d, "isWritablePrimary", false) || opt_str(&d, "setName") != Some(&self.name) {
+            self.forget(&h);
+            return self.nobody(Prefer::Primary, &[]);
+        }
+        self.leads(&h, &d);
+        Ok(self.at())
+    }
     /// Takes note of whether a member answered.
     pub(super) fn answered(&self, host: &str, yes: bool) {
         let mut ill = self.ill.lock().unwrap();
         if yes {
-            ill.get_mut(host).into_iter().for_each(|x| x.failed = None);
+            ill.get_mut(host).into_iter().for_each(|x| (x.failed, x.misses, x.heard) = (None, 0, Some(Instant::now())));
         } else {
-            ill.entry(host.into()).or_default().failed = Some(Instant::now() + AGAIN);
-            self.idle.lock().unwrap().remove(host);
+            let x = ill.entry(host.into()).or_default();
+            (x.failed, x.misses, x.heard) = (Some(Instant::now() + AGAIN), x.misses + 1, Some(Instant::now()));
+            drop(ill);
+            let gone = self.idle.lock().unwrap().remove(host);
+            drop(gone);
         }
     }
     /// 0: nothing speaks against this member, 1: it is slow, 2: it failed. That is found out anew when it is time.
@@ -213,6 +275,37 @@ impl Set {
             self.apart(host, None, Instant::now() + HELLO, None);
         }
         level
+    }
+    /// Has a member asked whether it is there, unless that has just been done.
+    fn doubt(self: &Arc<Set>, host: &str) {
+        let asked = self.ill.lock().unwrap().get(host).is_some_and(|x| x.asking > 0 || x.heard.is_some_and(|t| t.elapsed() < DOUBT));
+        if !asked && self.id != OWN {
+            self.apart(host, None, Instant::now() + HELLO, None);
+        }
+    }
+    /// Is an answer still to be expected from this member, for which somebody has waited since `at`? A process that is frozen keeps its connections
+    /// open, and its set goes on with another primary. `led`: it was the primary then. One that is only busy is waited for.
+    fn worth_waiting(self: &Arc<Set>, host: &str, at: Instant, led: bool) -> bool {
+        if at.elapsed() < DOUBT || self.id == OWN {
+            return true;
+        }
+        self.doubt(host);
+        if led { !self.replaced(host) } else { self.ill.lock().unwrap().get(host).is_none_or(|x| x.misses < 3) }
+    }
+    /// Has another taken over from this primary, which does not answer? The others are asked from time to time.
+    fn replaced(&self, host: &str) -> bool {
+        let (silent, seek) = self.ill.lock().unwrap().get_mut(host).map_or((false, false), |x| {
+            let seek = x.misses > 0 && x.sought.is_none_or(|t| t.elapsed() > DOUBT);
+            if seek {
+                x.sought = Some(Instant::now());
+            }
+            (x.misses > 0, seek)
+        });
+        if seek {
+            self.forget(host);
+            let _ = self.look(work::left().map_or(HELLO, |l| l.min(HELLO)).max(LEAST));
+        }
+        silent && self.first.lock().unwrap().as_ref().is_some_and(|f| f != host)
     }
     /// A thread waits for a member's answer: to a question sent already, or to one on a new connection, since opening that blocks.
     /// Says whether there was room for one more.
@@ -257,6 +350,10 @@ impl Set {
     fn look(&self, most: Duration) -> Res<Vec<(String, Vec<u8>)>> {
         let mut seen = vec![];
         let mut todo = self.hosts();
+        {
+            let ill = self.ill.lock().unwrap();
+            todo.sort_by_key(|h| ill.get(h).is_some_and(|x| x.failed.is_some()));
+        }
         let mut asked: Vec<String> = vec![];
         let mut last = Err { code: FAILED_TO_SATISFY_READ_PREFERENCE, msg: String::new(), extra: vec![] };
         while let Some(h) = (!todo.is_empty()).then(|| todo.remove(0)) {
@@ -264,7 +361,9 @@ impl Set {
                 continue;
             }
             asked.push(h.clone());
-            match self.hello(&h, most) {
+            let r = self.hello(&h, most);
+            self.answered(&h, r.is_ok());
+            match r {
                 Ok(d) => {
                     if opt_str(&d, "setName").is_some_and(|n| n != self.name) {
                         last = Err { code: FAILED_TO_SATISFY_READ_PREFERENCE, msg: format!("{h} belongs to the replica set {}", opt_str(&d, "setName").unwrap()), extra: vec![] };
@@ -297,7 +396,12 @@ impl Set {
     }
     pub fn primary(&self, until: Instant) -> Res<String> {
         loop {
-            if let Some(h) = self.first.lock().unwrap().clone() {
+            let known = self.first.lock().unwrap().clone();
+            if let Some(h) = known {
+                // (one that is only busy is still the one to ask)
+                if self.replaced(&h) {
+                    continue;
+                }
                 return Ok(h);
             }
             let _ = self.look(Duration::from_secs(2));
@@ -308,7 +412,24 @@ impl Set {
             if Instant::now() >= until || crate::base::stop::stopped() {
                 return self.nobody(Prefer::Primary, &[]);
             }
-            std::thread::sleep(Duration::from_millis(50));
+            crate::base::waits::pause(Duration::from_millis(50));
+        }
+    }
+    /// The same for a command that must not be sent twice: it is asked first whether it still is. After a change it would refuse the command, and
+    /// nobody could tell whether something had been done.
+    pub fn leader(&self, until: Instant) -> Res<String> {
+        loop {
+            let h = self.primary(until)?;
+            match self.hello(&h, HELLO) {
+                Ok(d) if opt_bool(&d, "isWritablePrimary", false) => return Ok(h),
+                Ok(_) => self.forget(&h),
+                Err(_) => self.lose(&h),
+            }
+            work::look()?;
+            if Instant::now() >= until || crate::base::stop::stopped() {
+                return self.nobody(Prefer::Primary, &[]);
+            }
+            crate::base::waits::pause(Duration::from_millis(30));
         }
     }
     /// Begins to look for a member to read from. Every member is asked, so that nobody reads from one that is down or behind in copying.
@@ -330,9 +451,10 @@ impl Set {
                 self.common.clock.put(o);
             })
         });
+        let led = self.first.lock().unwrap().as_deref() == Some(host);
         let mut p = self.take(host, Duration::from_secs(5)).map_err(fail)?;
         p.send(timed.as_deref().unwrap_or(body), seqs, Duration::from_secs(60)).map_err(fail)?;
-        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), at: Instant::now(), first: false })
+        Ok(Sent { set: self.clone(), host: host.into(), peer: Some(p), at: Instant::now(), first: false, led })
     }
     /// Runs a command at the primary, and again when that changes meanwhile: only for commands that may run twice.
     pub fn ask(self: &Arc<Set>, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -347,7 +469,7 @@ impl Set {
             match r {
                 Err(e) if (lost(e.code) || deposed(e.code)) && Instant::now() < end && !crate::base::stop::stopped() => {
                     work::look()?;
-                    std::thread::sleep(Duration::from_millis(30));
+                    crate::base::waits::pause(Duration::from_millis(30));
                 }
                 r => return r,
             }

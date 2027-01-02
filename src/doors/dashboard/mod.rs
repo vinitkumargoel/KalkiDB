@@ -121,7 +121,7 @@ impl Service for Dashboard {
         if !r.from_own_page() || r.kind != BSON {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
-        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref());
         if let Some(a) = another(r, user.as_ref()).filter(|_| r.path != "/api/state") {
             return Ok(a);
         }
@@ -176,7 +176,7 @@ impl Dashboard {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
         let srv = v.server().clone();
-        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r));
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref());
         if srv.auth && user.is_none() {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
@@ -317,6 +317,7 @@ impl Ask<'_> {
     fn session(&self) -> Session {
         let mut s = run::session(self.srv, NAME, &self.peer, self.user.as_ref());
         (s.person, s.safe) = (true, self.safe);
+        self.visit.tell_gone(&s.gone);
         s
     }
     /// Changes a setting of the server's, and notes that in the change log.

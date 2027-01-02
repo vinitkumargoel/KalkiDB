@@ -313,10 +313,24 @@ impl Page {
         store(v, i % per * w, w, x);
         self.n += 1;
     }
-    pub(super) fn remove(&mut self, pool: &mut Pool, tag: u64, rid: u32) {
-        let (w, per, n, x) = (self.width as usize, self.per(), self.n as usize, tag << self.bits().1 | rid as u64);
+    /// False: it is not here.
+    pub(super) fn remove(&mut self, pool: &mut Pool, tag: u64, rid: u32) -> bool {
+        let x = tag << self.bits().1 | rid as u64;
         let i = self.seek(pool, x);
-        assert!(i < n && self.entry(pool, i) == x, "a document is missing from the index of _ids");
+        let there = i < self.n as usize && self.entry(pool, i) == x;
+        if there {
+            self.take_out(pool, i);
+        }
+        there
+    }
+    /// The same for a record of whose _id nobody knows the hash.
+    pub(super) fn remove_any(&mut self, pool: &mut Pool, rid: u32) -> bool {
+        let r = self.bits().1;
+        let i = if rid as u64 >> r == 0 { (0..self.n as usize).find(|i| self.entry(pool, *i) & ((1 << r) - 1) == rid as u64) } else { None };
+        i.inspect(|i| self.take_out(pool, *i)).is_some()
+    }
+    fn take_out(&mut self, pool: &mut Pool, i: usize) {
+        let (w, per, n) = (self.width as usize, self.per(), self.n as usize);
         let mut from = i % per + 1;
         for b in i / per..=(n - 1) / per {
             let next = if (b + 1) * per < n { load(pool.block(self.block(b + 1)), 0, w) } else { 0 };

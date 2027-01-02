@@ -45,7 +45,7 @@ pub(super) fn take(db: &Db, to: &Path) -> Res<Size> {
 /// But a file may be deleted just after the log was copied, and its volume go with it. So those that are there before the log get their
 /// links before it too. What still can be missing is a file that was both stored and deleted while this ran.
 pub(super) fn take_all(db: &Db, to: &Path) -> Res<Size> {
-    sound(db, &crate::base::work::check)?;
+    sound(db, &|_| true, &crate::base::work::check)?;
     make(to, |dir| {
         let v = Volumes::begin(db, dir)?;
         let (log, files) = (fill(db, dir)?, v.end(db, dir)?);
@@ -53,10 +53,10 @@ pub(super) fn take_all(db: &Db, to: &Path) -> Res<Size> {
         Ok(Size { bytes: log.bytes + files.bytes, copied: log.copied + files.copied })
     })
 }
-/// Refuses a copy of damaged files: no server starts from those. What nobody has looked at since the start is checked first. `go` may end
-/// that.
-pub(super) fn sound(db: &Db, go: &dyn Fn() -> Res<()>) -> Res<()> {
-    if let Some(off) = db.log.check_all(go)? {
+/// Refuses a copy of damaged files: no server starts from those. What nobody has looked at since the start is checked first, and the files
+/// that are `new` to whoever gets the copy: they may have been damaged after they were checked. `go` may end that.
+pub(super) fn sound(db: &Db, new: &dyn Fn(&Path) -> bool, go: &dyn Fn() -> Res<()>) -> Res<()> {
+    if let Some(off) = db.log.check_all(new, go)? {
         db.found_hurt(off);
         return err(DAMAGED, format!("{} A backup of it could not be restored, so none is made", db.told(off)));
     }

@@ -21,7 +21,7 @@ const REFUSED: Duration = Duration::from_millis(500);
 impl Repl {
     /// What this member says of itself in a heartbeat, or in the answer to one. The other's config is (version, term): if it is
     /// older, the newer one comes along.
-    fn describe(&self, srv: &Server, st: &State, theirs: Option<(i64, i64)>, o: &mut Vec<u8>) {
+    fn describe(&self, srv: &Server, st: &State, theirs: Option<(i64, i64)>, to: Option<usize>, o: &mut Vec<u8>) {
         let log = &srv.db.log;
         let c = st.kept.config.as_ref();
         o.str("set", &self.name);
@@ -56,6 +56,9 @@ impl Repl {
         o.bool("undo", true);
         if srv.db.is_hurt() {
             o.bool("damaged", true);
+        }
+        if to.is_some_and(|i| st.others[i].silent.is_some_and(|t| t.elapsed() > st.timeout())) {
+            o.bool("unreached", true);
         }
         if st.health.full.is_some() {
             o.bool("full", true);
@@ -111,6 +114,7 @@ impl Repl {
         x.elected = get(d, b"electionTime").filter(|e| e.t == TS).map(|e| (rd64(e.v), get(d, b"electionDate").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64)));
         (x.damaged, x.refused) = (opt_bool(d, "damaged", false), None);
         x.full = opt_bool(d, "full", false);
+        x.cut = opt_bool(d, "unreached", false);
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         x.info = opt_str(d, "info").unwrap_or("").into();
@@ -162,7 +166,7 @@ impl Repl {
             let theirs = st.others[i].config;
             let body = doc(|o| {
                 o.str("replSetHeartbeat", &self.name);
-                self.describe(srv, &st, st.others[i].heard.map(|_| theirs), o);
+                self.describe(srv, &st, st.others[i].heard.map(|_| theirs), Some(i), o);
                 o.str("$db", "admin");
             });
             let seen = st.beats.round;
@@ -207,6 +211,7 @@ impl Repl {
         let x = &mut st.others[i];
         let ms = took.as_millis() as i64;
         x.ping = if x.ping == 0 { ms } else { (x.ping * 4 + ms) / 5 };
+        x.silent = None;
         (x.answered, x.heard, x.config) = (now_ms(), Some(Instant::now()), (v, t));
         if v == -2 {
             x.role = Role::Startup;
@@ -233,6 +238,9 @@ impl Repl {
             }
         }
         let x = &mut st.others[i];
+        if fresh {
+            x.silent.get_or_insert_with(Instant::now);
+        }
         x.message = e.msg;
         if !x.up(most) && x.role != Role::Down {
             (x.role, x.heard, x.since) = (Role::Down, None, None);
@@ -275,11 +283,12 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut st = r.lock();
     r.same_set(&st, cx.body)?;
     r.learn(cx.srv, &mut st, cx.body);
-    if let Some(i) = get(cx.body, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) {
+    let from = get(cx.body, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id));
+    if let Some(i) = from {
         st.others[i].called = now_ms();
     }
     let theirs = get(cx.body, b"v").map(|_| (opt_int(cx.body, "v", -2), opt_int(cx.body, "configTerm", -1)));
-    r.describe(cx.srv, &st, theirs.filter(|t| t.0 != -2), o);
+    r.describe(cx.srv, &st, theirs.filter(|t| t.0 != -2), from, o);
     if theirs.is_some() {
         r.advance(cx.srv, &st);
         drop(st);

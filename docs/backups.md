@@ -126,10 +126,10 @@ kalkidb restore --from s3://my-bucket/a --before 1798293900:3 --dbpath /data/a \
 - **It is one moment for the whole cluster.** What was written before it is there, what came later is not, on any shard. A transaction over several shards is there as a whole or not at all, and a chunk that
   was on its way is on one shard. The balancer need not stop for this.
 - **Transactions that were being committed at that moment** are settled by the shards themselves, in a few seconds after the start. In our tests it took 8 at most. Until then you may see them on one shard only.
-- **For a cluster `--before` takes a `ts`, not a time,** as each server has a clock of its own. `backup common --before <time>` turns one into the other.
-- **Read what `backup common` warns of.** It says when a shard that the cluster had is missing from the list, when a set has lost its newest changes, and when one is so far behind that it holds up all others.
+- **For a cluster `--before` takes a `ts`, not a time,** as each server has a clock of its own. `backup common --before <time>` turns one into the other. When the clocks don't agree, it goes by the one in the middle and says so.
+- **Read what `backup common` warns of.** It says when a shard that the cluster had at that moment is missing from the list, when a set has lost its newest changes, and when one is so far behind that it holds up all others.
 - **A name in `--hosts` that the cluster doesn't have** is an error at the config servers. A shard knows only those it has dealt with, and mentions the others.
-- **After one set was restored alone,** older moments of the whole cluster can still be brought back: the commands that it prints name the right line of that set.
+- **After one set was restored alone,** older moments of the whole cluster can still be brought back: the commands that it prints name the right line of that set. The data remembers which moments it was brought back to, so what each set saved before and after is not mixed up.
 - **With `--auth`,** sign in to the config servers with a user from the backup, such as your administrator, before `rs.initiate()`. The shards take it without one, from the same machine. Give all servers the key file they had, or one new one.
 - **You lose up to about 25 seconds,** as a set where nothing changes says only every 10 seconds that it is up to date. While all of them were being written to it was 10 to 15.
 
@@ -169,7 +169,7 @@ The difference is no larger than between two runs of the same kind. With 1.8 mil
 
 - **Data files that are in the archive already** are not sent again with each full backup. So each is read back once within the days of `--backupKeep`, and all of them when you ask for a full backup (`createBackup: 1` without
   a directory). One that is damaged there is sent again, and the log says so.
-- **Of damaged data no backup is made,** neither there nor with `createBackup`, as no server could start from it. The log and the answer name the file.
+- **Of damaged data no backup is made,** neither there nor with `createBackup`, as no server could start from it. Files are checked again before they are sent for the first time. The log and the answer name the file.
 
 ### What it does not do yet
 

@@ -8,7 +8,7 @@
 //! A server that was restored from a backup has the same names as the one that the backup is of. If that one still runs, neither may delete
 //! what the other needs. So on a restored one all is `held`: files are read from there, and nothing is moved or deleted there, until
 //! someone who knows says "takeOver".
-use super::super::rules;
+use super::super::{locks, rules};
 use super::super::{Card, DB, Files, OBJECTS, VERSIONS};
 use super::settings::{self, Tier};
 use crate::base::clock::now_ms;
@@ -241,7 +241,7 @@ pub(super) fn take_over(files: &mut Files) -> Res<()> {
 }
 /// Marks what no card names as gone, of all objects or only of those whose move did not come to its end. `margin`: how old they have to be.
 pub(super) fn sweep(files: &mut Files, all: bool, margin: Duration) -> Res<()> {
-    let (before, mut last) = (now_ms() - margin.as_millis() as i64, String::new());
+    let (before, mut last) = (locks::now() - margin.as_millis() as i64, String::new());
     loop {
         let some = files.ask(|o| {
             o.str("find", MOVED);
@@ -322,7 +322,8 @@ pub(super) fn clear(files: &mut Files, tier: &Tier, before: i64) -> Res<bool> {
 }
 /// Before which moment what is gone can be deleted in this tier: not what a backup of this server may still bring back. None: nobody knows.
 pub(super) fn before(files: &Files, tier: &Tier, margin: Duration) -> Option<i64> {
-    let now = now_ms();
+    // (one that is set ahead for a moment must not end what is kept: what goes there can't be had back)
+    let now = locks::now();
     let own = now - (margin.as_millis() as i64).max(tier.keep_days * rules::day());
     match files.srv.saving.get() {
         // (a file that went before the first moment that can be restored is in none of them)

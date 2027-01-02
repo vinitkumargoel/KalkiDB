@@ -9,6 +9,7 @@ use crate::pipeline::agg::Agg;
 use crate::pipeline::memo;
 use crate::pipeline::parse::{self, At};
 use crate::pipeline::stage::{self, Stage};
+use crate::pipeline::stages::sample::DRAWN;
 use crate::sharding::mesh::{self, Mesh};
 use crate::types::bson::*;
 use crate::types::collation;
@@ -92,11 +93,19 @@ pub(super) fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
                 }
             }
         }
-        "$limit" | "$skip" | "$sample" => {
-            if name == "$sample" {
-                there.push(s.clone());
-            }
-            Ok((there, vec![], parsed(db, coll, &p[i..])?))
+        "$sample" => {
+            // Each shard says by what chance its documents were drawn, or those of a small one would come as often as those of
+            // a large one. The documents drawn first are the sample of all.
+            let (f, n) = ("how this was drawn", get(arg.v, b"size").map_or(0, |n| n.whole()));
+            there.push(doc(|o| {
+                let d = o.begin_el(DOC, b"$sample");
+                o.i64("size", n);
+                o.str(DRAWN, f);
+                o.end(d);
+            }));
+            let mut here = vec![doc(|o| o.i64("$limit", n)), doc(|o| o.str("$unset", f))];
+            here.extend_from_slice(&p[i + 1..]);
+            Ok((there, vec![(Path::new(f), false)], parsed(db, coll, &here)?))
         }
         "$count" => {
             there.push(s.clone());
@@ -200,8 +209,7 @@ pub(super) fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     if arg.t != DOC {
         return None;
     }
-    let (mut a, mut b, mut c) = (vec![], vec![], vec![]);
-    let mut again = false;
+    let (mut a, mut b) = (vec![], vec![]);
     for e in iter(arg.v) {
         let f = std::str::from_utf8(e.key).ok()?;
         if f == "_id" {
@@ -209,63 +217,28 @@ pub(super) fn halves(name: &str, arg: &El) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
             b.str("_id", "$_id");
             continue;
         }
-        let x = e.items().next().filter(|_| e.t == DOC)?;
-        let path = |s: &str| V::str(&format!("${f}{s}"));
-        match x.key {
-            b"$sum" if x.t != ARRAY => {
-                a.el(&e);
-                one(&mut b, f, "$sum", &path("").el());
-                c.i32(f, 1);
-            }
-            b"$count" => {
-                a.el(&e);
-                one(&mut b, f, "$sum", &path("").el());
-                c.i32(f, 1);
-            }
-            b"$min" | b"$max" if x.t != ARRAY => {
-                a.el(&e);
-                one(&mut b, f, std::str::from_utf8(x.key).ok()?, &path("").el());
-                c.i32(f, 1);
-            }
-            b"$avg" if x.t != ARRAY => {
-                again = true;
-                let (s, n) = (format!("{f}__s"), format!("{f}__n"));
-                one(&mut a, &s, "$sum", &x);
-                let counts = doc(|o| {
-                    let l = o.begin_el(ARRAY, b"$cond");
-                    one(o, "0", "$isNumber", &x);
-                    o.i32("1", 1);
-                    o.i32("2", 0);
-                    o.end(l);
-                });
-                one(&mut a, &n, "$sum", &El { t: DOC, key: b"", v: &counts });
-                one(&mut b, &s, "$sum", &path("__s").el());
-                one(&mut b, &n, "$sum", &path("__n").el());
-                let d = c.begin_el(DOC, f.as_bytes());
-                let l = c.begin_el(ARRAY, b"$cond");
-                c.str("0", &format!("${n}"));
-                let q = c.begin_el(DOC, b"1");
-                c.raw(ARRAY, b"$divide", &V::array([V::str(&format!("${s}")), V::str(&format!("${n}"))]).b);
-                c.end(q);
-                c.raw(NULL, b"2", b"");
-                c.end(l);
-                c.end(d);
-            }
+        let x = e.items().next().filter(|x| e.t == DOC && x.t != ARRAY)?;
+        let got = V::str(&format!("${f}"));
+        let op = match x.key {
+            // (a number of documents is exact as it is)
+            b"$sum" if !x.is_int() => "$_sumOf",
+            b"$avg" => "$_avgOf",
+            b"$sum" | b"$count" => "$sum",
+            b"$min" => "$min",
+            b"$max" => "$max",
             _ => return None,
-        }
+        };
+        if op.starts_with("$_") { one(&mut a, f, "$_sum", &x) } else { a.el(&e) }
+        one(&mut b, f, op, &got.el());
     }
-    let wrap = |k: &str, v: &[u8]| {
+    let wrap = |v: &[u8]| {
         doc(|o| {
-            let d = o.begin_el(DOC, k.as_bytes());
+            let d = o.begin_el(DOC, b"$group");
             o.extend_from_slice(v);
             o.end(d);
         })
     };
-    let mut here = vec![wrap("$group", &b)];
-    if again {
-        here.push(wrap("$project", &c));
-    }
-    Some((wrap("$group", &a), here))
+    Some((wrap(&a), vec![wrap(&b)]))
 }
 /// A pipeline on a collection of the cluster, or on a view. `rest`: the command's other fields; `vars`: variables that the
 /// stages may use.
@@ -331,6 +304,9 @@ pub(super) fn once(m: &Mesh, db: &str, at: &str, coll: &str, ns: &str, others: &
         copy_rest(o, rest, vars);
         elements(&options()).filter(|e| e.key != b"writeConcern").for_each(|e| o.el(&e));
         mesh::put_left(o);
+        if work::careful() {
+            o.bool("_quiet", true); // (it is stored elsewhere)
+        }
     };
     let asks = asks | wants(db, coll, p)?;
     let body = |p: &[Vec<u8>]| {

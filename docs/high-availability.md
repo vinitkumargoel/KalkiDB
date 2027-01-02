@@ -27,12 +27,21 @@ Times are for three members at the default settings.
 | **The primary's disk is full** | after the election timeout (10 seconds as it is) it hands over to a member that has room. It stays `SECONDARY`, can't apply changes, and after about half a minute refuses S3. With no member that has room it stays primary, takes deletes and refuses other writes | make room |
 | **The disk gives errors** | the server ends, and the others go on as after a crash | replace the disk |
 | **Half of the network is cut off** | the side with the majority goes on. A primary on the other side steps down; what it had not confirmed is undone and saved under `rollback/` | |
+| **Others can't reach the primary,** but it still reaches them | once a majority of the members says so, it hands over, as clients would not reach it either | look at firewalls and at the addresses in `rs.conf()` |
 | **A member was away for hours** | the others keep the log it needs, up to 8 GB more than `--oplogSize` and only while their disks have room. It catches up | |
 | **It was away for longer than that** | it copies everything again by itself | |
 | **A data file is damaged** | the member copies everything again and moves its old files to `before-first-copy-<time>` in its folder. A primary hands over first | delete that folder when you don't need it |
 | **The network breaks during a first copy** | the copy goes on where it was, if the connection is back within the time it had taken so far (15 seconds to 9 minutes). Otherwise it begins again | |
 | **A new member never comes up** | it counts only once it has the data, so it can't cost the set its majority | |
 | **Most members are lost** | the rest answer reads, but take no writes: they can't know what the others confirmed | [recovery.md](recovery.md#lost-members) |
+
+## Changing the members
+
+- **One vote at a time.** Add or remove one member with a vote, or give one a new address, and wait for it before the next. A new address is fine when the same server answers at the old and at the new one.
+  When another server is behind it, that one counts once it has the data.
+- **A change that would leave nobody who could be primary** is refused, and the answer says why.
+- **With an arbiter** among three members, a majority can't confirm writes while one of the two with data is away. So writes that say nothing about it are confirmed by one member. To have it otherwise, say how far
+  writes have to get. An arbiter is added to a set that runs only after that: `db.adminCommand({setDefaultRWConcern: 1, defaultWriteConcern: {w: 1}})`, or `w: "majority"`.
 
 ## Copying again by itself
 

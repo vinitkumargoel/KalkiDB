@@ -275,15 +275,15 @@ pub fn values<'a>(doc: &'a [u8], path: &str) -> Vec<El<'a>> {
     go(El { t: DOC, key: b"", v: doc }, Some(path), &mut out);
     out
 }
-/// The value at a path, which may be an array, as a vector is: only arrays on the way there are gone through.
-pub fn values_of<'a>(doc: &'a [u8], path: &str) -> Vec<El<'a>> {
-    match path.split_once('.') {
-        None => get(doc, path.as_bytes()).into_iter().collect(),
-        Some((first, rest)) => match get(doc, first.as_bytes()) {
-            Some(e) if e.t == DOC => values_of(e.v, rest),
-            Some(e) if e.t == ARRAY => e.items().filter(|x| x.t == DOC).flat_map(|x| values_of(x.v, rest)).collect(),
-            _ => vec![],
-        },
+/// Gives the value at a path, which may be an array, as a vector is: only arrays on the way there are gone through. `f` gets None for an item
+/// of these that has none, as a document can have a million of them, and ends it all with false.
+pub fn values_of<'a>(doc: &'a [u8], path: &str, f: &mut dyn FnMut(Option<El<'a>>) -> bool) -> bool {
+    let (first, rest) = path.split_once('.').map_or((path, None), |(a, b)| (a, Some(b)));
+    match (get(doc, first.as_bytes()), rest) {
+        (Some(e), None) => f(Some(e)),
+        (Some(e), Some(rest)) if e.t == DOC => values_of(e.v, rest, f),
+        (Some(e), Some(rest)) if e.t == ARRAY => e.items().all(|x| if x.t == DOC { values_of(x.v, rest, f) } else { f(None) }),
+        _ => f(None),
     }
 }
 /// Every path of a document that ends in something other than a document.

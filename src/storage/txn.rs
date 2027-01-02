@@ -17,7 +17,7 @@ mod commit;
 mod held;
 mod promises;
 pub use held::{Asked, Held, braced};
-pub use promises::{Promise, Promises, let_go, put_by};
+pub use promises::{PROMISED, Promise, Promises, agreed, agreed_for, let_go, piece, put_by};
 
 /// A session nobody has used for this long is forgotten.
 const IDLE: Duration = Duration::from_secs(30 * 60);
@@ -81,6 +81,7 @@ pub enum Kind {
     Open(Box<Open>),
     /// It has promised to commit if it is told to, and waits for that. See `Promises`.
     Prepared(Box<Open>),
+    /// At this optime. 0: it had changed nothing here, which says nothing of what became of it on other shards.
     Committed(u64),
     Aborted,
 }
@@ -453,7 +454,7 @@ impl Sessions {
                 let s = s.lock().unwrap();
                 let (ts, state) = match &s.kind {
                     Kind::Writes(v) if !v.list.is_empty() => (v.list.iter().map(|d| d.ts).max().unwrap(), None),
-                    Kind::Committed(ts) => (*ts, Some("committed")),
+                    Kind::Committed(ts @ 1..) => (*ts, Some("committed")),
                     _ => continue,
                 };
                 let (num, term, wall) = oplog::find(log, ts, |r| r.stamp()).map_or((s.num, 1, (ts >> 32) as i64 * 1000), |x| (s.num, x.term, x.wall));

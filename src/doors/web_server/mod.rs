@@ -10,6 +10,7 @@ mod request;
 #[cfg(test)]
 mod tests;
 mod visit;
+mod watch;
 
 pub use answer::{Answer, answer, not_understood, refuse};
 pub use body::Body;
@@ -32,6 +33,8 @@ use std::time::{Duration, Instant};
 /// oldest of the address that has most of them ends, once it had time enough to say something. That is less if the new one's has fewer.
 const MOST_NEW: usize = 512;
 const MOST_NEW_EACH: usize = 128;
+/// So many threads are kept for those who have few places.
+const LAST: usize = 4;
 const ENOUGH: Duration = Duration::from_secs(1);
 const ENOUGH_OF_MANY: Duration = Duration::from_millis(100);
 
@@ -173,7 +176,9 @@ impl Site {
     }
     /// A place for one more request, if there is room for it. `from`: the other end of the connection.
     fn admit(&self, sock: &Arc<TcpStream>, who: Who, from: IpAddr) -> Option<(Place, Arc<Flow>)> {
-        let whole = self.service.rules().most;
+        // (this one has its thread already. Where there is room for few more, whoever has most of those there are gets no other)
+        let most = self.service.rules().most;
+        let whole = if work::threads_at_most() < LAST { most.min((self.crowd.len() + 1).max(LAST)) } else { most };
         let most = if from.is_loopback() { whole } else { whole / 4 * 3 };
         let guests = self.service.rules().programs.as_ref().map_or(0, |p| p.guests);
         let known = matches!(who, Who::Asks(_) | Who::Key(_));
@@ -189,11 +194,11 @@ impl Site {
         let rules = self.service.rules();
         let (most, most_each) = if rules.programs.is_some() { (MOST_NEW, MOST_NEW_EACH) } else { (rules.most.min(MOST_NEW), (rules.most / 2).min(MOST_NEW_EACH)) };
         // (where the system allows few threads, all doors together leave half of them to others)
-        let few = (work::threads() / 12).max(4);
-        let (most, most_each) = (most.min(few), most_each.min(few / 2));
         let free = from.is_loopback() || self.service.trusts(from);
         let from = household(from);
         let mut all = lock(&self.strangers);
+        let few = (work::threads() / 12).min(all.len().saturating_add(work::threads_at_most())).max(4);
+        let (most, most_each) = (most.min(few), most_each.min(few / 2));
         let each = all.len() >= most_each && !free && all.values().filter(|n| n.from == from).count() >= most_each;
         if each || all.len() >= most {
             let mut of: HashMap<IpAddr, usize> = HashMap::new();

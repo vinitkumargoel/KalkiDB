@@ -439,6 +439,27 @@ impl Index {
         }
         v
     }
+    /// The keys that this record has here, found by a look at all of them: its document `d` is damaged, so nobody can tell from that which they are.
+    #[cold]
+    pub fn keys_under(&self, rid: u32, d: &[u8]) -> Keys {
+        let own = |k: &[u8]| k.ends_with(&rid.to_be_bytes());
+        let bare = |k: &[u8]| k[..k.len() - 4].to_vec();
+        let (mut all, mut b, mut p) = (vec![], vec![], self.tree.seek(&[]));
+        while p != crate::storage::btree::Pos::END {
+            if self.tree.rid_at(p) == rid && self.tree.read(p, &mut b) {
+                all.push(bare(&b));
+            }
+            p = self.tree.next(p);
+        }
+        if let Some(l) = &self.late {
+            // (what was gathered of it before may not be in the tree yet)
+            all.extend(self.keys(d).unwrap_or_default().v);
+            all.extend(l.iter().filter(|(_, k)| own(k)).map(|(_, k)| bare(k)));
+        }
+        all.sort();
+        all.dedup();
+        Keys { v: all, ..Keys::default() }
+    }
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {
         self.multikey |= k.multikey;

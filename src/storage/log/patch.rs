@@ -551,7 +551,7 @@ impl Log {
         let slot = self.segs.iter().position(|s| s.seq.load(Acquire) == seq)?;
         let off = slot as u64 * SEG + pos as u64;
         let base = self.step(off).filter(|b| (b.kind, b.coll, b.rid) == (PUT, r.coll, r.rid))?;
-        if self.is_hurt(off) {
+        if !self.intact(off) {
             crate::base::work::met_hurt(off);
             return None;
         }

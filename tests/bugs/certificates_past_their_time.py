@@ -71,4 +71,58 @@ k.make("short", [("O", "servers"), ("OU", "db"), ("CN", "localhost")], by="ca", 
 shutil.copy(k.files["short"], at("own"))
 said = rotate()
 check(not isinstance(said, str) and "ends soon" in s.log(), f"the log says that a certificate ends soon: {str(said)[:100]}")
+
+# which certificates an authority's file makes count, and which lists
+k.make("middle", [("O", "x"), ("CN", "in between")], by="ca", ca=True)
+k.make("old middle", [("O", "x"), ("CN", "under the old one")], by="old", ca=True)
+k.make("short path", [("O", "x"), ("CN", "nobody below")], ca=True, depth=0)
+k.make("below", [("O", "x"), ("CN", "below all the same")], by="short path", ca=True)
+k.make("person", [("O", "people"), ("CN", "a person")], by="ca", usage=(CLIENT,))
+for n in ("twin one", "twin two"):
+    k.make(n, [("O", "x"), ("CN", "twins")], ca=True)
+for name, by in (("via middle", "middle"), ("via old middle", "old middle"), ("via below", "below"), ("via person", "person"), ("of one", "twin one"), ("of two", "twin two")):
+    k.make(name, [("O", "people"), ("OU", "one"), ("CN", name)], by=by, usage=(CLIENT,), chain=(by,))
+k.revoke("middle gone", "middle")
+k.revoke("middle's", by="middle")
+k.revoke("one's", "of one", by="twin one", start=-.5)
+k.revoke("two's", by="twin two", start=-.4)
+k.revoke("bob gone", "bob", start=-.1)
+k.revoke("to come", start=5, end=35)
+only = lambda n: k.pem(n)
+
+
+def among(what, authorities, lists, **want):
+    """Who gets in with these files."""
+    global s
+    args = ["--auth", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", k.files["server"], "--tlsCAFile", k.write("these", *[only(a) for a in authorities]), "--tlsAllowConnectionsWithoutCertificates"]
+    if lists:
+        args += ["--tlsCRLFile", k.write("their lists", *[read(x) for x in lists])]
+    s = Server(*args, start=False)
+    if not s.start():
+        return check(False, f"{what}: it does not start: {s.log()[-200:]}")
+    c = pymongo.MongoClient("localhost", s.port, **tls)
+    c.admin.command("createUser", "boss", pwd="pw", roles=["root"])
+    own = pymongo.MongoClient("localhost", s.port, username="boss", password="pw", **tls)
+    for n in want:
+        n = n.replace("_", " ")
+        own["$external"].command("createUser", f"CN={n},OU=one,O=people", roles=[{"role": "readAnyDatabase", "db": "admin"}])
+    got = {n: enters(n.replace("_", " ")) for n in want}
+    check(got == want, f"{what}: {got}")
+    s.kill()
+
+
+among("an authority in between that was taken back", ["ca", "middle"], ["middle gone", "middle's"], via_middle=False, eve=True)
+among("one below an authority whose time is over", ["ca", "old middle", "old"], [], via_old_middle=False, eve=True)
+among("one below an authority that may have none below", ["ca", "short path"], [], via_below=False, eve=True)
+among("a certificate that is no authority", ["ca", "person"], [], via_person=False, eve=True)
+among("two authorities of one name", ["ca", "twin one", "twin two"], ["none", "one's", "two's"], of_one=False, of_two=True, eve=True)
+among("a list from the future beside one of today", ["ca"], ["bob gone", "to come"], bob=False, eve=True)
+
+# a server that starts when the only authority for clients is past its time lets in whoever needs no certificate
+s = Server("--auth", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", k.files["server"], "--tlsCAFile", k.files["old"], "--tlsAllowConnectionsWithoutCertificates", start=False)
+up = s.start()
+check(up, f"it starts with an authority for clients whose time is over: {s.log()[-200:] if not up else ''}")
+if up:
+    said = attempt(pymongo.MongoClient("localhost", s.port, **tls).admin.command, "ping")
+    check(not isinstance(said, str) and not enters("late"), f"and lets in only those without a certificate: {str(said)[:100]}")
 done()

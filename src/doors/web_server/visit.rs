@@ -54,7 +54,7 @@ pub enum Sent {
 type Hears = Box<dyn FnOnce(u64, Sent) + Send>;
 pub struct Visit {
     site: Arc<Site>,
-    sock: Arc<TcpStream>,
+    pub(super) sock: Arc<TcpStream>,
     peer: Peer,
     place: Place,
     /// How fast the other side is.

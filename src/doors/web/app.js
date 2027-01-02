@@ -6,7 +6,7 @@
 const signedIn = new BroadcastChannel("signed-in");
 signedIn.onmessage = () => location.reload();
 /** For whom the page asks. The server refuses it if someone else has signed in meanwhile. */
-const asMe = () => ME.user ? `as=${encodeURIComponent(`${ME.db}.${ME.user}`)}` : "";
+const asMe = (me = ME.user && `${ME.db}.${ME.user}`) => me ? `as=${encodeURIComponent(me)}` : "";
 /** What an answer says of who is signed in, if that is not the one whom this page shows. */
 async function notMe(status) {
   if (status === 409) location.reload();
@@ -16,10 +16,15 @@ class Refused extends Error { constructor(text, code) { super(text); this.code =
 async function api(path, doc = {}, asMaps) {
   let r, body;
   try {
-    r = await fetch(`/api/${path}?${asMe()}`, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) });
+    r = await fetch(`/api/${path}?${path === "state" ? asMe(kept("me")) : asMe()}`, { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode(doc) });
     body = new Uint8Array(await r.arrayBuffer());
   } catch { throw new Refused("Can't reach the server. Check that it is running.", "gone") }
-  if (r.ok) return decode(body, asMaps);
+  if (r.ok) {
+    const d = decode(body, asMaps);
+    // (a page that begins anew has only the cookies, and another server on this machine may have put some of its own beside them)
+    if (path === "state" && d.user) kept("me", `${d.db}.${d.user}`);
+    return d;
+  }
   await notMe(r.status);
   throw new Refused(new TextDecoder().decode(body), r.status);
 }

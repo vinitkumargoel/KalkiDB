@@ -44,12 +44,23 @@ rm -f /usr/local/bin/kalkidb /usr/local/bin/kalkidb.new
 rm -rf /usr/local/share/kalkidb
 echo "KalkiDB is removed."
 if [ $all = yes ]; then
-    rm -rf "$data" /etc/kalkidb /etc/systemd/system/kalkidb.service.d
+    # a link leads to a place that may hold other things, too
+    linked=$([ ! -L "$data" ] || readlink -f "$data" || true)
+    rm -rf "$data" 2>/dev/null || true
+    rm -rf /etc/kalkidb /etc/systemd/system/kalkidb.service.d
     rm -f /var/log/kalkidb.log
     if id kalkidb >/dev/null 2>&1; then
         if has userdel; then userdel kalkidb; elif has deluser; then deluser kalkidb; else echo "Remove the user kalkidb yourself: there is no userdel here."; fi
     fi
-    echo "Its data in $data and its settings are deleted, too."
+    if [ -n "$linked" ]; then
+        echo "Its settings are deleted, too. $data was a link, and is gone. The data is in $linked and was not touched: delete it yourself if you don't need it."
+    elif [ -n "$(find "$data" -mindepth 1 ! -type d 2>/dev/null | head -n 1)" ]; then
+        echo "uninstall.sh: its settings are deleted, but not all of its data in $data: delete the rest yourself" >&2
+        exit 1
+    else
+        echo "Its data in $data and its settings are deleted, too."
+        [ ! -d "$data" ] || echo "The directory itself is still there, because a disk is mounted in it."
+    fi
     if [ -n "$at" ] && [ "$at" != "$data" ]; then echo "The data in $at was not touched: delete it yourself if you don't need it."; fi
 else
     echo "The data in ${at:-$data} and the settings in $conf are still there. install.sh finds them again; sudo sh uninstall.sh --delete-data deletes them."

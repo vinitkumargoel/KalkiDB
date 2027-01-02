@@ -180,6 +180,7 @@ fn plain(srv: &Server, sess: &mut Session, stats: &Stats, m: &[u8], pooled: bool
 /// lock refuses to go on (see Coll::write).
 fn guarded(srv: &Server, sess: &mut Session, name: Option<&str>, bug: &dyn Fn(&Session), o: &mut Vec<u8>, f: impl FnOnce(&mut Session, &mut Vec<u8>) -> Ran) -> Ran {
     let mark = o.len();
+    let _own = work::Careful::is(work::careful()); // (a command may set that for itself)
     work::hurt(); // (what background work on this thread has met)
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sess, o))).unwrap_or_else(|_| {
         bug(sess);

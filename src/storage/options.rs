@@ -604,14 +604,14 @@ pub fn shown_uuid(u: &[u8; 16]) -> String {
     crate::types::convert_bin::put_uuid(u, &mut o);
     String::from_utf8_lossy(&o).into_owned()
 }
-/// Collections of the system take no validator.
+/// Collections of the system take no validator. One that is filled to replace another has that one's.
 pub fn no_check(ns: &str, uuid: Option<&[u8; 16]>) -> Res<()> {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
     let with = uuid.map_or(String::new(), |u| format!(" with UUID {}", shown_uuid(u)));
     if crate::storage::store::internal_db(db) {
         return invalid(format!("Document validators are not allowed on collection {ns}{with} in the {db} internal database"));
     }
-    if name.starts_with("system.") { invalid(format!("Document validators not allowed on system collection {ns}{with}")) } else { Ok(()) }
+    if name.starts_with("system.") && !crate::storage::store::filling(name) { invalid(format!("Document validators not allowed on system collection {ns}{with}")) } else { Ok(()) }
 }
 /// Documents that expire by a date cannot be kept for longer than dates go back.
 pub fn recent(n: i64) -> Res<()> {

@@ -62,7 +62,7 @@ mod strips;
 #[cfg(test)]
 mod tests;
 mod window;
-pub use append::{Hashed, WAVERS};
+pub use append::{Hashed, WAVERS, in_term};
 pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::place_of;
@@ -215,7 +215,7 @@ pub struct Log {
     /// The memory in front of the newest segment's file.
     window: window::Window,
     tail: Apart<Mutex<Tail>>,
-    pub segs: Box<[SegInfo]>,
+    pub segs: Arc<[SegInfo]>,
     /// The sequence number of the newest segment, times SLOTS, and its slot.
     newest: AtomicU64,
     /// Half of the machine's memory: up to here the documents are taken to fit in the file cache.
@@ -335,7 +335,7 @@ impl Log {
         let (base, slots) = reserve(SLOTS)?;
         MAPPED_SLOTS.store(slots, Relaxed);
         MAPPED.store(base as usize, Relaxed);
-        let segs = (0..SLOTS).map(|_| SegInfo::default()).collect();
+        let segs: Arc<[SegInfo]> = (0..SLOTS).map(|_| SegInfo::default()).collect();
         let patches = Arc::new(Patches::new());
         Ok(Log {
             roomy: crate::base::work::machine() / 2,
@@ -346,7 +346,7 @@ impl Log {
             dir,
             base,
             slots,
-            packs: Packs::new(base as usize, slots, patches.clone()),
+            packs: Packs::new(base as usize, slots, patches.clone(), segs.clone()),
             patches,
             window: Default::default(),
             tail: Apart(Mutex::new(Tail { slot: 0, seq: 0, pos: SEG, alloc: 0, extended: (Instant::now(), 0), rushed: false, file: Arc::new(sys::no_file()?), free: vec![], next_slot: 0, window: SEG, pushed: SEG, left: vec![], filled: 0, sealed: vec![], dir_dirty: false, last: NEVER, since: 0, clock: 0, writing: None, pushed_ts: 0, group: false, unmarked: 0, old: false, patched: false, patching: false, undoing: (false, false) })),

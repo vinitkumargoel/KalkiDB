@@ -74,7 +74,7 @@ until(lambda: web(last, "gone").said == "ok", 10)
 before = {u: web(last, u) for u in ("watcher", "gone")}
 far = {"$readPreference": {"mode": "secondaryPreferred"}}
 ask = lambda w: str(w.ask("command", {"find": "o", "$db": "shop", **far}))
-if any("_id" not in ask(w) for w in before.values()):
+if not until(lambda: all("_id" in ask(w) for w in before.values()), 10):   # (it has just joined)
     setup("nothing is given while all is well")
 last.p.send_signal(signal.SIGSTOP)
 time.sleep(.5)

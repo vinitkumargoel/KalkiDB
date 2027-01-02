@@ -131,6 +131,8 @@ fn doubles(v: &[u8], dims: usize, out: &mut Vec<f64>) -> bool {
 pub fn read(e: &El, dims: usize, out: &mut Vec<f64>) -> bool {
     out.clear();
     match e.t {
+        // (a number takes seven bytes at least, and a document may have a million of other arrays there)
+        ARRAY if e.v.len() < 7 * dims => return false,
         ARRAY if doubles(e.v, dims, out) => {}
         ARRAY => {
             out.clear();

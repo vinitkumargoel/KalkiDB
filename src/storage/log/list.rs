@@ -46,8 +46,8 @@ pub(super) fn list_sum(dir: &Path) -> u64 {
 pub(super) fn read_reached(dir: &Path) -> Option<(u64, u64)> {
     let b = std::fs::read(dir.join(REACHED)).ok()?;
     if b.len() != 32 || hash_bytes(5, &b[..24]) != rd64(&b[24..]) {
-        // (a new one is empty until its first line is on the disk)
-        if b.iter().any(|&x| x != 0) {
+        // (a new one is empty or too short until its first line is on the disk, and nobody flushes it: a power cut may leave it so)
+        if b.len() >= 32 && b.iter().any(|&x| x != 0) {
             eprintln!("recovery: the file \"reached\" is damaged, so it is not known how far the newest data file went. What is missing at its end would go unnoticed");
         }
         return None;

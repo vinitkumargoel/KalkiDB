@@ -185,13 +185,15 @@ impl Merge {
             }
             let n = all.len() as i64;
             let fails = matches!(r.matched, Matched::Fail);
+            // a document that has its _id, or something else that there may be once only, is one that exists
+            let there = |e: &Err| e.code == DUP && matches!(r.matched, Matched::Keep);
             let again = lone.then(|| all[0].clone());
-            let (mut did, mut e) = elsewhere::write(at, &r.db, &r.coll, fails, all)?;
+            let (mut did, mut e) = elsewhere::write(at, &r.db, &r.coll, fails, all, &there)?;
             while let Some(s) = again.as_ref().filter(|_| did == 0 && e.is_none()) {
                 // it is added as it is, and not as the pipeline would make it
-                (did, e) = elsewhere::write(at, &r.db, &r.coll, true, vec![V::new(DOC, &one)])?;
+                (did, e) = elsewhere::write(at, &r.db, &r.coll, true, vec![V::new(DOC, &one)], &there)?;
                 if e.as_ref().is_some_and(|e| e.code == DUP) {
-                    let (n, x) = elsewhere::write(at, &r.db, &r.coll, false, vec![s.clone()])?;
+                    let (n, x) = elsewhere::write(at, &r.db, &r.coll, false, vec![s.clone()], &there)?;
                     if n > 0 || x.is_some() {
                         (did, e) = (n, x);
                     }
@@ -477,7 +479,11 @@ impl Rules {
                 return Ok(false);
             }
             let mut buf = vec![];
-            store(c, d, log, None, ready(doc, How::USUAL, &mut buf)?, env.run.writes.unchecked).map_err(|e| self.failed(e))?;
+            match store(c, d, log, None, ready(doc, How::USUAL, &mut buf)?, env.run.writes.unchecked) {
+                // another one has its _id, or something else that there may be once only
+                Err(e) if e.code == DUP && matches!(self.matched, Matched::Keep) => return Ok(true),
+                r => r.map_err(|e| self.failed(e))?,
+            };
             *env.run.writes.stored.get_or_insert(0) += 1;
             return Ok(true);
         };

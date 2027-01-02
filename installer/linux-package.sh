@@ -41,10 +41,23 @@ if [ -d /run/systemd/system ]; then
     if systemctl is-active --quiet kalkidb; then
         since=$(date +%s)
         systemctl restart kalkidb || true
+        # with much data it takes long to open, and may still find a fault
         n=0
-        while [ $n -lt 4 ] && systemctl is-active --quiet kalkidb; do sleep 1; n=$((n + 1)); done
-        if [ $n -lt 4 ]; then
-            journalctl -u kalkidb -o cat --no-pager --since "@$since" 2>/dev/null | tail -n 5 >&2 || true
+        state=opens
+        while [ $n -lt 60 ] && [ $state = opens ]; do
+            sleep 1
+            n=$((n + 1))
+            log=$(journalctl -u kalkidb -o cat --no-pager --since "@$since" 2>/dev/null || true)
+            case "$log" in
+                *", ready in "*) state=runs ;;
+                # (no log is kept)
+                "") if ! systemctl is-active --quiet kalkidb; then state=fails; elif [ $n -ge 4 ]; then state=runs; fi ;;
+                *) if ! systemctl is-active --quiet kalkidb || echo "$log" | grep -q '^kalkidb: '; then state=fails; fi ;;
+            esac
+        done
+        if [ $state = fails ]; then
+            # what it says itself, which the list of its options may follow
+            { echo "$log" | grep '^kalkidb: ' || echo "$log" | tail -n 5; } | tail -n 5 >&2
             echo "WARNING: KalkiDB was updated and does not start now: see above, or journalctl -u kalkidb. Its settings are in /etc/kalkidb/kalkidb.conf" >&2
         fi
     fi
@@ -81,15 +94,25 @@ Description: Small, fast database that speaks MongoDB's protocol
 CONTROL
 echo /etc/kalkidb/kalkidb.conf >"$deb/DEBIAN/conffiles"
 script() { { printf '#!/bin/sh\nset -e\n'; cat; } >"$deb/DEBIAN/$1"; chmod 755 "$deb/DEBIAN/$1"; }
-script preinst <"$work/before"
-{ echo 'if [ "$1" = configure ]; then'; cat "$work/after"; echo 'if [ -z "${2:-}" ]; then'; cat "$work/hint"; echo fi; echo fi; } | script postinst
+# Settings that install.sh left, and that were changed, are kept. dpkg does not know them, and would ask, where perhaps nobody can answer
+cat >"$work/aside" <<'SH'
+conf=/etc/kalkidb/kalkidb.conf
+if [ "$1" = install ] && [ -z "${2:-}" ] && [ -e "$conf" ]; then mv -f "$conf" "$conf.kept"; fi
+SH
+cat >"$work/back" <<'SH'
+conf=/etc/kalkidb/kalkidb.conf
+if [ -e "$conf.kept" ]; then mv -f "$conf.kept" "$conf"; fi
+SH
+cat "$work/before" "$work/aside" | script preinst
+{ echo 'if [ "$1" = configure ]; then'; cat "$work/back"; cat "$work/after"; echo 'if [ -z "${2:-}" ]; then'; cat "$work/hint"; echo fi; echo fi; } | script postinst
 { echo 'if [ "$1" = remove ]; then'; cat "$work/leave"; echo fi; } | script prerm
-script postrm <"$work/gone"
+{ echo 'if [ "$1" = abort-install ]; then'; cat "$work/back"; echo fi; cat "$work/gone"; } | script postrm
 find "$root" "$deb" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 # (xz, because Ubuntu 18.04 and Debian 10 and 11 don't know zstd)
 dpkg-deb --root-owner-group -Zxz --build "$deb" "$to.deb" >/dev/null
 
 # ---- Red Hat and its kind, Fedora, openSUSE, Amazon Linux
+default=$(sha256sum <"$root/etc/kalkidb/kalkidb.conf" | cut -d' ' -f1)
 cat >"$work/spec" <<SPEC
 %global debug_package %{nil}
 %global __os_install_post %{nil}
@@ -120,8 +143,8 @@ $(cat "$work/before")
 $(cat "$work/after")
 if [ "\$1" = 1 ]; then
 $(cat "$work/hint")
-    # (rpm gives changed settings this name when the package is removed)
-    if [ -e /etc/kalkidb/kalkidb.conf.rpmsave ]; then
+    # (rpm gives changed settings this name when the package is removed. Other settings may have taken their place since)
+    if [ -e /etc/kalkidb/kalkidb.conf.rpmsave ] && [ "\$(sha256sum </etc/kalkidb/kalkidb.conf | cut -d' ' -f1)" = $default ]; then
         echo "The settings of the KalkiDB that was here before are in /etc/kalkidb/kalkidb.conf.rpmsave, and are not used now: this one starts without a sign-in and with its data in /var/lib/kalkidb. To go on with them: sudo mv /etc/kalkidb/kalkidb.conf.rpmsave /etc/kalkidb/kalkidb.conf"
     fi
 fi

@@ -2,6 +2,8 @@
 
 /// What the names of the collections that $out is filling begin with, after the database.
 pub const TEMP: &str = "tmp.agg_out.";
+/// Where a shard notes ranges whose documents are not, or not yet, its own.
+pub const RANGES: &str = "config.rangeDeletions";
 pub fn valid_db(db: &str) -> bool {
     !db.is_empty() && db.len() <= 63 && !db.contains(['/', '\\', '.', ' ', '"', '\0'])
 }
@@ -14,9 +16,13 @@ pub fn internal_db(name: &str) -> bool {
 pub fn plain_system(db: &str, name: &str) -> bool {
     name == "system.js" || name == "system.users" && db != "admin"
 }
+/// What a collection is called on a shard while it is filled, before it takes the name of the one that it replaces.
+pub fn filling(name: &str) -> bool {
+    name.starts_with("system.resharding.") && crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard
+}
 pub fn valid_ns(ns: &str) -> bool {
     let (db, name) = ns.split_once('.').unwrap_or((ns, ""));
-    let system = name.starts_with("system.") && name != "system.profile" && !plain_system(db, name) && !(name.starts_with("system.resharding.") && crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard);
+    let system = name.starts_with("system.") && name != "system.profile" && !plain_system(db, name) && !filling(name);
     valid_db(db) && !db.contains('$') && !name.is_empty() && !name.starts_with('.') && !name.contains(['$', '\0']) && !system && ns.len() <= 255
 }
 /// Refuses names no collection may have.

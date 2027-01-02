@@ -249,7 +249,7 @@ impl Flow {
                 match r {
                     Err(e) if passes(&e) && Instant::now() < end => {
                         work::look()?;
-                        std::thread::sleep(Duration::from_millis(30));
+                        crate::base::waits::pause(Duration::from_millis(30));
                     }
                     r => break r,
                 }
@@ -274,8 +274,11 @@ impl Flow {
             if a.asked.as_mut().is_some_and(Sent::ready)
                 && let Some(s) = a.asked.take()
             {
+                let took = s.age();
                 match s.answer(mesh::PATIENCE).and_then(mesh::good).and_then(|d| a.load(&d)) {
-                    Ok(()) => a.patience = LATE,
+                    // one that needed longer may do so again: what it had done would be thrown away each time
+                    Ok(()) if took > LATE / 2 => {}
+                    Ok(()) => a.patience = LATE.max(a.patience / 2),
                     Err(e) if passes(&e) => again.push(i),
                     Err(e) => return Err(e),
                 }

@@ -63,7 +63,7 @@ const setupCard = () => `<section class="y-save"><div class="y-verdict is-warn">
 <div><h3>Turn it on</h3><p class="help">${ME.set ? "Add this to the options that the server is started with." : "It needs a replica set, if only of one member. Add these options, then begin the set on the page Replication."}</p>${codeBox("Options", `${ME.set ? "" : "--replSet rs0 "}--backupTo /mnt/other-disk`)}<p class="help">Or a bucket: <code>--backupTo s3://my-bucket/shop</code></p></div></div></section>`;
 
 // ---- a copy of the data directory, with createBackup ----
-const quoted = dir => /^[\w./-]+$/.test(dir) ? dir : `'${dir.replaceAll("'", "'\\''")}'`;
+const quoted = dir => /^[\w./-]+$/.test(dir) ? dir : sh(dir);
 const copyResult = () => {
   const d = BACKUP.copied;
   if (BACKUP.copying) return alert("<b>Making the copy.</b> It takes a moment, and writes go on meanwhile.", "info");
@@ -76,7 +76,7 @@ function foldersCard() {
     : empty("files", "No copies yet", BACKUP.log ? "A copy holds all data as it is at one moment, stored files too. Make one before an upgrade or a risky change." : "Your user may not read the server's log, where they are noted.", BACKUP.copying ? "" : btn("foldercopy", "Copy to a folder"));
   return card("Copies in folders", copyResult() + body, { help: "From the server's log since it started. Older folders stay on the disk.", right: made.length ? btn("foldercopy", "Copy to a folder", "small") : "" });
 }
-const toolsCard = () => card("With MongoDB's tools", `<div class="y-two"><div><h3>Back up</h3><p class="help">Documents and indexes, in one file.</p>${codeBox("mongodump", `mongodump --uri "${uri()}" --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">What is there already stays as it is. To replace whole collections, add <code>--drop</code>.</p>${codeBox("mongorestore", `mongorestore --uri "${uri()}" --gzip --archive=backup.gz`)}</div></div>`, { help: `Run these on any machine that has them.${ME.auth ? " They ask for the password." : ""}` });
+const toolsCard = () => card("With MongoDB's tools", `<div class="y-two"><div><h3>Back up</h3><p class="help">Documents and indexes, in one file.</p>${codeBox("mongodump", `mongodump --uri ${sh(uri())} --gzip --archive=backup.gz`)}</div><div><h3>Restore</h3><p class="help">What is there already stays as it is. To replace whole collections, add <code>--drop</code>.</p>${codeBox("mongorestore", `mongorestore --uri ${sh(uri())} --gzip --archive=backup.gz`)}</div></div>`, { help: `Run these on any machine that has them.${ME.auth ? " They ask for the password." : ""}` });
 function backupHead() {
   const b = D.saved, making = b?.fullBackupSince || BACKUP.full || BACKUP.copying;
   return btn("reload", "Refresh") + (D.restore ? btn("restore", "Restore") : "") + (making ? '<button type="button" class="main" disabled>Backing up…</button>' : !b ? btn("foldercopy", "Back up now", "main") : b.state === "waiting" ? "" : btn("fullbackup", "Back up now", "main"));

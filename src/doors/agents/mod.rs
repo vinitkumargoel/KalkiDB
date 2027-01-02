@@ -13,6 +13,7 @@ pub use page::manage;
 
 use super::keys::Barred;
 use super::limits::{Meter, Unknown};
+use super::shares::Shares;
 use super::web_server::{self, Answer, MAX_WASTE, Method, Peer, Request, Rules, Service, Visit, Who, lock, refuse};
 use crate::base::report;
 use crate::commands::cmd::Server;
@@ -28,6 +29,10 @@ use std::time::Duration;
 
 const RULES: Rules = Rules { most: 128, most_idle: 32, idle_time: Duration::from_secs(5), head_time: Duration::from_secs(10), programs: None };
 const MAX_BODY: usize = 1 << 20;
+/// What agents send, while it comes and until it is answered.
+static HELD: Shares = Shares::new(16, 16 << 20, 256 << 20, 4 << 20);
+/// So much of a request takes no room there, so that large ones can't keep it out.
+const SHORT: usize = 16 << 10;
 
 /// Lets agents in from now on, at the address that it returns and the others. `proxies`: web servers in front of it, whose word on where
 /// requests come from is believed.
@@ -168,9 +173,18 @@ impl Service for Door {
             // (one agent can't have all places, whatever it does with them)
             Ok(a) if !v.known_as(Who::Key(a.key.id.clone()))? => Ok(refuse("503 Service Unavailable", "You have too many requests under way. Try again.")),
             Ok(a) => {
-                let body = v.body(r.len)?;
+                let (mut share, mut came) = (HELD.of(&a.key.id), 0);
+                let body = v.body_within(r, MAX_BODY, &mut |n| {
+                    came += n;
+                    share.set(came.saturating_sub(SHORT))
+                })?;
+                let Some(body) = body else {
+                    let mut no = refuse("503 Service Unavailable", "The server has too little memory left for this now. Try again in a few seconds.");
+                    no.more = "Retry-After: 2\r\n".into();
+                    return Ok(no);
+                };
                 v.stay(!r.last);
-                Ok(mcp::answer(self, &srv, &a, r, &peer, &body))
+                Ok(mcp::answer(self, v, &a, r, &peer, &body))
             }
             Err(no) => {
                 // whoever still sends when the connection ends may never read why

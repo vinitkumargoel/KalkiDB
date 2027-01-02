@@ -515,7 +515,7 @@ def nobody_changes_the_trail(b):
             r = lab.db.run({**op, "$db": "admin"})
             r = next(iter(r.get("cursor", {}).get("firstBatch", [])), r)
             # refused for want of a right, and not because the attack has a mistake in it
-            assert r["ok"] == 0 and r["code"] in ((20,) if "dropDatabase" in op else (31320, 31321) if "aggregate" in op or "mapReduce" in op else (13,)), (op, r)
+            assert r["ok"] == 0 and r["code"] in ((20,) if "dropDatabase" in op or op.get("renameCollection") == "admin.system.version" else (31320, 31321) if "aggregate" in op or "mapReduce" in op else (13,)), (op, r)
             same((op, {c: read(c) for c in ids} == before), (op, True))
         r = lab.db.run({"find": id, "$db": "admin"})
         r = lab.db.run({"delete": id, "deletes": [{"q": {}, "limit": 0}], "$db": "admin"})
@@ -570,6 +570,51 @@ def changing_at_the_same_moment(b):
         total += w["done"]
     same(sum(d["by"] for d in lab.all("count")), total)
     return f"{total} changes of 160 went through"
+
+
+@test
+def what_a_filter_may_not_ask(b):
+    """The change runs with the rights of whoever approves it, and the agent sees which documents it met."""
+    lab = Shop(b)
+    a = lab.writer("ask")
+    for f in ({"$expr": {"$in": ["root", "$$USER_ROLES.role"]}}, {"_id": 1, "$or": [{"$expr": {"$gt": [{"$size": "$$USER_ROLES"}, 0]}}, {"x": 1}]}):
+        for tool, more in (("update_documents", {"update": {"$set": {"seen": 1}}}), ("delete_documents", {})):
+            assert "USER_ROLES" in a.refused(tool, database="shop", collection="customers", filter=f, **more), f
+    does(lab.writer("allow"), "update_documents", filter={"city": "Oslo", "$expr": {"$lt": ["$_id", 3]}}, update={"$set": {"seen": 1}})
+    same(sum(d.get("seen", 0) for d in lab.all()), 3)
+
+
+@test
+def no_change_too_large_to_be_written_down(b):
+    lab = Shop(b)
+    lab.many("shop", "large", [{"_id": i, "s": "x" * 400_000} for i in range(3)])
+    a = lab.writer("allow", coll="large")
+    a.refused("update_documents", database="shop", collection="large", filter={"s": {"$exists": True}}, update=[{"$set": {"s": {"$concat": ["$s"] * 20}}}])
+    same([len(d["s"]) for d in lab.all("large")], [400_000] * 3)
+    trail = lab.writes()[0]
+    same(trail.get("done", 0), 0)
+    does(a, "update_documents", collection="large", filter={"_id": 1}, update={"$set": {"n": 1}})
+    same([d.get("n") for d in lab.all("large")], [None, 1, None])
+
+
+@test
+def a_client_that_leaves(b):
+    """What it asked for ends soon, and its next call need not wait for that."""
+    import socket
+    lab = Shop(b)
+    a = lab.agent([{"db": "shop"}], limits={"once": 1, "seconds": 40}, scans=True)
+    add = lambda n, what: {"$reduce": {"input": {"$range": [0, n]}, "initialValue": 0, "in": {"$add": ["$$value", what]}}}
+    slow = [{"$limit": 1}, {"$project": {"x": add(1_000_000, add(1000, "$$this"))}}]
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "aggregate", "arguments": {"database": "shop", "collection": "orders", "pipeline": slow}}}).encode()
+    c = socket.create_connection(("127.0.0.1", lab.port))
+    c.sendall(f"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {a.key}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    time.sleep(1)
+    assert a.call("list_collections")[1], "the first call ended already"
+    c.close()
+    start = time.time()
+    while a.call("list_collections")[1]:
+        assert time.time() - start < 8, "it still runs"
+        time.sleep(.3)
 
 
 if __name__ == "__main__":

@@ -100,7 +100,8 @@ What to know before you move an application over. [compatibility.md](compatibili
   so that a power cut takes a second or two at most and not all that has piled up. A program that uses the library has to use `j: true` for that.
 
 - **When memory is nearly full**, big queries that cannot go to disk are refused: once the whole server has taken seven eighths of what the machine or the container has.
-- **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by the cleaner and by the copy to a new member, not by each read. [recovery.md](recovery.md) says what to do.
+- **A damaged file** is noticed by a start after a crash, by a check in the background, by `validate`, by backups, by the cleaner, by the copy to a new member and by whatever reads a document to store it again
+  (updates, `$out`, `$merge`, the oplog), not by each `find`. [recovery.md](recovery.md) says what to do.
   Damage in an `.idx` file is noticed when that part is needed. The server then stops and says so, and its next start builds the indexes from the documents.
 - **A sort gives documents as they were when it found their order**, also those that others change or remove before they are given, as in MongoDB. For that the
   server keeps a copy of each such document in memory until the query or its cursor ends. All copies together may take a 32nd of the machine's memory (at least 8 MB,

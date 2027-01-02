@@ -32,9 +32,12 @@ const MOST_NEW_EACH: usize = 32;
 const SESSIONS: usize = 256;
 const SESSIONS_EACH: usize = 64;
 const SESSION: u64 = 4 << 20;
-fn sessions(machine: u64) -> (usize, usize) {
+/// `has` are there now, and there is room for the stacks of `more`. A quarter of all is left to the other doors and the database,
+/// and half of the rest to other keys.
+fn sessions(machine: u64, has: usize, more: usize) -> (usize, usize) {
     let all = (machine / SESSION).clamp(16, SESSIONS as u64) as usize;
-    (all, SESSIONS_EACH.min(all / 2))
+    let all = all.min((has.saturating_add(more) / 4 * 3).max(1));
+    (all, SESSIONS_EACH.min((all / 2).max(1)))
 }
 /// Channels of one connection.
 pub const CHANNELS: usize = 10;
@@ -264,7 +267,8 @@ impl Handler for Visitor {
     async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), russh::Error> {
         let (Some(guest), Some(channel)) = (self.guest.clone().filter(|_| name == "sftp"), self.channels.remove(&id)) else { return session.channel_failure(id) };
         let who = guest.id();
-        let (all, each) = sessions(work::machine());
+        let has = lock(&self.line.door.sessions).values().sum();
+        let (all, each) = sessions(work::machine(), has, work::threads_to_come());
         if !enter(&self.line.door.sessions, who.clone(), all, each) {
             return session.channel_failure(id);
         }
@@ -408,7 +412,23 @@ mod tests {
     use super::*;
     #[test]
     fn sessions_by_memory() {
-        assert_eq!([sessions(0), sessions(512 << 20), sessions(1 << 30), sessions(u64::MAX)], [(16, 8), (128, 64), (256, 64), (256, 64)]);
+        let any = |machine| sessions(machine, 3, usize::MAX);
+        assert_eq!([any(0), any(512 << 20), any(1 << 30), any(u64::MAX)], [(16, 8), (128, 64), (256, 64), (256, 64)]);
+    }
+    #[test]
+    fn one_key_leaves_stacks_to_others() {
+        // (room for so many stacks in all)
+        let mut has = [0, 0, 0];
+        for (key, gets) in [(0, 7), (1, 7), (2, 1)] {
+            while {
+                let n = has.iter().sum::<usize>();
+                let (all, each) = sessions(1 << 30, n, 20 - n);
+                n < all && has[key] < each
+            } {
+                has[key] += 1;
+            }
+            assert_eq!(has[key], gets);
+        }
     }
     #[test]
     fn messages_are_taken_apart() {

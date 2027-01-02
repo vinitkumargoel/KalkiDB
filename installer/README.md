@@ -61,7 +61,10 @@ sudo systemctl enable --now kalkidb
 ```
 
 To update, install the newer file; a service that runs is started again with it. `sudo apt remove kalkidb` or `sudo dnf remove kalkidb` leaves the data
-in `/var/lib/kalkidb`. Use either a package or `install.sh`, not both: the package refuses to install beside the other.
+in `/var/lib/kalkidb`. Use either a package or `install.sh`, not both: the package refuses to install beside the other. To change from one to the other, remove the first and install the second: your settings in
+`/etc/kalkidb/kalkidb.conf` are kept, and it says so when there is something to do. If a new version does not start with your settings, the update ends with a warning that says why.
+
+A service that you have masked (`systemctl mask kalkidb`) stays so, and `install.sh` stops before it changes anything.
 
 ## Let other machines in
 

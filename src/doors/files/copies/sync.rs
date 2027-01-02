@@ -5,11 +5,14 @@ use super::settings::Target;
 use super::{COPIES, FREE, STATE, events, id_of};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
+use crate::base::hash::{Md5, hex, md5};
 use crate::doors::files::locks::Mode;
 use crate::doors::files::{Card, Files};
 use crate::doors::web_server::lock;
 use crate::types::bson::*;
-use std::io::Read;
+use crate::types::convert_bin::unhex;
+use std::cell::Cell;
+use std::io::{self, Read};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
@@ -170,12 +173,13 @@ impl Sync<'_> {
             Some(ends) => {
                 let begun = opt_str(mark, "up").filter(|u| begun.is_none() && !u.is_empty());
                 self.in_parts(c, &ends, begun)?;
-                // the upload was begun with the tags and the lock that the file had then
-                if begun.is_some()
-                    && let Look::There(t) = self.there.look(self.key)?
-                    && same_content(c, t.size, &t.etag)
-                {
-                    self.describe(c, &t)?;
+                // The upload was begun with the tags and the lock that the file had then. What is there now is what was sent, whatever ETag it has
+                // (some have one of their own). If nobody can say how it is, the mark stays.
+                if begun.is_some() {
+                    match self.there.look(self.key)? {
+                        Look::There(t) => _ = self.tags_and_lock(c, &t)?,
+                        Look::None | Look::Unknown => return Err(Wrong::Down("The other side doesn't say whether the file has its tags and its lock.".into())),
+                    }
                 }
             }
         }
@@ -183,21 +187,8 @@ impl Sync<'_> {
     }
     /// The content is right there: is all else? None: the file has to be sent once more.
     fn describe(&self, c: &Card, t: &There) -> Result<Option<Did>, Wrong> {
-        let same_tags = || -> Result<bool, Wrong> {
-            if c.tags.len() != t.tags || c.tags.is_empty() {
-                return Ok(c.tags.len() == t.tags);
-            }
-            let (mut a, mut b) = (c.tags.clone(), self.there.tags(self.key)?);
-            a.sort();
-            b.sort();
-            Ok(a == b)
-        };
         if about(c) == t.about {
-            let (tagged, locked) = (same_tags()?, self.lock(c, t)?);
-            if tagged {
-                return Ok(Some(if locked { Did::Sent(0) } else { Did::Nothing }));
-            }
-            self.there.set_tags(self.key, &c.tags)?;
+            return Ok(Some(if self.tags_and_lock(c, t)? { Did::Sent(0) } else { Did::Nothing }));
         } else if c.size > SMALL && c.size <= MOST_IN_ONE && !c.etag.contains('-') {
             // (a file in parts would get another ETag by that)
             self.there.describe(c)?;
@@ -205,6 +196,20 @@ impl Sync<'_> {
             return Ok(None);
         }
         Ok(Some(Did::Sent(0)))
+    }
+    /// Gives it the tags and the lock that it has here. True: they were others.
+    fn tags_and_lock(&self, c: &Card, t: &There) -> Result<bool, Wrong> {
+        let locked = self.lock(c, t)?;
+        let same = c.tags.len() == t.tags && (c.tags.is_empty() || {
+            let (mut a, mut b) = (c.tags.clone(), self.there.tags(self.key)?);
+            a.sort();
+            b.sort();
+            a == b
+        });
+        if !same {
+            self.there.set_tags(self.key, &c.tags)?;
+        }
+        Ok(locked || !same)
     }
     /// Locks the file there at least as long and as firmly as here. A lock there that lasts longer stays: whoever set it may have meant that.
     /// (Some servers keep only whole seconds.) True: something was missing.
@@ -253,20 +258,55 @@ impl Sync<'_> {
                 (id, Default::default())
             }
         };
-        let (mut from, mut etags) = (0, vec![]);
+        let (mut from, mut etags, mut sums) = (0, vec![], Some(vec![]));
         for (i, to) in ends.iter().enumerate() {
             if !(self.goes_on)() {
                 return Err(Wrong::Later);
             }
             (self.progress)(from, c.size);
             let n = i as u32 + 1;
+            let sum = Cell::new(None);
             etags.push(match has.get(&n).filter(|p| p.0 == to - from) {
-                Some(p) => p.1.clone(),
-                None => self.there.part(self.key, &id, n, &Body { len: to - from, open: &|| self.part_of(c, from, *to) })?,
+                Some(p) => {
+                    // (an ETag that is no MD5 says nothing)
+                    let mut md5 = [0; 16];
+                    sum.set((p.1.trim_matches('"').len() == 32 && unhex(p.1.trim_matches('"').as_bytes(), &mut md5).is_ok()).then_some(md5));
+                    p.1.clone()
+                }
+                None => self.there.part(self.key, &id, n, &Body { len: to - from, open: &|| Some(Box::new(Summed { from: self.part_of(c, from, *to)?, left: to - from, md5: Md5::new(), sum: &sum })) })?,
             });
+            sums = sums.zip(sum.get()).map(|(all, s)| [all, s.to_vec()].concat());
             from = *to;
         }
+        // Content that an older version has moved to cheaper storage can't be compared part by part (tiers/proof.rs). And what was sent before
+        // may have got lost there. So all of it is compared before it becomes a file.
+        if let Some(all) = sums
+            && c.etag.contains('-')
+            && c.etag != format!("{}-{}", hex(&md5(&all)), ends.len())
+        {
+            self.there.abort(self.key, &id);
+            self.begun("", "")?;
+            return Err(Wrong::File("What was sent is not what was stored here. It is sent anew when the file changes, or when all files are compared.".into()));
+        }
         self.there.finish(self.key, &id, &etags)
+    }
+}
+/// Reckons the MD5 of a part while it is read, and tells it once all has come.
+struct Summed<'a> {
+    from: Box<dyn Read>,
+    left: u64,
+    md5: Md5,
+    sum: &'a Cell<Option<[u8; 16]>>,
+}
+impl Read for Summed<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(b)?;
+        self.md5.add(&b[..n]);
+        self.left = self.left.saturating_sub(n as u64);
+        if self.left == 0 && n > 0 {
+            self.sum.set(Some(std::mem::replace(&mut self.md5, Md5::new()).done()));
+        }
+        Ok(n)
     }
 }
 

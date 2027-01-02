@@ -462,7 +462,7 @@ impl<'j, 'a> Job<'j, 'a> {
                 // what has moved to a shard that is done would be skipped, and that shard cannot tell it from what it has changed
                 return err(WRITE_CONFLICT, format!("{} moved between shards during the statement. Please retry the transaction.", self.ns));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::base::waits::pause(Duration::from_millis(2));
         }
         gone.sort_unstable();
         gone.dedup();

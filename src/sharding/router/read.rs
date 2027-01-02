@@ -170,7 +170,9 @@ impl<'a> R<'a, '_> {
         });
         let v = match r {
             Err(e) if e.code == COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD => {
-                let p = vec![doc(|o| o.doc("$match", opt_doc(b, "query"))), doc(|o| o.doc("$project", &doc(|o| o.i32(key, 1))))];
+                // (a path that goes on may have places in arrays, which $project knows nothing of)
+                let whole = key.split('.').next().unwrap_or_default();
+                let p = vec![doc(|o| o.doc("$match", opt_doc(b, "query"))), doc(|o| o.doc("$project", &doc(|o| o.i32(whole, 1))))];
                 let c = self.cx.arg.as_str().unwrap().to_string();
                 let path = crate::language::query::Path::new(key);
                 let mut v: Vec<V> = vec![];

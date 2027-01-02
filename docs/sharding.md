@@ -38,7 +38,7 @@ one branch per command for all of this and no memory.
   collection, where nothing but `$match`, `$sort` and `$limit` runs on the shards and nothing but `$skip` and `$limit` stands before the `$project`. The
   shards send `_id`, what the projection reads, the fields inside which it computes others and the fields of the sort, each as a whole. Exclusions,
   `$slice`, `$elemMatch`, the positional `$`, `$$ROOT`, `$meta`, a `find` with `$near` and names that begin with `$` get whole documents.
-  If one shard has all that a pipeline reads, it gets the pipeline as a whole. `$out`, `$merge`, `$lookup`, `$graphLookup` and `$unionWith` reach any collection, sharded or not.
+  If one shard has all that a pipeline reads, it gets the pipeline as a whole. `explain` shows what each shard does, and under `splitPipeline` what goes to them and what is left to the router. `$out`, `$merge`, `$lookup`, `$graphLookup` and `$unionWith` reach any collection, sharded or not.
   A `$lookup` at the router asks the shards for each document, but only once in a batch for documents with the same key and the same `let` variables.
   It keeps up to 1 MB of answers for this; when they are more, it starts over. So what others write while a batch is made may be missed for a key that came
   before, never for longer than that batch. A pipeline or view with `$rand`, `$sample`, scripts or statistics is asked for every document.
@@ -50,6 +50,9 @@ one branch per command for all of this and no memory.
 - A **`bulkWrite`** for which only errors are listed (`errorsOnly`, as drivers ask unless told otherwise, or `w: 0`) sends neighbouring updates or deletes of one
   collection together. Those for many documents, by a pipeline or with a collation go one at a time, and so do all others.
 - **Rights** are checked at the router, with the users and roles that the config servers keep. Shards trust the router, which signs in with the key file.
+- **Secondaries** answer once they have got as far as the moves that the router knows of, so a read with `readPreference: "secondary"` leaves out the same documents as one at the primary.
+- **Addresses:** routers, shards and config servers follow each other's members as these change, and write down where they are. So a set can get new servers one by one, and a later restart finds them. A command that a
+  new primary can't have got yet is not sent twice: it gets an error that drivers know as one to try again.
 - **Past the router:** at a shard itself, a user needs the right `issueDirectShardOperations` (the role `directShardOperations`) for everything that reads or changes data, or gets code 13.
   Such commands don't know which chunks are where, so they miss documents and see ones that are being moved.
 - **Config servers that can't be reached:** a router goes on for half a minute with the users and roles that it knows. Then it refuses everybody until it hears of
@@ -76,8 +79,9 @@ has the old one under the name.
 
 A new sharded collection begins with a chunk for each of its **zones**, on a shard of that zone. `reshardCollection` for a collection with zones wants the `zones` for the new key, as in MongoDB,
 and a refused one leaves nothing behind. The last index that a shard key needs can't be dropped or hidden.
+When somebody changes the indexes or options of a collection while it is copied for a new shard key or to another shard, that is refused or begins again, as the copy would lack them.
 
-The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed, brings chunks to the shards of their zones,
+The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed (`removeShard` is done only when no transaction needs that shard any more), brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.
 
 ## One moment on all shards
@@ -91,9 +95,15 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
   the answer is no, for good.
 - A read at a time for which there is a promise waits until it is known what came of it, so a transaction appears on all shards at once.
 - **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time.
-- **Change streams** follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
+- **Change streams** each keep a connection to every shard. All together take half of the files that a router may open at most, and those of one user half of that; idle ones end first, and then a new one is refused (264). Raise `ulimit -n`
+  for more. They follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
   one; a shard where nothing happens is asked to let its clock go on, which takes an empty entry in its oplog, one in 10 ms at most. For
   `fullDocument: "updateLookup"` the router asks for the documents of up to 256 updates at once.
+
+## Updating a cluster
+
+Config servers first, then the shards, then the routers: a new router asks shards for sums and samples in a form that older ones don't know. In each shard update the secondaries, step down, and update the last one.
+Stop the balancer before (`sh.stopBalancer()`), and start it again once all is done. Programs that change several shards in one transaction had better pause until the primary of each shard is a new one.
 
 ## What must always hold
 
@@ -120,6 +130,6 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 - A document that gets a new shard key and so goes to another shard is two events in a change stream, a delete and an insert, with the same time. Which comes
   first depends on the two shards. Whoever keeps a copy by `_id` should look the document up when such a delete comes, or ask for `fullDocument: "updateLookup"`.
 - A document with a MaxKey in every field of its shard key was not moved along by versions up to 0.1.71. It stays on the shard where it was, and no query finds it.
-  Stop the balancer during an upgrade. Later versions leave such a document alone, say so in the log, and show it again once `moveChunk` has brought the last chunk back to that shard.
+  Stop the balancer during an [upgrade](#updating-a-cluster). Later versions leave such a document alone, say so in the log, and show it again once `moveChunk` has brought the last chunk back to that shard.
 - A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
   10 seconds (error 262) and has to be tried again.

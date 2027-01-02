@@ -258,7 +258,7 @@ async function askLink(key, stores) {
     const name = stores ? f.get("key").trim() : key;
     if (stores && (!name || name.endsWith("/"))) throw Error("Give the file a name.");
     const url = s3Url(), r = await askFiles("link", { bucket, key: name, id: f.get("id"), seconds: +f.get("seconds"), host: url.replace(/^https?:\/\//, ""), stores, function: f.get("function") || "" }), link = url + r.link;
-    ask("The link", `<p>It holds for ${LINK_TIMES.find(t => t[0] === +f.get("seconds"))[1]}.</p>${copy(link)}${stores ? `<section><h3>In a terminal</h3>${copy(`curl -T photo.jpg "${link}"`)}</section><p class="help">A web page sends the file with the method PUT. It needs a rule for its address first (CORS), in the settings of the bucket.</p>` : ""}`, "Close", () => {});
+    ask("The link", `<p>It holds for ${LINK_TIMES.find(t => t[0] === +f.get("seconds"))[1]}.</p>${copy(link)}${stores ? `<section><h3>In a terminal</h3>${copy(`curl -T photo.jpg ${sh(link)}`)}</section><p class="help">A web page sends the file with the method PUT. It needs a rule for its address first (CORS), in the settings of the bucket.</p>` : ""}`, "Close", () => {});
     $(".end [data-act=cancel]", dlg).remove();
   });
 }

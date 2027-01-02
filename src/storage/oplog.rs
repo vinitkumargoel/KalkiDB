@@ -469,7 +469,7 @@ pub fn find<T>(log: &Log, ts: u64, f: impl Fn(&Rec) -> Option<T>) -> Res<T> {
     let mut hit = None;
     log.walk(&mut at, &mut |off, r| match r.stamp() {
         Some(s) if s.ts == ts => {
-            if log.is_hurt(off) {
+            if !log.intact(off) {
                 crate::base::work::met_hurt(off);
                 return false;
             }

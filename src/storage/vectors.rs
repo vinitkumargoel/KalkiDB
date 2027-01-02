@@ -97,29 +97,36 @@ enum Has {
     One,
     More,
 }
+/// So many items are looked at for the vector of a document, and for each 16 bytes of one that is none as many as for an item. What has more of them
+/// counts as having several: a search looks at it itself, with its time limit, while here others wait for the lock.
+const ITEMS: usize = 1 << 14;
 /// The one vector of a document, turned.
 fn turned(spec: &Spec, turn: &Turn, doc: &[u8], v: &mut Vec<f64>, out: &mut Vec<f32>) -> Has {
-    let mut has = Has::Nothing;
-    for x in text::values_of(doc, &spec.path) {
-        if !vector::read(&x, spec.dims, v) {
-            continue;
-        }
+    let (mut has, mut seen) = (Has::Nothing, 0);
+    let ended = text::values_of(doc, &spec.path, &mut |x| {
+        seen += 1;
+        let Some(_) = x.filter(|x| vector::read(x, spec.dims, v)) else {
+            seen += x.map_or(0, |x| x.v.len() / 16);
+            return seen < ITEMS;
+        };
         let by = if spec.similarity == Similarity::Cosine {
             let square = vector::dot(v, v);
             if square == 0.0 {
-                continue; // it has no direction
+                return seen < ITEMS; // it has no direction
             }
             1.0 / square.sqrt()
         } else {
             1.0
         };
         if matches!(has, Has::One) {
-            return Has::More;
+            has = Has::More;
+            return false;
         }
         has = Has::One;
         turn.turn(v, by, out);
-    }
-    has
+        seen < ITEMS
+    });
+    if ended { has } else { Has::More }
 }
 impl Codes {
     /// Begins with a look at some documents, spread over the collection. None: they have no vectors.

@@ -12,11 +12,13 @@
 //!                              yet: the change up to which it is
 //!   lines/<line>/full/<when>-<optime>.<term>     a full backup: the names of its files
 //!   lines/<line>/leaps/<optime>.<term>-<before>-<after>      the clock was set back: what it said before this change, and with it
+//!   lines/<line>/shards/<optime>.<term>        of config servers: which shards the cluster has from then on
 //!   lines/<line>/changes/<day>/<from>-<to>       all records of the log between two optimes, in whole groups
 //!
 //! Only what a majority has and what is on this disk goes there, so nothing in it is ever undone. That also makes it all the same
 //! which member writes, and does no harm when two do for a while: they write the same.
 //! A full backup counts only once the changes have passed its end, for the same reason.
+use crate::backups::cluster::KNOWN;
 use crate::backups::files::belongs;
 use crate::backups::moment::second_of;
 use crate::backups::vault::{self, Key, Vault};
@@ -24,7 +26,7 @@ use crate::base::clock::now_ms;
 use crate::replication::member::get_stamp;
 use crate::storage::log::Stamp;
 use crate::types::bson::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -32,6 +34,8 @@ use std::sync::Arc;
 
 /// The newest form of an archive that this program knows.
 const FORMAT: i64 = 1;
+/// The field of a line for `Line::back`.
+pub(super) const BACK: &str = "back";
 /// The field for it in the document of the writer.
 pub(super) const WHOLE: &str = "filesUpTo";
 
@@ -109,6 +113,10 @@ pub(super) struct Line {
     pub(super) set: Vec<u8>,
     pub(super) name: String,
     pub(super) began: i64,
+    /// Lines are numbered as they begin, whatever the clocks say. 0: of an older version, which didn't.
+    pub(super) number: u64,
+    /// The moments, as optimes, that its data and what that was restored from had been brought back to. None: an older version didn't say.
+    pub(super) back: Option<Vec<u64>>,
     /// What it is in a sharded cluster: "shard" or "config". Empty: it is not in one.
     pub(super) part: String,
 }
@@ -277,11 +285,13 @@ impl Archive {
                 set: get(&d, b"set").and_then(|e| e.v.get(5..)).unwrap_or(&[]).to_vec(),
                 name: opt_str(&d, "name").unwrap_or("").into(),
                 part: opt_str(&d, "part").unwrap_or("").into(),
+                number: opt_int(&d, "number", 0) as u64,
+                back: get(&d, BACK.as_bytes()).map(|l| l.items().map(|e| rd64(e.v)).collect()),
                 began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0),
                 id,
             });
         }
-        v.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
+        v.sort_by(|a, b| (a.number, a.began, &a.id).cmp(&(b.number, b.began, &b.id)));
         Ok((v, bad))
     }
     /// Sees to it that the place still is what it was: somebody may have emptied it, or taken away what the rest needs.
@@ -300,9 +310,22 @@ impl Archive {
             r => r.map(|_| ()),
         }
     }
-    /// The full backups of a line, oldest first.
+    /// The full backups of a line, oldest first: by what they hold. The clock may have been wrong when one was made.
     pub(super) fn fulls(&self, line: &str) -> io::Result<Vec<Full>> {
-        Ok(self.vault.place.list(&format!("lines/{line}/full/"))?.into_iter().filter_map(|i| Full::read(i.name)).collect())
+        let mut v: Vec<Full> = self.vault.place.list(&format!("lines/{line}/full/"))?.into_iter().filter_map(|i| Full::read(i.name)).collect();
+        v.sort_by_key(|f| (f.end.ts, f.wall));
+        Ok(v)
+    }
+    /// When config servers noted which shards there are, in order: since when, and the name of the object.
+    pub(super) fn shard_lists(&self, line: &str) -> io::Result<Vec<(u64, String)>> {
+        let mut v: Vec<(u64, String)> = self.vault.place.list(&format!("lines/{line}/shards/"))?.into_iter().filter_map(|i| Some((read_place(i.name.rsplit('/').next()?)?.ts, i.name))).collect();
+        v.sort();
+        Ok(v)
+    }
+    /// The names of the shards' sets in one of these, or in another object that says so.
+    pub(super) fn shards_in(&self, name: &str) -> io::Result<BTreeSet<String>> {
+        let d = self.vault.get_doc(name)?;
+        Ok(get(&d, KNOWN.as_bytes()).iter().flat_map(|l| l.items()).filter_map(|e| e.as_str().map(str::to_string)).collect())
     }
     /// The changes of a line, in order.
     pub(super) fn parts(&self, line: &str) -> io::Result<Vec<Part>> {

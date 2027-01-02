@@ -104,7 +104,6 @@ impl Log {
             i.checked.store(s.checked, Relaxed);
             i.seq.store(s.seq, Relaxed);
             i.unsure.store(true, Relaxed);
-            log.packs.unsure[s.slot].store(true, Relaxed);
             taken[s.slot] = true;
             if s.seq == k.seq {
                 last = Some((s.slot, s.seq, k.pos, f));
@@ -148,12 +147,14 @@ impl Log {
         }
         bad
     }
-    /// Checks all segments now that nobody has looked through since the start. Returns where there is damage. `go` may end it.
-    pub fn check_all(&self, go: &dyn Fn() -> Res<()>) -> Res<Option<u64>> {
+    /// Checks all segments now that nobody has looked through since the start, and those whose file `also` names. Returns where there is damage.
+    /// `go` may end it.
+    pub fn check_all(&self, also: &dyn Fn(&Path) -> bool, go: &dyn Fn() -> Res<()>) -> Res<Option<u64>> {
         for (slot, s) in self.segs.iter().enumerate() {
             let seq = s.seq.load(Acquire);
-            let mut pos = SHDR;
-            while seq != 0 && s.unsure.load(Relaxed) {
+            let (mut pos, end) = (SHDR, s.used.load(Acquire) as u64);
+            let also = seq != 0 && also(&self.path(slot));
+            while seq != 0 && (s.unsure.load(Relaxed) || also && pos < end) {
                 go()?;
                 let _still = self.reading.read().unwrap();
                 if s.seq.load(Acquire) != seq {
@@ -242,7 +243,6 @@ impl Log {
     pub(super) fn checked(&self, slot: usize) {
         self.segs[slot].checked.store(now(), Relaxed);
         self.segs[slot].unsure.store(false, Relaxed);
-        self.packs.unsure[slot].store(false, Relaxed);
     }
 }
 struct Seg {

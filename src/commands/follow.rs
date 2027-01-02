@@ -27,6 +27,8 @@ fn overtaken<T>() -> Res<T> {
 /// How much is made ready at once: records, and bytes of documents.
 const AHEAD: usize = 256;
 const AHEAD_BYTES: usize = 1 << 20;
+/// A stream begins with so many, and takes more each time: the stages behind it may need long for each, and nothing is answered meanwhile.
+const FIRST: usize = 16;
 /// Not one command of a record but whatever it holds.
 const ALL: u32 = u32::MAX;
 
@@ -108,11 +110,25 @@ impl Reader {
         let mut at = self.at;
         let mut group: Vec<At> = vec![];
         let mut bad = None;
+        // One that is damaged may be from before what is asked for. Times only go up in the log, so the next good one tells.
+        let (mut doubt, mut past) = (None, false);
         let there = log.walk(&mut at, &mut |off, r| {
             // (who reads the log tells others of it, or makes copies)
-            if log.is_hurt(off) {
+            if !log.intact(off) {
+                if !past {
+                    doubt = doubt.or(Some(off));
+                    return true;
+                }
                 bad = Some(off);
                 return false;
+            }
+            if let Some(s) = r.stamp() {
+                past |= s.ts > self.after;
+                if past && doubt.is_some() {
+                    bad = doubt;
+                    return false;
+                }
+                doubt = None;
             }
             let seq = log.info(off).seq.load(Acquire);
             let next = (seq, off % crate::storage::log::SEG + r.size);
@@ -136,9 +152,11 @@ impl Reader {
             go
         });
         drop(still);
-        if let Some(off) = bad {
+        if let Some(off) = bad.or(doubt.filter(|_| log.last().ts > self.after)) {
             db.found_hurt(off);
-            return err(DAMAGED, db.told(off));
+            // Whose document it is goes into the server's log only: who reads here need not have the right to know.
+            let seg = crate::storage::log::SEG;
+            return err(DAMAGED, format!("data file {:05}.seg is damaged at byte {}, so what happened there can't be told. The server's log says more", off / seg, off % seg));
         }
         if !there { overtaken() } else { Ok(()) }
     }
@@ -184,7 +202,7 @@ fn pass(srv: &crate::commands::cmd::Server, ts: u64) -> Res<()> {
         return Ok(());
     }
     if let Some(t) = l.map(|l| EACH.saturating_sub(l.elapsed())).filter(|t| !t.is_zero()) {
-        std::thread::sleep(t);
+        crate::base::waits::pause(t);
     }
     crate::storage::txn::reach(&srv.db.log, ts, "_pace")?;
     if ts == srv.db.log.last().ts {
@@ -271,7 +289,7 @@ impl Stream {
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
         let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), step: AHEAD, count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), step: FIRST, count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
     }
     /// Drops the event begun at `d` when the filter behind the stream doesn't let it through anyway.
     fn passed_over(&self, out: &mut Vec<u8>, d: usize) -> bool {

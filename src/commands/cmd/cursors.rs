@@ -38,7 +38,7 @@ pub struct Cur {
     pub kind: Kind,
     pub ns: String,
     pub(super) db: String,
-    pub owner: Vec<(String, String)>,
+    pub owner: Owner,
     /// Those users themselves: one who was made again under the same name is somebody else.
     pub(super) ids: Vec<[u8; 16]>,
     /// The rights it took to open it, which every further batch needs again.
@@ -163,6 +163,9 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         cur.rest();
         cur.takes.grow(work::mine() - cx.began_with);
         let waits = cur.waits;
+        if waits && router::on() {
+            room_for_stream(cx.srv, &cur.owner)?;
+        }
         cx.srv.cursors.lock().unwrap().insert(id, cur);
         end_many(cx.srv, waits);
         cx.stats.add(status::CURSORS, 1);
@@ -668,6 +671,28 @@ fn end_many(srv: &Server, stream: bool) {
         report::say('W', "QUERY", &format!("ended {n} idle cursors, because there were more than {most}"));
     }
 }
+/// Who opened a cursor: a user may have signed in to several databases.
+pub type Owner = Vec<(String, String)>;
+/// At a router each stream keeps a connection to every shard and to the config servers. Those of all users take half of the files that the
+/// process may open at most, and those of one user half of that.
+fn room_for_stream(srv: &Server, owner: &Owner) -> Res<()> {
+    let each = srv.cluster().shards().len() as u64 + 1;
+    let most = (crate::base::sys::most_files() / 2 / each).max(8) as usize;
+    let count = |one: bool| srv.cursors.lock().unwrap().values().filter(|c| c.waits && (!one || c.owner == *owner)).count();
+    for (one, most) in [(true, if owner.is_empty() { most } else { most / 2 }), (false, most)] {
+        if count(one) < most {
+            continue;
+        }
+        let n = end_some(srv, most / 16 + 1, &|c| (c.waits && (!one || c.owner == *owner)) as usize);
+        if n > 0 {
+            report::say('W', "QUERY", &format!("ended {n} change streams that nobody was waiting at, because there were {most}, which is as many as the limit on open files allows{}", if one { " one user" } else { "" }));
+        }
+        if count(one) >= most {
+            return err(TOO_MANY_FILES_OPEN, format!("there are {most} open change streams{}, and this router's limit on open files allows no more: close some, or raise the limit", if one { " of this user" } else { "" }));
+        }
+    }
+    Ok(())
+}
 /// `over`: what is too much of what `size` says of each.
 fn end_some(srv: &Server, mut over: usize, size: &dyn Fn(&Cur) -> usize) -> usize {
     // Someone who follows changes is back soon. Until then the cursor counts as used: a command that waits there has put it into the future.
@@ -678,7 +703,7 @@ fn end_some(srv: &Server, mut over: usize, size: &dyn Fn(&Cur) -> usize) -> usiz
     let mut list: Vec<_> = all.iter().filter(|(_, c)| size(c) > 0 && left(c)).map(|(id, c)| (c.used, *id, size(c), c.owner.clone())).collect();
     // those of each user, the one unused for the longest last
     list.sort_unstable_by_key(|l| std::cmp::Reverse(l.0));
-    let mut each: HashMap<Vec<(String, String)>, (usize, Vec<(i64, usize)>)> = HashMap::new();
+    let mut each: HashMap<Owner, (usize, Vec<(i64, usize)>)> = HashMap::new();
     for (_, id, n, owner) in list {
         let e = each.entry(owner).or_default();
         e.0 += n;

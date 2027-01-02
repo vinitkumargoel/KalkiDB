@@ -370,6 +370,20 @@ mod tests {
             let wall = T + n * 3_600_000 + n * 1000;
             assert_eq!(c.tell(start + s(n as u64 * 3600), wall, WAITS), wall);
         }
+        // one that has been right for a year has no more of a lead than one that has just begun
+        let mut c = Steady::new(start, T, JUMP);
+        for n in 1..=365 * 24 {
+            c.tell(start + s(n * 3600), T + n as i64 * 3_600_000, WAITS);
+        }
+        let (year, now) = (s(365 * 86_400), T + 365 * DAY);
+        assert_eq!(c.tell(start + year + s(1), now + 7 * 3_600_000, WAITS), now + 1000);
+        assert_eq!(c.tell(start + year + s(2), now + 2 * JUMP, WAITS), now + 2000);
+        // nor does one get further by going back a little in between
+        let mut c = Steady::new(start, T, JUMP);
+        for n in 1..1000 {
+            let t = c.tell(start + s(n * 11), T + n as i64 * 61_000 - (n % 2) as i64 * 100, WAITS);
+            assert!(t <= T + n as i64 * 11_000 + JUMP + 1000, "{n}: {}", t - T);
+        }
         // what was ahead for a while, and then went further, waits anew
         let mut c = Steady::new(start, T, JUMP);
         assert_eq!(c.tell(start + s(10), T + DAY, WAITS), T + 10_000);

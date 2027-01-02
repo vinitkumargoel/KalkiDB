@@ -40,7 +40,7 @@ pub use data::{Changing, Data, Made};
 pub use files::{sealed, write_doc, write_whole};
 pub use ident::{duplicate, id_def_of, id_key, id_spec, is_id_key};
 pub use indexes::Altered;
-pub use names::{TEMP, internal_db, plain_system, valid_db, valid_ns};
+pub use names::{RANGES, TEMP, filling, internal_db, plain_system, valid_db, valid_ns};
 pub use open::{Fast, RESTORING, older_catalogs};
 #[cfg(feature = "embed")]
 pub use uses::{ME, new_counter};
@@ -105,6 +105,9 @@ pub struct Db {
     /// Held while a view is made or changed, from the look at what it reads on.
     pub views: std::sync::Mutex<()>,
     pub started: std::time::Instant,
+    /// Hears of such a note (`RANGES`) before what another member wrote after it is there: for which collection it came, or none if it went,
+    /// and its optime.
+    pub marked: std::sync::OnceLock<Box<dyn Fn(Option<&str>, u64) + Send + Sync>>,
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,

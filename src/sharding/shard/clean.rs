@@ -18,12 +18,20 @@ use std::time::{Duration, Instant};
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
     let mut old = Instant::now();
+    let mut temps = Temps::default();
     while !crate::base::stop::stopped() {
         srv.db.window.go_along(&srv.db.log);
-        std::thread::sleep(Duration::from_millis(500));
+        crate::base::waits::pause(Duration::from_millis(500));
         if !srv.db.log.can_write() {
             since.clear();
+            temps = Temps::default();
             continue;
+        }
+        if let Err(e) = temps.tend(srv)
+            && !mesh::lost(e.code)
+            && !mesh::deposed(e.code)
+        {
+            crate::base::report::say('W', "SHARDING", &format!("removing what an $out left: {}", e.in_log()));
         }
         if let Err(e) = crate::sharding::prepare::tend(srv)
             && !mesh::lost(e.code)
@@ -45,6 +53,44 @@ pub fn run(srv: &Arc<Server>) {
                 crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.in_log()));
             }
         }
+    }
+}
+
+/// Collections that a router made for an $out to fill. They stay when the router ends in the middle of that.
+#[derive(Default)]
+struct Temps {
+    looked: Option<Instant>,
+    /// How many documents each had, and since when.
+    known: HashMap<String, (usize, Instant)>,
+}
+impl Temps {
+    /// For how long nothing has come to one that nobody fills any more.
+    const IDLE: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 30 } else { 3600 });
+    fn tend(&mut self, srv: &Server) -> Res<()> {
+        if self.looked.is_some_and(|t| t.elapsed() < Temps::IDLE / 10) {
+            return Ok(());
+        }
+        self.looked = Some(Instant::now());
+        let now: Vec<(String, usize)> = srv.db.colls().iter().filter(|c| crate::pipeline::stages::out::filled(&c.ns, true)).filter_map(|c| Some((c.ns.to_string(), c.look().ok()?.ids.count as usize))).collect();
+        self.known.retain(|k, x| now.iter().any(|(n, count)| n == k && *count == x.0));
+        for (ns, n) in now {
+            let (_, since) = *self.known.entry(ns.clone()).or_insert((n, Instant::now()));
+            if since.elapsed() < Temps::IDLE {
+                continue;
+            }
+            // it may be about to take the place of another one
+            work::begin(false, None, vec![]);
+            let named = doc(|o| {
+                o.str("find", "ddl");
+                o.doc("filter", &doc(|o| o.str("from", &ns)));
+                o.i32("limit", 1);
+                o.str("$db", "config");
+            });
+            if mesh::batch(&srv.cluster().config()?.ask(&named, mesh::PATIENCE)?).next().is_none() {
+                srv.db.drop_coll(&ns)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -86,7 +132,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             && get(d, b"uuid").is_some_and(|u| u.v[5..] == c.uuid)
         {
             // queries that began before the move may still read it
-            if m.shard.in_use(ns, uuid, &me, &[], &[]) {
+            if m.shard.in_use_anywhere(srv, ns, uuid, &[], &[])? {
                 return Ok(());
             }
             // it lives on elsewhere, or its end has been told of
@@ -101,12 +147,14 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
     let foreign: Vec<&crate::sharding::route::Chunk> = t.chunks.iter().filter(|c| *c.shard != *me && c.lo < hi && t.key.below(&c.max) > lo).collect();
     if !foreign.is_empty() {
         // queries that began before the move may still read these
-        if foreign.iter().any(|c| m.shard.in_use(ns, uuid, &me, &c.lo, &t.key.below(&c.max))) {
-            return Ok(());
-        }
         let from = *since.entry(id.into()).or_insert_with(Instant::now);
         if opt_str(d, "whenToClean") != Some("now") && (from.elapsed().as_secs() as i64) < params::int("orphanCleanupDelaySecs") {
             return Ok(());
+        }
+        for c in &foreign {
+            if m.shard.in_use_anywhere(srv, ns, uuid, &c.lo, &t.key.below(&c.max))? {
+                return Ok(());
+            }
         }
         let own = own_set(srv)?;
         // What an earlier version moved away lacks the documents at the very top, which then are only here. They stay, and are found
@@ -159,7 +207,7 @@ pub fn clear(srv: &Server, ns: &str, ids: &[V]) -> Res<bool> {
         )?;
         let Some(k) = mesh::batch(&d).next().filter(|d| !coming.iter().any(|t| t.brings(d))).and_then(|d| t.key.of(d).ok()) else { continue };
         let at = t.at(&k);
-        if *at.shard == *me || m.shard.in_use(ns, uuid, &me, &at.lo, &t.key.below(&at.max)) {
+        if *at.shard == *me || m.shard.in_use_anywhere(srv, ns, uuid, &at.lo, &t.key.below(&at.max))? {
             continue;
         }
         delete_in(&own, ns, &t.key, &at.min, &at.max, &q)?;

@@ -84,7 +84,7 @@ pub(super) fn repeat<T>(m: &Mesh, ns: &[&str], safe: bool, mut f: impl FnMut() -
         work::look()?;
         tries += 1;
         if tries > 1 {
-            std::thread::sleep(Duration::from_millis(5 * tries.min(20)));
+            crate::base::waits::pause(Duration::from_millis(5 * tries.min(20)));
         }
     }
 }
@@ -133,8 +133,12 @@ impl<'a> R<'a, '_> {
     }
     /// The command as it goes to a shard.
     pub(super) fn body(&self, r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        self.body_of(self.cx.body, r, without, f)
+    }
+    /// The same of another command that does the work of this one.
+    pub(super) fn body_of(&self, b: &[u8], r: &Route, without: &[&str], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
         doc(|o| {
-            copy(o, self.cx.body, without);
+            copy(o, b, without);
             f(o);
             r.stamp(o);
             permit::put_writer(self.cx, &r.ns, o);

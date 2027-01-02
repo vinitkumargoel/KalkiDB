@@ -90,12 +90,14 @@ fn make(k: &Keeper, srv: &Server, Reach { archive, line, done }: &Reach, asked: 
     }
     let mut volumes = k.saved(|v| v.clone());
     let begin = srv.db.log.last();
-    snapshot::sound(&srv.db, &|| if k.is_over() { err(INTERNAL_ERROR, "the server stops") } else { Ok(()) })?;
+    let before = before(archive, line)?;
+    let new = |p: &Path| look(p).map_or(true, |l| !before.iter().any(|(k, _)| k.1 == l.0));
+    snapshot::sound(&srv.db, &new, &|| if k.is_over() { err(INTERNAL_ERROR, "the server stops") } else { Ok(()) })?;
     snapshot::take(&srv.db, &stage)?;
     // the backup ends somewhere before this
     let end = srv.db.log.last();
     let due = Due::new(k, wall, asked);
-    let Some(mut sent) = send(k, archive, line, &stage, &due)? else { return Ok(false) };
+    let Some(mut sent) = send(k, archive, &before, &stage, &due)? else { return Ok(false) };
     if srv.repl.is_some() && !is_confirmed(k, srv, line, &end) {
         return Ok(false);
     }
@@ -160,10 +162,14 @@ struct Sent {
     /// How many of them were not in the archive before.
     new: u64,
 }
+/// The files of the newest full backup there is, with what each looked like, and what they are called in the archive.
+type Before = HashMap<(String, u64), String>;
+fn before(a: &Archive, line: &str) -> Res<Before> {
+    let all = a.fulls(line)?.last().map(|f| a.pieces(&f.name)).transpose()?.unwrap_or_default();
+    Ok(all.into_iter().map(|p| ((p.file, p.look), p.name)).collect())
+}
 /// Sends what the archive does not have yet. None: the server stops.
-fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path, due: &Due) -> Res<Option<Sent>> {
-    let before = a.fulls(line)?.last().map(|f| a.pieces(&f.name)).transpose()?.unwrap_or_default();
-    let before: HashMap<(String, u64), String> = before.into_iter().map(|p| ((p.file, p.look), p.name)).collect();
+fn send(k: &Keeper, a: &Archive, before: &Before, stage: &Path, due: &Due) -> Res<Option<Sent>> {
     let there: HashSet<String> = a.vault.place.list("files/")?.into_iter().map(|i| i.name).collect();
     let mut sent = Sent { pieces: vec![], bytes: 0, new: 0 };
     for f in files::of(stage)? {
@@ -179,6 +185,9 @@ fn send(k: &Keeper, a: &Archive, line: &str, stage: &Path, due: &Due) -> Res<Opt
         };
         // one that is used again is no good if it was damaged there, or on its way
         if !there.contains(&object_of(&name)) || due.is(&name) && !is_whole(k, a, &name)? {
+            if known.is_some() && a.vault.name_of(&mut File::open(&f)?)? != name {
+                return err(DAMAGED, format!("the data file {file} is not what it was when it was first saved, so no backup is made of it"));
+            }
             a.vault.put(&object_of(&name), &mut Watched { from: File::open(&f)?, keeper: k })?;
             sent.new += bytes;
             k.note(|s| s.sent += bytes);
@@ -236,6 +245,7 @@ pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str, makin
         say('W', "BACKUP", &format!("what is too old in {} could not all be deleted: {}", k.plan.to, e.msg));
     }
 }
+/// `made`: when full backups were made, in the order of what they hold.
 /// Which full backup is the oldest that has to stay, so that any moment of the last `keep` milliseconds can be brought back. `each`: how often
 /// one is made. None: all do.
 ///
@@ -269,6 +279,12 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
     }
     for l in a.leaps(line)?.iter().filter(|l| l.at.ts < begin.ts) {
         a.vault.place.delete(&l.name)?;
+    }
+    // (the last of them from before then still says what the cluster had)
+    let lists = a.shard_lists(line)?;
+    let old = lists.iter().filter(|l| l.0 <= begin.ts).count().saturating_sub(1);
+    for l in &lists[..old] {
+        a.vault.place.delete(&l.1)?;
     }
     let mut used = HashSet::new();
     for l in a.vault.place.groups("lines/")? {
@@ -326,6 +342,9 @@ mod tests {
         assert_eq!(first(&[1, 2, 3, 4, 5, 6, 46, 47, 48], 49), Some(2));
         // all in all
         assert_eq!(first(&[1, 2, 3, 46, 47, 48, 49, 50, 51, 52], 53), Some(3));
+        // the clock was wrong for one of them, and is right again: that one doesn't make the others older
+        assert_eq!(first(&[1, 2, 46, 3, 4, 5, 6, 7, 8, 9], 10), Some(3));
+        assert_eq!(first(&[31, 32, 2, 33, 34], 35), None);
         assert_eq!(first(&[], 5), None);
     }
 }

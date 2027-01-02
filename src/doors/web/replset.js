@@ -48,7 +48,7 @@ const KINDS = [["full", "Full member", "Has the data, votes, and can become prim
 function add() {
   const full = D.conf.members.filter(votes).length >= MOST_VOTERS;
   const local = D.conf.members.some(m => /^(localhost|127\.|\[::1\])/.test(m.host));
-  ask("Add member", `<ol class="y-steps"><li><div><h3>Start the new server</h3><p class="help">With an empty data folder, and the name of this set.</p>${copy(`kalkidb --replSet ${ME.set} --port 27017 --dbpath /data`)}</div></li>
+  ask("Add member", `<ol class="y-steps"><li><div><h3>Start the new server</h3><p class="help">With an empty data folder, and the name of this set.</p>${copy(`kalkidb --replSet ${quoted(ME.set)} --port 27017 --dbpath /data`)}</div></li>
 <li><div><h3>Give its address</h3><label><span class="hidden">Address</span><input name="host" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="other-machine:27017" required><span class="help">As the other members reach it.${local ? " This set uses addresses of this machine only, so the new one has to as well." : ""}</span></label></div></li>
 <li><div><h3>Choose what it is for</h3><div class="choices">${KINDS.map(([k, t, help]) => choice("kind", k, t, help, k === "full")).join("")}</div>${full ? `<p class="help">The set has ${MOST_VOTERS} voting members, the most there can be, so this one won't vote and can't become primary.</p>` : ""}</div></li></ol>`, "Add member", async f => {
     const host = f.get("host").trim(), kind = f.get("kind");
