@@ -167,7 +167,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         && cx.srv.db.any(from)?.is_some()
         && (over || cx.srv.db.any(to)?.is_none())
     {
-        crate::doors::agents::copied(cx.srv, &[(fd.into(), fc.into())], (td, tc), true)?;
+        crate::commands::spread::copied(cx.srv, &[(fd.into(), fc.into())], (td, tc), true)?;
     }
     cx.srv.db.rename_when(from, to, over, &|c, old| if fits(c, old) { Ok(()) } else { err(COLLECTION_UUID_MISMATCH, "Collection UUID does not match that specified") })?;
     if over { search_defs::tidy(&cx.srv.db) } else { Ok(()) }

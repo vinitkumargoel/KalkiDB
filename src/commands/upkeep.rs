@@ -299,7 +299,7 @@ fn clone(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if db.coll(&new)?.is_some() {
         return err(NAMESPACE_EXISTS, format!("cloneCollectionAsCapped failed - destination collection {new} already exists. source collection: {}", from.ns));
     }
-    crate::doors::agents::copied(cx.srv, &[(cx.db.into(), from.name().into())], (cx.db, to), true)?;
+    crate::commands::spread::copied(cx.srv, &[(cx.db.into(), from.name().into())], (cx.db, to), true)?;
     // only the newest documents have room in the new collection
     let max = from.capped.map_or(0, |l| l.1);
     let keep = newest(&db.log, &from.read(), size, max, &mut || cx.run.tick(0))?;

@@ -10,7 +10,7 @@ mod tools;
 
 #[cfg(not(feature = "embed"))]
 pub use changes::keep_days;
-pub use copies::{copied, stored};
+pub use copies::KEEPER;
 pub use page::manage;
 
 use super::keys::Barred;

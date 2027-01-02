@@ -312,7 +312,7 @@ pub(super) fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let (a, ns) = open_agg(cx, cx.body)?;
     if stores {
-        crate::doors::agents::stored(cx.srv, cx.db, cx.arg.as_str(), get(cx.body, b"pipeline").map_or(EMPTY, |p| p.v))?;
+        crate::commands::spread::stored(cx.srv, cx.db, cx.arg.as_str(), get(cx.body, b"pipeline").map_or(EMPTY, |p| p.v))?;
     }
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }

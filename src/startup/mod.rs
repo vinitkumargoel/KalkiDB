@@ -189,6 +189,7 @@ fn serve() {
 }
 fn bring_commands() {
     table::bring(&[replication::COMMANDS, backups::COMMANDS, analyze::COMMANDS, cluster::COMMANDS, shard::COMMANDS, router::COMMANDS, doors::COMMANDS]);
+    crate::commands::spread::set_keeper(agents::KEEPER);
 }
 /// Something is wrong with the data directory.
 fn bad(o: &Options, e: impl std::fmt::Display) -> ! {

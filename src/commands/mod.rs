@@ -28,6 +28,7 @@ pub mod seen;
 pub mod server;
 pub mod session;
 pub mod shape;
+pub mod spread;
 pub mod state;
 pub mod status;
 pub mod transactions;

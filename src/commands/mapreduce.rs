@@ -326,7 +326,7 @@ pub fn open(cx: &mut Cx, body: &[u8], from: &El, dry: bool) -> Res<Job> {
     let inline = to.mode == Mode::Inline;
     if !inline {
         allowed(cx, &to, &field("out"))?;
-        crate::doors::agents::copied(cx.srv, &[(cx.db.into(), coll.into())], (to.db, to.coll), false)?;
+        crate::commands::spread::copied(cx.srv, &[(cx.db.into(), coll.into())], (to.db, to.coll), false)?;
     }
     collate("mapReduce", body, c.as_deref())?;
     if let Some(r) = far.as_ref().and_then(|d| get(opt_doc(d, "options"), b"collation")).filter(|_| get(body, b"collation").is_none()) {

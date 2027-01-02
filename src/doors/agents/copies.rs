@@ -1,5 +1,6 @@
 //! What is said of a collection's hidden fields goes by its name. So when its documents come to another name, an agent that may read a whole
 //! database gets an entry for that one too, before they are there. Somebody can change it on the page Agents like any other.
+use crate::commands::spread::Keeper;
 use super::agent::{Access, Agent, Mode};
 use super::changes;
 use crate::base::err::*;
@@ -54,8 +55,10 @@ pub(super) fn behind(srv: &Server, a: &Agent, db: &str, coll: &str, deep: usize)
     }
     Ok(false)
 }
+/// For the commands, which know nothing of agents.
+pub const KEEPER: Keeper = Keeper { copied, stored };
 /// A pipeline is about to store what it read.
-pub fn stored(srv: &Server, db: &str, coll: Option<&str>, pipeline: &[u8]) -> Res<()> {
+fn stored(srv: &Server, db: &str, coll: Option<&str>, pipeline: &[u8]) -> Res<()> {
     let Some(last) = iter(pipeline).last().and_then(|s| iter(s.v).next()) else { return Ok(()) };
     let to = match last.key {
         b"$out" => place(db, &last),
@@ -69,7 +72,7 @@ pub fn stored(srv: &Server, db: &str, coll: Option<&str>, pipeline: &[u8]) -> Re
     copied(srv, &from, (&to.0, &to.1), false)
 }
 /// Documents of these collections are about to come to another one. `same`: as they are, from a single one.
-pub fn copied(srv: &Server, from: &[(String, String)], to: (&str, &str), same: bool) -> Res<()> {
+fn copied(srv: &Server, from: &[(String, String)], to: (&str, &str), same: bool) -> Res<()> {
     let meant = |a: &Agent| -> Res<bool> {
         // (what is said of this very collection somebody has decided)
         if a.names(to.0, to.1) || a.sees(to.0, to.1).is_none() {
