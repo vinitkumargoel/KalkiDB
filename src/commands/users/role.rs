@@ -6,6 +6,7 @@ use crate::commands::rights::{self, On};
 use crate::storage::people::Role;
 use crate::storage::store::Catalog;
 use super::{accounts, Name};
+use std::sync::Arc;
 use super::said::{field, known, limits, missing, named, roles_of, wrong};
 
 pub(super) fn change_roles(have: &mut Vec<Name>, list: Vec<Name>, add: bool) {
@@ -78,14 +79,14 @@ pub(super) fn create_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if rights::role(cat, &me).is_some() {
             return err(51002, format!("Role \"{name}@{}\" already exists", cx.db));
         }
-        cat.roles.push(Role { db: cx.db.into(), name, privileges, roles, limits });
+        cat.roles.push(Arc::new(Role { db: cx.db.into(), name, privileges, roles, limits }));
         Ok(())
     })
 }
 /// The role a command changes.
 fn mine<'c>(cat: &'c mut Catalog, me: &Name) -> Res<&'c mut Role> {
     match cat.roles.iter_mut().find(|r| r.name == me.0 && r.db == me.1) {
-        Some(r) => Ok(r),
+        Some(r) => Ok(Arc::make_mut(r)),
         None => err(ROLE_NOT_FOUND, format!("Role {}@{} not found", me.0, me.1)),
     }
 }
@@ -155,9 +156,13 @@ pub(super) fn role_parts(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         Ok(())
     })
 }
+/// Takes these roles from every user and role that has one.
+fn take_away(cat: &mut Catalog, these: impl Fn(&Name) -> bool) {
+    cat.users.iter_mut().filter(|u| u.roles.iter().any(&these)).for_each(|u| Arc::make_mut(u).roles.retain(|r| !these(r)));
+    cat.roles.iter_mut().filter(|u| u.roles.iter().any(&these)).for_each(|u| Arc::make_mut(u).roles.retain(|r| !these(r)));
+}
 fn forget(cat: &mut Catalog, gone: &[Name]) {
-    cat.users.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
-    cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| !gone.contains(r)));
+    take_away(cat, |r| gone.contains(r));
 }
 pub(super) fn drop_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let me = (named(cx)?, cx.db.to_string());
@@ -172,11 +177,10 @@ pub(super) fn drop_role(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 pub(super) fn drop_roles(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut n = 0;
     accounts(cx, |cat| {
-        let gone: Vec<Name> = cat.roles.extract_if(.., |r| r.db == cx.db).map(|r| (r.name, r.db)).collect();
+        let gone: Vec<Name> = cat.roles.extract_if(.., |r| r.db == cx.db).map(|r| (r.name.clone(), r.db.clone())).collect();
         forget(cat, &gone);
         // the built-in ones of this database go from everyone, too
-        cat.users.iter_mut().for_each(|u| u.roles.retain(|r| r.1 != cx.db));
-        cat.roles.iter_mut().for_each(|u| u.roles.retain(|r| r.1 != cx.db));
+        take_away(cat, |r| r.1 == cx.db);
         n = gone.len();
         Ok(())
     })?;

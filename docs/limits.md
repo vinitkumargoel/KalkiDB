@@ -127,17 +127,21 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
   waited 1 to 6 seconds at worst.
 - **Hundreds of sorts whose clients have gone** end at their next look, but can hold up others for 1 to 3 seconds.
 - **While the disk stands still**, those who write wait for it, and now and then a reader whose command had just begun. With one core some of those who only read wait too, up to a quarter of all connections. New ones are answered.
-- **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000.
+- **Change streams that wait** slow each write to what they watch: 0.02 ms for 10 of them, nearly 1 ms for 100, 50 to 100 ms for 1,000. Streams whose first stage is a `$match` for values of one field, such as `{"fullDocument.channel": "c1"}` or an `$in` of up to 256, only hear of documents with such a value: 4,000 listeners to 200 channels leave room for some 400 messages a second, each in a transaction.
 - **Updates of many documents go on** when their client has gone, as in MongoDB.
 - **One user can't take all threads:** when others wait, users take turns, and one gets three quarters of the threads at most.
 - **Set `defaultMaxTimeMS`**, for example `db.adminCommand({setClusterParameter: {defaultMaxTimeMS: {readOperations: 60000}}})`, when users can start queries of their own. There is no limit otherwise, as in MongoDB.
 - **Sessions** take up to 1/32 of the memory (`maxSessions` sets a number). Beyond that, new ones are refused with code 261. They are forgotten after 30 minutes without use.
+- **Users and roles** are kept in memory and in one file, which each change writes anew, so changes take longer the more there are. The users and roles of one database may take
+  32 MB, `customData` included: some 50,000 ordinary users. Those of `admin` and `$external`, where keys are, have no such limit. All together may take 1 GB.
+  In a replica set the members tell each other only what has changed once all users and roles take more than 256 KB and all members run a version that knows this.
+  Older versions can't open the data after such a change: they say so and change nothing.
 - **Who shares the doors** for files, programs and agents shares what they have: one key or user can't have all the memory there, all places for queries over files, or all file jobs that wait.
   Transactions are the exception, as in MongoDB: a user can open as many as the server allows.
 - **Open cursors** have no fixed limit. Where MongoDB would keep them all, the ones that have been idle longest are ended when a command would otherwise fail for lack of memory; their clients get code 43.
 - **Transactions:** `maxConcurrentMultiDocumentTransactions` is obeyed. One more is refused with an error that drivers try again.
 - **Wrong passwords:** after 10 for one name from one address within a minute, each further one for that name waits 1 to 2 seconds before it is looked at, a right one too. After 30 from the
-  address for any names, 2 for a name are enough. After 100, all names that have not signed in there within a day share 10 tries a second. Who has signed in there waits
+  address for any names, 2 for a name are enough. All names that have not signed in there within a day then share 10 tries a second, and after 100 they share 4. Who has signed in there waits
   less than a second, and only for wrong ones of the same name. Other addresses notice nothing of it. Behind a proxy or NAT all have one address, so give what must always get in one of its own, or [name the proxy](tunnels.md).
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
   The server counts them, so large queries go to disk earlier there, or end with code 292 when many run at once.

@@ -5,6 +5,7 @@ use crate::commands::cmd::Cx;
 use crate::base::err::*;
 use crate::commands::rights::On;
 use crate::storage::people::{self, User};
+use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use super::{accounts, nobody, Name};
 use super::listing::{Who, may_see};
@@ -78,7 +79,7 @@ pub(super) fn create_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         if !cx.sess.makes_keys && new.settings_field().is_some_and(|f| get(&new.custom, f.as_bytes()).is_some()) {
             return err(UNAUTHORIZED, KEY);
         }
-        cat.users.push(new);
+        cat.users.push(Arc::new(new));
         Ok(())
     })
 }
@@ -132,7 +133,7 @@ pub(super) fn update_user(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let creds = password(cx, &name, mechs.as_deref())?;
     accounts(cx, |cat| {
         known(cat, roles.as_deref().unwrap_or_default())?;
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_user(&name, cx.db) };
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).map(Arc::make_mut) else { return no_user(&name, cx.db) };
         match (creds, mechs) {
             (Some(c), _) => (u.sha1, u.sha256) = c,
             (None, Some(m)) => {
@@ -191,7 +192,7 @@ pub(super) fn user_roles(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             return err(USER_NOT_FOUND, format!("Could not find user \"{name}\" for db \"{}\"", cx.db));
         }
         known(cat, &list)?;
-        let u = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).unwrap();
+        let u = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).map(Arc::make_mut).unwrap();
         change_roles(&mut u.roles, list, add);
         Ok(())
     })

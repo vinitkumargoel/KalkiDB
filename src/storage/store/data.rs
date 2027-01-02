@@ -229,6 +229,14 @@ impl Data {
         }
         is_there
     }
+    /// The documents of these very bytes.
+    pub fn copies(&self, log: &Log, doc: &[u8]) -> Vec<u32> {
+        let mut all = vec![];
+        if let Some(id) = get(doc, b"_id") {
+            self.by_rule(|| self.ids.among(&id, id.hash(), |rid, off| if self.at(log, rid, off) == doc { all.push(rid) }));
+        }
+        all
+    }
     /// Does its _id lead to this document? It may lead to others too.
     pub fn leads_to(&self, id: &El, rid: u32) -> bool {
         let mut is_there = false;

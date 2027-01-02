@@ -36,6 +36,8 @@ pub struct Other {
     pub small: bool,
     /// And those that say how to take a change back.
     pub undo: bool,
+    /// And those that say of users and roles only which have changed.
+    pub named: bool,
     /// Not to be copied from before that.
     pub avoid: Option<Instant>,
     /// Since when its machine has refused connections, as one does on which no server runs.
@@ -76,6 +78,7 @@ impl Other {
             info: String::new(),
             small: false,
             undo: false,
+            named: false,
             avoid: None,
             refused: None,
             silent: None,

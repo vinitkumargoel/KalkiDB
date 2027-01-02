@@ -31,7 +31,7 @@ pub fn command(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     check_fields(cx.body, what)?;
     let body = cx.body;
     let done = run::as_sender(cx, "temporaryS3Keys", |srv, sess, o| {
-        let me = srv.db.catalog()?.users.iter().find(|u| sess.ids.contains(&u.id)).cloned();
+        let me = srv.db.catalog()?.users.iter().find(|u| sess.ids.contains(&u.id)).map(|u| User::clone(u));
         match what {
             "create" => create(srv, sess, &me.ok_or_else(|| fault(UNAUTHORIZED, "Only a user of this database can make a temporary key."))?, body, o),
             "list" => list(srv, sess, me.as_ref(), body, o),

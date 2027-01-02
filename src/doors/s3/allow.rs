@@ -460,7 +460,7 @@ impl Rights {
         all
     }
 }
-/// (The action is the one that was asked for, so this tells nobody anything new.)
+/// `act`: what is missing. The request asked for it, by itself or with one of its headers, so this tells nobody anything new.
 pub fn refusal(act: Act) -> No {
     let word = if act.name().is_empty() { String::new() } else { format!(": it needs {}", act.name()) };
     denied(format!("This key may not do that in this bucket{word}."))

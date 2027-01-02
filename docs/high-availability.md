@@ -23,7 +23,7 @@ Times are for three members at the default settings.
 | **The server is stopped** or updated | hands over first; writes pause for less than 0.1 s | |
 | **The process crashes,** the machine still answers | the others notice that nobody listens there and elect a new primary, in about a second | |
 | **The machine or its network is gone** | the others wait for 10 seconds, as the silence may be short, then elect. `settings.electionTimeoutMillis` changes that | replace the machine |
-| **The disk stops answering,** without an error | after 10 to 13 seconds without a finished write the primary hands over and cuts its connections, so that clients move on. Until the disk answers it is `RECOVERING`. If the write hangs where nothing goes on without it, the server ends itself instead | look at the disk |
+| **The disk stops answering,** without an error | after 10 to 13 seconds without a finished write, of data or of stored files, the primary hands over and cuts its connections, so that clients move on. Until the disk answers it is `RECOVERING`. If the write hangs where nothing goes on without it, the server ends itself instead | look at the disk |
 | **The primary's disk is full** | after the election timeout (10 seconds as it is) it hands over to a member that has room. It stays `SECONDARY`, can't apply changes, and after about half a minute refuses S3. With no member that has room it stays primary, takes deletes and refuses other writes | make room |
 | **The disk gives errors** | the server ends, and the others go on as after a crash | replace the disk |
 | **Half of the network is cut off** | the side with the majority goes on. A primary on the other side steps down; what it had not confirmed is undone and saved under `rollback/` | |
@@ -64,5 +64,6 @@ folder.
 ## Not covered
 
 - **No failover between regions without a majority.** With two sites, the set can't tell a lost site from a cut line. Put a third member, or an arbiter, somewhere else.
+- **Many megabytes of files on their way to the disk** get more time: a second for every 8 MB, so that a slow disk is not taken for one that hangs.
 - **A disk that hangs only for reads** is not noticed, as long as writes to it finish.
 - **While a set updates from an older version,** add no members until all of them run this one: older versions don't know members that do not count yet.

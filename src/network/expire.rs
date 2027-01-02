@@ -11,7 +11,7 @@ use crate::storage::index::Def;
 use crate::language::query::{Cmp, M, P, Path};
 use crate::base::report::say;
 use crate::storage::store::{Coll, Db, Step};
-use crate::{storage::gate, commands::params, commands::state, base::waits, base::work};
+use crate::{storage::gate, commands::cmd::buckets::kept, commands::params, commands::state, base::waits, base::work};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -43,6 +43,8 @@ struct Job {
     index: Option<Vec<u8>>,
     secs: i64,
     filter: M,
+    /// Its documents are the buckets that this time series was given, and go when it says so.
+    of: Option<Arc<Coll>>,
     /// How the index compares text, which decides what is in it. What is not in it doesn't expire.
     rule: Rule,
     /// The records that were found, and how many of them have had their turn.
@@ -56,7 +58,15 @@ impl Job {
             _ => as_logged() - secs * 1000,
         };
         filter.push(M::Path(Path::new(field), P::Cmp(Cmp::Lte, V::date(due))));
-        Job { c: c.clone(), index, secs, filter: M::And(filter), rule, found: None, at: 0 }
+        Job { c: c.clone(), index, secs, filter: M::And(filter), rule, of: None, found: None, at: 0 }
+    }
+    /// The buckets that were kept of a time series (commands/cmd/buckets/kept.rs) and whose readings have expired.
+    fn kept(series: &Arc<Coll>, db: &Db) -> Option<Job> {
+        let c = db.coll(&kept::home(series)).ok()??;
+        let mut first = [0; 12];
+        first[..4].copy_from_slice(&kept::last_of(series)?.to_be_bytes());
+        let filter = M::Path(Path::new("_id"), P::Cmp(Cmp::Lt, V::new(OID, &first)));
+        Some(Job { c, index: None, secs: series.options().expire?, filter, rule: None, of: Some(series.clone()), found: None, at: 0 })
     }
     fn all(c: &Arc<Coll>) -> Vec<Job> {
         let part = |d: &Def| d.partial.iter().map(|p| p.1.clone()).collect();
@@ -69,7 +79,7 @@ impl Job {
     fn holds(&self) -> bool {
         match &self.index {
             Some(i) => self.c.read().ready().any(|x| x.def.to_doc() == *i),
-            None => self.c.options().expire == Some(self.secs),
+            None => self.of.as_ref().unwrap_or(&self.c).options().expire == Some(self.secs),
         }
     }
     /// Deletes until all is done, which it says, or the time or number for one turn is used up.
@@ -110,7 +120,8 @@ impl Job {
                 let keys = |d: &Target| d.d.ready().map(|i| i.tree.len).sum::<usize>();
                 let mut t = Target::new(&mut d, db, c, None);
                 let was = keys(&t);
-                match t.remove(rid, doc) {
+                let removed = if self.of.is_some() { kept::quietly(|| t.remove(rid, doc)) } else { t.remove(rid, doc) };
+                match removed {
                     // A transaction has it, perhaps for long. The next pass looks again.
                     Err(e) if e.code == WAIT => continue,
                     // the date may be what is damaged
@@ -145,6 +156,7 @@ fn pass(db: &Db, over: &Arc<AtomicBool>) {
     // a secondary gets the deletes of its primary
     let follows = || db.log.replicated() && !db.log.can_write();
     let mut jobs: VecDeque<Job> = all.iter().flat_map(Job::all).collect();
+    jobs.extend(all.iter().filter(|c| c.series).filter_map(|c| Job::kept(c, db)));
     let mut left = 0;
     while let Some(mut j) = jobs.pop_front() {
         if left == 0 {

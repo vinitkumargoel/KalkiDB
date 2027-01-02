@@ -68,6 +68,12 @@ impl Blobs {
             Some(Reader { blobs: self.clone(), id: *id, vols, spots: b.spots.clone(), next, skip: skip as usize, left: to - from, buf: vec![], at: 0, ahead: None, since: None })
         })
     }
+    /// Does this blob only lack what would be behind these places, by volume?
+    pub fn is_cut_off(&self, id: &Id, ends: &HashMap<u64, u64>) -> bool {
+        let spots = self.known(|k| k.blobs.get(id).map(|b| b.spots.iter().map(|s| (*s, k.volumes.get(&{ s.vol }).cloned())).collect::<Vec<_>>())).unwrap_or_default();
+        let (behind, before): (Vec<_>, Vec<_>) = spots.into_iter().partition(|(s, _)| ends.get(&{ s.vol }).is_some_and(|end| s.off as u64 + s.size() > *end));
+        !behind.is_empty() && before.iter().all(|(s, v)| v.as_ref().is_some_and(|v| v.piece(s.off as u64, id).is_ok()))
+    }
 }
 impl Reader {
     /// How many bytes are still to come.

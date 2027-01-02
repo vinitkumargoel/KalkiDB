@@ -12,6 +12,7 @@ use super::walk::Found;
 use super::write::spare;
 use super::{Blobs, Id, Known, Spot, packing};
 use crate::base::report::say;
+use crate::base::sys;
 use crate::storage::gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -177,7 +178,7 @@ impl Known {
 }
 impl Spot {
     /// Bytes of the whole record.
-    fn size(&self) -> u64 {
+    pub(super) fn size(&self) -> u64 {
         record_size(self.stored as usize)
     }
 }
@@ -250,7 +251,7 @@ impl Blobs {
     }
     /// Deletes the files of volumes that have been taken out. One that can't be deleted now comes back as a dead one.
     pub(super) fn delete(&self, dead: Vec<Arc<Volume>>) -> io::Result<()> {
-        let mut r = Ok(());
+        let (mut r, mut gone_now) = (Ok(()), vec![]);
         for v in dead {
             // (while somebody copies the data directory, nothing in it goes)
             let gone = if gate::shut() { Err(None) } else { v.file.remove(&v.path).map_err(Some) };
@@ -260,8 +261,14 @@ impl Blobs {
                     r = Err(e);
                 }
                 Err(None) => _ = self.known(|k| k.volumes.insert(v.id, v)),
-                _ => {}
+                // (who still reads it has the file open, and closes it in the end)
+                _ => gone_now.extend(Arc::try_unwrap(v).ok().and_then(|v| v.file.alone())),
             }
+        }
+        // where every byte is wanted, or a fork may have the same files open, all goes at once
+        if !gone_now.is_empty() && !cfg!(any(feature = "embed", feature = "tiny-segments")) && !self.tight() {
+            let work = move || gone_now.into_iter().for_each(sys::let_go_slowly);
+            _ = std::thread::Builder::new().name("let-go".into()).stack_size(256 << 10).spawn(work);
         }
         r
     }

@@ -272,7 +272,7 @@ fn may_move(now: &super::guest::Now, (b, k): At, (tb, tk): At) -> Did<()> {
 /// False: the file was replaced meanwhile.
 fn copy(files: &mut Files, old: &Card, (bucket, key): At, over: bool) -> Did<bool> {
     let room = files.coming(bucket, What::File(key), old.size)?;
-    let (pieces, md5) = match files.copy_content(old, 0, old.size, |_| {}) {
+    let (pieces, md5) = match files.copy_content(old, 0, old.size, None) {
         Err(e) if e.code == NO_MATCHING_DOCUMENT => return Ok(false),
         r => r?,
     };

@@ -93,6 +93,13 @@ impl Log {
     pub fn allow_undo(&self, yes: bool) {
         self.undo.store(yes, Relaxed);
     }
+    /// May records say of users and roles only which have changed?
+    pub fn named(&self) -> bool {
+        self.named.load(Relaxed)
+    }
+    pub fn allow_named(&self, yes: bool) {
+        self.named.store(yes, Relaxed);
+    }
     /// Lets this member write in a term, or ends that. Once this returns, no write of the old kind is under way.
     pub fn allow(&self, term: Option<u32>) {
         self.tail.lock().unwrap().writing = term;

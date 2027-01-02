@@ -64,7 +64,7 @@ In milliseconds, for 1, 25 and 200 outer documents, 48,000 versions:
 
 ### 6. Slow: one report
 
-"Reinsurers' shares" takes 34 ms instead of 21: `$unwind` of a list in 13,680 documents, then a `$group` by three fields, one of them from the list, with an exact decimal sum. It is the only operation of the benchmark that is slower on KalkiDB.
+"Reinsurers' shares" takes 34 ms instead of 21: `$unwind` of a list in 13,680 documents, then a `$group` by three fields, one of them from the list, with an exact decimal sum. It was the only operation of the benchmark that is slower on KalkiDB. *Since then* fields beside the list are read from [columns](../../../docs/columns.md) too, and it takes 2.5 ms.
 
 ### What held
 

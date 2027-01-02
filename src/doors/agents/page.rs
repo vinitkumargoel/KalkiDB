@@ -43,7 +43,7 @@ pub fn manage(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut V
         }
         "stop" => stop(srv, sess, by, old()?, opt_bool(body, "stopped", true)),
         "stopAll" => {
-            let all: Vec<String> = srv.db.catalog()?.users.iter().filter_map(Agent::of).map(|a| a.key.id).collect();
+            let all: Vec<String> = srv.db.catalog()?.users.iter().filter_map(|u| Agent::of(u)).map(|a| a.key.id).collect();
             all.into_iter().try_for_each(|id| {
                 let _alone = Changing::begin(&id)?;
                 // one may have been deleted by now (in a line of its own: stopping needs the catalog)

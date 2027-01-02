@@ -417,6 +417,9 @@ impl Loop {
         drop(packs);
         self.take_back(lent);
         if apart {
+            if let Outcome::Owes(_, w) = &mut r {
+                w.shift(before as isize);
+            }
             self.out.append(&mut out);
         } else {
             self.out = out;

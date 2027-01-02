@@ -12,7 +12,7 @@ use crate::base::waits::{self, Why};
 use crate::base::work;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
@@ -114,6 +114,10 @@ pub struct Db {
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
+    /// Bytes of the users and roles in it.
+    listed: AtomicUsize,
+    /// The optime that it says. 0: not known, so it has to be read.
+    dated: AtomicU64,
     behind: AtomicBool,
     /// Nothing is left that bring_in() would have to bring.
     brought: AtomicBool,
@@ -137,6 +141,10 @@ pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
 }
 
 impl Db {
+    /// For how long the disk has been at the same write or flush, of the log or of the files beside it. One that is gone without an error never ends it.
+    pub fn stuck(&self) -> std::time::Duration {
+        self.log.stuck().max(self.blobs.stuck())
+    }
     /// Everything up to this optime is on a majority of the members: no rollback goes back further.
     pub fn committed(&self) -> u64 {
         self.committed.load(SeqCst)

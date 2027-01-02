@@ -95,7 +95,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
   one in charge writes down that it is committed, and at which time. That note alone decides. A shard that promised and hears nothing asks; without a note
   the answer is no, for good.
 - A read at a time for which there is a promise waits until it is known what came of it, so a transaction appears on all shards at once.
-- **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time.
+- **Snapshot reads** of a chunk that has moved since go to the shard that had it at that time. A collection that has been resharded, dropped, renamed or moved as a whole since can't be read at the earlier time: the read fails with 246 or 272, and a driver runs the transaction again.
 - **Change streams** each keep a connection to every shard. All together take half of the files that a router may open at most, and those of one user half of that; idle ones end first, and then a new one is refused (264). Raise `ulimit -n`
   for more. They follow every shard and the list of shards, and give events in the order of their times. An event waits until no shard can have an earlier
   one; a shard where nothing happens is asked to let its clock go on, which takes an empty entry in its oplog, one in 10 ms at most. For

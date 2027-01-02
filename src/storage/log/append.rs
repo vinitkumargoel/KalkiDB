@@ -61,6 +61,8 @@ pub(super) struct Tail {
     pub(super) patching: bool,
     /// The same two for records that say how to take a change back.
     pub(super) undoing: (bool, bool),
+    /// The same for records that say of users and roles only which have changed.
+    pub(super) naming: (bool, bool),
 }
 thread_local!(static ONLY: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) });
 /// Writes that count only if they come to be in this term: in a later one they fail, as on a member that is not primary any more. What they say was
@@ -86,6 +88,11 @@ impl Tail {
         Ok(Stamp { ts, wall, term, flags: 0 })
     }
 }
+/// A segment may have records that say of users and roles only which have changed. Older programs would pass over that, and go on with users
+/// that are gone and passwords that are old. (32 is STREAMS, see packed.rs)
+pub(super) const NAMING: u32 = 64;
+/// The most that the data of one record may have, with what is written beside it.
+pub const MOST: usize = (SEG - SHDR) as usize - 4096;
 /// A record about to be written.
 pub(super) struct New<'a> {
     pub(super) kind: u32,
@@ -112,6 +119,10 @@ impl New<'_> {
     /// Does it say how to take the change back?
     pub(super) fn undoes(&self) -> bool {
         self.op.is_some_and(|(_, s)| s.flags & UNDO != 0)
+    }
+    /// Does it say of users and roles only which have changed?
+    pub(super) fn names(&self) -> bool {
+        self.kind & 3 == NOTE && self.op.is_some() && crate::storage::people::tells_some(self.data)
     }
     pub(super) fn stamp(&mut self, s: Stamp) {
         if let Some((_, own)) = &mut self.op {
@@ -299,14 +310,17 @@ impl Log {
         if size > SEG - SHDR {
             return Err(sys::too_large().into()); // only with segments made tiny for tests
         }
+        let names = new.names();
         t.undoing.1 |= new.undoes(); // the next one may hold such records too, whenever it begins
-        let next = t.old || t.pos + size > SEG || new.undoes() && !t.undoing.0;
+        t.naming.1 |= names;
+        let next = t.old || t.pos + size > SEG || new.undoes() && !t.undoing.0 || names && !t.naming.0;
         if (next || t.pos + size > t.alloc) && !spare && self.tight() {
             return Err(sys::disk_full().into());
         }
         if next {
             self.roll(t)?;
             t.undoing.1 |= new.undoes();
+            t.naming.1 |= names;
         }
         self.more_room(t, size)?;
         if t.pos + size > t.window {
@@ -441,7 +455,7 @@ impl Log {
         h[16..24].copy_from_slice(&t.pos.to_le_bytes());
         h[24] = t.group as u8;
         h[25] = FORMAT;
-        h[26..30].copy_from_slice(&(if t.patching { PATCHED | RESIZED } else { 0 } | if t.undoing.1 { UNDOING } else { 0 }).to_le_bytes());
+        h[26..30].copy_from_slice(&(if t.patching { PATCHED | RESIZED } else { 0 } | if t.undoing.1 { UNDOING } else { 0 } | if t.naming.1 { NAMING } else { 0 }).to_le_bytes());
         h[30] = self.has_list.load(Relaxed) as u8;
         h[48..56].copy_from_slice(&t.last.ts.to_le_bytes());
         h[56..60].copy_from_slice(&t.last.term.to_le_bytes());
@@ -495,6 +509,7 @@ impl Log {
         (t.window, t.pushed, t.filled, t.old) = (window, SHDR, 0, false);
         t.patched = std::mem::take(&mut t.patching);
         t.undoing = (t.undoing.1, false);
+        t.naming = (t.naming.1, false);
         self.measure();
         Ok(())
     }

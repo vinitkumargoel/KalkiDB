@@ -12,7 +12,7 @@ use crate::types::bson::new_oid;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::*;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::time::{Duration, Instant};
 
 /// So long an upload waits on a full disk while there is space to win.
@@ -77,6 +77,11 @@ impl Blobs {
         self.known(|k| k.open.insert(id));
         Writer { blobs: self.clone(), id, buf: vec![0; HEAD], spots: vec![], going: VecDeque::new(), len: 0, failed: false, done: false }
     }
+    /// A copy of a whole blob, with an id of its own, which is on disk when this returns. None: it is not here, or a part of it can't be read.
+    pub fn copy(self: &Arc<Self>, id: &Id) -> io::Result<Option<(Id, u64)>> {
+        let mut w = self.begin();
+        if w.take_all(id)? { w.end().map(Some) } else { Ok(None) }
+    }
     /// Adds a record. It is not on disk yet, and its volume stays until settle() has been told what became of it.
     pub(super) fn append(&self, id: Id, n: u32, last: bool, content: &[u8]) -> io::Result<Spot> {
         self.append_buf(id, n, last, &mut [&[0; HEAD], content].concat())
@@ -123,6 +128,7 @@ impl Blobs {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        let _busy = self.at_tail(&t);
         if let Some(s) = with {
             let known = vol.shared.lock().unwrap().get(&s.hash).copied();
             let at = match known {
@@ -173,6 +179,7 @@ impl Blobs {
             (_, true) => (spare_of_log(all) + SIZE / 8).min(spare(all)),
             _ => spare(all),
         };
+        let _busy = self.at_tail(t);
         if self.disk()?.is_some_and(|(all, free)| free < least(all) + size) {
             return Err(sys::disk_full());
         }
@@ -212,6 +219,7 @@ impl Blobs {
         if std::mem::replace(&mut t.looked, true) {
             return Ok(());
         }
+        let _busy = self.at_tail(t);
         let newest = self.known(|k| {
             let newest = k.volumes.values().max_by_key(|v| v.id);
             // (not with one that has a second name: a backup shares it)
@@ -229,6 +237,7 @@ impl Blobs {
     /// Nothing is added to the last volume any more. If it can't be flushed it stays without `synced`, and whoever has written to it
     /// finds that out in the end.
     pub(super) fn close(&self, t: &mut Tail) -> io::Result<()> {
+        let _busy = self.at_tail(t);
         let Some(v) = t.vol.take() else { return Ok(()) };
         let r = v.close();
         self.known(|k| {
@@ -251,7 +260,10 @@ impl Blobs {
             return if vol.synced() >= pos { Ok(()) } else { Err(unsafe_volume()) };
         }
         let upto = vol.end();
-        if let Err(e) = vol.sync() {
+        let busy = self.at_flush(&vol);
+        let r = vol.sync();
+        drop(busy);
+        if let Err(e) = r {
             let mut t = self.tail.lock().unwrap();
             if t.vol.as_ref().is_some_and(|v| v.id == vol.id) {
                 t.vol = None;
@@ -348,10 +360,68 @@ impl Writer {
         }
         r
     }
+    /// Writes the pieces of a whole blob as they are stored, several at a time, where nothing has been added yet. False: it is not here, or one
+    /// of them can't be read, and this writer is of no more use.
+    fn take_all(&mut self, of: &Id) -> io::Result<bool> {
+        let found = self.blobs.known(|k| {
+            let b = k.blobs.get(of)?;
+            let vols = b.spots.iter().map(|s| k.volumes.get(&{ s.vol }).cloned()).collect::<Option<Vec<_>>>()?;
+            Some((b.len, b.spots.clone(), vols))
+        });
+        let Some((len, spots, vols)) = found else { return Ok(false) };
+        let bad = Arc::new(AtomicBool::new(false));
+        for (i, (s, v)) in spots.iter().copied().zip(vols).enumerate() {
+            let r = self.gather(AHEAD - 1);
+            if bad.load(Acquire) {
+                return Ok(false);
+            }
+            r?;
+            let (blobs, id, of, wrong) = (self.blobs.clone(), self.id, *of, bad.clone());
+            let last = i + 1 == spots.len();
+            let work = move || {
+                let mut b = buffer(s.stored as usize);
+                let mut read = || {
+                    let h = v.record_into(&s, &of, &mut b)?;
+                    // (one with a dictionary is packed once more, for the volume that it goes to)
+                    let bare = h.raw == 0 || packing::shared_in(&b[HEAD..]).is_none();
+                    if !bare {
+                        b = [&[0; HEAD][..], &v.piece(s.off as u64, &of)?].concat();
+                    }
+                    Ok((h, bare))
+                };
+                let (h, bare) = read().inspect_err(|_: &io::Error| wrong.store(true, Release))?;
+                let r = if bare { blobs.append_record(Head { id, n: i as u32, last, ..h }, &mut b, false, None) } else { blobs.append_buf(id, i as u32, last, &mut b) };
+                spare_buffer(b);
+                r
+            };
+            // (a helper that isn't there hasn't taken the work)
+            let hand = if last { None } else { Help::ask(work.clone()) };
+            self.going.push_back(match hand {
+                Some(h) => Going::On(h),
+                None => Going::Done(match work() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.failed = true;
+                        return if bad.load(Acquire) { Ok(false) } else { Err(e) };
+                    }
+                }),
+            });
+        }
+        let r = self.gather(0);
+        if bad.load(Acquire) {
+            return Ok(false);
+        }
+        r?;
+        self.len = len;
+        Ok(true)
+    }
     /// Ends the blob, which is on disk when this returns. Its id and its length.
     pub fn finish(mut self) -> io::Result<(Id, u64)> {
         self.piece(true)?;
         self.gather(0)?;
+        self.end()
+    }
+    fn end(mut self) -> io::Result<(Id, u64)> {
         self.blobs.flush()?;
         // (a volume that others have filled up meanwhile may not have got there)
         if !self.blobs.known(|k| k.safe(&self.spots)) {

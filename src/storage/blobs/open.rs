@@ -252,7 +252,7 @@ impl Blobs {
         known.needs.highest = drives.as_ref().map_or(0, |d| d.highest());
         known.bytes = known.blobs.values().map(|b| b.len).sum();
         let checks = Checks::of(hurt.into_iter().filter_map(|(id, spot)| Some((id, spot, known.volumes.get(&{ spot.vol })?.path.display().to_string()))));
-        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks, drives: RwLock::new(drives), places }))
+        Ok(Arc::new(Blobs { dir, known: Mutex::new(known), tail: Default::default(), sync: Default::default(), since: Default::default(), packs: Default::default(), shared: Default::default(), learned: Default::default(), heir: Default::default(), checks, drives: RwLock::new(drives), places }))
     }
     /// Takes in volumes that could not be read before, or not all of them: a drive has come back.
     pub(super) fn welcome(&self, new: Vec<Arc<Spread>>) -> io::Result<()> {

@@ -6,6 +6,7 @@ use crate::base::err::*;
 use crate::commands::cmd::Cx;
 use crate::commands::rights::On;
 use crate::types::bson::*;
+use std::sync::Arc;
 
 /// The steps of half a minute by which the code of a phone may be off, and its server's clock since.
 const NEAR: i64 = 4;
@@ -62,7 +63,7 @@ pub(super) fn run(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         cx.need(On::Db(cx.db), "changePassword")?;
     }
     accounts(cx, |cat| {
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_such(&name, cx.db) };
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).map(Arc::make_mut) else { return no_such(&name, cx.db) };
         // (new spare codes don't make the codes of the app count again)
         let used = used_steps(&u.two_step);
         let same = !new.is_empty() && !u.two_step.is_empty() && get(&new, b"secret").map(|s| s.v) == get(&u.two_step, b"secret").map(|s| s.v);
@@ -81,7 +82,7 @@ pub(super) fn run(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 fn used(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
     let gone = || err(AUTHENTICATION_FAILED, "This code has been used.");
     accounts(cx, |cat| {
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return gone() };
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).map(Arc::make_mut) else { return gone() };
         let now = u.two_step.clone();
         if now.is_empty() || get(&now, b"secret").map(|s| s.v) != get(d, b"secret").map(|s| s.v) {
             return gone();
@@ -111,7 +112,7 @@ fn used(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
 /// A spare code that was crossed out let nobody in: it counts again, if the second step is still the same one.
 fn back(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
     accounts(cx, |cat| {
-        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return Ok(()) };
+        let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name).map(Arc::make_mut) else { return Ok(()) };
         let (now, code) = (u.two_step.clone(), opt_str(d, "spare").unwrap_or(""));
         let same = !now.is_empty() && get(&now, b"secret").map(|s| s.v) == get(d, b"secret").map(|s| s.v);
         let mut all: Vec<&str> = get(&now, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str()).collect();

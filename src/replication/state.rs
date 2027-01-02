@@ -115,6 +115,7 @@ impl State {
         let all = all && self.me.is_some() && cluster_part::part() != cluster_part::Part::Shard;
         srv.db.log.allow_small(all);
         srv.db.log.allow_undo(all && self.rest().all(|(_, m, x)| m.arbiter || x.undo));
+        srv.db.log.allow_named(self.me.is_some() && c.is_some_and(|c| c.members.len() == self.others.len()) && self.rest().all(|(_, m, x)| m.arbiter || x.named));
     }
     /// The place of the member that says this of itself. After a change of address there are two servers for a while that go by one id: the one that
     /// has left doesn't know it yet, and what it says holds for itself alone, not for the one that has its place now.

@@ -136,9 +136,11 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
         }
         let _room = c.files.coming(&c.bucket, What::Part(&id, n), b - a)?;
         let mut sums = kind.map(Sums::of_own);
+        let mut add = |b: &[u8]| sums.iter_mut().for_each(|s| s.add(b));
+        let sees: Option<&mut dyn FnMut(&[u8])> = if kind.is_some() { Some(&mut add) } else { None };
         // (a part of what an older version has moved can't be compared with anything, unless it is asked for like this)
         let sure = if b - a < card.size { c.files.proven(&card) } else { Ok(card.clone()) };
-        match sure.and_then(|card| c.files.copy_content(&card, a, b, |b| sums.iter_mut().for_each(|s| s.add(b)))) {
+        match sure.and_then(|card| c.files.copy_content(&card, a, b, sees)) {
             // (it has been replaced meanwhile: then there is a new card)
             Err(e) if e.code == NO_MATCHING_DOCUMENT => {
                 if last.as_ref() == Some(&card) {

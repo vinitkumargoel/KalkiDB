@@ -64,6 +64,8 @@ pub struct Coll {
     pub(in crate::storage) promised: AtomicU32,
     /// The buckets a time series was given since the server started.
     pub buckets: Mutex<Option<crate::storage::bucket::Given>>,
+    /// Held while one of them is changed, which takes several steps.
+    pub changing: Mutex<()>,
 }
 /// Takes a lock for a command. A network thread may not wait long: there the command starts over in the pool. A pool thread
 /// waits until the command is given up.
@@ -128,6 +130,7 @@ impl Coll {
             wanted: AtomicUsize::new(0),
             promised: AtomicU32::new(0),
             buckets: Mutex::default(),
+            changing: Mutex::default(),
             uses: Mutex::default(),
         };
         c.note(&c.write_new());

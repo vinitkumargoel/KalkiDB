@@ -5,6 +5,7 @@ use crate::base::events::{self, Event};
 use crate::commands::{admin, check, status, users};
 use crate::commands::cmd::aggregate::may_upsert;
 use crate::commands::cmd::args::{collate, hint, natural, sort};
+use crate::commands::cmd::buckets::{delete_bucket, replace_bucket};
 use crate::commands::cmd::context::{Cx, MAX_WRITES};
 use crate::storage::admit::{check_id, fit};
 use crate::engine::exec::{self, Query, Target, check_live, find_coll};
@@ -437,6 +438,7 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut ups: Vec<u8> = vec![];
     let mut nups = 0;
     may_upsert(cx)?;
+    let series = cx.of_buckets(&ns)?;
     let mut all = cx.many("updates")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         if i == 0 && all.peek().is_none() && !opt_bool(s, "multi", false) {
@@ -450,7 +452,10 @@ pub(super) fn update(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         cx.tally.parts += 1;
         no_order(s)?;
         let start = cx.srv.profiles.any().then(Instant::now);
-        let r = cx.meant("collectionUUID", &ns).and_then(|_| update_one(cx, &ns, s, &AT, i));
+        let r = cx.meant("collectionUUID", &ns).and_then(|_| match &series {
+            Some(c) => replace_bucket(cx, c, s),
+            None => update_one(cx, &ns, s, &AT, i),
+        });
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
             let new = r.as_ref().map_or((0, 0, 0), |w| (w.made.is_some() as i64, w.n, w.modified));
             (cx.tally.did, cx.tally.nmod) = ([nups as i64 + new.0, n - nups as i64 + new.1 - new.0, 0], modified + new.2);
@@ -548,6 +553,7 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ordered = cx.ordered();
     let mut n = 0i64;
     let mut errs = WriteErrors::default();
+    let series = cx.of_buckets(&ns)?;
     let mut all = cx.many("deletes")?.enumerate().peekable();
     while let Some((i, s)) = all.next() {
         cx.tally.parts += 1;
@@ -561,7 +567,10 @@ pub(super) fn delete(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 work::pool()?; // after the first of them it could not move any more to wait for the disk
             }
         }
-        let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n));
+        let r = cx.meant("collectionUUID", &ns).and_then(|_| cx.vars(cx.body)).and_then(|_| match &series {
+            Some(c) => delete_bucket(cx, c, s).map(|gone| n += gone),
+            None => delete_one(cx, &ns, s, ("delete.deletes", b"q"), many, i, &mut n),
+        });
         if let Some(start) = start.filter(|_| !starts_over(&r)) {
             cx.tally.did[2] = n;
             admin::profile_part(cx, s, start.elapsed(), r.as_ref().err());

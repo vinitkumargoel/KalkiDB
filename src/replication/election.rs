@@ -361,7 +361,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let place = st.others.iter().position(|x| x.id == who.id);
     // it may have been that member once. Whoever is at the address now would vote, and be primary, beside it
     let stranger = place.filter(|&i| Some(i) != st.me && !st.others[i].says(who.process) && st.others[i].process.is_some() && st.others[i].silent.is_none());
-    let mut refusal = who.refusal(&r.name, &st, &mine, log.stuck());
+    let mut refusal = who.refusal(&r.name, &st, &mine, cx.srv.db.stuck());
     if let Some(i) = stranger {
         refusal = Some("another server answers at the address of that member".into());
         if st.doubt(i, who.process) {
@@ -391,7 +391,7 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("from", &st.others[me].host);
     }
     // (whoever wins need not wait for what a dead disk holds)
-    if st.role.whole() && log.stuck() <= UNHEARD {
+    if st.role.whole() && cx.srv.db.stuck() <= UNHEARD {
         put_stamp(o, "applied", &mine);
     }
     Ok(())

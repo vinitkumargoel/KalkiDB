@@ -44,6 +44,21 @@ for f, sort in [({"$or": [{"u": {"$gt": 3000}}, {"u": 3000, "_id": {"$gt": 9001}
     assert keys_read(e) <= 60, (f, sort, keys_read(e), e["queryPlanner"]["winningPlan"])
     assert "9000" in str(bounds(e)) or "3000" in str(bounds(e)), (f, bounds(e))
     assert bytes_of(db.big.find(f, sort=sort, limit=10)) == bytes_of(db.big.find(f, sort=sort, limit=10, hint=[("$natural", 1)])), f
+# a queue: jobs that wait, the first ones first, and those that somebody began and left. Few are read, though the second index has no order
+db.jobs.insert_many([{"_id": i, "state": "queued" if i % 9 else "done", "prio": i % 3, "lease": None} if i % 400 else {"_id": i, "state": "running", "prio": 1, "lease": i} for i in range(N)])
+db.jobs.create_index([("state", 1), ("prio", -1), ("_id", 1)])
+db.jobs.create_index([("lease", 1)], partialFilterExpression={"lease": {"$exists": True}})
+db.jobs.create_index([("state", 1), ("lease", 1)])
+f, sort = {"$or": [{"state": "queued"}, {"state": "running", "lease": {"$lt": 4000}}]}, [("prio", -1), ("_id", 1)]
+e = db.command("explain", {"find": "jobs", "filter": f, "sort": dict(sort), "limit": 1}, verbosity="executionStats")
+assert keys_read(e) <= 60, (keys_read(e), e["queryPlanner"]["winningPlan"])
+got = []
+def take():
+    for _ in range(150): got.append(client[db.name].jobs.find_one_and_update(f, {"$set": {"state": "running", "lease": N}}, sort=sort)["_id"])
+want = [d["_id"] for d in db.jobs.find(f, sort=sort, limit=1200, hint=[("$natural", 1)])]
+th = [threading.Thread(target=take) for _ in range(8)]
+[t.start() for t in th]; [t.join() for t in th]
+assert sorted(got) == sorted(want), f"a queue gave {len(got)} jobs, {len(set(got) ^ set(want))} of them wrong"
 # several $or allow as many ranges as there are ways to take a branch of each, which must not all be made
 f = {"$and": [{"$or": [{"u": {"$gt": 3000 + i + 30 * n}} for i in range(100)]} for n in range(4)]}
 assert [d["_id"] for d in db.big.find(f, sort=[("u", 1), ("_id", 1)], limit=3, max_time_ms=1000)] == [9273, 9274, 9275]
@@ -96,6 +111,9 @@ def query(c, value, size):
         if isinstance(at, Regex): at = 0
         op = "$gt" if sign > 0 else "$lt"
         f = {"$or": [{x: {op: at}}, {x: at, "_id": {op: d["_id"]}}]}
+    elif R.random() < .4:  # branches about different fields, of which some have an index with the order
+        other = lambda: R.choice([lambda: {"t": R.randrange(3)}, lambda: {"t": {"$in": [0, 1]}, "w": 1}, lambda: {R.choice(["u", "v", "o.u"]): R.choice([value(), {"$lt": value()}, {"$gt": value()}])}, lambda: {"t": R.randrange(3), "v": {"$gt": value()}}])()
+        f = {"$or": [other() for _ in range(R.choice([2, 2, 3]))]}
     else: f = {"$or": [branch(x, value, size) for _ in range(R.choice([2, 2, 3, 5]))]}
     f = R.choice([lambda: f, lambda: f, lambda: {"t": R.randrange(3), **f}, lambda: {"t": {"$in": [0, 2]}, **f}, lambda: {"$and": [{x: {"$gte": 2}}, f]}, lambda: {"$and": [f, {"$or": [branch(x, value, size), branch(x, value, size)]}]}, lambda: {x: {"$lte": 40}, **f}])()
     sort = [(x, sign)] + ([("_id", R.choice([sign, sign, -sign]))] if x != "_id" else [])

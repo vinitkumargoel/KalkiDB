@@ -74,7 +74,7 @@ def ex():
                      lambda: {"$dateToString": {"date": F(), "format": R.choice(["%Y-%m", "%H", "%d %M", "%S"]), **R.choice([{}, {"timezone": "+05:30"}])}}, lambda: {R.choice(["$month", "$hour", "$dayOfWeek", "$isoWeek"]): R.choice([F(), {"date": F(), "timezone": "Asia/Kolkata"}])}, lambda: {"x": F(), "y": F()}, lambda: [F(), F()], LAPSE, LAPSE])()
 LAPSE = lambda: {"$dateDiff": {"startDate": F(), "endDate": F(), "unit": R.choice(["millisecond", "second", "minute", "hour", "hour", "day", "week", "month", "none", None]), **R.choice([{}, {}, {}, {"timezone": "America/St_Johns"}])}}
 def acc():
-    return R.choice([lambda: {R.choice(["$sum", "$avg"]): ex()}] * 4 + [lambda: {R.choice(["$min", "$max", "$first", "$last"]): ex()}] * 4 + [lambda: {"$count": {}}, lambda: {R.choice(["$push", "$addToSet"]): ex()}, lambda: {R.choice(["$stdDevPop", "$stdDevSamp"]): ex()},
+    return R.choice([lambda: {R.choice(["$sum", "$avg"]): ex()}] * 4 + [lambda: {"$sum": {"$cond": [{R.choice(["$eq", "$gte", "$lt"]): [F(), {"$literal": R.choice(KINDS)()}]}, 1, 0]}}] + [lambda: {R.choice(["$min", "$max", "$first", "$last"]): ex()}] * 4 + [lambda: {"$count": {}}, lambda: {R.choice(["$push", "$addToSet"]): ex()}, lambda: {R.choice(["$stdDevPop", "$stdDevSamp"]): ex()},
                      lambda: {"$top": {"output": F(), "sortBy": {"a": 1}}}, lambda: {R.choice(["$firstN", "$minN"]): {"input": F(), "n": 2}}, lambda: {"$mergeObjects": "$o"}, lambda: {"$median": {"input": ex(), "method": "approximate"}}, lambda: {"$percentile": {"input": F(), "p": [0, R.random(), 0.5, 1], "method": "approximate"}}])()
 def bands():
     """$bucket with bounds of one type, as it asks for, which the values need not have."""
@@ -119,9 +119,13 @@ def query(kinds):
         g = R.choice([{"$group": {"_id": key, **{f"n{i}": acc() for i in range(R.randrange(5))}}}] * 6 + [{"$count": "n"}, {"$sortByCount": F()}, bands()])
         return ("aggregate", R.choice([[], [{"$match": f}]]) + [g] + R.choice([[], [], [{"$sort": {"_id": 1}}]]), {})
     L = lambda: "$l." + R.choice(["x", "x", "y", "y", "s.z", "none"])
+    def tells():
+        """1 or 0 for what is so, which counts."""
+        n = R.choice(NAMES); own = n if R.random() < .5 else "l." + R.choice(["x", "y", "s.z"]); k = kinds[n] if own == n else kinds["a"] if own == "l.x" else kinds["b"]
+        return {"$cond": [{R.choice(["$eq", "$eq", "$ne", "$gt", "$gte", "$lt", "$lte"]): ["$" + own, {"$literal": R.choice([value(k), value(k), INT(), None])}]}, R.choice([1, 1, 5, Int64(2), 1.5]), R.choice([0, 0, 3, None])]}
     def unwound():
-        key = R.choice([lambda: None, L, L, L, lambda: {"a": L(), "b": L()}, lambda: {"$multiply": [L(), 2]}, lambda: {"$type": L()}, lambda: {"a": L(), "b": F()}, lambda: "$l"])()
-        a = lambda: {R.choice(["$sum", "$sum", "$avg", "$min", "$max", "$first", "$last", "$push"]): R.choice([L, L, lambda: 1, lambda: {"$multiply": [L(), L()]}, lambda: {"$add": [L(), 1.5]}])()}
+        key = R.choice([lambda: None, L, L, L, lambda: {"a": L(), "b": L()}, lambda: {"$multiply": [L(), 2]}, lambda: {"$type": L()}, lambda: {"a": L(), "b": F()}, lambda: "$l", F, tells])()
+        a = lambda: {R.choice(["$sum", "$sum", "$avg", "$min", "$max", "$first", "$last", "$push"]): R.choice([L, L, lambda: 1, F, tells, tells, lambda: {"$multiply": [L(), L()]}, lambda: {"$add": [L(), 1.5]}])()}
         return ("aggregate", R.choice([[], [], [{"$match": f}]]) + [{"$unwind": R.choice(["$l"] * 5 + [{"path": "$l", "preserveNullAndEmptyArrays": True}])}, {"$group": {"_id": key, **{f"n{i}": a() for i in range(R.randrange(4))}}}] + R.choice([[], [{"$sort": {"_id": 1}}]]), {})
     def pairs():
         """A $group whose groups the next one only counts."""

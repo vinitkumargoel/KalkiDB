@@ -58,6 +58,7 @@ impl Repl {
         if st.kept.forced {
             o.bool("forced", true);
         }
+        o.bool("named", true);
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
@@ -142,7 +143,7 @@ impl Repl {
         x.source = opt_str(d, "syncSource").unwrap_or("").into();
         x.message.clear();
         x.info = opt_str(d, "info").unwrap_or("").into();
-        (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
+        (x.small, x.undo, x.named) = (opt_bool(d, "small", false), opt_bool(d, "undo", false), opt_bool(d, "named", false));
         let (role, theirs, far) = (x.role, x.term, order(&x.applied));
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {

@@ -295,6 +295,17 @@ impl P {
         self.one(e) || e.t == ARRAY && self.expands() && iter(e.v).any(|x| work::more(1) && self.one(&x))
     }
 }
+impl Path {
+    /// Does what the path reaches pass this test, in a document whose field of the path's first name has this value?
+    pub fn passes(&self, first: &El, p: &P) -> bool {
+        match &self.segs[..] {
+            [] => false,
+            [_] => p.test(first),
+            [..] if first.t == MISSING => p.one(first),
+            [_, rest @ ..] => walk(first, rest, None, &mut |e, items, _| if items { p.test(e) } else { p.one(e) }),
+        }
+    }
+}
 /// Does a document meet each of these? Expressions come last, so that one that fails is only reported when the other parts leave it to
 /// decide. `written`: in the order in which they are written.
 fn each<'a>(v: &'a [M], doc: &'a [u8], written: bool) -> impl Iterator<Item = Res<bool>> + 'a {

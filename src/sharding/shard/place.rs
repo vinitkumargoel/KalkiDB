@@ -56,6 +56,8 @@ struct Now {
     only: Option<Piece>,
     counts: bool,
     passes: Vec<Pass>,
+    /// It is part of a transaction, or reads at a moment of its own choice: this one.
+    at: Option<u64>,
 }
 // Of the thread, because a filter is narrowed and a change is noted far below the command, where nothing is known of shards.
 // `enter` brings them and `leave` takes them away.
@@ -167,7 +169,7 @@ pub fn all_here(srv: &Server, ns: &str) -> Res<()> {
     let m = srv.cluster();
     let me = m.shard.name(srv)?;
     let r = m.shard.known(srv, ns)?;
-    if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { Ok(()) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
+    if r.table.is_none() && r.home.as_ref().is_none_or(|h| h.primary == me) { NOW.with_borrow(|n| n.at).map_or(Ok(()), |t| same_then(srv, &r, &me, t)) } else { err(COMMAND_ON_SHARDED_VIEW_NOT_SUPPORTED_ON_MONGOD, format!("{ns} is not all on this shard")) }
 }
 /// The same for all that a pipeline reads.
 pub fn reads(srv: &Server, db: &str, p: &El) -> Res<()> {
@@ -370,7 +372,7 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         _ => only,
     };
     MANY.set(false);
-    NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes });
+    NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes, at: None });
     Ok(())
 }
 /// A member that only copies knows from the config servers what belongs to this shard, maybe before the data is here. The command waits
@@ -409,6 +411,21 @@ pub fn go_on(cx: &mut Cx, to: u64) -> Res<()> {
     }
     Ok(())
 }
+/// What a query finds at an earlier time has to be the collection whose place the router and this shard know. Another one that had the name then
+/// may have been on other shards, or be one that the others don't read any more, as their change of it came earlier: what they all find
+/// together would be parts of two collections, or a part of one.
+fn same_then(srv: &Server, r: &Route, me: &str, ts: u64) -> Res<()> {
+    let id = |c: Option<Arc<crate::storage::store::Coll>>| c.map(|c| c.uuid);
+    let then = id(srv.db.coll_at(&r.ns, ts)?);
+    let same = match (&r.table, then) {
+        (Some(t), Some(u)) => t.uuid.get(5..).is_none_or(|x| *x == u),
+        // (whoever has a part of it has made it)
+        (Some(t), None) => !t.chunks.iter().any(|c| *c.shard == *me && c.since <= ts),
+        (None, Some(u)) => id(srv.db.any(&r.ns)?) == Some(u),
+        (None, None) => true,
+    };
+    if same { Ok(()) } else { err(SNAPSHOT_UNAVAILABLE, format!("Unable to read from a snapshot due to pending collection catalog changes to collection '{}'; please retry the operation.", r.ns)) }
+}
 /// The second half of that, once it is known which moment the command reads.
 pub fn entered(cx: &mut Cx) -> Res<()> {
     let quiet = opt_bool(cx.body, "_quiet", false);
@@ -435,9 +452,13 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
         }
     });
     let given = get(opt_doc(cx.body, "readConcern"), b"atClusterTime").is_some();
+    if cx.held.is_some() || given {
+        NOW.with_borrow_mut(|n| n.at = Some(v.snap.ts));
+    }
     if let Some((r, me)) = NOW.with_borrow(|n| n.route.clone().filter(|r| given && cx.held.is_none() && r.sharded().is_some_and(|t| t.newer(v.snap.ts))).map(|r| (r, n.me.clone()))) {
         // what has moved since then is still read where it was
         let r = Arc::new(r.at_time(v.snap.ts)?);
+        same_then(cx.srv, &r, &me, v.snap.ts)?;
         NOW.with_borrow_mut(|n| (n.only, n.route) = (Some(Piece::Own(r.clone(), me, None)), Some(r)));
         return Ok(());
     }
@@ -451,5 +472,8 @@ pub fn entered(cx: &mut Cx) -> Res<()> {
     if came > v.snap.ts && (cx.held.is_some() || given) {
         return err(SNAPSHOT_UNAVAILABLE, "Unable to read from a snapshot due to pending collection catalog changes: some of the data came to this shard after that time");
     }
-    Ok(())
+    match NOW.with_borrow(|n| n.at.and(n.route.clone()).filter(|r| r.ns.contains('.')).map(|r| (r, n.me.clone()))) {
+        Some((r, me)) => same_then(cx.srv, &r, &me, v.snap.ts),
+        None => Ok(()),
+    }
 }

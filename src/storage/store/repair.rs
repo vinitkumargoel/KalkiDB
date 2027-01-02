@@ -95,7 +95,7 @@ fn names(dir: &Path, notes: &mut Vec<String>, lost: &mut Vec<String>) -> io::Res
         Some(d) => {
             s.apply(&d);
             // a damaged right or password could let in the wrong person
-            (s.users, s.roles) = (vec![], vec![]);
+            (s.users, s.roles) = Default::default();
             lost.push("catalog: the file is damaged. The names, options and indexes of the collections were taken as they read: check them. Users and roles were left out: create them again".into());
         }
         None => lost.push(format!(
@@ -458,7 +458,7 @@ pub fn repair(from: &str, to: &str, mut tell: impl FnMut(&str)) -> Res<Outcome> 
     lost.extend(old.data.said.iter().cloned());
     if !named && !(old.stored.users.is_empty() && old.stored.roles.is_empty()) {
         // whether they are the newest is not certain, and an older one could let in the wrong person
-        (old.stored.users, old.stored.roles) = (vec![], vec![]);
+        (old.stored.users, old.stored.roles) = Default::default();
         lost.push("catalog: the file is not sound, so users and roles were left out: create them again".into());
     }
     let mut colls = collections(&old.stored, &old.seen, &mut lost);

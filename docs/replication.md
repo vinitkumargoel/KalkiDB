@@ -15,7 +15,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Optimes** are given out while the end of the log is locked, so the order of the log is the order of optimes and a reader never
   meets a gap.
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
-- **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
+- **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members. Of a long list of users and roles it has only those that have changed (`people::Change`),
+  in segments that say so, as older versions would pass over that.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
   When the disk is nearly full and there is nothing older to clean, the oldest of them go too (`Db::at_worst`), but not what another member has yet to read, nor the last eighth.
   While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.
@@ -47,8 +48,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   document before and after would miss a write that gives the same value, the items that an array filter took without changing them, and the order of the
   work. Only what a pipeline did is found by comparing, as in MongoDB (`src/language/update/told.rs`).
 - A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it. New records are read
-  once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
-  catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
+  once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, by the value of a field that the
+  stream's filter asks for (`news/keys.rs`, `src/language/wish.rs`), or all of them after a change of the catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
 - Whoever waits for something else looks after every write: tailable readers of the oplog, and on the servers of a sharded cluster the change streams of routers.
 - Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
 
@@ -78,7 +79,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   primary with writes to undo reports before it has heard that its records differ, and would take them for committed.
 - **A primary that has ended** is told from a silent one: its machine refuses connections. After half a second of that the others need not wait for
   the election timeout. A member that can still reach the primary refuses its vote in the dry run, so a firewall between two members deposes nobody.
-- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush. After the election timeout a primary hands over to
+- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush, and so does the store of files, which may be all that is written to. After the election timeout a primary hands over to
   the member that has got furthest and ends all connections. Nothing that takes the lock on the set's state writes to such a disk: a vote is refused, a
   newer configuration waits. If the disk hangs while the log gets more room or the set's state is saved, those locks are taken already. Then the thread "watch", which takes
   none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.

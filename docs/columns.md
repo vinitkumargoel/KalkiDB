@@ -14,7 +14,7 @@ There is nothing to set up. Columns are made when they pay off, follow every wri
   Sums, averages, counts, minima and maxima read the columns instead of an index that finds more than about a thirtieth of the collection, unless there is a `hint`.
   Where the columns are there already and the index would be read key by key, as one that covers the query is, a 128th is enough
 - `$bucket` in the same places, by a field, with boundaries that are numbers or dates
-- `$group` right after an `$unwind` of a list of documents, such as the items of orders, if it only reads fields of the items. The columns then have a place for each item
+- `$group` right after an `$unwind` of a list of documents, such as the items of orders, if it only reads fields of the items and plain fields of the document beside them. The columns then have a place for each item
 - `$facet` at the start of a pipeline or after such a `$match`, if each of its pipelines begins with such a `$group`, with a `$count`, or with a `$sort` and a `$limit` of up to 1,000. All of them go through the columns together, so they see the same documents. For the `$sort` only documents are read that may be among those it wants
 - two `$group` in a row that count different pairs, such as customers by month: `{_id: {month: ..., customer: "$customer"}}` and then `{_id: "$_id.month", n: {$sum: 1}}`, where one field of the pair
   holds whole numbers that lie close together, in all documents of the same type. The first may have no accumulators, the second only adds up whole numbers that are the same each time, and its key takes parts of the pair as they are

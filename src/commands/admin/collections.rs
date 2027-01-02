@@ -1,6 +1,6 @@
 //! Collections as a whole: create, drop, dropDatabase and renameCollection.
 use crate::types::bson::*;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, buckets::kept};
 use crate::base::err::*;
 use crate::engine::exec::find_any;
 use super::listing::colls;
@@ -114,6 +114,7 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         o.str("ns", &ns);
         search_defs::tidy(&cx.srv.db)?;
+        kept::tidy(&cx.srv.db)?;
     }
     Ok(())
 }
@@ -137,6 +138,7 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.drop_db(cx.db)?;
     cx.srv.profiles.forget(cx.db);
     search_defs::tidy(&cx.srv.db)?;
+    kept::tidy(&cx.srv.db)?;
     Ok(())
 }
 pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -161,7 +163,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (own, other) = (uuid_asked(cx, "collectionUUID"), uuid_asked(cx, "dropTarget"));
     let fits = |c: &Coll, old: Option<(&Coll, &Data)>| own.is_none_or(|u| u == c.uuid) && other.is_none_or(|u| old.is_some_and(|o| o.0.uuid == u));
     cx.srv.db.rename_when(from, to, over, &|c, old| if fits(c, old) { Ok(()) } else { err(COLLECTION_UUID_MISMATCH, "Collection UUID does not match that specified") })?;
-    if over { search_defs::tidy(&cx.srv.db) } else { Ok(()) }
+    if over { search_defs::tidy(&cx.srv.db).and_then(|_| kept::tidy(&cx.srv.db)) } else { Ok(()) }
 }
 /// Refuses names that a collection cannot be renamed from or to.
 fn renamable(from: &str, to: &str) -> Res<()> {

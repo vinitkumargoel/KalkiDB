@@ -473,14 +473,18 @@ impl Finding<'_> {
         };
         // (asked for first: what another member begins from now on has the number that this one would take)
         let vault = &self.archive.vault;
-        let there = vault.place.groups("lines/")?;
-        let mut lines = self.archive.lines()?;
         let name = format!("{}-", crate::base::hash::hex(&own));
-        if self.srv.repl.as_ref().is_some_and(|r| r.several()) && there.iter().any(|g| g.starts_with(&name) && !lines.iter().any(|l| l.id == *g)) {
-            // (another member may be about to write what says whose it is)
-            std::thread::sleep(crate::backups::writer::SURE);
-            lines = self.archive.lines()?;
+        let mut last = 0;
+        for g in vault.place.groups("lines/")? {
+            let Some(n) = g.strip_prefix(&name).and_then(|n| n.parse::<u64>().ok()) else { continue };
+            // In a directory a line is there a moment before what it is about. Whoever takes the next number then begins another one beside it. With the same
+            // number only one of them has it
+            let none = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
+            if !vault.place.get(&format!("lines/{g}/about")).is_err_and(none) || !vault.place.groups(&format!("lines/{g}/"))?.is_empty() {
+                last = last.max(n);
+            }
         }
+        let lines = self.archive.lines()?;
         let mine: Vec<&Line> = lines.iter().filter(|l| l.set == own).collect();
         if let Some(l) = mine.last() {
             if set.is_none() {
@@ -491,7 +495,6 @@ impl Finding<'_> {
             }
         }
         // (one that can't be read has its number all the same, and nothing may be written into it)
-        let last = there.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
         let id = format!("{name}{}", last + 1);
         let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
         let (file, about) = (format!("lines/{id}/about"), self.about(done.ts, &own, set.map_or("", |s| &s.name), &lines, mine.last().and_then(|l| l.back.clone())));

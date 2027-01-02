@@ -605,6 +605,22 @@ pub fn errno() -> *mut i32 {
     unsafe { libc::__errno_location() }
 }
 
+/// Takes the space of a large file that was deleted back a little at a time. Else it all goes the moment the file is closed, and flushes of
+/// other files wait for that: on ext4 for 20 to 70 ms with 256 MB. Only if nobody else has it, under another name or open.
+pub fn let_go_slowly(f: File) {
+    const STEP: u64 = 16 << 20;
+    // SAFETY: plain calls on an open file. The system refuses such a lease if the file is open anywhere else. It is given back at once: to
+    // hold one means signals. As the file has no name any more, nobody can open it meanwhile.
+    let ours = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_WRLCK) == 0 && libc::fcntl(f.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) == 0 };
+    let Some(mut left) = f.metadata().ok().filter(|m| ours && m.nlink() == 0).map(|m| m.len()) else { return };
+    while left > STEP {
+        left = (left - 1) / STEP * STEP;
+        if f.set_len(left).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 /// Ends every connection there is, whoever holds it. A thread that waits for a dead disk can't close its own, and their clients
 /// would wait as long as it does instead of going to another member. Those who connect again get in, unless `doors` are to be shut too.
 pub fn cut_all(doors: bool) {
@@ -626,4 +642,34 @@ pub fn cut_all(doors: bool) {
 pub fn end_now() -> ! {
     // SAFETY: it does not return.
     unsafe { libc::_exit(1) }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_others_have_stays_whole() {
+        const LEN: u64 = 40 << 20;
+        let p = |n: &str| std::env::temp_dir().join(format!("kalkidb-slowly-{n}-{}", std::process::id()));
+        let new = |n: &str| {
+            let f = File::options().read(true).write(true).create(true).truncate(true).open(p(n)).unwrap();
+            f.set_len(LEN).unwrap();
+            f
+        };
+        // with its name, with another one, and open elsewhere
+        let (a, b, c) = (new("a"), new("b"), new("c"));
+        std::fs::hard_link(p("b"), p("b2")).unwrap();
+        let c2 = File::open(p("c")).unwrap();
+        ["b", "c"].iter().for_each(|n| std::fs::remove_file(p(n)).unwrap());
+        [a, b, c].into_iter().for_each(let_go_slowly);
+        let len = |n: &str| std::fs::metadata(p(n)).unwrap().len();
+        assert_eq!((len("a"), len("b2"), c2.metadata().unwrap().len()), (LEN, LEN, LEN));
+        // (this one shares the file with what is let go, so it sees what becomes of it)
+        let d = new("d");
+        std::fs::remove_file(p("d")).unwrap();
+        let d2 = d.try_clone().unwrap();
+        let_go_slowly(d);
+        assert!(d2.metadata().unwrap().len() <= 16 << 20);
+        ["a", "b2"].iter().for_each(|n| std::fs::remove_file(p(n)).unwrap());
+    }
 }

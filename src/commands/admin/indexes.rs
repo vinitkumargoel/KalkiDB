@@ -1,6 +1,6 @@
 //! createIndexes, dropIndexes and setIndexCommitQuorum.
 use crate::types::bson::*;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, buckets::index_on_readings};
 use crate::base::err::*;
 use crate::base::hash::uuid_text;
 use crate::engine::exec::check_live;
@@ -55,7 +55,13 @@ pub(super) fn create_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(INVALID_NAMESPACE, format!("Invalid system namespace: {ns}"));
     }
     let db = &cx.srv.db;
-    let given: Vec<&[u8]> = cx.docs("indexes").or_else(|e| if e.code == INVALID_LENGTH { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect();
+    // those on buckets, which this server has none of, become what they stand for
+    let series = if cx.raw() { db.coll(&ns)?.and_then(|c| c.options().series.clone()) } else { None };
+    let raw: Vec<Vec<u8>> = match &series {
+        Some(s) => cx.docs("indexes")?.0.map(|d| index_on_readings(s, d)).collect(),
+        None => vec![],
+    };
+    let given: Vec<&[u8]> = if series.is_some() { raw.iter().map(|d| &d[..]).collect() } else { cx.docs("indexes").or_else(|e| if e.code == INVALID_LENGTH { bad("Must specify at least one index to create") } else { Err(e) })?.0.collect() };
     let lax = opt_bool(cx.body, "ignoreUnknownIndexOptions", false);
     let have = db.coll(&ns)?;
     if have.is_none() && opt_bool(cx.body, "_there", false) {

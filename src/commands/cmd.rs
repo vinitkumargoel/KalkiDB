@@ -4,7 +4,7 @@ mod access;
 mod admit;
 mod aggregate;
 mod args;
-mod buckets;
+pub mod buckets;
 mod connection;
 mod context;
 mod count;
