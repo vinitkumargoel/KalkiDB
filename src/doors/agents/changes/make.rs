@@ -1,7 +1,7 @@
 //! Making a change, and keeping each document in the trail as it was before and after. What the trail says must hold also when the server
 //! stops in between: it is written before the document changes, and taken back if that didn't happen.
 use super::trail::{MAX_DOC, add, array, remove, rows, set, stage, unsure, write_error};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::commands::cmd::{Server, Session};
 use crate::commands::trail::{CHANGES, WRITES};
@@ -101,7 +101,7 @@ fn same_target(srv: &Server, w: &Change) -> bool {
 pub(super) fn end(srv: &Server, id: &str, r: &Made) -> Res<()> {
     set(srv, WRITES, &doc(|o| o.str("_id", id)), |o| {
         o.str("state", if r.why.is_some() { "failed" } else { "done" });
-        o.date("ended", now_ms());
+        o.date("ended", dated());
         o.i64("done", r.done);
         o.i64("skipped", r.skipped);
         if let Some(e) = &r.why {
@@ -120,7 +120,7 @@ fn change(id: &str, n: i64, before: Option<&[u8]>, after: Option<&[u8]>) -> Vec<
     doc(|o| {
         o.str("write", id);
         o.i64("n", n);
-        o.date("at", now_ms());
+        o.date("at", dated());
         for (k, d) in [("before", before), ("after", after)] {
             if let Some(d) = d {
                 o.doc(k, d);

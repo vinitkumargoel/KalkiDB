@@ -818,7 +818,8 @@ pub fn outcome(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 type Silent = Mutex<HashSet<String>>;
 /// Is this what comes of a shard that is not there, and not its answer?
 fn no_answer(e: &Err) -> bool {
-    mesh::lost(e.code) || mesh::deposed(e.code) || e.code == EXCEEDED_TIME_LIMIT
+    // (the third: no member of it says that it is the primary)
+    mesh::lost(e.code) || mesh::deposed(e.code) || matches!(e.code, EXCEEDED_TIME_LIMIT | FAILED_TO_SATISFY_READ_PREFERENCE)
 }
 
 /// Sees to promises nobody has come back to, and to notes that not all shards have heard of. Runs now and then.

@@ -13,6 +13,7 @@ pub fn of(srv: &Server) -> Vec<Job> {
         None => {}
         Some(Part::Shard) => {
             all.push(Job::new("sharding", |srv| shard::run(srv)));
+            all.push(Job::new("transactions", |srv| shard::run_transactions(srv)));
             all.push(Job::new("addresses", |srv| shard::each(srv, shard::follow_config, shard::tell_members)));
         }
         Some(Part::Config) => {

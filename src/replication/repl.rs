@@ -189,6 +189,11 @@ impl Repl {
         crate::storage::log::readable(Path::new(dir))?;
         Ok(Kept::read(&Path::new(dir).join("replset"))?.config.map(|c| c.name))
     }
+    /// The newest change that the primary is known to have, as far as this member has heard.
+    pub fn newest(&self) -> u64 {
+        let st = self.lock();
+        st.primary.and_then(|p| st.others.get(p)).map_or(0, |x| x.applied.ts)
+    }
     /// Where the primary is, when this member knows of one.
     pub fn primary_host(&self) -> Option<String> {
         let st = self.lock();

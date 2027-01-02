@@ -1,5 +1,5 @@
 //! Saves the changes to an archive, seconds after they were made.
-use crate::backups::archive::{Archive, BACK, Back, Leap, Line, Part, TRIES, UNTIL, show_place, wrong};
+use crate::backups::archive::{Archive, BACK, Back, cluster_of, Leap, Line, Part, TRIES, UNTIL, show_place, wrong};
 use crate::backups::cluster::{KNOWN as LIST, shards_known};
 use crate::backups::keeper::{Keeper, Reach, Told, write_own};
 use crate::backups::moment::{second_of, time};
@@ -58,12 +58,16 @@ pub(super) struct At {
     shards: Option<Vec<u8>>,
     /// Up to this optime that was so.
     right: u64,
+    /// The line has just been begun, and doesn't say yet which cluster it is of. And when that was tried last.
+    fresh: Option<Option<Instant>>,
 }
 impl At {
     fn reach(&self) -> Reach {
         Reach { archive: self.archive.clone(), line: self.line.clone(), done: self.done }
     }
 }
+/// So many seconds may a member be behind the primary, and say that all is saved.
+const BEHIND: u64 = 10;
 /// Why nothing more is saved in this round.
 enum Halt {
     /// Nothing is wrong, but something else has to come first.
@@ -93,11 +97,15 @@ pub(super) struct Follower<'a> {
     writer: Writer,
     /// When it last saw that the place still holds what was saved before, and when it last made room there because something failed.
     looked: Instant,
+    /// When it was last looked who else saves there, and what each of them had written then.
+    near: Option<(Instant, HashMap<String, Vec<u8>>)>,
+    /// Those that the log has told of.
+    told: Vec<String>,
     trimmed: Option<Instant>,
 }
 impl<'a> Follower<'a> {
     pub(super) fn new(keeper: &'a Keeper, srv: &'a Server) -> Follower<'a> {
-        Follower { keeper, srv, at: None, writer: Writer::default(), looked: Instant::now(), trimmed: None }
+        Follower { keeper, srv, at: None, writer: Writer::default(), looked: Instant::now(), near: None, told: vec![], trimmed: None }
     }
     /// Saves the changes for as long as the server runs.
     pub(super) fn run(mut self) {
@@ -161,7 +169,7 @@ impl<'a> Follower<'a> {
             tell_time(srv, now, k.plan.every);
         }
         // what is not on this disk yet may be gone after a power cut, and what no majority has after a failover
-        let newest = srv.db.log.last().ts;
+        let own = srv.db.log.last().ts;
         let limit = if set.is_some() { srv.db.log.durable().ts.min(srv.db.committed()) } else { 0 };
         let primary = set.as_ref().is_some_and(|s| s.role == Role::Primary);
         let at = match &mut self.at {
@@ -227,21 +235,38 @@ impl<'a> Follower<'a> {
             sent?;
         }
         k.set_reach(Some(at.reach()));
+        if self.near.as_ref().is_none_or(|n| n.0.elapsed() > NEAR) {
+            let now = near(at)?;
+            // (whoever has written something since the last look is there)
+            let busy = |id: &String, d: &Vec<u8>| self.near.as_ref().is_some_and(|n| n.1.get(id).is_some_and(|had| had != d));
+            for id in now.iter().filter(|(id, d)| busy(id, d)).map(|x| x.0) {
+                if !self.told.contains(id) {
+                    say('W', "BACKUP", &format!("another database is being saved in {} as well: the line {id}. Each replica set needs a place of its own, and a server that was only started to try a restore needs none", k.plan.to));
+                    self.told.push(id.clone());
+                }
+            }
+            self.near = Some((Instant::now(), now));
+        }
+        if cluster_part::part() != cluster_part::Part::None {
+            note_cluster(srv, at, set.as_ref());
+        }
         let s = k.status();
+        // (the primary may have much more than this member, and then it isn't all)
+        let behind = srv.repl.as_ref().is_some_and(|r| r.newest() >> 32 > (own >> 32) + BEHIND);
         let upto = match () {
             // without a log only full backups save anything, and without a full backup changes are of no use
             _ if set.is_none() || s.full == 0 => s.full,
             _ if at.whole.is_some() => s.upto,
             // (a secondary may know a card some moments before it has the content)
             _ if crate::replication::files::lacks(srv) => s.upto,
-            _ if at.done.ts >= newest => now,
+            _ if at.done.ts >= own && !behind => now,
             // the rest is not on the disk yet, or no majority has it
             _ => second_of(&at.done).max(s.upto),
         };
         let gap = s.gap.filter(|g| s.full <= g.1);
         let upto = gap.map_or(upto, |g| upto.min(g.0));
         self.writer.sign(srv, at, upto)?;
-        let changes = if at.done.ts >= newest { now } else { second_of(&at.done).max(s.changes) };
+        let changes = if at.done.ts >= own && !behind { now } else { second_of(&at.done).max(s.changes) };
         k.note(|s| s.gap = s.gap.filter(|g| s.full <= g.1));
         k.note(|s| (s.upto, s.changes) = (upto, if set.is_some() { changes } else { 0 }));
         if s.full == 0 {
@@ -252,6 +277,14 @@ impl<'a> Follower<'a> {
         }
         Ok(())
     }
+}
+/// How often it looks who else saves there.
+const NEAR: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 5 } else { 300 });
+/// What those say who save other lines than this one.
+fn near(at: &At) -> io::Result<HashMap<String, Vec<u8>>> {
+    let v = &at.archive.vault;
+    let all = v.place.groups("lines/")?.into_iter().filter(|l| *l != at.line);
+    Ok(all.filter_map(|l| Some((l.clone(), v.get_doc(&crate::backups::archive::writer_of(&l)).ok()?))).collect())
 }
 /// What this server is in its replica set. None: it has none.
 fn standing(srv: &Server) -> Result<Option<Standing>, Halt> {
@@ -265,11 +298,52 @@ fn standing(srv: &Server) -> Result<Option<Standing>, Halt> {
 /// The sets of a cluster are restored to one and the same moment. Of one where nothing changes only a record tells that there is
 /// nothing more before it. (Should this one be deposed just now, the next primary does it.)
 fn tell_time(srv: &Server, now: i64, every: u64) {
+    const WHY: &str = "noop write so that the backup knows the time";
     let log = &srv.db.log;
-    // (whether this member saves or another one: the secondaries can't)
-    if log.can_write() && (now - log.last().wall).abs() >= every as i64 * 1000 {
-        let _ = log.put(NOTE, 0, 0, &oplog::notice("noop write so that the backup knows the time"));
-        log.ask_sync(log.written());
+    let quiet = |secs: u64| (now - log.last().wall).abs() >= secs as i64 * 1000;
+    if log.can_write() {
+        if quiet(every) {
+            let _ = log.put(NOTE, 0, 0, &oplog::notice(WHY));
+            log.ask_sync(log.written());
+        }
+        return;
+    }
+    // (the primary may have no place to save to, and then it doesn't think of this)
+    if quiet(every * 3)
+        && let Some(host) = srv.repl.as_ref().and_then(|r| r.primary_host())
+    {
+        let note = doc(|o| {
+            o.i32("appendOplogNote", 1);
+            o.doc("data", &doc(|o| o.str("msg", WHY)));
+            o.str("$db", "admin");
+        });
+        const MOST: Duration = Duration::from_secs(2);
+        // (whether it does shows in the log that comes from it)
+        _ = crate::network::peer::Peer::dial(&host, MOST).and_then(|mut p| p.call_while(&note, MOST, &|| !crate::base::stop::stopped()));
+    }
+}
+/// Notes of a line that has just begun which cluster it is of: the id that its config servers have as a set. When a whole cluster is brought back
+/// they get another one, and so the lines that began together then know each other.
+fn note_cluster(srv: &Server, at: &mut At, own: Option<&Standing>) {
+    const AGAIN: Duration = Duration::from_secs(10);
+    if !at.fresh.is_some_and(|t| t.is_none_or(|t| t.elapsed() > AGAIN)) {
+        return;
+    }
+    at.fresh = Some(Some(Instant::now()));
+    let id = if cluster_part::part() == cluster_part::Part::Config {
+        own.map(|s| s.id.clone())
+    } else {
+        let ask = doc(|o| {
+            o.i32("replSetGetConfig", 1);
+            o.str("$db", "admin");
+        });
+        // (where they can't be asked now they can later)
+        let d = srv.mesh.as_ref().and_then(|m| m.config().ok()?.ask(&ask, Duration::from_secs(2)).ok());
+        d.and_then(|d| get(opt_doc(opt_doc(&d, "config"), "settings"), b"replicaSetId").map(|e| e.v.to_vec()))
+    };
+    let Some(id) = id.filter(|i| !i.is_empty()) else { return };
+    if at.archive.vault.put_doc(&cluster_of(&at.line), &doc(|o| o.bin("config", 0, &id))).is_ok() {
+        at.fresh = None;
     }
 }
 /// Opens the archive, or begins one.
@@ -463,7 +537,7 @@ struct Finding<'a> {
 }
 impl Finding<'_> {
     fn at(&self, line: String, done: Stamp, next: Next) -> At {
-        At { archive: self.archive.clone(), line, done, next, whole: None, files: None, shards: None, right: 0 }
+        At { archive: self.archive.clone(), line, done, next, whole: None, files: None, shards: None, right: 0, fresh: None }
     }
     /// Finds the line, or begins a new one. It waits if the server lacks something that others have saved.
     fn line(&self, set: Option<&Standing>) -> Result<At, Halt> {
@@ -504,7 +578,7 @@ impl Finding<'_> {
             }
         }
         say('I', "BACKUP", &format!("begins to save this database in {}", self.keeper.plan.to));
-        Ok(self.at(id, done, next))
+        Ok(At { fresh: Some(None), ..self.at(id, done, next) })
     }
     /// Where to go on in a line of this set. None: it holds another past than this server.
     fn go_on(&self, l: &Line) -> Result<Option<At>, Halt> {

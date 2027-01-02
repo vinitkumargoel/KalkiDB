@@ -66,6 +66,11 @@ impl Names {
         Some(n)
     }
 }
+/// Whose document it is goes into the server's log only: who reads here need not have the right to know.
+fn hurt_at<T>(off: u64) -> Res<T> {
+    let seg = crate::storage::log::SEG;
+    err(DAMAGED, format!("data file {:05}.seg is damaged at byte {}, so what happened there can't be told. The server's log says more", off / seg, off % seg))
+}
 /// Where a record is. The segment's number tells whether it is still the one that was meant.
 #[derive(Clone, Copy)]
 pub struct At {
@@ -111,12 +116,16 @@ impl Reader {
         let mut group: Vec<At> = vec![];
         let mut bad = None;
         // One that is damaged may be from before what is asked for. Times only go up in the log, so the next good one tells.
-        let (mut doubt, mut past) = (None, false);
+        // So does its own time, if that fits between those of the good ones around it.
+        let (mut doubt, mut past): (Vec<(u64, Option<u64>)>, bool) = (vec![], false);
+        let (mut before, after) = (0, self.after);
+        let early = |(_, own): &(u64, Option<u64>), before: u64, next: u64| own.is_some_and(|t| (before.max(1)..=next.min(after)).contains(&t));
         let there = log.walk(&mut at, &mut |off, r| {
             // (who reads the log tells others of it, or makes copies)
             if !log.intact(off) {
                 if !past {
-                    doubt = doubt.or(Some(off));
+                    let own = r.stamp().filter(|s| s.flags & oplog::TXN == 0 && !r.part).map(|s| s.ts);
+                    doubt.push((off, own));
                     return true;
                 }
                 bad = Some(off);
@@ -125,14 +134,15 @@ impl Reader {
             if let Some(s) = r.stamp() {
                 if s.ts == self.after + 1 && s.flags & oplog::TXN == 0 && !r.part && group.is_empty() {
                     // (this one is the first that is asked for, and of no group: what was before it is from before)
-                    doubt = None;
+                    doubt.clear();
                 }
                 past |= s.ts > self.after;
-                if past && doubt.is_some() {
-                    bad = doubt;
+                if past && let Some(d) = doubt.iter().find(|d| !early(d, before, s.ts)) {
+                    bad = Some(d.0);
                     return false;
                 }
-                doubt = None;
+                doubt.clear();
+                before = s.ts;
             }
             let seq = log.info(off).seq.load(Acquire);
             let next = (seq, off % crate::storage::log::SEG + r.size);
@@ -156,11 +166,9 @@ impl Reader {
             go
         });
         drop(still);
-        if let Some(off) = bad.or(doubt.filter(|_| log.last().ts > self.after)) {
+        if let Some(off) = bad.or(doubt.iter().find(|d| log.last().ts > self.after && !early(d, before, u64::MAX)).map(|d| d.0)) {
             db.found_hurt(off);
-            // Whose document it is goes into the server's log only: who reads here need not have the right to know.
-            let seg = crate::storage::log::SEG;
-            return err(DAMAGED, format!("data file {:05}.seg is damaged at byte {}, so what happened there can't be told. The server's log says more", off / seg, off % seg));
+            return hurt_at(off);
         }
         if !there { overtaken() } else { Ok(()) }
     }
@@ -540,6 +548,43 @@ impl Stream {
         Ok(())
     }
 }
+impl Stream {
+    /// Makes the events of the next records, and notes in `took` which these were.
+    fn give(&mut self, env: &mut Env, some: usize, out: &mut Vec<u8>, took: &mut Vec<(At, u64, i64, u32)>) -> Res<()> {
+        let start = out.len();
+        let mut looks: Vec<Look> = vec![];
+        {
+            let log = &env.db.log;
+            let _still = log.reading.read().unwrap();
+            for _ in 0..some {
+                if out.len() - start > AHEAD_BYTES || self.ended {
+                    break;
+                }
+                let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
+                took.push((a, ts, wall, which));
+                if self.sought && ts > self.from.ts {
+                    if self.count.0 != self.from.ts || self.count.1 < self.from.n {
+                        return self.unknown(); // there were fewer at that time
+                    }
+                    self.sought = false;
+                }
+                if log.info(a.off).seq.load(Acquire) != a.seq {
+                    return overtaken();
+                }
+                // (it may have been damaged since it was read: what a stream says is written down elsewhere)
+                if !log.intact(a.off) {
+                    env.db.found_hurt(a.off);
+                    return hurt_at(a.off);
+                }
+                self.record(env.db, &log.rec(a.off), (ts, wall, which), out, &mut looks)?;
+            }
+        }
+        if !looks.is_empty() {
+            self.look_up(env, out, looks)?;
+        }
+        Ok(())
+    }
+}
 impl Feed for Stream {
     fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Fed> {
         if self.ended {
@@ -556,7 +601,7 @@ impl Feed for Stream {
                 self.seen = seen;
             }
             let todo = &mut self.todo;
-            self.r.read(env.db, upto, &mut |log, group| {
+            let r = self.r.read(env.db, upto, &mut |log, group| {
                 // all of a transaction happens at the moment of its last record
                 let last = log.rec(group[group.len() - 1].off).stamp().unwrap();
                 let txn = last.flags & TXN != 0;
@@ -575,7 +620,13 @@ impl Feed for Stream {
                 }
                 late.into_iter().for_each(|(_, i)| todo.push_back((group[0], last.ts, last.wall, i)));
                 todo.len() < AHEAD
-            })?;
+            });
+            // (what comes before it is good, and then this comes again)
+            if !self.todo.is_empty() {
+                r.or_else(|e| if e.code == DAMAGED { Ok(()) } else { Err(e) })?;
+            } else {
+                r?;
+            }
         }
         if self.todo.is_empty() {
             self.seen = self.seen.max(upto);
@@ -585,32 +636,18 @@ impl Feed for Stream {
             }
             return Ok(Fed::Dry);
         }
-        let start = out.len();
-        let mut looks: Vec<Look> = vec![];
-        {
-            let log = &env.db.log;
-            let _still = log.reading.read().unwrap();
-            let some = self.step;
-            self.step = (2 * some).min(AHEAD);
-            for _ in 0..some {
-                if out.len() - start > AHEAD_BYTES || self.ended {
-                    break;
-                }
-                let Some((a, ts, wall, which)) = self.todo.pop_front() else { break };
-                if self.sought && ts > self.from.ts {
-                    if self.count.0 != self.from.ts || self.count.1 < self.from.n {
-                        return self.unknown(); // there were fewer at that time
-                    }
-                    self.sought = false;
-                }
-                if log.info(a.off).seq.load(Acquire) != a.seq {
-                    return overtaken();
-                }
-                self.record(env.db, &log.rec(a.off), (ts, wall, which), out, &mut looks)?;
-            }
-        }
-        if !looks.is_empty() {
-            self.look_up(env, out, looks)?;
+        let (start, had) = (out.len(), (self.count, self.token, self.sought, self.ended));
+        let some = self.step;
+        self.step = (2 * some).min(AHEAD);
+        let mut took = vec![];
+        if let Err(e) = self.give(env, some, out, &mut took) {
+            // Those in front of the one that it was come first, one by one. It is there again for the next time
+            let n = took.len();
+            took.into_iter().rev().for_each(|x| self.todo.push_front(x));
+            out.truncate(start);
+            (self.count, self.token, self.sought, self.ended) = had;
+            self.step = 1;
+            return if n > 1 { Ok(Fed::More) } else { Err(e) };
         }
         if self.todo.is_empty() && self.seen > 0 {
             self.seen = self.seen.max(self.count.0);

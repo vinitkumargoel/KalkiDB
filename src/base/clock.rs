@@ -1,6 +1,6 @@
 //! What time it is, and the date of a day.
 use crate::base::lock::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::*};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Milliseconds since 1970.
@@ -60,6 +60,15 @@ impl Steady {
         *self = Steady::new(at, wall, self.jump);
         wall
     }
+    /// The same on a server that follows another one, whose clock is the one that counts: here the wait for its own begins anew each time. So it
+    /// begins in earnest when this server has become the one that the others follow.
+    fn follow(&mut self, at: Instant, wall: i64) -> i64 {
+        let t = self.tell(at, wall, Duration::MAX);
+        if let Some(a) = &mut self.ahead {
+            a.0 = at;
+        }
+        t
+    }
 }
 impl Steady {
     /// Another server, whose clock has been looked after as well, has just noted something at this time.
@@ -78,9 +87,48 @@ pub fn logged(ts: u64) {
 }
 /// The latest time that it has been as far as careful() knows, for a server whose log has no times because nobody follows it.
 static BEEN: AtomicI64 = AtomicI64::new(0);
-/// It has been this time already, in milliseconds.
+/// What of that is from before the server started.
+static BEFORE: AtomicI64 = AtomicI64::new(0);
+/// It has been this time already, in milliseconds, as a file says that was written before the server started.
 pub fn been(ms: i64) {
+    BEFORE.fetch_max(ms, Relaxed);
     BEEN.fetch_max(ms, Relaxed);
+}
+/// The latest time that is known, for the next start of the server to begin with.
+pub fn latest() -> i64 {
+    BEEN.load(Relaxed)
+}
+/// Keeps BEEN. A clock that is behind it is either wrong, or has just been set right. Right after the start it is the latter, as machines ask for the
+/// time then. Later it is believed once it has been so for a day: a date that is too late can keep a file locked for years.
+#[derive(Default)]
+struct Been {
+    start: Option<Instant>,
+    /// When the clock was looked at last, and what it said.
+    last: Option<(Instant, i64)>,
+    behind: Option<Instant>,
+}
+impl Been {
+    const SOON: Duration = Duration::from_secs(3600);
+    /// `been`: the latest time so far, and what of that is from before the start. Gives both anew.
+    fn tell(&mut self, at: Instant, now: i64, (been, before): (i64, i64), waits: Duration) -> (i64, i64) {
+        let start = *self.start.get_or_insert(at);
+        let back = self.last.is_some_and(|(t, had)| had + at.saturating_duration_since(t).as_millis() as i64 - now > JUMP);
+        self.last = Some((at, now));
+        if been - now <= JUMP {
+            self.behind = None;
+            return (been.max(now), before);
+        }
+        if back && at.saturating_duration_since(start) < Been::SOON {
+            self.behind = None;
+            return (now.max(before), before);
+        }
+        let since = *self.behind.get_or_insert(at);
+        if at.saturating_duration_since(since) < waits {
+            return (been, before);
+        }
+        self.behind = None;
+        (now, 0)
+    }
 }
 /// The time for the date of something new, from which its age will be counted: a clock that is behind for a moment must not make it old. It is
 /// not earlier than the last change in the log.
@@ -107,7 +155,8 @@ impl Careful {
     }
     /// A change that is new in the log says what time it was since the last look, or at the start of the server, that it isn't much later now.
     /// That may be the word of a primary whose clock is right, where this one's has been wrong since it was started.
-    fn tell(&mut self, at: Instant, wall: i64, logged: i64, waits: Duration) -> i64 {
+    /// `follows`: this server follows another one, see `Steady::follow`.
+    fn tell(&mut self, at: Instant, wall: i64, logged: i64, follows: bool, waits: Duration) -> i64 {
         if logged > self.seen {
             let since = if self.seen == 0 { Duration::ZERO } else { at.saturating_duration_since(self.at) };
             let latest = logged + since.as_millis() as i64;
@@ -117,16 +166,34 @@ impl Careful {
             self.seen = logged;
         }
         self.at = at;
-        self.clock.tell(at, wall, waits)
+        if follows { self.clock.follow(at, wall) } else { self.clock.tell(at, wall, waits) }
+    }
+}
+/// Does this server follow another one? And the clock for careful().
+static FOLLOWS: AtomicBool = AtomicBool::new(false);
+static CAREFUL: Mutex<Option<(Careful, Been)>> = Mutex::new(None);
+/// The one that this server follows has just said what time it is: for its log, and for careful(). Nothing else tells that while nobody writes.
+pub fn told(log: i64, careful: i64) {
+    let (at, wall) = (Instant::now(), now_ms());
+    if log > 0
+        && let Some((c, _)) = LOG.lock().unwrap().as_mut()
+    {
+        c.hear(at, wall, log);
+    }
+    if careful > 0 {
+        CAREFUL.lock().unwrap().get_or_insert_with(|| (Careful::new(at, wall), Been::default())).0.clock.hear(at, wall, careful);
     }
 }
 /// It is asked for every second by doors/files/tend.rs, so that it knows of a jump soon.
 pub fn careful() -> i64 {
-    static CLOCK: Mutex<Option<Careful>> = Mutex::new(None);
     let (at, wall) = (Instant::now(), now_ms());
     let waits = if hurries() { Duration::from_secs(8) } else { WAITS };
-    let now = CLOCK.lock().unwrap().get_or_insert_with(|| Careful::new(at, wall)).tell(at, wall, LOGGED.load(Relaxed), waits);
-    been(now);
+    let mut all = CAREFUL.lock().unwrap();
+    let (c, b) = all.get_or_insert_with(|| (Careful::new(at, wall), Been::default()));
+    let now = c.tell(at, wall, LOGGED.load(Relaxed), FOLLOWS.load(Relaxed), waits);
+    let (been, before) = b.tell(at, now, (BEEN.load(Relaxed), BEFORE.load(Relaxed)), waits);
+    BEFORE.store(before, Relaxed);
+    BEEN.store(been, Relaxed);
     now
 }
 /// Only for tests: what takes days takes seconds.
@@ -146,20 +213,23 @@ pub fn for_log(last: i64) -> i64 {
 /// Looks at the clock for that, also while nothing is written here: every second, so that it knows of a leap before the next change needs it.
 /// `follows`: what is new in the log comes from another server, whose word for the time counts then.
 pub fn watch(follows: bool) {
+    FOLLOWS.store(follows, Relaxed);
+    careful();
     tell_log(LOGGED.load(Relaxed), follows);
 }
+/// The clock for the log, and the newest change that it knows.
+static LOG: Mutex<Option<(Steady, i64)>> = Mutex::new(None);
 fn tell_log(last: i64, follows: bool) -> i64 {
-    static CLOCK: Mutex<Option<(Steady, i64)>> = Mutex::new(None);
     let (at, wall) = (Instant::now(), now_ms());
-    let mut clock = CLOCK.lock().unwrap();
+    let mut clock = LOG.lock().unwrap();
     let (c, seen) = clock.get_or_insert_with(|| (since_last(at, wall, last), last));
     if follows && last > *seen {
         c.hear(at, wall, last);
     }
     *seen = last.max(*seen);
-    let before = c.ahead.map(|a| a.0);
-    let now = c.tell(at, wall, LOG_WAITS);
-    if c.ahead.is_some_and(|a| before != Some(a.0)) {
+    let before = c.ahead.map(|a| a.1);
+    let now = if follows { c.follow(at, wall) } else { c.tell(at, wall, LOG_WAITS) };
+    if c.ahead.is_some_and(|a| before.is_none_or(|b| (a.1 - b).abs() > DAY)) {
         let days = (wall - now) / DAY;
         crate::base::report::say('W', "STORAGE", &format!("the clock says {}, and is {days} days further than it should be. In case it is wrong, changes are noted without these days for an hour. See whether the clock is right", iso(wall)));
     }
@@ -223,29 +293,61 @@ mod tests {
         c.hear(at + s(5), t + 5000, t + 4000);
         assert_eq!(c.tell(at + s(6), t + 6000, LOG_WAITS), t + 6000);
     }
+    /// However long a follower's own clock has been ahead, it doesn't count when the server becomes primary, if nobody has written anything.
+    #[test]
+    fn a_quiet_follower_goes_on_with_the_time_it_was_told() {
+        let (at, t, s) = (Instant::now(), 1_800_000_000_000, Duration::from_secs);
+        let (mut c, mut careful) = (since_last(at, t + 40 * DAY, t), Careful::new(at, t + 40 * DAY));
+        careful.clock.hear(at, t + 40 * DAY, t);
+        for n in (1..=200_000).step_by(1000) {
+            let ms = n as i64 * 1000;
+            assert_eq!((c.follow(at + s(n), t + 40 * DAY + ms), careful.tell(at + s(n), t + 40 * DAY + ms, 0, true, WAITS)), (t + ms, t + ms));
+        }
+        assert_eq!(c.tell(at + s(200_100), t + 40 * DAY + 200_100_000, LOG_WAITS), t + 200_100_000);
+        assert_eq!(careful.tell(at + s(200_100), t + 40 * DAY + 200_100_000, 0, false, WAITS), t + 200_100_000);
+    }
+    /// A clock that is set right soon after the start takes back what it said before, and one that stays behind for a day is right.
+    #[test]
+    fn what_time_it_has_been_is_taken_back() {
+        let (at, t, s) = (Instant::now(), 1_800_000_000_000, Duration::from_secs);
+        let mut b = Been::default();
+        assert_eq!(b.tell(at, t + 900 * DAY, (0, 0), WAITS), (t + 900 * DAY, 0));
+        assert_eq!(b.tell(at + s(3), t, (t + 900 * DAY, 0), WAITS), (t, 0));
+        // one that is behind what a file says from before
+        let mut b = Been::default();
+        let known = (t + 40 * DAY, t + 40 * DAY);
+        assert_eq!(b.tell(at, t, known, WAITS), known);
+        assert_eq!(b.tell(at + s(3600), t + 3_600_000, known, WAITS), known);
+        assert_eq!(b.tell(at + WAITS, t + DAY, known, WAITS), (t + DAY, 0));
+        // one that is set back when the server has run for long
+        let mut b = Been::default();
+        assert_eq!(b.tell(at, t, (0, 0), WAITS), (t, 0));
+        assert_eq!(b.tell(at + s(7200), t + 7_200_000, (t, 0), WAITS), (t + 7_200_000, 0));
+        assert_eq!(b.tell(at + s(7201), t - 9 * DAY, (t + 7_200_000, 0), WAITS), (t + 7_200_000, 0));
+    }
     /// A member whose clock has been wrong since its start hears from the log what time it is, and ends nothing when it becomes primary.
     #[test]
     fn the_log_knows_better_than_a_clock_that_is_ahead() {
         let (at, t) = (Instant::now(), 1_800_000_000_000);
         let s = Duration::from_secs;
         let mut c = Careful::new(at, t + 40 * DAY);
-        assert_eq!(c.tell(at, t + 40 * DAY, t, WAITS), t);
-        assert_eq!(c.tell(at + s(100), t + 40 * DAY + 100_000, t, WAITS), t + 100_000);
+        assert_eq!(c.tell(at, t + 40 * DAY, t, false, WAITS), t);
+        assert_eq!(c.tell(at + s(100), t + 40 * DAY + 100_000, t, false, WAITS), t + 100_000);
         // it is told again, later than a day after the start
         let late = WAITS + s(3600);
         let ms = late.as_millis() as i64;
-        assert_eq!(c.tell(at + late, t + 40 * DAY + ms, t + ms - 2000, WAITS), t + ms - 2000 + ms - 100_000);
-        assert_eq!(c.tell(at + late + s(1), t + 40 * DAY + ms + 1000, t + ms, WAITS), t + ms + 1000);
+        assert_eq!(c.tell(at + late, t + 40 * DAY + ms, t + ms - 2000, false, WAITS), t + ms - 2000 + ms - 100_000);
+        assert_eq!(c.tell(at + late + s(1), t + 40 * DAY + ms + 1000, t + ms, false, WAITS), t + ms + 1000);
         // one that has nothing to copy yet
         let mut c = Careful::new(at, t + 40 * DAY);
-        assert_eq!(c.tell(at, t + 40 * DAY, 0, WAITS), t + 40 * DAY);
-        assert_eq!(c.tell(at + s(9), t + 40 * DAY + 9000, t + 9000, WAITS), t + 9000);
+        assert_eq!(c.tell(at, t + 40 * DAY, 0, false, WAITS), t + 40 * DAY);
+        assert_eq!(c.tell(at + s(9), t + 40 * DAY + 9000, t + 9000, false, WAITS), t + 9000);
         // where all is well, a quiet hour changes nothing
         let mut c = Careful::new(at, t);
-        assert_eq!(c.tell(at, t, t - 1000, WAITS), t);
+        assert_eq!(c.tell(at, t, t - 1000, false, WAITS), t);
         for n in 1..=3600 {
-            assert_eq!(c.tell(at + s(n), t + n as i64 * 1000, t - 1000, WAITS), t + n as i64 * 1000);
+            assert_eq!(c.tell(at + s(n), t + n as i64 * 1000, t - 1000, false, WAITS), t + n as i64 * 1000);
         }
-        assert_eq!(c.tell(at + s(3601), t + 3_601_000, t + 3_600_000, WAITS), t + 3_601_000);
+        assert_eq!(c.tell(at + s(3601), t + 3_601_000, t + 3_600_000, false, WAITS), t + 3_601_000);
     }
 }

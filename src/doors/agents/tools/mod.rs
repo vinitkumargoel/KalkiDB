@@ -12,7 +12,7 @@ mod table;
 pub use pipelines::{guard, words};
 pub use table::list;
 
-use super::Agent;
+use super::{Agent, copies};
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::base::work;
@@ -119,35 +119,13 @@ impl<'a> Call<'a> {
     fn reads(&self, db: &str, coll: &str) -> Res<Vec<String>> {
         match self.agent.sees(db, coll) {
             // (whoever lets it read this very view has looked at it)
-            Some(_) if !self.agent.access.iter().any(|a| a.db == db && a.coll.as_deref() == Some(coll)) && self.shows_hidden(db, coll, 0)? => {
+            Some(_) if !self.agent.names(db, coll) && copies::behind(self.srv, self.agent, db, coll, 0)? => {
                 not_allowed(format!("{db}.{coll} is a view of a collection with fields that are hidden from you, so you may not read it. Read that collection itself, or ask for access to this view"))
             }
             Some(h) => Ok(h.into_iter().map(str::to_string).collect()),
             // the same words whether or not it exists
             None => not_allowed(format!("You may not read {db}.{coll}. list_collections shows what you may read.")),
         }
-    }
-
-    /// Is this a view that reads, by itself or through others, a collection with hidden fields? What it makes of them nobody can tell.
-    fn shows_hidden(&self, db: &str, coll: &str, deep: usize) -> Res<bool> {
-        const DEEPEST: usize = 32;
-        if deep > DEEPEST {
-            return Ok(true);
-        }
-        let Some(c) = self.srv.db.any(&format!("{db}.{coll}"))? else { return Ok(false) };
-        let View { on, pipeline } = match &c.options().view {
-            Some(v) => v.clone(),
-            None => return Ok(false),
-        };
-        drop(c);
-        let mut all = vec![on];
-        sources(&pipeline, &mut all);
-        for from in all {
-            if self.agent.sees(db, &from).is_some_and(|h| !h.is_empty()) || self.shows_hidden(db, &from, deep + 1)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     // ---- commands ----
@@ -213,21 +191,6 @@ impl<'a> Call<'a> {
 /// May the fields of this view have other names than in the collection that it reads?
 fn changes_names(pipeline: &[u8]) -> bool {
     iter(pipeline).any(|s| iter(s.v).any(|e| !matches!(e.key, b"$match" | b"$sort" | b"$limit" | b"$skip" | b"$unset")))
-}
-/// The other collections that the stages of a view read, at any depth.
-fn sources(pipeline: &[u8], all: &mut Vec<String>) {
-    for e in iter(pipeline) {
-        let name = match e.key {
-            b"$lookup" | b"$graphLookup" if e.t == DOC => opt_str(e.v, "from"),
-            b"$unionWith" if e.t == DOC => opt_str(e.v, "coll"),
-            b"$unionWith" => e.as_str(),
-            _ => None,
-        };
-        all.extend(name.map(str::to_string));
-        if matches!(e.t, DOC | ARRAY) {
-            sources(e.v, all);
-        }
-    }
 }
 fn not_allowed<T>(why: impl Into<String>) -> Res<T> {
     err(UNAUTHORIZED, why)

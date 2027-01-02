@@ -35,12 +35,6 @@ pub fn run(srv: &Arc<Server>) {
         {
             crate::base::report::say('W', "SHARDING", &format!("removing what an $out left: {}", e.in_log()));
         }
-        if let Err(e) = crate::sharding::prepare::tend(srv)
-            && !mesh::lost(e.code)
-            && !mesh::deposed(e.code)
-        {
-            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.in_log()));
-        }
         if let Err(e) = tend_moved(srv, &mut old)
             && !mesh::deposed(e.code)
         {
@@ -60,6 +54,21 @@ pub fn run(srv: &Arc<Server>) {
                     said.insert(what, Instant::now());
                 }
             }
+        }
+    }
+}
+
+/// Sees to transactions over several shards, for as long as the server runs. Others wait for what such a one holds, so this doesn't wait for what
+/// run() has to ask of a shard that may be away.
+pub fn run_transactions(srv: &Arc<Server>) {
+    while !crate::base::stop::stopped() {
+        crate::base::waits::pause(Duration::from_millis(500));
+        if srv.db.log.can_write()
+            && let Err(e) = crate::sharding::prepare::tend(srv)
+            && !mesh::lost(e.code)
+            && !mesh::deposed(e.code)
+        {
+            crate::base::report::say('W', "SHARDING", &format!("transactions over several shards: {}", e.in_log()));
         }
     }
 }

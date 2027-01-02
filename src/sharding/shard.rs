@@ -22,7 +22,7 @@ mod moved;
 mod place;
 pub use clean::{Goal, at_top, begins, clear, in_own, orphans, own_set, put_range, term};
 #[cfg(not(feature = "embed"))]
-pub use clean::run;
+pub use clean::{run, run_transactions};
 pub use moved::{bring_note, moved_on, note_moved, notes_of_moved};
 use place::open_elsewhere;
 pub use place::{Place, go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, route, stays, still, tell_rule};

@@ -70,6 +70,10 @@ pub fn may_run(cx: &mut Cx, stages: &[Stage], at: &At) -> Res<()> {
                     Some(c) => cx.need(On::Ns(at.db, c), a)?,
                     None => cx.need(On::Db(if all { "" } else { at.db }), a)?,
                 }
+                // (a right to a whole database is none to the server's own collections in it)
+                if at.coll.is_none() && get(e, b"").is_some_and(|e| opt_bool(e.v, "showSystemEvents", false)) {
+                    cx.need(On::Ns(if all { "" } else { at.db }, "system.js"), a)?;
+                }
             }
         }
         Some(Stage::Source(n, _)) if let Some(a) = [("$collStats", "collStats"), ("$indexStats", "indexStats"), ("$planCacheStats", "planCacheRead")].iter().find(|x| x.0 == n) => cx.need(On::Ns(at.db, at.coll.unwrap_or("")), a.1)?,
@@ -307,5 +311,8 @@ pub(super) fn aggregate(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     cx.write.afar = _away.is_some();
     cx.run.on_disk = opt_bool(cx.body, "allowDiskUse", params::on("allowDiskUseByDefault"));
     let (a, ns) = open_agg(cx, cx.body)?;
+    if stores {
+        crate::doors::agents::stored(cx.srv, cx.db, cx.arg.as_str(), get(cx.body, b"pipeline").map_or(EMPTY, |p| p.v))?;
+    }
     open_cursor(cx, Kind::Agg(Box::new(a)), ns, batch as usize, false, false, o)
 }

@@ -44,6 +44,8 @@ struct Arm {
     patience: Duration,
     /// The answer to the wish to move on.
     paced: Option<Sent>,
+    /// What went wrong there. What others have from before that comes first.
+    failed: Option<Err>,
 }
 pub struct Flow {
     /// Weak, as the server has the cursor that reads this.
@@ -196,7 +198,8 @@ impl Flow {
         )?;
         Ok(mesh::batch(&d).map(<[u8]>::to_vec).collect())
     }
-    fn body(&self, set: &Set, shard: &str, from: Token) -> Vec<u8> {
+    /// `any`: a member that is not the primary may answer.
+    fn body(&self, set: &Set, shard: &str, from: Token, any: bool) -> Vec<u8> {
         let config = shard == CONFIG;
         doc(|o| {
             match self.coll.as_deref().filter(|_| !config) {
@@ -218,7 +221,10 @@ impl Flow {
             o.raw(ARRAY, b"pipeline", &V::array(std::iter::once(&first).chain(more).map(|s| V::new(DOC, s))).b);
             o.doc("cursor", &doc(|o| o.i32("batchSize", 0)));
             if !config {
-                iter(&self.options).for_each(|e| o.el(&e));
+                iter(&self.options).filter(|e| !any || e.key != b"$readPreference").for_each(|e| o.el(&e));
+                if any {
+                    o.doc("$readPreference", &doc(|o| o.str("mode", "secondaryPreferred")));
+                }
             }
             set.put_common(o, if config { "config" } else { &self.db });
         })
@@ -228,27 +234,43 @@ impl Flow {
         let m = srv.cluster();
         let end = Instant::now() + mesh::PATIENCE;
         let how = Want::of(&self.options);
-        let start = |shard: &str, from: Token| -> Res<(Arc<Set>, Sent)> {
+        // `not`: these have no more of what it is to begin with. One that has copied the others anew knows less than they do
+        let start = |shard: &str, from: Token, not: &[String]| -> Res<(Arc<Set>, Sent)> {
             let set = m.set(shard)?;
-            let host = set.choose(if shard == CONFIG { Want::PRIMARY } else { how.clone() }).member(end)?;
-            let s = set.send(&host, &self.body(&set, shard, from), &[])?;
+            let other = if not.is_empty() { None } else { set.hosts().into_iter().find(|h| !not.contains(h)) };
+            let host = match &other {
+                Some(h) => h.clone(),
+                None => set.choose(if shard == CONFIG { Want::PRIMARY } else { how.clone() }).member(end)?,
+            };
+            let s = set.send(&host, &self.body(&set, shard, from, other.is_some()), &[])?;
             Ok((set, s))
         };
-        let sent: Vec<_> = to.iter().map(|(s, t)| start(s, *t)).collect();
+        let sent: Vec<_> = to.iter().map(|(s, t)| start(s, *t, &[])).collect();
         let mut all = vec![];
         let mut bad = None;
         for ((shard, from), s) in to.iter().zip(sent) {
             let mut s = Some(s);
+            let (mut not, mut lost): (Vec<String>, Option<Err>) = (vec![], None);
             let r = loop {
-                let s = s.take().unwrap_or_else(|| start(shard, *from));
+                let s = s.take().unwrap_or_else(|| start(shard, *from, &not));
+                let (mut at, set) = (String::new(), s.as_ref().ok().map(|s| s.0.clone()));
                 let r = s.and_then(|(set, s)| {
                     let host = s.host.clone();
+                    at.clone_from(&host);
                     let d = s.answer(mesh::PATIENCE).and_then(mesh::good)?;
-                    let mut a = Arm { shard: shard.clone(), set, host, db: String::new(), coll: String::new(), id: 0, buf: vec![], pos: 0, upto: *from, asked: None, patience: LATE, paced: None };
+                    let mut a = Arm { shard: shard.clone(), set, host, db: String::new(), coll: String::new(), id: 0, buf: vec![], pos: 0, upto: *from, asked: None, patience: LATE, paced: None, failed: None };
                     a.load(&d)?;
                     Ok(a)
                 });
                 match r {
+                    Err(e) if (e.code == CHANGE_STREAM_HISTORY_LOST || !not.is_empty()) && !at.is_empty() => {
+                        not.push(at);
+                        let e = lost.get_or_insert(e);
+                        if shard == CONFIG || set.is_none_or(|s| s.hosts().iter().all(|h| not.contains(h))) {
+                            break Err(e.clone());
+                        }
+                        work::look()?;
+                    }
                     Err(e) if passes(&e) && Instant::now() < end => {
                         work::look()?;
                         crate::base::waits::pause(Duration::from_millis(30));
@@ -267,7 +289,7 @@ impl Flow {
     fn receive(&mut self, srv: &Server) -> Res<()> {
         let mut again = vec![];
         let hold = Duration::from_millis(HOLD as u64);
-        for (i, a) in self.arms.iter_mut().enumerate() {
+        for (i, a) in self.arms.iter_mut().enumerate().filter(|x| x.1.failed.is_none()) {
             if a.paced.as_mut().is_some_and(Sent::ready)
                 && let Some(s) = a.paced.take()
             {
@@ -283,8 +305,9 @@ impl Flow {
                     // comes at the end of its time)
                     Ok(()) if took > LATE / 2 + if a.head().is_some() { Duration::ZERO } else { hold } => {}
                     Ok(()) => a.patience = LATE.max(a.patience / 2),
-                    Err(e) if passes(&e) => again.push(i),
-                    Err(e) => return Err(e),
+                    // (another member of it may have what this one has no more)
+                    Err(e) if passes(&e) || e.code == CHANGE_STREAM_HISTORY_LOST => again.push(i),
+                    Err(e) => a.failed = Some(e),
                 }
             }
             if let Some(s) = a.asked.take_if(|s| s.overdue(hold + a.patience)) {
@@ -306,10 +329,19 @@ impl Flow {
         }
         for i in again {
             let to = (self.arms[i].shard.clone(), self.arms[i].upto);
-            if let Some(mut a) = self.open_arms(srv, &[to])?.pop() {
+            let new = self.open_arms(srv, &[to]).and_then(|mut all| {
+                let Some(mut a) = all.pop() else { return Ok(None) };
                 a.ask()?;
-                a.patience = self.arms[i].patience;
-                self.arms[i] = a;
+                Ok(Some(a))
+            });
+            match new {
+                Ok(Some(mut a)) => {
+                    a.patience = self.arms[i].patience;
+                    self.arms[i] = a;
+                }
+                Ok(None) => {}
+                Err(e) if matches!(e.code, CHANGE_STREAM_HISTORY_LOST | DAMAGED) => self.arms[i].failed = Some(e),
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -379,7 +411,14 @@ impl Flow {
             }
         }
         groups.retain(|g| g.len() > 1);
-        let answers = groups.iter().map(|g| find_all(srv, &g.iter().map(|&i| &held[i][..]).collect::<Vec<_>>())).collect::<Res<Vec<_>>>()?;
+        let answers = match groups.iter().map(|g| find_all(srv, &g.iter().map(|&i| &held[i][..]).collect::<Vec<_>>())).collect::<Res<Vec<_>>>() {
+            // (those in front of the one that it was come first, one by one)
+            Err(_) if self.wide > 1 => {
+                (self.wide, self.held) = (1, held);
+                return Ok(Fed::More);
+            }
+            r => r?,
+        };
         // None: it is not known whether there is one
         let mut full: Vec<Option<Option<&[u8]>>> = vec![None; held.len()];
         for (g, (mut all, r)) in groups.iter().zip(answers.iter().map(|(all, r)| (*all, r))) {
@@ -409,7 +448,16 @@ impl Flow {
                 n += 1;
                 match full {
                     Some(x) => put(d, x, out),
-                    None => look_up(srv, d, out)?,
+                    None => {
+                        let at = out.len();
+                        if let Err(e) = look_up(srv, d, out) {
+                            out.truncate(at);
+                            if given == 0 {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    }
                 }
             } else {
                 out.extend_from_slice(d);
@@ -418,7 +466,7 @@ impl Flow {
             self.token = Token::of(d).unwrap();
             self.ended = self.token.end; // what the event says of itself may have been changed by the pipeline
         }
-        if n > 0 {
+        if n > 0 && out.len() > start {
             self.wide = (n * BYTES / (out.len() - start)).clamp(1, AHEAD.min(2 * self.wide));
         }
         if self.ended {
@@ -467,8 +515,11 @@ impl Feed for Flow {
         if !self.held.is_empty() {
             return self.give(srv, out);
         }
-        if let Some(t) = self.arms.iter().map(Arm::next).min() {
-            self.token = self.token.max(t);
+        if let Some(a) = self.arms.iter_mut().min_by_key(|a| a.next()) {
+            if let Some(e) = a.failed.take() {
+                return Err(e);
+            }
+            self.token = self.token.max(a.next());
         }
         self.pace()?;
         Ok(Fed::Dry)

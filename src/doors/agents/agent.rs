@@ -27,6 +27,8 @@ pub struct Access {
     /// None: all collections, also later ones.
     pub coll: Option<String>,
     pub hide: Vec<String>,
+    /// It may not read it at all, whatever is said of the database.
+    pub closed: bool,
     /// One for each of changes::ACTS.
     pub acts: [Mode; 5],
 }
@@ -100,6 +102,9 @@ impl Agent {
                         o.str("coll", c);
                     }
                     o.raw(ARRAY, b"hide", &V::array(a.hide.iter().map(|h| V::str(h))).b);
+                    if a.closed {
+                        o.bool("closed", true);
+                    }
                     let word = |m: Mode| MODES.iter().find(|x| x.1 == m).map_or("off", |x| x.0);
                     o.doc("may", &doc(|o| changes::ACTS.iter().zip(a.acts).for_each(|(k, m)| o.str(k, word(m)))));
                 }),
@@ -152,12 +157,28 @@ impl Agent {
         }
         let mut all = self.access.iter().filter(|a| a.db == db && a.coll.as_ref().is_none_or(|c| c == coll)).peekable();
         all.peek()?;
+        if self.access.iter().any(|a| a.closed && a.db == db && a.coll.as_deref() == Some(coll)) {
+            return None;
+        }
         let mut hide: Vec<&str> = all.flat_map(|a| a.hide.iter().map(|h| &h[..h.len().min(number_in(h).unwrap_or(h.len()))])).collect();
         // a path and one inside it can't both be taken out
         hide.sort_unstable();
         hide.dedup();
         let whole: Vec<&str> = hide.iter().copied().filter(|h| !hide.iter().any(|o| o != h && within(h, o))).collect();
         Some(whole)
+    }
+    /// Is something said of this very collection, and not only of its database?
+    pub fn names(&self, db: &str, coll: &str) -> bool {
+        self.access.iter().any(|a| a.db == db && a.coll.as_deref() == Some(coll))
+    }
+    /// Is anything of this collection hidden from it, which it could otherwise read?
+    pub fn hides(&self, db: &str, coll: &str) -> bool {
+        // (what a time series is kept in)
+        let coll = coll.strip_prefix("system.buckets.").unwrap_or(coll);
+        self.access.iter().any(|a| a.db == db && a.coll.as_ref().is_none_or(|c| c == coll) && (a.closed || !a.hide.is_empty()))
+    }
+    pub fn hides_any(&self) -> bool {
+        self.access.iter().any(|a| a.closed || !a.hide.is_empty())
     }
     /// May it do this (a place in changes::ACTS) to this collection? What is said of the collection counts more than what is said of its
     /// database. Where something is hidden nothing can be changed, because the answers would tell of it.
@@ -175,7 +196,7 @@ impl Agent {
     /// The privileges of its role. What it has to ask for is not among them: whoever approves it uses their own.
     fn privileges(&self) -> Vec<u8> {
         let acts = |o: &mut Vec<u8>, list: &[&str]| o.raw(ARRAY, b"actions", &V::array(list.iter().map(|a| V::str(a))).b);
-        let on = self.access.iter().map(|a| {
+        let on = self.access.iter().filter(|a| !a.closed).map(|a| {
             doc(|o| {
                 o.doc(
                     "resource",
@@ -222,7 +243,7 @@ fn accesses(d: &[u8]) -> Vec<Access> {
         let hide = get(e.v, b"hide").iter().flat_map(|h| h.items()).filter_map(|h| h.as_str().map(str::to_string)).collect();
         let may = opt_doc(e.v, "may");
         let acts = changes::ACTS.map(|k| opt_str(may, k).and_then(|w| MODES.iter().find(|m| m.0 == w)).map_or(Mode::Off, |m| m.1));
-        Some(Access { db: opt_str(e.v, "db")?.into(), coll: opt_str(e.v, "coll").map(str::to_string), hide, acts })
+        Some(Access { db: opt_str(e.v, "db")?.into(), coll: opt_str(e.v, "coll").map(str::to_string), hide, closed: opt_bool(e.v, "closed", false), acts })
     };
     get(d, b"access").filter(|a| a.t == ARRAY).iter().flat_map(|a| a.items()).filter(|e| e.t == DOC).filter_map(one).collect()
 }
@@ -249,6 +270,9 @@ fn check_access(x: &Access, all: &[Access]) -> Res<()> {
     if x.hide.len() > MOST_HIDDEN {
         return bad(format!("At most {MOST_HIDDEN} fields can be hidden in one entry."));
     }
+    if x.closed && (x.coll.is_none() || !x.hide.is_empty() || x.acts.iter().any(|m| *m != Mode::Off)) {
+        return bad("Only a collection can be closed to an agent, which then can do nothing there.");
+    }
     if x.acts[4] == Mode::Allow {
         return bad("Dropping something can't be undone, so an agent always has to ask for it.");
     }
@@ -266,7 +290,7 @@ mod tests {
     use super::*;
     use crate::doors::keys::tests::{some, user_of};
     fn sees(access: &[(&str, Option<&str>, &[&str])]) -> Agent {
-        let access = access.iter().map(|(db, coll, hide)| Access { db: db.to_string(), coll: coll.map(str::to_string), hide: hide.iter().map(|h| h.to_string()).collect(), acts: [Mode::Off; 5] }).collect();
+        let access = access.iter().map(|(db, coll, hide)| Access { db: db.to_string(), coll: coll.map(str::to_string), hide: hide.iter().map(|h| h.to_string()).collect(), closed: false, acts: [Mode::Off; 5] }).collect();
         Agent { key: some(&KIND), access, perf: true, log: false, values: false, scans: true, limits: [1, 2, 3, 4, 5, 6] }
     }
     #[test]

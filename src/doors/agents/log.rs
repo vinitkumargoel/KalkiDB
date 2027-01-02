@@ -1,6 +1,6 @@
 //! The log of what agents do, on each member for itself. The dashboard shows it.
 use super::Agent;
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::commands::cmd::Server;
 use crate::doors::run::{self, ask};
@@ -39,7 +39,7 @@ impl End<'_> {
 pub(super) fn note(srv: &Server, a: &Agent, client: &str, peer: &Peer, tool: &str, rest: impl FnOnce(&mut Vec<u8>)) -> Res<()> {
     let short = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
     let entry = doc(|o| {
-        o.date("ts", now_ms());
+        o.date("ts", dated());
         o.str("agent", &a.key.id);
         o.str("label", &a.key.label);
         o.str("client", &short(client, 100));

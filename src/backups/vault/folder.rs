@@ -102,9 +102,11 @@ impl Place for Folder {
             io::Write::write_all(&mut f, b)?;
             f.sync_all()
         };
+        // (not every disk has links. Written to its own name it could stay half of itself after a crash, so it gets that name when it is whole. Of two
+        // at the same moment the last one has it, as the callers expect of such places)
+        let moved = || if to.exists() { Err(ErrorKind::AlreadyExists.into()) } else { sys::replace(&part, &to) };
         let r = write(&part).and_then(|_| match std::fs::hard_link(&part, &to) {
-            // (not every disk has links)
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => write(&to),
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => moved(),
             r => r,
         });
         _ = std::fs::remove_file(&part);

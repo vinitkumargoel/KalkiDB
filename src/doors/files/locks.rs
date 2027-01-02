@@ -239,8 +239,7 @@ impl Files {
         fits(&b, card)?;
         let usual = Locks::of(&b)?.and_then(|l| l.usual).filter(|_| card.lock.until.is_none());
         Ok((held, keep, match usual {
-            // (if the clock was set, the later of both times counts)
-            Some((mode, span)) => Cow::Owned(Card { lock: Lock { until: Some((mode, span.after(clock::dated().max(now())))), ..card.lock }, ..card.clone() }),
+            Some((mode, span)) => Cow::Owned(Card { lock: Lock { until: Some((mode, span.after(clock::dated_with_care()))), ..card.lock }, ..card.clone() }),
             None => Cow::Borrowed(card),
         }))
     }

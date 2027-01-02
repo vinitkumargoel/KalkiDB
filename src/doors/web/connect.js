@@ -48,7 +48,7 @@ const LANGS = {
 const STEPS = {
   db(lang) {
 const [, install, file, text, kind, run, where = "", as = "sh"] = DRIVERS[lang], whole = reachUri(secret()), u = env => C.env ? env : lang === "php" ? php(whole) : js(whole);
-    const set = { "": () => code(whole, "uri", "Connection string"), sh: () => code(`export KALKIDB_URI=${sh(whole)}`, "sh", "macOS and Linux"), ps: () => code(`$env:KALKIDB_URI = '${whole.replaceAll("'", "''")}'`, "text", "Windows PowerShell") }[C.env] || (() => code(whole, "uri", "Connection string"));
+    const set = { "": () => code(whole, "uri", "Connection string"), sh: () => code(`export KALKIDB_URI=${sh(whole)}`, "sh", "macOS and Linux"), ps: () => code(`$env:KALKIDB_URI = ${psh(whole)}`, "text", "Windows PowerShell") }[C.env] || (() => code(whole, "uri", "Connection string"));
     return [
       ["Copy the connection string", !ME.auth ? "" : C.pwd ? `Special characters in the password are escaped for you.${C.env ? "" : " Don't commit code that has it: a shell variable is safer."}` : "Type your password into the fields, or replace the marked part.", set(), `<div class="seg" role="group" aria-label="Where the connection string goes">${[["", "In the code"], ["sh", "Shell"], ["ps", "PowerShell"]].map(([k, t]) => `<button type="button" data-act="connenv" data-arg="${k}" aria-pressed="${C.env === k}">${t}</button>`).join("")}</div>`],
       ["Get the driver", where, code(install, as, where ? "pom.xml" : "Terminal")],

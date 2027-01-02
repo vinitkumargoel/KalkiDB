@@ -2,6 +2,7 @@
 //! mcp.rs speaks their protocol, tools/ does the work, and changes/ writes down what they change and what becomes of them.
 mod agent;
 mod changes;
+mod copies;
 mod log;
 mod mcp;
 mod page;
@@ -9,6 +10,7 @@ mod tools;
 
 #[cfg(not(feature = "embed"))]
 pub use changes::keep_days;
+pub use copies::{copied, stored};
 pub use page::manage;
 
 use super::keys::Barred;

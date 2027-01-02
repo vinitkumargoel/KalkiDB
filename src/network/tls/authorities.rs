@@ -10,7 +10,7 @@ use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{CertificateError, Error, OtherError, RootCertStore};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// How many certificates somebody may show beside his own. Each can lead to all others, so many of them would take long.
 const SHOWN: usize = 16;
@@ -38,6 +38,8 @@ struct Signer {
     lists: bool,
     /// Where it says that lists with it are found.
     points: Option<Vec<u8>>,
+    /// The names that it may sign for, if not for any (nameConstraints).
+    limits: Option<Vec<u8>>,
 }
 impl Signer {
     fn read(cert: &[u8]) -> Option<Signer> {
@@ -56,7 +58,7 @@ impl Signer {
         let (_, kind, rest) = der(parts[5])?;
         let public = (kind.into(), der(rest)?.1.get(1..)?.into());
         let mut s =
-            Signer { subject: parts[4].into(), issuer: parts[2].into(), serial: parts[0].into(), start, end: moment(tag, end)?, public, key: None, by: None, signs: old, path: None, lists: true, points: None };
+            Signer { subject: parts[4].into(), issuer: parts[2].into(), serial: parts[0].into(), start, end: moment(tag, end)?, public, key: None, by: None, signs: old, path: None, lists: true, points: None, limits: None };
         let (mut may, mut said) = (None, old);
         while !p.is_empty() {
             let (tag, x, rest) = der(p)?;
@@ -84,6 +86,7 @@ impl Signer {
                     "2.5.29.14" => s.key = Some(der(v)?.1.into()),
                     "2.5.29.35" => s.by = signed_with(v),
                     "2.5.29.31" => s.points = Some(v.into()),
+                    "2.5.29.30" => s.limits = Some(v.into()),
                     _ => {}
                 }
                 Some(())
@@ -95,8 +98,8 @@ impl Signer {
     }
     /// Has it signed its own certificate, which is this one? One with its name that another key has signed is an authority like any other.
     fn own(&self, cert: &[u8], known: &WebPkiSupportedAlgorithms) -> bool {
-        // (old ones may be signed in a way that is not good enough any more, which doesn't matter for them)
-        self.is(&self.issuer, &self.by) && self.has_signed(cert, known).unwrap_or(true)
+        // (old ones may be signed in a way that is not good enough any more, which doesn't matter for them. But it has to be a way for such a key)
+        self.is(&self.issuer, &self.by) && self.has_signed(cert, known).unwrap_or_else(|| self.could_sign(cert) == Some(true))
     }
     /// Can this one have signed what has that issuer, and the number of a key?
     fn is(&self, issuer: &[u8], by: &Option<Vec<u8>>) -> bool {
@@ -111,7 +114,26 @@ impl Signer {
         let signature = der(rest)?.1.get(1..)?;
         let mut fit = known.all.iter().filter(|a| a.signature_alg_id().as_ref() == way && a.public_key_alg_id().as_ref() == self.public.0).peekable();
         fit.peek()?;
-        Some(fit.any(|a| a.verify_signature(&self.public.1, signed, signature).is_ok()))
+        let yes = fit.any(|a| a.verify_signature(&self.public.1, signed, signature).is_ok());
+        // (the library says no to a key that it takes for too weak, without a look at the signature)
+        if !yes && self.is_weak() { None } else { Some(yes) }
+    }
+    /// Is this an RSA key that is too short to be trusted, or too long to be read?
+    fn is_weak(&self) -> bool {
+        const USED: std::ops::RangeInclusive<usize> = 2048..=8192;
+        let bits = |n: &[u8]| n.iter().position(|b| *b != 0).map_or(0, |i| (n.len() - i) * 8 - n[i].leading_zeros() as usize);
+        kin(&self.public.0) == Some(Kin::Rsa) && der(&self.public.1).and_then(|k| der(k.1)).is_some_and(|n| !USED.contains(&bits(n.1)))
+    }
+    /// Is what this certificate is signed with made with a key of the same kind as this one?
+    fn could_sign(&self, cert: &[u8]) -> Option<bool> {
+        let way = der(der(der(cert)?.1)?.2)?.1;
+        Some(kin(way)? == kin(&self.public.0)?)
+    }
+    /// A name in the subject of `c` that this authority may not sign for. The library only looks at the other names of a certificate, but it is
+    /// the subject that signs in.
+    fn forbids(&self, c: &Signer) -> Option<String> {
+        let limits = der(self.limits.as_ref()?)?.1;
+        subject_names(&c.subject).into_iter().find(|(tag, n)| !allowed(limits, *tag, n).unwrap_or(false)).map(|x| x.1)
     }
     fn counts(&self, now: i64) -> bool {
         (self.start..=self.end).contains(&now)
@@ -123,6 +145,78 @@ impl Signer {
     fn same(&self, o: &Signer) -> bool {
         self.subject == o.subject && self.public == o.public
     }
+}
+/// What keys and signatures have to do with each other.
+#[derive(PartialEq, Debug)]
+enum Kin {
+    Rsa,
+    Curve,
+    Other(String),
+}
+/// Of which kind a key or a signature is, by the description of it (AlgorithmIdentifier).
+fn kin(about: &[u8]) -> Option<Kin> {
+    let id = oid(der(about)?.1);
+    Some(if id.starts_with("1.2.840.113549.1.1.") { Kin::Rsa } else if id.starts_with("1.2.840.10045.") { Kin::Curve } else { Kin::Other(id) })
+}
+/// How the names that an authority may sign for begin: e-mail addresses and those of computers.
+const MAIL: u8 = 0x81;
+const HOST: u8 = 0x82;
+/// The names of these kinds in a subject. A common name counts as that of a computer when it looks like one, as with OpenSSL.
+fn subject_names(subject: &[u8]) -> Vec<(u8, String)> {
+    let (mut o, mut all) = (vec![], subject);
+    while let Some((_, mut set, rest)) = der(all) {
+        all = rest;
+        while let Some((_, one, rest)) = der(set) {
+            set = rest;
+            let Some((_, id, v)) = der(one) else { continue };
+            let Some((tag, v, _)) = der(v) else { continue };
+            // (BMPString, whose letters have two bytes each)
+            let text = if tag == 0x1E { String::from_utf16_lossy(&v.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect::<Vec<_>>()) } else { String::from_utf8_lossy(v).into_owned() };
+            let host = |s: &str| s.contains('.') && s.trim_end_matches('.').split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'*')));
+            match &oid(id)[..] {
+                "1.2.840.113549.1.9.1" => o.push((MAIL, text)),
+                "2.5.4.3" if text.contains('@') => o.push((MAIL, text)),
+                "2.5.4.3" if host(&text) => o.push((HOST, text)),
+                _ => {}
+            }
+        }
+    }
+    o
+}
+/// May an authority with these nameConstraints sign for this name?
+fn allowed(mut limits: &[u8], kind: u8, name: &str) -> Option<bool> {
+    while !limits.is_empty() {
+        let (what, mut all, rest) = der(limits)?;
+        limits = rest;
+        let (mut any, mut hit) = (false, false);
+        while !all.is_empty() {
+            let (_, one, rest) = der(all)?;
+            all = rest;
+            let (tag, base, _) = der(one)?;
+            if tag == kind {
+                any = true;
+                hit |= in_reach(kind, name, std::str::from_utf8(base).ok()?);
+            }
+        }
+        // those that are permitted, and those that are not
+        if if what == 0xA0 { any && !hit } else { hit } {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+/// Is this name one of those that `base` stands for (RFC 5280, 4.2.1.10)?
+fn in_reach(kind: u8, name: &str, base: &str) -> bool {
+    let (name, base) = (name.trim_end_matches('.').to_lowercase(), base.to_lowercase());
+    let under = |n: &str, b: &str| n.len() > b.len() && n.ends_with(b) && (b.starts_with('.') || n.as_bytes()[n.len() - b.len() - 1] == b'.');
+    if base.is_empty() {
+        return true;
+    }
+    if kind == HOST {
+        return name == base || under(&name, &base);
+    }
+    let host = name.rsplit_once('@').map_or(&name[..], |x| x.1);
+    if base.contains('@') { name == base } else if base.starts_with('.') { under(host, &base) } else { host == base }
 }
 /// Hands over each extension of a certificate or a list, by its number.
 fn extensions(mut all: &[u8], f: &mut dyn FnMut(&str, &[u8]) -> Option<()>) -> Option<()> {
@@ -155,8 +249,8 @@ fn addresses(v: &[u8]) -> Vec<&[u8]> {
     o
 }
 /// For which certificates of its authority a list is, if not for all.
-#[derive(Debug, Default)]
-struct Scope {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Scope {
     ends: bool,
     authorities: bool,
     /// The places that it is found at.
@@ -182,7 +276,9 @@ impl Scope {
         if self.ends && authority || self.authorities && !authority {
             return false;
         }
-        let (Some(at), Some(points)) = (&self.at, &c.points) else { return true };
+        let Some(at) = &self.at else { return true };
+        // (one that says nothing of a place is on the list for all)
+        let Some(points) = &c.points else { return false };
         let (at, Some((_, mut all, _))) = (addresses(at), der(points)) else { return false };
         while let Some((_, one, rest)) = der(all) {
             all = rest;
@@ -196,6 +292,8 @@ impl Scope {
         false
     }
 }
+/// The name and the key of an authority, and a part of its certificates that it has a list for.
+pub(super) type Listed = (Vec<u8>, Vec<u8>, Scope);
 /// A list of revoked certificates: who has made it, when, and whose certificates it names.
 #[derive(Debug)]
 pub(super) struct List {
@@ -243,23 +341,26 @@ impl List {
         Some(l)
     }
 }
-/// Two authorities can have one name, but not one key.
-pub(super) fn signer(list: &[u8]) -> Option<Vec<u8>> {
+/// Which key of an authority a list was signed with, and the description of the part that it is for: two authorities can have one name, but not one
+/// key, and each can have several lists.
+pub(super) fn kind_of(list: &[u8]) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> {
     let (_, mut p, _) = der(der(list)?.1)?;
-    let mut by = None;
+    let (mut by, mut part) = (None, None);
     while !p.is_empty() {
         let (tag, x, rest) = der(p)?;
         p = rest;
         if tag == 0xA0 {
             extensions(der(x)?.1, &mut |id, v| {
-                if id == "2.5.29.35" {
-                    by = signed_with(v);
+                match id {
+                    "2.5.29.35" => by = signed_with(v),
+                    "2.5.29.28" => part = Some(v.to_vec()),
+                    _ => {}
                 }
                 Some(())
             })?;
         }
     }
-    by
+    Some((by, part))
 }
 
 /// An authority, and which of the lists are its own.
@@ -303,6 +404,9 @@ impl Roots {
                 if !o.about.signs {
                     r.odd.push(format!("{path}: {} is not marked as an authority (CA:TRUE, and keyCertSign if it has a key usage), so nobody gets in with a certificate that it has signed. Make it anew with these, with the same key and name", o.about.name()));
                 }
+                if o.about.is_weak() {
+                    r.odd.push(format!("{path}: the key of {} is too short or too long to be trusted (RSA has to have from 2048 to 8192 bits), so nobody gets in with a certificate that it has signed", o.about.name()));
+                }
                 all.add(o.cert.clone()).map_err(|e| format!("{path}: {e}"))?;
                 r.each.push(o.clone());
                 continue;
@@ -326,9 +430,10 @@ impl Roots {
     }
     /// Those of the system, each of which is trusted. There are many, and what is wrong with one is not ours to correct.
     pub(super) fn system(path: &str, provider: &CryptoProvider) -> Result<Roots, String> {
-        let (now, mut r, mut all) = (crate::base::clock::now_ms(), Roots::of(provider), RootCertStore::empty());
+        let (mut r, mut all) = (Roots::of(provider), RootCertStore::empty());
         for cert in certs(path)? {
-            if let Some(about) = Signer::read(&cert).filter(|s| s.end > now)
+            // (whether one has ended is for the day on which it is asked for: the clock may be wrong now)
+            if let Some(about) = Signer::read(&cert)
                 && all.add(cert.clone()).is_ok()
             {
                 r.each.push(One { about, cert, lists: vec![] });
@@ -359,17 +464,19 @@ impl Roots {
         }
         let gone: Vec<String> = self.each.iter().chain(&self.between).filter(|c| {
             let by = self.each.iter().chain(&self.between).filter(|b| b.about.is(&c.about.issuer, &c.about.by));
-            by.filter_map(|b| counting(&b.lists, lists, &c.about, true, now)).any(|l| l.serials.contains(&c.about.serial))
+            by.flat_map(|b| counting(&b.lists, lists, &c.about, true, now)).any(|l| l.serials.contains(&c.about.serial))
         }).map(|c| format!("{} has been revoked, and lets nobody in any more", c.about.name())).collect();
         self.odd.extend(gone);
     }
-    /// An authority that had a list with the others and has none here, though it is here.
-    pub(super) fn lost_list(&self, before: &[(Vec<u8>, Vec<u8>)]) -> Option<String> {
-        self.each.iter().chain(&self.between).find(|o| o.about.signs && o.lists.is_empty() && before.iter().any(|b| b.0 == o.about.subject && b.1 == o.about.public.1)).map(|o| o.about.name())
+    /// An authority that had a list with the others and has none here, though it is here. One for all its certificates will do for one that was for a
+    /// part of them.
+    pub(super) fn lost_list(&self, before: &[Listed]) -> Option<String> {
+        let has = |o: &One, part: &Scope| o.lists.iter().map(|l| &self.lists[*l].scope).any(|s| s == part || *s == Scope::default());
+        self.each.iter().chain(&self.between).find(|o| o.about.signs && before.iter().any(|b| b.0 == o.about.subject && b.1 == o.about.public.1 && !has(o, &b.2))).map(|o| o.about.name())
     }
-    /// The names and keys of those that have a list.
-    pub(super) fn with_list(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.each.iter().chain(&self.between).filter(|o| !o.lists.is_empty()).map(|o| (o.about.subject.clone(), o.about.public.1.clone())).collect()
+    /// The names and keys of those that have a list, and what part of their certificates each is for.
+    pub(super) fn with_list(&self) -> Vec<Listed> {
+        self.each.iter().chain(&self.between).flat_map(|o| o.lists.iter().map(|l| (o.about.subject.clone(), o.about.public.1.clone(), self.lists[*l].scope.clone()))).collect()
     }
     /// Makes one that checks for each authority.
     fn each<V: ?Sized>(&self, one: impl Fn(Arc<RootCertStore>) -> Result<Arc<V>, String>) -> Result<Each<V>, String> {
@@ -378,7 +485,7 @@ impl Roots {
             s.add(o.cert.clone()).map_err(|e| e.to_string())?;
             Ok((o.clone(), one(Arc::new(s))?))
         };
-        Ok(Each { list: self.each.iter().map(only).collect::<Result<_, String>>()?, between: self.between.clone(), lists: self.lists.clone(), known: self.known })
+        Ok(Each { list: self.each.iter().map(only).collect::<Result<_, String>>()?, between: self.between.clone(), lists: self.lists.clone(), known: self.known, whose: Mutex::default() })
     }
     pub(super) fn servers(&self, provider: &Arc<CryptoProvider>) -> Result<super::Servers, String> {
         let one = |r: Arc<RootCertStore>| WebPkiServerVerifier::builder_with_provider(r, provider.clone()).build().map_err(|e| e.to_string());
@@ -396,11 +503,23 @@ impl Roots {
 fn theirs(who: &Signer, lists: &[List], known: &WebPkiSupportedAlgorithms) -> Vec<usize> {
     (0..lists.len()).filter(|&i| who.is(&lists[i].issuer, &lists[i].by) && who.has_signed(&lists[i].whole, known) == Some(true)).collect()
 }
-/// The one of these lists that counts for this certificate now: the newest, and one whose time has not come only where there is no other.
-/// Of two that were made in the same second it is the one that was added later.
-fn counting<'a>(of: &[usize], lists: &'a [List], c: &Signer, authority: bool, now: i64) -> Option<&'a List> {
-    let fit = of.iter().map(|i| (*i, &lists[*i])).filter(|(_, l)| l.scope.has(c, authority));
-    fit.max_by_key(|(i, l)| if l.start <= now { (true, l.start, l.end, *i) } else { (false, -l.start, l.end, *i) }).map(|x| x.1)
+/// Those of these lists that count for this certificate now: the newest of each part that it belongs to, and one whose time has not come only where
+/// there is no other. Of two that were made in the same second it is the one that was added later.
+fn counting<'a>(of: &[usize], lists: &'a [List], c: &Signer, authority: bool, now: i64) -> Vec<&'a List> {
+    let age = |i: usize, l: &List| if l.start <= now { (true, l.start, l.end, i) } else { (false, -l.start, l.end, i) };
+    let mut all: Vec<(usize, &List)> = of.iter().map(|i| (*i, &lists[*i])).filter(|(_, l)| l.scope.has(c, authority)).collect();
+    all.sort_by_key(|(i, l)| std::cmp::Reverse(age(*i, l)));
+    let mut o: Vec<&List> = vec![];
+    for (_, l) in all {
+        if !o.iter().any(|x| x.scope == l.scope) {
+            o.push(l);
+        }
+    }
+    // (what comes one day doesn't count beside what is there)
+    if o.iter().any(|l| l.start <= now) {
+        o.retain(|l| l.start <= now);
+    }
+    o
 }
 /// Why somebody isn't let in, when the library has no word for it.
 #[derive(Debug)]
@@ -422,11 +541,13 @@ pub(super) struct Each<V: ?Sized> {
     between: Vec<One>,
     lists: Arc<Vec<List>>,
     known: WebPkiSupportedAlgorithms,
+    /// Which lists are of authorities that somebody has shown. Somebody trusted has signed each of them, so there are few.
+    whose: Mutex<Vec<(Signer, Vec<usize>)>>,
 }
 impl<V: ?Sized> Each<V> {
     /// Asks those that count now about a certificate and what was shown with it. The first one that says yes has it, or else the error that says
-    /// most.
-    pub(super) fn ask<T>(&self, c: &CertificateDer, rest: &[CertificateDer], now: UnixTime, f: impl Fn(&V, &[CertificateDer]) -> Result<T, Error>) -> Result<T, Error> {
+    /// most. `client`: its subject signs in, so that has to be a name that the authorities may sign for.
+    pub(super) fn ask<T>(&self, c: &CertificateDer, rest: &[CertificateDer], now: UnixTime, client: bool, f: impl Fn(&V, &[CertificateDer]) -> Result<T, Error>) -> Result<T, Error> {
         let (now, mut no) = (now.as_secs() as i64 * 1000, None);
         let other = |e: &Error| matches!(e, Error::InvalidCertificate(CertificateError::UnknownIssuer));
         let mut but = |e: Error| {
@@ -436,7 +557,7 @@ impl<V: ?Sized> Each<V> {
         };
         let Some(me) = Signer::read(c) else { return Err(Error::InvalidCertificate(CertificateError::BadEncoding)) };
         let has = |c: &CertificateDer| self.between.iter().chain(self.list.iter().map(|t| &t.0)).any(|o| o.cert == *c);
-        let shown = rest.iter().take(SHOWN).filter(|c| !has(c)).filter_map(|c| Some(One { about: Signer::read(c)?, cert: c.clone().into_owned(), lists: vec![] }));
+        let shown = rest.iter().take(SHOWN).enumerate().filter(|(i, c)| !has(c) && !rest[..*i].contains(c)).map(|x| x.1).filter_map(|c| Some(One { about: Signer::read(c)?, cert: c.clone().into_owned(), lists: vec![] }));
         let good = |o: &One| o.about.signs && o.about.counts(now);
         let mut all: Vec<One> = shown.filter(good).collect();
         let mut new = all.len();
@@ -470,7 +591,7 @@ impl<V: ?Sized> Each<V> {
             let (top, way) = ways[at].clone();
             at += 1;
             if let Some(&i) = way.last().filter(|i| !listed[**i]) {
-                all[i].lists = theirs(&all[i].about, &self.lists, &self.known);
+                all[i].lists = self.lists_of(&all[i].about);
                 listed[i] = true;
             }
             let root = &self.list[top];
@@ -478,7 +599,9 @@ impl<V: ?Sized> Each<V> {
             if last.about.is(&me.issuer, &me.by) {
                 // (the nearest first)
                 let between: Vec<CertificateDer> = way.iter().rev().map(|&i| all[i].cert.clone()).collect();
-                match self.holds(&me, false, last, now).and_then(|_| f(&root.1, &between)) {
+                let over = std::iter::once(&root.0).chain(way.iter().map(|&i| &all[i]));
+                let barred = over.filter(|_| client).find_map(|o| o.about.forbids(&me).map(|n| because(format!("{} may not sign for {n}", o.about.name()))));
+                match barred.map_or(Ok(()), Err).and_then(|_| self.holds(&me, false, last, now)).and_then(|_| f(&root.1, &between)) {
                     Err(e) => but(e),
                     r => return r,
                 }
@@ -514,7 +637,24 @@ impl<V: ?Sized> Each<V> {
     }
     /// Does a list of `by` name this certificate?
     fn named(&self, c: &Signer, authority: bool, by: &One, now: i64) -> bool {
-        counting(&by.lists, &self.lists, c, authority, now).is_some_and(|l| l.serials.contains(&c.serial))
+        counting(&by.lists, &self.lists, c, authority, now).iter().any(|l| l.serials.contains(&c.serial))
+    }
+    /// Which of the lists this authority has made, out of a note if it has been asked before: that goes through each list as a whole.
+    fn lists_of(&self, who: &Signer) -> Vec<usize> {
+        const MOST: usize = 256;
+        if self.lists.is_empty() {
+            return vec![];
+        }
+        let one = |w: &Signer| w.same(who) && w.key == who.key;
+        let mut all = self.whose.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(x) = all.iter().find(|x| one(&x.0)) {
+            return x.1.clone();
+        }
+        let r = theirs(who, &self.lists, &self.known);
+        if all.len() < MOST {
+            all.push((who.clone(), r.clone()));
+        }
+        r
     }
     /// Does this certificate hold that `by` has signed, by what its lists say?
     fn holds(&self, c: &Signer, authority: bool, by: &One, now: i64) -> Result<(), Error> {
@@ -522,13 +662,18 @@ impl<V: ?Sized> Each<V> {
             return Ok(());
         }
         let who = || by.about.name();
-        let Some(l) = counting(&by.lists, &self.lists, c, authority, now) else { return Err(because(format!("there is no list of revoked certificates of {}", who()))) };
+        let all = counting(&by.lists, &self.lists, c, authority, now);
+        // (the one that lasts longest)
+        let Some(l) = all.iter().max_by_key(|l| l.end) else { return Err(because(format!("there is no list of revoked certificates of {} for this one", who()))) };
         if !by.about.lists {
             return Err(because(format!("{} may not sign lists of revoked certificates", who())));
+        }
+        if all.iter().any(|l| l.serials.contains(&c.serial)) {
+            return Err(Error::InvalidCertificate(CertificateError::Revoked));
         }
         if l.end < now {
             return Err(because(format!("the list of revoked certificates of {} was to be replaced by {}", who(), crate::base::clock::iso(l.end))));
         }
-        if l.serials.contains(&c.serial) { Err(Error::InvalidCertificate(CertificateError::Revoked)) } else { Ok(()) }
+        Ok(())
     }
 }

@@ -82,7 +82,10 @@ impl Writer {
             _ if !self.host.is_empty() && !everyone(srv).contains(&self.host) => GONE,
             _ => SILENT,
         };
-        let most = waits + if primary { SIGN } else { Duration::ZERO };
+        // One that is to be behind the others would save everything as late as that. So it only does when nobody else comes, and leaves it again
+        let late = late(srv);
+        let waits = if !late.contains(&own) && late.contains(&self.host) { waits.min(SIGN) } else { waits };
+        let most = waits + if primary { SIGN } else if late.contains(&own) { ALONE } else { Duration::ZERO };
         self.me = self.since.unwrap().elapsed() >= most;
         if self.me {
             // It has yet to see which files are there. All that the changes name was, unless the other one said that it was behind
@@ -160,6 +163,10 @@ impl Writer {
 }
 fn lacking(d: &[u8]) -> Vec<String> {
     get(d, LACKS.as_bytes()).filter(|e| e.t == ARRAY).map_or(vec![], |e| e.items().filter_map(|h| h.as_str().map(String::from)).collect())
+}
+/// The members that are kept behind the others (secondaryDelaySecs).
+fn late(srv: &Server) -> Vec<String> {
+    srv.repl.as_ref().and_then(|r| r.config()).map_or(vec![], |c| c.members.into_iter().filter(|m| m.delay > 0).map(|m| m.host).collect())
 }
 /// The members that have the data.
 fn everyone(srv: &Server) -> Vec<String> {

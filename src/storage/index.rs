@@ -2,6 +2,7 @@
 pub mod bounds;
 #[cfg(test)]
 mod tests;
+use crate::base::work;
 use bounds::{Range, Seek, Test, after};
 use crate::types::bson::*;
 use crate::storage::btree::Tree;
@@ -568,8 +569,12 @@ impl Def {
     }
     fn make(&self, doc: &[u8]) -> Res<Keys> {
         let mut k = Keys { seen: vec![0; self.key.len()], ..Default::default() };
-        if self.partial.as_ref().is_some_and(|(_, m)| !m.matches(doc)) {
-            return Ok(k);
+        if let Some((_, m)) = &self.partial {
+            let holds = m.matches(doc);
+            work::check()?; // a filter that has to end early says no
+            if !holds {
+                return Ok(k);
+            }
         }
         match &self.kind {
             Kind::Text(t) => t.keys(self, doc, &mut k)?,

@@ -414,8 +414,7 @@ fn bring_over(to: &mut Live, ask: &Ask, stage: &Path) -> Res<()> {
         _ => {}
     }
     std::fs::DirBuilder::new().mode(0o700).create(stage)?;
-    let exe = std::env::current_exe()?;
-    let mut child = Process::new(exe).arg("restore-stream").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut child = Process::new(crate::base::sys::program()).arg("restore-stream").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     child.stdin.take().map_or(Ok(()), |mut i| i.write_all(&ask.request))?;
     let (out, errors) = (child.stdout.take(), child.stderr.take());
     let _child = Reader(child);

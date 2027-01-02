@@ -286,24 +286,46 @@ pub fn values_of<'a>(doc: &'a [u8], path: &str, f: &mut dyn FnMut(Option<El<'a>>
         _ => f(None),
     }
 }
-/// Every path of a document that ends in something other than a document.
-fn leaves(doc: &[u8], at: &str, out: &mut Vec<String>) {
-    for e in iter(doc) {
-        let name = String::from_utf8_lossy(e.key);
-        let path = if at.is_empty() { name.into_owned() } else { format!("{at}.{name}") };
-        match e.t {
-            DOC => leaves(e.v, &path, out),
-            ARRAY => {
-                e.items().filter(|x| x.t == DOC).for_each(|x| leaves(x.v, &path, out));
-                out.push(path);
+/// The values of a field, as values() gives them, and what it takes to find them is counted.
+pub fn values_at<'a>(doc: &'a [u8], path: &str) -> Res<Vec<El<'a>>> {
+    work::spend(1 + (doc.len() >> 10))?;
+    let v = values(doc, path);
+    work::spend(v.len() / 8)?;
+    Ok(v)
+}
+/// Every path of a document that ends in something other than a document, with the values there.
+fn leaves<'a>(e: El<'a>, at: &mut String, out: &mut HashMap<String, Vec<El<'a>>>) -> Res<()> {
+    work::spend(1 + at.len() / 16)?;
+    match e.t {
+        DOC => {
+            for x in iter(e.v) {
+                let was = at.len();
+                if was > 0 {
+                    at.push('.');
+                }
+                at.push_str(&String::from_utf8_lossy(x.key));
+                if x.t == ARRAY {
+                    out.entry(at.clone()).or_default(); // also when it is empty
+                }
+                leaves(x, at, out)?;
+                at.truncate(was);
             }
-            _ => out.push(path),
+            Ok(())
+        }
+        ARRAY => e.items().try_for_each(|x| leaves(x, at, out)),
+        _ => {
+            match out.get_mut(at.as_str()) {
+                Some(v) => v.push(e),
+                None => _ = out.insert(at.clone(), vec![e]),
+            }
+            Ok(())
         }
     }
 }
-fn concrete(doc: &[u8], spec: &PathSpec) -> Vec<String> {
+/// The fields that are meant, each with its values. All of them are found in one go, as a document may have a great many.
+fn concrete<'a>(doc: &'a [u8], spec: &PathSpec) -> Res<Vec<(String, Vec<El<'a>>)>> {
     if !spec.wildcard {
-        return vec![spec.name.clone()];
+        return Ok(vec![(spec.name.clone(), values_at(doc, &spec.name)?)]);
     }
     let parts: Vec<&str> = spec.name.split('*').collect();
     let fits = |p: &str| {
@@ -319,12 +341,12 @@ fn concrete(doc: &[u8], spec: &PathSpec) -> Vec<String> {
         }
         rest.ends_with(parts[parts.len() - 1])
     };
-    let mut all = vec![];
-    leaves(doc, "", &mut all);
-    all.sort();
-    all.dedup();
-    all.retain(|p| fits(p));
-    all
+    let mut all = HashMap::new();
+    leaves(El { t: DOC, key: b"", v: doc }, &mut String::new(), &mut all)?;
+    let mut all: Vec<(String, Vec<El>)> = all.into_iter().filter(|x| fits(&x.0)).collect();
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    work::spend(all.len())?;
+    Ok(all)
 }
 /// The strings of a field, as one list of words.
 struct Words<'a> {
@@ -332,10 +354,11 @@ struct Words<'a> {
     /// With the number of the string each is in.
     tokens: Vec<(usize, Token)>,
 }
-fn words<'a>(doc: &'a [u8], path: &str, analyzer: Analyzer, folded: bool) -> Words<'a> {
-    let strings: Vec<&str> = values(doc, path).iter().filter_map(|e| e.as_str()).collect();
+fn words<'a>(values: &[El<'a>], analyzer: Analyzer, folded: bool) -> Res<Words<'a>> {
+    let strings: Vec<&str> = values.iter().filter_map(|e| e.as_str()).collect();
     let (mut tokens, mut base) = (vec![], 0);
     for (n, s) in strings.iter().enumerate() {
+        work::spend(1 + s.len() / 8)?;
         let mut last = 0;
         for mut t in analyzer.tokens(s) {
             last = t.place;
@@ -347,7 +370,7 @@ fn words<'a>(doc: &'a [u8], path: &str, analyzer: Analyzer, folded: bool) -> Wor
         }
         base += last + GAP;
     }
-    Words { strings, tokens }
+    Ok(Words { strings, tokens })
 }
 /// How the strings at a path are cut, and how a query for them is.
 fn textual(def: &SearchDef, path: &str, multi: Option<&str>) -> Option<(Analyzer, Analyzer)> {
@@ -401,6 +424,8 @@ fn alike(word: &str, wanted: &str, fuzzy: Option<Fuzzy>) -> f64 {
 pub struct Stats {
     fields: HashMap<String, (u64, u64)>,
     words: HashMap<(String, String), u64>,
+    /// About how many bytes both take.
+    pub size: usize,
 }
 impl Stats {
     fn idf(&self, path: &str, word: &str) -> f64 {
@@ -432,20 +457,41 @@ fn compares(word: &str, wanted: &str, fuzzy: Option<Fuzzy>) -> Res<()> {
     let near = fuzzy.is_some_and(|f| word.len().abs_diff(wanted.len()) <= 4 * (f.edits + 1) && word.len() <= 400);
     work::spend(1 + word.len() / 64 + if near { word.len() * wanted.len() / 8 } else { 0 })
 }
+/// The fields of some paths, each with its path as it was asked for.
+fn fields<'a, 'p>(doc: &'a [u8], paths: &'p [PathSpec]) -> Res<Vec<(&'p PathSpec, (String, Vec<El<'a>>))>> {
+    let mut all = vec![];
+    for s in paths {
+        all.extend(concrete(doc, s)?.into_iter().map(|f| (s, f)));
+    }
+    Ok(all)
+}
+/// More places than these are not shown, and cost memory.
+const MOST_MARKS: usize = 1 << 17;
 /// The words that a leaf looks for in a document. None: it is no leaf that scores words.
 fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<Seen>>> {
     let mut out: Vec<Seen> = vec![];
     match &node.kind {
         Kind::Text { paths, queries, fuzzy } => {
-            for (spec, path) in paths.iter().flat_map(|s| concrete(doc, s).into_iter().map(move |p| (s, p))) {
+            // the words asked for, as the fields of a document cut them: nearly always in the same way
+            let mut cut: Vec<(Analyzer, Vec<String>)> = vec![];
+            for (spec, (path, values)) in fields(doc, paths)? {
                 let Some((index, search)) = textual(def, &path, spec.multi.as_deref()) else { continue };
-                let field = words(doc, &path, index, false);
+                let field = words(&values, index, false)?;
                 if field.strings.is_empty() {
                     continue;
                 }
-                let mut wanted: Vec<String> = queries.iter().flat_map(|q| search.words(q)).take(MOST_WORDS).collect();
-                wanted.sort();
-                wanted.dedup();
+                if !cut.iter().any(|c| c.0 == search) {
+                    let mut wanted = vec![];
+                    for q in queries {
+                        work::spend(1 + q.len() / 8)?;
+                        wanted.extend(search.words(q).into_iter().take(MOST_WORDS - wanted.len()));
+                    }
+                    wanted.sort();
+                    wanted.dedup();
+                    cut.push((search, wanted));
+                }
+                let wanted = cut.iter().find(|c| c.0 == search).map_or(vec![], |c| c.1.clone());
+                work::spend(wanted.len())?;
                 let mut marks = vec![];
                 let found = wanted
                     .into_iter()
@@ -456,7 +502,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
                             let a = alike(&t.word, &w, *fuzzy);
                             if a > 0.0 {
                                 freq += a;
-                                if mark {
+                                if mark && marks.len() < MOST_MARKS {
                                     marks.push((path.clone(), *n, t.from, t.to));
                                 }
                             }
@@ -468,9 +514,9 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
             }
         }
         Kind::Phrase { paths, queries, slop } => {
-            for (spec, path) in paths.iter().flat_map(|s| concrete(doc, s).into_iter().map(move |p| (s, p))) {
+            for (spec, (path, values)) in fields(doc, paths)? {
                 let Some((index, search)) = textual(def, &path, spec.multi.as_deref()) else { continue };
-                let field = words(doc, &path, index, false);
+                let field = words(&values, index, false)?;
                 if field.strings.is_empty() {
                     continue;
                 }
@@ -478,6 +524,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
                 work::spend(field.tokens.len() / 4)?;
                 field.tokens.iter().enumerate().for_each(|(i, (_, t))| places.entry(&t.word).or_default().push(i));
                 for q in queries {
+                    work::spend(1 + q.len() / 8)?;
                     let wanted = search.tokens(q);
                     let Some(first) = wanted.first() else { continue };
                     let (mut freq, mut marks) = (0.0, vec![]);
@@ -501,7 +548,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
                         }
                         if off <= *slop as u64 {
                             freq += 1.0 / (1.0 + off as f64);
-                            if mark {
+                            if mark && marks.len() < MOST_MARKS {
                                 marks.extend(hits.iter().map(|&i| (path.clone(), field.tokens[i].0, field.tokens[i].1.from, field.tokens[i].1.to)));
                             }
                         }
@@ -512,13 +559,14 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
             }
         }
         Kind::Auto { paths, queries, ordered, fuzzy } => {
-            for (spec, path) in paths.iter().flat_map(|s| concrete(doc, s).into_iter().map(move |p| (s, p))) {
+            for (spec, (path, values)) in fields(doc, paths)? {
                 let Some(Field::Auto { analyzer, least, most, nth, fold: folded }) = def.at(&path).into_iter().find(|f| matches!(f, Field::Auto { .. })) else { continue };
-                let field = words(doc, &path, analyzer, folded);
+                let field = words(&values, analyzer, folded)?;
                 if field.strings.is_empty() {
                     continue;
                 }
                 for q in queries {
+                    work::spend(1 + q.len() / 8)?;
                     let mut wanted: Vec<String> = analyzer.words(q).into_iter().take(MOST_WORDS).collect();
                     if folded {
                         wanted = wanted.iter().map(|w| fold(w)).collect();
@@ -548,7 +596,7 @@ fn look(def: &SearchDef, node: &Node, doc: &[u8], mark: bool) -> Res<Option<Vec<
                                 let a = begins(&t.word, w)?;
                                 if a > 0.0 {
                                     freq += a;
-                                    if mark {
+                                    if mark && marks.len() < MOST_MARKS {
                                         marks.push((path.clone(), *n, t.from, t.to));
                                     }
                                 }
@@ -617,12 +665,18 @@ pub fn count(def: &SearchDef, node: &Node, doc: &[u8], stats: &mut Stats) -> Res
     let Some(all) = look(def, node, doc, false)? else { return Ok(()) };
     work::spend(all.iter().map(|s| 1 + s.len / 8).sum())?;
     for s in all {
+        if !stats.fields.contains_key(&s.path) {
+            stats.size += s.path.len() + 100;
+        }
         let f = stats.fields.entry(s.path.clone()).or_default();
         f.0 += 1;
         f.1 += s.len as u64;
         for (word, freq) in s.found {
             if freq > 0.0 {
-                *stats.words.entry((s.path.clone(), word)).or_default() += 1;
+                let more = s.path.len() + word.len() + 140;
+                let n = stats.words.entry((s.path.clone(), word)).or_default();
+                stats.size += if *n == 0 { more } else { 0 };
+                *n += 1;
             }
         }
     }
@@ -641,11 +695,12 @@ fn ordered(a: &El, b: &El) -> Option<Ordering> {
     same.then(|| a.cmp(b))
 }
 /// The values of a path that a mapping for their type has indexed, with strings as their tokens hold them.
-fn indexed(def: &SearchDef, doc: &[u8], spec: &PathSpec) -> Vec<V<'static>> {
+fn indexed(def: &SearchDef, doc: &[u8], spec: &PathSpec) -> Res<Vec<V<'static>>> {
     let mut out = vec![];
-    for path in concrete(doc, spec) {
+    for (path, values) in concrete(doc, spec)? {
         let types = def.at(&path);
-        for v in values(doc, &path) {
+        for v in values {
+            work::spend(1 + v.v.len() / 64)?;
             let found = types.iter().find_map(|f| match (f, v.t) {
                 (Field::Token { lower: true }, STR) => v.as_str().map(|s| V::str(&s.to_lowercase())),
                 (Field::Token { lower: false }, STR) | (Field::Number, DOUBLE | I32 | I64 | DEC) | (Field::Date, DATE) | (Field::Boolean, BOOL) | (Field::Id, OID) | (Field::Uuid, BIN) => Some(V::of(v).owned()),
@@ -655,7 +710,18 @@ fn indexed(def: &SearchDef, doc: &[u8], spec: &PathSpec) -> Vec<V<'static>> {
             out.extend(found);
         }
     }
-    out
+    Ok(out)
+}
+/// Is there such a value in one of the fields?
+fn any_indexed(def: &SearchDef, doc: &[u8], paths: &[PathSpec], is: impl Fn(&V) -> Res<bool>) -> Res<bool> {
+    for p in paths {
+        for v in indexed(def, doc, p)? {
+            if is(&v)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 /// The score of a document, or None if the operator doesn't find it.
 pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mut Option<Marks>) -> Res<Option<f64>> {
@@ -671,7 +737,7 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
                     None => s.found.iter().filter(|f| f.1 > 0.0).map(|f| stats.idf(&s.path, &f.0) * stats.weigh(&s.path, f.1, s.len)).sum(),
                 };
                 *sum.get_or_insert(0.0) += part;
-                if let Some(m) = marks {
+                if let Some(m) = marks.as_mut().filter(|m| m.len() < MOST_MARKS) {
                     m.extend(s.marks);
                 }
             }
@@ -680,11 +746,12 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
         Kind::Pattern { paths, patterns, analyzed } => {
             let mut hit = false;
             for spec in paths {
-                for path in concrete(doc, spec) {
+                for (path, values) in concrete(doc, spec)? {
                     let types = def.at(&path);
                     let token = types.iter().find_map(|f| if let Field::Token { lower } = f { Some(*lower) } else { None });
                     let text = textual(def, &path, spec.multi.as_deref());
-                    for s in values(doc, &path).iter().filter_map(|e| e.as_str()) {
+                    for s in values.iter().filter_map(|e| e.as_str()) {
+                        work::spend(1 + s.len() / 8 * patterns.len())?;
                         let fits = |w: &str| patterns.iter().any(|p| p.is_match(w));
                         hit |= match (token, text) {
                             (Some(lower), _) => fits(&if lower { s.to_lowercase() } else { s.to_string() }),
@@ -698,13 +765,19 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
             }
             hit.then_some(1.0)
         }
-        Kind::Equals { paths, values: wanted } => paths.iter().any(|p| indexed(def, doc, p).iter().any(|v| wanted.iter().any(|w| ordered(&v.el(), &w.el()) == Some(Ordering::Equal)))).then_some(1.0),
+        Kind::Equals { paths, values: wanted } => {
+            let is = |v: &V| {
+                work::spend(wanted.len() / 2)?;
+                Ok(wanted.iter().any(|w| ordered(&v.el(), &w.el()) == Some(Ordering::Equal)))
+            };
+            any_indexed(def, doc, paths, is)?.then_some(1.0)
+        }
         Kind::Range { paths, ends } => {
             let inside = |v: &V| {
                 let is = |end: &Option<V>, ok: fn(Ordering) -> bool| end.as_ref().is_none_or(|e| ordered(&v.el(), &e.el()).is_some_and(ok));
                 is(&ends[0], |o| o.is_gt()) && is(&ends[1], |o| o.is_ge()) && is(&ends[2], |o| o.is_lt()) && is(&ends[3], |o| o.is_le())
             };
-            paths.iter().any(|p| indexed(def, doc, p).iter().any(inside)).then_some(1.0)
+            any_indexed(def, doc, paths, |v| Ok(inside(v)))?.then_some(1.0)
         }
         Kind::Near { paths, origin, pivot, date } => {
             let away = |v: &V| {
@@ -715,9 +788,13 @@ pub fn score(def: &SearchDef, node: &Node, doc: &[u8], stats: &Stats, marks: &mu
                 };
                 Some((x - origin).abs())
             };
-            paths.iter().flat_map(|p| indexed(def, doc, p)).filter_map(|v| away(&v)).min_by(f64::total_cmp).map(|d| pivot / (pivot + d))
+            let mut all = vec![];
+            for p in paths {
+                all.extend(indexed(def, doc, p)?.iter().filter_map(away));
+            }
+            all.into_iter().min_by(f64::total_cmp).map(|d| pivot / (pivot + d))
         }
-        Kind::Exists { path } => (!def.at(path).is_empty() && !values(doc, path).is_empty()).then_some(1.0),
+        Kind::Exists { path } => (!def.at(path).is_empty() && !values_at(doc, path)?.is_empty()).then_some(1.0),
         Kind::Compound { must, not, should, filter, least } => {
             let mut sum = 0.0;
             for n in filter {

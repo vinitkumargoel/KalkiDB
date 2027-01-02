@@ -177,7 +177,8 @@ impl Watch {
     /// What time it is. None: the clock was set, so nobody knows how old anything is.
     fn now(&self) -> Option<i64> {
         let now = now_ms();
-        ((now - self.1 - self.0.elapsed().as_millis() as i64).abs() <= SET).then_some(now)
+        // (one that is ahead counts as little as for locks)
+        ((now - self.1 - self.0.elapsed().as_millis() as i64).abs() <= SET).then(|| now.min(locks::now()))
     }
 }
 
@@ -207,10 +208,9 @@ impl Runs {
     /// and if that is a mistake somebody needs the time to see it.
     pub fn clock_was_set(&mut self, by: i64) {
         self.end();
-        let far = by > super::DAY;
-        self.next = self.next.max(Instant::now() + self.times.margin * if far { 24 } else { 1 });
-        if far {
-            say('W', "STORAGE", &format!("the clock has gone on by {} days at once. Rules that delete old files wait for a day, in case it is wrong", by / super::DAY));
+        self.next = self.next.max(Instant::now() + self.times.margin);
+        if by > super::DAY {
+            say('W', "STORAGE", &format!("the clock has gone on by {} days at once. For a day, rules that delete old files go by what time it was before, in case it is wrong", by / super::DAY));
         }
     }
     /// Does a little of what there is to do, if it is time. Gives how long to rest before it goes on, or None if there is nothing more.
@@ -219,12 +219,6 @@ impl Runs {
             return None;
         }
         let start = Instant::now();
-        // (small steps ahead end up as far as a large one)
-        let ahead = now_ms() - locks::now();
-        if ahead > super::DAY {
-            self.clock_was_set(ahead);
-            return None;
-        }
         if others::elsewhere(srv).is_some() {
             // (the member that is primary now has begun its own)
             self.end();

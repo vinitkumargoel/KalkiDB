@@ -103,6 +103,7 @@ impl Tending {
             let _ = numbers::counted(&self.srv);
         }
         let (mut looked, mut more, mut clock) = (Instant::now(), false, (Instant::now(), now_ms()));
+        let mut kept: Option<Instant> = None;
         let (mut rules, mut rest) = (rules::Runs::new(self.times, self.start), None);
         while !self.srv.quit.load(Acquire) {
             std::thread::park_timeout(if more { Duration::from_millis(10) } else { rest.unwrap_or(Duration::from_secs(1)) });
@@ -117,6 +118,10 @@ impl Tending {
             locks::now();
             if self.srv.repl.is_none() {
                 clock::watch(false); // (in a replica set replication/look.rs does that)
+                if kept.is_none_or(|k| k.elapsed() > Duration::from_secs(60)) {
+                    self.srv.db.keep_time();
+                    kept = Some(Instant::now());
+                }
             }
             // while somebody copies the data directory, it rests
             if gate::shut() {

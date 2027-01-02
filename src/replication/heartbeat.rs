@@ -52,6 +52,11 @@ impl Repl {
         if let Some(why) = st.copies.failed.as_ref().or(st.copies.waits.as_ref()) {
             o.str("info", why);
         }
+        if st.role == Role::Primary {
+            // (see clock::told)
+            o.date("clock", crate::base::clock::as_logged());
+            o.date("careful", crate::base::clock::careful());
+        }
         o.raw(OID, b"process", &self.process);
         o.bool("data", !log.empty());
         o.bool("small", true);
@@ -130,6 +135,10 @@ impl Repl {
         let was = x.role;
         x.role = Role::from(opt_int(d, "state", 6));
         x.term = opt_int(d, "term", -1);
+        if x.role == Role::Primary && x.term == term && st.role != Role::Primary {
+            let time = |k: &str| get(d, k.as_bytes()).filter(|e| e.t == DATE).map_or(0, |e| e.millis());
+            crate::base::clock::told(time("clock"), time("careful"));
+        }
         x.config = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
         (x.applied, x.durable) = (get_stamp(d, "applied"), get_stamp(d, "durable"));
         if ends.is_some_and(|e| order(&x.applied) > order(&e)) {

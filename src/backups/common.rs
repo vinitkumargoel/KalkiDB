@@ -3,7 +3,7 @@
 //! Every message in a cluster carries the newest optime its sender knows, and whoever gets it writes only later ones. So what is
 //! from before one optime on all sets never lacks what it came from: it is what the cluster would have if all of it had lost
 //! power at that moment.
-use crate::backups::archive::{Archive, Full, Line, Span, cut_off, spans, writer_of, wrong};
+use crate::backups::archive::{Archive, Full, Line, Part, Span, cut_off, spans, writer_of, wrong};
 use crate::backups::moment::{Before, second_of, wall};
 use crate::backups::tool::time;
 use crate::replication::records::get_recs;
@@ -47,6 +47,8 @@ pub(super) struct Place {
 /// One history of a set.
 struct Past {
     line: Line,
+    /// The cluster that it began in.
+    cluster: Option<Vec<u8>>,
     fulls: Vec<Full>,
     /// Where it began, whatever has been deleted of it since.
     began: u64,
@@ -69,9 +71,22 @@ impl Set {
         let (mut pasts, mut cut) = (vec![], None);
         // what is later than this belongs to a newer one
         let mut upto = u64::MAX;
-        for (i, line) in p.archive.lines()?.into_iter().rev().enumerate() {
+        let mut lines = vec![];
+        for line in p.archive.lines()?.into_iter().rev() {
             let said = p.archive.saved_to(&line.id).unwrap_or(None);
             let (fulls, parts) = (p.archive.fulls(&line.id)?, p.archive.parts(&line.id)?);
+            lines.push((line, said, fulls, parts));
+        }
+        // The one that began last is the one that goes on. But not if it has ended and another one goes on without it: then a server with the same
+        // options was only there for a while, as to try a restore
+        let ends = |x: &(Line, Option<Stamp>, Vec<Full>, Vec<Part>)| x.3.last().map_or(0, |p| p.to.ts >> 32);
+        let on = lines.iter().enumerate().max_by_key(|(i, x)| (ends(x), std::cmp::Reverse(*i))).map_or(0, |x| x.0);
+        if on > 0 && ends(&lines[on]) > ends(&lines[0]) + LATE {
+            println!("WARNING: {} has another line, {}, which began later than {} and has ended while that one goes on. It is taken for a try, and the other one for the line that counts", p.at, lines[0].0.id, lines[on].0.id);
+            let x = lines.remove(on);
+            lines.insert(0, x);
+        }
+        for (i, (line, said, fulls, parts)) in lines.into_iter().enumerate() {
             let spans = spans(&fulls, &parts);
             if let (0, Some(to), Some(s)) = (i, cut_off(&spans, &parts, said), spans.last()) {
                 cut = Some((s.to.ts, to.ts));
@@ -80,7 +95,7 @@ impl Set {
             upto = spans.first().map_or(upto, |s| upto.min(s.from.ts + 1));
             let (from, end) = (spans.first().map_or(u64::MAX, |s| s.from.ts), spans.last().map_or(0, |s| s.to.ts));
             let began = if line.first > 0 { line.first } else { parts.first().map_or(from, |p| from.min(p.from.ts)) };
-            pasts.push(Past { line, began, fulls, end, moments });
+            pasts.push(Past { cluster: p.archive.cluster(&line.id), line, began, fulls, end, moments });
         }
         if pasts.iter().all(|x| x.moments.is_empty()) {
             return Err(wrong(format!("{} holds no full backup yet with the changes after it", p.at)));
@@ -262,9 +277,12 @@ fn apart(sets: &[Set], pasts: &[usize]) -> Option<Apart> {
     }
     // how often it has been brought back to a moment: when all sets are restored to one again, each of them has been once more
     let times = |p: &Past, t: u64| p.line.back.iter().flatten().filter(|x| x.to == t).map(|x| x.again).max().unwrap_or(0);
+    // (those that began in one cluster are of one past, however often each has been brought back)
+    let together = |a: usize, b: usize| line(a).cluster.is_some() && line(a).cluster == line(b).cluster;
     let of = |b: usize, to: u64, again: u32| {
-        // (a shard that came later was never brought back to it)
-        let old = |a: usize| a != b && times(line(a), to) < again && line(a).began < line(b).began;
+        // A shard that came later was never brought back to it. What counts is when this set first was: it may have been restored again since, for itself
+        let first = sets[b].pasts.iter().filter(|p| times(p, to) >= again).map(|p| p.began).min().unwrap_or(line(b).began);
+        let old = |a: usize| a != b && times(line(a), to) < again && line(a).began < first && !together(a, b);
         if !(0..sets.len()).any(old) {
             return None;
         }

@@ -322,7 +322,15 @@ impl Cur {
                         // a stream that has come to its end says so in the next batch
                         break a.tails() || !a.finished();
                     }
-                    let Some(d) = a.next(&mut env, n - i).map_err(|e| e.during(cmd, &self.ns))? else { break a.dry };
+                    let d = match a.next(&mut env, n - i) {
+                        Ok(Some(d)) => d,
+                        Ok(None) => break a.dry,
+                        Err(e) if i > 0 => {
+                            a.keep(e).map_err(|e| e.during(cmd, &self.ns))?;
+                            break true;
+                        }
+                        Err(e) => return Err(e.during(cmd, &self.ns)),
+                    };
                     if i > 0 && full(o, d.len()) {
                         break true;
                     }

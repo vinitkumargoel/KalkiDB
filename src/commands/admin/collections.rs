@@ -163,6 +163,12 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let over = opt_bool(cx.body, "dropTarget", false);
     let (own, other) = (uuid_asked(cx, "collectionUUID"), uuid_asked(cx, "dropTarget"));
     let fits = |c: &Coll, old: Option<(&Coll, &Data)>| own.is_none_or(|u| u == c.uuid) && other.is_none_or(|u| old.is_some_and(|o| o.0.uuid == u));
+    if let (Some((fd, fc)), Some((td, tc))) = (from.split_once('.'), to.split_once('.'))
+        && cx.srv.db.any(from)?.is_some()
+        && (over || cx.srv.db.any(to)?.is_none())
+    {
+        crate::doors::agents::copied(cx.srv, &[(fd.into(), fc.into())], (td, tc), true)?;
+    }
     cx.srv.db.rename_when(from, to, over, &|c, old| if fits(c, old) { Ok(()) } else { err(COLLECTION_UUID_MISMATCH, "Collection UUID does not match that specified") })?;
     if over { search_defs::tidy(&cx.srv.db) } else { Ok(()) }
 }

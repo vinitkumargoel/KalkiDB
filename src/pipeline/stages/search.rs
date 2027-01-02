@@ -9,7 +9,7 @@ use crate::search::{def::SearchDef, text::{self, Marks, Node, Stats}};
 use crate::storage::search_defs::{self as defs, Info};
 use crate::types::bson::*;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod nearest;
 use nearest::Nearest;
@@ -328,21 +328,25 @@ impl Asked {
         Ok(q)
     }
     /// Reads the collection once to count, if any score needs that.
-    fn stats(&self, env: &mut Env, coll: &str, def: &SearchDef) -> Res<Stats> {
+    fn stats(&self, env: &mut Env, coll: &str, def: &SearchDef, mem: &mut Mem) -> Res<Stats> {
         let mut stats = Stats::default();
         if text::counts(&self.node) {
-            scan(env, coll, None, &mut |d| text::count(def, &self.node, d, &mut stats))?;
+            scan(env, coll, None, &mut |d| {
+                let was = stats.size;
+                text::count(def, &self.node, d, &mut stats)?;
+                if stats.size > was { mem.grow((stats.size - was) as isize) } else { Ok(()) }
+            })?;
         }
         Ok(stats)
     }
     fn run(&self, env: &mut Env, coll: &str, def: &SearchDef, top: usize, mem: &mut Mem, sink: &mut Sink) -> Res<()> {
-        let stats = self.stats(env, coll, def)?;
+        let stats = self.stats(env, coll, def, mem)?;
         let mut best = Best::new(top, self.sort.clone());
         let mut at = 0;
         scan(env, coll, None, &mut |d| {
             let mut marks = (!self.highlight.is_empty()).then(Marks::new);
             if let Some(score) = text::score(def, &self.node, d, &stats, &mut marks)? {
-                let marks = marks.map(|m| highlights(d, m, &self.highlight));
+                let marks = marks.map(|m| highlights(d, m, &self.highlight)).transpose()?;
                 best.add(score, at, d, marks, mem)?;
                 at += 1;
             }
@@ -362,8 +366,9 @@ impl Asked {
             n += 1;
             for (f, tally) in self.facets.iter().zip(&mut tallies) {
                 // a document counts once in each bucket
-                let mut seen: Vec<Vec<u8>> = vec![];
-                for v in text::values(d, &f.path) {
+                let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                for v in text::values_at(d, &f.path)? {
+                    work::spend(1 + v.v.len() / 32)?;
                     let Some(id) = f.bucket(&v) else { continue };
                     let mut key = vec![id.t];
                     key.extend_from_slice(&id.b);
@@ -372,7 +377,7 @@ impl Asked {
                             mem.grow((key.len() * 2 + 64) as isize)?;
                         }
                         tally.entry(key.clone()).or_insert((id, 0)).1 += 1;
-                        seen.push(key);
+                        seen.insert(key);
                     }
                 }
             }
@@ -449,16 +454,22 @@ impl Facet {
     }
 }
 /// The value of `searchHighlights`: for each string with words that were found, a piece of it around them, cut into hits and the rest.
-fn highlights(doc: &[u8], mut marks: Marks, wanted: &[String]) -> Vec<u8> {
+fn highlights(doc: &[u8], mut marks: Marks, wanted: &[String]) -> Res<Vec<u8>> {
     const AROUND: usize = 100;
     marks.retain(|m| wanted.iter().any(|w| w == &m.0 || w.strip_suffix('*').is_some_and(|p| m.0.starts_with(p))));
+    work::spend(marks.len())?;
     marks.sort();
     marks.dedup();
     let mut o = vec![];
     let a = o.begin();
     let mut n = 0;
+    let mut strings: (&str, Vec<&str>) = ("", vec![]);
     for group in marks.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let strings: Vec<&str> = text::values(doc, &group[0].0).iter().filter_map(|e| e.as_str()).collect();
+        work::spend(4 + group.len())?;
+        if strings.0 != group[0].0 || n == 0 {
+            strings = (&group[0].0, text::values_at(doc, &group[0].0)?.iter().filter_map(|e| e.as_str()).collect());
+        }
+        let strings = &strings.1;
         let Some(s) = strings.get(group[0].1) else { continue };
         let floor = |mut i: usize| {
             while !s.is_char_boundary(i) {
@@ -498,5 +509,5 @@ fn highlights(doc: &[u8], mut marks: Marks, wanted: &[String]) -> Vec<u8> {
         o.end(d);
     }
     o.end(a);
-    o
+    Ok(o)
 }

@@ -34,6 +34,8 @@ use std::sync::Arc;
 
 /// The newest form of an archive that this program knows.
 const FORMAT: i64 = 1;
+/// What some systems put at the top of each disk.
+const LOST: &str = "lost+found";
 /// The fields of a line for `Line::back`: the moments, and, if one of them isn't the first try, the number of each.
 pub(super) const BACK: &str = "back";
 pub(super) const TRIES: &str = "tries";
@@ -167,6 +169,10 @@ impl Piece {
 pub(super) fn writer_of(line: &str) -> String {
     format!("lines/{line}/writer")
 }
+/// Says which cluster a line is of.
+pub(super) fn cluster_of(line: &str) -> String {
+    format!("lines/{line}/cluster")
+}
 /// What `Archive::whole` gives, out of that document.
 pub(super) fn whole_of(d: &[u8]) -> Option<Stamp> {
     get(d, WHOLE.as_bytes()).map(|_| get_stamp(d, WHOLE))
@@ -199,7 +205,7 @@ impl Archive {
                 if there.iter().any(|g| g == "lines") {
                     return Err(wrong(format!("the file \"archive\" is missing in {at}, and without it the rest can't be used. It was deleted there, or not everything was copied")));
                 }
-                if there.iter().any(|g| g != "lost+found") {
+                if there.iter().any(|g| g != LOST) {
                     return Err(wrong(format!("{at} holds other files and no backup. Give a place of its own")));
                 }
                 return Ok(None);
@@ -250,7 +256,7 @@ impl Archive {
     }
     /// Notes which secret this archive is made with, if that is still open: whoever began it may have been stopped before it did.
     pub(super) fn settle(vault: &Vault) -> io::Result<()> {
-        if vault.key.is_none() || !matches!(vault.place.get("key"), Err(e) if e.kind() == io::ErrorKind::NotFound) || !vault.place.groups("")?.is_empty() {
+        if vault.key.is_none() || !matches!(vault.place.get("key"), Err(e) if e.kind() == io::ErrorKind::NotFound) || vault.place.groups("")?.iter().any(|g| g != LOST) {
             return Ok(());
         }
         let mut b = vec![];
@@ -396,6 +402,10 @@ impl Archive {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             r => r.map(|d| Some(get_stamp(&d, "end"))),
         }
+    }
+    /// The cluster that this line began in, as the id of its config servers' set. None: it doesn't say.
+    pub(super) fn cluster(&self, line: &str) -> Option<Vec<u8>> {
+        get(&self.vault.get_doc(&cluster_of(line)).ok()?, b"config").and_then(|e| e.v.get(5..)).map(<[u8]>::to_vec)
     }
     /// By the clock of the server, up to when everything is here, even if nothing has changed for a while.
     pub(super) fn told(&self, line: &str) -> i64 {

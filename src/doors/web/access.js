@@ -357,9 +357,10 @@ const MODES = { off: "No", ask: "After approval", allow: "Yes" };
 const modes = a => ACTS.map(([k]) => a.may?.[k] || "off"), writesOf = a => a.access.flatMap(modes);
 const ABLE = { insert: "add", update: "change", delete: "delete", create: "create", drop: "drop" };
 /** What an agent may do in one place. */
-function shortMay(x) { const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask"); return [yes ? `Read, ${yes}` : ask ? "Read" : "Read only", ask && `asks to ${ask}`, x.hide.length && `${x.hide.join(", ")} hidden`].filter(Boolean).join(" · ") }
+function shortMay(x) { if (x.closed) return "Can't read it"; const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask"); return [yes ? `Read, ${yes}` : ask ? "Read" : "Read only", ask && `asks to ${ask}`, x.hide.length && `${x.hide.join(", ")} hidden`].filter(Boolean).join(" · ") }
 /** What an agent may do in one place, as words on tints: what it may, what it asks for, and what it never sees. */
 function mayTags(x) {
+  if (x.closed) return `<span class="a-mays">${badge("Can't read it")}</span>`;
   const m = modes(x), of = k => ACTS.filter((_, i) => m[i] === k).map(([a]) => ABLE[a]).join(", "), yes = of("allow"), ask = of("ask");
   return `<span class="a-mays">${badge(yes ? `Read, ${yes}` : "Read")}${ask ? badge(`Asks to ${ask}`, "info") : ""}${x.hide.length ? badge(`${many(x.hide.length, "field")} hidden`) : ""}</span>`;
 }
@@ -391,8 +392,8 @@ function agents() {
 }
 /** One collection or database in the form of an agent, and the fields it doesn't get. */
 const placeRow = (a = {}) => {
-  const mode = modes(a), kind = mode.every(m => m === "off") ? "off" : mode.every(m => m === "ask") ? "ask" : "own";
-  return `<div class="place a-place agent"><label>Collection<select name="place">${placeOptions(nowOf(a), c => c === "system.profile")}</select></label><label>Changes<select name="write" data-write><option value="off" ${kind === "off" ? "selected" : ""}>Read only</option><option value="ask" ${kind === "ask" ? "selected" : ""}>Ask me before every change</option><option value="own" ${kind === "own" ? "selected" : ""}>Choose for each kind</option></select></label>${removeRow}
+  const mode = modes(a), kind = a.closed ? "closed" : mode.every(m => m === "off") ? "off" : mode.every(m => m === "ask") ? "ask" : "own";
+  return `<div class="place a-place agent"><label>Collection<select name="place">${placeOptions(nowOf(a), c => c === "system.profile")}</select></label><label>Changes<select name="write" data-write><option value="off" ${kind === "off" ? "selected" : ""}>Read only</option><option value="ask" ${kind === "ask" ? "selected" : ""}>Ask me before every change</option><option value="own" ${kind === "own" ? "selected" : ""}>Choose for each kind</option><option value="closed" ${kind === "closed" ? "selected" : ""}>Can't read it</option></select></label>${removeRow}
 <div class="acts" ${kind === "own" ? "" : "hidden"}>${ACTS.map(([k, t], i) => `<label><span>${t}</span><select name="may-${k}">${Object.entries(MODES).filter(([m]) => k !== "drop" || m !== "allow").map(([m, w]) => `<option value="${m}" ${mode[i] === m ? "selected" : ""}>${w}</option>`).join("")}</select></label>`).join("")}</div>
 <label class="a-hide">Hidden fields<input name="hide" value="${esc((a.hide || []).join(", "))}" placeholder="email, card.number" spellcheck="false" autocomplete="off"></label></div>`;
 };
@@ -406,7 +407,7 @@ ${expiryBlock(a.expires)}
 const words = s => s.split(",").map(x => x.trim()).filter(Boolean);
 function agentFrom(f) {
   const hide = f.getAll("hide"), write = f.getAll("write"), each = ACTS.map(([k]) => f.getAll(`may-${k}`));
-  const access = f.getAll("place").map((p, i) => { const [db, coll] = refs(p); return { db, ...coll && { coll }, hide: words(hide[i]), may: Object.fromEntries(ACTS.map(([k], n) => [k, write[i] === "own" ? each[n][i] : write[i]])) } }).filter(a => a.db);
+  const access = f.getAll("place").map((p, i) => { const [db, coll] = refs(p); return { db, ...coll && { coll }, ...write[i] === "closed" && { closed: true }, hide: write[i] === "closed" ? [] : words(hide[i]), may: Object.fromEntries(ACTS.map(([k], n) => [k, write[i] === "own" ? each[n][i] : write[i] === "closed" ? "off" : write[i]])) } }).filter(a => a.db);
   const o = { label: f.get("label"), access, limits: limitsFrom(f, LIMITS, 5), from: words(f.get("from")) };
   for (const k of ["perf", "values", "log", "scans"]) o[k] = !!f.get(k);
   if (o.values && !o.perf) throw Error("Values in slow queries need \"How the server performs\" too.");

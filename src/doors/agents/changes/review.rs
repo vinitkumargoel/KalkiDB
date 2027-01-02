@@ -1,7 +1,7 @@
 //! What the dashboard shows of the trail, and what a person decides there about changes that wait.
 use super::make::{Change, make};
 use super::trail::{MAX_DOC, array, boot, days, list, rows, set, text, tidy};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server, Session};
 use crate::commands::rights::On;
@@ -112,7 +112,7 @@ fn decide(srv: &Server, sess: &mut Session, by: &str, body: &[u8], yes: bool, o:
         o.str("_id", id);
         o.str("state", "waiting");
     });
-    let now = now_ms();
+    let now = dated();
     let mark = |o: &mut Vec<u8>, begun: bool| {
         o.str("_id", id);
         o.str("state", "running");

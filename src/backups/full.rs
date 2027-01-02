@@ -270,7 +270,9 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
     let fulls = a.fulls(line)?;
     let Some(first) = oldest(&fulls.iter().map(|f| (f.wall, (f.end.ts >> 32) as i64 * 1000)).collect::<Vec<_>>(), careful(), (k.plan.keep * DAY as f64) as i64, (k.plan.full * HOUR) as i64) else { return Ok(()) };
     let mut theirs = HashSet::new();
+    let mut named = HashSet::new();
     for f in &fulls[..first] {
+        named.extend(a.pieces(&f.name).into_iter().flatten().map(|p| object_of(&p.name)));
         if at_once && (srv.repl.is_none() || is_writer(k, srv, line)) {
             theirs.extend(a.pieces(&f.name).into_iter().flatten().map(|p| object_of(&p.name)));
         }
@@ -290,14 +292,22 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
     for l in &lists[..old] {
         a.vault.place.delete(&l.1)?;
     }
-    let mut used = HashSet::new();
+    let (mut used, mut broken) = (HashSet::new(), vec![]);
     for l in a.vault.place.groups("lines/")? {
         for f in a.fulls(&l)? {
-            used.extend(a.pieces(&f.name)?.into_iter().map(|p| object_of(&p.name)));
+            match a.pieces(&f.name) {
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => broken.push(f.name),
+                r => used.extend(r?.into_iter().map(|p| object_of(&p.name))),
+            }
         }
     }
+    // What a list that is damaged names nobody knows, so only what is known to have belonged to one of those that have gone is deleted
+    let known = |n: &String| broken.is_empty() || named.contains(n);
+    if let Some(b) = broken.first() {
+        crate::base::report::say('W', "BACKUP", &format!("the full backup {b} is damaged and can't be restored{}. Some files that are not needed any more stay as long as it is there: delete it, or the folder of its line if nobody needs that", if broken.len() > 1 { format!(", and {} more", broken.len() - 1) } else { String::new() }));
+    }
     for i in a.vault.place.list("files/")? {
-        if !used.contains(&i.name) && (theirs.contains(&i.name) || careful() - i.at > LOOSE) {
+        if !used.contains(&i.name) && known(&i.name) && (theirs.contains(&i.name) || careful() - i.at > LOOSE) {
             a.vault.place.delete(&i.name)?;
         }
     }

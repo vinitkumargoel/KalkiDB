@@ -357,6 +357,10 @@ impl Coll {
                 let doc = d.doc(log, rid).unwrap_or(EMPTY);
                 r = Data::check_unique(pick(&mut d, name).unwrap(), &k.v, rid, &self.ns, doc);
             }
+            // (once it is to stop, what was read last may have been read in part)
+            if r.is_ok() && to == end {
+                r = work::check();
+            }
             if r.is_ok() && to == end {
                 let i = pick(&mut d, name).unwrap();
                 (i.upto, i.made) = (NO_RID, log.last().ts);

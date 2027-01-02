@@ -349,7 +349,8 @@ impl Grid {
     /// than circles are not narrowed.
     pub fn cover(&self, s: &Shape, max: usize) -> Vec<(u64, u64)> {
         let size = self.max - self.min;
-        let slack = size * 1e-12;
+        // (what lies far from zero is known less well)
+        let slack = size * 1e-12 + self.min.abs().max(self.max.abs()) * 16.0 * f64::EPSILON;
         let rects = if let Cap(c) = s { degrees(c) } else { vec![] };
         // 0: apart, 1: touching, 2: the square is all inside
         let look = |lo: P2, hi: P2| -> u8 {
@@ -369,7 +370,7 @@ impl Grid {
                 Circle(c, r) => {
                     let near: P2 = std::array::from_fn(|i| c[i].clamp(lo[i], hi[i]));
                     let far: P2 = std::array::from_fn(|i| if (c[i] - lo[i]).abs() > (hi[i] - c[i]).abs() { lo[i] } else { hi[i] });
-                    let r = (r * (1.0 + 1e-12), r * (1.0 - 1e-12));
+                    let r = (r * (1.0 + 1e-12) + slack, r * (1.0 - 1e-12) - slack);
                     if flat_distance(*c, near) > r.0 { 0 } else { 1 + (flat_distance(*c, far) < r.1) as u8 }
                 }
                 Flat(v) => {

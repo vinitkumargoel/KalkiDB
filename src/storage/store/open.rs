@@ -282,6 +282,15 @@ pub(super) fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
     f.try_lock().map_err(|_| io::Error::other("another server or application is using this directory"))?;
     Ok(f)
 }
+/// The file above is also where the latest time is kept that this database has seen, as the time of its last change: a server that is started twice
+/// while the clock is behind would know only of the first start.
+fn last_time(lock: &std::fs::File) -> i64 {
+    lock.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+}
+fn keep_time(lock: &std::fs::File, ms: i64) {
+    // (where files have no such time, the next start knows less)
+    _ = lock.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64));
+}
 /// The error for a catalog that can't be right.
 fn odd(m: &str) -> io::Error {
     io::Error::other(format!("catalog: {m}"))
@@ -508,6 +517,13 @@ impl Db {
         // SAFETY: nobody uses the file here again, see above.
         unsafe { libc::close(std::os::fd::AsRawFd::as_raw_fd(&self.lock)) };
     }
+    /// Keeps the latest time that is known for the next start, see last_time().
+    pub fn keep_time(&self) {
+        let ms = crate::base::clock::latest();
+        if ms > 0 {
+            keep_time(&self.lock, ms);
+        }
+    }
     /// Opens the data in a directory. `repl`: as a member of a replica set. `cut`: first undoes everything newer than that optime.
     pub fn open(dir: &str, repl: bool, cut: Option<u64>) -> io::Result<Arc<Db>> {
         crate::base::sys::private_dirs(dir.as_ref())?;
@@ -548,6 +564,9 @@ impl Db {
         };
         cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
         cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
+        if log.clock() == 0 {
+            crate::base::clock::been(last_time(&lock));
+        }
         let blobs = crate::storage::blobs::Blobs::open(at)?;
         let db = Db::of(dir, lock, log, blobs, cat, past, sessions, stored.ts);
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {

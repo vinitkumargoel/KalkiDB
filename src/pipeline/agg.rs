@@ -24,6 +24,9 @@ pub struct Agg {
     token: Option<Token>,
     /// That of the event which `next` showed and nobody took yet.
     next: Option<Token>,
+    /// What went wrong behind the events that are ready, which come first: who never gets them is never told that they are there, and each new
+    /// stream from in front of them fails in the same way.
+    failed: Option<Err>,
     /// Documents from a source stage.
     input: Arc<Vec<u8>>,
     pub(super) pipe: Pipe,
@@ -81,7 +84,7 @@ pub(super) const KEPT: usize = 64 << 10;
 impl Agg {
     /// These stages, with nothing to read.
     fn new(stages: Vec<Stage>) -> Agg {
-        Agg { cursor: None, feed: None, dry: false, since: None, turn: TURN, more: false, token: None, next: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
+        Agg { cursor: None, feed: None, dry: false, since: None, turn: TURN, more: false, token: None, next: None, failed: None, input: Arc::default(), pipe: Pipe::new(stages), aside: false, covered: false, counted: None, moved: false, pos: 0, given: 0, done: false, lead: false, tells: false }
     }
     /// Runs stages over what comes from there.
     pub fn follow(feed: Box<dyn Feed>, mut stages: Vec<Stage>) -> Res<Agg> {
@@ -266,14 +269,19 @@ impl Agg {
             (self.since, self.turn) = (Some(Instant::now()), turn());
         }
         let most = self.turn;
-        let Agg { feed: Some(source), pipe, dry, since: Some(since), .. } = self else { return Ok(true) };
+        let Agg { feed: Some(source), pipe, dry, failed, since: Some(since), .. } = self else { return Ok(true) };
         let mut end = pipe.closed;
         source.want(goal.docs.saturating_sub(pipe.out.n));
         while !end && goal.wants(&pipe.out) {
             let mut part = vec![];
             let begun = since.elapsed();
-            let step = source.fill(env, &mut part)?;
-            push(pipe, &part, source.tagged(), env)?;
+            let step = match source.fill(env, &mut part).and_then(|s| push(pipe, &part, source.tagged(), env).map(|_| s)) {
+                Err(e) if source.waits() && lasts(&e) && !pipe.out.buf.is_empty() => {
+                    *failed = Some(e);
+                    return Ok(false);
+                }
+                r => r?,
+            };
             if since.elapsed() - begun > LONG {
                 source.slow();
             }
@@ -343,6 +351,9 @@ impl Agg {
                 self.token = self.feed.as_ref().and_then(|f| f.token()).max(self.token.take());
                 return Ok(None);
             }
+            if let Some(e) = self.failed.take() {
+                return Err(e);
+            }
             self.pipe.out.buf.clear();
             self.pipe.out.mem.set(0)?;
             self.pos = 0;
@@ -363,6 +374,16 @@ impl Agg {
             self.next = Some(t);
         }
         Ok(Some(d))
+    }
+    /// Keeps a failure for the next batch, if it is one that a stream ends with. This one has events that the client has yet to get.
+    pub fn keep(&mut self, e: Err) -> Res<()> {
+        if !self.tails() || !lasts(&e) {
+            return Err(e);
+        }
+        (self.failed, self.next) = (Some(e), None);
+        self.pipe.out.buf.clear();
+        self.pos = 0;
+        Ok(())
     }
     /// What is known of the document that next() gave.
     pub fn known(&self) -> &[u8] {
@@ -426,6 +447,10 @@ pub(super) fn asked(stages: &mut Vec<Stage>) -> u8 {
         asks == 0
     });
     all
+}
+/// Would the same go wrong again? Whoever is interrupted, or has to run elsewhere, can go on.
+fn lasts(e: &Err) -> bool {
+    e.code != OFFLOAD && !matches!(e.code, TIMEOUT | INTERRUPTED | INTERRUPTED_AT_SHUTDOWN | INTERRUPTED_DUE_TO_REPL_STATE_CHANGE | CURSOR_KILLED | NOT_PRIMARY | STEPPED_DOWN)
 }
 /// How much is to be ready.
 struct Goal {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 
 mod authorities;
-use authorities::{Each, List, Roots};
+use authorities::{Each, List, Listed, Roots};
 
 const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
@@ -31,6 +31,9 @@ pub struct Options {
     pub password: String,
     pub ca: String,
     pub crl: String,
+    /// The files that the passwords came from, if not from the command line: a new key may have a new one.
+    pub password_from: String,
+    pub member_password_from: String,
     /// The certificate for other members and who signs theirs. A client is checked against that authority when there is one.
     pub member: String,
     pub member_password: String,
@@ -88,11 +91,12 @@ impl Options {
             "CertificateKeyFilePassword" if self.password.is_empty() => self.password = val(),
             "ClusterPassword" if self.member_password.is_empty() => self.member_password = val(),
             "CertificateKeyFilePasswordFile" | "ClusterPasswordFile" if !old => {
-                let to = if full.starts_with("--tlsCl") { &mut self.member_password } else { &mut self.password };
+                let (to, from) = if full.starts_with("--tlsCl") { (&mut self.member_password, &mut self.member_password_from) } else { (&mut self.password, &mut self.password_from) };
                 if !to.is_empty() {
                     return Some(Err(format!("{k} and the password itself are given")));
                 }
-                match locked_with(k, &val()) {
+                *from = val();
+                match locked_with(k, from) {
                     Ok(p) => *to = p,
                     Err(e) => return Some(Err(e)),
                 }
@@ -165,7 +169,7 @@ struct Loaded {
     /// What else is worth a word.
     odd: Vec<String>,
     /// The names and keys of authorities that have a list of revoked certificates.
-    listed: Vec<(Vec<u8>, Vec<u8>)>,
+    listed: Vec<Listed>,
 }
 
 /// Lets in certificates that fail the check, when the server is told to. Whoever comes with one still has to hold its key.
@@ -225,7 +229,7 @@ impl ClientCertVerifier for Clients {
         self.0.client_auth_mandatory()
     }
     fn verify_client_cert(&self, c: &CertificateDer, rest: &[CertificateDer], now: UnixTime) -> Result<ClientCertVerified, Error> {
-        self.1.ask(c, rest, now, |v, rest| v.verify_client_cert(c, rest, now))
+        self.1.ask(c, rest, now, true, |v, rest| v.verify_client_cert(c, rest, now))
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
         self.0.verify_tls12_signature(m, c, d)
@@ -242,7 +246,7 @@ impl ClientCertVerifier for Clients {
 struct Servers(Arc<WebPkiServerVerifier>, Each<WebPkiServerVerifier>);
 impl ServerCertVerifier for Servers {
     fn verify_server_cert(&self, c: &CertificateDer, rest: &[CertificateDer], name: &ServerName, ocsp: &[u8], now: UnixTime) -> Result<ServerCertVerified, Error> {
-        self.1.ask(c, rest, now, |v, rest| v.verify_server_cert(c, rest, name, ocsp, now))
+        self.1.ask(c, rest, now, false, |v, rest| v.verify_server_cert(c, rest, name, ocsp, now))
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, Error> {
         self.0.verify_tls12_signature(m, c, d)
@@ -310,17 +314,40 @@ pub fn line(c: Arc<ClientConfig>, host: &str, sock: TcpStream) -> Result<Line, S
     Ok(StreamOwned::new(ClientConnection::new(c, name).map_err(|e| e.to_string())?, sock))
 }
 
+/// All blocks of a kind in a PEM file. The library passes over what doesn't begin on a line of its own, as when a file without an end of its last
+/// line was joined with another one, or an editor has put a mark in front of the first. So each gets its line, and if one is not read all the same
+/// that is an error: what it says would go unheard.
+fn blocks<T: PemObject>(path: &str, kind: &str) -> Result<Vec<T>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let b = apart(&b);
+    let v = T::pem_slice_iter(&b).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{path}: {e}"))?;
+    let begun = format!("-----BEGIN {kind}-----");
+    let n = b.windows(begun.len()).filter(|w| *w == begun.as_bytes()).count();
+    if v.len() < n { Err(format!("{path}: only {} of the {n} blocks \"{kind}\" in it can be read", v.len())) } else { Ok(v) }
+}
+/// The same text with each block on lines of its own.
+fn apart(b: &[u8]) -> Vec<u8> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    let mut o = Vec::with_capacity(b.len() + 16);
+    for (i, x) in b.iter().enumerate() {
+        if i > 0 && b[i..].starts_with(BEGIN) && !matches!(b[i - 1], b'\n' | b'\r') {
+            o.push(b'\n');
+        }
+        o.push(*x);
+    }
+    o
+}
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, String> {
-    let v = CertificateDer::pem_file_iter(path).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{path}: {e}"))?;
+    let v: Vec<CertificateDer> = blocks(path, "CERTIFICATE")?;
     if v.is_empty() { Err(format!("{path}: no certificate in this file")) } else { Ok(v) }
 }
 /// The private key in a file.
 fn key(path: &str, password: &str) -> Result<PrivateKeyDer<'static>, String> {
-    let e = match PrivateKeyDer::from_pem_file(path) {
+    let pem = apart(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?);
+    let e = match PrivateKeyDer::from_pem_slice(&pem) {
         Ok(k) => return Ok(k),
         Err(e) => e,
     };
-    let pem = std::fs::read(path).unwrap_or_default();
     if !String::from_utf8_lossy(&pem).contains("ENCRYPTED") {
         return Err(format!("{path}: private key: {e}"));
     }
@@ -368,19 +395,25 @@ pub fn outside() -> Result<Arc<ClientConfig>, String> {
     static ONE: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
     ONE.get_or_init(|| {
         let provider = Arc::new(aws_lc_rs::default_provider());
-        let roots = Roots::system(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?, &provider)?.all;
+        let roots = Roots::system(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?, &provider)?;
+        // (which looks at each connection whether an authority counts that day)
+        let check = Arc::new(roots.servers(&provider)?);
         let c = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
-        Ok(Arc::new(c.with_root_certificates(roots).with_no_client_auth()))
+        Ok(Arc::new(c.dangerous().with_custom_certificate_verifier(check).with_no_client_auth()))
     })
     .clone()
 }
 /// `had`: the authorities that have a list of revoked certificates now. With that, what is there goes on, so files that are out of date or lack
 /// something are refused.
-fn load(o: &Options, had: Option<&[(Vec<u8>, Vec<u8>)]>) -> Result<Loaded, String> {
+fn load(o: &Options, had: Option<&[Listed]>) -> Result<Loaded, String> {
     let (fresh, had) = (had.is_some(), had.unwrap_or_default());
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
+    // (the key in the file may be locked with another one by now)
+    let again = |from: &str, k: &str, had: &str| if from.is_empty() || !fresh { Ok(had.to_string()) } else { locked_with(k, from) };
+    let password = again(&o.password_from, "--tlsCertificateKeyFilePasswordFile", &o.password)?;
+    let member_password = again(&o.member_password_from, "--tlsClusterPasswordFile", &o.member_password)?;
     let chain = certs(&o.cert)?;
-    let own = key(&o.cert, &o.password)?;
+    let own = key(&o.cert, &password)?;
     let about = describe(&chain[0]).ok_or_else(|| format!("{}: the certificate cannot be read", o.cert))?;
     in_time(&o.cert, &about)?;
     let mut ends = vec![(format!("the server's certificate in {}", o.cert), about.start, about.end)];
@@ -389,14 +422,14 @@ fn load(o: &Options, had: Option<&[(Vec<u8>, Vec<u8>)]>) -> Result<Loaded, Strin
         in_time(&o.member, &c)?;
         ends.push((format!("the certificate for other members in {}", o.member), c.start, c.end));
     }
-    let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &o.member_password)?) };
+    let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &member_password)?) };
     let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
     let mut roots = if o.ca.is_empty() && o.member_ca.is_empty() { Roots::system(&ca, &provider)? } else { Roots::named(&ca, fresh, &provider)? };
     // the certificates of other members are checked against the general one, as they are servers then
     let mut apart = if !o.member_ca.is_empty() && !o.ca.is_empty() { Some(Roots::named(&o.ca, fresh, &provider)?) } else { None };
     let mut crls = vec![];
     if !o.crl.is_empty() {
-        let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
+        let v: Vec<CertificateRevocationListDer> = blocks(&o.crl, "X509 CRL")?;
         if v.is_empty() {
             return Err(format!("{}: no list of revoked certificates in this file", o.crl));
         }
@@ -480,7 +513,7 @@ fn load(o: &Options, had: Option<&[(Vec<u8>, Vec<u8>)]>) -> Result<Loaded, Strin
     Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end, fits, ends, odd, listed })
 }
 /// Lists of revoked certificates, the newest first, and what they say of themselves: the library takes the first one that is of the right
-/// authority. Only the first of each authority is described.
+/// authority. Only the first of each authority and part of its certificates is described.
 fn newest(all: Vec<CertificateRevocationListDer<'static>>) -> Vec<(CertificateRevocationListDer<'static>, Option<Cert>)> {
     let mut v: Vec<_> = all.into_iter().map(|c| (issued(&c), c)).collect();
     // (of two that were made in the same second, the one that was added later. One whose time has not come doesn't hide one that counts today)
@@ -488,7 +521,7 @@ fn newest(all: Vec<CertificateRevocationListDer<'static>>) -> Vec<(CertificateRe
     let now = crate::base::clock::now_ms();
     v.sort_by_key(|(a, _)| std::cmp::Reverse(a.as_ref().map_or((false, i64::MIN, 0), |a| (a.start <= now, a.start, a.end))));
     let mut seen = std::collections::HashSet::new();
-    let mut one = |a: Cert, c: &CertificateRevocationListDer| seen.insert((a.name.clone(), authorities::signer(c))).then_some(a);
+    let mut one = |a: Cert, c: &CertificateRevocationListDer| seen.insert((a.name.clone(), authorities::kind_of(c))).then_some(a);
     v.into_iter().map(|(a, c)| (a.and_then(|a| one(a, &c)), c)).map(|(a, c)| (c, a)).collect()
 }
 /// Whose list this is, when it was made and when the next one was to come.

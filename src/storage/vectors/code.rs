@@ -178,7 +178,8 @@ pub fn encode(v: &mut [f32], middle: &[f32], similarity: Similarity, bits: &mut 
         far += m.iter().map(|m| m * m).sum::<f32>();
     }
     // so close to a middle that is far from zero, what is left is mostly what rounding made of it
-    if !(square + along).is_finite() || square < far * BLUR * BLUR {
+    // (and squares of very small numbers are not known well, or nothing at all)
+    if !(square + along).is_finite() || square < far * BLUR * BLUR || square < f32::MIN_POSITIVE / f32::EPSILON && sum > 0.0 {
         return Row::ODD;
     }
     let (base, twice) = match similarity {
@@ -208,16 +209,23 @@ pub struct Probe {
     common: f32,
     /// How far rounding may have moved a cost.
     loose: f32,
+    /// It is not seen from the middle, and what rows have as their base is left out.
+    plain: bool,
 }
 impl Probe {
     /// `v`: turned, as is the middle. None: its numbers are too large.
     pub fn new(mut v: Vec<f32>, middle: &[f32], similarity: Similarity) -> Option<Probe> {
         let along: f32 = v.iter().zip(middle).map(|(x, m)| x * m).sum();
-        v.iter_mut().zip(middle).for_each(|(x, m)| *x -= m);
+        // A product with a document is that with the middle and that with the rest. So the query need not be seen from the middle, which may be much
+        // longer than the query is: what the bits tell would be wrong by as much.
+        let plain = similarity == Similarity::Dot;
+        if !plain {
+            v.iter_mut().zip(middle).for_each(|(x, m)| *x -= m);
+        }
         let square: f32 = v.iter().map(|x| x * x).sum();
-        let common = if similarity == Similarity::Dot { -along } else { square };
+        let common = if plain { -along } else { square };
         let far: f32 = middle.iter().map(|m| m * m).sum();
-        let loose = 8.0 * f32::EPSILON * (common.abs() + far);
+        let loose = 8.0 * f32::EPSILON * if plain { square.sqrt() * far.sqrt() } else { common.abs() + far };
         if !(square + loose).is_finite() {
             return None;
         }
@@ -236,7 +244,7 @@ impl Probe {
                 })
             })
             .collect();
-        Some(Probe { adds, step, rest: -fours.iter().map(size).sum::<f32>(), size: square.sqrt(), common, loose })
+        Some(Probe { adds, step, rest: -fours.iter().map(size).sum::<f32>(), size: square.sqrt(), common, loose, plain })
     }
 }
 wide! {
@@ -244,7 +252,9 @@ wide! {
     both(q: &Probe, sums: &[u32; SIDE], h: &Heads, least: &mut [f32; SIDE], most: &mut [f32; SIDE]) {
         for i in 0..SIDE {
             let told = q.step * sums[i] as f32 + q.rest;
-            let (cost, off) = (q.common + h.base[i] - h.slope[i] * told, h.doubt[i] * q.size + q.loose);
+            // (a row that is to be looked at in any case, or never, says so by a base that is no number)
+            let base = if q.plain && h.base[i].is_finite() { 0.0 } else { h.base[i] };
+            let (cost, off) = (q.common + base - h.slope[i] * told, h.doubt[i] * q.size + q.loose);
             (least[i], most[i]) = (cost - off, cost + off);
         }
     }
