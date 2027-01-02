@@ -37,8 +37,10 @@ impl Loop {
     }
     /// Keeps the reply just added to a connection's output until other members have its write. `by`: how far that moved it.
     pub(super) fn owe(&mut self, fd: usize, mut w: Box<Owed>, by: isize) {
-        (w.at, w.doc) = (w.at.wrapping_add_signed(by), w.doc.wrapping_add_signed(by));
-        self.conns[fd].as_mut().unwrap().owes = Some(w);
+        w.shift(by);
+        let c = self.conns[fd].as_mut().unwrap();
+        debug_assert!(w.is_last(&c.out), "a reply that waits is not where it is said to be");
+        c.owes = Some(w);
         self.owed.push(fd);
         self.me.asleep.store(true, SeqCst);
         self.srv.bell.asleep.fetch_add(1, SeqCst);

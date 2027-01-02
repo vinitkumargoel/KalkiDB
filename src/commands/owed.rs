@@ -29,6 +29,15 @@ pub struct Owed {
     pub tail: Option<Tail>,
 }
 impl Owed {
+    /// The reply has been moved by so much, into another buffer or along with others.
+    pub fn shift(&mut self, by: isize) {
+        (self.at, self.doc) = (self.at.wrapping_add_signed(by), self.doc.wrapping_add_signed(by));
+    }
+    /// Is it the last one in `out`, and whole?
+    pub fn is_last(&self, out: &[u8]) -> bool {
+        let ends = |at: usize| out.get(at..).is_some_and(|b| b.len() > 4 && rd32(b) as usize == b.len());
+        self.at < self.doc && ends(self.at) && ends(self.doc)
+    }
     /// Changes the reply, the last one in `out`, to say that the wait has failed.
     pub fn fail(&self, e: &Err, out: &mut Vec<u8>) {
         if self.whole {
