@@ -1,4 +1,4 @@
-"""The member that saves the changes loses its data and is started empty: another one goes on without a gap. Where none has the changes any more, one goes on with a gap, and says so."""
+"""The member that saves the changes loses its data and is started empty: another one goes on without a gap. Where none has the changes any more, one goes on with a gap, and says so. One whose address is changed goes on soon."""
 from lab import *
 from door_lab import check, done
 
@@ -62,5 +62,28 @@ for ts, k in marks[len(marks) // 3::len(marks) // 6]:
     if got != k - 1:
         bad.append((k, got))
 check(not bad and ready, f"every moment can be brought back: {bad[:3]}")
+# the one that saves gets another address
+x = writer()
+if primary(x):
+    attempt(x.run, {"replSetStepDown": 60, "force": True})
+    until(lambda: any(primary(y) for y in s if y is not x), 30)
+old = x.port
+x.stop()
+x.port = servers.free_port()
+x._c = None
+x.start()
+p = next(y for y in s if y is not x and primary(y))
+conf = p.c.admin.command("replSetGetConfig")["config"]
+conf["version"] += 1
+for m in conf["members"]:
+    if m["host"] == f"127.0.0.1:{old}":
+        m["host"] = f"127.0.0.1:{x.port}"
+        m["priority"] = 1
+since = time.time()
+said = attempt(p.ok, {"replSetReconfig": conf})
+check(until(writer, 60), f"saving goes on with a new address: {str(said)[:150]}")
+took = time.time() - since
+print("after", round(took, 1), "s")
+check(took < 45, "it does so soon")
 [y.kill() for y in s]
 done()

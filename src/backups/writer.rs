@@ -15,6 +15,8 @@ const QUICK: bool = cfg!(feature = "tiny-segments");
 /// How often the writer says that it is there, and how long another member waits without a word from it before it takes over.
 const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
 const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
+/// How long it waits if that one is no longer in the set: its address may have been changed, and not everybody hears of that at the same moment.
+const GONE: Duration = Duration::from_secs(if QUICK { 1 } else { 5 });
 /// Whoever takes over sees after this time whether another one has done so too. The last one has it.
 pub(super) const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
 /// The members whose logs no longer go back to what is saved last. Whoever may still have what comes after it goes on, and they do so only when nobody
@@ -77,6 +79,7 @@ impl Writer {
             // (nobody saves now, and those that are asked to need not wait)
             _ if !lack.is_empty() && self.host.is_empty() && (!lack.contains(&own) || everyone(srv).iter().all(|h| lack.contains(h))) => Duration::ZERO,
             _ if lack.contains(&own) => ALONE,
+            _ if !self.host.is_empty() && !everyone(srv).contains(&self.host) => GONE,
             _ => SILENT,
         };
         let most = waits + if primary { SIGN } else { Duration::ZERO };

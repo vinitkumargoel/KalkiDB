@@ -12,6 +12,8 @@ Environment=KALKIDB_DATA=/var/lib/kalkidb
 EnvironmentFile=/etc/kalkidb/kalkidb.conf
 ExecStart=/usr/local/bin/kalkidb --dbpath ${KALKIDB_DATA} $KALKIDB_OPTIONS
 Restart=on-failure
+# (systemd takes an end by these signals for a good one)
+RestartForceExitStatus=SIGPIPE SIGHUP
 RestartSec=2
 # a stop writes the indexes to the disk, and a start reads all data
 TimeoutStopSec=120
