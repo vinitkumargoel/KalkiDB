@@ -13,10 +13,10 @@ use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Distinguishe
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 mod authorities;
-use authorities::{Each, Roots};
+use authorities::{Each, List, Roots};
 
 const VERSIONS: [&str; 4] = ["TLS1_0", "TLS1_1", "TLS1_2", "TLS1_3"];
 
@@ -140,6 +140,8 @@ pub struct Tls {
     /// Which of MODES holds now
     mode: AtomicU8,
     now: RwLock<Loaded>,
+    /// Held while the files are read again: whoever began later has the last word, as he may know of something newer.
+    reads: Mutex<()>,
     /// Handshakes finished with TLS 1.2 and 1.3.
     pub done: [AtomicU64; 2],
 }
@@ -162,6 +164,8 @@ struct Loaded {
     ends: Vec<(String, i64, i64)>,
     /// What else is worth a word.
     odd: Vec<String>,
+    /// The names and keys of authorities that have a list of revoked certificates.
+    listed: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Lets in certificates that fail the check, when the server is told to. Whoever comes with one still has to hold its key.
@@ -285,11 +289,11 @@ pub struct Asks {
 pub fn client(o: &Asks) -> Result<Arc<ClientConfig>, String> {
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
     let roots = if o.ca.is_empty() {
-        Roots::system(&system_ca().map_err(|_| "this system has no list of authorities: --tlsCAFile is needed")?)?
+        Roots::system(&system_ca().map_err(|_| "this system has no list of authorities: --tlsCAFile is needed")?, &provider)?
     } else {
-        Roots::named(&o.ca, true)?
+        Roots::named(&o.ca, true, &provider)?
     };
-    let check: Arc<dyn ServerCertVerifier> = Arc::new(roots.servers(&provider, &[])?);
+    let check: Arc<dyn ServerCertVerifier> = Arc::new(roots.servers(&provider)?);
     let check: Arc<dyn ServerCertVerifier> = if o.invalid || o.hosts { Arc::new(Trusting(check, o.invalid)) } else { check };
     let b = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
@@ -363,14 +367,17 @@ fn system_ca() -> Result<String, String> {
 pub fn outside() -> Result<Arc<ClientConfig>, String> {
     static ONE: std::sync::OnceLock<Result<Arc<ClientConfig>, String>> = std::sync::OnceLock::new();
     ONE.get_or_init(|| {
-        let roots = Roots::system(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?)?.all;
-        let c = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let roots = Roots::system(&system_ca().map_err(|_| "this system has no list of authorities that it trusts: SSL_CERT_FILE can name one")?, &provider)?.all;
+        let c = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
         Ok(Arc::new(c.with_root_certificates(roots).with_no_client_auth()))
     })
     .clone()
 }
-/// `fresh`: what is there goes on, so files that are out of date are refused.
-fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
+/// `had`: the authorities that have a list of revoked certificates now. With that, what is there goes on, so files that are out of date or lack
+/// something are refused.
+fn load(o: &Options, had: Option<&[(Vec<u8>, Vec<u8>)]>) -> Result<Loaded, String> {
+    let (fresh, had) = (had.is_some(), had.unwrap_or_default());
     let provider: Arc<CryptoProvider> = Arc::new(aws_lc_rs::default_provider());
     let chain = certs(&o.cert)?;
     let own = key(&o.cert, &o.password)?;
@@ -384,9 +391,9 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
     }
     let (shown, shown_key) = if o.member.is_empty() { (chain.clone(), own.clone_key()) } else { (certs(&o.member)?, key(&o.member, &o.member_password)?) };
     let ca = if !o.member_ca.is_empty() { o.member_ca.clone() } else if !o.ca.is_empty() { o.ca.clone() } else { system_ca()? };
-    let mut roots = if o.ca.is_empty() && o.member_ca.is_empty() { Roots::system(&ca)? } else { Roots::named(&ca, fresh)? };
+    let mut roots = if o.ca.is_empty() && o.member_ca.is_empty() { Roots::system(&ca, &provider)? } else { Roots::named(&ca, fresh, &provider)? };
     // the certificates of other members are checked against the general one, as they are servers then
-    let mut apart = if !o.member_ca.is_empty() && !o.ca.is_empty() { Some(Roots::named(&o.ca, fresh)?) } else { None };
+    let mut apart = if !o.member_ca.is_empty() && !o.ca.is_empty() { Some(Roots::named(&o.ca, fresh, &provider)?) } else { None };
     let mut crls = vec![];
     if !o.crl.is_empty() {
         let v = CertificateRevocationListDer::pem_file_iter(&o.crl).and_then(|i| i.collect::<Result<Vec<_>, _>>()).map_err(|e| format!("{}: {e}", o.crl))?;
@@ -404,16 +411,26 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
             crls.push(c);
         }
     }
-    let mut odd = vec![];
+    // (the library knows best what a list may look like)
+    if !crls.is_empty() {
+        let old = |e: &dyn std::fmt::Display| if e.to_string().contains("ParseError") { ". Only lists of version 2 can be read here. With openssl ca -gencrl, the setting crl_extensions makes one" } else { "" };
+        WebPkiServerVerifier::builder_with_provider(roots.all.clone(), provider.clone()).with_crls(crls.clone()).build().map_err(|e| format!("{}: {e}{}", o.crl, old(&e)))?;
+    }
+    let crls: Option<Vec<List>> = crls.into_iter().map(List::read).collect();
+    let crls = Arc::new(crls.ok_or_else(|| format!("{}: a list of revoked certificates cannot be read", o.crl))?);
+    let (mut odd, mut listed) = (vec![], vec![]);
     for r in [Some(&mut roots), apart.as_mut()].into_iter().flatten() {
         if !crls.is_empty() {
-            r.see_lists(&crls, &o.crl);
+            r.see_lists(&crls, &o.crl, !(o.ca.is_empty() && o.member_ca.is_empty()));
+            if let Some(who) = r.lost_list(had) {
+                return Err(format!("{}: the list of revoked certificates of {who} is missing, which was there before, and without it nobody who has a certificate of that authority would get in", o.crl));
+            }
+            listed.append(&mut r.with_list());
         }
         odd.append(&mut r.odd);
         ends.append(&mut r.ends);
     }
-    let old = |e: &dyn std::fmt::Display| if !o.crl.is_empty() && e.to_string().contains("ParseError") { ". Only lists of version 2 can be read here. With openssl ca -gencrl, the setting crl_extensions makes one" } else { "" };
-    let check: Arc<dyn ClientCertVerifier> = Arc::new(roots.clients(&provider, &crls, o.optional).map_err(|e| format!("{}: {e}{}", if o.crl.is_empty() { &ca } else { &o.crl }, old(&e)))?);
+    let check: Arc<dyn ClientCertVerifier> = Arc::new(roots.clients(&provider, o.optional).map_err(|e| format!("{ca}: {e}"))?);
     let mut versions: Vec<&'static SupportedProtocolVersion> = vec![];
     if !o.is_off("TLS1_3") {
         versions.push(&rustls::version::TLS13);
@@ -422,7 +439,7 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
         versions.push(&rustls::version::TLS12);
     }
     let asked: Arc<dyn ClientCertVerifier> = if o.invalid { Arc::new(Lenient(check.clone())) } else { check.clone() };
-    let others: Arc<dyn ServerCertVerifier> = Arc::new(apart.as_ref().unwrap_or(&roots).servers(&provider, &crls)?);
+    let others: Arc<dyn ServerCertVerifier> = Arc::new(apart.as_ref().unwrap_or(&roots).servers(&provider)?);
     let (now, mine) = (UnixTime::now(), ServerName::try_from("localhost").unwrap());
     let fits = [
         // (the name is for the others to compare)
@@ -460,7 +477,7 @@ fn load(o: &Options, fresh: bool) -> Result<Loaded, String> {
         (c.session_storage, c.ticketer) = (full.session_storage.clone(), full.ticketer.clone());
         Ok([Arc::new(full), Arc::new(c)])
     };
-    Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end, fits, ends, odd })
+    Ok(Loaded { config: pair(config, Some(asked))?, web: pair(web, None)?, out: Arc::new(out), check, subject: about.name, expires: about.end, fits, ends, odd, listed })
 }
 /// Lists of revoked certificates, the newest first, and what they say of themselves: the library takes the first one that is of the right
 /// authority. Only the first of each authority is described.
@@ -522,11 +539,11 @@ impl Tls {
         for f in [&opts.cert, &opts.member].into_iter().filter(|f| !f.is_empty()) {
             look_at(f, "a private key");
         }
-        let now = RwLock::new(load(&opts, false)?);
+        let now = RwLock::new(load(&opts, None)?);
         *OUT.write().unwrap() = Some(now.read().unwrap().out.clone());
         let mode = AtomicU8::new(MODES.iter().position(|m| *m == opts.mode).unwrap_or(0) as u8);
         ENCRYPTS.store(mode.load(Relaxed) > 1, Relaxed);
-        Ok(Some(Tls { opts, mode, now, done: Default::default() }))
+        Ok(Some(Tls { opts, mode, now, reads: Mutex::new(()), done: Default::default() }))
     }
     /// Says in the log what ends soon: nothing else tells of it before connections fail.
     pub fn warn(&self) {
@@ -541,10 +558,16 @@ impl Tls {
             }
         }
     }
+    /// Why the other servers of its set or cluster would turn this one away, if they have the same files.
+    pub fn misfit(&self) -> Option<String> {
+        self.now.read().unwrap().fits.iter().find_map(|f| f.as_ref().err().cloned()).filter(|_| !self.opts.invalid)
+    }
     /// Reads the files again, for new connections. Keeps what it has when they do not hold. `others`: there are other servers that this one
     /// belongs together with.
     pub fn reload(&self, others: bool) -> Result<(), String> {
-        let l = load(&self.opts, true)?;
+        let _one = self.reads.lock().unwrap_or_else(|e| e.into_inner());
+        let had = self.now.read().unwrap().listed.clone();
+        let l = load(&self.opts, Some(&had))?;
         if others && !self.opts.invalid {
             let had = self.now.read().unwrap().fits.clone();
             if let Some(why) = l.fits.iter().zip(&had).find_map(|(new, old)| new.as_ref().err().filter(|_| old.is_ok())) {

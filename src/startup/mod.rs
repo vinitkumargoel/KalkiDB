@@ -113,6 +113,11 @@ fn serve() {
     start_logs(&o, &shown);
     let tls = Tls::new(std::mem::take(&mut o.tls)).unwrap_or_else(|e| quit(e));
     tls.iter().for_each(|t| t.warn());
+    if (o.set.is_some() || o.part != Part::None)
+        && let Some(why) = tls.as_ref().and_then(|t| t.misfit())
+    {
+        say('E', "NETWORK", &format!("the other servers of this set or cluster turn this one away if they have the same files, and it can't connect to them: {why}. See docs/security.md, \"The network\""));
+    }
     let start = Instant::now();
     let (db, repl) = open(&o, there);
     if !o.auth && o.part != Part::Router
