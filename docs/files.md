@@ -247,7 +247,7 @@ aws s3api get-object-retention --bucket records --key 2026.pdf
 - **The default of a bucket** is for new files that don't say themselves until when they are locked, however they come: also copies, uploads in parts, forms and those of the dashboard. Files that are there already stay as they are.
 - **Locks need versions.** A bucket that is there gets locks by the second command, once it keeps versions. From then on versions can't be paused, and locks can't be switched off.
 - **A file that is deleted or replaced** without the id of a version is locked all the same: it stays as an older version. What is said of a locked version can't be changed either, except its tags.
-- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. That holds for many small steps as for a large one, and for the days after which old files are deleted or moved. After a restart the server believes the clock, so keep that of the machine right, and out of the hands of others.
+- **The clock.** If the server's clock is set ahead while it runs, locks don't end for a day, so there is time to notice. That holds for many small steps as for a large one, and for the days after which old files are deleted or moved. The data folder remembers what time it has been, so the same goes for a start with a clock that is ahead, and members of a set tell each other. All the same keep the clock of the machine right, and out of the hands of others.
 - **Whoever has the machine can delete its files,** locked or not. Have a [replica set](replication.md) or a [backup](backups.md) that they can't reach. An older KalkiDB doesn't know locks, and would delete locked versions.
 
 ### Deleting old files by themselves
@@ -264,7 +264,7 @@ s3.put_bucket_lifecycle_configuration(Bucket="photos", LifecycleConfiguration={"
 - In a bucket that keeps versions, a rule on files leaves the old version, which goes by `NoncurrentVersionExpiration`.
 - A rule can also [move files to cheaper storage](#moving-old-files-to-cheaper-storage) in place of deleting them.
 - A rule passes by [locked](#locked-files) versions, and deletes them once their lock has ended.
-- If the server's clock is set forward while it runs, rules wait for a day, as [locks](#locked-files) do.
+- If the server's clock is set forward by more than a day, rules go by the time that it was before for a day, as [locks](#locked-files) do.
 
 ### Moving old files to cheaper storage
 

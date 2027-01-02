@@ -82,7 +82,7 @@ A new sharded collection begins with a chunk for each of its **zones**, on a sha
 and a refused one leaves nothing behind. The last index that a shard key needs can't be dropped or hidden.
 When somebody changes the indexes or options of a collection while it is copied for a new shard key or to another shard, that is refused or begins again, as the copy would lack them.
 
-The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed (`removeShard` is done only when no transaction needs that shard any more; for an empty shard whose members are all gone for good there is `lost: true`, which goes on without asking it), brings chunks to the shards of their zones,
+The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed (`removeShard` is done only when no transaction needs that shard any more; for an empty shard whose members are all gone for good there is `lost: true`, which goes on without asking it. If others have promised a transaction that only the lost shard could decide, say `lost: "commit"` or `lost: "abort"`: nobody else knows how it ended), brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.
 
 ## One moment on all shards

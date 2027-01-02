@@ -321,8 +321,10 @@ fn blocks<T: PemObject>(path: &str, kind: &str) -> Result<Vec<T>, String> {
     let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let b = apart(&b);
     let v = T::pem_slice_iter(&b).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{path}: {e}"))?;
-    let begun = format!("-----BEGIN {kind}-----");
-    let n = b.windows(begun.len()).filter(|w| *w == begun.as_bytes()).count();
+    // (the line that begins it can be what is lost)
+    let lines = |which: &str| format!("-----{which} {kind}-----").into_bytes();
+    let count = |l: Vec<u8>| b.windows(l.len()).filter(|w| *w == l).count();
+    let n = count(lines("BEGIN")).max(count(lines("END")));
     if v.len() < n { Err(format!("{path}: only {} of the {n} blocks \"{kind}\" in it can be read", v.len())) } else { Ok(v) }
 }
 /// The same text with each block on lines of its own.

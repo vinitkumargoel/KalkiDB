@@ -45,8 +45,8 @@ class Certificates:
         lock = serialization.BestAvailableEncryption(password) if password else serialization.NoEncryption()
         return self.keys[name].private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, lock)
 
-    def make(self, name, parts, by=None, kind="rsa", ca=False, usage=(SERVER, CLIENT), start=-1, end=30, hosts=("localhost",), roles=None, chain=(), depth=None):
-        """`by`: who signs it, itself if None. `start` and `end` in days from now. `chain`: certificates to add to the file."""
+    def make(self, name, parts, by=None, kind="rsa", ca=False, usage=(SERVER, CLIENT), start=-1, end=30, hosts=("localhost",), roles=None, chain=(), depth=None, more=()):
+        """`by`: who signs it, itself if None. `start` and `end` in days from now. `chain`: certificates to add to the file. `more`: (extension, critical) pairs."""
         self.keys[name] = key = MAKE[kind]()
         signer, issuer = (self.keys[by], self.certs[by].subject) if by else (key, subject(*parts))
         b = x509.CertificateBuilder().subject_name(subject(*parts)).issuer_name(issuer).public_key(key.public_key())
@@ -62,6 +62,8 @@ class Certificates:
             b = b.add_extension(x509.SubjectAlternativeName([x509.DNSName(h) for h in hosts]), critical=False)
         if roles:
             b = b.add_extension(x509.UnrecognizedExtension(ROLES, roles_der(roles)), critical=False)
+        for extension, critical in more:
+            b = b.add_extension(extension, critical)
         self.certs[name] = b.sign(signer, None if isinstance(signer, ed25519.Ed25519PrivateKey) else hashes.SHA256())
         if ca:
             self.write(name + ".pem", self.pem(name))
@@ -69,12 +71,14 @@ class Certificates:
             self.write(name + ".pem", self.key_pem(name), self.pem(name), *(self.pem(c) for c in chain))
         return self.files[name]
 
-    def revoke(self, name, *gone, by="ca", end=30, bare=False, start=-1):
-        """A list of certificates that no longer count. `bare`: without the number and the signer's key that RFC 5280 asks for."""
+    def revoke(self, name, *gone, by="ca", end=30, bare=False, start=-1, place=None):
+        """A list of certificates that no longer count. `bare`: without the number and the signer's key that RFC 5280 asks for. `place`: it is only for those that name this address."""
         b = x509.CertificateRevocationListBuilder().issuer_name(self.certs[by].subject).last_update(NOW + start * DAY).next_update(NOW + end * DAY)
         if not bare:
             b = b.add_extension(x509.CRLNumber(1), critical=False)
             b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(self.keys[by].public_key()), critical=False)
+        if place:
+            b = b.add_extension(x509.IssuingDistributionPoint([x509.UniformResourceIdentifier(place)], None, False, False, None, False, False), critical=True)
         for g in gone:
             b = b.add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(self.certs[g].serial_number).revocation_date(NOW - DAY / 2).build())
         return self.write(name + ".pem", b.sign(self.keys[by], hashes.SHA256()).public_bytes(serialization.Encoding.PEM))

@@ -64,4 +64,6 @@ A clock that jumps ahead ends the life of every document with an expiry date. Se
 The oplog keeps its times for good, so it is slower to believe a clock. When that gets more than a day ahead while the server runs, or is more than a month past the last change at a start,
 the log of the server says so, and changes are noted without those days for an hour. Set the clock right within that hour, and nothing of it stays.
 
+The folder also remembers what time it has been while the server ran (the date of the file `lock` in it). A server that starts with a clock that is behind that says so and goes on from there.
+
 In a cluster, a server takes no time from another that is more than a year ahead of its own clock. Keep all clocks right with NTP all the same: until a clock that was ahead is set right, reads and writes that have to follow those of that server can wait or fail.

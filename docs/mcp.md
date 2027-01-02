@@ -42,6 +42,9 @@ An agent only hears of the tools it may use.
   collection with hidden fields can't be joined to another one, nor searched by text or distance. A path such as `card.number` hides that part only, in each item of an array
   too, so a number in a path is refused. An index that holds a hidden field is not used for the agent, as its order would tell of it. A view of such a
   collection can't be read either, as it could show a hidden field under another name, unless you name the view itself among what the agent may read.
+  When somebody renames such a collection, or copies documents out of it with `$out`, `$merge`, `mapReduce` or `cloneCollectionAsCapped`, the same fields stay hidden in the new one, and a collection that the agent can't read
+  isn't opened by a copy either: the page Agents shows that as *Can't read it*, and there you can change it. That goes for the agents there are at that time. An agent that you make later knows nothing of older copies, and a program
+  that reads and writes by itself is not seen, so look at what a new agent may read.
 - **Slow queries** come without the values that people searched for, unless you allow those. The names of all collections and fields can stand in them.
 - **The log** can hold names, addresses and parts of documents, in any of its lines. Give it only to agents that may see them.
 - **Everything else is refused**: other collections, the databases `admin`, `config` and `local`, stages that write (`$out`, `$merge`), and server-side JavaScript.
