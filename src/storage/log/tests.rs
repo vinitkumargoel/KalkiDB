@@ -143,6 +143,26 @@ fn missing_data_is_noticed() {
     drop(log);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+/// After a start that has not read the files, what is read is checked soon, and not each time from then on.
+#[test]
+fn what_is_read_is_soon_checked() {
+    let dir = std::env::temp_dir().join(format!("kalkidb-awaits-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = Log::open(dir.to_str().unwrap(), None, &mut [], |_, _, _| {}, |_| {}).unwrap();
+    let mut data = vec![7; 1000];
+    data[..4].copy_from_slice(&1000u32.to_le_bytes());
+    let off = log.put(PUT, 1, 1, &data).unwrap().off;
+    log.info(off).unsure.store(true, Relaxed); // as open_known() leaves it
+    assert!(!log.awaits_check()); // nobody has read any of it
+    assert_eq!(log.data(off), &data[..]);
+    assert!(log.awaits_check());
+    while log.awaits_check() {
+        assert_eq!(log.check_some(), None);
+    }
+    assert!(!log.info(off).unsure.load(Relaxed));
+    drop(log);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
 /// Parts of several logs may be asked for in one go, those below the newest log's mapping too.
 #[test]
 fn parts_of_another_log_can_be_asked_for() {
