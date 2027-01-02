@@ -14,6 +14,8 @@ use super::accounts;
 use super::role::reach;
 use super::said::may_give;
 use super::views::views;
+use std::collections::HashSet;
+use std::sync::Arc;
 
 /// The documents of a system collection that is really a view of the catalog. None: an ordinary collection.
 pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
@@ -36,8 +38,8 @@ pub fn system(cx: &Cx, name: &str) -> Res<Option<Vec<u8>>> {
     }
     let cat = cx.srv.db.catalog()?;
     Ok(Some(match name {
-        "system.users" => cat.users.iter().flat_map(User::to_doc).collect(),
-        "system.roles" => cat.roles.iter().flat_map(Role::to_doc).collect(),
+        "system.users" => cat.users.iter().flat_map(|u| u.to_doc()).collect(),
+        "system.roles" => cat.roles.iter().flat_map(|r| r.to_doc()).collect(),
         "system.version" => {
             let mut o = vec![];
             let d = o.begin();
@@ -139,11 +141,11 @@ pub(super) fn merge(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         if let Some(v) = roles {
             cat.roles.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
-            cat.roles.extend(v);
+            cat.roles.extend(v.into_iter().map(Arc::new));
         }
         if let Some(v) = users {
             cat.users.retain(|r| !(drop && here(&r.db)) && !v.iter().any(|x| x.name == r.name && x.db == r.db));
-            cat.users.extend(v);
+            cat.users.extend(v.into_iter().map(Arc::new));
         }
         Ok(())
     })
@@ -191,7 +193,7 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
     let ns = if roles { "system.roles" } else { "system.users" };
     let (mut n, mut modified) = (0, 0);
     accounts(cx, |cat| {
-        let mut all: Vec<Vec<u8>> = if roles { cat.roles.iter().map(Role::to_doc).collect() } else { cat.users.iter().map(User::to_doc).collect() };
+        let mut all: Vec<Vec<u8>> = if roles { cat.roles.iter().map(|r| r.to_doc()).collect() } else { cat.users.iter().map(|u| u.to_doc()).collect() };
         let was = all.clone();
         match cx.name {
             "insert" => {
@@ -235,12 +237,13 @@ fn write_to(cx: &mut Cx, roles: bool, o: &mut Vec<u8>) -> Res<()> {
                 }
             }
         }
-        let new: Vec<&Vec<u8>> = all.iter().filter(|d| !was.contains(d)).collect();
-        let old: Vec<&Vec<u8>> = was.iter().filter(|d| !all.contains(d)).collect();
-        if roles && let Some(v) = all.iter().map(|d| Role::parse(d)).collect() {
+        let (before, after): (HashSet<&Vec<u8>>, HashSet<&Vec<u8>>) = (was.iter().collect(), all.iter().collect());
+        let new: Vec<&Vec<u8>> = all.iter().filter(|d| !before.contains(d)).collect();
+        let old: Vec<&Vec<u8>> = was.iter().filter(|d| !after.contains(d)).collect();
+        if roles && let Some(v) = all.iter().map(|d| Role::parse(d).map(Arc::new)).collect() {
             may_write(cx, "Role", &old, &new)?;
             cat.roles = v;
-        } else if !roles && let Some(v) = all.iter().map(|d| User::parse(d)).collect() {
+        } else if !roles && let Some(v) = all.iter().map(|d| User::parse(d).map(Arc::new)).collect() {
             may_write(cx, "User", &old, &new)?;
             cat.users = v;
         } else {

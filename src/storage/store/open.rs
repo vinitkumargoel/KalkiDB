@@ -511,10 +511,11 @@ impl Db {
             }
             None => read_log(dir, repl, cut, &mut stored, &sessions, &mut kept)?,
         };
-        cat.users = stored.users.iter().map(|u| User::from_entry(u)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
-        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
+        cat.users = stored.users.iter().map(|u| User::from_entry(u).map(Arc::new)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
+        cat.roles = stored.roles.iter().map(|r| Role::from_entry(r).map(Arc::new)).collect::<Res<_>>().map_err(|e| odd(&e.msg))?;
         let blobs = crate::storage::blobs::Blobs::open(at)?;
         let db = Db::of(dir, lock, log, blobs, cat, past, sessions, stored.ts);
+        db.listed.store(stored.users.bytes() + stored.roles.bytes(), Relaxed);
         if kept.is_empty() && let Err(e) = std::fs::remove_file(db.dir.join("snapshots")) && e.kind() != io::ErrorKind::NotFound {
             return Err(e); // it would name snapshots nobody looks after from here on
         }
@@ -566,6 +567,8 @@ impl Db {
             marked: Default::default(),
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(ts),
+            listed: Default::default(),
+            dated: Default::default(),
             behind: AtomicBool::new(false),
             brought: AtomicBool::new(false),
             hurt: Mutex::default(),

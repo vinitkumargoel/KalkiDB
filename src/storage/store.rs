@@ -12,7 +12,7 @@ use crate::base::waits::{self, Why};
 use crate::base::work;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,10 @@ pub struct Db {
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,
+    /// Bytes of the users and roles in it.
+    listed: AtomicUsize,
+    /// The optime that it says. 0: not known, so it has to be read.
+    dated: AtomicU64,
     behind: AtomicBool,
     /// Nothing is left that bring_in() would have to bring.
     brought: AtomicBool,

@@ -15,7 +15,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
 - **Optimes** are given out while the end of the log is locked, so the order of the log is the order of optimes and a reader never
   meets a gap.
 - **Records without a trailer** are copies the cleaner moved. They are not in the oplog.
-- **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members.
+- **Catalog changes** are records too: MongoDB's command for the oplog, and the catalog entry it led to for other members. Of a long list of users and roles it has only those that have changed (`people::Change`),
+  in segments that say so, as older versions would pass over that.
 - **Size:** the cleaner leaves the newest `--oplogSize` megabytes of segments alone. That is the oplog.
   When the disk is nearly full and there is nothing older to clean, the oldest of them go too (`Db::at_worst`), but not what another member has yet to read, nor the last eighth.
   While a new member makes its first copy, the log from where that has got to is kept too, up to 8 GB more. The same goes for members that are down or behind.

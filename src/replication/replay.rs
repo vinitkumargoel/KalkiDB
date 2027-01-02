@@ -2,7 +2,7 @@
 //! Only one thread does this, and nobody else writes to replicated collections meanwhile.
 use crate::base::err::*;
 use crate::storage::log::{DEL, NOTE, PATCH, PUT, Place, Rec, splice::Steps};
-use crate::storage::people::{Role, User};
+use crate::storage::people::{self, Role, User};
 use crate::storage::txn::agreed_for;
 use crate::storage::store::{RANGES, Catalog, Changing, Coll, Data, Db};
 use crate::types::bson::*;
@@ -21,7 +21,7 @@ pub struct Applier {
     /// Indexes that take long are built beside what follows, so that writes that wait for this member don't wait for them.
     pub beside: Option<Arc<Db>>,
     /// The users as they were before the last changes, if those changed them.
-    pub users: Option<Vec<crate::storage::people::User>>,
+    pub users: Option<Vec<Arc<User>>>,
 }
 /// Collections with more documents get their indexes in this way.
 const LARGE: usize = if cfg!(feature = "tiny-segments") { 5_000 } else { 50_000 };
@@ -66,12 +66,17 @@ fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
     };
     d.follow(&db.log, c, r, &steps.edits)
 }
+/// The database and the name of a user or a role.
+type Name = (String, String);
 /// The catalog's part of a note.
 struct Delta {
     colls: BTreeMap<u32, (Coll, Vec<Vec<u8>>)>,
     drop: HashSet<u32>,
-    users: Option<Vec<User>>,
-    roles: Option<Vec<Role>>,
+    users: Option<Vec<Arc<User>>>,
+    roles: Option<Vec<Arc<Role>>>,
+    /// Or only those that have changed.
+    some_users: (Vec<Name>, Vec<User>),
+    some_roles: (Vec<Name>, Vec<Role>),
     next: u32,
 }
 impl Delta {
@@ -80,6 +85,7 @@ impl Delta {
             return Ok(None);
         }
         let list = |k: &[u8]| get(d, k).map(|e| e.items().map(|x| x.v).collect::<Vec<_>>());
+        let ((gone_users, put_users), (gone_roles, put_roles)) = (people::told::<User>(d), people::told::<Role>(d));
         let mut colls = BTreeMap::new();
         for e in list(b"colls").into_iter().flatten() {
             let (c, _) = Coll::from_entry(e)?;
@@ -88,8 +94,10 @@ impl Delta {
         Ok(Some(Delta {
             colls,
             drop: get(d, b"drop").iter().flat_map(|a| a.items()).filter_map(|i| i.as_i64()).map(|i| i as u32).collect(),
-            users: list(b"users").map(|v| v.into_iter().map(User::from_entry).collect()).transpose()?,
-            roles: list(b"roles").map(|v| v.into_iter().map(Role::from_entry).collect()).transpose()?,
+            users: list(b"users").map(|v| v.into_iter().map(|e| User::from_entry(e).map(Arc::new)).collect()).transpose()?,
+            roles: list(b"roles").map(|v| v.into_iter().map(|e| Role::from_entry(e).map(Arc::new)).collect()).transpose()?,
+            some_users: (gone_users, put_users.into_iter().map(User::from_entry).collect::<Res<_>>()?),
+            some_roles: (gone_roles, put_roles.into_iter().map(Role::from_entry).collect::<Res<_>>()?),
             next: opt_int(d, "next", 1) as u32,
         }))
     }
@@ -261,6 +269,13 @@ impl Applier {
         if let Some(r) = delta.roles.take() {
             cat.roles = r;
         }
+        let (gone, put) = std::mem::take(&mut delta.some_users);
+        if !gone.is_empty() || !put.is_empty() {
+            self.users.get_or_insert_with(|| cat.users.clone());
+            people::take_in(&mut cat.users, &gone, put);
+        }
+        let (gone, put) = std::mem::take(&mut delta.some_roles);
+        people::take_in(&mut cat.roles, &gone, put);
         Ok(())
     }
 }

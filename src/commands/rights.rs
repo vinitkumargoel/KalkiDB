@@ -118,7 +118,7 @@ pub fn is_builtin(r: &(String, String)) -> bool {
     r.1 != "$external" && builtins(&r.1).any(|b| b == r.0)
 }
 pub fn role<'c>(cat: &'c Catalog, r: &(String, String)) -> Option<&'c Role> {
-    cat.roles.iter().find(|x| x.name == r.0 && x.db == r.1)
+    cat.roles.iter().find(|x| x.name == r.0 && x.db == r.1).map(|r| &**r)
 }
 pub fn role_exists(cat: &Catalog, r: &(String, String)) -> bool {
     is_builtin(r) || role(cat, r).is_some()

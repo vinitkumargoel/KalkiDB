@@ -102,8 +102,8 @@ pub(super) fn users_info(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let filter = cx.filter(field(cx, "filter", DOC)?)?;
     let cat = cx.srv.db.catalog()?;
     let mut list: Vec<&User> = match &who {
-        Who::All(db) => cat.users.iter().filter(|u| db.as_ref().is_none_or(|d| *d == u.db)).collect(),
-        Who::These(l) => l.iter().filter_map(|n| cat.users.iter().find(|u| u.name == n.0 && u.db == n.1)).collect(),
+        Who::All(db) => cat.users.iter().map(|u| &**u).filter(|u| db.as_ref().is_none_or(|d| *d == u.db)).collect(),
+        Who::These(l) => l.iter().filter_map(|n| cat.users.iter().map(|u| &**u).find(|u| u.name == n.0 && u.db == n.1)).collect(),
     };
     if !whole {
         list.sort_by(|a, b| (&a.name, &a.db).cmp(&(&b.name, &b.db)));

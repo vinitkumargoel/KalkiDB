@@ -3,6 +3,8 @@ use crate::base::err::*;
 use crate::types::bson::*;
 use passwords::{Cred, Mech};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub mod passwords;
 pub mod privileges;
@@ -265,6 +267,180 @@ impl Role {
         Role::parse(e).map_or_else(|| err(INTERNAL_ERROR, "a role is damaged"), Ok)
     }
 }
+/// What users and roles have in common: a name that nobody else of the database has, and how they are kept.
+pub trait Listed {
+    /// The database and the name.
+    fn key(&self) -> (&str, &str);
+    fn bytes(&self) -> Vec<u8>;
+    /// How much room it takes, more or less, without writing it down.
+    fn size(&self) -> usize;
+    /// The fields of a change (see Change), and the one that has the name in an entry.
+    const FIELDS: Fields;
+}
+pub struct Fields {
+    pub gone: &'static str,
+    pub put: &'static str,
+    pub name: &'static str,
+}
+const ROOM: usize = 64;
+fn size_of(roles: &[(String, String)]) -> usize {
+    roles.iter().map(|r| r.0.len() + r.1.len() + ROOM / 2).sum()
+}
+impl Listed for User {
+    fn key(&self) -> (&str, &str) {
+        (&self.db, &self.name)
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.entry()
+    }
+    fn size(&self) -> usize {
+        // (both ways to check a password take some 350 bytes)
+        7 * ROOM + 2 * (self.db.len() + self.name.len()) + self.custom.len() + self.limits.len() + self.two_step.len() + size_of(&self.roles)
+    }
+    const FIELDS: Fields = Fields { gone: "goneUsers", put: "putUsers", name: "user" };
+}
+impl Listed for Role {
+    fn key(&self) -> (&str, &str) {
+        (&self.db, &self.name)
+    }
+    fn bytes(&self) -> Vec<u8> {
+        self.entry()
+    }
+    fn size(&self) -> usize {
+        2 * (ROOM + self.db.len() + self.name.len()) + self.privileges.iter().map(|p| p.len() + 8).sum::<usize>() + self.limits.len() + size_of(&self.roles)
+    }
+    const FIELDS: Fields = Fields { gone: "goneRoles", put: "putRoles", name: "role" };
+}
+/// What makes one list of users or roles out of another: first some go, then each of the others takes the place of the one with its name, or
+/// comes at the end. That gives the same order too, which matters: see Catalog::secret.
+pub struct Change<'a, T> {
+    pub gone: Vec<&'a Arc<T>>,
+    pub put: Vec<&'a Arc<T>>,
+}
+impl<'a, T: Listed> Change<'a, T> {
+    pub fn between(old: &'a [Arc<T>], new: &'a [Arc<T>]) -> Change<'a, T> {
+        let same = |x: &(&Arc<T>, &Arc<T>)| Arc::ptr_eq(x.0, x.1);
+        // most changes are of one of them, and all the others need no look at what is in them
+        let head = old.iter().zip(new).take_while(same).count();
+        let (old, new) = (&old[head..], &new[head..]);
+        let tail = old.iter().rev().zip(new.iter().rev()).take_while(same).count();
+        let ((old, old_tail), (new, new_tail)) = (old.split_at(old.len() - tail), new.split_at(new.len() - tail));
+        let at: HashMap<(&str, &str), usize> = old.iter().enumerate().map(|(i, x)| (x.key(), i)).collect();
+        let (mut stays, mut next, mut put) = (vec![false; old.len()], 0, vec![]);
+        // from the first one on that is not where it was, all go and come again
+        let mut moved = false;
+        for x in new {
+            match at.get(&x.key()).filter(|i| !moved && **i >= next) {
+                Some(&i) => {
+                    (stays[i], next) = (true, i + 1);
+                    if !Arc::ptr_eq(&old[i], x) && old[i].bytes() != x.bytes() {
+                        put.push(x);
+                    }
+                }
+                None => {
+                    moved = true;
+                    put.push(x);
+                }
+            }
+        }
+        let mut gone: Vec<_> = old.iter().zip(stays).filter(|x| !x.1).map(|x| x.0).collect();
+        if moved {
+            gone.extend(old_tail);
+            put.extend(new_tail);
+        }
+        Change { gone, put }
+    }
+    pub fn is_none(&self) -> bool {
+        self.gone.is_empty() && self.put.is_empty()
+    }
+    /// Writes it into the record of a change to the catalog. `put`: the entries.
+    pub fn write(&self, o: &mut Vec<u8>, put: &[Vec<u8>]) {
+        let name = |x: &&Arc<T>| {
+            V::own(DOC, doc(|o| {
+                o.str("db", x.key().0);
+                o.str(T::FIELDS.name, x.key().1);
+            }))
+        };
+        for (key, list) in [(T::FIELDS.gone, V::array(self.gone.iter().map(name))), (T::FIELDS.put, V::array(put.iter().map(|e| V::new(DOC, e))))] {
+            if !is_empty(&list.b) {
+                o.raw(ARRAY, key.as_bytes(), &list.b);
+            }
+        }
+    }
+}
+/// Does the record of a change to the catalog say of users and roles only which have changed? Older versions would pass over that.
+pub fn tells_some(note: &[u8]) -> bool {
+    iter(note).any(|e| [User::FIELDS, Role::FIELDS].iter().any(|f| e.key == f.gone.as_bytes() || e.key == f.put.as_bytes()))
+}
+/// The name of an entry, or of one that is gone.
+fn name_in<T: Listed>(e: &[u8]) -> (String, String) {
+    (opt_str(e, "db").unwrap_or("").into(), opt_str(e, T::FIELDS.name).unwrap_or("").into())
+}
+/// What the record of a change says of one of the lists: the names of those that go, and the entries of those that come.
+pub fn told<T: Listed>(note: &[u8]) -> (Vec<(String, String)>, Vec<&[u8]>) {
+    let list = |k: &str| get(note, k.as_bytes()).into_iter().flat_map(|a| a.items().map(|x| x.v).collect::<Vec<_>>());
+    (list(T::FIELDS.gone).map(name_in::<T>).collect(), list(T::FIELDS.put).collect())
+}
+/// Makes such a change.
+pub fn take_in<T: Listed>(list: &mut Vec<Arc<T>>, gone: &[(String, String)], put: Vec<T>) {
+    if !gone.is_empty() {
+        let gone: std::collections::HashSet<(&str, &str)> = gone.iter().map(|g| (&g.0[..], &g.1[..])).collect();
+        list.retain(|x| !gone.contains(&x.key()));
+    }
+    let mut put: Vec<Option<Arc<T>>> = put.into_iter().map(|x| Some(Arc::new(x))).collect();
+    let names: Vec<Arc<T>> = put.iter().flatten().cloned().collect();
+    let at: HashMap<(&str, &str), usize> = names.iter().enumerate().map(|(i, x)| (x.key(), i)).collect();
+    for x in list.iter_mut().filter(|_| !at.is_empty()) {
+        if let Some(new) = at.get(&x.key()).and_then(|&i| put[i].take()) {
+            *x = new;
+        }
+    }
+    list.extend(put.into_iter().flatten());
+}
+/// The entries of one of the lists while the log is read, where each change has to find its place at once: there can be very many.
+pub struct Entries<T> {
+    all: std::collections::BTreeMap<u64, Vec<u8>>,
+    at: HashMap<(String, String), u64>,
+    next: u64,
+    of: std::marker::PhantomData<T>,
+}
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Entries { all: Default::default(), at: HashMap::new(), next: 0, of: std::marker::PhantomData }
+    }
+}
+impl<T: Listed> Entries<T> {
+    pub fn new(list: impl Iterator<Item = Vec<u8>>) -> Self {
+        let mut e = Self::default();
+        list.for_each(|x| e.put(x));
+        e
+    }
+    fn put(&mut self, e: Vec<u8>) {
+        let at = *self.at.entry(name_in::<T>(&e)).or_insert(self.next);
+        self.next = self.next.max(at + 1);
+        self.all.insert(at, e);
+    }
+    /// Makes the change that a record tells of.
+    pub fn apply(&mut self, note: &[u8]) {
+        let (gone, put) = told::<T>(note);
+        for g in gone {
+            if let Some(at) = self.at.remove(&g) {
+                self.all.remove(&at);
+            }
+        }
+        put.into_iter().for_each(|e| self.put(e.to_vec()));
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.all.values()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+    /// Bytes of all of them.
+    pub fn bytes(&self) -> usize {
+        self.all.values().map(Vec::len).sum()
+    }
+}
 pub fn put_roles(o: &mut Vec<u8>, key: &str, roles: &[(String, String)]) {
     let a = o.begin_el(ARRAY, key.as_bytes());
     for (i, (r, d)) in roles.iter().enumerate() {
@@ -282,6 +458,55 @@ fn read_roles(d: &[u8]) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every change of a list, told as what differs, gives the same list in the same order, in memory and while a log is read.
+    #[test]
+    fn changes_are_told_by_what_differs() {
+        let role = |n: u64, v: u64| Arc::new(Role { db: format!("d{}", n % 3), name: format!("r{n}"), privileges: vec![], roles: vec![("x".into(), v.to_string())], limits: vec![] });
+        let bytes = |l: &[Arc<Role>]| l.iter().map(|r| r.entry()).collect::<Vec<_>>();
+        let (mut seed, mut some) = (7u64, 0);
+        let mut any = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut list: Vec<Arc<Role>> = vec![];
+        let mut read = Entries::<Role>::default();
+        for _ in 0..3000 {
+            let old = list.clone();
+            for _ in 0..1 + any(3) {
+                let (n, v) = (any(12), any(3));
+                let at = list.iter().position(|r| r.name == format!("r{n}"));
+                match (any(4), at) {
+                    (0, Some(i)) => _ = list.remove(i),
+                    (1, Some(i)) => list[i] = role(n, v),
+                    // as a restore does
+                    (2, Some(i)) => {
+                        list.remove(i);
+                        list.push(role(n, v));
+                    }
+                    (3, Some(i)) if i > 0 => list.swap(i, i - 1),
+                    (_, None) => list.push(role(n, v)),
+                    _ => {}
+                }
+            }
+            let c = Change::between(&old, &list);
+            assert_eq!(c.is_none(), bytes(&old) == bytes(&list));
+            let note = doc(|o| c.write(o, &c.put.iter().map(|r| r.entry()).collect::<Vec<_>>()));
+            assert_eq!(tells_some(&note), !c.is_none());
+            some += c.put.len();
+            let (gone, put) = told::<Role>(&note);
+            let mut now = old.clone();
+            take_in(&mut now, &gone, put.into_iter().map(|e| Role::from_entry(e).unwrap()).collect());
+            read.apply(&note);
+            assert!(bytes(&now) == bytes(&list) && read.iter().cloned().collect::<Vec<_>>() == bytes(&list));
+        }
+        // one that is new, in a long list, is all that is told
+        let long: Vec<_> = (0..100).map(|n| role(n, 0)).collect();
+        let more: Vec<_> = long.iter().cloned().chain([role(100, 0)]).collect();
+        let c = Change::between(&long, &more);
+        assert!(c.gone.is_empty() && c.put.len() == 1 && some > 3000);
+        let c = Change::between(&more, &more[1..]);
+        assert!(c.gone.len() == 1 && c.put.is_empty());
+    }
     fn has(d: &[u8], what: &[u8]) -> bool {
         d.windows(what.len()).any(|w| w == what)
     }

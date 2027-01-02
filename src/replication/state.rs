@@ -112,6 +112,7 @@ impl State {
         let all = all && self.me.is_some() && cluster_part::part() != cluster_part::Part::Shard;
         srv.db.log.allow_small(all);
         srv.db.log.allow_undo(all && self.rest().all(|(_, m, x)| m.arbiter || x.undo));
+        srv.db.log.allow_named(self.me.is_some() && c.is_some_and(|c| c.members.len() == self.others.len()) && self.rest().all(|(_, m, x)| m.arbiter || x.named));
     }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {

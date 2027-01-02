@@ -256,7 +256,7 @@ fn person_of(claims: &[u8], claim: &str) -> Result<String, &'static str> {
 /// person. What people can change themselves at many providers must not open the account of somebody else. (Those of keys are nobody's.)
 pub(super) fn user<'c>(cat: &'c Catalog, name: &str, claim: &str) -> Option<&'c User> {
     let all = if matches!(claim, "email" | "sub") { &["$external", "admin"][..] } else { &["$external"] };
-    all.iter().find_map(|db| cat.users.iter().find(|u| u.db == *db && u.name == name && u.settings_field().is_none()))
+    all.iter().find_map(|db| cat.users.iter().find(|u| u.db == *db && u.name == name && u.settings_field().is_none())).map(|u| &**u)
 }
 
 impl Sso {

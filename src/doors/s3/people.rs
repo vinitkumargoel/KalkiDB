@@ -270,7 +270,7 @@ fn list(srv: &Server, o: &mut Vec<u8>) -> Res<()> {
         o.raw(ARRAY, name.as_bytes(), &V::array(entries(d, name).map(|e| V::own(DOC, e.to_vec()))).b);
     }
     // (with the names that they have now, and without those who are gone)
-    let users = entries(d, "users").filter_map(|e| Some((e, cat.users.iter().find(|u| entry_is(e, u))?)));
+    let users = entries(d, "users").filter_map(|e| Some((e, cat.users.iter().find(|u| entry_is(e, u))?))).map(|(e, u)| (e, &**u));
     let one = |(e, u): (&[u8], &User)| {
         doc(|o| {
             o.str("user", &u.name);
@@ -491,7 +491,7 @@ mod tests {
         let custom = doc(|o| o.doc(KEEPS.field, &json_text::read(d.as_bytes(), DOC).unwrap().b));
         let u = User { db: "$external".into(), name: KEEPER.into(), id: [1; 16], sha1: None, sha256: None, roles: vec![], custom, limits: vec![], late: false, two_step: vec![] };
         let mut c = Catalog::default();
-        c.users.push(u);
+        c.users.push(u.into());
         c
     }
     #[test]
