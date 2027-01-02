@@ -52,13 +52,85 @@ function zoomTo(from, to, final = true) {
   const least = from >= (D.past.hour?.[0]?.t ?? 0) ? MINUTE : 10 * MINUTE;
   let long = Math.min(last - first, Math.max(least, to - from)), a = Math.max(first, Math.min(last - long, from - (long - (to - from)) / 2));
   S.zoom = [a, a + long];
+  if (final === null) return; // the page is about to be drawn
   if (final) redraw(); else showMetrics();
+}
+/** The chosen time stands in the address, so that other pages can lead to a moment, and that it can be sent to others. */
+let metricsAt = "";
+/** A menu that leads to the same time on the other pages. `but`: the one where it stands. */
+const sameTime = (from, to, but) => menuBtn([["metrics", "Metrics"], ["logs", "Logs"], ["slow-queries", "Slow queries"]].filter(([k]) => k !== but).map(([k, text]) => ({ text, act: "sametime", arg: `${k}/?from=${Math.round(from)}&to=${Math.round(to)}` })), { text: `Same time in${sign("down")}`, cls: "small", right: false });
+function readTime() {
+  if (location.hash === metricsAt) return;
+  const p = new URLSearchParams(location.hash.split("/?")[1] || ""), a = +p.get("from"), b = +p.get("to"), name = p.get("range");
+  metricsAt = location.hash;
+  if (Object.hasOwn(RANGES, name || "")) S.range = name;
+  S.zoom = null; METRICS_NEAR.of = "";
+  if (!(a > 0 && b > a)) return;
+  // the strip below has to reach back to it
+  if (Date.now() - a > 864e5 && !FAR.test(S.range)) S.range = "month";
+  zoomTo(a, Math.min(b, Date.now()), null);
+  S.zoom ??= [a, b]; // a server that has just started has counted nothing yet, but its log may have something
+  METRICS_NEAR.asked = [S.zoom, [a, b]];
+}
+/** The chosen time. One that another page asked for stays as it was asked for, although the charts may end a few seconds before it. */
+const timeNow = () => S.zoom && METRICS_NEAR.asked[0] === S.zoom ? METRICS_NEAR.asked[1] : S.zoom;
+function writeTime() {
+  if (where() !== "metrics") return;
+  const to = S.zoom ? `/?${S.range === "live" ? "" : `range=${S.range}&`}from=${Math.round(timeNow()[0])}&to=${Math.round(timeNow()[1])}` : S.range === "live" ? "" : `/?range=${S.range}`;
+  if (location.hash !== `#metrics${to}`) history.replaceState(null, "", metricsAt = `#metrics${to}`);
+}
+
+// ---- what else happened in the chosen time ----
+/** `of`: the time it is about; `log`, `slow`: what was found, or null where it may not be seen; `asked`: the time in the charts, and the one that
+ *  another page asked for. */
+const METRICS_NEAR = { of: "", busy: false, log: null, slow: null, asked: [] };
+const NEAR_MOST = 6 * 36e5;
+let nearTimer = 0;
+/** Asks the log and the list of slow queries about the chosen time, once it stays the same for a moment. */
+function seekNear() {
+  const n = METRICS_NEAR, key = S.zoom ? timeNow().map(Math.round).join(":") : "";
+  if (key === n.of) return;
+  clearTimeout(nearTimer);
+  Object.assign(n, { of: key, busy: !!key, log: null, slow: null }); put("m-near", nearHtml());
+  if (!key) return;
+  const [a, b] = timeNow();
+  nearTimer = setTimeout(async () => {
+    const [log, slow] = await Promise.all([b - a > NEAR_MOST ? "long" : may(logBetween(a, b)), may(loadSlow().then(() => true))]).catch(() => [null, null]);
+    if (n.of !== key) return;
+    Object.assign(n, { busy: false, log, slow: slow && D.each.filter(o => o.t >= a && o.t <= b) });
+    put("m-near", nearHtml());
+  }, 250);
+}
+/** The errors and the starts that the log has of a time, alike errors together. */
+async function logBetween(a, b) {
+  const r = await fetch("/api/logs", { method: "POST", headers: { "Content-Type": "application/bson" }, body: encode({ from: new Date(a), to: new Date(b) }) });
+  if (!r.ok) throw new Refused(await r.text(), r.status === 403 ? 13 : r.status);
+  const errors = new Map(), starts = [];
+  for (const line of (await r.text()).split("\n")) {
+    let l; try { l = JSON.parse(line) } catch { continue }
+    const t = +new Date(l.t.$date);
+    if (t < a || t > b) continue;
+    if (l.id === 70001 && l.attr?.pid) { starts.push(t); continue }
+    if (!(l.id === 70010 || l.id === 70011 || /[EF]/.test(l.s))) continue;
+    const text = l.attr?.errMsg || l.msg, x = errors.get(text) || { text, n: 0, who: l.attr?.appName || "" };
+    x.n++; errors.set(text, x);
+  }
+  return { errors: [...errors.values()].sort((x, y) => y.n - x.n), starts: [...new Set(starts)] };
+}
+function nearHtml() {
+  const n = METRICS_NEAR;
+  if (!n.of || !S.zoom) return "";
+  const [a, b] = timeNow(), time = `from=${Math.round(a)}&to=${Math.round(b)}`, part = (title, count, rows, none, href, more) => `<div><div class="m-nearhead"><h3>${title}</h3>${count ? `<span>${num(count)}</span>` : ""}<a class="more" href="${href}">${more}</a></div>${n.busy ? soon() : rows.length ? `<ol>${rows.slice(0, 3).join("")}</ol>${rows.length > 3 ? `<p class="help">And ${many(rows.length - 3, "other kind")}.</p>` : ""}` : `<p class="help">${none}</p>`}</div>`;
+  const of = new Map(); for (const o of n.slow || []) { const x = of.get(o.g) || { g: o.g, n: 0, sum: 0 }; x.n++; x.sum += o.y; of.set(o.g, x) }
+  const slow = [...of.values()].sort((a, b) => b.sum - a.sum), log = n.log, errors = log?.errors || [];
+  return `<section class="m-near"><div class="head"><div><h2>What happened in this time</h2>${log?.starts?.length ? `<p>${state("info", `The server started at ${log.starts.map(t => clock(t, "live")).join(", ")}`)}</p>` : ""}</div></div><div class="m-nearby">${part("Slow queries", n.slow?.length, slow.map(x => `<li><a href="#slow-queries/${x.g.id}"><span class="cut"><b>${esc(x.g.what)} ${esc(x.g.ns)}</b> <code>${esc(x.g.text)}</code></span><span>${num(x.n)} ×</span><span>${took(1000 * x.sum)}</span></a></li>`), n.slow ? "None of the last 200 slow operations ran then." : "Your user may not see them.", `#slow-queries/?${time}`, "Open in Slow queries")}
+${part("Errors", errors.reduce((a, x) => a + x.n, 0), errors.map(x => `<li><a href="#logs/?kind=failed&text=${encodeURIComponent(x.text.slice(0, 80))}&${time}"><span class="cut" title="${esc(x.text)}"><b>${esc(x.text)}</b> ${esc(x.who)}</span><span>${num(x.n)} ×</span></a></li>`), log === "long" ? "For more than 6 hours, look in the log itself." : log ? "The log has none." : "There are no log files, or your user may not see them.", `#logs/?${time}`, "Open in Logs")}</div></section>`;
 }
 const drawStrip = () => { const s = $("#strip svg"); if (s) strip(s) };
 /** Says something to screen readers. */
 const tell = t => { const e = $(dlg.open ? "dialog .told" : ".metrics .told"); if (e) e.textContent = t };
 const TOLD = '<div class="told hidden" aria-live="polite"></div>';
-const redraw = focus => { draw(); drawStrip(); if (focus) $(focus)?.focus({ preventScroll: true }) };
+const redraw = focus => { draw(); drawStrip(); writeTime(); seekNear(); if (focus) $(focus)?.focus({ preventScroll: true }) };
 
 // ---- what needs a look ----
 /** What was wrong in the time that is shown, in its worst minutes and not on average, which would hide them: for which number, how it is
@@ -69,11 +141,11 @@ function troubles() {
   const all = [...some].filter(([, s]) => s.length > 2).map(([k, s]) => { const m = f => meanOf(f, s), n = m(v => reads(v) + writes(v) + v[5]), failed = m(v => v[17]), docs = m(v => v[14]), looked = m(v => v[15]); return { t: k * long, cpu: m(processor), failed: failed > .2 && n ? 100 * failed / n : 0, seen: looked > 1000 ? looked / Math.max(docs, 1) : 0, conns: m(v => v[CONNS]) } });
   /** The worst of these minutes, if it was over a limit. */
   const worst = (what, limit) => { const w = all.reduce((a, b) => !a || b[what] > a[what] ? b : a, null); return w && w[what] > limit ? w : null };
-  const add = (k, w, name, text) => o.push([k, name, `${text} ${!S.zoom && end - start > 8 * long ? btn("showtime", "Show this time", "link", `${w.t - 3 * long}:${w.t + 4 * long}`) : ""}`]), at = w => `around ${chartTime(w.t, "")}`;
+  const add = (k, w, name, text) => o.push([k, name, `${text} ${!S.zoom && end - start > 8 * long ? btn("showtime", "Show this time", "link", `${w.t - 3 * long}:${w.t + 4 * long}`) : ""}`]), at = w => `around ${chartTime(w.t, "")}`, when = w => `from=${w.t - long}&to=${w.t + 2 * long}`;
   let w;
-  if (w = worst("failed", 5)) add("failed", w, "Many", `<b>${num(w.failed)}% of commands failed ${at(w)}.</b> The log on the page <a href="#server">Server</a> may say why.`);
-  if (w = worst("cpu", 85)) add("cpu", w, "High", `<b>The processor was ${num(w.cpu)}% busy ${at(w)}.</b> The page <a href="#slow-queries">Slow queries</a> shows what takes long.`);
-  if (w = worst("seen", 100)) add("seen", w, "High", `<b>Queries scanned ${num(w.seen)} documents for each result ${at(w)}.</b> An index is probably missing: see <a href="#slow-queries">Slow queries</a>.`);
+  if (w = worst("failed", 5)) add("failed", w, "Many", `<b>${num(w.failed)}% of commands failed ${at(w)}.</b> The <a href="#logs/?kind=failed&${when(w)}">Logs</a> say which.`);
+  if (w = worst("cpu", 85)) add("cpu", w, "High", `<b>The processor was ${num(w.cpu)}% busy ${at(w)}.</b> <a href="#slow-queries/?${when(w)}">Slow queries</a> shows what took long.`);
+  if (w = worst("seen", 100)) add("seen", w, "High", `<b>Queries scanned ${num(w.seen)} documents for each result ${at(w)}.</b> An index is probably missing: see <a href="#slow-queries/?${when(w)}">Slow queries</a>.`);
   if (w = D.now && worst("conns", .8 * Number(D.now.most))) add("conns", w, "Near limit", `<b>${num(w.conns)} of ${num(D.now.most)} connections were open ${at(w)}.</b> New ones are refused at the limit.`);
   if (disk > 90) o.push(["disk", "Nearly full", `<b>The disk is ${num(disk)}% full.</b> ${size(D.disk.fsTotalSize - D.disk.fsUsedSize)} are left.`]);
   return o;
@@ -157,6 +229,7 @@ const drop = e => {
   drag = null;
   if (box) { box.drag = false; if (on && Math.abs(to - px) > 8 && e.type === "pointerup") { const { start, end, L, R } = box.plot, t = q => start + (end - start) * (q - L) / (R - L); zoomTo(...[t(px), t(to)].sort((a, b) => a - b), false); sayWindow() } else chart(box) }
   else if (!on && what === "new") { const half = (p.end - p.start) / 2, t = p.time(px); zoomTo(t - half, t + half, false); sayWindow() } // a click: the same length of time, there
+  else { writeTime(); seekNear() }
 };
 addEventListener("pointerup", drop); addEventListener("pointercancel", drop);
 addEventListener("dblclick", e => { if (S.zoom && e.target.closest?.(".metrics .draw, #strip")) act("unzoom") });
@@ -210,21 +283,22 @@ function metricsPage() {
 <span id="window" class="m-window">${windowText()}</span><label class="switch compare" ${comparable() ? "" : 'title="The server has not kept what was before this"'}><span>Compare<span> with ${beforeName()}</span></span><input type="checkbox" role="switch" data-change="compare" ${S.compare ? "checked" : ""} ${comparable() ? "" : "disabled"}></label></div>
 <div id="troubles">${troubleList(ills)}</div>
 <section class="lead"><div class="vitals" role="group" aria-label="What the large chart shows">${Object.keys(VITALS).map(v => `<button type="button" data-act="vital" data-arg="${v}" aria-pressed="${v === k}" id="v-${v}">${vital(v, ills)}</button>`).join("")}</div>
-<div class="stage"><div class="m-over"><div><h2>${c.title}</h2><p class="help">${helpOf(c)}</p></div><p class="help against" id="against">${against()}</p>${grow(k)}</div>${drawing(k, undefined, true, STRIP + '<div class="stats"></div>')}</div></section>
+<div class="stage"><div class="m-over"><div><h2>${c.title}</h2><p class="help">${helpOf(c)}</p></div><p class="help against" id="against">${against()}</p>${grow(k)}</div>${drawing(k, undefined, true, STRIP + '<div class="stats"></div>')}</div></section><div id="m-near">${nearHtml()}</div>
 ${Object.entries(METRICS).map(([t, all]) => [t, all.filter(x => x !== k)]).map(([t, all]) => `<h2 class="group">${t}</h2><div class="m-grid of${all.length}">${all.map(chartCard).join("")}</div>`).join("")}
 <h2 class="group">Storage</h2><div class="m-grid of2"><section><div class="head"><h3>Disk</h3></div>${diskFacts()}</section><section><div class="head"><h3>Size of the databases</h3><a class="more" href="#databases">Databases</a></div>${sizeBars()}</section></div></div>`;
 }
 /** Brings what changes up to date. */
 function showMetrics() {
-  if (S.paused && S.range === "live" && !S.zoom) return;
+  if (S.paused && S.range === "live" && !S.zoom) return void seekNear();
   const ills = troubles();
   for (const k in VITALS) put("v-" + k, vital(k, ills));
   put("troubles", troubleList(ills)); put("window", windowText()); put("against", against());
   $$(".chart").forEach(chart);
   drawStrip();
+  if (!drag) { writeTime(); seekNear() }
 }
 const METRICS_PAGE = {
-  load: async () => { S.vital ??= "ops"; S.solo ??= {}; addEventListener("resize", drawStrip); const past = Promise.all([pollPast(), pollKept()]); await Promise.all([past, pollNow(past), loadSizes()]); setTimeout(drawStrip) },
+  load: async () => { S.vital ??= "ops"; S.solo ??= {}; addEventListener("resize", drawStrip); const past = Promise.all([pollPast(), pollKept()]); await Promise.all([past, pollNow(past), loadSizes()]); readTime(); setTimeout(() => { drawStrip(); seekNear() }) },
   html: metricsPage,
   tick: n => [...S.paused && S.range === "live" ? [] : [pollNow()], ...n % 5 ? [] : [pollKept(n % 60 ? ["hour"] : undefined)]],
   show: showMetrics,
@@ -254,4 +328,5 @@ Object.assign(ACT, {
   vital: a => { S.vital = a; redraw("#v-" + a); showMetrics() },
   solo: a => { const [k, i] = a.split(":"); S.solo[k] = S.solo[k] === +i ? null : +i; $$(`.chart[data-chart=${k}]`).forEach(chart); $(`${dlg.open ? "dialog " : ""}[data-act=solo][data-arg="${a}"]`)?.focus({ preventScroll: true }) },
   grow: growChart,
+  sametime: to => { location.hash = to },
 });
