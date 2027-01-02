@@ -23,13 +23,13 @@ dialog.sheet .ask-body:has(.a-sheet)>.err{position:sticky;bottom:-20px;z-index:1
 .a-some{display:grid;gap:26px}form:has([name=preset][value=full]:checked) .a-some{display:none}
 .a-seg{display:inline-flex;justify-self:start;background:var(--panel);border-radius:9px;padding:3px;gap:2px;max-width:100%;box-shadow:inset 0 0 0 1px var(--line)}.a-seg label{position:relative;border-radius:6px;padding:0 12px;line-height:28px;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}.a-seg input{position:absolute;opacity:0;inset:0}.a-seg label:has(:checked){background:light-dark(#fff,#343a43);color:var(--ink);box-shadow:0 1px 2px light-dark(#1018281f,#0006)}
 .a-grants{display:grid;gap:10px}.a-grant,.a-place{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 34px;gap:10px;align-items:end}.a-grant+.a-grant label,.a-place.keep label{font-size:0}.a-grant+.a-grant label>*{font-size:14px;margin-top:0}
-.a-place.agent{border:1px solid var(--line);border-radius:10px;padding:14px}.places>.place.keyplace{border:0;padding:0}.a-grant{grid-template-columns:2fr 3fr 34px}.a-place .acts{grid-template-columns:minmax(0,1fr);gap:0;border-block:1px solid var(--line)}.a-place .acts label{display:flex;justify-content:space-between;align-items:center;gap:12px;font-weight:400;padding:7px 0}.a-place .acts label+label{border-top:1px solid var(--line)}.a-place .acts select{margin:0;width:150px;flex:none;height:30px}.a-hide{grid-column:1/-1}
+.a-place.agent{border:1px solid var(--line);border-radius:10px;padding:14px}.places>.place.keyplace{border:0;padding:0}.a-grant{grid-template-columns:2fr 3fr 34px}.a-place .acts{grid-template-columns:minmax(0,1fr);gap:0;border-block:1px solid var(--line)}.a-hide{grid-column:1/-1}
 .a-limits{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:end}.a-more{border-top:1px solid var(--line);padding-top:16px}.a-more[open]>*+*{margin-top:14px}
 .a-secret{position:relative}.a-secret input{padding-right:42px}.a-secret button.only{position:absolute;right:3px;bottom:3px;width:30px;height:28px;min-height:0;min-width:0;border:0;background:none;box-shadow:none;color:var(--muted);border-radius:5px}.a-secret button.only:hover{color:var(--ink);background:var(--panel)}.a-secret button[aria-pressed=true]{color:var(--accent)}
 @media(min-width:561px){#keys :is(th,td):first-child{padding-left:20px}}
 @media(max-width:760px){.a-strip>.tile:nth-child(odd):last-child{grid-column:1/-1}.a-strip{grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:560px){.a-strip .tile{padding:12px 14px}.a-strip b{font-size:19px}.a-place,.a-grant{grid-template-columns:minmax(0,1fr) 44px}:is(.a-place,.a-grant) button.only{width:44px}.a-place>label:first-child,.a-grant>label:first-child{grid-column:1/-1}.a-place .acts{grid-column:1/-1}.a-ask{grid-template-columns:auto minmax(0,1fr)}.a-ask>button{grid-column:2;justify-self:start}main .scroll td .a-who{font-weight:500;padding:2px 0}.a-seg label{padding:0 10px}}
-@media(pointer:coarse){.a-seg label{line-height:38px}.a-place .acts select{height:auto}}
+@media(pointer:coarse){.a-seg label{line-height:38px}}
 :is(.a-way,.a-two) .copy code{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:760px){dialog.sheet>form{max-height:92dvh}}
 @media(pointer:coarse){.a-secret button.only{right:0;bottom:0;width:44px;height:44px}.ask-top:has(+.ask-body>.a-sheet){align-items:center}.ask-top:has(+.ask-body>.a-sheet) h2{padding:0}}
@@ -74,3 +74,6 @@ td>.a-who>span:last-child{max-width:300px;min-width:0}td>.a-who>span:last-child>
 @media(max-width:760px){td>.a-who{min-width:0;max-width:calc(100% - 36px)}td>.a-who>span:last-child{max-width:none}td>.a-who>span:last-child>*{white-space:normal;overflow-wrap:anywhere}}
 @media(max-width:760px){.a-door .copy code{white-space:normal;overflow-wrap:anywhere}}
 @media(min-width:761px) and (max-width:1000px){td>.a-who>span:last-child{max-width:160px}td .a-right{max-width:200px}}
+.a-matrix button.link.named{display:inline-flex;gap:8px;min-height:0;padding:0;color:inherit}.a-matrix button.link.named b{font-weight:500}
+.a-place .acts>div{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;font-size:13px}.a-place .acts>div+div{border-top:1px solid var(--line)}
+@media(max-width:560px){.a-place .acts>div{flex-wrap:wrap}}
