@@ -103,7 +103,7 @@ impl Pace {
         /// Work in smaller bits takes far longer, as the processor's caches are cold after each rest.
         const LOOK: Duration = Duration::from_millis(4);
         /// It rests so many times as long as it has worked.
-        const REST: u32 = 7;
+        const REST: u32 = 1;
         let now = crate::base::sys::worked();
         let (first, from) = *self.first.get_or_insert((now, done));
         let ran = now - self.looked;

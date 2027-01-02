@@ -174,7 +174,9 @@ impl Server {
         loop {
             self.db.bring_in(|| self.quit.load(Acquire) || crate::base::stop::stopped() || fail::failed());
             for _ in 0..if more { 1 } else { 5 } {
-                std::thread::park_timeout(Duration::from_millis(if more { 0 } else { 200 })); // whoever sets `quit` may wake it
+                // Until a segment that is read has been checked, each read of it checks the document too: that is not to last long.
+                let urgent = !crate::storage::gate::shut() && self.db.log.awaits_check();
+                std::thread::park_timeout(Duration::from_millis(if more || urgent { 0 } else { 200 })); // whoever sets `quit` may wake it
                 if fail::failed() {
                     return stop();
                 }
@@ -191,6 +193,11 @@ impl Server {
                     }
                     self.quit.store(true, Release);
                     return stop();
+                }
+                if urgent {
+                    if let Some(off) = self.db.log.check_some() {
+                        self.db.found_hurt(off);
+                    }
                 }
             }
             crate::network::unread::tidy();

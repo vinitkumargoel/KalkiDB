@@ -197,7 +197,8 @@ impl Log {
     pub fn data(&self, off: u64) -> &[u8] {
         if self.is_hurt(off) {
             work::met_hurt(off);
-        } else if self.info(off).unsure.load(Relaxed) {
+        } else if self.info(off).unsure.load(Relaxed) && !self.info(off).asked.load(Relaxed) {
+            // (said once: writing it with each read would have all threads that read fight over its cache line)
             self.info(off).asked.store(true, Relaxed);
         }
         self.rec(off).data

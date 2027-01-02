@@ -129,6 +129,10 @@ impl Log {
         log.cold.store(if log.lacks_some(now()) == Some(false) { 0 } else { super::memory::COLD }, Relaxed);
         Ok(Some(log))
     }
+    /// Is there a segment whose documents are read and checked one by one, because all of it has not been checked yet?
+    pub fn awaits_check(&self) -> bool {
+        self.segs.iter().any(|s| s.unsure.load(Relaxed) && s.asked.load(Relaxed))
+    }
     /// Reads some more of the segments that were last checked long ago. Returns where there is damage.
     pub fn check_some(&self) -> Option<u64> {
         let mut at = self.checking.lock().unwrap();
