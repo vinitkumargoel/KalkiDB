@@ -166,7 +166,9 @@ const compareCard = () => {
   const c = D.compare, l = D.restore?.last;
   if (!c?.all.length || +l.ended !== c.at) return "";
   const say_ = x => x.now == null ? state("bad", "Not there today") : x.now < x.then ? state("warn", `${many(x.then - x.now, "document")} fewer today`) : x.now > x.then ? state("info", `${many(x.now - x.then, "document")} more today`) : state("ok", "As many as then");
-  return card("Compare with today", table(["Collection", ">In the copy", ">Today", "Difference", ""], c.all.map((x, i) => `<tr><td class="y-path"><b>${esc(plain(x.db))}.${esc(plain(x.coll))}</b></td><td class="n">${num(x.then)}</td><td class="n">${x.now == null ? "–" : num(x.now)}</td><td>${say_(x)}</td><td class="y-end"><span class="row">${btn("rstback", "Put back", "small", i)}<a class="btn small ghost" href="${esc(hrefTo("collections", x.copy, x.coll))}">Open copy</a></span></td></tr>`)),
+  const row = x => { const i = c.all.indexOf(x); return `<tr><td class="y-path"><b>${esc(plain(x.db))}.${esc(plain(x.coll))}</b></td><td class="n">${num(x.then)}</td><td class="n">${x.now == null ? "–" : num(x.now)}</td><td>${say_(x)}</td><td class="y-end"><span class="row">${btn("rstback", "Put back", "small", i)}<a class="btn small ghost" href="${esc(hrefTo("collections", x.copy, x.coll))}">Open copy</a></span></td></tr>` };
+  const differ = c.all.filter(x => x.now !== x.then), same_ = c.all.filter(x => x.now === x.then), rows = all => table(["Collection", ">In the copy", ">Today", "Difference", ""], all.map(row));
+  return card("Compare with today", `${differ.length ? rows(differ) : `<p>${state("ok", "Every collection has as many documents as in the copy")}</p>`}${same_.length ? `<details class="p-fold" ${differ.length ? "" : "open"}><summary><b>${many(same_.length, "collection")} with as many as then</b></summary>${rows(same_)}</details>` : ""}`,
     { help: "Counts only: a document that was changed doesn't show here.", right: btn("rstdrop", "Delete the copy", "small"), cls: "y-compare" });
 };
 const rstAfter = async () => { await loadRestore(); await loadCompare(); put("rst-state", rstState()); put("rst-compare", compareCard()) };

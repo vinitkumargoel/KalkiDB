@@ -65,8 +65,8 @@ const WORST = ["bad", "warn", "info", "ok"];
 /** What is fine and what is not, the worst first. */
 function audit() {
   const till = certificate(), left = till && Math.floor((till - Date.now()) / 86400000), o = [], add = (kind, title, help, right) => o.push({ kind, title, help, right });
-  if (ME.auth) add("ok", "Everyone has to sign in", "Programs and people need a user or a key."); else add("warn", "Nobody has to sign in", "Whoever reaches the port may do everything. Create a user, then start the server with <code>--auth</code>.", '<a class="btn small" href="#users">Users</a>');
-  if (!ME.tls) add(doors().some(d => d.far) ? "warn" : "info", "Connections are not encrypted", doors().some(d => d.far) ? "Others on the network can read them. Start the server with <code>--tlsMode requireTLS</code> and <code>--tlsCertificateKeyFile</code>." : "Fine while only this machine connects.");
+  if (ME.auth) add("ok", "Everyone has to sign in", "Programs and people need a user or a key."); else add("warn", "Nobody has to sign in", "Whoever reaches the port may do everything. Create a user, then start the server with <code>--auth</code>.", D.opts ? btn("srvplan", "Plan it", "small", 0) : '<a class="btn small" href="#users">Users</a>');
+  if (!ME.tls) add(doors().some(d => d.far) ? "warn" : "info", "Connections are not encrypted", doors().some(d => d.far) ? "Others on the network can read them. Start the server with <code>--tlsMode requireTLS</code> and <code>--tlsCertificateKeyFile</code>." : "Fine while only this machine connects.", D.opts ? btn("srvplan", "Plan it", "small", 1) : "");
   else if (till && left < 30) add("warn", left < 0 ? "The certificate has ended" : `The certificate ends in ${many(left, "day")}`, "Put a new one in the place of the file, then load it again here. No connection is lost.", btn("certs", "Reload certificate", "small"));
   else add("ok", "Connections can be encrypted", till ? `The certificate is valid until ${day(till)}.` : "The server has a certificate.");
   if (ME.auth && D.full != null) add(D.full > 2 ? "info" : "ok", D.full === 1 ? "One user has full access" : `${num(D.full)} users have full access`, D.full > 2 ? "Programs rarely need that." : "Everyone else is limited.", '<a class="btn small" href="#users">Users</a>');
@@ -79,17 +79,81 @@ function securityTab() {
 }
 
 // ---- Settings ----
-const flat = (d, at = "") => Object.entries(d || {}).flatMap(([k, v]) => v && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype ? flat(v, `${at}${k}.`) : [[at + k, v]]);
-const worth = v => typeof v === "boolean" ? v ? "On" : "Off" : typeof v === "number" || typeof v === "bigint" ? String(v) : Array.isArray(v) ? v.map(worth).join(", ") : String(v?.valueOf() ?? "");
 /** What is known of a setting that was changed here: whether it is saved, and whether the command line wins over it. */
 const keptNote = k => !D.kept?.saved.includes(k) ? "" : `<span class="y-kept">${D.kept.fixed.includes(k) ? badge("The command line wins on restart", "warn") : badge("Changed here")}${btn("unkeep", "Reset", "link", k)}</span>`;
+const unitOf = u => u === "ms" ? "milliseconds" : u || "";
+/** The settings in one form: what is changed is saved together, after a look at it. */
 function settingsTab() {
-  const p = D.params, options = flat(D.opts?.parsed);
+  const p = D.params, options = optionList(D.opts?.argv);
   if (!p) return alert(explained({ code: 13 }), "info");
-  return TUNE.map(([t, all]) => [t, all.filter(([k]) => p[k] != null)]).filter(([, all]) => all.length).map(([t, all]) => card(t, `<div class="settings-list">${all.map(([k, name, help, unit, times = 1]) => setting(name, `${help}<br><code>${k}</code>${keptNote(k)}`, typeof p[k] === "boolean" ? toggle(k, p[k], `<span class="hidden">${name}</span>`, "", `value="${k}" data-change="flip"`) : `<div class="row y-value"><b class="n">${asTime(Number(p[k]) / times, unit)}</b>${btn("tune", "Edit", "small", k)}</div>`)).join("")}</div>`)).join("")
-    + `<p class="help">Changes apply at once and stay after a restart. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>`
-    + (options.length ? card("Startup options", table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono">${esc(worth(v))}</td></tr>`)), { help: "From the command that started the server. Changing one needs a restart." }) : "");
+  const row = ([k, name, help, unit, times = 1]) => typeof p[k] === "boolean" ? `<div class="setting y-set-row">${toggle(k, p[k], name, `${help}<br><code>${k}</code>${keptNote(k)}`)}</div>`
+    : setting(`<label for="set-${k}">${name}</label>`, `${help}<br><code>${k}</code>${keptNote(k)}`, `<span class="y-number"><input id="set-${k}" name="${k}" class="n" inputmode="numeric" pattern="\\d{1,9}" required value="${Number(p[k]) / times}" autocomplete="off" title="A whole number"><span class="help">${unitOf(unit)}</span></span>`);
+  return `<form data-form="tuning" data-keep>${TUNE.map(([t, all]) => [t, all.filter(([k]) => p[k] != null)]).filter(([, all]) => all.length).map(([t, all]) => card(t, `<div class="settings-list">${all.map(row).join("")}</div>`)).join("")}
+<p class="help">Changes apply at once and stay after a restart. A <code>--setParameter</code> option in the command that starts the server wins over them.</p>${keepBar("Review changes")}</form>`
+    + (options.length ? card("Startup options", table(["Option", "Value"], options.map(([k, v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono y-path">${v === true ? '<span class="help">On</span>' : `<span>${esc(v)}</span>`}</td></tr>`)), { help: "From the command that started the server. Changing one needs a restart.", right: btn("srvplan", "Plan a change", "small", 0) }) : "");
 }
+/** Shows what differs, and saves one setting after another. One that fails ends it: those before it are saved. */
+FORMS.tuning = f => {
+  const p = D.params, all = [];
+  for (const [, group] of TUNE) for (const [k, name, , unit, times = 1] of group) {
+    if (p[k] == null) continue;
+    const was = typeof p[k] === "boolean" ? p[k] : Number(p[k]), to = typeof was === "boolean" ? f.has(k) : Number(f.get(k)) * times;
+    if (was !== to) all.push({ k, name, to, was, unit, times });
+  }
+  const line = (x, v) => `${x.k}: ${typeof v === "boolean" ? v ? "on" : "off" : asTime(v / x.times, x.unit)}`;
+  ask(`Save ${many(all.length, "change")}?`, `${textDiff(all.map(x => line(x, x.was)).join("\n"), all.map(x => line(x, x.to)).join("\n"), { title: "Settings" })}${all.some(x => x.k === "notablescan" && x.to) ? alert("<b>Programs whose queries have no index will get errors.</b>", "warn") : ""}<p class="help">They apply at once. "Reset" beside a setting brings back what the server started with.</p>`, "Save", async () => {
+    let n = 0;
+    try { for (const x of all) { await own("setting", { set: { [x.k]: x.to } }); n++ } }
+    catch (e) { throw Error(`${all[n].name}: ${e.message}${n ? ` ${many(n, "change")} before it ${n === 1 ? "is" : "are"} saved.` : ""}`) }
+    $("main form[data-keep]")?.reset(); await again(); say(`${many(n, "change")} saved.`);
+  });
+};
+
+// ---- another start command ----
+/** The options of a command line: [name, value], and true for those without one. */
+function optionList(argv) {
+  const out = [];
+  for (let i = 1; i < (argv?.length || 0); i++) { const a = argv[i]; if (!a.startsWith("--")) { out.push([a, true]); continue } const at = a.indexOf("="); if (at > 0) out.push([a.slice(0, at), a.slice(at + 1)]); else if (argv[i + 1] != null && !argv[i + 1].startsWith("--")) out.push([a, argv[++i]]); else out.push([a, true]) }
+  return out;
+}
+const word = v => /^[\w@%+=:,./-]+$/.test(v) ? v : sh(v);
+const optionLine = ([k, v]) => v === true ? k : `${k} ${word(v)}`;
+const DOORS = [["--s3", "S3", "Programs store files", 9000], ["--sftp", "SFTP", "Files as folders, for FileZilla and others", 2022], ["--http", "HTTP", "Commands with an API key", 8080], ["--mcp", "MCP", "Agents", 8081], ["--metrics", "Prometheus", "Numbers for monitoring", 9100]];
+/** The options as the form wants them. Those that it doesn't ask about stay as they are, in their order. */
+function planned(f) {
+  const out = optionList(D.opts.argv).map(o => [...o]), get = k => out.find(o => o[0] === k)?.[1], v = k => (f.get(k) || "").trim();
+  const put_ = (k, to) => { const i = out.findIndex(o => o[0] === k); if (to == null || to === "") { if (i >= 0) out.splice(i, 1) } else if (i >= 0) out[i][1] = to; else out.push([k, to]) };
+  if (!f.has("reach")) return out;
+  put_("--auth", f.has("auth") || null); if (f.has("auth")) { put_("--noAuth", null); if (f.has("keyFile")) put_("--keyFile", v("keyFile") || null) } else put_("--keyFile", null);
+  const reach_ = f.get("reach"); if (reach_ === "here") put_("--bind_ip", null); else put_("--bind_ip", reach_ === "all" ? "0.0.0.0" : v("addresses"));
+  const mode = f.get("tls"); if (mode === "off") for (const k of ["--tlsMode", "--tlsCertificateKeyFile"]) put_(k, null); else { put_("--tlsMode", mode); put_("--tlsCertificateKeyFile", v("cert")) }
+  put_("--backupTo", v("backupTo") || null); put_("--backupKey", v("backupTo") && v("backupKey") || null);
+  if (v("backupTo") && !get("--replSet") && !get("--configsvr")) put_("--replSet", v("set") || "rs0");
+  for (const [k, , , port] of DOORS) { const on = f.has("door" + k); if (!on) put_(k, null); else if (!get(k) || get(k) === "off") put_(k, `${reach_ === "here" ? "127.0.0.1" : "0.0.0.0"}:${port}`) }
+  return out;
+}
+function plan(step = 0) {
+  const now = optionList(D.opts?.argv), get = k => { const v = now.find(o => o[0] === k)?.[1]; return v === true ? "" : v }, has = k => now.some(o => o[0] === k), bind = get("--bind_ip") || "127.0.0.1", place = bind.split(",").every(onlyHere) ? "here" : /0\.0\.0\.0|^::$/.test(bind) ? "all" : "some", tls = get("--tlsMode") && get("--tlsMode") !== "disabled" ? get("--tlsMode") : "off";
+  const text = (name, label, value, hint, help) => `<label>${label}<input name="${name}" class="mono" autocomplete="off" autocapitalize="none" spellcheck="false" value="${esc(value || "")}" placeholder="${hint}">${help ? `<span class="help">${help}</span>` : ""}</label>`;
+  const router = has("--configdb");
+  guide("Plan a new start command", [
+    { name: "Access", title: "Who may come in?", html: `${toggle("auth", has("--auth") || has("--keyFile"), "Everyone has to sign in", ME.auth ? "" : "Create a user first, on the page Users. Otherwise the first one is made in the dashboard.")}${has("--replSet") || router ? `<div data-plan="key">${text("keyFile", "Key file of the set", get("--keyFile"), "/etc/kalkidb/set.key", "How the members know each other. The same file on all of them: <code>openssl rand -base64 48</code> makes one.")}</div>` : ""}<div><h4>Which machines reach it</h4><div class="choices y-list">${choice("reach", "here", "This machine only", "Programs run beside the database", place === "here")}${choice("reach", "some", "Certain addresses of this machine", "Such as the one of a private network", place === "some")}${choice("reach", "all", "All networks", "A firewall decides who gets through", place === "all")}</div></div><div data-plan="some">${text("addresses", "Addresses", place === "some" ? bind : "127.0.0.1,", "127.0.0.1,10.0.0.5", "Of this machine, with commas between them.")}</div>`,
+      check: f => { if (f.has("auth") && f.has("keyFile") && !f.get("keyFile").trim()) throw Error("Members of a set need a key file when everyone has to sign in."); if (f.get("reach") !== "here" && !f.has("auth")) throw Error("Other machines only get in when everyone has to sign in."); if (f.get("reach") === "some" && !/[^,\s]/.test(f.get("addresses").replace("127.0.0.1", ""))) throw Error("Give an address of this machine in that network.") } },
+    { name: "Encryption", title: "Are connections encrypted?", html: `<div class="choices y-list">${choice("tls", "off", "No", "Fine while only this machine connects", tls === "off")}${choice("tls", "preferTLS", "Both", "For the time in which programs change over", tls === "preferTLS" || tls === "allowTLS")}${choice("tls", "requireTLS", "Always", "Plain connections are refused", tls === "requireTLS")}</div><div data-plan="tls">${text("cert", "Certificate and private key", get("--tlsCertificateKeyFile"), "/etc/kalkidb/server.pem", "One PEM file on the server with both in it.")}</div>`,
+      check: f => { if (f.get("tls") !== "off" && !f.get("cert").trim()) throw Error("Give the file with the certificate.") } },
+    !router && { name: "Backup", title: "Where does the backup go?", help: "Every change is sent there within seconds. Leave it empty for no backup.", html: `${text("backupTo", "Place", get("--backupTo"), "/mnt/other-disk or s3://my-bucket/shop", "A folder on another disk or machine, which has to be there, or a bucket.")}${text("backupKey", "Key file", get("--backupKey"), "/etc/kalkidb/backup.key", "Encrypts the backup with the secret in this file. Keep a copy of it elsewhere: without it nobody can read the backup.")}${has("--replSet") ? "" : text("set", "Name of the replica set", "rs0", "rs0", "The backup needs a set, if only of one member. Begin it afterwards on the page Replication.")}` },
+    { name: "Services", title: "What else should it offer?", help: "Each needs that everyone has to sign in.", html: `<div class="settings-list">${DOORS.map(([k, name, help]) => `<div class="setting y-set-row">${toggle("door" + k, has(k) && get(k) !== "off", name, help)}</div>`).join("")}</div>`, check: f => { if (!f.has("auth") && DOORS.some(([k]) => f.has("door" + k))) throw Error("These need a sign-in. Turn it on in the first step.") } },
+    { name: "Check", title: "The new command", html: f => {
+      const next = planned(f), was = now.map(optionLine).join("\n"), to = next.map(optionLine).join("\n"), had = k => now.some(o => o[0] === k), gets = k => next.some(o => o[0] === k), program = D.opts.argv[0].split("/").at(-1);
+      if (was === to) return '<p class="help">Nothing differs from the command that it runs with now. Go back to change something.</p>';
+      return `${textDiff(was, to, { title: "Options" })}${codeBox("Terminal", [program, ...next.map(optionLine)].join(" \\\n  "))}${checks([{ kind: "info", title: "Stop the server, then start it with this command", help: "Where a service or a container starts it, change the options there. Programs connect again by themselves." }, gets("--tlsMode") && !had("--tlsMode") && { kind: "warn", title: "Programs need tls=true in their address", help: next.find(o => o[0] === "--tlsMode")[1] === "requireTLS" ? "Those without it are refused from then on." : "Those without it still get in, but aren't encrypted." }, gets("--auth") && !ME.auth && { kind: "warn", title: "Programs need a user and a password", help: "Make them before you restart, on the page Users." }, gets("--replSet") && !had("--replSet") && { kind: "info", title: "Begin the set after the restart", help: "On the page Replication. The data stays." }, gets("--keyFile") !== had("--keyFile") ? { kind: "warn", title: "Restart all members together", help: "Those with the key file and those without it don't talk to each other, so nothing can be written until all have restarted." } : ME.set && { kind: "info", title: "In a replica set, restart one member at a time", help: "The primary last. Writes then pause only for a moment." }])}`;
+    } },
+  ].filter(Boolean), "Done", () => {}, { help: "Nothing changes here. You get the command to restart the server with." });
+  const fit = () => { const f = $("form", dlg).elements; $("[data-plan=some]", dlg).hidden = f.reach.value !== "some"; $("[data-plan=tls]", dlg).hidden = f.tls.value === "off"; if (f.keyFile) $("[data-plan=key]", dlg).hidden = !f.auth.checked };
+  $("form", dlg).addEventListener("input", fit); fit();
+  if (+step) { const n = Math.min(+step, 3); for (let i = 1; i <= n; i++) dlg.guideTo(i) }
+}
+ACT.srvplan = plan;
 
 V.server = {
   load: loadServer,
@@ -102,9 +166,7 @@ V.server = {
 };
 Object.assign(ACT, {
   /** A tab has an address of its own. What the page shows is there already, so nothing is loaded again. */
-  servertab: k => { S.servertab = k; const to = k === "general" ? "#server" : hrefTo("server", k); if (where() !== "server") return void (location.hash = to); history.replaceState(null, "", to); draw(); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) },
-  flip: async k => { const to = !D.params[k]; try { await own("setting", { set: { [k]: to } }) } finally { await again() } $(`[role=switch][name=${k}]`)?.focus(); say(`${tuned(k)[1]}: ${to ? "on" : "off"}.`) },
-  tune: k => { const [, name, help, unit, times = 1] = tuned(k); ask(name, `<label>${unit ? `In ${unit === "ms" ? "milliseconds" : unit}` : "How many"}<input name="n" inputmode="numeric" value="${Number(D.params[k]) / times}" autocomplete="off"></label><p class="help">${help} Applies at once, and stays after a restart.</p>`, "Save", async f => { if (!/^\d{1,9}$/.test(f.get("n").trim())) throw Error("Give a whole number."); await own("setting", { set: { [k]: +f.get("n") * times } }); await again(); say("Saved.") }) },
+  servertab: k => leaveSide(() => { S.servertab = k; const to = k === "general" ? "#server" : hrefTo("server", k); if (where() !== "server") return void (location.hash = to); history.replaceState(null, "", to); draw(); $("[role=tab][aria-selected=true]")?.focus({ preventScroll: true }) }),
   unkeep: async k => { try { await own("setting", { reset: k }) } finally { await again() } say(`${tuned(k)[1]}: back to what the server started with.`) },
   certs: async () => { await cmd("admin", { rotateCertificates: 1 }); await again(); say("The certificate was read again.") },
 });

@@ -45,6 +45,10 @@ dialog.wide.y-short>form{height:auto;max-height:min(720px,calc(100dvh - 48px))}.
 .y-share{display:grid;gap:3px;width:min(220px,100%);padding:4px 0}.y-track{display:block;height:4px;border-radius:2px;background:var(--panel);overflow:hidden}.y-track>span{display:block;width:0;height:100%}
 .y-chunks{display:flex;gap:1px;height:24px;border-radius:4px;overflow:hidden}.y-chunks>span{flex:1;min-width:1px}.setting .y-dot{margin-right:7px}.settings-list .named+.named{margin-left:12px}
 
+.y-map{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;align-items:center}.y-lane-name{display:inline-flex;gap:8px;align-items:center;font-size:13px;font-weight:500;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.y-lane{display:block;width:100%;height:30px;border-radius:4px}.y-lane .none{fill:var(--panel)}.y-lane rect[data-chunk]{cursor:pointer}.y-lane rect[data-chunk]:hover{opacity:.75}.y-lane rect.on{stroke:var(--ink);stroke-width:3;vector-effect:non-scaling-stroke}.y-zones{display:block;width:100%;height:6px}.y-zones rect{fill:var(--ink)}
+.y-lane .c0{fill:var(--c0)}.y-lane .c1{fill:var(--c1)}.y-lane .c2{fill:var(--c2)}.y-lane .c3{fill:var(--c3)}.y-lane .c4{fill:var(--c4)}.y-lane .c5{fill:var(--muted)}
+.y-chunk{display:flex;flex-wrap:wrap;gap:10px 20px;justify-content:space-between;align-items:center;padding:12px 14px;border:1px solid var(--line);border-radius:var(--r);background:var(--thead)}.y-chunk h3{overflow-wrap:anywhere}.y-tick{width:36px}.y-stack>.seg{justify-self:start;max-width:100%;overflow-x:auto}.y-bar{display:contents}.y-bar:empty{display:none}
+
 /* backups */
 .y-time{display:grid;gap:8px;border-top:1px solid var(--line);margin:4px calc(-1*var(--in)) 0;padding:14px var(--in) 0}.y-time-top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}.y-time-top .help{font-size:13px}
 .y-rail{position:relative;cursor:pointer}.y-rail svg{display:block;width:100%;height:32px;border-radius:4px}.y-rail .none{fill:var(--panel)}.y-rail .some{fill:color-mix(in srgb,var(--ok) 55%,var(--card))}.y-rail:hover .some{fill:color-mix(in srgb,var(--ok) 70%,var(--card))}.y-rail .full{fill:var(--ink)}
@@ -66,7 +70,7 @@ dialog.wide.y-short>form{height:auto;max-height:min(720px,calc(100dvh - 48px))}.
 
 /* the server */
 .y-three{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:16px}.y-res{gap:8px}.y-res-top{display:flex;gap:8px;align-items:center}.y-res-top svg{color:var(--muted)}.y-res-top h2{flex:1;font-size:13px;color:var(--muted);font-weight:500}.y-res-top .n{font-size:13px;color:var(--muted)}.y-res .help{font-size:13px}.y-res .spark{display:block;width:100%;height:28px;position:static;margin:0;opacity:1}.y-res .meter{margin:10px 0}
-.y-value{gap:14px;flex-wrap:nowrap}.y-value b{font-weight:500}.y-kept{display:flex;gap:10px;align-items:center;margin-top:6px}.settings-list code{color:var(--muted)}
+.y-number{display:inline-flex;gap:8px;align-items:center}.y-number input{width:110px;text-align:right;font-variant-numeric:tabular-nums}.y-number .help{min-width:84px;font-size:13px}.setting.y-set-row{display:block}.y-set-row .switch{width:100%}.y-kept{display:flex;gap:10px;align-items:center;margin-top:6px}.settings-list code{color:var(--muted)}
 .y-name .help,.switch .help{font-weight:400}.y-pairs .setting{grid-template-columns:minmax(0,1fr) auto}
 
 @media(max-width:1080px){.y-tree{grid-template-columns:minmax(0,1fr)}.y-rest{--gap:24px;margin-top:10px}.y-tree:not(.loose)>.y-rest::before{display:none}.y-tree:not(.loose) .y-rest>.y-node:first-child::after{top:-11px}.y-tree:not(.loose) .y-rest>.y-node:only-child::after{display:block}.y-pitch{grid-template-columns:minmax(0,1fr)}}
