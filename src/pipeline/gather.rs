@@ -115,6 +115,8 @@ enum From<'a> {
     Table(Kinds<'a>),
     Calc(Calc<'a>),
     Lapse(Lapse<'a>),
+    /// One of two whole numbers, as in a $sum that counts: what each code adds.
+    Either(Arc<Small<'a>>),
 }
 impl<'a> From<'a> {
     /// None: it would have to be worked out for so many rows that this is best left to the threads that read the documents.
@@ -124,6 +126,11 @@ impl<'a> From<'a> {
         }
         if let Ex::Path(None, _) = &a.arg {
             return s.field(&named(&a.arg)[0]).map(From::Field);
+        }
+        if matches!(a.op, Op::Sum | Op::Avg)
+            && let Some(x) = Small::either(&a.arg, s, old.nulls)
+        {
+            return Some(From::Either(Arc::new(x)));
         }
         let k = Kinds::new(&a.arg, s, std::mem::take(old), None)?;
         if matches!(a.op, Op::Sum | Op::Avg)
@@ -147,6 +154,7 @@ impl<'a> From<'a> {
             From::Field(f) => f.numbered().unwrap_or(0) * 24,
             From::Calc(c) => c.held(),
             From::Lapse(l) => l.from.held() + l.to.held(),
+            From::Either(x) => x.held(),
             From::Fixed(_) => 0,
         }
     }
@@ -183,6 +191,35 @@ impl<'a> Small<'a> {
         });
         let t = t.collect::<Option<Vec<[i64; 2]>>>()?;
         Some(Small::Codes(f.codes()?, t))
+    }
+    fn held(&self) -> usize {
+        if let Small::Codes(_, of) = self { of.len() * 16 } else { 0 }
+    }
+    /// A $cond that compares a field with a constant, and gives one of two whole numbers.
+    fn either(e: &Ex, s: Table<'a>, nulls: bool) -> Option<Small<'a>> {
+        let Ex::Call(c) = e else { return None };
+        let [Ex::Compare(rel, two), Ex::Const(yes), Ex::Const(no)] = &c.args[..] else { return None };
+        let (path, than, first) = match &**two {
+            [p @ Ex::Path(None, _), Ex::Const(v)] => (p, v, true),
+            [Ex::Const(v), p @ Ex::Path(None, _)] => (p, v, false),
+            _ => return None,
+        };
+        let adds = |v: &V| match v.t {
+            I32 | I64 => v.el().as_i64().filter(|x| x.unsigned_abs() < 1 << 16).map(|x| [x, 1 + (((v.t == I64) as i64) << LONGS)]),
+            _ => None,
+        };
+        let (yes, no) = (adds(yes)?, adds(no)?);
+        if c.name() != "$cond" || s.rows() >= 1 << (62 - LONGS) {
+            return None;
+        }
+        let f = s.field(named(path).first()?)?;
+        let of = |c| {
+            let v = f.of_code(c);
+            let v = if nulls && v.t == MISSING { V::null() } else { v };
+            let (x, y) = if first { (v.el(), than.el()) } else { (than.el(), v.el()) };
+            if rel.holds(x.cmp(&y)) { yes } else { no }
+        };
+        Some(Small::Codes(f.codes()?, (0..f.numbered()?).map(of).collect()))
     }
     #[inline(never)]
     fn add(&self, rows: Rows, gs: &[u32], t: &mut [[i64; 2]]) {
@@ -272,7 +309,7 @@ enum Beside<'a> {
     Sums(Vec<Sum>),
     /// How often a fixed whole number was added.
     Times,
-    Small(Small<'a>, Vec<[i64; 2]>),
+    Small(Arc<Small<'a>>, Vec<[i64; 2]>),
     Exact(Decimals<'a>, Vec<Exact>),
     Last,
     First(Vec<u32>),
@@ -395,7 +432,8 @@ impl<'a> Beside<'a> {
         match (a.op, from) {
             (_, From::Fixed(v)) if sum && matches!(v.t, I32 | I64) => Beside::Times,
             // (small sums are put to those of the groups after each part, which takes long for many)
-            (_, From::Field(f)) if sum && !crowd && sums.is_none() && let Some(x) = Small::new(*f, rows) => Beside::Small(x, vec![]),
+            (_, From::Field(f)) if sum && !crowd && sums.is_none() && let Some(x) = Small::new(*f, rows) => Beside::Small(Arc::new(x), vec![]),
+            (_, From::Either(x)) if sum => Beside::Small(x.clone(), vec![]),
             (_, From::Field(f)) if sum && !crowd && sums.is_none() && let Some(x) = Decimals::new(*f, rows, worth) => Beside::Exact(x, vec![]),
             (_, From::Field(_) | From::Calc(_) | From::Lapse(_)) if sum => Beside::Sums(sums.take().unwrap_or_default()),
             (Op::First, From::Field(_)) => Beside::First(vec![]),
@@ -627,7 +665,7 @@ impl<'a> Taker<'a> {
                         }
                         gs.iter().zip(&self.nums).try_for_each(|(g, n)| take(*g, l, V::of(kinds.vals[*n as usize].el())))?;
                     }
-                    From::Calc(_) | From::Lapse(_) => {}
+                    From::Calc(_) | From::Lapse(_) | From::Either(_) => {}
                 }
             }
         }

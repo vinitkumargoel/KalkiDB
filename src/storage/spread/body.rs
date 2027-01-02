@@ -110,6 +110,10 @@ impl Body {
             Body::Many(s) => s.forget(),
         }
     }
+    /// The file, if it is one that nobody else has here.
+    pub(in crate::storage) fn alone(self) -> Option<File> {
+        if let Body::One(f) = self { Arc::try_unwrap(f).ok() } else { None }
+    }
     /// Takes it away. Whoever reads it now may go on.
     pub(in crate::storage) fn remove(&self, path: &Path) -> io::Result<()> {
         match self {

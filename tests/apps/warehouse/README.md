@@ -47,7 +47,7 @@ KalkiDB at `6b9da90`, ordinary release build, and MongoDB 9.0.9. **No wrong answ
    In `src/pipeline/optimize.rs`, `joins` puts the first part into the `$lookup` and moves the rest one stage forward. But `forward` then returns false, so `advance` thinks that nothing moved and leaves the rest between the `$unwind` and the `$lookup`.
 3. **A `$lookup` with `let` runs all of its pipeline for each document**, also the first stages, which need none of the variables. MongoDB keeps what these find. A simple `$group` over columns hides it, but not one behind a
    `$lookup`, `$graphLookup`, `$unionWith` or `$setWindowFields`. It is the same for a view of that kind. Without `let` the whole answer is kept (`alone` in `src/pipeline/stages/lookup.rs`).
-4. **Very long pipelines take 2 to 4 times as long** from about 50 stages on, as do 100 new fields in one `$set`. The report of 268 stages in `days.py` took 951 ms where MongoDB took a third of that. With 3 million sales it didn't end within 100 seconds, MongoDB took 56.
+4. **Very long pipelines take 2 to 4 times as long** from about 50 stages on, as do 100 new fields in one `$set`. The report of 268 stages in `days.py` took 951 ms where MongoDB took a third of that. With 3 million sales it didn't end within 100 seconds, MongoDB took 56. *Since then* a stage only looks at the fields it is about: a report of 136 stages takes as long as MongoDB's.
 
 Small ones (`repro.py 5`):
 

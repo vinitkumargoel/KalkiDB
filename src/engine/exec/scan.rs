@@ -70,6 +70,8 @@ pub struct Scan {
     pub(super) ahead: usize,
     /// How often that has been done for the next one.
     pub(super) tries: u8,
+    /// Comes back to its caller after each branch.
+    pub(super) pauses: bool,
     /// What a scan that has columns needs.
     pub(super) cols: Option<Box<ByColumns>>,
 }
@@ -86,7 +88,7 @@ impl Scan {
         };
         let access = if let Access::Or(v) = a { v } else { vec![a] };
         let fields = q.fields.as_ref().filter(|_| q.nulls && !q.keys && q.asks == 0).map(|f| f.iter().chain(q.sort.iter().map(|s| &s.0.s)).cloned().collect());
-        Scan { past: None, access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, cols: None, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
+        Scan { past: None, access, fields, branch: 0, at: At::default(), seen, done: false, tail: false, dry: false, nulls: q.nulls, keys: q.keys, by_id: q.hint.is_none() && q.sorts_by_id(), sorts: !q.sort.is_empty(), end: usize::MAX, named: q.hint.is_some(), bounded: q.bounds.is_some(), hits: None, asked: Asked::default(), most: CHUNK, ahead: if q.limit > 0 { q.limit.saturating_add(q.skip).min(4) as usize } else { 4 }, tries: 0, pauses: false, cols: None, leap: None, pass: Pass::default(), best: if q.limit > 0 && q.sort.first().is_some_and(|s| s.0.s == "\0textScore") { q.limit.saturating_add(q.skip) as usize } else { 0 } }
     }
     /// Whoever gets the documents only counts them: where the keys tell which match, no document needs to be made of a key.
     pub(super) fn only_counts(&mut self) {
@@ -156,8 +158,8 @@ impl Scan {
     /// Records that `aside` sees in another version are not looked at when an index leads to them, only noted there.
     pub(super) fn walk(&mut self, d: &Data, log: &Log, m: &M, aside: Option<(&Seen, &mut HashSet<u32>)>, run: &mut Run, f: &mut dyn FnMut(u32, &[u8], &mut Run) -> Res<bool>) -> Res<bool> {
         let mut w = Walk { d, log, m, beyond: None, exact: m.has_expr(), keys: self.keys, by_id: self.by_id, left: self.most, per: 1 + m.weight() as i64 / 64, from: work::done(), paid: 0, aside, run, f };
-        let (mut buf, mut made) = (vec![], vec![]);
-        while w.left > 0 {
+        let (mut buf, mut made, first) = (vec![], vec![], self.branch);
+        while w.left > 0 && !(self.pauses && self.branch != first) {
             let Some(a) = self.access.get(self.branch) else {
                 self.done = true;
                 return Ok(true);

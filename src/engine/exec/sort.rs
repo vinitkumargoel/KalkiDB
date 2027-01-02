@@ -167,7 +167,7 @@ impl Cursor {
         self.sort_all(db, run, None, Some(Along { index: &name, back, after: &from }))
     }
     /// sort() where each range of an index has its documents in order, or of the indexes that the branches of an $or use: leaves a range
-    /// as soon as the rest of it comes too late.
+    /// as soon as the rest of it comes too late. Branches that have another order are read to their end.
     /// False: it is not so, and nothing was read.
     fn sort_legs(&mut self, db: &Db, run: &mut Run) -> Res<bool> {
         let top = self.q.limit.saturating_add(self.q.skip);
@@ -178,24 +178,26 @@ impl Cursor {
         let m = quick.as_deref().unwrap_or(&q.filter);
         // the first ones so far, the last of them on top; equal ones by their record, as sort() has them
         let mut first: std::collections::BinaryHeap<(Box<[u8]>, Found)> = Default::default();
-        let (mut k, mut hold, mut begun) = (vec![], None, false);
+        let (mut k, mut hold, mut begun, mut backs) = (vec![], None, false, vec![]);
         let keys = std::mem::take(&mut scan.keys);
+        scan.pauses = true;
         while !scan.done {
             let d = c.look()?;
             if !begun {
                 let Some(b) = plan::all_legs(&d, &scan.access, &q.sort) else { break };
-                for (a, b) in scan.access.iter_mut().zip(b) {
-                    if let Access::Index { back, .. } = a {
-                        *back = b;
+                for (a, b) in scan.access.iter_mut().zip(&b) {
+                    if let (Access::Index { back, .. }, Some(b)) = (a, b) {
+                        *back = *b;
                     }
                 }
-                begun = true;
+                (begun, backs) = (true, b);
             }
-            // an array or a long key may have come since: then all is read
-            let orderly = scan.access.iter().all(|a| matches!(a, Access::Index { name, .. } if d.index(name).is_some_and(|i| plan::orderly(i, &q.sort))));
             let at = Ranks::moment(&mut hold, &d, run.view.is_some());
             let looked = run.count.docs + run.count.keys;
             loop {
+                // an array or a long key may have come since: then all is read
+                let branch = scan.branch;
+                let orderly = matches!(backs.get(branch), Some(Some(_))) && matches!(&scan.access[branch], Access::Index { name, .. } if d.index(name).is_some_and(|i| plan::orderly(i, &q.sort)));
                 let more = scan.step(c, &d, &db.log, m, run, &mut |rid, doc, _| {
                     k.clear();
                     sort_key(doc, &q.sort, &mut k)?;
@@ -213,11 +215,12 @@ impl Cursor {
                     first.push((k[..].into(), (rid, at)));
                     Ok(true)
                 })?;
-                if more {
+                if !more {
+                    // on to the next range
+                    (scan.at.n, scan.at.begun, scan.ahead) = (scan.at.n + 1, false, 4);
+                } else if scan.branch == branch {
                     break;
                 }
-                // on to the next range
-                (scan.at.n, scan.at.begun, scan.ahead) = (scan.at.n + 1, false, 4);
                 if (run.count.docs + run.count.keys - looked) as i64 >= CHUNK {
                     break;
                 }
@@ -225,7 +228,7 @@ impl Cursor {
             drop(d);
             run.tick((run.count.docs + run.count.keys - looked) as i64)?;
         }
-        scan.keys = keys;
+        (scan.keys, scan.pauses) = (keys, false);
         if begun {
             run.count.sorts += 1;
             self.order.list = Some(Ranks::new(first.into_sorted_vec().into_iter().map(|x| x.1), hold).live());

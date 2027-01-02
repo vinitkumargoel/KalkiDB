@@ -57,6 +57,7 @@ What queries answer: against MongoDB, against a simple model, or the same query 
 | `tests/answers/joinrepeat.py` | a `$lookup` keeps what it finds for values that many documents ask for, and reads by `_id` without a plan: random ones must give what the usual way does while the other collection is written to, dropped, renamed, a view, capped or has a collation, each batch of a cursor must show the newest state, and no report may show a document older than when it began |
 | `tests/answers/lookup.py` | random joins must find with their temporary table what going through the collection finds, also beside writes |
 | `tests/answers/joinpage.py` | "the newest orders with their customers": a `$sort` and `$limit` behind joins must give the same rows, in the same order and with the same errors, whether or not they go first |
+| `tests/answers/ends.py` | every group's first, last, newest or largest document, which an index has at its ends, must be what a scan finds, with few keys read; sums by the hour or day of a time zone must be what each document's own gives |
 | `tests/answers/spill.py` | sorts too large for memory must answer what Python's sort does, groups, window functions, `$fill` and `$bucketAuto` too large for it what they answer without the disk, `$sample` must give each document once, and nothing may stay on disk |
 | `tests/answers/widedocs.py` | random reports over documents with hundreds of fields must answer the same as over documents that only have the fields that are read, errors too |
 | `tests/answers/parallel.py` | random pipelines read by several threads must answer, to the byte, what one thread does, also beside writers |
@@ -91,7 +92,7 @@ An index must find what a scan finds, whatever is asked, and while others write.
 | `tests/indexes/seekscan.py` | conditions on later fields of an index, after one without a condition or with a range: passing over the keys that can't match must find what a scan finds, in the right order, also beside writers, in snapshots and transactions, and give what an older version gives, whose port it takes too |
 | `tests/indexes/mixedkeys.py` | whole and decimal numbers look alike in the keys of an index: what a covered query makes of them must be what a scan finds in the documents, also with nested fields, nulls and types that change |
 | `tests/indexes/exprscan.py` | filters inside `$expr`, as Prisma sends them and random ones: with an index they must find what the expression finds document by document, in every kind of command, and must not read a whole collection |
-| `tests/indexes/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first |
+| `tests/indexes/nextpage.py` | the next page of a sorted list, `{$or: [{a: {$gt: x}}, {a: x, _id: {$gt: y}}]}` with random branches, indexes and values of every type: the answer must be a scan's, also in transactions and beside writers, and a page far from the start must read no more than the first, and a queue whose `$or` has an order in one branch only, taken from by several workers |
 | `tests/indexes/churn.py` | heavy random writes on a collection with every kind of index, and kills in the middle: every confirmed write must be there, and every index hold what a scan finds, in the right order |
 | `tests/indexes/holes.py` | stretches of an index are emptied and filled again in every order, with keys of several lengths: the whole index and many ranges must hold what a model holds |
 
@@ -130,7 +131,7 @@ Locks, change streams, and what one client may not do to another.
 | `tests/clients/expire.py` | expired documents (TTL) must go, and only they, while other work, transactions and a shutdown go on |
 | `tests/clients/many.py` | `updateMany` and `deleteMany` in collections of all sizes, by one client against a model and by many at once, with transactions: each match must be changed once, and an index counted once, also when the command moves to another thread |
 | `tests/clients/oplogdiff.py` | random updates must be told in the oplog as MongoDB tells them |
-| `tests/clients/streams.py` | many change streams that wait must be told of exactly what concerns them, and soon, while writers drop, rename, merge and commit; also with three members, or `--on cluster` while chunks move |
+| `tests/clients/streams.py` | many change streams that wait must be told of exactly what concerns them, also by the values their filters ask for, and soon, while writers drop, rename, merge and commit; also with three members, or `--on cluster` while chunks move |
 | `tests/clients/swarm.py` | many clients at once with random features, settings, kills and restarts, then checks everything |
 | `tests/clients/state.py` | index filters, query settings, cluster parameters and the block on writes: what they do, to whom, and what a restart keeps |
 

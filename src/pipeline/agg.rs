@@ -1,11 +1,11 @@
 //! Aggregation pipelines: where the documents come from, and the results as a cursor gives them out.
 use crate::base::{err::*, work};
 use crate::engine::{exec::{Cursor, Query}, join::{self, Join, State}, search::absent};
-use crate::language::{meta, query::M};
+use crate::language::{meta, query::M, wish::Wish};
 use crate::storage::store::Coll;
 use crate::types::{bson::*, show};
 use std::{cell::Cell, sync::Arc, time::{Duration, Instant}};
-use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, LATE_TEXT, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::{self, GeoNear}, sample::Sample, split::Split}, token::Token};
+use crate::pipeline::{columns::{Soon, by_columns}, elsewhere::all_whole, ends, env::Env, feed::{Fed, Feed}, memo::fickle, parse::{At, LATE_TEXT, parse}, pipe::{Op, Out, Pipe, feed}, reads::{any_order, deps, ends_only, held_by_index, sorts}, shared::together, stage::Stage, stages::{geonear::{self, GeoNear}, sample::Sample, split::Split}, token::Token};
 
 /// A pipeline being run.
 pub struct Agg {
@@ -113,7 +113,7 @@ impl Agg {
         self.feed.as_ref().is_some_and(|f| f.ended())
     }
     /// The place where something has to happen before there is more, if it is a change stream.
-    pub fn watches(&self) -> Option<(&str, u64)> {
+    pub fn watches(&self) -> Option<(&str, u64, Option<&Arc<Wish>>)> {
         self.feed.as_ref()?.watches()
     }
     /// Is an empty batch news for the router that waits for it?
@@ -160,7 +160,9 @@ impl Agg {
             return Ok(Agg { counted: Some(n), input: Arc::new(input), aside, ..Agg::new(stages) });
         }
         let moved = order(env, &c, &mut stages, &mut q)?;
+        ends::turn(env, &c, &mut stages, &mut q)?;
         reads(&stages, &mut q, moved);
+        let ends = ends::seek(env, &c, &stages, &mut q)?;
         aside |= sorts(&stages);
         // what `$meta` knows belongs to the document as it was read
         let few = if q.asks == 0 { crate::pipeline::optimize::few(&stages) } else { None };
@@ -169,7 +171,7 @@ impl Agg {
         if a.pipe.ops.iter().find(|o| !matches!(o.s, Stage::Match(_) | Stage::Limit(_) | Stage::Skip(_))).is_some_and(|o| o.fast.is_none()) {
             a.pipe.few = few.map(|p| (p, vec![]));
         }
-        a.read(env, c, q, known)?;
+        a.read(env, c, q, known, ends)?;
         Ok(a)
     }
     /// Opens a pipeline whose first stage makes its own documents.
@@ -186,8 +188,8 @@ impl Agg {
         }
         Ok(Agg { input: Arc::new(input), aside, ..Agg::new(stages) })
     }
-    /// Opens the cursor that gives the stages their documents.
-    fn read(&mut self, env: &mut Env, c: Arc<Coll>, q: Query, known: Option<&mut Join>) -> Res<()> {
+    /// Opens the cursor that gives the stages their documents. `ends`: see ends::seek.
+    fn read(&mut self, env: &mut Env, c: Arc<Coll>, q: Query, known: Option<&mut Join>, ends: Option<String>) -> Res<()> {
         // a few of many: the stage gets a random part of the collection in place of all of it
         if let Some(sample) = self.pipe.ops.first_mut().and_then(|o| o.s.step_mut::<Sample>())
             && (sample.drawn.is_none() || matches!(&q.filter, M::True))
@@ -200,9 +202,11 @@ impl Agg {
             return Ok(());
         }
         let mut cu = Cursor::joined(env.db, c, q, env.run, known)?;
-        if let Some(Op { s: Stage::Group(key, accs), .. }) = self.pipe.ops.first()
-            && let Some((path, last)) = ends_only(key, accs)
-        {
+        let first = || match self.pipe.ops.first() {
+            Some(Op { s: Stage::Group(key, accs), .. }) => ends_only(key, accs),
+            _ => None,
+        };
+        if let Some((path, last)) = ends.map(|p| (p, true)).or_else(first) {
             cu.leap(&path, last, env.run)?;
         }
         self.covered = matches!(cu.plan.access, crate::engine::plan::Access::Index { covered: true, .. });

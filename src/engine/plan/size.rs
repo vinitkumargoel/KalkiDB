@@ -58,14 +58,23 @@ pub fn legs(i: &Index, ranges: &[Range], sort: &[(Path, bool)]) -> Option<bool> 
 pub fn orderly(i: &Index, sort: &[(Path, bool)]) -> bool {
     matches!(i.def.kind, Kind::Plain) && !i.cut && i.def.key.iter().enumerate().all(|(n, (p, _))| i.single(n) || !sort.iter().any(|(q, _)| q.s == p.s))
 }
-/// legs() for each branch of an $or, or the one index that is read: which of them to read backwards. None: one of them has another order.
-pub fn all_legs(d: &Data, a: &[Access], sort: &[(Path, bool)]) -> Option<Vec<bool>> {
+/// legs() for each branch of an $or, or the one index that is read: which of them to read backwards, and None for those that have another
+/// order, of which all has to be read. None for all together: no branch is better off.
+pub fn all_legs(d: &Data, a: &[Access], sort: &[(Path, bool)]) -> Option<Vec<Option<bool>>> {
+    if a.iter().any(|a| !matches!(a, Access::Index { .. } | Access::Ids(_))) {
+        return None; // (what $meta tells of a text is not known here)
+    }
+    let mut n = 0;
     let one = |a: &Access| match a {
-        Access::Index { name, ranges, skip: 0, .. } if !ranges.is_empty() => Some((legs(d.index(name).filter(|i| i.done())?, ranges, sort)?, ranges.len())),
+        Access::Index { name, ranges, skip: 0, .. } if !ranges.is_empty() => {
+            let back = legs(d.index(name).filter(|i| i.done())?, ranges, sort)?;
+            n += ranges.len();
+            Some(back)
+        }
         _ => None,
     };
-    let (back, n): (Vec<bool>, Vec<usize>) = a.iter().map(one).collect::<Option<Vec<_>>>()?.into_iter().unzip();
-    (n.iter().sum::<usize>() <= MOST).then_some(back)
+    let back: Vec<_> = a.iter().map(one).collect();
+    (n <= MOST && back.iter().any(Option::is_some)).then_some(back)
 }
 /// About how many keys the ranges hold.
 pub(super) fn size(i: &Index, r: &[Range]) -> usize {

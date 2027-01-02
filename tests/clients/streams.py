@@ -30,11 +30,11 @@ class Stream(threading.Thread):
     def __init__(self, port, db, coll, since, rnd):
         super().__init__(daemon=True); self.port, self.db, self.coll, self.since, self.rnd = port, db, coll, since, rnd
         self.got, self.resume, self.name, self.late, self.token, self.halt = [], None, f"{db}.{coll}" if db else "cluster", 0, None, False
-        self.expanded = rnd.random() < .3; self.lens = rnd.choice([[LONG], [LONG], [20, 300, LONG], [100]])
+        self.match = [{"$match": {**rnd.choice([{}, {"operationType": "insert"}]), "fullDocument.k": {"$in": [-1] + rnd.sample(range(1000), rnd.choice([1, 3, 200]))}}}] if coll and rnd.random() < .5 else []; self.expanded = rnd.random() < .3; self.lens = rnd.choice([[LONG], [LONG], [20, 300, LONG], [100]])
         self.ready = threading.Event()
     def open(self, w, first=0):
         spec = {**({} if self.db else {"allChangesForCluster": True}), **({"showExpandedEvents": True} if self.expanded else {}), **(self.resume or {"startAtOperationTime": self.since})}
-        return w.run({"aggregate": self.coll or 1, "pipeline": [{"$changeStream": spec}], "cursor": {"batchSize": first} if first is not None else {}, "$db": self.db or "admin", "$readPreference": {"mode": "secondaryPreferred"}})
+        return w.run({"aggregate": self.coll or 1, "pipeline": [{"$changeStream": spec}, *self.match], "cursor": {"batchSize": first} if first is not None else {}, "$db": self.db or "admin", "$readPreference": {"mode": "secondaryPreferred"}})
     def take(self, c, live=True):
         for e in c.get("firstBatch", c.get("nextBatch")):
             self.got.append((e["_id"]["_data"], e["operationType"], e.get("ns"), e.get("to"), e.get("documentKey"), e.get("fullDocument"), str(e.get("updateDescription"))))
@@ -63,7 +63,7 @@ class Stream(threading.Thread):
             if not self.halt: wrong(f"{self.name}: {type(e).__name__}: {e}")
     def again(self, port, end):
         """The same events, read from the log in one go up to the last token."""
-        s = Stream(port, self.db, self.coll, self.since, random.Random(1)); s.expanded = self.expanded; w = Wire(port, timeout=90); id = 0
+        s = Stream(port, self.db, self.coll, self.since, random.Random(1)); s.expanded, s.match = self.expanded, self.match; w = Wire(port, timeout=90); id = 0
         while not s.token or s.token < end:
             r = s.open(w, None) if not id else w.run({"getMore": Int64(id), "collection": self.coll or "$cmd.aggregate", "maxTimeMS": 50, "$db": self.db or "admin"})
             if r["ok"] != 1: wrong(f"{self.name} read again: {r}"); break
@@ -153,6 +153,18 @@ def singles(port):
         if not out: wrong(f"not told of {n} events in {SOON} seconds"); raise SystemExit(1)
         while out: got += [d["documentKey"]["_id"] for d in docs(out.pop())]; out += [w.run(more(s, "one.quiet", 300))] if len(got) < n else []
         if got != [f"{n}/{i}" for i in range(n)]: wrong(f"{n} events at once: got {len(got)}: {got[:5]}")
+    # one that wants certain documents is told of each of them, whatever else is written, and of an update that may have made one
+    for spec, match in (({}, {"operationType": "insert", "fullDocument.ch": 7}), ({"fullDocument": "updateLookup"}, {"fullDocument.ch": {"$in": ["x", 7]}}), ({"fullDocument": "updateLookup"}, {"fullDocument.a.ch": 7})):
+        nest = "fullDocument.a.ch" in match; put = lambda ch: {"a": {"ch": ch}} if nest else {"ch": ch}; x.run({"drop": "keyed", "$db": "one"}); add("keyed", {"_id": "u", **put(1)})(); x.run({"createIndexes": "keyed", "indexes": [{"key": {"ch": 1}, "name": "c"}], "$db": "one"})
+        k = w.run({"aggregate": "keyed", "pipeline": [{"$changeStream": spec}, {"$match": match}], "cursor": {}, "$db": "one"})
+        def noise(f): return lambda: ([add("keyed", put(random.choice([1, "7", None, [1, 2]])))() for _ in range(random.choice([0, 1, 50]))], f())
+        told = lambda i: lambda r: [(d["operationType"], d["documentKey"]["_id"]) for d in docs(r)] == [i]
+        for i in range(12): wait_for(w, more(k, "one.keyed"), noise(add("keyed", {"_id": i, **put([7, 7.0, Int64(7), [1, 7]][i % 4])})), f"event of a document that {match} wants", told(("insert", i)))
+        change = lambda u: lambda: x.run({"update": "keyed", "updates": [{"q": {"_id": "u"}, "u": u}], "$db": "one"})
+        wait_for(w, more(k, "one.keyed"), noise(change({"$set": put(7)}) if spec else add("keyed", {"_id": "u2", **put(7)})), f"update that {match} wants", told(("update", "u") if spec else ("insert", "u2")))
+        t = time.time(); r = w.run(more(k, "one.keyed", 300)); n = add("keyed", put(1))()["operationTime"]; r = w.run(more(k, "one.keyed", 300)); token = r["cursor"]["postBatchResumeToken"]["_data"]
+        if docs(r) or token < f"82{n.time:08X}{n.inc:08X}": wrong(f"{match}: an idle stream's token is {token} after a write at {n}: {docs(r)}")
+        wait_for(w, more(k, "one.keyed"), lambda: x.run({"drop": "keyed", "$db": "one"}), f"drop, {match}", lambda r: r["cursor"]["id"] == 0)
     # an idle token goes on, so that a resume does not need the old log
     last = ""
     for i in range(5):
@@ -257,7 +269,7 @@ def main():
     # the last event of all: every stream but those of "never" gets one, and soon
     time.sleep(1); marks = {}; wire = Wire(P)
     for d in "ab":
-        for c in range(4): r = wire.run({"insert": f"c{c}", "documents": [{"_id": "last", "at": time.time()}], "$db": d + "_s"}); assert r.get("n") == 1, r
+        for c in range(4): r = wire.run({"insert": f"c{c}", "documents": [{"_id": "last", "k": -1, "at": time.time()}], "$db": d + "_s"}); assert r.get("n") == 1, r
     end = time.time() + SOON; done = lambda s: s.coll == "never" or sum(1 for e in list(s.got) if e[4] and e[4]["_id"] == "last") == (1 if s.coll else 4 if s.db else 8)
     while not all(map(done, streams)) and time.time() < end: time.sleep(.02)
     for s in streams:
@@ -265,9 +277,9 @@ def main():
         s.halt = True
     read, total = {}, 0
     for s in streams:
-        got = list(s.got); key = (s.port, s.name, s.expanded); total += len(got)
+        got = list(s.got); key = (s.port, s.name, s.expanded, str(s.match)); total += len(got)
         if s.coll == "never": read[key] = []
-        if key not in read: read[key] = s.again(s.port, max(e[0] for x in streams if (x.port, x.name, x.expanded) == key for e in x.got))
+        if key not in read: read[key] = s.again(s.port, max(e[0] for x in streams if (x.port, x.name, x.expanded, str(x.match)) == key for e in x.got))
         want = read[key]
         if got != want:
             i = next((i for i, (x, y) in enumerate(zip(got, want)) if x != y), min(len(got), len(want))); wrong(f"{s.name}: {len(got)} events, the log has {len(want)}; the first that differs is number {i}: {got[i:i + 1]} for {want[i:i + 1]}")

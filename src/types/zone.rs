@@ -27,6 +27,8 @@ pub struct Table {
     since_2000: bool,
     /// For each SPAN of time since 1970, how many changes come before its start.
     near: Vec<u16>,
+    /// See [Zone::grain].
+    grain: i64,
 }
 /// The offset from some time on.
 #[derive(Clone, Copy)]
@@ -40,6 +42,12 @@ struct Change {
 const SPAN: u32 = 25;
 /// The rule is written out as changes up to this year, because looking them up is faster.
 const LAST_YEAR: i64 = 2100;
+
+/// 1973, from when on zones change at full minutes.
+pub const LATE: i64 = 100_000_000;
+pub fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
 
 /// The footer of a zoneinfo file: standard and daylight offsets and when they switch.
 struct Rule {
@@ -112,7 +120,15 @@ impl Table {
         }
         let before = |t: i64| changes.partition_point(|c| c.at <= t) as u16;
         let near = (0..=days(LAST_YEAR, 1, 1) * 86_400 >> SPAN).map(|i| before(i << SPAN)).collect();
-        let mut t = Table { first, changes, rule, early: false, since_2000: false, near };
+        let mut t = Table { first, changes, rule, early: false, since_2000: false, near, grain: 0 };
+        // (some files end with a change to what there is already)
+        let (mut now, mut grain) = (t.last(LATE).offset, t.last(LATE).offset.abs());
+        for c in t.changes.iter().filter(|c| c.at > LATE) {
+            if c.offset != now {
+                (now, grain) = (c.offset, gcd(gcd(grain, c.at), c.offset.abs()));
+            }
+        }
+        t.grain = grain;
         t.early = t.last(0).dst;
         t.since_2000 = t.last(START_2000).dst;
         t
@@ -291,6 +307,15 @@ impl Zone {
             _ => Zone::Fixed(if b[0] == b'-' { -v } else { v }),
         })
     }
+    /// The longest time in seconds of which all offsets since 1973, and the moments at which they changed, are multiples: no part of UTC time
+    /// that long has a change inside, or the beginning of such a part of local time. 0: there is no longest.
+    pub fn grain(&self) -> i64 {
+        match self {
+            Zone::Utc => 0,
+            Zone::Fixed(o) => o.abs(),
+            Zone::Table(z) => z.grain,
+        }
+    }
     /// How far local time is ahead of UTC at a UTC time.
     #[inline]
     pub fn offset(&self, t: i64) -> i64 {
@@ -344,6 +369,14 @@ impl Zone {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nothing_begins_inside_of_a_grain() {
+        let of = |name: &str| Zone::Table(Box::leak(Box::new(Table::read(&carried(name).unwrap()).unwrap()))).grain();
+        assert_eq!((of("Europe/Berlin"), of("Asia/Kolkata"), of("Asia/Kathmandu")), (3600, 19_800, 900));
+        // its clocks were changed a minute after midnight for years
+        assert_eq!(of("America/St_Johns"), 60);
+        assert_eq!((Zone::Utc.grain(), Zone::get("-02:20").unwrap().grain()), (0, 8400));
+    }
     #[test]
     fn carries_zones_of_its_own() {
         let at = |name: &str, t: i64| Table::read(&carried(name).unwrap()).unwrap().last(t).offset;

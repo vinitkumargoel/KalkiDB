@@ -65,25 +65,42 @@ fn seeks(b: &Cand, all: &[M]) -> Option<Box<Seek>> {
     });
     ways.or_else(|| (!one.is_empty()).then(|| vec![one])).map(Box::new)
 }
-/// About how many of the `n` keys in its ranges are looked at, where those that later fields rule out are passed over. The first ones
-/// are tried out for that.
+/// About how many of the `n` keys in its ranges are looked at, where those that later fields rule out are passed over. That is tried out
+/// from the first on, up to a place where some were passed over: what lies between two such places tells more than a part of it. Among
+/// many in a row that it can't pass over it takes longer and longer steps, or the first value with many of them would stand for all.
 pub(super) fn met(c: &Cand, all: &[M], n: usize) -> usize {
-    const MOST: usize = 128;
+    const MOST: usize = 256;
+    /// So many in a row are looked at one by one.
+    const ROW: usize = 16;
     if n < COUNT {
         return n;
     }
     let Some(ways) = seeks(c, all) else { return n };
     let t = &c.i.tree;
-    let (mut looked, mut passed, mut key, mut to) = (0, 0, vec![], vec![]);
+    let (mut tries, mut looked, mut passed, mut key, mut to) = (0, 0, 0, vec![], vec![]);
     for (lo, hi) in &c.ranges {
-        let mut p = t.seek(lo);
+        // how many had been looked at when some were last passed over, and where it went on
+        let mut whole = None;
+        let (mut p, end, mut row, mut step) = (t.seek(lo), t.seek(hi), 0, 1);
         while t.read(p, &mut key) && key < *hi {
-            if looked == MOST {
-                passed += t.guess(lo, &key);
-                return (n as u128 * MOST as u128 / passed.max(MOST) as u128) as usize;
+            if tries >= MOST {
+                let (at, to) = whole.as_ref().filter(|w: &&(usize, Vec<u8>)| w.0 >= MOST / 4).map_or((looked, &key), |w| (w.0, &w.1));
+                passed += t.guess(lo, to);
+                return (n as u128 * at as u128 / passed.max(at) as u128) as usize;
             }
-            looked += 1;
-            p = if c.i.can(&ways, &key[..key.len() - 4], false, &mut to) { t.next(p) } else { t.seek(&to) };
+            tries += 1;
+            if c.i.can(&ways, &key[..key.len() - 4], false, &mut to) {
+                row += step;
+                step = if row < ROW { 1 } else { row / 4 };
+                let (n, last) = t.pass(p, end, false, step);
+                looked += n;
+                p = t.next(last);
+            } else {
+                // (those that it could pass over began somewhere in the last step)
+                looked = looked + 1 - step / 2;
+                whole = Some((looked, to.clone()));
+                (p, row, step) = (t.seek(&to), 0, 1);
+            }
         }
         passed += t.guess(lo, hi);
     }

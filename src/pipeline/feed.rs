@@ -1,6 +1,8 @@
 //! Where a pipeline gets its documents from when that is no collection of this server: the log, or other servers.
 use crate::base::err::*;
+use crate::language::wish::Wish;
 use crate::pipeline::{env::Env, token::Token};
+use std::sync::Arc;
 
 /// What came of asking for more.
 pub enum Fed {
@@ -44,8 +46,8 @@ pub trait Feed: Send {
     fn splits(&self) -> bool {
         false
     }
-    /// The place where something has to happen before there is more.
-    fn watches(&self) -> Option<(&str, u64)> {
+    /// The place where something has to happen before there is more, behind which optime, and what that has to be if it is known.
+    fn watches(&self) -> Option<(&str, u64, Option<&Arc<Wish>>)> {
         None
     }
     /// Is an empty batch news for the router that waits for it?

@@ -47,8 +47,8 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   document before and after would miss a write that gives the same value, the items that an array filter took without changing them, and the order of the
   work. Only what a pipeline did is found by comparing, as in MongoDB (`src/language/update/told.rs`).
 - A reader that waits costs nothing until a write arrives: its connection sleeps, and the write that makes something safe rings it. New records are read
-  once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, or all of them after a change of the
-  catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
+  once for all change streams (`src/network/news.rs`), and only those look that a record may concern: by its collection or database, by the value of a field that the
+  stream's filter asks for (`news/keys.rs`, `src/language/wish.rs`), or all of them after a change of the catalog. The place and the resume token of the others move on when their wait ends. Tailable cursors look when their collection has changed.
 - Whoever waits for something else looks after every write: tailable readers of the oplog, and on the servers of a sharded cluster the change streams of routers.
 - Record numbers in capped collections only go up (and begin again at 0 after 4 billion), so a tailable cursor's place is the last number it saw.
 

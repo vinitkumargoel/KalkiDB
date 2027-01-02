@@ -3,6 +3,7 @@
 use crate::commands::cmd::Server;
 use crate::commands::follow::{Names, Reader};
 use crate::base::lock::Mutex;
+use crate::language::wish::Wish;
 use crate::storage::log::{NOTE, SEG};
 use crate::storage::oplog::HIDDEN;
 use crate::storage::store::{Coll, Db};
@@ -10,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
+mod keys;
+use keys::Keys;
 
 /// Records read at a time. Whoever is further behind, because nobody has waited for a while, starts again at the end.
 const MOST: usize = 200_000;
@@ -42,8 +45,9 @@ pub fn look(until: Instant) -> Instant {
 }
 /// What a cursor that has given everything waits for.
 pub enum Place {
-    /// Events of a collection, a database or, with an empty name, the cluster, behind an optime.
-    Scope(String, u64),
+    /// Events of a collection, a database or, with an empty name, the cluster, behind an optime. In a collection it may be known which
+    /// documents they have to be about.
+    Scope(String, u64, Option<Arc<Wish>>),
     /// Another version of a capped collection's data.
     Tail(Arc<Coll>, u64),
 }
@@ -57,7 +61,8 @@ impl Drop for Watch {
     fn drop(&mut self) {
         let mut p = self.book.pages();
         match &self.place {
-            Place::Scope(s, _) => p.scopes.get_mut(s).unwrap().waiting -= 1,
+            Place::Scope(s, _, Some(w)) => p.keys.leave(s, w),
+            Place::Scope(s, _, None) => p.scopes.get_mut(s).unwrap().waiting -= 1,
             Place::Tail(c, _) => {
                 let k = Arc::as_ptr(c) as usize;
                 let t = p.tails.get_mut(&k).unwrap();
@@ -111,6 +116,15 @@ impl Scope {
             self.places[0].1 = at; // the oldest two become one
         }
     }
+    /// Notes a change if somebody waits for it, and else only when it was. Does somebody?
+    fn hear(&mut self, ts: u64, at: At, known: u64) -> bool {
+        if self.waiting > 0 {
+            self.note(ts, at, known);
+            return true;
+        }
+        (self.lost, self.places) = (ts, VecDeque::new());
+        false
+    }
     /// Where the first change behind an optime is, or something before it.
     fn first(&self, seen: u64) -> Option<At> {
         self.places.iter().find(|p| p.0 > seen).map(|p| p.1)
@@ -140,6 +154,8 @@ pub struct Pages {
     /// The changes that everyone has to look at: of the catalog, or those that have not been read.
     all: Scope,
     scopes: HashMap<String, Scope>,
+    /// The same for those who want only certain documents.
+    keys: Keys,
     tails: HashMap<usize, Tail>,
     /// Something has been read that somebody waits for, and the bell has not been rung for it.
     due: bool,
@@ -149,11 +165,20 @@ impl Book {
         self.pages.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// `turn`: what it was before the command looked.
-    pub fn watch(self: &Arc<Book>, place: Place, turn: u64) -> Watch {
+    pub fn watch(self: &Arc<Book>, mut place: Place, turn: u64) -> Watch {
         self.waiting.fetch_add(1, SeqCst);
         let mut p = self.pages();
+        if let Place::Scope(s, _, wish) = &mut place
+            && let Some(w) = wish
+        {
+            let last = p.scopes.get(s).map_or(0, Scope::last);
+            if !p.keys.watch(s, w, last) {
+                *wish = None;
+            }
+        }
         match &place {
-            Place::Scope(s, _) => match p.scopes.get_mut(s) {
+            Place::Scope(_, _, Some(_)) => {}
+            Place::Scope(s, _, None) => match p.scopes.get_mut(s) {
                 Some(s) => s.waiting += 1,
                 None => {
                     // nothing is known of it: that is why it is not here
@@ -182,15 +207,20 @@ impl Book {
         }
         due
     }
-    /// Where to go on in the log for who has read it up to `seen`, and up to where nothing on the way concerns the scope.
-    pub fn past(&self, db: &Db, scope: &str, seen: u64) -> Option<(At, u64)> {
+    /// Where to go on in the log for who has read it up to `seen`, and up to where nothing on the way concerns the scope, or the
+    /// documents in it that are wanted.
+    pub fn past(&self, db: &Db, scope: &str, wish: Option<&Wish>, seen: u64) -> Option<(At, u64)> {
         let p = self.open(db);
         let end = p.log.as_ref()?.place()?;
-        let of = p.scopes.get(scope);
-        if p.all.lost > seen || of.is_some_and(|s| s.lost > seen) {
+        let first = match (wish.and_then(|w| p.keys.first(scope, w, seen)), p.scopes.get(scope)) {
+            (Some(at), _) => at,
+            (None, Some(s)) if s.lost > seen => return None,
+            (None, s) => s.and_then(|s| s.first(seen)),
+        };
+        if p.all.lost > seen {
             return None;
         }
-        match [p.all.first(seen), of.and_then(|s| s.first(seen))].into_iter().flatten().min() {
+        match [p.all.first(seen), first].into_iter().flatten().min() {
             Some(at) => Some((at, seen)),
             None => (p.upto > seen).then_some((end, p.upto)),
         }
@@ -204,7 +234,8 @@ impl Pages {
     pub fn concerns(&self, w: &Watch) -> bool {
         w.turn != w.book.turn.load(SeqCst)
             || match &w.place {
-                Place::Scope(s, seen) => self.told(s, *seen),
+                Place::Scope(s, seen, None) => self.told(s, *seen),
+                Place::Scope(s, seen, Some(w)) => self.all.last() > *seen || self.keys.told(s, w, *seen).unwrap_or(true),
                 Place::Tail(c, ver) => c.is_dropped() || c.version() != Some(*ver),
             }
     }
@@ -216,11 +247,7 @@ impl Pages {
             return self.all.note(ts, at, known);
         };
         match self.scopes.get_mut(scope) {
-            Some(s) if s.waiting > 0 => {
-                self.due = true;
-                s.note(ts, at, known);
-            }
-            Some(s) => *s = Scope { lost: ts, ..Scope::default() },
+            Some(s) => self.due |= s.hear(ts, at, known),
             None => _ = self.scopes.insert(scope.into(), Scope { lost: ts, ..Scope::default() }),
         }
     }
@@ -251,6 +278,7 @@ impl Pages {
                         };
                         let d = n.ns.split_once('.').map_or(&n.ns[..], |x| x.0);
                         self.note(Some(&n.ns), ts, at);
+                        self.due |= self.keys.note(&n.ns, (s.flags as u8, r.data), ts, at, self.upto);
                         self.note(Some(d), ts, at);
                         if !crate::storage::store::internal_db(d) {
                             self.note(Some(""), ts, at);
@@ -267,6 +295,7 @@ impl Pages {
         }
         // from here on, then
         self.scopes.retain(|_, s| s.waiting > 0);
+        self.keys.forget();
         self.log = Reader::after(db, upto).ok();
         (self.upto, self.all, self.due) = (upto, Scope { lost: upto, ..Scope::default() }, true);
     }

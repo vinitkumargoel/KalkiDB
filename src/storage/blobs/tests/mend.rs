@@ -19,6 +19,27 @@ fn fails(b: &Arc<Blobs>, id: &Id) -> bool {
     b.read(id, 0, b.len(id).unwrap()).unwrap().read_to_end(&mut vec![]).is_err()
 }
 #[test]
+fn a_copy_is_whole_or_not_there() {
+    let d = Dir::new("copy");
+    let b = Blobs::open(&d.0).unwrap();
+    for n in [1, PIECE, 9 * PIECE + 77] {
+        let id = put(&b, &content(n));
+        let (copy, len) = b.copy(&id).unwrap().unwrap();
+        assert!(copy != id && len == n as u64 && all(&b, &copy) == content(n));
+        // (each goes by itself)
+        b.remove(&[id]);
+        assert!(b.copy(&id).unwrap().is_none());
+        assert!(all(&Blobs::open(&d.0).unwrap(), &copy) == content(n));
+    }
+    let id = put(&b, &content(9 * PIECE));
+    let (blobs, open) = (b.count(), b.known(|k| k.counted().1));
+    for n in [8, 4, 0] {
+        hit(&b, &id, n, n == 4);
+        assert!(b.copy(&id).unwrap().is_none());
+        assert_eq!((b.count(), b.known(|k| k.counted().1)), (blobs, open));
+    }
+}
+#[test]
 fn only_damaged_pieces_are_fetched() {
     let d = Dir::new("mend");
     let b = Blobs::open(&d.0).unwrap();
