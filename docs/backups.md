@@ -31,7 +31,7 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
 
 - **It needs `--replSet`,** if only as a set of one member (then `rs.initiate()` once). Without it there is no log of changes, and only the full backups are made.
 - **A full backup sends only the data files that have changed** since the last one, and everything is compressed.
-- **Give all members of a replica set the same `--backupTo`,** if they can all reach it. One of them saves, and when it is lost, another goes on after one and a half minutes. Only what a majority has is saved, so a restore never brings back what a failover had undone.
+- **Give all members of a replica set the same `--backupTo`,** if they can all reach it. One of them saves, and when it is lost, another goes on after one and a half minutes. When it comes back with an empty data folder, another that still has all changes goes on at once, and nothing is missing. Only what a majority has is saved, so a restore never brings back what a failover had undone.
 - **When the place can't be reached,** the database goes on, says so, and catches up later. An `s3://` place that falls silent is noticed within about a minute. The log holds the last `--oplogSize` megabytes of changes (990). If more are
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
