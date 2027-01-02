@@ -11,6 +11,7 @@ use crate::replication::role::Role;
 use crate::replication::state::State;
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
+use std::time::Instant;
 
 /// How far the logs of the members go, by their places, as far as that counts. 0: it proves nothing.
 struct Reached(Vec<u64>);
@@ -74,9 +75,17 @@ impl Repl {
             was.is_some_and(|i| m.arbiter || at[i] >= least)
         })
     }
-    /// Moves the commit point on when a majority has got further.
+    /// Has the member at this place all that was ever confirmed as being on a majority?
+    pub(super) fn has_committed(&self, srv: &Server, st: &State, i: usize) -> bool {
+        self.reached(srv, st, false).0[i] >= srv.db.committed().max(1)
+    }
+    /// Moves the commit point on when a majority has got further. Not before a majority has the configuration that says what one is: until then
+    /// others go by the one before it, and could choose a primary that lacks what this one would confirm.
     pub(super) fn advance(&self, srv: &Server, st: &State) {
         let Some(c) = st.kept.config.as_ref().filter(|_| st.role == Role::Primary && srv.db.log.can_write()) else { return };
+        if !self.spread(st) || st.hold.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
         if let Some(ts) = self.reached(srv, st, c.journal).by_majority(c) {
             self.committed(srv, ts);
         }
@@ -164,6 +173,11 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     for d in get(cx.body, b"at").iter().flat_map(|a| a.items()) {
         let id = opt_int(d.v, "id", -1);
         let Some(i) = st.others.iter().position(|x| x.id == id).filter(|i| Some(*i) != st.me) else { continue };
+        // the one that had this id before may be meant, by somebody who doesn't know yet that it has gone. (Older versions don't name the address:
+        // they are believed once all that are there know who the members are)
+        if !opt_str(d.v, "host").map_or_else(|| st.all_know(), |h| h == st.others[i].host) {
+            continue;
+        }
         let x = &mut st.others[i];
         for (now, new) in [(&mut x.applied, get_stamp(d.v, "applied")), (&mut x.durable, get_stamp(d.v, "durable"))] {
             // (a primary does not remember a place beyond the end of its own log: it would count once the log gets there)

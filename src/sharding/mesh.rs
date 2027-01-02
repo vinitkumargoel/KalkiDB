@@ -7,10 +7,10 @@ use crate::commands::status::Stats;
 use crate::sharding::route::Route;
 use crate::storage::store::Db;
 use crate::types::bson::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 mod answer;
 mod choice;
@@ -30,9 +30,9 @@ pub fn meet(s: &Arc<Server>) {
     // of what was before this moment nothing is remembered
     s.cluster().shard.marked(None, s.db.log.last().ts);
     let srv = Arc::downgrade(s);
-    let _ = s.db.marked.set(Box::new(move |ns, ts| {
+    let _ = s.db.marked.set(Box::new(move |mark, ts| {
         if let Some(s) = srv.upgrade() {
-            s.cluster().shard.marked(ns, ts);
+            s.cluster().shard.marked(mark, ts);
         }
     }));
 }
@@ -59,6 +59,8 @@ pub struct Mesh {
     pub balancer: crate::sharding::balance::Balancer,
     /// The counters of commands that others lead to: only what a client sends counts.
     pub uncounted: Stats,
+    /// Where the members of this set are, as the other sets of the cluster were told last, and when that did not reach all of them.
+    told: Mutex<(String, Option<Instant>)>,
     /// Which version of the users and roles this router has. 0: none yet.
     pub rights: AtomicI64,
     /// When it last heard from the config servers that they are still so.
@@ -70,7 +72,7 @@ impl Mesh {
         be(part);
         let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
         let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
-        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default(), rights_at: RwLock::new(Instant::now()), uncounted: Default::default() })
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default(), rights_at: RwLock::new(Instant::now()), uncounted: Default::default(), told: Default::default() })
     }
     pub fn clock(&self) -> &Clock {
         &self.common.clock
@@ -119,6 +121,34 @@ impl Mesh {
             None => *c = Some(self.another("config", at)?),
         }
         Ok(())
+    }
+    /// Tells other sets of the cluster where the members of this one are, if that has changed since they were told. `id`: what it is to them.
+    pub fn tell_members(&self, srv: &Server, id: &str, to: impl FnOnce() -> Res<Vec<Arc<Set>>>) -> Res<()> {
+        let Some((r, c)) = srv.repl.as_ref().and_then(|r| Some((r, r.config()?))) else { return Ok(()) };
+        // (hidden ones are not for others, as `hello` has it)
+        let at = format!("{}/{}", r.name, c.members.iter().filter(|m| !m.arbiter && !m.hidden).map(|m| m.host.clone()).collect::<Vec<_>>().join(","));
+        {
+            let t = self.told.lock().unwrap();
+            if t.0 == at && t.1.is_none_or(|t| t.elapsed() < Duration::from_secs(10)) {
+                return Ok(());
+            }
+        }
+        let d = doc(|o| {
+            o.str("_at", id);
+            o.str("host", &at);
+            o.str("$db", "admin");
+        });
+        let mut last = Ok(());
+        for s in to()? {
+            // (an older version does not know this, and asks for itself)
+            if let Err(e) = s.ask(&d, Duration::from_secs(2))
+                && e.code != COMMAND_NOT_FOUND
+            {
+                last = Err(e);
+            }
+        }
+        *self.told.lock().unwrap() = (at, last.is_err().then(Instant::now));
+        last
     }
     /// Takes note of the shards there are.
     pub fn learn(&self, shards: &[(String, String)]) -> Res<()> {

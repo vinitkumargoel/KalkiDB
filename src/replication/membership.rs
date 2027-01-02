@@ -47,11 +47,7 @@ impl Repl {
         hosts.dedup();
         let said: HashMap<String, Vec<u8>> = ask_who(&hosts, Duration::from_secs(3)).filter_map(|(h, id)| Some((h, id?))).collect();
         let of = |host: &str| if me.is_some_and(|i| old.members[i].host == host) { Some(&self.process[..]) } else { said.get(host).map(|id| &id[..]) };
-        for (i, a) in c.members.iter().enumerate() {
-            if let Some(b) = c.members[i + 1..].iter().find(|b| of(&a.host).is_some_and(|id| !id.is_empty() && Some(id) == of(&b.host))) {
-                return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} and {} are the same server, which can be only one member", a.host, b.host));
-            }
-        }
+        each_once(c, of)?;
         let others = c.members.iter().filter(|m| was(m).is_some_and(|o| of(&m.host).is_none_or(|id| id.is_empty() || Some(id) != of(&o.host)))).map(|m| m.id).collect();
         Ok((c.members.iter().position(|m| of(&m.host) == Some(&self.process[..])), others))
     }
@@ -233,10 +229,20 @@ impl Repl {
             format!("Quorum check failed because not enough voting nodes responded; required {} but only the following {} voting nodes responded: {}", c.majority(), there.len(), there.join(", ")),
         )
     }
-    /// Puts a new configuration in force. A primary notes it in the log.
-    fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize) -> Res<()> {
+    /// Puts a new configuration in force. A primary notes it in the log. `others`: ids under which there is another server than before. `met`: new
+    /// hosts that have just answered.
+    fn change(&self, srv: &Server, st: &mut State, c: Config, me: usize, others: &[i64], met: &[String]) -> Res<()> {
         let version = c.version;
+        let known = st.others.clone();
         self.adopt(srv, st, c, Some(me))?;
+        // who has another name only, or has been heard a moment ago, is there: the primary must not take itself for alone until each has spoken
+        for x in st.others.iter_mut().filter(|x| x.heard.is_none()) {
+            if let Some(was) = known.iter().find(|o| o.id == x.id && o.host != x.host && !others.contains(&o.id)) {
+                *x = Other { host: std::mem::take(&mut x.host), ..was.clone() };
+            } else if met.contains(&x.host) {
+                (x.heard, x.since) = (Some(Instant::now()), Some(Instant::now()));
+            }
+        }
         if st.role == Role::Primary {
             let d = doc(|o| {
                 o.str("msg", "Reconfig set");
@@ -246,20 +252,44 @@ impl Repl {
         }
         Ok(())
     }
-    /// Lets a new member's vote count, now that it has the data. One at a time, each once the change before is on a majority.
-    pub(super) fn take_in(&self, srv: &Server, st: &mut State) {
-        let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return };
+    /// Lets a new member's vote count, now that it has the data. One at a time, each once the change before is on a majority. It has to have said
+    /// itself that it knows the configuration and has all that was ever confirmed: where an arbiter votes, which compares nothing, it could be
+    /// chosen at once. One that is close behind gets there while the commit point waits for it, as it would never do on a busy server. Gives how
+    /// soon to look again.
+    pub(super) fn take_in(&self, srv: &Server, st: &mut State) -> Option<Duration> {
+        const HOLD: Duration = Duration::from_secs(1);
+        const REST: Duration = Duration::from_secs(5);
+        let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return None };
         let limit = st.timeout();
-        let ready = |i: usize| c.members[i].fresh && st.others[i].up(limit) && st.others[i].role == Role::Secondary && st.others[i].applied.ts > 0;
-        let Some(i) = (0..c.members.len()).find(|&i| ready(i)).filter(|_| c.version < i32::MAX as i64 && self.spread(st) && self.has_all(srv, st)) else { return };
+        let sees = |x: &Other| x.up(limit) && x.role == Role::Secondary && x.config == (c.version, c.term) && x.applied.term as i64 == st.kept.term;
+        let close = |x: &Other| x.applied.ts.max(1) >> 32 >= (srv.db.committed() >> 32).saturating_sub(1);
+        let fresh = |i: &usize| c.members[*i].fresh && sees(&st.others[*i]);
+        let places = || (0..c.members.len()).filter(fresh);
+        if c.version >= i32::MAX as i64 || places().next().is_none() || !self.spread(st) || !self.has_all(srv, st) {
+            return None;
+        }
+        let Some(i) = places().find(|&i| self.has_committed(srv, st, i)) else {
+            let now = Instant::now();
+            return match st.hold {
+                Some(t) if t > now => Some(Duration::from_millis(5)),
+                Some(t) if t + REST > now => None,
+                _ if places().any(|i| close(&st.others[i])) => {
+                    st.hold = Some(now + HOLD);
+                    Some(Duration::from_millis(5))
+                }
+                _ => None,
+            };
+        };
+        st.hold = None;
         let mut c = c.clone();
         c.members[i].fresh = false;
         (c.version, c.term) = (c.version + 1, st.kept.term);
         let host = c.members[i].host.clone();
-        match self.change(srv, st, c, me) {
+        match self.change(srv, st, c, me, &[], &[]) {
             Ok(()) => eprintln!("replication: {host} has the data now, so its vote counts"),
             Err(e) => eprintln!("replication: cannot store that the vote of {host} counts: {}", e.msg),
         }
+        None
     }
     /// Has another configuration taken the place of this one, which did not reach a majority in time? One that came after it has all it has.
     fn undone(&self, st: &State, c: &Config) -> bool {
@@ -270,11 +300,20 @@ impl Repl {
         st.kept.config.as_ref().is_none_or(|now| !same(now))
     }
     /// Is the configuration in force on a majority?
-    fn spread(&self, st: &State) -> bool {
+    pub(super) fn spread(&self, st: &State) -> bool {
         let Some(c) = &st.kept.config else { return true };
         let n = c.members.iter().zip(&st.others).enumerate().filter(|(i, (m, x))| m.vote() && (Some(*i) == st.me || x.config == (c.version, c.term))).count();
         n >= c.majority()
     }
+}
+/// Refuses a configuration in which one server has two places. `of` gives the process at an address, and no bytes if it is in no set.
+fn each_once<'a>(c: &Config, of: impl Fn(&str) -> Option<&'a [u8]>) -> Res<()> {
+    for (i, a) in c.members.iter().enumerate() {
+        if let Some(b) = c.members[i + 1..].iter().find(|b| of(&a.host).is_some_and(|id| !id.is_empty() && Some(id) == of(&b.host))) {
+            return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} and {} are the same server, which can be only one member", a.host, b.host));
+        }
+    }
+    Ok(())
 }
 /// Asks servers which process each one is, all at the same time, and gives the answers as they come: nothing if there was none, and no bytes if the
 /// server is in no set.
@@ -321,7 +360,10 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if c.id.is_none() {
         c.id = Some(crate::types::bson::new_oid());
     }
-    let Some(me) = r.find_me(&c, &[]) else {
+    let hosts: Vec<&str> = c.members.iter().map(|m| &m.host[..]).collect();
+    let said: HashMap<String, Vec<u8>> = ask_who(&hosts, Duration::from_secs(5)).filter_map(|(h, id)| Some((h, id?))).collect();
+    each_once(&c, |h| said.get(h).map(|id| &id[..]))?;
+    let Some(me) = c.members.iter().position(|m| said.get(&m.host).is_some_and(|id| id[..] == r.process)) else {
         return err(INVALID_REPLICA_SET_CONFIG, format!("No host described in new configuration with {{version: {}, term: {}}} for replica set {} maps to this node", c.version, c.term, c.name));
     };
     if !c.members[me].electable() {
@@ -402,7 +444,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         r.majority_there(&st, &c, me, &met)?;
     }
     let able = c.members[me].electable();
-    r.change(cx.srv, &mut st, c.clone(), me)?;
+    r.change(cx.srv, &mut st, c.clone(), me, &others, &met)?;
     if st.role == Role::Primary {
         cx.reply.lsn = cx.srv.db.log.written();
         if !able {

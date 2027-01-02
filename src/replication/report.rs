@@ -101,6 +101,7 @@ fn positions(srv: &Server, st: &State, to: &str) -> Vec<u8> {
             let (applied, durable) = if own(i) { (srv.db.log.last(), srv.db.log.durable()) } else { (x.applied, x.durable) };
             let d = o.begin_el(DOC, &idx(n));
             o.i64("id", x.id);
+            o.str("host", &x.host);
             put_stamp(o, "applied", &applied);
             put_stamp(o, "durable", &durable);
             o.end(d);

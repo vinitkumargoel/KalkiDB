@@ -47,6 +47,7 @@ impl Repl {
     /// Does whatever is to be done now. Returns how long there will be nothing else, unless there is news.
     fn look(&self, srv: &Arc<Server>) -> Duration {
         let mut st = self.lock();
+        crate::base::clock::watch(st.role != Role::Primary);
         // (it goes to the disk while others wait for the state)
         let well = st.health.stuck.is_none();
         if let Some(c) = st.offer.take_if(|_| well) {
@@ -139,8 +140,7 @@ impl Repl {
             }
             return Duration::from_millis(20);
         }
-        self.take_in(srv, st);
-        limit / 10
+        self.take_in(srv, st).unwrap_or(limit / 10)
     }
     /// There is a primary: this member takes over if it has a higher priority and is close behind.
     fn look_past_primary(&self, srv: &Server, mut st: MutexGuard<State>, c: &Config, me: usize) -> Duration {

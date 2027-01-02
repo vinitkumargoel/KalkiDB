@@ -5,7 +5,7 @@ use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::time::{Duration, Instant};
 
-const NEVER: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
+pub const NEVER: Stamp = Stamp { ts: 0, wall: 0, term: 0, flags: 0 };
 
 /// What is known of another member.
 #[derive(Clone)]
@@ -44,6 +44,9 @@ pub struct Other {
     pub silent: Option<Instant>,
     /// It says that it cannot reach this member, from which it hears. So its clients won't either.
     pub cut: bool,
+    /// The server there is a member a second time, under another address: for whom this has been said already.
+    pub twin: bool,
+    pub process: Option<[u8; 12]>,
     /// Its data files are damaged.
     pub damaged: bool,
     /// Its disk has no room for new writes.
@@ -75,6 +78,8 @@ impl Other {
             refused: None,
             silent: None,
             cut: false,
+            twin: false,
+            process: None,
             damaged: false,
             full: false,
         }

@@ -16,7 +16,7 @@
 //! - A member of a replica set reads what a majority has, which nobody can take back.
 use super::{BUCKETS, Card, DB, Files, OBJECTS, PARTS, UPLOADS, VERSIONS, hurt, locks, numbers, rules};
 use crate::base::chance::random_u64;
-use crate::base::clock::now_ms;
+use crate::base::clock::{self, now_ms};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -67,6 +67,7 @@ impl Times {
 /// Begins with it, in a thread of its own. Costs nothing on a server that has no files.
 pub fn tend(srv: &Arc<Server>) {
     locks::now(); // (a jump of the clock is one from here on)
+    clock::watch(false);
     let srv = srv.clone();
     if let Err(e) = std::thread::Builder::new().name("files".into()).stack_size(4 << 20).spawn(move || Tending::new(srv).run()) {
         say('W', "STORAGE", &format!("the space of deleted files will not be freed before a restart: {e}"));
@@ -114,6 +115,9 @@ impl Tending {
             }
             clock = (Instant::now(), now_ms());
             locks::now();
+            if self.srv.repl.is_none() {
+                clock::watch(false); // (in a replica set replication/look.rs does that)
+            }
             // while somebody copies the data directory, it rests
             if gate::shut() {
                 continue;

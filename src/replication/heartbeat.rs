@@ -5,7 +5,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::{Peer, refused};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{get_stamp, order, put_stamp};
+use crate::replication::member::{NEVER, get_stamp, order, put_stamp};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -51,6 +51,7 @@ impl Repl {
         if let Some(why) = &st.copies.failed {
             o.str("info", why);
         }
+        o.raw(OID, b"process", &self.process);
         o.bool("data", !log.empty());
         o.bool("small", true);
         o.bool("undo", true);
@@ -80,8 +81,15 @@ impl Repl {
         }
         Ok(())
     }
-    /// Takes in what another member has said of itself.
-    fn learn(&self, srv: &Server, st: &mut State, d: &[u8]) {
+    /// The place of the member that says this of itself. After a change of address there are two servers for a while that go by one id: the one that
+    /// has left doesn't know it yet, and what it says holds for itself alone, not for the one that has its place now.
+    fn sender(st: &State, d: &[u8]) -> Option<usize> {
+        let id = get(d, b"fromId")?.as_i64()?;
+        st.others.iter().position(|x| x.id == id && opt_str(d, "from") == Some(&x.host))
+    }
+    /// Takes in what another member has said of itself. `asked`: it is the answer of the server at the address of this place, whatever that
+    /// server takes itself for.
+    fn learn(&self, srv: &Server, st: &mut State, d: &[u8], asked: Option<usize>) {
         if let Some(c) = get(d, b"config")
             && let Ok(c) = Config::parse(c.v)
             && c.name == self.name
@@ -90,7 +98,7 @@ impl Repl {
             st.offer = Some(c);
             self.news.notify_all();
         }
-        let Some(i) = get(d, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id)) else { return };
+        let Some(i) = asked.or_else(|| Repl::sender(st, d)) else { return };
         st.see_term(self, srv, opt_int(d, "term", -1)); // (only of one that is in the set)
         if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
             srv.db.window.follow(&srv.db.log, &srv.db.dir);
@@ -182,8 +190,16 @@ impl Repl {
                     conn = Some(p);
                     if let Some(i) = i {
                         st.others[i].told = seen;
+                        let had = st.others[i].config;
                         // one that has an older config gets the newer one right away
                         hurry = self.answered(srv, &mut st, i, &d, start.elapsed()) && !hurry;
+                        if st.role == Role::Primary && st.others[i].config != had {
+                            // (what waited for a majority to have the configuration need not wait any longer)
+                            self.advance(srv, &st);
+                            drop(st);
+                            srv.wrote();
+                            st = self.lock();
+                        }
                         if hurry {
                             continue;
                         }
@@ -214,9 +230,11 @@ impl Repl {
         x.silent = None;
         (x.answered, x.heard, x.config) = (now_ms(), Some(Instant::now()), (v, t));
         if v == -2 {
-            x.role = Role::Startup;
+            (x.role, x.applied, x.durable) = (Role::Startup, NEVER, NEVER);
+        } else {
+            self.learn(srv, st, d, Some(i));
         }
-        self.learn(srv, st, d);
+        st.note_twin(i, get(d, b"process").map(|e| e.v), &self.process);
         st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer_than(v, t))
     }
     /// A heartbeat had no answer: `fresh`, on a new connection. Returns whether it was to the primary, on whose machine no server runs.
@@ -282,8 +300,8 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     let mut st = r.lock();
     r.same_set(&st, cx.body)?;
-    r.learn(cx.srv, &mut st, cx.body);
-    let from = get(cx.body, b"fromId").and_then(|e| e.as_i64()).and_then(|id| st.others.iter().position(|x| x.id == id));
+    r.learn(cx.srv, &mut st, cx.body, None);
+    let from = Repl::sender(&st, cx.body);
     if let Some(i) = from {
         st.others[i].called = now_ms();
     }

@@ -105,9 +105,8 @@ pub struct Db {
     /// Held while a view is made or changed, from the look at what it reads on.
     pub views: std::sync::Mutex<()>,
     pub started: std::time::Instant,
-    /// Hears of such a note (`RANGES`) before what another member wrote after it is there: for which collection it came, or none if it went,
-    /// and its optime.
-    pub marked: std::sync::OnceLock<Box<dyn Fn(Option<&str>, u64) + Send + Sync>>,
+    /// Hears of such a note (`RANGES`) before what another member wrote after it is there: the note, or none if it went, and its optime.
+    pub marked: std::sync::OnceLock<Box<dyn Fn(Option<&[u8]>, u64) + Send + Sync>>,
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,

@@ -33,7 +33,7 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
     if *c.ns == *RANGES
         && let Some(f) = db.marked.get()
     {
-        f(if r.kind == PUT { opt_str(r.data, "nss") } else { None }, p.ts);
+        f(if r.kind == PUT { Some(r.data) } else { None }, p.ts);
     }
     let go = |d: &mut Changing| {
         let put = |_, _, _: &[u8]| Ok(p);

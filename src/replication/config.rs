@@ -382,9 +382,11 @@ impl Config {
         Ok(())
     }
     /// With an arbiter among few members a majority may be out of reach for writes. Those that say nothing are confirmed by one member then.
+    /// Members whose vote is yet to count are in this already: the set is not thin because one of them is replaced.
     pub fn is_thin(&self) -> bool {
-        let arbiters = self.members.iter().filter(|m| m.vote() && m.arbiter).count();
-        arbiters > 0 && self.voters() - arbiters <= self.majority()
+        let votes = self.members.iter().filter(|m| m.votes > 0);
+        let (all, arbiters) = (votes.clone().count(), votes.filter(|m| m.arbiter).count());
+        arbiters > 0 && all - arbiters <= all / 2 + 1
     }
     /// Members with a vote that `old` lacks have to get the data first, except arbiters, which have none. Until the primary sees that
     /// they do, they count like members without a vote; so do those that had no vote until now. A forced change is made where a majority is

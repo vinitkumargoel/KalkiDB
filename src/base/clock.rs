@@ -61,6 +61,15 @@ impl Steady {
         wall
     }
 }
+impl Steady {
+    /// Another server, whose clock has been looked after as well, has just noted something at this time.
+    fn hear(&mut self, at: Instant, wall: i64, said: i64) {
+        let own = self.wall + at.saturating_duration_since(self.at).as_millis() as i64 - self.lead / 1000;
+        if (own - said).abs() > self.jump {
+            *self = Steady::new(at, said.min(wall), self.jump);
+        }
+    }
+}
 /// The time of the newest change in the log, in milliseconds. In a replica set it is the primary's.
 static LOGGED: AtomicI64 = AtomicI64::new(0);
 /// The log has a change with this cluster time.
@@ -124,10 +133,22 @@ pub fn as_logged() -> i64 {
 /// a cluster take it over. A clock that is wrong right after the machine has started, or for a moment, must not do that. So while the server runs,
 /// one that gets ahead by more than a day counts only when it has been so for an hour, and until then the time goes on from where it was.
 pub fn for_log(last: i64) -> i64 {
-    static CLOCK: Mutex<Option<Steady>> = Mutex::new(None);
+    tell_log(last, false)
+}
+/// Looks at the clock for that, also while nothing is written here: every second, so that it knows of a leap before the next change needs it.
+/// `follows`: what is new in the log comes from another server, whose word for the time counts then.
+pub fn watch(follows: bool) {
+    tell_log(LOGGED.load(Relaxed), follows);
+}
+fn tell_log(last: i64, follows: bool) -> i64 {
+    static CLOCK: Mutex<Option<(Steady, i64)>> = Mutex::new(None);
     let (at, wall) = (Instant::now(), now_ms());
     let mut clock = CLOCK.lock().unwrap();
-    let c = clock.get_or_insert_with(|| since_last(at, wall, last));
+    let (c, seen) = clock.get_or_insert_with(|| (since_last(at, wall, last), last));
+    if follows && last > *seen {
+        c.hear(at, wall, last);
+    }
+    *seen = last.max(*seen);
     let before = c.ahead.map(|a| a.0);
     let now = c.tell(at, wall, LOG_WAITS);
     if c.ahead.is_some_and(|a| before != Some(a.0)) {
@@ -181,6 +202,18 @@ mod tests {
         // less than a day is believed at once
         let day = t + all.as_millis() as i64 + DAY - 1000;
         assert_eq!(c.tell(at + all, day, LOG_WAITS), day);
+    }
+    /// A server that follows another one takes its word for the time, whatever its own clock has said since the start.
+    #[test]
+    fn a_follower_hears_what_time_it_is() {
+        let (at, t, s) = (Instant::now(), 1_800_000_000_000, Duration::from_secs);
+        let mut c = since_last(at, t + 20 * DAY, t - 1000);
+        c.hear(at + s(5), t + 20 * DAY + 5000, t + 5000);
+        assert_eq!(c.tell(at + s(6), t + 20 * DAY + 6000, LOG_WAITS), t + 6000);
+        // one that had been off for long, whose clock is right, need not wait
+        let mut c = since_last(at, t, t - 90 * DAY);
+        c.hear(at + s(5), t + 5000, t + 4000);
+        assert_eq!(c.tell(at + s(6), t + 6000, LOG_WAITS), t + 6000);
     }
     /// A member whose clock has been wrong since its start hears from the log what time it is, and ends nothing when it becomes primary.
     #[test]
