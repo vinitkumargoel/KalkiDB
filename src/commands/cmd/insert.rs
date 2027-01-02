@@ -158,6 +158,9 @@ pub fn insert_all<'d>(cx: &mut Cx, ns: &str, docs: &mut Peekable<impl Iterator<I
     let mut buf = vec![];
     let unchecked = opt_bool(cx.body, "bypassDocumentValidation", false);
     let Some(mut c) = place_for(cx, ns, docs, how, ordered, report)? else { return Ok(()) };
+    if cx.name == "insert" {
+        cx.is_meant(&c)?;
+    }
     let how = How::of(c.series, how.stamp);
     let view = cx.run.view.clone();
     // taken from docs, and to be stored one by one

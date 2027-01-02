@@ -21,6 +21,7 @@ use crate::language::expr;
 use crate::network::news::News;
 use crate::commands::owed::Owed;
 use crate::sharding::mesh;
+use crate::storage::log::in_term;
 use crate::storage::store::USED;
 use crate::storage::txn;
 use crate::types::bson::*;
@@ -304,6 +305,10 @@ impl<'a> Turn<'a> {
             failpoint::command(cx)?;
         }
         cx.common()?;
+        let term = get(cx.body, b"_term").and_then(|t| t.as_i64()).filter(|_| cx.srv.repl.is_some());
+        if term.is_some_and(|t| cx.srv.repl.as_ref().is_some_and(|r| r.term() != t)) {
+            return err(NOT_PRIMARY, "this was decided in another term");
+        }
         // What these read they store again. (an update asks of each document that it changes)
         if cx.writes() && matches!(cx.name, "aggregate" | "mapReduce" | "cloneCollectionAsCapped" | "convertToCapped") {
             work::be_careful();
@@ -345,7 +350,11 @@ impl<'a> Turn<'a> {
         expr::set_in_txn(self.numbered == Numbered::InTxn);
         loop {
             // a collection that was dropped or renamed in between is looked up again
-            match (cx.command.run)(cx, o) {
+            let r = match term {
+                Some(t) => in_term(t as u32, || (cx.command.run)(cx, o)),
+                None => (cx.command.run)(cx, o),
+            };
+            match r {
                 Err(e) if e.code == MOVED => o.truncate(self.mark),
                 r => return r,
             }
@@ -357,6 +366,7 @@ impl<'a> Turn<'a> {
         let r = r.and_then(|_| work::check());
         work::end();
         let r = if self.part == Part::Shard {
+            let r = r.and_then(|_| shard::still(shard::route().as_deref()));
             drop(shard::leave());
             r.map_err(|e| shard::explained(cx, e))
         } else {

@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::base::work;
 use crate::commands::cmd::Cx;
-use crate::sharding::mesh;
+use crate::sharding::{mesh, moving};
 use crate::sharding::route::{Key, Route, Table};
 use crate::sharding::shard::put_majority;
 use crate::storage::store::internal_db;
@@ -12,7 +12,7 @@ use crate::types::show::json;
 use super::collections::{Zone, between, check_collation, check_key, check_ns, check_unique, chunk, collection, filled, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, seated, serves, usable};
 use super::shards::database;
 use super::zones::zone_doc;
-use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, may_take, of_uuid, range, set, unset, with_id};
+use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, each_by, may_take, now_ts, of_uuid, range, set, unset, with_id};
 use std::time::{Duration, Instant};
 
 // ---- collections as a whole ----
@@ -30,26 +30,24 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let shards: Vec<String> = get(d, b"shards").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str().map(str::to_string)).collect();
     let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| listed_uuid(&d))) };
     let quiet = |s: &str, o: &mut Vec<u8>| o.bool("_quiet", s != text("shown"));
-    let drop = |s: &str, ns: &str| {
-        let (db, coll) = ns.split_once('.').unwrap();
-        boss.ask(
-            s,
-            &doc(|o| {
-                o.str("drop", coll);
-                quiet(s, o);
-                put_majority(o);
-                o.str("$db", db);
-            }),
-            SHORT,
-        )
-    };
-    let rename = |s: &str, from: &str, to: &str| {
+    // Each of these says which collection is meant. It may come late, when somebody else has carried out the decision and the name belongs to a new one
+    let drop = |s: &str, ns: &str, uuid: &[u8]| drop_at(boss, s, ns, Some(uuid), s != text("shown"), SHORT);
+    let drop_view = |s: &str, ns: &str| drop_at(boss, s, ns, None, s != text("shown"), SHORT);
+    let rename = |s: &str, from: &str, to: &str, over: &[u8]| {
+        let same = from.split('.').next() == to.split('.').next();
         boss.ask(
             s,
             &doc(|o| {
                 o.str("renameCollection", from);
                 o.str("to", to);
-                o.bool("dropTarget", true);
+                match over {
+                    _ if !same => o.bool("dropTarget", true),
+                    [] => o.bool("dropTarget", false),
+                    u => o.raw(BIN, b"dropTarget", u),
+                }
+                if same {
+                    o.raw(BIN, b"collectionUUID", &uuid);
+                }
                 quiet(s, o);
                 put_majority(o);
                 o.str("$db", "admin");
@@ -85,21 +83,23 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
             boss.ask(s, &d, SHORT)?;
         }
         match text("do") {
-            "drop" if copy && !id_at(s, text("ns"))?.is_empty() => _ = drop(s, text("ns"))?,
-            "drop" if id_at(s, text("ns"))? == uuid => _ = drop(s, text("ns"))?,
+            "drop" => {
+                let have = id_at(s, text("ns"))?;
+                if have == uuid || copy && !have.is_empty() {
+                    drop(s, text("ns"), &have)?;
+                }
+            }
             // the collection of this id gets the name
             "name" => {
                 // (a view that a movePrimary left behind: the name belongs to a collection of the cluster)
                 if listed(boss, s, text("ns"))?.is_some_and(|d| opt_str(&d, "type") == Some("view")) {
-                    drop(s, text("ns"))?;
+                    drop_view(s, text("ns"))?;
                 }
+                let have = id_at(s, text("ns"))?;
                 if id_at(s, text("from"))? == uuid {
-                    rename(s, text("from"), text("ns"))?;
-                } else {
-                    let have = id_at(s, text("ns"))?;
-                    if !have.is_empty() && have != uuid {
-                        drop(s, text("ns"))?;
-                    }
+                    rename(s, text("from"), text("ns"), &have)?;
+                } else if !have.is_empty() && have != uuid {
+                    drop(s, text("ns"), &have)?;
                 }
             }
             // unless the database has come back
@@ -107,26 +107,66 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
                 for v in get(d, b"views").iter().flat_map(|a| a.items()).filter_map(|e| e.as_str()) {
                     let ns = format!("{db}.{v}");
                     if listed(boss, s, &ns)?.is_some_and(|d| opt_str(&d, "type") == Some("view")) {
-                        drop(s, &ns)?;
+                        drop_view(s, &ns)?;
                     }
                 }
             }
             "dropDatabase" => {
-                boss.ask(
-                    s,
-                    &doc(|o| {
-                        o.i32("dropDatabase", 1);
-                        quiet(s, o);
-                        put_majority(o);
-                        o.str("$db", db);
-                    }),
-                    SHORT,
-                )?;
+                let all: Vec<V> = all_in(boss, s, db)?
+                    .iter()
+                    .map(|d| {
+                        V::own(DOC, doc(|o| {
+                            o.str("name", opt_str(d, "name").unwrap_or(""));
+                            get(opt_doc(d, "info"), b"uuid").iter().for_each(|u| o.el(u));
+                        }))
+                    })
+                    .collect();
+                let body = |o: &mut Vec<u8>| {
+                    o.i32("dropDatabase", 1);
+                    quiet(s, o);
+                    put_majority(o);
+                    o.str("$db", db);
+                };
+                boss.ask_with(s, body, |o| o.raw(ARRAY, b"_only", &V::array(all.iter().map(|v| V::of(v.el()))).b), SHORT)?;
             }
             _ => {}
         }
     }
-    boss.write(&unset("ddl", &with_id(text("_id")))).map(|_| ())
+    let mut w = vec![unset("ddl", &with_id(text("_id")))];
+    if text("do") == "name" {
+        // Only now is it under this name at all of them. Who reads at an earlier time, or at a member that is not as far yet, would find
+        // what had the name before, or nothing. So this is the moment from which on it is there
+        let now = now_ts(boss.srv).to_le_bytes();
+        if boss.one("collections", text("ns"))?.is_some_and(|c| get(&c, b"uuid").is_some_and(|u| u.v == uuid)) {
+            let set = doc(|o| {
+                let s = o.begin_el(DOC, b"$set");
+                o.raw(TS, b"onCurrentShardSince", &now);
+                let h = o.begin_el(ARRAY, b"history");
+                let x = o.begin_el(DOC, b"0");
+                o.raw(TS, b"validAfter", &now);
+                o.str("shard", "$shard");
+                o.end(x);
+                o.end(h);
+                o.end(s);
+            });
+            w.push(each_by("chunks", &of_uuid(&uuid), &set));
+        } else if text("from").contains(".system.resharding.") {
+            w.push(alter("databases", &with_id(db), &doc(|o| o.doc("$set", &doc(|o| o.raw(TS, b"since", &now))))));
+        }
+    }
+    boss.commit(None, &w)
+}
+/// Has a shard drop a collection with this id, or a view.
+fn drop_at(boss: &Boss, s: &str, ns: &str, uuid: Option<&[u8]>, quiet: bool, most: Duration) -> Res<Vec<u8>> {
+    let (db, coll) = ns.split_once('.').unwrap();
+    let body = |o: &mut Vec<u8>| {
+        o.str("drop", coll);
+        uuid.iter().for_each(|u| o.raw(BIN, b"collectionUUID", u));
+        o.bool("_quiet", quiet);
+        put_majority(o);
+        o.str("$db", db);
+    };
+    boss.ask_with(s, body, |o| if uuid.is_none() { o.str("_only", "view") }, most)
 }
 /// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done. `shown`: the shard whose change is the one
 /// that change streams tell of.
@@ -154,7 +194,17 @@ pub(super) fn decide(op: Op, boss: &Boss, mut w: Vec<Edit>, d: Vec<u8>) -> Res<(
     carry_out(boss, &d)
 }
 pub(super) fn forget(t: &Table, ns: &str) -> Vec<Edit> {
-    vec![unset("collections", &with_id(ns)), unset("chunks", &of_uuid(&t.uuid)), unset("tags", &doc(|o| o.str("ns", ns)))]
+    vec![unset("collections", &with_id(ns)), unset("chunks", &of_uuid(&t.uuid)), unset("tags", &tags_of(ns))]
+}
+fn tags_of(ns: &str) -> Vec<u8> {
+    doc(|o| o.str("ns", ns))
+}
+/// Everything in a database, by its name.
+fn all_of(db: &str) -> Vec<u8> {
+    doc(|o| {
+        o.str("$gte", &format!("{db}."));
+        o.str("$lt", &format!("{db}/"));
+    })
 }
 pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ns = cx.arg.as_str().unwrap_or("");
@@ -185,7 +235,8 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let op = boss.begin(name, vec![opt_str(&db, "primary").unwrap_or("").into()])?;
     let d = decision(&op.id, "dropDatabase", name, "", &binary(4, &[]), &all_shards(&boss)?, &[name], opt_str(&db, "primary").unwrap_or(""));
-    decide(op, &boss, vec![unset("databases", &with_id(name))], d)
+    // (also the zones of collections that were not sharded, or not any more)
+    decide(op, &boss, vec![unset("databases", &with_id(name)), unset("tags", &doc(|o| o.doc("ns", &all_of(name))))], d)
 }
 pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (from, to) = (cx.arg.as_str().unwrap_or(""), opt_str(cx.body, "to").unwrap_or(""));
@@ -225,8 +276,10 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     target.tell(|o| o.bool("reads", true))?;
     let op = boss.begin(from, owners(&rf))?;
     let mut w = vec![];
-    if let Some(t) = &rt.table {
-        w.extend(forget(t, to));
+    match &rt.table {
+        Some(t) => w.extend(forget(t, to)),
+        // (one that is not sharded can have zones, for when it will be)
+        None => w.push(unset("tags", &tags_of(to))),
     }
     if let Some(t) = &rf.table {
         w.push(unset("collections", &with_id(from)));
@@ -238,16 +291,8 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
             })
         });
         w.push(set("collections", &with_id(to), &d));
-        w.push(alter(
-            "tags",
-            &doc(|o| o.str("ns", from)),
-            &doc(|o| {
-                let s = o.begin_el(DOC, b"$set");
-                o.str("ns", to);
-                o.end(s);
-            }),
-        ));
     }
+    w.push(alter("tags", &tags_of(from), &doc(|o| o.doc("$set", &doc(|o| o.str("ns", to))))));
     let d = decision(&op.id, "name", to, from, &uuid, &all_shards(&boss)?, &[from, to], owners(&rf).first().map_or("", |s| s));
     decide(op, &boss, w, d)
 }
@@ -306,10 +351,7 @@ fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
     loop {
         let q = doc(|o| {
             o.str("find", "rangeDeletions");
-            o.doc("filter", &doc(|o| o.doc("nss", &doc(|o| {
-                o.str("$gte", &format!("{db}."));
-                o.str("$lt", &format!("{db}/"));
-            }))));
+            o.doc("filter", &doc(|o| o.doc("nss", &all_of(db))));
             o.i32("batchSize", 100_000);
             o.str("$db", "config");
         });
@@ -331,16 +373,7 @@ fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
     }
     let (here, mut there) = (entries(boss, from, db)?, entries(boss, to, db)?);
     for v in there.iter().filter(|e| e.kind == "view") {
-        boss.ask(
-            to,
-            &doc(|o| {
-                o.str("drop", &v.name);
-                o.bool("_quiet", true);
-                put_majority(o);
-                o.str("$db", db);
-            }),
-            SHORT,
-        )?;
+        drop_at(boss, to, &format!("{db}.{}", v.name), None, true, SHORT)?;
     }
     there.retain(|e| e.kind != "view" && !e.name.starts_with("system.") && !here.iter().any(|h| h.uuid == e.uuid));
     match there.first() {
@@ -357,9 +390,11 @@ pub(super) struct Entry {
     uuid: Vec<u8>,
     options: Vec<u8>,
     indexes: Vec<Vec<u8>>,
+    /// When the last change to its options or indexes was: one that is the same again shows by that only.
+    altered: i64,
 }
-/// What the primary has of a database that has to come along: sharded collections have places of their own.
-pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
+/// What a shard has in a database, as listCollections shows it.
+fn all_in(boss: &Boss, at: &str, db: &str) -> Res<Vec<Vec<u8>>> {
     let list = boss.ask(
         at,
         &doc(|o| {
@@ -371,19 +406,23 @@ pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
         }),
         SHORT,
     )?;
+    Ok(mesh::batch(&list).map(<[u8]>::to_vec).collect())
+}
+/// What the primary has of a database that has to come along: sharded collections have places of their own.
+pub(super) fn entries(boss: &Boss, at: &str, db: &str) -> Res<Vec<Entry>> {
     let mut out = vec![];
-    for d in mesh::batch(&list) {
+    for d in &all_in(boss, at, db)? {
         let name = opt_str(d, "name").unwrap_or("");
         if name == "system.views" || name == "system.profile" || boss.one("collections", &format!("{db}.{name}"))?.is_some() {
             continue;
         }
         let kind = opt_str(d, "type").unwrap_or("");
-        let indexes = match kind {
-            "view" => vec![],
+        let (indexes, altered) = match kind {
+            "view" => (vec![], 0),
             // one that is gone by now differs, and that shows when the entries are compared
-            _ => indexes(boss, at, &format!("{db}.{name}")).or_else(|e| if e.code == NS_NOT_FOUND { Ok(vec![]) } else { Err(e) })?,
+            _ => boss.m.set(at).and_then(|s| moving::indexes(&s, &format!("{db}.{name}"))).map(|x| (x.ready.into_iter().map(|v| v.b.to_vec()).collect(), x.altered)).or_else(|e| if e.code == NS_NOT_FOUND { Ok((vec![], 0)) } else { Err(e) })?,
         };
-        out.push(Entry { name: name.into(), kind: kind.into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec(), indexes });
+        out.push(Entry { name: name.into(), kind: kind.into(), uuid: listed_uuid(d), options: opt_doc(d, "options").to_vec(), indexes, altered });
     }
     Ok(out)
 }
@@ -456,14 +495,8 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
     }
     let end = Instant::now() + LEAVING;
     let left = || end.saturating_duration_since(Instant::now());
-    let drop = |coll: &str| {
-        let d = doc(|o| {
-            o.str("drop", coll);
-            o.bool("_quiet", true);
-            put_majority(o);
-            o.str("$db", db);
-        });
-        if let Err(e) = boss.ask(to, &d, left()) {
+    let drop = |coll: &str, uuid: Option<&[u8]>| {
+        if let Err(e) = drop_at(boss, to, &format!("{db}.{coll}"), uuid, true, left()) {
             crate::base::report::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.in_log()));
         }
     };
@@ -471,7 +504,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
         if left().is_zero() {
             return;
         }
-        drop(v);
+        drop(v, None);
     }
     for e in moved.iter().filter(|e| e.kind != "view") {
         if left().is_zero() {
@@ -486,7 +519,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
         let _ = boss.ask(to, &d, left());
         // only the one that came from here: another of the name is not this move's to remove
         if boss.m.set(to).and_then(|s| mesh::listing(&s, &format!("{db}.{}", e.name), left())).ok().flatten().is_some_and(|d| listed_uuid(&d) == e.uuid) {
-            drop(&e.name);
+            drop(&e.name, Some(&e.uuid));
         }
     }
 }
@@ -501,6 +534,11 @@ pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, zones: &[Zone],
     let uuid = binary(4, &new_uuid());
     let into = format!("{db}.system.resharding.{}", hex(&uuid[5..]));
     let parts = places(&key)?;
+    // whatever they were made from: chunks that overlap or leave a gap would be of no use to anybody, and nothing could be done about it
+    let whole_line = parts.first().is_some_and(|p| key.bound(&p.0) == key.bound(&key.end(false))) && parts.last().is_some_and(|p| key.bound(&p.1) == key.bound(&key.end(true)));
+    if !whole_line || parts.windows(2).any(|w| key.bound(&w[0].1) != key.bound(&w[1].0)) || parts.iter().any(|p| key.bound(&p.0) >= key.bound(&p.1)) {
+        return bad(format!("the chunks for {ns} would overlap or leave gaps: see whether its zones have ranges that do, in config.tags"));
+    }
     let mut to: Vec<&str> = parts.iter().map(|p| &p.2[..]).collect();
     to.sort_unstable();
     to.dedup();
@@ -538,7 +576,8 @@ pub(super) fn redo(boss: &Boss, ns: &str, k: &[u8], whole: bool, zones: &[Zone],
             set("tags", &doc(|o| o.raw(OID, b"_id", &id)), &zone_doc(&id, ns, z))
         }));
     }
-    w.push(unset("ddl", &with_id(&id)));
+    // (somebody who took over for a while may have removed the copy already)
+    w.push(unset("ddl", &with_id(&id)).must(1));
     let d = decision(&op.id, "name", ns, &into, &uuid, &all_shards(boss)?, &[ns], "");
     decide(op, boss, w, d)
 }
@@ -592,10 +631,15 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let ix = indexes(&boss, &seat, ns)?;
     check_unique(ns, &ix, k)?;
     let name = index_name(k);
-    let made = !ix.iter().any(|i| serves(i, k));
-    if made {
-        // it needs one, as in MongoDB, which makes it itself
-        for s in t.owners() {
+    // it needs one, as in MongoDB, which makes it itself. Not every shard has to have what the first one has, if an earlier try was cut short
+    let mut lack = vec![];
+    for s in t.owners() {
+        if !indexes(&boss, s, ns)?.iter().any(|i| serves(i, k)) {
+            lack.push(s);
+        }
+    }
+    if !lack.is_empty() {
+        for s in &lack {
             boss.ask(
                 s,
                 &doc(|o| {
@@ -639,9 +683,10 @@ pub(super) fn reshard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         }
         Ok(seated(all, &zones, &shards))
     });
-    if made && done.is_err() {
+    // (it may have failed after it was decided)
+    if !lack.is_empty() && done.is_err() && boss.route(ns).is_ok_and(|r| r.table.is_some_and(|now| now.uuid == t.uuid)) {
         // nothing has changed, so the index that was made for this goes too
-        for s in t.owners() {
+        for s in lack {
             let d = doc(|o| {
                 o.str("dropIndexes", ns.split_once('.').unwrap().1);
                 o.str("index", &name);

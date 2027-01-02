@@ -32,12 +32,14 @@ pub use collections::{check_key, holds, listed_uuid, serves};
 use chunks::{merge, move_chunk, split};
 use collections::{refine, shard_collection};
 use moves::{carry_out, drop_collection, drop_database, move_collection, move_primary, rename, reshard, unshard};
-pub use shards::follow_members;
-use shards::{add_shard, create_database, enable_sharding, list_shards, remove_shard, shard_map};
+pub use shards::{follow_members, tell_members};
+use shards::{add_shard, at, create_database, enable_sharding, list_shards, remove_shard, shard_map};
 use zones::{add_zone, check, remove_zone, zone_range};
 
 const LONG: Duration = Duration::from_secs(3600);
 const SHORT: Duration = Duration::from_secs(20);
+/// How often a shard is told that writes are still to be held back, which lasts for some seconds.
+const HOLDS: Duration = Duration::from_secs(2);
 
 /// A command about the cluster, which routers hand on to the config servers. All take a write
 /// concern, as most of them change what those servers keep.
@@ -51,13 +53,14 @@ const fn for_members(name: &'static str, run: Handler) -> Command {
 /// What config servers have beside the commands of every server.
 pub const COMMANDS: &[Command] = &[
     for_members("_users", super::permit::users_of),
+    for_members("_at", at).options(&["host"]),
     for_members("_routing", routing),
     for_members("_createDatabase", create_database).pooled(),
     for_members("_drop", drop_collection).pooled(),
     for_members("_dropDatabase", drop_database).pooled(),
     for_members("_rename", rename).pooled(),
     of_cluster("addShard", add_shard, Need::Cluster("addShard"), &["name", "maxSize"]),
-    of_cluster("removeShard", remove_shard, Need::Cluster("removeShard"), &[]),
+    of_cluster("removeShard", remove_shard, Need::Cluster("removeShard"), &["lost"]),
     of_cluster("listShards", list_shards, Need::Cluster("listShards"), &["filter"]),
     of_cluster("getShardMap", shard_map, Need::Cluster("getShardMap"), &[]),
     of_cluster("enableSharding", enable_sharding, Need::Of("enableSharding"), &["primaryShard"]),
@@ -178,6 +181,19 @@ pub fn alter(coll: &'static str, q: &[u8], u: &[u8]) -> Edit {
         None,
     )
 }
+/// The same with a pipeline of one stage, which may name what the document has.
+fn each_by(coll: &'static str, q: &[u8], stage: &[u8]) -> Edit {
+    Edit(
+        coll,
+        false,
+        doc(|o| {
+            o.doc("q", q);
+            o.raw(ARRAY, b"u", &V::array([V::new(DOC, stage)]).b);
+            o.bool("multi", true);
+        }),
+        None,
+    )
+}
 fn unset(coll: &'static str, q: &[u8]) -> Edit {
     Edit(
         coll,
@@ -200,9 +216,14 @@ fn now_ts(srv: &Server) -> u64 {
     srv.db.log.tick().max(1 << 32)
 }
 
+fn term_of(srv: &Server) -> i64 {
+    srv.repl.as_ref().map_or(0, |r| r.term())
+}
 /// The primary of the config servers at work.
 pub struct Boss<'a> {
     pub srv: &'a Server,
+    /// The term in which it is that. What it decides counts in this one only: another may have been primary in between, and have decided otherwise.
+    term: i64,
     m: &'a Mesh,
     own: Arc<Set>,
 }
@@ -211,13 +232,14 @@ impl<'a> Boss<'a> {
         if !srv.db.log.can_write() {
             return err(NOT_PRIMARY, "not primary");
         }
-        let b = Boss { srv, m: srv.cluster(), own: shard::own_set(srv)? };
+        let b = Boss { srv, term: term_of(srv), m: srv.cluster(), own: shard::own_set(srv)? };
         b.m.learn(&b.shards()?)?;
         Ok(b)
     }
     fn run(&self, f: impl FnOnce(&mut Vec<u8>)) -> Res<Vec<u8>> {
         let d = doc(|o| {
             f(o);
+            o.i64("_term", self.term);
             put_majority(o);
             o.str("$db", "config");
         });
@@ -241,6 +263,17 @@ impl<'a> Boss<'a> {
     pub fn sharded(&self, ns: &str) -> Res<Table> {
         self.route(ns)?.table.filter(|t| !t.whole).map_or_else(|| err(NAMESPACE_NOT_SHARDED, format!("Command not supported on unsharded collection {ns}")), Ok)
     }
+    /// The same with fields that shards of older versions don't know: those do without.
+    pub fn ask_with(&self, id: &str, body: impl Fn(&mut Vec<u8>), more: impl Fn(&mut Vec<u8>), most: Duration) -> Res<Vec<u8>> {
+        let all = doc(|o| {
+            body(o);
+            more(o);
+        });
+        match self.ask(id, &all, most) {
+            Err(e) if e.code == IDL_UNKNOWN_FIELD => self.ask(id, &doc(body), most),
+            r => r,
+        }
+    }
     /// Asks a shard's primary.
     pub fn ask(&self, id: &str, body: &[u8], most: Duration) -> Res<Vec<u8>> {
         self.m.set(id)?.ask(body, most)
@@ -251,7 +284,7 @@ impl<'a> Boss<'a> {
         let d = doc(|o| {
             o.str("_id", ns);
             o.str("id", &id);
-            o.i64("term", self.srv.repl.as_ref().map_or(0, |r| r.term()));
+            o.i64("term", self.term);
             o.raw(ARRAY, b"from", &V::array(from.iter().map(|s| V::str(s))).b);
             o.bool("ok", true);
         });
@@ -306,6 +339,7 @@ impl<'a> Boss<'a> {
                 o.end(s);
                 o.i64("txnNumber", 1);
                 o.bool("autocommit", false);
+                o.i64("_term", self.term);
                 if std::mem::take(&mut first) {
                     o.bool("startTransaction", true);
                 }
@@ -320,6 +354,7 @@ impl<'a> Boss<'a> {
             let q = doc(|o| {
                 o.str("_id", ns);
                 o.str("id", id);
+                o.i64("term", self.term);
                 o.bool("ok", true);
             });
             let d = say(&|o| unset("pending", &q).put(o), false)?;
@@ -427,18 +462,23 @@ impl Op<'_> {
     }
     fn end(&self, v: Option<(u64, V)>) {
         for s in &self.from {
-            let d = doc(|o| {
+            let body = |o: &mut Vec<u8>| {
                 o.str("_unblock", &self.ns);
                 o.str("id", &self.id);
-                if let Some((v, of)) = &v {
+                if let Some((v, _)) = &v {
                     o.i64("v", *v as i64);
-                    o.raw(of.t, b"e", &of.b);
                     put_majority(o);
                 }
                 o.str("$db", "admin");
-            });
+            };
             // should it not hear of it, it asks by itself after some seconds
-            let _ = self.boss.ask(s, &d, Duration::from_secs(5));
+            let r = self.boss.ask_with(s, body, |o| v.iter().for_each(|(_, of)| o.raw(of.t, b"e", &of.b)), Duration::from_secs(5));
+            if let Err(e) = r
+                && !mesh::lost(e.code)
+                && !mesh::deposed(e.code)
+            {
+                crate::base::report::say('W', "SHARDING", &format!("the shard {s} was not told that the change of {} is through, and finds out after some seconds: {}", self.ns, e.in_log()));
+            }
         }
     }
     /// Has data copied and followed until it can change hands. Writes are held back at the end.
@@ -502,14 +542,28 @@ impl Op<'_> {
             }
         }
         let last = self.stop_writes()?;
+        // All of them hear at once what is the last change: one after another, each would begin to wait for it when the one before is done
+        let upto = |t: &Fetch| self.from.iter().position(|s| *s == t.from).map_or(1, |i| last[i]);
+        for t in all {
+            let d = doc(|o| {
+                o.str("_taken", &t.id(self));
+                o.i64("upto", upto(t) as i64);
+                o.i32("most", 0);
+                o.str("$db", "admin");
+            });
+            self.boss.ask(&t.to, &d, SHORT)?;
+        }
         let mut left: Vec<&Fetch> = all.iter().collect();
-        let from = Instant::now();
+        let (from, mut said) = (Instant::now(), Instant::now());
         while !left.is_empty() {
             let mut rest = vec![];
             for t in left {
-                let upto = self.from.iter().position(|s| *s == t.from).map_or(1, |i| last[i]);
-                if !wait(t, upto, "done")? {
+                if !wait(t, upto(t), "done")? {
                     rest.push(t);
+                }
+                if said.elapsed() > HOLDS {
+                    self.stop_writes()?;
+                    said = Instant::now();
                 }
             }
             left = rest;
@@ -538,7 +592,7 @@ impl Op<'_> {
             o.str("whenToClean", if now { "now" } else { "delayed" });
         });
         let s = self.boss.m.set(at)?;
-        moving::put(&s, "config", shard::RANGES.split_once('.').unwrap().1, &d, true).map(|_| id)
+        moving::put(&s, "config", shard::RANGES.split_once('.').unwrap().1, &d, true, None).map(|_| id)
     }
 }
 impl Drop for Op<'_> {
@@ -729,7 +783,7 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     // looked for first: without a change going on, what follows is how that left things. The other way round the cleaning
     // of a shard would take an old place for the new one
-    let term = srv.repl.as_ref().map_or(0, |r| r.term());
+    let term = term_of(srv);
     for n in [ns, ns.split('.').next().unwrap()] {
         if let Some(p) = pending(n)?.filter(|p| opt_bool(p, "ok", false) && opt_int(p, "term", 0) == term) {
             o.str("pending", opt_str(&p, "id").unwrap_or(""));

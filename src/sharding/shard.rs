@@ -8,7 +8,7 @@ use crate::commands::table::{CONFIG, Command, Handler, Need, SHARD, WRITES, row}
 use crate::commands::follow::Token;
 use crate::commands::state;
 use crate::sharding::mesh;
-use crate::sharding::route::Route;
+use crate::sharding::route::{Key, Route};
 use crate::types::bson::*;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
@@ -20,12 +20,12 @@ mod clean;
 mod hold;
 mod moved;
 mod place;
-pub use clean::{at_top, clear, delete_below, delete_range, orphans, own_set, put_range};
+pub use clean::{Goal, at_top, begins, clear, in_own, orphans, own_set, put_range, term};
 #[cfg(not(feature = "embed"))]
 pub use clean::run;
 pub use moved::{moved_on, note_moved};
 use place::open_elsewhere;
-pub use place::{go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, stays, tell_rule};
+pub use place::{go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, route, stays, still, tell_rule};
 
 use clean::clear_for;
 use hold::{be_shard, block, sharding_state, unblock};
@@ -37,6 +37,8 @@ pub const OWN: &str = crate::base::cluster_part::IDENTITY;
 pub use crate::storage::store::RANGES;
 /// What a note of such a range has if the move took the documents at the very top with it, as earlier versions did not.
 pub const TOP: &str = "top";
+/// What it has as soon as documents are being removed: from where to where.
+const CLEANING: &str = "cleaning";
 
 /// The newest version of a collection that a shard has seen a move out in, for its secondaries.
 const SEEN: &str = "config.shardVersions";
@@ -54,6 +56,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_beShard", be_shard, &["config"]),
     for_members("_block", block, &["id", "tell", "reads", "most"]).pooled(),
     for_members("_unblock", unblock, &["id", "v", "e"]),
+    for_members("_at", at, &["host"]),
     for_members("_inUse", used_here, &["uuid", "lo", "hi"]),
     for_members("_take", crate::sharding::moving::take, &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"]).pooled(),
     for_members("_taken", crate::sharding::moving::taken, &["upto", "most", "stop", "into"]).pooled(),
@@ -232,21 +235,29 @@ impl Shard {
     }
     /// Does a query still go by a time when this range was this shard's? The collection may have had another name then.
     pub fn in_use(&self, ns: &str, uuid: &[u8], me: &str, lo: &[u8], hi: &[u8]) -> bool {
+        !self.users(ns, uuid, me, &|_| (lo.to_vec(), hi.to_vec())).is_empty()
+    }
+    /// What queries go by that give this shard something of a range, which has these bounds by a shard key.
+    fn users(&self, ns: &str, uuid: &[u8], me: &str, range: &dyn Fn(&Key) -> (Vec<u8>, Vec<u8>)) -> Vec<Arc<Route>> {
         let slots: Vec<(bool, Arc<Slot>)> = self.slots.read().unwrap().iter().map(|(n, s)| (n == ns, s.clone())).collect();
-        let mut used = false;
+        let mut used = vec![];
         for (same, slot) in slots {
             let mine = |r: &Arc<Route>| match &r.table {
-                Some(t) => t.uuid == uuid && t.chunks.iter().any(|c| *c.shard == *me && *c.lo < *hi && *t.key.below(&c.max) > *lo),
+                Some(t) if t.uuid == uuid => {
+                    let (lo, hi) = range(&t.key);
+                    t.chunks.iter().any(|c| *c.shard == *me && c.lo < hi && t.key.below(&c.max) > lo)
+                }
+                Some(_) => false,
                 None => same && r.home.as_ref().is_some_and(|h| h.primary == me),
             };
             let mut s = slot.st.lock().unwrap();
             s.route = s.route.take().filter(|r| !mine(r));
-            used |= s.old.iter().filter_map(Weak::upgrade).any(|r| mine(&r));
+            used.extend(s.old.iter().filter_map(Weak::upgrade).filter(|r| mine(r)));
         }
         used
     }
-    /// The same for all members: what the primary deletes is soon gone from the others too. A member that does not answer is left out, as
-    /// nothing reaches it that is deleted here.
+    /// The same for all members: what the primary deletes is soon gone from the others too. A member that does not answer is left out. It may
+    /// only hang, with a query in the middle: that one ends when the member hears of the deletes, see `begins`.
     pub fn in_use_anywhere(&self, srv: &Server, ns: &str, uuid: &[u8], lo: &[u8], hi: &[u8]) -> Res<bool> {
         let me = self.name(srv)?;
         if self.in_use(ns, uuid, &me, lo, hi) {
@@ -271,10 +282,19 @@ impl Shard {
         Ok(sent.into_iter().filter_map(|s| s.answer(Duration::from_secs(2)).ok()).any(|d| opt_bool(&d, "yes", false)))
     }
     /// A mark has come from the primary, or gone there, and what it tells of is about to follow.
-    pub fn marked(&self, ns: Option<&str>, ts: u64) {
-        match ns {
-            Some(n) => self.coming(n),
-            None => _ = self.swept.fetch_max(ts, AcqRel),
+    pub fn marked(&self, mark: Option<&[u8]>, ts: u64) {
+        let Some(d) = mark else {
+            self.swept.fetch_max(ts, AcqRel);
+            return;
+        };
+        let ns = opt_str(d, "nss").unwrap_or("");
+        self.coming(ns);
+        if let Some(c) = get(d, CLEANING.as_bytes())
+            && let Some(me) = self.me.read().unwrap().clone()
+            && let Some(u) = get(d, b"uuid")
+        {
+            let all = self.users(ns, u.v, &me, &|k| (k.bound(opt_doc(c.v, "min")), k.below(opt_doc(c.v, "max"))));
+            all.iter().for_each(|r| r.gone.store(true, Release));
         }
     }
     /// Documents that are not yet this shard's are about to come in.
@@ -350,17 +370,21 @@ fn used_here(cx: &mut crate::commands::cmd::Cx, o: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// Does something every few seconds as long as the server runs and is primary.
-pub fn each(srv: &Arc<Server>, f: fn(&Server) -> Res<()>) {
+/// `tell`: what it looks at each time, as it must not wait.
+pub fn each(srv: &Arc<Server>, f: fn(&Server) -> Res<()>, tell: fn(&Server) -> Res<()>) {
     const PAUSE: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 2 } else { 10 });
     let mut last = Instant::now();
     while !crate::base::stop::stopped() {
         crate::base::waits::pause(Duration::from_millis(500));
-        if last.elapsed() < PAUSE || !srv.db.log.can_write() {
+        if !srv.db.log.can_write() {
             continue;
         }
-        last = Instant::now();
+        let due = last.elapsed() >= PAUSE;
+        if due {
+            last = Instant::now();
+        }
         work::begin(false, None, vec![]);
-        if let Err(e) = f(srv)
+        if let Err(e) = tell(srv).and_then(|_| if due { f(srv) } else { Ok(()) })
             && !mesh::lost(e.code)
             && !mesh::deposed(e.code)
             && e.code != NOT_YET_INITIALIZED
@@ -369,22 +393,41 @@ pub fn each(srv: &Arc<Server>, f: fn(&Server) -> Res<()>) {
         }
     }
 }
+/// Tells the config servers where the members of this shard are, each time that those change.
+pub fn tell_members(srv: &Server) -> Res<()> {
+    let m = srv.cluster();
+    m.tell_members(srv, &m.shard.name(srv)?, || Ok(vec![m.config()?]))
+}
+/// The config servers say where they are.
+fn at(cx: &mut crate::commands::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {
+    let Some(now) = opt_str(cx.body, "host") else { return bad("_at needs to know where the config servers are") };
+    let m = cx.srv.cluster();
+    m.shard.name(cx.srv)?;
+    if m.config()?.name != mesh::Set::read(now)?.0 {
+        return err(ILLEGAL_OPERATION, "these are not the config servers of this shard's cluster");
+    }
+    m.set_config(now)?;
+    note_config(cx.srv, now)
+}
 /// Notes who the config servers are, as their members change: after a restart this shard knows nothing but that.
 pub fn follow_config(srv: &Server) -> Res<()> {
     let m = srv.cluster();
     m.shard.name(srv)?;
+    let Ok(now) = m.config()?.renewed() else { return Ok(()) };
+    note_config(srv, &now)
+}
+fn note_config(srv: &Server, now: &str) -> Res<()> {
     let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return Ok(()) };
     let sorted = |at: &str| {
         let mut h: Vec<String> = mesh::Set::read(at).map_or(vec![], |r| r.1);
         h.sort();
         h
     };
-    let Ok(now) = m.config()?.renewed() else { return Ok(()) };
-    if sorted(&now).is_empty() || sorted(&now) == sorted(opt_str(&d, "config").unwrap_or("")) {
+    if sorted(now).is_empty() || sorted(now) == sorted(opt_str(&d, "config").unwrap_or("")) {
         return Ok(());
     }
     let new = doc(|o| {
-        iter(&d).for_each(|e| if e.key == b"config" { o.str("config", &now) } else { o.el(&e) });
+        iter(&d).for_each(|e| if e.key == b"config" { o.str("config", now) } else { o.el(&e) });
     });
     state::keep(&srv.db, OWN, "shardIdentity", Some(&new))
 }

@@ -68,7 +68,8 @@ one branch per command for all of this and no memory.
    are held back as well.
 4. The config servers commit, and everyone goes on with the new version.
 5. The old shard deletes its copy after `orphanCleanupDelaySecs`, and not before the queries that began earlier have ended. What waits to be
-   deleted is noted with the collection's id, so a new name changes nothing about it.
+   deleted is noted with the collection's id, so a new name changes nothing about it. A member that hung and could not say what it was reading ends
+   such queries (175 QueryPlanKilled) once it hears of the deletes.
 
 If anyone in this fails, the change is undone simply because it was not committed: who takes over asks, and clears away what was copied. A shard key is
 changed in the same way (`reshardCollection`), with the copies going to a new collection that then takes the name.
@@ -81,7 +82,7 @@ A new sharded collection begins with a chunk for each of its **zones**, on a sha
 and a refused one leaves nothing behind. The last index that a shard key needs can't be dropped or hidden.
 When somebody changes the indexes or options of a collection while it is copied for a new shard key or to another shard, that is refused or begins again, as the copy would lack them.
 
-The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed (`removeShard` is done only when no transaction needs that shard any more), brings chunks to the shards of their zones,
+The **balancer** is a thread at the primary of the config servers. It empties shards that are to be removed (`removeShard` is done only when no transaction needs that shard any more; for an empty shard whose members are all gone for good there is `lost: true`, which goes on without asking it), brings chunks to the shards of their zones,
 and evens out sizes. `balancerStart`, `balancerStop`, the active window and the chunk size work as in MongoDB.
 
 ## One moment on all shards
@@ -131,5 +132,7 @@ Stop the balancer before (`sh.stopBalancer()`), and start it again once all is d
   first depends on the two shards. Whoever keeps a copy by `_id` should look the document up when such a delete comes, or ask for `fullDocument: "updateLookup"`.
 - A document with a MaxKey in every field of its shard key was not moved along by versions up to 0.1.71. It stays on the shard where it was, and no query finds it.
   Stop the balancer during an [upgrade](#updating-a-cluster). Later versions leave such a document alone, say so in the log, and show it again once `moveChunk` has brought the last chunk back to that shard.
+- Until the old shard has deleted its copy, an `_id` that was deleted meanwhile can't be inserted there again with a shard key of that shard (11000), as in MongoDB.
+  A shorter `orphanCleanupDelaySecs` ends that sooner.
 - A cursor that a killed router left behind stays open for ten minutes, as in MongoDB. Until then a move back of the same chunk gives up after
   10 seconds (error 262) and has to be tried again.

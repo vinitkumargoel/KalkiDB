@@ -2,6 +2,7 @@
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Kind, open_cursor};
 use crate::base::err::*;
+use crate::base::cluster_part::{self, Part};
 use crate::types::collation;
 use crate::storage::options::Options;
 use crate::language::query;
@@ -208,7 +209,23 @@ pub(super) fn list_indexes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             vec![o]
         }
     };
-    v.extend(c.look()?.ready().map(|i| i.def.to_doc()));
+    {
+        let d = c.look()?;
+        v.extend(d.ready().map(|i| i.def.to_doc()));
+        if opt_bool(cx.body, "includeBuildUUIDs", false) {
+            // those that are still being made, in the form that MongoDB has for that
+            v.extend(d.indexes().filter(|i| !i.done()).map(|i| {
+                doc(|o| {
+                    o.doc("spec", &i.def.to_doc());
+                    o.bin("buildUUID", 4, &c.uuid);
+                })
+            }));
+            if cluster_part::part() == Part::Shard {
+                // (moves look whether anything has changed since: also an index that is the same again)
+                o.i64("_altered", c.altered() as i64);
+            }
+        }
+    }
     if wrap {
         for x in &mut v {
             let mut o = vec![];

@@ -8,7 +8,7 @@ use crate::base::err::*;
 use crate::sharding::mesh::{self, Set};
 use crate::storage::oplog::{self, SessionPart};
 use crate::sharding::route::Key;
-use crate::sharding::shard::{self, RANGES, TOP, put_majority};
+use crate::sharding::shard::{self, Goal, RANGES, TOP, put_majority};
 use crate::{commands::state, base::work};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -39,6 +39,8 @@ pub struct Take {
     uuid: Vec<u8>,
     /// A time series. Its documents need no _id and tell of no change, so the other side lets nobody write until all is there.
     series: AtomicBool,
+    /// The term in which this server was told to. What it does counts in this one only: a later one may see to the same move again.
+    term: i64,
     /// The options and indexes of the collection, as the copy got them.
     look: Mutex<Vec<V<'static>>>,
     st: Mutex<Phase>,
@@ -79,6 +81,7 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         range_here: doc(|o| iter(opt_doc(b, "_range")).filter(|e| e.key != b"own").for_each(|e| o.el(&e))),
         uuid: get(b, b"uuid").map_or(vec![], |u| u.v.to_vec()),
         series: AtomicBool::new(false),
+        term: shard::term(cx.srv),
         look: Mutex::default(),
         st: Mutex::default(),
         cv: Condvar::new(),
@@ -195,9 +198,10 @@ impl Take {
             self.series.store(kind.is_some_and(|d| opt_str(&d, "type") == Some("timeseries")), Relaxed);
             // the mark comes first: should this end here, what has been made is found by it and goes
             let room = if self.into == self.ns { Some(self.mark(srv, &own)?) } else { None };
-            *self.look.lock().unwrap() = make(&self.from, &own, &self.ns, &self.into, &self.uuid)?;
+            let (look, new) = make(&self.from, &own, &self.ns, &self.into, &self.uuid, Some(self.term))?;
+            *self.look.lock().unwrap() = look;
             if let Some(alone) = room {
-                self.make_room(srv, &own, alone)?;
+                self.make_room(srv, &own, alone, new)?;
             }
         }
         let host = self.from.primary(Instant::now() + mesh::PATIENCE)?;
@@ -227,24 +231,26 @@ impl Take {
             o.bool("pending", true);
             o.bool(TOP, !alone);
         });
-        put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true)?;
+        put(own, "config", RANGES.split_once('.').unwrap().1, &mark, true, Some(self.term))?;
         srv.cluster().shard.coming(&self.ns);
         Ok(alone)
     }
-    /// Removes documents of the range that are here from before.
-    fn make_room(&self, srv: &Server, own: &Arc<Set>, alone: bool) -> Res<()> {
+    /// Removes documents of the range that are here from before. `new`: the collection was made just now, so there are none.
+    fn make_room(&self, srv: &Server, own: &Arc<Set>, alone: bool, new: bool) -> Res<()> {
         if self.series.load(Relaxed) {
             return Ok(()); // it goes as a whole, and was made just now
         }
         let shard = &srv.cluster().shard;
         let (min, max) = self.bounds()?;
         let key = Key::parse(opt_doc(&self.range, "key"));
-        // a query that saw neither has its snapshot by now
-        crate::base::waits::pause(Duration::from_millis(50));
         let (lo, hi) = (key.bound(min), key.below(max));
+        // a query that saw neither has its snapshot by now
+        if !new {
+            crate::base::waits::pause(Duration::from_millis(50));
+        }
         // when they were here before, somebody may still be reading them
         let end = Instant::now() + Duration::from_secs(10);
-        while shard.in_use_anywhere(srv, &self.ns, &self.uuid, &lo, &hi)? {
+        while !new && shard.in_use_anywhere(srv, &self.ns, &self.uuid, &lo, &hi)? {
             if Instant::now() > end {
                 // a cursor that a dead router left can stay for minutes
                 return err(EXCEEDED_TIME_LIMIT, format!("documents of {} that were here before are still being read", self.ns));
@@ -252,7 +258,13 @@ impl Take {
             self.stopped()?;
             crate::base::waits::pause(Duration::from_millis(20));
         }
-        if alone { shard::delete_below(own, &self.ns, &key, min, max)? } else { shard::delete_range(own, &self.ns, &key, min, max)? }
+        if !new {
+            // it may have been called off while this waited
+            self.stopped()?;
+            shard::in_own(srv, self.term, || shard::begins(srv, &self.id, min, max))?;
+            let goal = Goal { own, ns: &self.ns, uuid: &self.uuid, term: self.term, key: &key };
+            if alone { goal.delete_below(min, max)? } else { goal.delete(min, max, EMPTY)? }
+        }
         // older marks go; this one stays, so queries go on looking at whose a document is
         for d in state::rows(srv, RANGES, vec![])? {
             let within = key.bound(opt_doc(&d, "min")) >= lo && key.below(opt_doc(&d, "max")) <= hi;
@@ -306,7 +318,7 @@ impl Copy<'_> {
             if self.t.into != self.t.ns {
                 self.unchanged()?;
             }
-            return put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true);
+            return put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true, Some(self.t.term));
         }
         // the changes are listened to from before the copy begins
         let first = self.listen()?;
@@ -327,12 +339,12 @@ impl Copy<'_> {
             o.str("$db", db);
         }));
         // everything that came over is to outlive this member
-        put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true)
+        put(&self.own, "config", "shardBarrier", &doc(|o| o.str("_id", "move")), true, Some(self.t.term))
     }
     /// Nobody can write to the collection any more, nor change what it is. If somebody has done that while it was copied, the copy lacks it, and
     /// must not take its place.
     fn unchanged(&self) -> Res<()> {
-        let now = look(&self.t.from, &self.t.ns)?.map(|l| l.0);
+        let now = look(&self.t.from, &self.t.ns)?;
         let same = now.is_some_and(|n| n.len() == self.t.look.lock().unwrap().len() && n.iter().zip(self.t.look.lock().unwrap().iter()).all(|(a, b)| a.b == b.b));
         if same { Ok(()) } else { err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the indexes or options of {} were changed while it was copied. Nothing has moved: try again", self.t.ns)) }
     }
@@ -490,6 +502,12 @@ impl Copy<'_> {
         }
         Ok(())
     }
+    /// What each write to the copy says: that it is for this collection alone, and for this term. Change streams hear nothing of it.
+    fn only(&self, o: &mut Vec<u8>) {
+        o.raw(BIN, b"collectionUUID", &self.t.uuid);
+        o.i64("_term", self.t.term);
+        o.bool("_quiet", true);
+    }
     /// Inserts documents that are not there yet. Gives the _ids of those that are.
     fn store(&self, docs: &[u8]) -> Res<Vec<V<'static>>> {
         let (db, coll) = self.here();
@@ -509,7 +527,7 @@ impl Copy<'_> {
             let body = doc(|o| {
                 o.str("insert", coll);
                 o.bool("ordered", false);
-                o.bool("_quiet", true);
+                self.only(o);
                 o.bool("bypassDocumentValidation", true);
                 let w = o.begin_el(DOC, b"writeConcern");
                 o.i32("w", 1);
@@ -520,6 +538,7 @@ impl Copy<'_> {
                 // an insert would make another one
                 return err(INTERRUPTED, format!("{} was dropped while documents came in", self.t.into));
             }
+            self.t.stopped()?;
             let h = self.own.hosts()[0].clone();
             let d = self.own.send(&h, &body, &[("documents", now)])?.answer(LONG).and_then(mesh::good)?;
             let errors: Vec<El> = get(&d, b"writeErrors").iter().flat_map(|a| a.items()).collect();
@@ -606,7 +625,7 @@ impl Copy<'_> {
                     o.end(x);
                     o.end(a);
                     o.doc("_range", &self.t.range_here);
-                    o.bool("_quiet", true);
+                    self.only(o);
                     let w = o.begin_el(DOC, b"writeConcern");
                     o.i32("w", 1);
                     o.end(w);
@@ -620,7 +639,7 @@ impl Copy<'_> {
                 return Ok(());
             }
             // it may only be what the document left here when it got another shard key and went
-            if self.t.into != self.t.ns || !shard::clear(self.srv, &self.t.ns, &twice)? {
+            if self.t.into != self.t.ns || !shard::clear(self.srv, &self.t.ns, &twice, self.t.term)? {
                 return err(DUP, format!("two shards have a document of {} with the _id {}", self.t.ns, crate::types::show::json(&twice[0].el())));
             }
         }
@@ -709,7 +728,7 @@ fn at_seg(log: &crate::storage::log::Log, ts: u64) -> u64 {
     log.seek(ts - 1).0
 }
 /// Puts a document in the place of the one with its _id.
-pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res<()> {
+pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool, term: Option<i64>) -> Res<()> {
     let id = get(d, b"_id").unwrap_or(El::MISSING);
     at.ask(
         &doc(|o| {
@@ -726,6 +745,7 @@ pub fn put(at: &Arc<Set>, db: &str, coll: &str, d: &[u8], majority: bool) -> Res
             if majority {
                 put_majority(o);
             }
+            term.iter().for_each(|t| o.i64("_term", *t));
             o.str("$db", db);
         }),
         LONG,
@@ -751,12 +771,21 @@ pub fn remove(own: &Arc<Set>, range: &str) -> Res<()> {
     )
     .and_then(mesh::no_write_error)
 }
-/// The indexes of a collection but that of _id, as they are made.
-fn indexes(at: &Arc<Set>, ns: &str) -> Res<Vec<V<'static>>> {
+/// The indexes of a collection but that of _id.
+pub struct Indexes {
+    /// As they are made.
+    pub ready: Vec<V<'static>>,
+    /// The names of those that are still being made.
+    making: Vec<String>,
+    /// When its options or indexes were changed last. 0 where the shard has an older version, which does not say.
+    pub altered: i64,
+}
+pub fn indexes(at: &Arc<Set>, ns: &str) -> Res<Indexes> {
     let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let list = at.ask(
         &doc(|o| {
             o.str("listIndexes", coll);
+            o.bool("includeBuildUUIDs", true);
             let c = o.begin_el(DOC, b"cursor");
             o.i32("batchSize", 1000);
             o.end(c);
@@ -764,74 +793,87 @@ fn indexes(at: &Arc<Set>, ns: &str) -> Res<Vec<V<'static>>> {
         }),
         LONG,
     )?;
-    Ok(mesh::batch(&list).filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect())
+    let (making, ready): (Vec<&[u8]>, Vec<&[u8]>) = mesh::batch(&list).partition(|d| get(d, b"buildUUID").is_some());
+    Ok(Indexes {
+        ready: ready.iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect(),
+        making: making.iter().filter_map(|d| opt_str(opt_doc(d, "spec"), "name").map(str::to_string)).collect(),
+        altered: opt_int(&list, "_altered", 0),
+    })
 }
-/// What a collection is like: its options and then its indexes in the order of their names, for comparing. And what is listed of it.
-fn look(at: &Arc<Set>, ns: &str) -> Res<Option<(Vec<V<'static>>, Vec<u8>)>> {
+/// What a collection is like, for comparing: its options and then its indexes in the order of their names, and when that was changed last, as
+/// an index that went and was made again may lack something.
+fn look(at: &Arc<Set>, ns: &str) -> Res<Option<Vec<V<'static>>>> {
     let Some(d) = mesh::listing(at, ns, LONG)? else { return Ok(None) };
-    let mut ix = indexes(at, ns)?;
+    let ix = indexes(at, ns)?;
+    Ok(Some(looks(&d, ix.ready, ix.altered)))
+}
+fn looks(d: &[u8], mut ix: Vec<V<'static>>, altered: i64) -> Vec<V<'static>> {
     ix.sort_by(|a, b| a.b.cmp(&b.b));
-    ix.insert(0, V::new(DOC, opt_doc(&d, "options")));
-    Ok(Some((ix, d)))
+    ix.insert(0, V::new(DOC, opt_doc(d, "options")));
+    ix.push(V::i64(altered));
+    ix
 }
-fn drop_view(at: &Arc<Set>, db: &str, name: &str) -> Res<()> {
-    let d = doc(|o| {
-        o.str("drop", name);
-        o.bool("_quiet", true);
-        put_majority(o);
-        o.str("$db", db);
-    });
-    at.ask(&d, LONG).map(|_| ())
-}
-/// Makes a collection that another shard has, with the same id, options and indexes. Gives what it is like.
-pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -> Res<Vec<V<'static>>> {
+/// Makes a collection that another shard has, with the same id, options and indexes. Gives what it is like, and whether there was none yet.
+/// `term`: the one in which the shard that gets it may do so. Under another name it is a copy that several shards fill, and each of them may have
+/// an index that others lack.
+pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8], term: Option<i64>) -> Res<(Vec<V<'static>>, bool)> {
     let ((db, coll), new) = (ns.split_once('.').unwrap_or((ns, "")), into.split_once('.').map_or("", |x| x.1));
     let have = |at: &Arc<Set>, coll: &str| mesh::listing(at, &format!("{db}.{coll}"), LONG);
+    let tell = |body: &dyn Fn(&mut Vec<u8>)| {
+        let d = doc(|o| {
+            body(o);
+            term.iter().for_each(|t| o.i64("_term", *t));
+            put_majority(o);
+            o.str("$db", db);
+        });
+        to.ask(&d, LONG).map(|_| ())
+    };
+    let first = match indexes(from, ns) {
+        Err(e) if e.code == NS_NOT_FOUND => 0,
+        r => r?.altered,
+    };
     let Some(there) = have(from, coll)? else { return err(NS_NOT_FOUND, format!("{ns} does not exist on the shard {}", from.id)) };
     let mut here = have(to, new)?;
     if here.as_ref().is_some_and(|d| opt_str(d, "type") == Some("view")) {
         // The name belongs to a collection of the cluster. So this is a view that a movePrimary left behind, which nobody can see any more
-        drop_view(to, db, new)?;
+        tell(&|o| {
+            o.str("drop", new);
+            o.bool("_quiet", true);
+        })?;
         here = None;
     }
+    let made = here.is_none();
     // (one that is here already may have indexes that are gone at the other side)
-    let mut had: Vec<V> = if here.is_some() { indexes(to, into)? } else { vec![] };
+    let mut had: Vec<V> = if made { vec![] } else { indexes(to, into)?.ready };
     match here {
         Some(d) if listed_uuid(&d) == uuid => {}
         Some(_) => return err(INVALID_UUID, format!("{ns} exists on both shards, but with different ids")),
-        None => {
-            to.ask(
-                &doc(|o| {
-                    o.str("create", new);
-                    iter(opt_doc(&there, "options")).for_each(|e| o.el(&e));
-                    o.raw(BIN, b"_uuid", uuid);
-                    o.bool("_quiet", true);
-                    put_majority(o);
-                    o.str("$db", db);
-                }),
-                LONG,
-            )?;
-        }
+        None => tell(&|o| {
+            o.str("create", new);
+            iter(opt_doc(&there, "options")).for_each(|e| o.el(&e));
+            o.raw(BIN, b"_uuid", uuid);
+            o.bool("_quiet", true);
+        })?,
     }
     // An index that is made or dropped meanwhile is caught here, or by the router, which asks once more those that had no such
     // collection: see everywhere() there.
+    let mut altered = first;
     for _ in 0..10 {
         let now = indexes(from, ns)?;
+        altered = now.altered;
         let only = |a: &[V], b: &[V]| -> Vec<V> { a.iter().filter(|x| !b.iter().any(|y| x.b == y.b)).map(|x| V::new(DOC, &x.b)).collect() };
-        let (old, new_ones) = (only(&had, &now), only(&now, &had));
+        // One that is ready here and still being made there has not gone: it has only just been asked for, everywhere
+        let gone = |i: &V| into == ns && !now.making.iter().any(|n| Some(&n[..]) == opt_str(&i.b, "name"));
+        let (old, new_ones) = (only(&had, &now.ready).into_iter().filter(gone).collect::<Vec<_>>(), only(&now.ready, &had));
         if old.is_empty() && new_ones.is_empty() {
+            had = now.ready;
             break;
         }
         for i in &old {
-            let gone = to.ask(
-                &doc(|o| {
-                    o.str("dropIndexes", new);
-                    o.str("index", opt_str(&i.b, "name").unwrap_or(""));
-                    put_majority(o);
-                    o.str("$db", db);
-                }),
-                LONG,
-            );
+            let gone = tell(&|o| {
+                o.str("dropIndexes", new);
+                o.str("index", opt_str(&i.b, "name").unwrap_or(""));
+            });
             if let Err(e) = gone
                 && e.code != INDEX_NOT_FOUND
             {
@@ -839,22 +881,20 @@ pub fn make(from: &Arc<Set>, to: &Arc<Set>, ns: &str, into: &str, uuid: &[u8]) -
             }
         }
         if !new_ones.is_empty() {
-            to.ask(
-                &doc(|o| {
-                    o.str("createIndexes", new);
-                    o.raw(ARRAY, b"indexes", &V::array(new_ones).b);
-                    o.bool("_quiet", true);
-                    put_majority(o);
-                    o.str("$db", db);
-                }),
-                LONG,
-            )?;
+            let all = V::array(new_ones);
+            tell(&|o| {
+                o.str("createIndexes", new);
+                o.raw(ARRAY, b"indexes", &all.b);
+                o.bool("_quiet", true);
+            })?;
         }
-        had = now;
+        had = now.ready;
     }
-    had.sort_by(|a, b| a.b.cmp(&b.b));
-    had.insert(0, V::new(DOC, opt_doc(&there, "options")));
-    Ok(had)
+    if into != ns && altered != first {
+        // (the options were read before that)
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the indexes or options of {ns} are being changed. Nothing has moved: try again"));
+    }
+    Ok((looks(&there, had, altered), made))
 }
 
 #[cfg(test)]
@@ -864,7 +904,7 @@ mod tests {
     fn who_asks_how_far_a_copy_is_waits_for_a_turn_without_the_lock() {
         let set = Set::of_nobody("a", "a/localhost:1");
         let text = String::new;
-        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], series: AtomicBool::new(false), look: Mutex::default(), st: Mutex::default(), cv: Condvar::new() });
+        let t = Arc::new(Take { id: text(), op: text(), ns: text(), into: text(), from: set, donors: vec![], turn: Arc::default(), range: vec![], range_here: vec![], uuid: vec![], series: AtomicBool::new(false), term: 0, look: Mutex::default(), st: Mutex::default(), cv: Condvar::new() });
         let body = doc(|o| {
             o.str("_taken", "1");
             o.i32("most", 100);

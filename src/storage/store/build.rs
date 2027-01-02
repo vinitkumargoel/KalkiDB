@@ -152,7 +152,7 @@ fn dropped(name: &str) -> Err {
 
 impl Data {
     /// All indexes, also those that are not finished.
-    fn indexes(&self) -> impl Iterator<Item = &Index> {
+    pub fn indexes(&self) -> impl Iterator<Item = &Index> {
         self.idx.iter().chain(self.by_id.as_deref())
     }
     /// Builds an index over the documents there are. `tick` can stop it.

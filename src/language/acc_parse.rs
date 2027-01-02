@@ -141,8 +141,21 @@ fn just_one(d: &mut AccDef) -> Res<()> {
     }
     Ok(())
 }
+thread_local!(static AMONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Does what is read now come from another server, or from a router that has cut a pipeline? Then it may have what servers alone say to each other,
+/// whose names begin with `$_`. For everybody else that does not exist.
+pub fn among_servers(yes: bool) -> bool {
+    AMONG.replace(yes)
+}
+/// Is this something that only servers say, and comes from somebody else?
+pub fn unheard(name: &[u8]) -> bool {
+    name.starts_with(b"$_") && !AMONG.get()
+}
 /// Reads {$accumulator: argument} for a field; None when there is no such accumulator.
 pub fn operator(field: &str, a: &El) -> Res<Option<AccDef>> {
+    if unheard(a.key) {
+        return Ok(None);
+    }
     if a.key == b"$_sum" {
         return Ok(Some(AccDef { part: true, ..AccDef::new(field, Op::Sum, expr::parse(a)?) }));
     }

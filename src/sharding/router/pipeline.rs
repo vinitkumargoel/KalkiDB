@@ -2,6 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd;
+use crate::language::acc_parse::among_servers;
 use crate::language::expr::SortSpec;
 use crate::language::meta;
 use crate::language::query::{M, Path};
@@ -24,7 +25,10 @@ pub(super) fn stage_of(s: &[u8]) -> (&str, El<'_>) {
 }
 pub(super) fn parsed(db: &str, coll: &str, all: &[Vec<u8>]) -> Res<Vec<Stage>> {
     // the whole was checked before it was cut, so a part may ask for anything
-    meta::knowing(meta::AFAR, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }))
+    let was = among_servers(true);
+    let r = meta::knowing(meta::AFAR, || parse::parse_rest(&V::array(all.iter().map(|s| V::new(DOC, s))).el(), &At { db, coll: Some(coll) }));
+    among_servers(was);
+    r
 }
 /// What these stages ask for with `$meta`.
 pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
@@ -33,6 +37,11 @@ pub(super) fn wants(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<u8> {
     }
     let p = V::array(p.iter().map(|s| V::new(DOC, s)));
     meta::asking(|| meta::knowing(meta::AFAR, || parse::parse_in(&p.el(), &At { db, coll: Some(coll) }, parse::In::Top))).map(|x| x.1)
+}
+/// A field that the shards add for this router alone, and that it takes away again. No document has one of this name: a user could only guess it.
+fn added() -> &'static str {
+    static NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("for the router {}", crate::base::hash::hex(&random_bytes::<12>())));
+    &NAME
 }
 /// Stages that look at one document at a time and read nothing else.
 pub(super) fn alone(name: &str) -> bool {
@@ -80,7 +89,7 @@ pub(super) fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
                 }
                 None => {
                     // it is told for the order alone
-                    let f = "how far away this is";
+                    let f = added();
                     there.push(doc(|o| {
                         let g = o.begin_el(DOC, b"$geoNear");
                         iter(arg.v).for_each(|e| o.el(&e));
@@ -96,7 +105,7 @@ pub(super) fn split(db: &str, coll: &str, p: &[Vec<u8>]) -> Res<Split> {
         "$sample" => {
             // Each shard says by what chance its documents were drawn, or those of a small one would come as often as those of
             // a large one. The documents drawn first are the sample of all.
-            let (f, n) = ("how this was drawn", get(arg.v, b"size").map_or(0, |n| n.whole()));
+            let (f, n) = (added(), get(arg.v, b"size").map_or(0, |n| n.whole()));
             there.push(doc(|o| {
                 let d = o.begin_el(DOC, b"$sample");
                 o.i64("size", n);

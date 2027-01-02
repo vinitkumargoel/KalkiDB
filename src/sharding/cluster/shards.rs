@@ -73,6 +73,10 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     )?;
     let names: Vec<String> = get(&list, b"databases").iter().flat_map(|a| a.items()).filter_map(|e| opt_str(e.v, "name").map(str::to_string)).filter(|n| !internal_db(n)).collect();
     // (names that differ in nothing but capitals could not be together on one shard)
+    let mut low: Vec<String> = names.iter().map(|n| any_case(n)).collect();
+    low.sort_unstable();
+    low.dedup();
+    let _names = low.iter().map(|n| Hold::get(cx.srv, n, false)).collect::<Res<Vec<_>>>()?;
     for d in boss.rows("databases", EMPTY)? {
         let have = opt_str(&d, "_id").unwrap_or("");
         if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(have)) {
@@ -80,7 +84,9 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
     }
     be_shard()?;
-    let mut w = vec![set(
+    // nobody makes a database of one of these names meanwhile, here or, if this is not the primary any more, elsewhere
+    let mut w: Vec<_> = names.iter().map(|n| alter("databases", &with_id(n), &doc(|o| o.doc("$set", &with_id(n)))).must(0)).collect();
+    w.push(set(
         "shards",
         &with_id(&id),
         &doc(|o| {
@@ -89,7 +95,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             o.i32("state", 1);
             o.raw(TS, b"topologyTime", &now_ts(cx.srv).to_le_bytes());
         }),
-    )];
+    ));
     w.extend(names.iter().map(|n| set("databases", &with_id(n), &database(cx.srv, n, &id, 1, &binary(4, &new_uuid())))));
     boss.commit(None, &w)?;
     o.str("shardAdded", &id);
@@ -135,8 +141,25 @@ pub fn follow_members(srv: &Server) -> Res<()> {
     }
     Ok(())
 }
+/// A shard says where its members are. It does so as soon as they change: when all of them have been replaced before anybody asked, nobody would
+/// find them by what was known.
+pub(super) fn at(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
+    let (Some(id), Some(now)) = (cx.arg.as_str(), opt_str(cx.body, "host")) else { return bad("_at needs a shard and where it is") };
+    let boss = Boss::new(cx.srv)?;
+    let Some((_, was)) = boss.shards()?.into_iter().find(|s| s.0 == id) else { return err(SHARD_NOT_FOUND, format!("Shard {id} not found")) };
+    if Set::read(&was)?.0 != Set::read(now)?.0 {
+        return err(ILLEGAL_OPERATION, format!("the shard {id} is another replica set"));
+    }
+    moved_to(&boss, id, &was, now)
+}
+/// Tells the shards where the config servers are, each time that those change.
+pub fn tell_members(srv: &Server) -> Res<()> {
+    let boss = Boss::new(srv)?;
+    srv.cluster().tell_members(srv, "config", || Ok(boss.shards()?.into_iter().filter_map(|s| boss.m.set(&s.0).ok()).collect()))
+}
 /// Do other shards still need this one, or this one the others, for transactions that are decided, or about to be? Says what is missing.
-fn needed(boss: &Boss, id: &str) -> Res<Option<String>> {
+/// `lost`: whoever asks says that the shard will never answer again, so what it knows is not waited for.
+fn needed(boss: &Boss, id: &str, lost: bool) -> Res<Option<String>> {
     let any = |at: &str, coll: &str, q: &[u8]| -> Res<bool> {
         let d = doc(|o| {
             o.str("find", coll);
@@ -157,7 +180,9 @@ fn needed(boss: &Boss, id: &str) -> Res<Option<String>> {
         match r {
             Ok(false) => {}
             Ok(true) => return Ok(Some(format!("transactions that wrote on several shards have yet to be carried out on all of them, and {s} has part in some"))),
-            Err(e) => return Ok(Some(format!("the shard {s} does not say whether a transaction there still needs {id}: {}", e.msg))),
+            Err(_) if lost && s == id => {}
+            Err(e) if s == id => return Ok(Some(format!("the shard {id} does not say whether it still has part in transactions of several shards: {}. If all its members are gone for good, removeShard with lost: true goes on without it", e.msg))),
+            Err(e) => return Ok(Some(format!("the shard {s} does not say whether a transaction there still needs {id}: {}. If that one is gone for good, remove it first", e.msg))),
         }
     }
     Ok(None)
@@ -183,7 +208,7 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut chunks, mut dbs) = count()?;
     let (mut over, mut waits) = (false, None);
     if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() {
-        waits = needed(&boss, id)?;
+        waits = needed(&boss, id, opt_bool(cx.body, "lost", false))?;
     }
     if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() && waits.is_none() {
         // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)
@@ -238,18 +263,24 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         o.str("shard", id);
         return Ok(());
     }
-    o.str("note", waits.as_deref().unwrap_or("you need to call moveCollection for collectionsToMove and afterwards movePrimary for the dbsToMove"));
-    let mut whole = vec![];
-    for c in boss.rows("collections", &doc(|o| o.bool("unsplittable", true)))? {
+    let (mut whole, mut stays) = (vec![], vec![]);
+    for c in boss.rows("collections", &doc(|o| o.raw(ARRAY, b"$or", &V::array(["unsplittable", "noBalance"].map(|k| V::own(DOC, doc(|o| o.bool(k, true))))).b)))? {
         let at = doc(|o| {
             get(&c, b"uuid").iter().for_each(|u| o.el(u));
             o.str("shard", id);
         });
         if !boss.rows("chunks", &at)?.is_empty() {
-            whole.push(V::str(opt_str(&c, "_id").unwrap_or("")));
+            let name = opt_str(&c, "_id").unwrap_or("").to_string();
+            if opt_bool(&c, "unsplittable", false) { whole.push(name) } else { stays.push(name) }
         }
     }
-    o.raw(ARRAY, b"collectionsToMove", &V::array(whole).b);
+    let mut note = waits.unwrap_or_else(|| "you need to call moveCollection for collectionsToMove and afterwards movePrimary for the dbsToMove".into());
+    if !stays.is_empty() {
+        // the balancer leaves these where they are
+        note += &format!(". Balancing is switched off for {}: switch it on (configureCollectionBalancing), or move their chunks with moveChunk", stays.join(", "));
+    }
+    o.str("note", &note);
+    o.raw(ARRAY, b"collectionsToMove", &V::array(whole.iter().map(|n| V::str(n))).b);
     o.raw(ARRAY, b"dbsToMove", &V::array(dbs.iter().filter_map(|d| opt_str(d, "_id")).map(V::str)).b);
     Ok(())
 }
@@ -294,6 +325,10 @@ pub(super) fn database(srv: &Server, name: &str, primary: &str, ver: i64, uuid: 
         o.end(v);
     })
 }
+/// What is held while a database gets this name, or one that differs in nothing but capitals.
+fn any_case(name: &str) -> String {
+    format!("/database/{}", name.to_ascii_lowercase())
+}
 /// The database's document, after making one if there is none.
 pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec<u8>> {
     if !crate::storage::store::valid_db(name) || name.is_empty() {
@@ -332,6 +367,7 @@ pub(super) fn have_db(boss: &Boss, name: &str, primary: Option<&str>) -> Res<Vec
     if let Some(p) = primary {
         may_take(boss, p)?;
     }
+    let _case = Hold::get(boss.srv, &any_case(name), false)?;
     let all = boss.rows("databases", EMPTY)?;
     if let Some(d) = all.iter().find_map(|d| opt_str(d, "_id").filter(|n| n.eq_ignore_ascii_case(name))) {
         return err(DATABASE_DIFFER_CASE, format!("db already exists with different case already have: [{d}] trying to create [{name}]"));

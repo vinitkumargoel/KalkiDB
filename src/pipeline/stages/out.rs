@@ -235,7 +235,7 @@ impl Step for Out {
         env.run.free(&to)?;
         if let Some(t) = &self.temp {
             // whoever changed the collection meanwhile was told that it is done
-            let same = |now: Option<(&Coll, &Data)>| {
+            let same = |_: &Coll, now: Option<(&Coll, &Data)>| {
                 let now = now.map(|(c, d)| Look::of(c, d));
                 if now == t.old { Ok(()) } else { elsewhere::changed(&to) }
             };

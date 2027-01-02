@@ -81,6 +81,18 @@ pub fn leave() -> Vec<Pass> {
     MANY.set(false);
     NOW.take().passes
 }
+/// What the running command goes by to tell which documents are this shard's.
+pub fn route() -> Option<Arc<Route>> {
+    if ON.get() { NOW.with_borrow(|n| n.route.clone()) } else { None }
+}
+/// Refuses what was read by a place of documents that were being removed meanwhile: this member has not answered when the primary asked whether
+/// anybody reads them, so some may be missing.
+pub fn still(r: Option<&Route>) -> Res<()> {
+    match r {
+        Some(r) if r.gone.load(Acquire) => err(QUERY_PLAN_KILLED, format!("documents of {} that moved to another shard were removed while this read them", r.ns)),
+        _ => Ok(()),
+    }
+}
 /// Narrows a filter to the documents that are this shard's.
 pub fn narrow(m: M) -> M {
     if !ON.get() {

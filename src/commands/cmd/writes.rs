@@ -509,6 +509,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             let coll = find_coll(db, &cx.run, ns)?;
             fits(&q.filter, coll.as_deref(), ns, false)?;
             let Some(c) = coll else { return Ok(()) };
+            if name == "delete.deletes" {
+                cx.is_meant(&c)?;
+            }
             if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
                 return err(ILLEGAL_OPERATION, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }

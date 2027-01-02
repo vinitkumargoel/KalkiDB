@@ -9,6 +9,7 @@ use crate::engine::plan;
 use crate::language::query::{M, Path};
 use crate::storage::index::bounds;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 
 #[derive(Clone)]
@@ -54,6 +55,8 @@ pub struct Route {
     pub ns: String,
     pub home: Option<Home>,
     pub table: Option<Table>,
+    /// Documents that it gives to this shard are being removed here. Who still reads by it may miss some.
+    pub gone: Arc<AtomicBool>,
 }
 
 /// A shard key: fields, and which of them is hashed.
@@ -269,7 +272,11 @@ impl Route {
     pub fn read(ns: &str, d: &[u8]) -> Res<Route> {
         let home = get(d, b"db").filter(|e| e.t == DOC).map(|e| {
             let v = opt_doc(e.v, "version");
-            Home { primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1), since: get(v, b"timestamp").filter(|t| t.t == TS && opt_int(v, "lastMod", 1) > 1).map_or(0, |t| rd64(t.v)) }
+            Home { primary: opt_str(e.v, "primary").unwrap_or("").into(), uuid: get(v, b"uuid").map_or(vec![], |u| u.v.to_vec()), ver: opt_int(v, "lastMod", 1), since: {
+                let time = |d, k| get(d, k).filter(|t| t.t == TS).map_or(0, |t| rd64(t.v));
+                // (something in it got its data and its name here later than that)
+                time(e.v, b"since").max(if opt_int(v, "lastMod", 1) > 1 { time(v, b"timestamp") } else { 0 })
+            } }
         });
         let table = match get(d, b"coll").filter(|e| e.t == DOC) {
             None => None,
@@ -304,7 +311,7 @@ impl Route {
                 Some(Table { uuid: get(c.v, b"uuid").map_or(vec![], |u| u.v.to_vec()), epoch: get(c.v, b"lastmodEpoch").map_or(vec![], |u| u.v.to_vec()), version, key, unique: flag("unique"), whole: flag("unsplittable"), rule: collation::in_options(opt_doc(c.v, "defaultCollation"))?, chunks, doc: c.v.to_vec() })
             }
         };
-        Ok(Route { ns: ns.into(), home, table })
+        Ok(Route { ns: ns.into(), home, table, gone: Arc::default() })
     }
     /// Says in a command which state of things the router went by.
     pub fn stamp(&self, o: &mut Vec<u8>) {
