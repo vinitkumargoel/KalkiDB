@@ -474,7 +474,13 @@ impl Finding<'_> {
         // (asked for first: what another member begins from now on has the number that this one would take)
         let vault = &self.archive.vault;
         let there = vault.place.groups("lines/")?;
-        let lines = self.archive.lines()?;
+        let mut lines = self.archive.lines()?;
+        let name = format!("{}-", crate::base::hash::hex(&own));
+        if self.srv.repl.as_ref().is_some_and(|r| r.several()) && there.iter().any(|g| g.starts_with(&name) && !lines.iter().any(|l| l.id == *g)) {
+            // (another member may be about to write what says whose it is)
+            std::thread::sleep(crate::backups::writer::SURE);
+            lines = self.archive.lines()?;
+        }
         let mine: Vec<&Line> = lines.iter().filter(|l| l.set == own).collect();
         if let Some(l) = mine.last() {
             if set.is_none() {
@@ -485,7 +491,6 @@ impl Finding<'_> {
             }
         }
         // (one that can't be read has its number all the same, and nothing may be written into it)
-        let name = format!("{}-", crate::base::hash::hex(&own));
         let last = there.iter().filter_map(|g| g.strip_prefix(&name)?.parse::<u64>().ok()).max().unwrap_or(0);
         let id = format!("{name}{}", last + 1);
         let (done, next) = if set.is_some() { end_of(self.srv, self.limit) } else { (STAMP0, NOWHERE) };
