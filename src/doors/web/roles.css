@@ -9,4 +9,4 @@
 .r-can{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 16px}
 @media(max-width:560px){main .scroll td.r-what.r-what{display:block;text-align:left}td.r-what.r-what::before{content:none!important}.r-lines li:not(.help){grid-template-columns:16px minmax(0,1fr)}.r-lines .help{grid-column:2}.r-place{grid-template-columns:minmax(0,1fr) 44px}.r-place>label{grid-column:1}.r-place>button.only{grid-column:2;grid-row:1;width:44px}.r-can{grid-template-columns:1fr 1fr}}
 .r-sets{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between;font-size:13px}
-@media(max-width:760px){.r-sets .seg{width:100%}.r-sets .seg button{flex:1 1 auto;padding:0 6px}}
+@media(max-width:760px){.r-sets .seg{display:grid;grid-template-columns:1fr 1fr;width:100%}}

@@ -137,7 +137,9 @@ has its own.
 ## Change log
 
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
-It is sorted by day, newest first, and has a search for a user, an action or a collection.
+It is sorted by day, newest first. A search finds a user, an action or a collection, and two lists narrow it to one kind of change and to a span of time. A line opens
+with all that was noted, and from there you see everything that the same user did, or that was done to the same collection. What is shown can be downloaded as CSV. The same
+thing done several times in a row is one line.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
   roles, collections, indexes, settings, query settings, certificates, drives, alerts, shards and the replica set, that make or end keys, that make or restore a
@@ -230,6 +232,16 @@ them, or with "Edit access". A user with a role on one collection sees that data
 
 These are the roles of MongoDB, so `db.getRoles()` in mongosh lists them, and roles that were made there show up here. What the form doesn't
 edit, such as permissions on the server as a whole, is kept and can only be removed.
+
+A new role can start as a copy of another one, with **Make a copy** in the menu of a role.
+
+## Who can reach what
+
+The third tab of the page Users answers the question the other way around: choose a database, or one of its collections, and see every user, API key and agent that
+can read it, write to it or manage it. For users it is what the server itself works out from all of their roles, those inside other roles too, and the column **Through**
+names the roles that it comes from. S3 keys, and access to single buckets, are not in it. It takes the rights to see other users and roles, which `root` has.
+
+The forms for users, roles, keys and agents say at their end what comes of them, and for a change what is added and what is taken away, before anything is saved.
 
 ## What it costs
 

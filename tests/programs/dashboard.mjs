@@ -18,7 +18,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "reach", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -1352,10 +1352,11 @@ const tests = {
     await p.selectOption("[name=place]", "shop.orders");
     same(await p.isVisible(".acts"), false);
     await p.selectOption("[name=write]", "own");
-    same(await p.locator("[name=may-drop] option").allTextContents(), ["No", "After approval"]);   // never without asking
-    await p.selectOption("[name=may-insert]", "allow");
-    await p.selectOption("[name=may-update]", "ask");
-    await p.selectOption("[name=may-delete]", "ask");
+    const mayBe = (k, t) => p.click(`[name=may-${k}] + .seg button:text-is('${t}')`);
+    same(await p.locator("[name=may-drop] + .seg button").allTextContents(), ["No", "Ask me"]);   // never without asking
+    await mayBe("insert", "Yes");
+    await mayBe("update", "Ask me");
+    await mayBe("delete", "Ask me");
     await p.shot("agents-may");
     await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the key now')");
@@ -2187,6 +2188,89 @@ const tests = {
     await click("dialog button.danger");
     await p.toast("deleted");
     same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles), []);
+    await ended(p);
+  },
+  async "who can reach what, and what comes of rights before they are saved"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t), pwd = "another password";
+    await p.run('{ insert: "orders", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "notes", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "events", documents: [{ _id: 1 }] }', "analytics");
+    await p.run('{ createRole: "ordersReader", privileges: [{ resource: { db: "shop", collection: "orders" }, actions: ["find"] }], roles: [] }');
+    await p.run('{ createRole: "nested", privileges: [], roles: ["ordersReader"] }');
+    await p.run(`{ createUser: "clerk", pwd: "${pwd}", roles: ["nested"] }`);
+    await p.run(`{ createUser: "writer", pwd: "${pwd}", roles: [{ role: "readWrite", db: "shop" }, { role: "read", db: "analytics" }] }`);
+    await p.evaluate(() => own("keys", { do: "new", label: "Exporter", access: [{ db: "shop", coll: "orders", level: "write" }], limits: { seconds: 30, minute: 6000, once: 32 }, from: [] }));
+    await p.evaluate(() => own("agents", { do: "new", label: "Helper", access: [{ db: "shop", coll: "orders", hide: [], may: { insert: "ask", update: "off", delete: "off", create: "off", drop: "off" } }], limits: { seconds: 10, docs: 100, kb: 256, minute: 60, once: 2, writes: 100 }, from: [], perf: false, values: false, log: false, scans: false }));
+    // the page says what the server itself would answer
+    await p.screen("reach");
+    await p.selectOption("#reachdb", "shop");
+    const line = async who => (await p.locator(`#reach tr:has(b:text-is('${who}')) td:not(:first-child)`).allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.waitForSelector("#reach tr:has-text('Exporter')");
+    same(await line("admin"), ["Yes", "Yes", "Yes", "Yes", "root"]);
+    same(await line("writer"), ["Yes", "Yes", "Yes", "–", "readWrite"]);
+    same(await line("clerk"), ["Some", "–", "–", "–", "nested Only in orders"]);
+    same(await line("Exporter"), ["Some", "Some", "–", "–", "Its own access Only in orders"]);
+    same(await line("Helper"), ["Some", "Asks", "–", "–", "Its own access Only in orders"]);
+    await p.shot("reach");
+    await p.selectOption("#reachcoll", "orders");
+    await p.waitForFunction(() => document.querySelectorAll("#reach thead th").length === 5);
+    same(await line("clerk"), ["Yes", "–", "–", "nested"]);
+    await p.selectOption("#reachcoll", "notes");
+    await p.waitForFunction(() => !document.querySelector("#reach").innerText.includes("Exporter"));
+    same([(await line("clerk")).length, (await line("writer"))[1]], [0, "Yes"]);
+    await p.selectOption("#reachcoll", "");
+    await click("[data-act=reachcan][data-arg='2']");
+    same(await p.locator("#reach tbody .a-who b").allInnerTexts(), ["admin", "writer"]);
+    // the form of a user says what is added and what is taken away
+    const sum = async () => (await p.locator("dialog .c-sum li").allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.screen("users");
+    await click("tr:has-text('writer')"); await click("#side >> text=Edit access");
+    await p.waitForSelector("dialog .c-sum >> text=Nothing yet");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    same(await sum(), ["− Taken away: shop read and write", "+ Added: shop read"]);
+    await click("dialog [data-act=dropgrant] >> nth=1");
+    await p.waitForFunction(() => document.querySelectorAll("dialog .c-sum li").length === 3);
+    await p.shot("reach-user");
+    await click("dialog button.main"); await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "writer" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a new user starts from what another may do
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "second"); await p.fill("dialog [name=pwd]", pwd);
+    await p.selectOption("dialog [name=like]", { label: "What writer can do" });
+    await p.waitForFunction(() => document.querySelector("dialog .c-sum li")?.innerText.includes("shop"));
+    await p.selectOption("dialog [name=grantrole]", "dbOwner");
+    await p.waitForSelector("dialog .c-note:has-text('give others access')");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    await click("dialog button.main"); await p.toast("added");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "second" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a copy of a role, with a set of boxes at once
+    await p.screen("roles");
+    await click("tr[data-act=role]:has(td:first-child b:text-is('ordersReader'))"); await click("#side >> text=Make a copy");
+    await p.fill("dialog [name=role]", "ordersWriter");
+    await click("dialog [data-act=permset]:text-is('Read and write')");
+    same(await sum(), ["shop › orders read, insert, update, delete"]);
+    await click("dialog button.main"); await p.toast("created");
+    same(await p.evaluate(async () => (await look("admin", { rolesInfo: "ordersWriter", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, x.actions.filter(a => ["find", "insert", "update", "remove", "dropCollection"].includes(a)).sort().join()])), [["shop", "orders", "find,insert,remove,update"]]);
+    await ended(p);
+  },
+  async "the change log is narrowed, opened and downloaded"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t);
+    for (let i = 0; i < 3; i++) await p.run(`{ create: "c${i}" }`, "shop");
+    await p.run('{ createUser: "clerk", pwd: "another password", roles: [] }');
+    await p.screen("changes");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    await p.selectOption("#ckind", "build");
+    await p.waitForFunction(() => !document.querySelector("#changes").innerText.includes("Added a user"));
+    await p.waitForSelector("#changes tr:has-text('Created a collection')");
+    await click("#changes tr:has-text('Created a collection')");
+    await p.waitForSelector("#side h2:text-is('Created a collection')");
+    await p.shot("changes-one");
+    await click("#side [data-act=conly]");
+    await p.waitForSelector("#cchips >> text=admin");
+    await p.selectOption("#ckind", "access");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    const [file] = await Promise.all([p.waitForEvent("download"), click("[data-act=csave]")]), text = readFileSync(await file.path(), "utf8").trim().split("\r\n");
+    same([text[0], text.length > 1, text.slice(1).every(l => !l.includes("Created a collection"))], ["time,change,command,on,what,documents,by,program,address", true, true]);
+    await p.fill("#cfind", "nobody at all");
+    await p.waitForSelector("#changes >> text=No change matches");
     await ended(p);
   },
   async "rights for files are given on the page Users"() {

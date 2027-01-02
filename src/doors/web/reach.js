@@ -25,7 +25,7 @@ const reachTable = (privileges, dbs) => table(["Database", ...DOES.map(d => d[0]
 const keyOfRole = r => `${r.db}.${r.role}`;
 const inParts = (all, n) => all.length ? [all.slice(0, n), ...inParts(all.slice(n), n)] : [];
 async function load() {
-  await Promise.all([V.users.load(), ME.auth && may(V["api-keys"].load()), ME.auth && may(V.agents.load())]);
+  await Promise.all([V.users.load(), may(loadNames()), ME.auth && may(V["api-keys"].load()), ME.auth && may(V.agents.load())]);
   const names = D.users.map(u => ({ user: u.user, db: u.db })), roles = [...new Map(D.users.flatMap(u => u.roles).map(r => [keyOfRole(r), { role: r.role, db: r.db }])).values()];
   R.shy = null;
   try {
@@ -109,6 +109,7 @@ function drawSum() {
   const was = gather(sum.before), is = gather(now);
   const lines = !now ? [] : sum.before ? [...[...was].filter(([p, w]) => is.get(p) !== w).map(([p, w]) => line("minus", p, w)), ...[...is].filter(([p, w]) => was.get(p) !== w).map(([p, w]) => line("plus", p, w))] : [...is].map(([p, w]) => line("same", p, w));
   const notes = now ? sum.notes?.(now) || [] : [];
+  box.classList.toggle("none", !lines.length);
   const html = `<h3>${sum.before ? "What changes" : sum.title}</h3>${lines.length ? `<ul>${lines.join("")}</ul>` : `<p class="help">${now && sum.before ? "Nothing yet." : sum.none}</p>`}${notes.map(n => `<p class="c-note">${icon("warn")}<span>${esc(n)}</span></p>`).join("")}`;
   if (box.innerHTML !== html) box.innerHTML = html;
 }

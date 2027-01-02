@@ -4,7 +4,7 @@
 (() => {
 const C = { find: "", kind: "", days: "", by: "", on1: "", all: [], runs: [], more: false, on: true, shy: null };
 /** Kinds of changes, each with what tells them. The first that fits has it. */
-const ABOUT_CHANGES = [["access", "Users and keys", /User$|Role|ToUser|FromUser|^API key|temporaryS3Keys|manageS3Access|twoStep/], ["agents", "Agents", /^agent/], ["files", "Buckets and files", /^(files|bucket): |manageFile|manageBucket/], ["data", "Documents", /^(insert|update|delete|findAndModify)$/],
+const ABOUT_CHANGES = [["access", "Users and keys", /User|Role|Authz|^API key|ApiKeys|S3Keys|manageS3Access|twoStep/], ["agents", "Agents", /^agent/], ["files", "Buckets and files", /^(files|bucket): |manageFile|manageBucket/], ["data", "Documents", /^(insert|update|delete|findAndModify)$/],
   ["build", "Collections and indexes", /^(create|drop|dropDatabase|renameCollection|collMod|compact|convertToCapped|reIndex)$|Index/], ["server", "Server and cluster", /./]];
 /** Each key and each agent has a role of the server's own making, which is set with it. */
 const innerRole = c => /Role$/.test(c.did) ? /^(agent|app|s3)\.[0-9a-f]{12}$/.exec(c.what || "")?.[1] : undefined;
@@ -31,7 +31,13 @@ async function load(more = false) {
   return true;
 }
 /** A command in words. What has none keeps its name. */
-const WORDS = { insert: "Added documents", update: "Changed documents", delete: "Deleted documents", findAndModify: "Changed a document", create: "Created a collection", drop: "Deleted a collection", dropDatabase: "Deleted a database",
+const WORDS = {
+  dropAllUsersFromDatabase: "Deleted all users of a database", dropAllRolesFromDatabase: "Deleted all roles of a database", grantPrivilegesToRole: "Gave permissions to a role", revokePrivilegesFromRole: "Took permissions from a role", grantRolesToRole: "Included roles in a role", revokeRolesFromRole: "Took roles out of a role", _mergeAuthzCollections: "Restored users and roles",
+  manageApiKeys: "Changed API keys", manageS3Keys: "Changed S3 keys", manageFileDrives: "Changed the drives for files", convertToCapped: "Gave a collection a fixed size", cloneCollectionAsCapped: "Copied a collection to one of a fixed size", compact: "Freed space in a collection", autoCompact: "Changed the freeing of space", reIndex: "Built the indexes again", validate: "Repaired a collection", setIndexCommitQuorum: "Changed how an index is finished",
+  profile: "Changed what counts as slow", setQuerySettings: "Set how a query runs", removeQuerySettings: "Removed how a query runs", planCacheSetFilter: "Limited the indexes of a query", planCacheClearFilters: "Removed limits on the indexes of queries", configureQueryAnalyzer: "Changed the sampling of queries", rotateCertificates: "Read new certificates", logRotate: "Began a new log file", createBackup: "Made a backup", shutdown: "Stopped the server", fsync: "Wrote all to disk", fsyncUnlock: "Let writes go on", setUserWriteBlockMode: "Blocked or allowed writes", dropConnections: "Closed connections", killAllSessions: "Ended sessions", killAllSessionsByPattern: "Ended sessions",
+  setDefaultRWConcern: "Changed the default safety of reads and writes", setFeatureCompatibilityVersion: "Changed the compatibility version", applyOps: "Applied operations", replSetInitiate: "Created the replica set", replSetFreeze: "Kept a member from becoming primary", replSetMaintenance: "Turned maintenance of a member on or off", replSetSyncFrom: "Changed whom a member copies from", replSetResizeOplog: "Changed the size of the oplog", replSetAbortPrimaryCatchUp: "Ended the catch-up of a primary",
+  addShardToZone: "Added a shard to a zone", removeShardFromZone: "Removed a shard from a zone", updateZoneKeyRange: "Changed the range of a zone", enableSharding: "Turned sharding on for a database", refineCollectionShardKey: "Extended a shard key", unshardCollection: "Put a collection back on one shard", moveCollection: "Moved a collection", moveRange: "Moved a range", mergeChunks: "Merged chunks", mergeAllChunksOnShard: "Merged chunks", clearJumboFlag: "Cleared the mark of a large chunk",
+  insert: "Added documents", update: "Changed documents", delete: "Deleted documents", findAndModify: "Changed a document", create: "Created a collection", drop: "Deleted a collection", dropDatabase: "Deleted a database",
   renameCollection: "Renamed a collection", createIndexes: "Created an index", dropIndexes: "Deleted an index", createSearchIndexes: "Created a search index", updateSearchIndex: "Changed a search index", dropSearchIndex: "Deleted a search index", collMod: "Changed a collection", createUser: "Added a user", updateUser: "Changed a user", dropUser: "Deleted a user",
   grantRolesToUser: "Gave roles to a user", revokeRolesFromUser: "Took roles from a user", createRole: "Added a role", updateRole: "Changed a role", dropRole: "Deleted a role", twoStep: "Two-step sign-in", setParameter: "Changed a setting",
   setClusterParameter: "Changed a setting", replSetReconfig: "Changed the replica set", replSetStepDown: "Stepped down the primary", killOp: "Stopped an operation",
@@ -79,11 +85,10 @@ ${r.also ? `<section><h3>Done with it</h3><ul class="c-each">${r.also.map(x => `
 <p class="help">The log has names and ids, and never what was in a document or the value of a setting.</p>`, tr.closest("tr"));
 }
 const pick = (id, label, all, now) => `<select id="${id}" aria-label="${label}">${all.map(([k, t]) => `<option value="${k}" ${k === now ? "selected" : ""}>${t}</option>`).join("")}</select>`;
-const chip = (k, text) => `<span class="c-chip">${text}<button type="button" data-act="cdrop" data-arg="${k}" aria-label="Remove this filter">${sign("close")}</button></span>`;
-const chips = () => C.by || C.on1 ? `<div class="c-chips">${C.by ? chip("by", `By <b>${esc(plain(C.by.replace(/@admin\b/g, "")))}</b>`) : ""}${C.on1 ? chip("on1", `On <b>${esc(plain(C.on1))}</b>`) : ""}</div>` : "";
+const chips = () => chipRow([["by", "By", C.by.replace(/@admin\b/g, "")], ["on1", "On", C.on1]].filter(([k]) => C[k]).map(([k, name, v]) => ({ name, value: esc(plain(v)), act: "cdrop", arg: k, drop: "cdrop" })), "cclear");
 V.changes = {
   load: () => load(),
-  html: () => head("Change log", "What people changed here, and what programs changed beside documents.", (C.all.length ? btn("csave", sign("down") + "Download") : "") + btn("reload", sign("refresh") + "Refresh"))
+  html: () => head("Change log", "What people changed here, and what programs changed beside documents.", (C.all.length ? btn("csave", sign("download") + "Download") : "") + btn("reload", sign("refresh") + "Refresh"))
     + (C.shy ? alert(explained(C.shy), "info") : !C.on ? alert("This server keeps no change log. Its log says why.", "warn")
       : `<section><div class="toolbar c-bar">${searchBox("cfind", "Find a user, action or collection", C.find)}${pick("ckind", "Kind of change", [["", "All changes"], ...ABOUT_CHANGES], C.kind)}${pick("cdays", "When", SPANS, C.days)}</div><div id="cchips">${chips()}</div><div id="changes">${rows()}</div></section>`),
 };
@@ -94,6 +99,7 @@ const cell = v => { const t = String(v ?? ""), safe = /^[=+\-@\t\r]/.test(t) ? "
 Object.assign(ACT, {
   cmore: () => sieve(true), changed: openChange,
   conly: a => { const i = a.indexOf(" "); C[a.slice(0, i)] = a.slice(i + 1); closeSide(); return sieve() },
+  cclear: () => { C.by = C.on1 = ""; return sieve() },
   cdrop: k => { C[k] = ""; return sieve() },
   csave: () => {
     const text = [["time", "change", "command", "on", "what", "documents", "by", "program", "address"], ...C.all.filter(fits).map(c => [c.t.toISOString(), worded(c), c.did, c.on, c.what, c.n, c.by, c.via, c.from])].map(r => r.map(cell).join(",")).join("\r\n") + "\r\n";
