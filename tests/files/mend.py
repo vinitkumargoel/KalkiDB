@@ -188,6 +188,14 @@ try:
     # a secondary, then the primary, then two at once: hardly a piece is damaged on both, and the third has it anyway
     others = [m for m in members if m is not target]
     for hurt in ([others[0]], [target], others):
+        # what is still damaged where nobody has looked would be damaged on all three: it is found and mended by reading it
+        for m in members:
+            for key in [*fixed, *list(kept[0]), *list(kept[1])]:
+                try:
+                    m.s3.get_object(Bucket="docs", Key=key)["Body"].read()
+                except TROUBLE:
+                    assert key not in fixed, key   # (the others may be replaced or deleted just now)
+        soon("nothing damaged that is known", lambda: all(counts(m)["damaged"] == 0 for m in members))
         n = [damage(m, .3) for m in hurt]
         if target in hurt:
             lone[0] = time.monotonic()
