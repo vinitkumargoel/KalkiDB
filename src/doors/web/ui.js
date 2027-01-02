@@ -43,7 +43,7 @@ const head = (t, sub, right = "") => `<div class="head"><div><h1>${t}</h1>${sub 
 const facts = all => `<dl>${all.filter(Boolean).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
 /** A bar gets its width in finish(), because the server lets no style attributes through. */
 const bar = share => `<span class="bar ${share > 0 ? "" : "zero"}" data-width="${Math.max(0, Math.min(100, share))}"></span>`;
-const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart); $$(".scroll table", e).forEach(t => { const names = $$("th", t).map(h => h.textContent.trim()); $$("tbody tr", t).forEach(r => [...r.cells].forEach((c, i) => { if (c.colSpan === 1) c.dataset.name = names[i] })) }); $$(".tabs", e).forEach(t => { const on = $("[aria-selected=true]", t); if (on) t.scrollLeft = on.offsetLeft - t.offsetLeft - 40 }) };
+const finish = e => { $$("[data-width]", e).forEach(b => b.style.width = b.dataset.width + "%"); $$(".chart", e).forEach(chart); $$("[data-panes]", e).forEach(p => setPane(p)); $$(".scroll table", e).forEach(t => { const names = $$("th", t).map(h => h.textContent.trim()); $$("tbody tr", t).forEach(r => [...r.cells].forEach((c, i) => { if (c.colSpan === 1) c.dataset.name = names[i] })) }); $$(".tabs", e).forEach(t => { const on = $("[aria-selected=true]", t); if (on) t.scrollLeft = on.offsetLeft - t.offsetLeft - 40 }) };
 /** What was in focus before its part of the page was drawn anew is in focus again: found by its id, its address, or what it does. */
 const focusKey = e => e.id ? `#${CSS.escape(e.id)}` : e.dataset.act ? `[data-act="${CSS.escape(e.dataset.act)}"][data-arg="${CSS.escape(e.dataset.arg ?? "")}"]` : e.getAttribute("href") ? `[href="${CSS.escape(e.getAttribute("href"))}"]` : "";
 const put = (id, html) => {
@@ -134,19 +134,21 @@ function openSide(title, body, from, { cls = "", right = "" } = {}) { side.class
 const stillBehind = on => { const s = $(".shell"); if (s) s.inert = on && innerWidth <= 760 };
 /** The first field of the panel that holds something other than at the start. What only searches doesn't count. */
 const unsaved = () => side.hidden ? null : $$("input:not([type=search]),textarea", side).find(e => !e.readOnly && (/^(checkbox|radio)$/.test(e.type) ? e.checked !== e.defaultChecked : e.value !== e.defaultValue));
-/** Closes the panel for a person, then does `next`. What they have written there isn't lost without a word. */
+/** Closes the panel for a person, or leaves a form of the page that is not saved, then does `next`. What they have written there isn't lost without a word. */
 function leaveSide(next) {
-  const field = unsaved(), leave = () => { closeSide(); next?.(); if (document.activeElement === document.body) $("main")?.focus({ preventScroll: true }) };
+  const kept = next && !unsaved() && keptForm(), field = kept ? changedIn(kept)[0] : unsaved(), leave = () => { closeSide(); if (kept) kept.reset(); next?.(); if (document.activeElement === document.body) $("main")?.focus({ preventScroll: true }) };
   if (!field) return leave();
   field.focus(); // where one is again after "Cancel"
   ask("Throw your changes away?", "<p>What you changed here isn't saved yet.</p>", "Throw away", leave, "danger");
 }
 function closeSide() { if (!side.hidden) { side.hidden = true; stillBehind(false); $(".on[data-act]")?.classList.remove("on"); if (back?.isConnected) back.focus() } }
+/** What the work of a dialog gives back when the dialog has to stay open, although nothing went wrong. */
+const STAY = Symbol("stay");
 /** Waits for something a form started, and says below its fields what went wrong. */
 async function submit(form, work) {
   const button = $("button:not([type=button])", form), err = $(".err", form);
   button.disabled = true; err.hidden = true;
-  try { await work(); return true } catch (e) { err.textContent = e.message; err.hidden = false; err.scrollIntoView({ block: "nearest" }) } finally { button.disabled = false }
+  try { return await work() !== STAY } catch (e) { err.textContent = e.message; err.hidden = false; err.scrollIntoView({ block: "nearest" }) } finally { button.disabled = false }
 }
 
 // ---- menus, popovers and tips ----

@@ -1,0 +1,11 @@
+/* The forms of the common stages of a pipeline (stageforms.js). */
+.sf{display:grid;gap:8px;width:100%;font-size:13px;container:sf/inline-size}.sf>p{margin:0}.sf datalist{display:none}
+.sf-head{color:var(--muted)}.sf-more+.sf-head{margin-top:4px!important;padding-top:10px;border-top:1px solid var(--line)}
+.sf :is(input:not([type=checkbox]),select){height:32px;margin:0;font-size:13px;min-width:0;width:auto}.sf input:not([type=checkbox]){font-family:var(--mono);flex:1 1 90px}.sf .check{margin:0;font-size:13px}
+.sf-row{display:flex;gap:8px;align-items:center;min-width:0}.sf-row>.help{flex:none;margin:0}.sf-row>select{flex:0 1 130px}.sf-row .seg button{height:28px;padding:0 9px}.sf-row>input[inputmode]{flex:0 1 110px}.sf-row .seg{flex:none}
+.sf-work{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,5fr) auto minmax(0,4fr) 28px}.sf-work>*{width:100%!important}
+.sf-more{justify-self:start;margin-left:-6px;color:var(--muted)}.sf-more:hover{color:var(--ink)}
+.sf-names{display:flex;flex-wrap:wrap;gap:6px}.sf-names>span{display:flex;align-items:center;flex:0 1 170px;min-width:120px}.sf-names .sf-more{margin:0}
+.sf-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 10px}.sf-grid label{display:grid;gap:4px;margin:0;font-size:13px;font-weight:400;color:var(--muted)}.sf-grid label>*{width:100%!important;color:var(--ink)}
+@container sf (max-width:380px){.sf-work{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 28px;padding-bottom:8px;border-bottom:1px solid var(--line)}.sf-work>.help{display:none}.sf-work>[data-sf$=name]{grid-column:1/3}.sf-work>button{grid-area:1/3}}
+@media(pointer:coarse){.sf :is(input:not([type=checkbox]),select){font-size:16px;height:40px}.sf-row .seg button{height:36px}}

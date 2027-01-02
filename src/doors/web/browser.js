@@ -59,8 +59,8 @@ const fileOf = key => F.list?.files.find(f => f.key === key);
 /** The buttons at the right of the page's head. */
 const filesRight = () => F.writes ? btn("newfolder", `${sign("newfolder")}New folder`, "signed") + `<span class="join">${btn("upload", `${sign("upload")}Upload files`, "main signed")}<button type="button" class="main only" data-act="upmenu" aria-haspopup="menu" aria-label="More ways to upload">${sign("down")}</button></span>` : "";
 function bucketPage() {
-  return `${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}<div class="fb" id="fb" data-bucket="${esc(F.bucket)}">
-<section class="fbcard" aria-label="Files"><div id="fbtools" class="fbtools">${fileTools()}</div><div class="fbtop"><nav class="f-path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div><div id="fblist">${fileList()}</div><div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
+  return `${F.writes ? "" : alert(`Your user may see files, but not change them. ${WHO_GIVES}`, "info")}<div class="fb ${FT.shut || FT.bucket !== F.bucket || !FT.all.get("")?.folders.length ? "notree" : ""}" id="fb" data-bucket="${esc(F.bucket)}">
+<section class="fbcard" aria-label="Files"><div id="fbtools" class="fbtools">${fileTools()}</div><div class="fbtop"><nav class="f-path" id="fbpath" aria-label="Folder">${filePath()}</nav><div id="picked">${pickedBar()}</div></div>${panes("files-tree", `<nav id="fbtree" aria-label="Folders">${treeHtml()}</nav>`, `<div id="fblist">${fileList()}</div>`, { size: 220, least: 150, most: 420, name: "Width of the folders" })}<div id="fbdrop" aria-hidden="true">${dropNote()}</div></section></div>`;
 }
 const dropNote = () => `<div>${sign("upload")}<b>Drop to upload</b><span>to ${esc(plain(`${F.bucket}/${F.folder}`))}</span></div>`;
 /** What is listed, in numbers. */
@@ -79,7 +79,7 @@ function filePath() {
   const all = [F.bucket, ...parts].map((p, i) => [plain(p) || "/", parts.slice(0, i).map(p => p + "/").join("")]), last = all.length - 1;
   // (of a deep path only the ends are shown, and the rest is in a menu)
   const shown = all.map(([t, to], i) => i === last ? `<b title="${esc(t)}">${esc(t)}</b>` : last > 4 && i > 0 && i < last - 1 ? i === 1 ? `<button type="button" data-act="pathmenu" aria-haspopup="menu" aria-label="Folders between">…</button>` : "" : `<a href="${esc(placeUrl(F.bucket, to))}" data-act="folder" data-arg="${esc(to)}" data-drop="${esc(to)}" title="${esc(t)}">${esc(t)}</a>`).filter(Boolean);
-  return `${sign("buckets")}${shown.join(`<span class="help" aria-hidden="true">/</span>`)}${signBtn("copy", "copy", "Copy S3 address", `s3://${F.bucket}/${F.folder}`, "ghost")}${sum}`;
+  return `${FT.bucket === F.bucket && FT.all.get("")?.folders.length ? signBtnWith(`aria-pressed="${!FT.shut}"`, "treeshow", "panel", FT.shut ? "Show folders" : "Hide folders", "", "ghost treebtn") : ""}${sign("buckets")}${shown.join(`<span class="help" aria-hidden="true">/</span>`)}${signBtn("copy", "copy", "Copy S3 address", `s3://${F.bucket}/${F.folder}`, "ghost")}${sum}`;
 }
 
 // ---- filters ----
@@ -163,13 +163,62 @@ function pickedBar() {
   return `${signBtn("unpick", "close", "Clear selection", "", "ghost")}<b role="status">${num(F.picked.size)} selected</b><span class="help">${sum}</span><div class="row">${F.gone ? F.writes ? b("undeletes", "restore", "Bring back") : "" : b("zipfiles", "download", "Download")}${F.writes && !F.gone ? (one ? b("renamepick", "edit", "Rename", "wider") : "") + b("movefiles", "move", "Move", "wider") + b("copyfiles", "copy", "Copy", "wider") + b("delfiles", "trash", "Delete", "danger") + signBtnWith('aria-haspopup="menu"', "pickmenu", "more", "More", "", "ghost narrow") : ""}</div>`;
 }
 
+// ---- the folders at the side, in a wide window ----
+/** `all`: what is in each folder that was looked at, [folders, next]. `open`: those that are unfolded. `shut`: the person wants no tree. `at`: the one
+ * that the key Tab leads to. `stale`: files were moved or deleted, so all that is open is asked for again. */
+const FT = { bucket: "", all: new Map(), open: new Set(), shut: kept("files-tree-shut") === "1", at: "", stale: false, turn: 0 };
+/** Where there is no room for the tree, nothing is asked for it. */
+const NO_TREE = matchMedia("(max-width:1080px)");
+NO_TREE.addEventListener("change", () => { if ($("#fbtree")) growTree() });
+const upTo = folder => { const p = folder.split("/").slice(0, -1); return ["", ...p.map((_, i) => p.slice(0, i + 1).map(x => x + "/").join(""))] };
+function treeHtml() {
+  if (FT.bucket !== F.bucket) return "";
+  const row = (folder, level, name, k) => {
+    const has = FT.all.get(folder), open = FT.open.has(folder), leaf = has && !has.folders.length;
+    return `<a role="treeitem" aria-level="${level}" ${leaf ? "" : `aria-expanded="${open}"`} ${folder === F.folder && !F.find ? 'aria-current="true"' : ""} tabindex="${folder === FT.at ? 0 : -1}" href="${esc(placeUrl(F.bucket, folder))}" data-act="folder" data-arg="${esc(folder)}" data-drop="${esc(folder)}" data-level="${Math.min(level, 8)}" title="${esc(plain(name))}">${level > 1 ? `<span class="twist ${leaf ? "leaf" : ""}">${sign("next")}</span>` : ""}${sign(k)}<span class="cut">${esc(plain(name) || "/")}</span></a>${open && has ? has.folders.map(f => row(f, level + 1, f.slice(folder.length, -1), "files")).join("") + (has.next ? `<p class="help" data-level="${Math.min(level + 1, 8)}">And more</p>` : "") : ""}`;
+  };
+  return `<div role="tree" aria-label="Folders of this bucket">${row("", 1, F.bucket, "buckets")}</div>`;
+}
+function drawTree() {
+  const box = $("#fbtree"), root = FT.bucket === F.bucket && FT.all.get("");
+  if (!box) return;
+  $("#fb").classList.toggle("notree", FT.shut || !(root && root.folders.length));
+  const held = box.contains(document.activeElement) && document.activeElement.dataset.arg, top = box.scrollTop;
+  if (!upTo(F.folder).includes(FT.at) && !held) FT.at = F.folder;
+  put("fbtree", treeHtml()); box.scrollTop = top;
+  if (!$("[tabindex='0']", box)) $("[role=treeitem]", box)?.setAttribute("tabindex", "0");
+  if (held != null && held !== false) $$("[role=treeitem]", box).find(a => a.dataset.arg === held)?.focus({ preventScroll: true });
+}
+/** Asks for the folders that are to be seen and not known yet. Those of the folder that is listed have come with the list. */
+async function growTree() {
+  if (FT.bucket !== F.bucket) Object.assign(FT, { bucket: F.bucket, all: new Map(), open: new Set(), at: "", stale: false });
+  if (!F.bucket || NO_TREE.matches) return;
+  upTo(F.folder).forEach(f => FT.open.add(f));
+  if (FT.stale) { FT.stale = false; FT.all.clear() }
+  if (F.list && !finding() && !F.from.length) FT.all.set(F.folder, { folders: [...F.list.folders].sort(), next: F.list.next });
+  const mine = ++FT.turn, bucket = F.bucket, left = [...FT.open].filter(f => !FT.all.has(f));
+  await Promise.all(left.map(async f => { const r = await askFiles("list", { bucket, prefix: f }).catch(() => null); if (FT.bucket === bucket) FT.all.set(f, r ? { folders: r.folders, next: r.next } : { folders: [] }) }));
+  if (mine === FT.turn && $("#fbtree")) { drawTree(); put("fbpath", filePath()) }
+}
+function twist(folder) { if (FT.open.has(folder)) { FT.open.delete(folder); drawTree() } else { FT.open.add(folder); return growTree() } }
+document.addEventListener("click", e => { const t = e.target.closest?.("#fbtree .twist:not(.leaf)"); if (t) { stopHere(e); twist(t.parentNode.dataset.arg) } }, true);
+document.addEventListener("keydown", e => {
+  const at = e.target.closest?.("#fbtree [role=treeitem]"), go = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!at || e.ctrlKey || e.metaKey || e.altKey) return;
+  const all = $$("#fbtree [role=treeitem]"), i = all.indexOf(at), open = at.getAttribute("aria-expanded"), level = +at.getAttribute("aria-level");
+  const to = go ? all[i + go] : e.key === "Home" ? all[0] : e.key === "End" ? all.at(-1) : e.key === "ArrowRight" && open === "true" ? all[i + 1] : e.key === "ArrowLeft" && open !== "true" ? all.slice(0, i).findLast(a => +a.getAttribute("aria-level") < level) : null;
+  if (!to && !/^Arrow(Left|Right)$/.test(e.key)) return;
+  stopHere(e);
+  if (to) { at.tabIndex = -1; to.tabIndex = 0; FT.at = to.dataset.arg; to.focus(); to.scrollIntoView({ block: "nearest" }) } else if (open && (e.key === "ArrowRight") === (open === "false")) twist(at.dataset.arg);
+}, true);
+
 // ---- drawing anew ----
 /** Draws what is below the tabs. The search field stays as it is while someone types in it. */
 function drawFolder() {
   if (!$("#fb")) return;
   const held = document.activeElement, tools = $("#fbtools"), key = held?.closest?.("[data-key]")?.dataset.key, typing = held?.name === "text" && tools.contains(held);
   if (typing) { const at = held.selectionStart, now = held.value; put("fbtools", fileTools()); const e = $("[name=text]", tools); e.value = now; if (e !== held) { e.focus({ preventScroll: true }); e.setSelectionRange(at, at) } } else put("fbtools", fileTools());
-  put("fbpath", filePath()); put("fblist", fileList()); put("fbdrop", dropNote()); put("picked", pickedBar());
+  put("fbpath", filePath()); put("fblist", fileList()); drawTree(); growTree(); put("fbdrop", dropNote()); put("picked", pickedBar());
   $("#fb").removeAttribute("aria-busy");
   if (key && !document.activeElement?.closest("[data-key]")) rowOf(key)?.focus({ preventScroll: true });
   if (!side.hidden && side.key) markOpen(side.key);
@@ -297,6 +346,7 @@ document.addEventListener("change", e => { const form = e.target.closest?.(".fbf
 
 // ---- dragging files onto a folder ----
 let dragged = null;
+let hovers = [null, 0];
 const dropPlace = e => { const p = dragged && e.target.closest?.("[data-drop]"); return p && !dragged.includes(p.dataset.drop) && p.dataset.drop !== listBase() ? p : null };
 document.addEventListener("dragstart", e => {
   const r = e.target.closest?.("#fblist [data-key]");
@@ -306,7 +356,11 @@ document.addEventListener("dragstart", e => {
   const note = Object.assign(document.createElement("div"), { id: "dragnote", textContent: dragged.length === 1 ? plain(fileName(dragged[0])) : `${num(dragged.length)} entries` });
   document.body.append(note); e.dataTransfer.setDragImage(note, -12, -8); setTimeout(() => note.remove());
 });
-document.addEventListener("dragover", e => { const p = dropPlace(e); $$(".dropping").forEach(x => x !== p && x.classList.remove("dropping")); if (p) { e.preventDefault(); p.classList.add("dropping") } });
+document.addEventListener("dragover", e => { const p = dropPlace(e); $$(".dropping").forEach(x => x !== p && x.classList.remove("dropping")); if (p) { e.preventDefault(); p.classList.add("dropping") }
+  // a folder of the tree opens when one waits over it
+  const node = dragged && e.target.closest?.("#fbtree [aria-expanded=false]") || null;
+  if (node !== hovers[0]) { clearTimeout(hovers[1]); hovers = [node, node ? setTimeout(() => { if (dragged && node.isConnected) twist(node.dataset.arg) }, 700) : 0] }
+});
 document.addEventListener("dragend", () => { dragged = null; $$(".dropping").forEach(x => x.classList.remove("dropping")) });
 document.addEventListener("drop", e => {
   const p = dropPlace(e);
@@ -315,7 +369,7 @@ document.addEventListener("drop", e => {
   const to = p.dataset.drop, all = dragged, dirs = new Set(F.list.folders), keys = all.filter(k => !dirs.has(k)), folders = all.filter(k => dirs.has(k)), base = listBase(), bucket = F.bucket;
   dragged = null;
   ask(`Move ${all.length === 1 ? esc(plain(fileName(all[0]))) : `${num(all.length)} entries`}?`, `<p>${all.length === 1 ? "It goes" : "They go"} to <b>${esc(plain(`${bucket}/${to}`))}</b>. Files that are there already stay. Links to the old ${all.length === 1 ? "name" : "names"} end, and programs have to ask for the new ${all.length === 1 ? "one" : "ones"}.</p>`, "Move", () => {
-    closeSide(); carry(bucket, bucket, [{ keys, base, to }, ...folders.map(prefix => ({ prefix, base, to }))], true, false).catch(e => say(e.message));
+    closeSide(); carry(bucket, bucket, [{ keys, base, to }, ...folders.map(prefix => ({ prefix, base, to }))], true, false, { of: folders.length ? 0 : keys.length, at: to }).catch(e => say(e.message));
   });
 });
 
@@ -329,7 +383,8 @@ const BROWSE_ACTS = {
   pickmenu: (_, b) => fileMenu([...F.picked.size === 1 ? [["edit", "Rename", "renamepick"]] : [], ["move", "Move", "movefiles"], ["copy", "Copy", "copyfiles"]], b),
   renamepick: () => askRename([...F.picked][0]), renameone: key => askRename(key),
   allfiles: () => { clearTimeout(FB.typing); const e = $("#fb [name=text]"); if (e) e.value = ""; openFolder(F.folder); return newFolder() },
-  refiles: () => newFolder(),
+  refiles: () => { FT.stale = true; return newFolder() },
+  treeshow: () => { FT.shut = !FT.shut; kept("files-tree-shut", FT.shut ? "1" : ""); put("fbpath", filePath()); drawTree(); $("[data-act=treeshow]")?.focus() },
   filepage: a => { if (+a < 0) F.from.pop(); else if (F.list?.next) F.from.push(F.list.next); else return; F.picked.clear(); F.list = { ...F.list, next: null }; return newFolder().then(() => $("#fb")?.scrollIntoView({ block: "nearest" })) }, // a second click before the answer does nothing
   // small names and large sizes and new files first, and the other way round with a second click
   sortfiles: by => { F.down = F.sort === by ? !F.down : by !== "name"; F.sort = by; F.from = []; F.picked.clear(); return newFolder() },
@@ -349,7 +404,7 @@ const BROWSE_ACTS = {
       const r = await fetch(fileUrl(key, "&type=application/x-directory"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "" });
       if (!r.ok) throw Error(await r.text());
     }
-    openFolder(key); notePlace(true); await newFolder();
+    FT.stale = true; openFolder(key); notePlace(true); await newFolder();
   }),
 };
 const BROWSE_FORMS = {

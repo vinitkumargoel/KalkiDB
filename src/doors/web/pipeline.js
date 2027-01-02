@@ -36,6 +36,7 @@ function bodyText(v, by = "") {
   const one = show(v), box = Array.isArray(v) ? [v.map(x => ["", x]), "[]"] : v instanceof Map ? [[...v].map(([k, x]) => [`${plainName.test(k) ? k : JSON.stringify(k)}: `, x]), "{}"] : null;
   return !box || one.length + by.length < 46 ? one : `${box[1][0]}\n${box[0].map(([k, x]) => `${by}  ${k}${bodyText(x, by + "  ")}`).join(",\n")}\n${by}${box[1][1]}`;
 }
+X.bodyText = bodyText;
 const indent = (t, by) => t.replace(/\n/g, "\n" + by);
 /** Comments would be lost in the list of stages, so a text with some stays text. */
 const commented = t => /\/\/|\/\*/.test(t.replace(/"(?:[^"\\\n]|\\[^])*"|'(?:[^'\\\n]|\\[^])*'/g, ""));
@@ -54,15 +55,21 @@ function write() { S.pipe = P.from = asText(P.list.filter(s => s.on)); P.counts 
 const inText = () => P.way === "text" || !stages() || commented(S.pipe);
 
 // ---- the left half ----
-const wrongStage = i => { const s = P.list?.[i]; if (!s?.on) return ""; try { parse(s.text); return "" } catch (e) { return e.message } };
+const F1 = X.stageForms;
+F1.host({ at: i => P.list[i], before: i => P.list.slice(0, i), redraw: i => { const li = $(`.pl-stage[data-at="${i}"]`); if (!li) return; $(".pl-body", li).innerHTML = F1.form(P.list[i], i); finish(li) }, wrote: i => { const had = P.counts; write(); settled(i); if (had) $$(".pl-n").forEach(n => n.remove()) } });
+/** That a mistake is mended shows at once. */
+const settled = i => { const li = $(`.pl-stage[data-at="${i}"]`); if (li && !wrongStage(i)) { $(":scope>.err", li).hidden = true; li.classList.remove("wrong") } };
+X.fieldsFor = t => F1.fieldsAfter(P.list.slice(0, +t.closest(".pl-stage").dataset.at));
+const wrongStage = i => { const s = P.list?.[i]; if (!s?.on) return ""; if (s.bad && !s.raw) return s.bad; try { parse(s.text); return "" } catch (e) { return e.message } };
 /** The stage that the server complained of, if it named one that stands there once. */
 const blamed = () => { const err = D.piped?.err, hits = err ? (P.list || []).map((s, i) => [s, i]).filter(([s]) => s.on && new RegExp(`\\${s.op}(?![\\w])`).test(err)) : []; return hits.length === 1 ? hits[0][1] : -1 };
 const countOf = k => P.counts?.[k] == null ? "" : `<span class="pl-n">${P.counts[k] === "?" ? "takes too long to count" : many(P.counts[k], "document")}</span>`;
 const look1 = (k, name) => { const on = (P.after ?? P.list.length) === k; return `<button type="button" class="only ghost small pl-eye" data-act="plafter" data-arg="${k}" aria-pressed="${on}" aria-label="${name}" data-tip="${name}">${sign("eye")}</button>` };
+/** A mistake in a stage that nobody has left yet isn't shown. */
 function stageCard(s, i) {
-  const bad = wrongStage(i), n = P.list.length, told = STAGES[s.op]?.[0] || (/^\$(out|merge)$/.test(s.op) ? "Writes the result into a collection" : "");
-  return `<li class="pl-stage ${s.on ? "" : "off"} ${bad || blamed() === i ? "wrong" : ""} ${(P.after ?? n) === i + 1 ? "seen" : ""}" data-at="${i}"><div class="pl-top"><span class="pl-no">${i + 1}</span><button type="button" class="pl-op" data-act="plkind" data-arg="${i}" aria-haspopup="menu" aria-label="Kind of stage ${i + 1}: ${esc(s.op)}">${esc(s.op)}${sign("down")}</button><span class="help cut pl-told">${told}</span>${look1(i + 1, "Show what comes out here")}<span class="switch pl-sw"><input type="checkbox" role="switch" class="pl-on" data-plon="${i}" ${s.on ? "checked" : ""} aria-label="Use stage ${i + 1}" data-tip="${s.on ? "Leave this stage out" : "Use this stage"}"></span>${signBtn("plmore", "more", `More for stage ${i + 1}`, i, "ghost small")}</div>
-<div class="pl-body">${V.collections.editor("stage", s.text, { label: `${s.op}, stage ${i + 1}` })}</div><p class="err" ${bad ? "" : "hidden"}>${esc(bad)}</p></li>${s.on ? `<li class="pl-flow" aria-hidden="${!P.counts}">${countOf(i + 1)}</li>` : ""}`;
+  const form = F1.form(s, i), bad = s.fresh ? "" : wrongStage(i), n = P.list.length, told = STAGES[s.op]?.[0] || (/^\$(out|merge)$/.test(s.op) ? "Writes the result into a collection" : "");
+  return `<li class="pl-stage ${form ? "formed" : ""} ${s.on ? "" : "off"} ${bad || blamed() === i ? "wrong" : ""} ${(P.after ?? n) === i + 1 ? "seen" : ""}" data-at="${i}"><div class="pl-top"><span class="pl-no pl-grip" data-grip="${i}" title="Drag to move">${i + 1}</span><button type="button" class="pl-op" data-act="plkind" data-arg="${i}" aria-haspopup="menu" aria-label="Kind of stage ${i + 1}: ${esc(s.op)}">${esc(s.op)}${sign("down")}</button><span class="help cut pl-told">${told}</span>${F1.has(s.op) ? `<button type="button" class="only ghost small pl-raw" data-act="plraw" data-arg="${i}" aria-pressed="${!form}" aria-label="Write stage ${i + 1} as text" data-tip="${form ? "Write it as text" : "Show it as a form"}">${sign("code")}</button>` : ""}${look1(i + 1, "Show what comes out here")}<span class="switch pl-sw"><input type="checkbox" role="switch" class="pl-on" data-plon="${i}" ${s.on ? "checked" : ""} aria-label="Use stage ${i + 1}" data-tip="${s.on ? "Leave this stage out" : "Use this stage"}"></span>${signBtn("plmore", "more", `More for stage ${i + 1}`, i, "ghost small")}</div>
+<div class="pl-body">${form || V.collections.editor("stage", s.text, { label: `${s.op}, stage ${i + 1}` })}</div><p class="err" ${bad ? "" : "hidden"}>${esc(bad)}</p></li>${s.on ? `<li class="pl-flow" aria-hidden="${!P.counts}">${countOf(i + 1)}</li>` : ""}`;
 }
 function builder() {
   const all = stages(), c = D.stats?.count;
@@ -86,13 +93,13 @@ function outHalf() {
   const rows = !p ? `<div class="x-empty"><span class="mark">${sign("stages")}</span><h2>Run the pipeline to see what comes out</h2><p class="help">You see the first 20 documents. ${inText() ? "" : "The eye beside a stage shows what it hands on. "}It stops after ${READ_TIME / 1000} seconds.</p></div>`
     : p.err ? `<div class="x-pad">${alert(esc(p.err))}</div>`
     : !p.docs.length ? `<div class="x-empty"><span class="mark">${sign("search")}</span><h2>No results</h2><p class="help">${P.after == null ? "The pipeline gives no documents." : "Nothing comes out here."}</p></div>`
-    : S.shape === "json" ? `<div class="x-cards">${p.docs.map((d, i) => X.docCard(d, i, false)).join("")}</div>` : `<div class="x-grid">${X.grid(p.docs, X.columnsOf(p.docs), false)}</div>`;
+    : S.shape === "json" ? `<div class="x-cards">${p.docs.map((d, i) => X.docCard(d, i, false)).join("")}</div>` : `<div class="x-grid">${X.grid(p.docs, X.columnsOf(p.docs, { hide: [], split: ['["_id"]'], wide: {}, first: [] }), false)}</div>`;
   return rows + (p && !p.err ? `<div class="pl-foot"><span class="help">${p.more ? `The first ${p.docs.length} documents` : many(p.docs.length, "document")} · ${num(Math.max(1, p.ms))} ms</span>${!inText() && P.list.some(s => s.on) && !P.counts ? `<button type="button" class="small x-with" data-act="plcount">${sign("sigma")}Count after each stage</button>` : ""}</div>` : "");
 }
 const outTop = () => `<h2>${shownName()}</h2><span class="x-gap"></span>${seg("Show results as", "plshape", { table: "Table", json: "JSON" }, S.shape === "json" ? "json" : "table")}`;
 function redrawOut() { const e = $("#piped"); if (!e) return; e.innerHTML = outHalf(); finish(e); $("#pltop").innerHTML = outTop() }
 
-const html = () => `<div class="pl"><form class="pl-form" data-form="pipe">${editHalf()}</form><section class="pl-out" aria-label="Result"><div class="x-bar" id="pltop">${outTop()}</div><div id="piped">${outHalf()}</div></section></div>`;
+const html = () => `<div class="pl">${panes("pipeline", `<form class="pl-form" data-form="pipe">${editHalf()}</form>`, `<section class="pl-out" aria-label="Result"><div class="x-bar" id="pltop">${outTop()}</div><div id="piped">${outHalf()}</div></section>`, { size: 460, least: 360, most: 900, name: "Width of the stages" })}</div>`;
 
 // ---- running ----
 const reads = all => all.filter(s => !/^\$(out|merge)$/.test([...s.keys()][0]));
@@ -101,6 +108,7 @@ async function run() {
   let pipeline;
   try {
     if (all) {
+      all.forEach(s => s.fresh = false);
       const i = all.findIndex((_, i) => wrongStage(i));
       if (i >= 0) { redrawEdit(); throw Error(`Stage ${i + 1} can't be read. ${wrongStage(i)}`) }
       pipeline = (P.after == null ? all : all.slice(0, P.after)).filter(s => s.on).map(s => new Map([[s.op, parse(s.text)]]));
@@ -151,8 +159,15 @@ async function count() {
 }
 
 /** After the list of stages was changed: everything is drawn anew, and the field of stage `i` is in focus. */
-function changed(i) { write(); redrawEdit(); if (i != null) { const t = $(`.pl-stage[data-at="${i}"] textarea`); t?.focus({ preventScroll: true }); t?.closest(".pl-stage").scrollIntoView({ block: "nearest" }); t?.setSelectionRange(t.value.length, t.value.length) } }
+function changed(i) { write(); redrawEdit(); if (i != null) { const li = $(`.pl-stage[data-at="${i}"]`), t = li && $(".pl-body :is(textarea,input,select)", li); t?.focus({ preventScroll: true }); li?.scrollIntoView({ block: "nearest" }); if (t?.matches("textarea")) t.setSelectionRange(t.value.length, t.value.length) } }
 const stageMenu = act => X.stageNames.map(k => `<button type="button" role="menuitem" tabindex="-1" data-act="${act}" data-arg="${k}"><span class="pl-item"><b>${k}</b><span>${STAGES[k][0]}</span></span></button>`).join("");
+/** What a new stage begins with: an example with fields that are really there. */
+function startOf(k, before) {
+  const known = [...F1.fieldsAfter(before)], first = (...kinds) => known.find(([n, f]) => n !== "_id" && kinds.includes(f.kind))?.[0], word = known.find(([n, f]) => n !== "_id" && f.kind === "string" && f.values.size && [...f.values.values()].some(c => c > 1))?.[0] || first("string") || "_id", number = first("double", "int", "long", "decimal"), list = first("array");
+  const own = { $match: () => "{}", $group: () => `{\n  _id: ${show("$" + word)},\n  count: { $sum: 1 }\n}`, $sort: () => `{ ${show(known.find(([n]) => n === "count")?.[0] || first("date") || number || "_id")}: -1 }`, $project: () => `{ ${show(word)}: 1 }`, $unwind: () => list && show("$" + list), $unset: () => show(word), $sortByCount: () => show("$" + word), $bucketAuto: () => number && `{ groupBy: ${show("$" + number)}, buckets: 5 }`,
+    $lookup: () => { const other = (D.colls[S.db] || []).map(c => c.name).find(c => c !== S.coll); return other && `{\n  from: ${show(other)},\n  localField: ${show(known.find(([n]) => /_id$|Id$/.test(n) && n !== "_id")?.[0] || word)},\n  foreignField: "_id",\n  as: ${show(other.replace(/\W/g, "_"))}\n}` } };
+  return own[k]?.() || STAGES[k][1];
+}
 let at = null; // where the menu of kinds puts what one chooses: { set: i } or { add: i }
 
 X.pipeTools = { use: text => { S.pipe = text; P.after = null; D.piped = null; if (S.tab === "pipeline" && $(".pl")) { redrawEdit(); redrawOut() } } };
@@ -168,9 +183,17 @@ Object.assign(ACT, {
   pladd: (_, b) => { at = { add: stages().length }; openPop(b, stageMenu("plput"), { menu: true, name: "Kinds of stages" }); pop.classList.add("pl-kinds") },
   plkind: (i, b) => { at = { set: +i }; openPop(b, stageMenu("plput"), { menu: true, name: "Kinds of stages" }); pop.classList.add("pl-kinds") },
   plput: k => {
-    const fresh = { op: k, text: STAGES[k][1], on: true }, list = stages();
-    if (at.set != null) { const was = list[at.set], untouched = was.text.trim() === STAGES[was.op]?.[1] || /^\{\s*\}$/.test(was.text); list[at.set] = { ...was, op: k, text: untouched ? fresh.text : was.text }; return changed(at.set) }
+    const list = stages(), fresh = { op: k, text: startOf(k, list.slice(0, at.set ?? at.add)), on: true, fresh: true };
+    if (at.set != null) { const was = list[at.set], untouched = was.fresh || was.text.trim() === STAGES[was.op]?.[1] || /^\{\s*\}$/.test(was.text); list[at.set] = { op: k, text: untouched ? fresh.text : was.text, on: was.on, raw: was.raw, fresh: untouched }; return changed(at.set) }
     list.splice(at.add, 0, fresh); P.after = null; changed(at.add);
+    if (k === "$lookup") F1.learnFrom(F1.model(fresh)?.from).then(() => $(`.pl-stage[data-at="${at?.add}"]`) && redrawEdit());
+  },
+  plraw: i => {
+    const s = stages()[i];
+    if (s.bad) { if (!s.raw) { s.raw = true; s.bad = ""; return changed(+i) } s.bad = "" }
+    if (F1.model(s)) s.raw = true;
+    else { s.raw = false; if (!F1.model(s)) { s.raw = true; return say(wrongStage(+i) ? "Correct the text first." : "This stage says more than the form can show.") } }
+    changed(+i);
   },
   plmore: (i, b) => {
     const n = stages().length; i = +i;
@@ -178,7 +201,7 @@ Object.assign(ACT, {
   },
   plafterthis: i => { at = { add: +i }; const b = $(`.pl-stage[data-at="${i - 1}"] .pl-op`); setTimeout(() => { openPop(b, stageMenu("plput"), { menu: true, name: "Kinds of stages" }); pop.classList.add("pl-kinds") }) },
   plmove: a => { const [i, d] = a.split(" ").map(Number), l = stages(); [l[i], l[i + d]] = [l[i + d], l[i]]; P.after = null; changed(i + d) },
-  pltwice: i => { const l = stages(); l.splice(+i + 1, 0, { ...l[i] }); P.after = null; changed(+i + 1) },
+  pltwice: i => { const l = stages(); l.splice(+i + 1, 0, { op: l[i].op, text: l[i].text, on: l[i].on, raw: l[i].raw }); P.after = null; changed(+i + 1) },
   pldrop: i => { const l = stages(), was = [...l]; l.splice(+i, 1); P.after = null; changed(); X.sayUndo("Stage deleted.", () => { P.list = was; changed(+i) }) },
   plafter: k => { P.after = +k === stages().length ? null : +k; return run() },
   plcount: count,
@@ -192,18 +215,33 @@ document.addEventListener("input", e => {
   if (t.name === "pipe") { S.pipe = t.value; return }
   if (t.name !== "stage" || !t.closest(".pl-stage")) return;
   const li = t.closest(".pl-stage"), i = +li.dataset.at, had = P.counts;
-  P.list[i].text = t.value; write();
-  const bad = wrongStage(i), err = $(".err", li);
+  P.list[i].text = t.value; P.list[i].fresh = false; write();
+  const bad = wrongStage(i), err = $(":scope>.err", li);
   // a mistake is told once the person has gone on; that it is mended, at once
   if (!bad) { err.hidden = true; li.classList.remove("wrong") }
   if (had) $$(".pl-n").forEach(n => n.remove());
 });
 document.addEventListener("focusout", e => {
-  const li = e.target.name === "stage" && e.target.closest(".pl-stage");
-  if (!li || !li.isConnected || !P.list?.[li.dataset.at]) return;
-  const bad = wrongStage(+li.dataset.at), err = $(".err", li);
+  const li = e.target.closest?.(".pl-stage"), body = li && e.target.closest(".pl-body");
+  if (!body || !li.isConnected || !P.list?.[li.dataset.at] || li.contains(e.relatedTarget)) return;
+  P.list[li.dataset.at].fresh = false;
+  const bad = wrongStage(+li.dataset.at), err = $(":scope>.err", li);
   err.textContent = bad; err.hidden = !bad; li.classList.toggle("wrong", !!bad);
 });
 document.addEventListener("change", e => { const i = e.target.dataset?.plon; if (i != null) { stages()[i].on = e.target.checked; P.after = null; changed(); $(`[data-plon="${i}"]`)?.focus() } });
+/** Dragging a stage by its number. The list shows where it would go, and Escape leaves it where it was. */
+document.addEventListener("pointerdown", e => {
+  const g = e.target.closest?.("[data-grip]");
+  if (!g || e.button) return;
+  e.preventDefault();
+  const from = +g.dataset.grip, li = g.closest(".pl-stage"), all = $$(".pl-stage"), y0 = e.clientY; let to = from, moved = false;
+  const mark = () => all.forEach((x, k) => { x.classList.toggle("drop-above", moved && to !== from && k === to && to < from); x.classList.toggle("drop-below", moved && to !== from && k === to && to > from) });
+  const move = m => { if (!moved && Math.abs(m.clientY - y0) < 5) return; moved = true; li.classList.add("dragged"); to = from; all.forEach((x, k) => { const b = x.getBoundingClientRect(), mid = (b.top + b.bottom) / 2; if (k < from && m.clientY < mid) to = Math.min(to, k); if (k > from && m.clientY > mid) to = Math.max(to, k) }); mark() };
+  const key = k => { if (k.key === "Escape") { k.preventDefault(); k.stopPropagation(); to = from; moved = false; g.releasePointerCapture(e.pointerId) } };
+  g.setPointerCapture(e.pointerId);
+  g.addEventListener("pointermove", move); document.addEventListener("keydown", key, true);
+  g.addEventListener("pointercancel", () => { to = from });
+  g.addEventListener("lostpointercapture", () => { g.removeEventListener("pointermove", move); document.removeEventListener("keydown", key, true); li.classList.remove("dragged"); moved = moved && to !== from; all.forEach(x => x.classList.remove("drop-above", "drop-below")); if (moved && li.isConnected) { const l = stages(); l.splice(to, 0, ...l.splice(from, 1)); P.after = null; changed(to) } }, { once: true });
+});
 Object.assign(V.collections.tabs, { pipeline: html });
 }

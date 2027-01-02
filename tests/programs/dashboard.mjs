@@ -18,7 +18,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "reach", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -74,6 +74,8 @@ async function begin(server, screen) {
   if (screen) await p.screen(screen);
   return p;
 }
+/** Goes on in a dialog that asks in steps, or does what it asked at its end. */
+const next = async (p, times = 1) => { for (let i = 0; i < times; i++) await p.click("dialog .end button:last-child") };
 /** The page for another user, who is signed in. */
 async function openAs(server, user, pwd) {
   const p = await open(server);
@@ -309,17 +311,66 @@ const tests = {
     same(/^\d{4}-\d\d-\d\dT/.test(await p.inputValue("dialog [name=before]")), true);
     await p.click("dialog [data-act=rstago][data-arg='']");
     same(await p.inputValue("dialog [name=before]"), "");
+    await next(p);
     await p.check("dialog [name=what][value=coll]");
-    await p.click("dialog button:text-is('Restore')");
+    await next(p);
     await p.waitForSelector("dialog .err:has-text('Name the database')");
     await p.fill("dialog [name=database]", "shop");
     await p.fill("dialog [name=collection]", "birds");
+    await next(p);
     await p.fill("dialog [name=suffix]", "_then");
     same((await p.textContent("#rst-name")).includes("shop_then"), true);
-    await p.click("dialog button:text-is('Restore')");
+    await next(p);
+    await p.waitForSelector("dialog :text('shop_then.birds')");
+    await next(p);
     await p.waitForSelector("#rst-state :text('1 document')", { timeout: 20000 });
     same(await p.evaluate(async () => (await list("shop_then", { find: "birds" })).length), 1);
     await ended(p);
+  },
+  async "a mistake is undone: just before it, compared with today, and put back"() {
+    const home = mkdtempSync(tmpdir() + "/backup-"), server = await serve("--replSet", "r", "--backupTo", home, "--backupEvery", "1"), p = await open(server), at = `127.0.0.1:${server.port}`;
+    await p.waitForSelector("main h1");
+    p.refused = true;
+    await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "${at}" }] } }`);
+    await until(p, async () => (await look("admin", { hello: 1 })).isWritablePrimary);
+    await p.reload(); // (the page learns the name of the set from its start)
+    const docs = Array.from({ length: 80 }, (_, i) => `{ _id: ${i} }`).join();
+    for (const c of ["birds", "trees"]) await p.run(`{ insert: "${c}", documents: [${docs}] }`, "shop");
+    await p.run('{ createIndexes: "trees", indexes: [{ key: { a: 1 }, name: "a_1" }] }', "shop");
+    await until(p, async () => { const b = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup; return b.state === "ok" && b.lastFullBackup }, 30000);
+    await p.run("{ delete: 'birds', deletes: [{ q: { _id: { $lt: 60 } }, limit: 0 }] }", "shop");
+    await wait(50);
+    await p.run("{ drop: 'trees' }", "shop");
+    await p.run("{ insert: 'birds', documents: [{ _id: 1000 }] }", "shop");
+    await wait(2500);
+    await p.screen("backups");
+    await p.click("main .head [data-act=restore]");
+    await p.waitForSelector("[data-act=rstevent]:has-text('60 documents deleted')");
+    await p.waitForSelector("[data-act=rstevent]:has-text('shop.trees deleted')");
+    await p.click("[data-act=rstevent]:has-text('60 documents deleted')");
+    await p.shot("restore-moment");
+    await next(p);
+    same(await p.inputValue("dialog [name=collection]"), "birds");
+    await p.check("dialog [name=what][value=db]");
+    await next(p);
+    await p.fill("dialog [name=suffix]", "_then");
+    await next(p, 2);
+    await p.waitForSelector(".y-compare tr:has-text('shop.trees'):has-text('Not there today')", { timeout: 20000 });
+    await p.waitForSelector(".y-compare tr:has-text('shop.birds'):has-text('59 documents fewer today')");
+    await p.shot("restore-compare");
+    await p.click(".y-compare tr:has-text('shop.birds') [data-act=rstback]");
+    await next(p);
+    await p.toast("60 documents put back");
+    await p.click(".y-compare tr:has-text('shop.trees') [data-act=rstback]");
+    await next(p);
+    await p.toast("shop.trees is back");
+    same(await p.evaluate(async () => [(await look("shop", { count: "birds" })).n, (await look("shop", { count: "trees" })).n, (await list("shop", { listIndexes: "trees" })).length].map(Number)), [81, 80, 2]);
+    await p.click("[data-act=rstdrop]");
+    await p.fill("dialog [name=name]", "shop_then");
+    await p.click("dialog button.danger");
+    await p.toast("The copy is deleted");
+    await ended(p);
+    rmSync(home, { recursive: true, force: true });
   },
   async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
     const server = await serve("--auth"), p = await begin(server);
@@ -330,9 +381,10 @@ const tests = {
     await p.toast("Copy made");
     await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
     await p.click("[data-act=restorecopy]");
+    await next(p, 2);
     await p.fill("dialog [name=suffix]", "_back");
     await p.shot("restore");
-    await p.click("dialog button:text-is('Restore')");
+    await next(p, 2);
     await p.waitForSelector("#rst-state :text('2 documents')");
     same(await p.evaluate(async () => (await list("shop_back", { find: "birds" })).length), 2);
     await p.shot("restored");
@@ -541,17 +593,41 @@ const tests = {
     await p.screen("logs");
     await p.click("[data-act=lkind]:has-text('Errors')");
     // alike ones are one line, until somebody wants each
-    const line = "[data-act=lopen]:has-text('E11000')";
+    const line = "#lrows [data-act=lopen]:has-text('E11000')";
     await p.waitForSelector(`${line}:has-text('× 2')`);
     await p.click(line);
-    await p.waitForSelector(".log-more:has-text('DuplicateKey')");
+    await p.waitForSelector("#log-one:has-text('DuplicateKey')");
     await p.shot("log-line");
+    // any value in it narrows the lines, or leaves them out, and stands in the address
+    await p.click(".log-fields div:has(dt:text-is('Error')) [aria-label='Only lines with this']");
+    await p.waitForSelector("#lset .p-chip:has-text('DuplicateKey')");
+    await p.waitForFunction(() => decodeURIComponent(location.hash).includes('["errName","is","DuplicateKey"]'));
+    await p.click("#lset .p-chip button:first-child");
+    await p.waitForSelector("#lset .p-chip:has-text('not DuplicateKey')");
+    same(await p.locator(line).count(), 0);
+    await p.click("#lset .p-chip [aria-label^=Remove]");
+    await p.waitForSelector(line);
+    // the minute around it has the lines of every kind, and leads to the other pages
+    await p.click("#log-one [data-act=laround]");
+    await p.waitForSelector("#lpart button:has-text('Same time in')");
+    same(await p.locator("[data-act=lkind][data-arg=''][aria-pressed=true]").count(), 1);
+    await p.click("#side [data-act=close]");
+    // the same time in the metrics has the errors that came then, and the way back
+    await p.click("#lpart [aria-haspopup=menu]");
+    await p.click("#pop [data-act=sametime]:has-text('Metrics')");
+    await p.waitForSelector("#m-near li:has-text('E11000')");
+    await p.shot("metrics-moment");
+    await p.click("#m-near a:has-text('Open in Logs')");
+    await p.click("#lpart [data-act=ltime]");
+    await p.click("[data-act=lkind]:has-text('Errors')");
+    await p.click(line);
     // what comes in while a line is being read waits for a button, and a click still opens the line that it is on
     await twice();
     await p.click("[data-act=lnew]");
     await p.waitForSelector(`${line}:has-text('× 3')`);
-    await p.click(line);
-    await p.click("[data-act=lsame]");
+    await p.click(line, { position: { x: 40, y: 12 } });   // (the panel covers the middle of it)
+    await p.click("#log-one [data-act=lsame]");
+    await p.click("#side [data-act=close]");
     same(await p.locator(line).count(), 3);
     // the lines of one part of the server, which stands in the address too
     await p.click("[data-act=larea]:has-text('Commands')");
@@ -677,14 +753,28 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     await click("[role=tab]:text('Settings')");
     await click("[role=switch][name=notablescan]");
-    await p.toast("on");
-    await click("[data-act=tune][data-arg=cursorTimeoutMillis]");
-    await p.fill("dialog [name=n]", "90");
+    await p.fill("main [name=cursorTimeoutMillis]", "90");
+    await p.waitForSelector(".p-keep:has-text('2 changes not saved')");
+    await click(".p-keep button.main");
+    await p.waitForSelector("dialog ins:has-text('cursorTimeoutMillis: 90 seconds')");
     await click("dialog button.main");
-    await p.waitForSelector("text=90 seconds");
+    await p.toast("2 changes saved");
     same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
-    await click("[role=switch][name=notablescan]");
-    await p.toast("off");
+    await click("[data-act=unkeep][data-arg=notablescan]");
+    await p.toast("back to what the server started with");
+    // another start command: nothing changes, and the one to copy has all that was there
+    await click("main [data-act=srvplan]");
+    await p.check("dialog [name=reach][value=all]");
+    await next(p);
+    await p.check("dialog [name=tls][value=requireTLS]");
+    await next(p);
+    await p.waitForSelector("dialog .err:has-text('Give the file with the certificate')");
+    await p.fill("dialog [name=cert]", "/etc/my keys/server.pem");
+    await next(p, 3);
+    const command = await p.innerText("dialog .code pre");
+    for (const t of ["--dbpath ", "--auth", "--bind_ip 0.0.0.0", "--tlsMode requireTLS", "--tlsCertificateKeyFile '/etc/my keys/server.pem'"]) same([t, command.includes(t)], [t, true]);
+    await p.shot("server-command");
+    await next(p);
     for (const t of ["Security", "Network", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
@@ -1162,10 +1252,12 @@ const tests = {
     await p.run(`{ insert: "orders", documents: [${Array.from({ length: 90 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i} }`)}] }`, "shop");
     await p.screen("collections/shop/orders/pipeline");
     const stage = i => `.pl-stage[data-at="${i}"]`, run = () => p.click("button.main:text('Run')"), rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n);
+    await p.click(`${stage(0)} .pl-raw`);
     await p.fill(`${stage(0)} textarea`, '{ status: "paid" }');
     // another kind of stage for the second one, and one after it
     await p.click(`${stage(1)} .pl-op`);
     await p.click("#pop [data-arg='$group']");
+    await p.click(`${stage(1)} .pl-raw`);
     await p.fill(`${stage(1)} textarea`, '{ _id: "$status", n: { $sum: 1 } }');
     await p.click("[data-act=pladd]");
     await p.click("#pop [data-arg='$addFields']");
@@ -1218,6 +1310,13 @@ const tests = {
     await p.keyboard.press("Enter");
     await p.waitForSelector(".ds-hit mark:text('rain')");
     same([await p.locator(".ds-hit").count(), await p.locator(".ds-hit b:not(.ds-score b)").count()], [1, 0]);
+    await p.fill(".ds-bar [name=q]", "keeps light"); await p.keyboard.press("Enter");
+    await p.waitForSelector(".ds-hit >> nth=1");
+    await p.selectOption(".ds-bar [name=how]", "all"); await p.waitForSelector(".x-empty:has-text('Nothing found')");
+    await p.fill(".ds-bar [name=q]", "cold days"); await p.selectOption(".ds-bar [name=how]", "phrase"); await p.waitForSelector(".ds-hit:has-text('Wool coat')");
+    await p.click("[data-act=dsonly]"); await p.fill("dialog .cb-field", "name"); await p.fill("dialog .cb-value", "Desk lamp"); await p.click("dialog .end button.main");
+    await p.waitForSelector(".x-empty:has-text('remove the filter')");
+    await p.click("[data-act=dsall]"); await p.waitForSelector(".ds-hit:has-text('Wool coat')");
     await p.run(`{ createSearchIndexes: "products", indexes: [{ name: "near", type: "vectorSearch", definition: { fields: [{ type: "vector", path: "v", numDimensions: 3, similarity: "cosine" }] } }] }`, "shop");
     await p.reload();
     await p.waitForSelector(".ds-bar");
@@ -1253,6 +1352,138 @@ const tests = {
     await q.waitForSelector(".x-other:has-text('products')");
     await q.waitForSelector(".x-item:has-text('Rain jacket')");
     await ended(q);
+  },
+
+  async "a filter with groups is built, and stages are filled in as forms"() {
+    const server = await serve(), p = await open(server), flat = t => t.replace(/\s+/g, " ");
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, status: "${["paid", "open", "sent"][i % 3]}", total: ${i}, at: ISODate("2026-0${1 + i % 3}-05T00:00:00Z"), buyer: ${i % 5}, items: [{ sku: "s${i % 4}", n: ${i % 7} }, { sku: "s9", n: 1 }] }`)}] }`, "shop");
+    await p.run(`{ insert: "buyers", documents: [{ _id: 0, name: "Ada" }, { _id: 1, name: "Bo" }, { _id: 2, name: "Cy" }, { _id: 3, name: "Di" }, { _id: 4, name: "Ed" }] }`, "shop");
+    await p.screen("collections/shop/orders");
+    await p.waitForSelector("tr[data-row]");
+    // a filter goes through the tree unchanged, and what it can't show is not guessed
+    const round = t => p.evaluate(t => { const { treeOfFilter, filterOfTree } = V.collections.parts.filters, a = treeOfFilter(parseDoc(t)); return a && show(filterOfTree(a)) }, t);
+    for (const t of ['{ status: "paid", $or: [{ total: { $gt: 5 } }, { gift: true, n: 1 }] }', '{ $nor: [{ a: 1 }] }', '{ items: { $elemMatch: { sku: "s1", n: { $gte: 2 } } } }', '{ $and: [{ $or: [{ a: 1 }, { b: 2 }] }, { $or: [{ c: 3 }, { d: 4 }] }] }', '{ a: RegExp("^ab", "i") }', '{ tags: { $all: ["x", "y"] }, list: { $size: 2 } }'])
+      same(flat(await p.evaluate(t => show(parseDoc(t)), await round(t))).replace(/^\{ \$or: (.*), \$and: \[\{ \$or: (.*) \}\] \}$/, "{ $and: [{ $or: $1 }, { $or: $2 }] }"), t);
+    for (const t of ['{ $expr: { $eq: ["$a", 1] } }', '{ a: { $not: { $gt: 1 } } }', '{ $or: [{ $where: "1" }] }', '{ a: { $elemMatch: { $gt: 1 } } }']) same([t, await round(t)], [t, null]);
+    // built by hand: paid, and either over 50 or with an item of which there are at least 6
+    await p.click("#xbar [data-act=cbopen]");
+    const row = at => `dialog .cb-row[data-cbpath="${at}"]`, put = async (at, field, op, value) => { await p.fill(`${row(at)} .cb-field`, field); if (op) await p.selectOption(`${row(at)} .cb-op`, op); await p.fill(`${row(at)} .cb-value`, value) };
+    await put("0", "status", "", "paid");
+    await p.click("dialog [data-act=cbgroup][data-arg='sheet ']");
+    await put("1.0", "total", "gt", "50");
+    await p.click(`${row("1.1")} .cb-x`);
+    await p.click("dialog [data-act=cbitem][data-arg='sheet 1']");
+    await put("1.1.0", "n", "gte", "6");
+    await p.waitForSelector("#cbcount:has-text('6 of 60 documents match')");
+    await p.shot("filter-builder");
+    await p.fill(`${row("1.0")} .cb-value`, "many");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(`${row("1.0")} .err:has-text('whole number')`);
+    await p.fill(`${row("1.0")} .cb-value`, "50");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(".cb-chip");
+    same(await p.evaluate(() => S.filter), '{ status: "paid", $or: [{ total: { $gt: 50 } }, { items: { $elemMatch: { n: { $gte: 6 } } } }] }');
+    await p.waitForFunction(() => D.rows?.length === 6);
+    await p.click(".cb-chip [data-act=xunchip]");
+    await p.waitForFunction(() => D.rows?.length === 20);
+    // the values of a field are offered
+    await p.click(".x-chip >> nth=0"); await p.waitForSelector("#xoften :text('open')"); await p.keyboard.press("Escape");
+
+    // a pipeline without a line of text
+    await p.screen("collections/shop/orders/pipeline");
+    const stage = i => `.pl-stage[data-at="${i}"]`, field = (i, k) => `${stage(i)} [data-sf="${k}"]`, rows = async n => p.waitForFunction(n => document.querySelectorAll("#piped tbody tr").length === n, n), text = i => p.evaluate(i => parse(S.pipe)[i] && show(parse(S.pipe)[i]), i).then(flat);
+    await p.fill(`${stage(0)} .cb-field`, "total"); await p.selectOption(`${stage(0)} .cb-op`, "gte"); await p.fill(`${stage(0)} .cb-value`, "30");
+    same(await text(0), "{ $match: { total: { $gte: 30 } } }");
+    await p.click(`${stage(1)} .pl-op`); await p.click("#pop [data-arg='$group']");
+    await p.fill(field(1, "by 0 field"), "at"); await p.selectOption(field(1, "by 0 unit"), "month");
+    await p.click(`${stage(1)} [data-act=sfadd][data-arg="1 out"]`);
+    await p.fill(field(1, "out 1 field"), "total");
+    same(await p.inputValue(field(1, "out 1 name")), "sum_total");
+    await p.fill(field(1, "out 1 name"), "revenue");
+    same(await text(1), '{ $group: { _id: { $dateTrunc: { date: "$at", unit: "month" } }, count: { $sum: 1 }, revenue: { $sum: "$total" } } }');
+    await p.click("[data-act=pladd]"); await p.click("#pop [data-arg='$sort']");
+    same(await p.evaluate(() => [...document.querySelectorAll('.pl-stage[data-at="2"] datalist option')].map(o => o.value)), ["_id", "count", "revenue"]);
+    await p.fill(field(2, "rows 0 field"), "revenue");
+    await p.click("button.main:text('Run')"); await rows(3);
+    await p.shot("pipeline-forms");
+    // one that is not complete says so, and nothing runs
+    await p.fill(field(1, "out 1 name"), "");
+    await p.click("button.main:text('Run')");
+    await p.waitForSelector(`${stage(1)}.wrong .err:has-text('Name the result')`);
+    await p.fill(field(1, "out 1 name"), "revenue");
+    await p.waitForSelector(`${stage(1)}.wrong`, { state: "detached" });
+    // dragged by its number, from the third place to the first
+    const from = await p.locator(`${stage(2)} .pl-grip`).boundingBox(), to = await p.locator(stage(0)).boundingBox();
+    await p.mouse.move(from.x + 8, from.y + 8); await p.mouse.down(); await p.mouse.move(from.x + 8, to.y + 60, { steps: 4 }); await p.mouse.move(from.x + 8, to.y + 4, { steps: 4 }); await p.mouse.up();
+    same(await p.evaluate(() => parse(S.pipe).map(s => [...s.keys()][0])), ["$sort", "$match", "$group"]);
+    // joined with another collection, whose fields are offered
+    await p.evaluate(() => ACT.xpipeline("[{ $lookup: { from: 'orders', localField: 'buyer', foreignField: '_id', as: 'who' } }, { $unwind: '$who' }]"));
+    await p.selectOption(field(0, "from"), "buyers");
+    await p.waitForSelector("#sfo-0 option[value=name]", { state: "attached" });
+    await p.click("button.main:text('Run')"); await rows(20);
+    await p.waitForSelector("#piped :text('Ada')");
+    // what a form can't say stays text
+    await p.evaluate(() => ACT.xpipeline("[{ $group: { _id: null, n: { $sum: { $multiply: ['$total', 2] } } } }]"));
+    await p.waitForSelector(`${stage(0)} textarea`);
+    await p.click(`${stage(0)} .pl-raw`); await p.toast("more than the form can show");
+    await ended(p);
+  },
+
+  async "two people change one document, and changes to many are undone"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 20 }, (_, i) => `{ _id: ${i}, status: "open", total: ${i}, tags: ["a"], who: { name: "Ada", city: "Oslo", tel: "1", mail: "m", a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 } }`)}] }`, "shop");
+    await p.screen("collections/shop/orders");
+    const one = (id, coll = "orders") => p.evaluate(async ([id, coll]) => { const d = (await cmd("shop", { find: coll, filter: { _id: id } })).cursor.firstBatch[0]; return d ? show(d) : null }, [id, coll]), value = k => `#xdoc [data-value='${k}']`;
+    await p.waitForSelector("tr[data-row]");
+    await p.evaluate(() => act("doc", "1"));
+    // a field is found, and one is added in its place
+    await p.fill("#xdocq", "oslo");
+    same(await p.locator("#xdocfields [data-value]").count(), 1);
+    await p.fill("#xdocq", "");
+    await p.click("#xdocfields [data-act=xaddfield] >> nth=-1");
+    await p.fill(".x-new [name=name]", "total"); await p.keyboard.press("Enter");
+    await p.waitForSelector(".x-new .err:has-text('already')");
+    await p.fill(".x-new [name=name]", "note"); await p.keyboard.press("Enter");
+    await p.fill(value('["note"]'), "mine");
+    await p.fill(value('["status"]'), "paid");
+    await p.click("[data-act=xreview]");
+    await p.waitForSelector("dialog .p-diff ins:has-text('note')");
+    await p.click("dialog .end [data-act=cancel]");
+    // meanwhile someone else has changed it: both are kept, and where both changed the same the person chooses
+    await p.run(`{ update: "orders", updates: [{ q: { _id: 1 }, u: { $set: { status: "sent", total: 99 } } }] }`, "shop");
+    await p.click("#xsave [data-act=save]");
+    await p.waitForSelector("dialog .x-merge fieldset:has-text('sent')");
+    await p.shot("document-merge");
+    await p.check("dialog [value=theirs]");
+    await p.click("dialog .end button.main");
+    await p.toast("with the changes of both");
+    const now = await one(1);
+    same([/status: "sent"/.test(now), /total: 99/.test(now), /note: "mine"/.test(now)], [true, true, true]);
+    await p.click("[data-act=xclosedoc]");
+    // chosen documents are changed together, and it is undone; one that was changed since stays
+    for (const i of [2, 3, 4]) await p.evaluate(i => document.querySelector(`[data-mark="${i}"]`).click(), i);
+    await p.click("[data-act=bulkmarked]");
+    await p.selectOption(".bulk-row [name=does]", "$push"); await p.fill(".bulk-row [name=field]", "tags"); await p.fill(".bulk-row [name=value]", "vip");
+    await p.waitForSelector("#bulkseen ins:has-text('vip')");
+    await p.click("dialog .end button.main"); await p.toast("3 documents changed");
+    same(/tags: \["a", "vip"\]/.test(await one(3)), true);
+    await p.click("#toast [data-act=xundo]"); await p.toast("Undone");
+    same(/tags: \["a"\]/.test(await one(3)), true);
+    // a pipeline is tried by the server before it is run
+    await p.evaluate(() => ACT.xquery("{ total: { $gte: 18 } }", "")); await p.waitForFunction(() => D.rows?.length === 3);
+    await p.click(".bulk-open"); await p.click("#pop [data-act=bulkupdate]");
+    await p.click("[data-act=bulkway][data-arg=text]"); await p.fill("[name=change]", "[{ $set: { twice: { $multiply: ['$total', 2] } } }]");
+    await p.waitForSelector("#bulkseen ins:has-text('198')");
+    await p.click("dialog [data-act=cancel] >> nth=0");
+    // what was deleted comes back
+    await p.click(".bulk-open"); await p.click("#pop [data-act=bulkdelete]");
+    await p.fill("dialog [name=name]", "orders"); await p.click("dialog .end button.danger"); await p.toast("3 documents deleted");
+    same(await one(18), null);
+    await p.click("#toast [data-act=xundo]"); await p.toast("Undone");
+    same((await one(18)) != null, true);
+    await ended(p);
   },
 
   async "documents come in from JSON and CSV files, and all of them go out again"() {
@@ -1352,10 +1583,11 @@ const tests = {
     await p.selectOption("[name=place]", "shop.orders");
     same(await p.isVisible(".acts"), false);
     await p.selectOption("[name=write]", "own");
-    same(await p.locator("[name=may-drop] option").allTextContents(), ["No", "After approval"]);   // never without asking
-    await p.selectOption("[name=may-insert]", "allow");
-    await p.selectOption("[name=may-update]", "ask");
-    await p.selectOption("[name=may-delete]", "ask");
+    const mayBe = (k, t) => p.click(`[name=may-${k}] + .seg button:text-is('${t}')`);
+    same(await p.locator("[name=may-drop] + .seg button").allTextContents(), ["No", "Ask me"]);   // never without asking
+    await mayBe("insert", "Yes");
+    await mayBe("update", "Ask me");
+    await mayBe("delete", "Ask me");
     await p.shot("agents-may");
     await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the key now')");
@@ -1913,6 +2145,115 @@ const tests = {
     await p.waitForSelector("dialog .err:has-text('changed meanwhile')");
     await ended(p);
   },
+  async "what is moved can go back, and what is there already is seen before"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "c.txt", "in/a.txt", "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k, "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "in " + k });
+    });
+    const all = () => p.evaluate(async () => { const o = {}; for (const f of (await askFiles("list", { bucket: "one", flat: true })).files) o[f.key] = await (await fetch(fileUrl(f.key))).text(); return o }), first = await all(), pick = async (...names) => { for (const n of names) await p.check(`#fblist tr[data-key='${n}'] input`) };
+    await p.screen("files");
+    await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    // the place is found folder by folder, and each file that is there is named before anything moves
+    await pick("a.txt", "b.txt"); await p.click("[data-act=movefiles]");
+    await p.waitForSelector("#becomes:has-text('It is here now')");
+    await p.click("#places button:has-text('in/')");
+    await p.waitForSelector("#placepath b:text('in')"); await p.waitForSelector("#places button:has-text('deep/')");
+    same(await p.inputValue("dialog [name=name]"), "in/");
+    await p.waitForSelector("#placeclash:has-text('1 of 2 files is there already'):has-text('It is skipped')");
+    await p.check("dialog [name=over]"); await p.waitForSelector("#placeclash:has-text('It is replaced')"); await p.uncheck("dialog [name=over]");
+    await p.click("#placepath button:text('one')"); same(await p.inputValue("dialog [name=name]"), "");
+    await p.fill("dialog [name=name]", "in/de"); await p.waitForFunction(() => document.querySelectorAll("#places button").length === 1);
+    await p.fill("dialog [name=name]", "in/"); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('1 file moved'):has-text('This one stayed')");
+    same([await p.locator("#work [data-act=undowork]").count(), (await all())["in/b.txt"]], [1, "in b.txt"]);
+    await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('1 file moved back')");
+    same(await all(), first);
+    // the one that stayed can be replaced after all, and then there is no way back
+    await pick("a.txt"); await p.click("[data-act=movefiles]"); await p.fill("dialog [name=name]", "in/"); await p.waitForSelector("#placeclash:has-text('Nothing would be moved')"); await p.click("dialog button.main");
+    await p.click("[data-act=overwork]"); await p.waitForSelector("#work:has-text('1 file moved,')");
+    same([(await all())["in/a.txt"], await p.locator("[data-act=undowork]").count()], ["in a.txt", 0]);
+    await p.click("[data-act=openwork]"); await p.waitForSelector(".f-path b:text('in')");
+    // a folder goes back as a whole where nothing was before, and is not offered itself as a place
+    await p.click(".f-path a:text('one')"); await p.waitForSelector("#fblist tr[data-key='in/']"); const before = await all();
+    await pick("in/"); await p.click("[data-act=movefiles]"); await p.waitForSelector("#places button:has-text('other/')"); same(await p.locator("#places button").count(), 1);
+    await p.fill("dialog [name=name]", "other/"); await p.waitForSelector("#becomes:has-text('s3://one/other/in')"); await wait(500); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('2 files moved')"); await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('2 files moved back')");
+    same(await all(), before);
+    await ended(p);
+  },
+  async "the folders at the side lead the way, and files that are there can be kept"() {
+    const server = await serve(), p = await open(server), evil = "<img src=x>", dir = mkdtempSync(tmpdir() + "/clash-");
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async evil => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "a (2).txt", `in/${evil}/x.txt`, "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "old" });
+    }, evil);
+    await p.screen("files");
+    const tree = () => p.evaluate(() => [...document.querySelectorAll("#fbtree [role=treeitem]")].map(a => a.textContent.trim() + (a.getAttribute("aria-current") ? "*" : ""))), at = t => `#fbtree [role=treeitem]:has-text('${t}')`;
+    await p.waitForSelector(at("other"));
+    same(await tree(), ["one*", "in", "other"]);
+    await p.click(`${at("in")} .twist`); await p.waitForSelector(at("deep"));
+    same([await tree(), await p.locator("#fbtree img").count(), await p.evaluate(() => F.folder)], [["one*", "in", evil, "deep", "other"], 0, ""]);
+    await p.click(at("deep")); await p.waitForSelector("#fblist tr[data-key='in/deep/x.txt']");
+    same(await tree(), ["one", "in", evil, "deep*", "other"]);
+    // with the keyboard: to the left up, and folded
+    await p.focus(at("deep")); await p.keyboard.press("ArrowLeft"); same(await p.evaluate(() => document.activeElement.dataset.arg), "in/");
+    await p.keyboard.press("ArrowLeft"); await p.waitForFunction(() => document.querySelectorAll("#fbtree [role=treeitem]").length === 3); await p.keyboard.press("ArrowDown"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#fblist tr[data-key='other/y.txt']");
+    // a file is dropped on a folder there
+    await p.dragAndDrop("#fblist tr[data-key='other/y.txt'] .nm", at("in")); await p.click("dialog button.main"); await p.waitForSelector("#work:has-text('1 file moved')");
+    same(await p.evaluate(async () => (await askFiles("there", { bucket: "one", keys: ["in/y.txt"] })).keys), ["in/y.txt"]);
+    await p.click("[data-act=clearwork]");
+    await p.click("[data-act=treeshow]"); same([await p.isVisible("#fbtree"), await p.evaluate(() => localStorage.getItem("files-tree-shut"))], [false, "1"]); await p.click("[data-act=treeshow]"); same(await p.isVisible("#fbtree"), true);
+    // files of names that are there: both stay, or only the new one comes, or they are replaced
+    await p.click(at("one")); await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    const files = ["a.txt", "b.txt", "c.txt"].map(n => { writeFileSync(`${dir}/${n}`, "new " + n); return `${dir}/${n}` }), all = () => p.evaluate(async () => { const o = {}; for (const k of (await askFiles("list", { bucket: "one", prefix: "" })).files.map(f => f.key)) o[k] = await (await fetch(fileUrl(k))).text(); return o });
+    const old = { "a (2).txt": "old", "a.txt": "old", "b.txt": "old" };
+    await choose(p, files); await p.waitForSelector("dialog:has-text('2 of 3 files are there already')"); await p.shot("files-clash");
+    await p.check("dialog [name=way][value=skip]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('Uploads finished')");
+    same(await all(), { ...old, "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=both]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same(await all(), { "a (2).txt": "old", "a (3).txt": "new a.txt", "a.txt": "old", "b (2).txt": "new b.txt", "b.txt": "old", "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 1)); await p.click("dialog [data-act=upboth]"); await p.waitForSelector(".up:has-text('a (4).txt')"); await p.waitForSelector("#ups:has-text('1 of 1 file stored')");
+    // those that failed go again together
+    await p.route("**/file?*", r => r.abort());
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=new]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 uploads failed')");
+    await p.unroute("**/file?*"); await p.click("[data-act=retryups]"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same([(await all())["a.txt"], (await all())["b.txt"]], ["new a.txt", "new b.txt"]);
+    p.wrong = p.wrong.filter(w => !/ERR_/.test(w));
+    await ended(p);
+  },
+  async "a rule says which files it is for now"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "photos" });
+      F.bucket = "photos";
+      for (const k of ["logs/a.txt", "logs/b.txt", "keep/c.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x".repeat(2000) });
+    });
+    await settingsTab(p);
+    await p.click("[data-act=bsrule][data-arg='']");
+    await p.waitForSelector("#rlnow:has-text('leaves files alone')");
+    await p.click("dialog [data-act=rlready]:has-text('Delete files after 30 days')");
+    same([await p.inputValue("dialog [name=id]"), await p.inputValue("dialog [name=days]")], ["Delete old files", "30"]);
+    await p.waitForSelector("#rlnow:has-text('3 files'):has-text('None yet'):has-text('The first is deleted on')");
+    await p.waitForSelector("#rlwarn:has-text(\"can't be brought back\")");
+    await p.click("dialog [data-act=rlfolder]:has-text('logs/')");
+    same(await p.inputValue("dialog [name=prefix]"), "logs/");
+    await p.waitForSelector("#rlnow:has-text('2 files')"); same(await p.innerText("#rlwarn"), "");
+    // one day that is over: all go in the next run, and are named
+    await p.fill("dialog [name=days]", ""); await p.fill("dialog [name=date]", "2020-01-01");
+    await p.waitForSelector("#rlnow .much:has-text('2 files')"); await p.waitForSelector("#rlnow:has-text('logs/a.txt')"); await p.shot("settings-rule-now");
+    await p.fill("dialog [name=over]", "1"); await p.waitForSelector("#rlnow:has-text('0 files')");
+    await p.fill("dialog [name=over]", ""); await p.fill("dialog [name=date]", ""); await p.fill("dialog [name=days]", "30");
+    await p.click("dialog button.main"); await p.toast("Rule saved");
+    await p.waitForSelector(".rl-rule:has-text('logs/') .rl-line:has-text('After 30 days')");
+    await ended(p);
+  },
   async "texts, sound and films are shown, and nothing that is stored runs"() {
     const server = await serve(), p = await open(server), { all } = await samples();
     await p.waitForSelector(".tiles");
@@ -2187,6 +2528,90 @@ const tests = {
     await click("dialog button.danger");
     await p.toast("deleted");
     same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles), []);
+    await ended(p);
+  },
+  async "who can reach what, and what comes of rights before they are saved"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t), pwd = "another password";
+    await p.run('{ insert: "orders", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "notes", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "events", documents: [{ _id: 1 }] }', "analytics");
+    await p.run('{ createRole: "ordersReader", privileges: [{ resource: { db: "shop", collection: "orders" }, actions: ["find"] }], roles: [] }');
+    await p.run('{ createRole: "nested", privileges: [], roles: ["ordersReader"] }');
+    await p.run(`{ createUser: "clerk", pwd: "${pwd}", roles: ["nested"] }`);
+    await p.run(`{ createUser: "writer", pwd: "${pwd}", roles: [{ role: "readWrite", db: "shop" }, { role: "read", db: "analytics" }] }`);
+    await p.evaluate(() => own("keys", { do: "new", label: "Exporter", access: [{ db: "shop", coll: "orders", level: "write" }], limits: { seconds: 30, minute: 6000, once: 32 }, from: [] }));
+    await p.evaluate(() => own("agents", { do: "new", label: "Helper", access: [{ db: "shop", coll: "orders", hide: [], may: { insert: "ask", update: "off", delete: "off", create: "off", drop: "off" } }], limits: { seconds: 10, docs: 100, kb: 256, minute: 60, once: 2, writes: 100 }, from: [], perf: false, values: false, log: false, scans: false }));
+    // the page says what the server itself would answer
+    await p.screen("reach");
+    await p.selectOption("#reachdb", "shop");
+    const line = async who => (await p.locator(`#reach tr:has(b:text-is('${who}')) td:not(:first-child)`).allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.waitForSelector("#reach tr:has-text('Exporter')");
+    same(await line("admin"), ["Yes", "Yes", "Yes", "Yes", "root"]);
+    same(await line("writer"), ["Yes", "Yes", "Yes", "–", "readWrite"]);
+    same(await line("clerk"), ["Some", "–", "–", "–", "nested Only in orders"]);
+    same(await line("Exporter"), ["Some", "Some", "–", "–", "Its own access Only in orders"]);
+    same(await line("Helper"), ["Some", "Asks", "–", "–", "Its own access Only in orders"]);
+    await p.shot("reach");
+    await p.selectOption("#reachcoll", "orders");
+    await p.waitForFunction(() => document.querySelectorAll("#reach thead th").length === 5);
+    same(await line("clerk"), ["Yes", "–", "–", "nested"]);
+    await p.selectOption("#reachcoll", "notes");
+    await p.waitForFunction(() => !document.querySelector("#reach").innerText.includes("Exporter"));
+    same([(await line("clerk")).length, (await line("writer"))[1]], [0, "Yes"]);
+    await p.selectOption("#reachcoll", "");
+    await click("[data-act=reachcan][data-arg='2']");
+    same(await p.locator("#reach tbody .a-who b").allInnerTexts(), ["admin", "writer"]);
+    // the form of a user says what is added and what is taken away
+    const sum = async () => (await p.locator("dialog .c-sum li").allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.screen("users");
+    await click("tr:has-text('writer')"); await click("#side >> text=Edit access");
+    await p.waitForSelector("dialog .c-sum >> text=Nothing yet");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    same(await sum(), ["− Taken away: shop read and write", "+ Added: shop read"]);
+    await click("dialog [data-act=dropgrant] >> nth=1");
+    await p.waitForFunction(() => document.querySelectorAll("dialog .c-sum li").length === 3);
+    await p.shot("reach-user");
+    await click("dialog button.main"); await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "writer" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a new user starts from what another may do
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "second"); await p.fill("dialog [name=pwd]", pwd);
+    await p.selectOption("dialog [name=like]", { label: "What writer can do" });
+    await p.waitForFunction(() => document.querySelector("dialog .c-sum li")?.innerText.includes("shop"));
+    await p.selectOption("dialog [name=grantrole]", "dbOwner");
+    await p.waitForSelector("dialog .c-note:has-text('give others access')");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    await click("dialog button.main"); await p.toast("added");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "second" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a copy of a role, with a set of boxes at once
+    await p.screen("roles");
+    await click("tr[data-act=role]:has(td:first-child b:text-is('ordersReader'))"); await click("#side >> text=Make a copy");
+    await p.fill("dialog [name=role]", "ordersWriter");
+    await click("dialog [data-act=permset]:text-is('Read and write')");
+    await p.waitForSelector("dialog .c-sum li:has-text('insert, update, delete')");
+    same(await sum(), ["shop › orders read, insert, update, delete"]);
+    await click("dialog button.main"); await p.toast("created");
+    same(await p.evaluate(async () => (await look("admin", { rolesInfo: "ordersWriter", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, x.actions.filter(a => ["find", "insert", "update", "remove", "dropCollection"].includes(a)).sort().join()])), [["shop", "orders", "find,insert,remove,update"]]);
+    await ended(p);
+  },
+  async "the change log is narrowed, opened and downloaded"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t);
+    for (let i = 0; i < 3; i++) await p.run(`{ create: "c${i}" }`, "shop");
+    await p.run('{ createUser: "clerk", pwd: "another password", roles: [] }');
+    await p.screen("changes");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    await p.selectOption("#ckind", "build");
+    await p.waitForFunction(() => !document.querySelector("#changes").innerText.includes("Added a user"));
+    await p.waitForSelector("#changes tr:has-text('Created a collection')");
+    await click("#changes tr:has-text('Created a collection')");
+    await p.waitForSelector("#side h2:text-is('Created a collection')");
+    await p.shot("changes-one");
+    await click("#side [data-act=conly]");
+    await p.waitForSelector("#cchips >> text=admin");
+    await p.selectOption("#ckind", "access");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    const [file] = await Promise.all([p.waitForEvent("download"), click("[data-act=csave]")]), text = readFileSync(await file.path(), "utf8").trim().split("\r\n");
+    same([text[0], text.length > 1, text.slice(1).every(l => !l.includes("Created a collection"))], ["time,change,command,on,what,documents,by,program,address", true, true]);
+    await p.fill("#cfind", "nobody at all");
+    await p.waitForSelector("#changes >> text=No change matches");
     await ended(p);
   },
   async "rights for files are given on the page Users"() {
@@ -3602,6 +4027,13 @@ const tests = {
     // one that would never end
     const other = await open(server), endless = other.run(`{ find: "orders", filter: { $where: "while (true) {}" } }`, "shop").catch(e => e.message);
     await p.screen("connections");
+    // all about it, and about the program that it comes from
+    await p.click("tr:has-text('while (true)') [data-act=cxop]");
+    await p.waitForSelector("#cx-op:has-text('Waits for a lock')");
+    await p.click("#side [data-act=close]");
+    await p.click("[data-act=cxpick]:not([data-arg=all])");
+    await p.waitForSelector(".p-picks:has-text('1 operation')");
+    await p.click("[data-act=cxnone]");
     await p.click("tr:has-text('while (true)') [data-act=stop]");
     await p.shot("stop");
     await p.click("dialog button.danger, dialog button.main");
@@ -3619,15 +4051,18 @@ const tests = {
     await p.waitForSelector(".empty:has-text('Nobody is told yet')");
     await p.fill("[name=value_disk]", "1");
     await p.uncheck("[name=on_backup]");
-    await p.waitForSelector("#al-saved:has-text('Not saved yet')");
+    // what a limit would do shows before it is saved
+    await p.waitForSelector("#al-see-disk:has-text('Over the limit')");
+    await p.waitForSelector(".p-keep:has-text('2 changes not saved')");
     await p.click("[data-form=alrules] button.main");
     await p.toast("Saved");
     await p.waitForSelector("[data-almark=backup]:has-text('Off')");
-    same(await p.locator("#al-saved:has-text('Not saved')").count(), 0);
+    same(await p.locator(".p-keep:visible").count(), 0);
     await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
     await p.click("#pop [data-act=aladd][data-arg=webhook]");
     await p.fill("dialog [name=name]", "Desk");
     await p.fill("dialog [name=url]", "http://127.0.0.1:9/alerts");
+    await p.uncheck("dialog [name=test]");
     await p.click("dialog button.main");
     await p.click("dialog:has-text('Signing secret') button.main");
     // nobody listens there: the channel says so, and its menu changes it
@@ -3638,6 +4073,22 @@ const tests = {
     await p.click("#pop [data-act=aldelete]");
     await p.click("dialog button.danger");
     await p.waitForSelector(".empty:has-text('Nobody is told yet')");
+    // one for email asks in steps, and shows all of it before it is saved
+    await p.click(".head [aria-haspopup=menu], .empty [aria-haspopup=menu]");
+    await p.click("#pop [data-act=aladd][data-arg=email]");
+    await p.fill("dialog [name=host]", "127.0.0.1");
+    await p.fill("dialog [name=port]", "9");
+    await p.click("dialog .end button.main");
+    await p.fill("dialog [name=to]", "nobody");
+    await p.fill("dialog [name=from]", "kalkidb@example.com");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector("dialog .err:has-text('nobody is not an email address')");
+    await p.fill("dialog [name=to]", "ops@example.com, me@example.com");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector("dialog dd:has-text('ops@example.com, me@example.com')");
+    await p.shot("alerts-email");
+    await p.click("dialog .end button.main");
+    await p.waitForSelector(".al-went:has-text('Not delivered')");
     await ended(p);
   },
 
@@ -3685,10 +4136,29 @@ const tests = {
     await p.fill("dialog [name=host]", at(first));
     await p.click("dialog button.main");
     await p.click("[data-act=rsadd]", { timeout: 20000 });
+    await p.fill("dialog [name=host]", at(first));
+    await next(p);
+    await p.waitForSelector("dialog .err:has-text('is in the set already')");
     await p.fill("dialog [name=host]", at(second));
-    await p.click("dialog button.main");
+    await next(p, 2);
+    await p.waitForSelector("dialog :text('2 votes are no safer than 1')");
+    await next(p);
     await p.waitForSelector(`.y-node:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
     await p.shot("replica-set-two");
+    // a failure is only tried out, and the settings say what they would do
+    await p.click(`[data-act=rsfail][data-arg="${at(second)}"]`);
+    await p.waitForSelector(".y-outcome:has-text('Writes stop')");
+    await p.click("[data-act=rsfailnone]");
+    await p.click(`[aria-label="Actions for ${at(second)}"]`);
+    await p.click("#pop >> text=Settings");
+    await p.click("dialog [name=votes]");
+    await p.waitForSelector("#rs-effects:has-text('needs priority 0')");
+    await p.fill("dialog [name=priority]", "0");
+    await p.fill("dialog [name=tags]", "region: eu");
+    await p.waitForSelector("#rs-effects ins:has-text('tags.region: eu')");
+    await p.click("dialog button.main");
+    await p.toast("Saved.");
+    same(await p.evaluate(async () => { const m = (await look("admin", { replSetGetConfig: 1 })).config.members[1]; return [Number(m.votes), Number(m.priority), m.tags.region] }), [0, 0, "eu"]);
     await p.click(`[data-act=rsmember][data-arg="${at(second)}"]`);
     await p.waitForSelector("#side h3:text('Role in the set')");
     await p.click("#side [aria-label=Close]");
@@ -3699,6 +4169,26 @@ const tests = {
     await p.toast("removed");
     same(await p.locator(".y-node").count(), 1);
     await ended(p);
+  },
+
+  async "a secondary shows its documents and offers no changes"() {
+    const first = await serve("--replSet", "r"), second = await serve("--replSet", "r"), p = await open(first), at = s => `127.0.0.1:${s.port}`;
+    await p.waitForSelector("main .head h1");
+    p.refused = true;   // the set has no members yet
+    await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "${at(first)}" }] } }`);
+    await p.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary, null, { timeout: 20000 });
+    await p.run(`{ replSetReconfig: { _id: "r", version: 2, members: [{ _id: 0, host: "${at(first)}" }, { _id: 1, host: "${at(second)}", priority: 0 }] } }`);
+    await p.run('{ insert: "orders", documents: [{ _id: 1, status: "paid" }, { _id: 2, status: "open" }], writeConcern: { w: 2, wtimeout: 30000 } }', "shop");
+    const q = await open(second);
+    await q.waitForSelector("main .head h1");
+    for (const tab of ["", "/search", "/pipeline", "/fields", "/indexes", "/details"]) {
+      await q.screen("collections/shop/orders" + tab);
+      await q.waitForSelector(".x-head :text('Read only')");
+      same([tab, await q.locator("main .say.bad:visible").count(), await q.locator("main button:visible").evaluateAll(all => all.map(b => b.innerText.trim()).filter(t => /^(Add document|New index|New search index|Add rules|Delete)/.test(t)))], [tab, 0, []]);
+    }
+    await q.screen("collections/shop/orders");
+    same(await q.locator("tr[data-row]").count(), 2);
+    await ended(q); await ended(p);
   },
 
   async "a sharded cluster from its router"() {
@@ -3718,19 +4208,33 @@ const tests = {
     await p.fill("dialog [name=at]", `a/127.0.0.1:${shard.port}`);
     await p.click("dialog button.main");
     await p.toast("Shard a added");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, customer: ${i}, status: "${i % 3}" }`).join()}] }`, "shop");
     await p.click("[data-act=shshard]");
-    await p.fill("dialog [name=ns]", "shop.orders");
-    await p.fill("dialog [name=key]", "{ customer: 1 }");
-    await p.click("dialog button.main");
+    await p.click("[data-act=shpickns][data-arg='shop.orders']");
+    await next(p);
+    await p.fill("dialog [name=key]", "{ status: 1 }");
+    await p.waitForSelector("#sh-rate:has-text('Only 3 different values')");
+    await p.click("dialog [data-act=shkey][data-arg='{ customer: 1 }']");
+    await p.shot("sharding-key");
+    await next(p);
+    await p.waitForSelector("dialog :text('An index on the key is made first')");
+    await next(p);
     await p.toast("shop.orders is sharded");
     await p.click("tr[data-act=shcoll]");
-    await p.click("#side [aria-label='Actions for this chunk']");
+    await p.click("[aria-label='Actions for this chunk']");
     await p.click("#pop >> text=Split");
     await p.fill("dialog [name=at]", "{ customer: 10 }");
     await p.click("dialog button.main");
-    await p.waitForSelector("#side h3:text('2 chunks')");
+    await p.waitForSelector("h2:text('2 chunks')");
+    await p.locator("[data-chunk='0']").dispatchEvent("click");
+    await p.waitForSelector("#sh-on:has-text('From the beginning to 10')");
     await p.shot("sharding-chunks");
-    await p.click("#side [aria-label=Close]");
+    await p.click("#sh-on [data-act=shmerge]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("h2:text('1 chunk')");
+    await p.screen("sharding/shop.none");
+    await p.waitForSelector("text=shop.none isn't sharded");
+    await p.screen("sharding");
     await p.click("[role=switch][name=balancer]");
     await p.toast("Balancer off");
     await p.shot("sharding");

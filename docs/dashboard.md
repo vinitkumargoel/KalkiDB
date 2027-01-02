@@ -6,24 +6,24 @@ later, and also fits a phone. So far it has been tested in Chromium only.
 | Screen | What it shows and does |
 | --- | --- |
 | Overview | how programs reach the server; operations, response times, requests for files, network, connections, processor and memory, each with its chart, live or for up to 30 days (requests for files only live); health: what needs an index, room on the disk, the backup, stored files, the replica set and sign-in; the largest databases and buckets; the busiest collections |
-| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak or how it changed; the one you select is drawn large beside them. Below are charts of all else that the server counts, and the disk. [How to use it](#metrics) |
+| Metrics | operations, response time, failed commands, network, processor, memory and connections, each with its peak or how it changed; the one you select is drawn large beside them. Choose a part of the time, and the slow queries and errors of that moment stand below the chart. Further down are charts of all else that the server counts, and the disk. [How to use it](#metrics) |
 | Databases | the storage in use, and every database with its size and how often it was read and written. Each has a page of its own, `#databases/shop`, with its collections and with all of its indexes, also those that nothing has used for a day. The arrow beside a database shows its collections in the list. Here collections of all kinds (also time series, capped, clustered and views) and indexes are made, renamed, hidden and deleted, files imported and exported, and whole databases deleted. The forms show the same as a command for the shell; the one for an index also says which queries it helps, and whether another index does so already |
-| Collections | documents as a table, a list (usual on a phone) or JSON: filter by conditions or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, choose several to copy, export or delete; see how a query ran and what it read; update or delete all that a filter finds, with a form or as text, after it says how many and shows some of them before and after; search by words or for similar documents where there is an index for it; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines built of stages that can be moved, switched off and looked behind, or written as text, which ask before they write into a collection; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes, also those for [search and vector search](search.md); the rules that documents have to follow (a validator or $jsonSchema), with what they apply to and a count of stored documents that break them; sizes. Each collection and tab has its own address. Deleting a collection or a database needs its name typed |
+| Collections | documents as a table, a list (usual on a phone) or JSON: filter by conditions, by groups of them (any, all or none, also about one item of a list) with a count while one builds them, or by text, sort, choose columns, change a value with a double click or a whole document in the panel beside it, undo a change, look at all changes before saving, and put yours together with those that someone else made meanwhile; choose several to copy, change, export or delete; see how a query ran and what it read; update or delete all that a filter finds, with a form or as text, after it says how many and shows some of them before and after, and undo that for 10 seconds where it was up to 200 documents; search by words (any, all or a phrase) or for similar documents, also with a filter, where there is an index for it; import a JSON, JSON Lines or CSV file, and export everything that matches, however much it is; pipelines built of stages that are filled in as forms and can be dragged, switched off and looked behind, or written as text, which ask before they write into a collection; filters and pipelines saved under a name, per collection, in the browser; which fields 500 documents taken at random have, and how their values are spread; indexes, also those for [search and vector search](search.md); the rules that documents have to follow (a validator or $jsonSchema), with what they apply to and a count of stored documents that break them; sizes. Each collection and tab has its own address. On a secondary of a replica set documents can only be read. Deleting a collection or a database needs its name typed |
 | Buckets | [stored files](files.md): all buckets, who may read them and what takes the space; how storage is doing, and what programs asked for; the keys of programs, and how they connect. Select a bucket for its folders and files, their older versions, links for others, and its settings |
 | Event targets | [queues, databases and web addresses](event-targets.md) that are told when files change: how each is doing, a test, and a pause |
 | Console | a shell like mongosh in the browser: [what it can do](#console) |
 | Slow queries | the last 200 operations over 100 ms, or another limit: when each ran, what would save the most time, and for each query why it is slow, how the server runs it and [what it waited for](slow.md) |
-| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search, filters by kind and by part of the server, and [a file of a time frame](logs.md) |
-| Alerts | who is told by email, Slack or webhook when something is wrong, what is looked at, and [what has happened](alerts.md) |
-| Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it |
+| Logs | errors, slow queries and what the server said, of the last 15 minutes to 7 days, with a search, filters by kind, by part of the server and by any value in a line, what was written around a line, and [a file of a time frame](logs.md) |
+| Alerts | who is told by email, Slack or webhook when something is wrong, what is looked at, how close each number is to its limit right now, and [what has happened](alerts.md) |
+| Connections | which programs are connected, how many there were in the last minutes, and what runs now, with a way to stop it. A click on a program shows each of its connections |
 | Users | who may do what in which database and with stored files, and what that comes to; passwords, which it can also make for you |
 | Agents | AI agents: what waits for your approval; what each may see and change, its key, its limits, and [what it did and changed](mcp.md) |
 | API keys | programs that [use the database over HTTP](http.md): what each may do, its limits, when it was last used and when it ends |
 | Change log | [who changed what, and when](#change-log) |
-| Replication | the members of a replica set, which of them is the primary, how far behind the others are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary; a set can also be begun here |
-| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, move and split chunks, move a database, and zones; how much data and which part of each collection every shard has |
-| Backups | [the backup](backups.md) that is made all the time and the moments it can bring back, a button to back up now, copies in folders, [restoring](backups.md#restoring-into-a-running-server) into new databases, and the commands of `mongodump` |
-| Server | processor, memory and disk; which ports are open to whom; what to look at for its safety; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed |
+| Replication | the members of a replica set, which of them is the primary, how far behind the others are, and how many may fail. On the primary, members are added, removed and set up, and another one is made primary, and each change says first what it does to the set; what would happen when some members fail can be tried out; a set can also be begun here |
+| Sharding | at a router of a [sharded cluster](sharding.md): add and remove shards, turn the balancer on and off, shard a collection, with a sample of its documents saying how well a key would spread them, move a database, and zones; a page for each sharded collection with a map of its chunks, to move, split and merge them; how much data and which part of each collection every shard has |
+| Backups | [the backup](backups.md) that is made all the time and the moments it can bring back, a button to back up now, copies in folders, [restoring](backups.md#restoring-into-a-running-server) into new databases, also just before something was deleted, comparing them with today's and putting back what is missing, and the commands of `mongodump` |
+| Server | processor, memory and disk; which ports are open to whom; what to look at for its safety; a start command with other options, to copy; settings that change while it runs, and are [kept through restarts](#what-is-kept-through-a-restart); [the drives](drives.md) that stored files are spread over, and replacing one that has failed |
 
 **Search**, or `Ctrl K` (`⌘ K` on a Mac), goes to any page, collection or bucket by a part of its name, and forgives a wrong letter. It also runs commands such as "New
 collection", leads to a tab ("orders indexes"), shows a collection's size and last document before you open it, and finds a document in all collections by its `_id`.
@@ -137,7 +137,9 @@ has its own.
 ## Change log
 
 The page **Change log** says who changed what, when, and from where. It takes the right `getLog`, which `clusterMonitor` and `root` have.
-It is sorted by day, newest first, and has a search for a user, an action or a collection.
+It is sorted by day, newest first. A search finds a user, an action or a collection, and two lists narrow it to one kind of change and to a span of time. A line opens
+with all that was noted, and from there you see everything that the same user did, or that was done to the same collection. What is shown can be downloaded as CSV. The same
+thing done several times in a row is one line.
 
 - **Noted:** what a person changes on the dashboard, including documents and files; and from every program, the commands that change users,
   roles, collections, indexes, settings, query settings, certificates, drives, alerts, shards and the replica set, that make or end keys, that make or restore a
@@ -191,16 +193,19 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
 - **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list (the large view has the files around it in a strip), or press
   `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
+  In a wide window the folders are also a tree at the side, which you can hide. Files can be dropped on a folder there.
   The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
 - **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include
   subfolders" lists all files below a folder; without it, a folder with many pages is sorted by size or time one page at a time. In the order of
   names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
   looked at for every page, and after 10 seconds it says so and ends.
 - **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there
-  already stay, unless you say otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
+  already stay, unless you say otherwise, and the page says which ones before you begin. "Undo" takes a move back if nothing was replaced, until you
+  close its note. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
   type, the headers, your own words and tags.
 - **New folder** stores an empty file whose name ends with a slash, as the console of S3 does. The page doesn't list it, but programs see it.
-- **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
+- **Uploading** takes three files at a time, also whole folders that are dropped on the page. If files of the same names are there, you
+  replace them, skip them or keep both, and the page says so if the files need more room than the bucket's limit leaves. It goes on
   while you look at other pages, but ends when the tab is closed. Files over 32 MB are sent in parts: when the line breaks, the page tries again,
   and later choosing the same file again goes on where it stopped. So a file can be much larger than 5 GB.
 - **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
@@ -220,7 +225,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
   delete old files or move them, a limit, tags, webhooks, queues and databases that are told of changes, copies on other servers with how far each is, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
-  no rule says otherwise.
+  no rule says otherwise. A rule is shown as what happens to a file and after how many days. While you write one, the page
+  says how many files it is for now and which of them go in its next run. Tags are not looked at in that count.
 
 ## Roles of your own
 
@@ -230,6 +236,16 @@ them, or with "Edit access". A user with a role on one collection sees that data
 
 These are the roles of MongoDB, so `db.getRoles()` in mongosh lists them, and roles that were made there show up here. What the form doesn't
 edit, such as permissions on the server as a whole, is kept and can only be removed.
+
+A new role can start as a copy of another one, with **Make a copy** in the menu of a role.
+
+## Who can reach what
+
+The third tab of the page Users answers the question the other way around: choose a database, or one of its collections, and see every user, API key and agent that
+can read it, write to it or manage it. For users it is what the server itself works out from all of their roles, those inside other roles too, and the column **Through**
+names the roles that it comes from. S3 keys, and access to single buckets, are not in it. It takes the rights to see other users and roles, which `root` has.
+
+The forms for users, roles, keys and agents say at their end what comes of them, and for a change what is added and what is taken away, before anything is saved.
 
 ## What it costs
 

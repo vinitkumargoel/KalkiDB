@@ -209,7 +209,8 @@ backup has and how many of them were copied (`copiedBytes`). Percona's MongoDB h
 
 ## Restoring into a running server
 
-The dashboard does this under "Restore" on the page Backups, and so does a command:
+The dashboard does this under "Restore" on the page Backups. It lists what was deleted or changed in bulk in the last days, to go back to just before it, and afterwards
+puts back what today's data lacks. A command does the restoring too:
 
 ```js
 db.adminCommand({ restoreBackup: 1, before: ISODate("2026-12-26T14:05:00+05:30"), database: "shop", suffix: "_before" })

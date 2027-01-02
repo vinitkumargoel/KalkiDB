@@ -278,7 +278,7 @@ function adviceCard() {
 const Q_TABS = { queries: "Queries", operations: "Operations", waits: "Waiting" };
 const qTabs = () => `<div class="tabs" role="tablist" aria-label="Show">${Object.entries(Q_TABS).map(([k, t]) => `<button type="button" role="tab" data-act="qtab" data-arg="${k}" aria-selected="${Q.tab === k}">${t}${k === "waits" ? "" : ` <span class="q-n">${num(k === "queries" ? new Set(chosen().map(o => o.g)).size : chosen().length)}</span>`}</button>`).join("")}</div>`;
 const LASTS = { 0: "All that is kept", 5: "Last 5 minutes", 15: "Last 15 minutes", 60: "Last hour", 1440: "Last 24 hours" };
-const chips = () => Q.to ? `<button type="button" class="small q-chip" data-act="qtime" aria-label="Show the whole time again">${clockOf(Q.from)} to ${clockOf(Q.to)}${sign("close")}</button>` : '<span class="help q-hint">Drag over the chart to choose a time</span>';
+const chips = () => Q.to ? `<button type="button" class="small q-chip" data-act="qtime" aria-label="Show the whole time again">${clockOf(Q.from)} to ${clockOf(Q.to)}${sign("close")}</button>${sameTime(Q.from, Q.to, "slow-queries")}` : '<span class="help q-hint">Drag over the chart to choose a time</span>';
 const filters = () => `${searchBox("qtext", "Field, collection or program", Q.text)}
 <select data-change="qplace" aria-label="Collection"><option value="">All collections</option>${[...new Set([...D.slow.map(g => g.ns), ...Q.place ? [Q.place] : []])].sort().map(n => `<option ${n === Q.place ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
 <select data-change="qlast" aria-label="Time">${Object.entries(LASTS).map(([k, t]) => `<option value="${k}" ${+k === Q.last ? "selected" : ""}>${t}</option>`).join("")}</select>
@@ -387,9 +387,19 @@ function helpCard(g) {
   return "";
 }
 const runFacts = o => { const d = o.d; return facts([["Took", ms(o.y)], o.wait >= .1 && ["Waited", ms(o.wait)], d.planSummary && ["Plan", `<code>${esc(d.planSummary)}</code>`], ["Program", esc(d.appName || "Unnamed")], d.user && ["User", esc(d.user)], ["Address", esc(d.client || "")], d.responseLength != null && ["Answer", size(d.responseLength)], d.errMsg && ["Error", `<span class="err">${esc(d.errMsg)}</span>`]]) };
+/** One run beside the usual one: what was different when it took longer. Nothing for a query that ran once. */
+function runBeside(g, o) {
+  if (g.runs < 3) return "";
+  const half = f => quantile(g.ops.map(f).sort((a, b) => a - b), .5), rows = [["Took", x => x.y, ms], ["Waited", x => x.wait, ms], ["Documents read", x => Number(x.d.docsExamined || 0), num], ["Index keys read", x => Number(x.d.keysExamined || 0), num], [g.kind ? "Documents matched" : "Returned", x => backOf(x.d), num], ["Size of the answer", x => Number(x.d.responseLength || 0), size]].map(([name, f, say]) => ({ name, now: f(o), usual: half(f), say })).filter(x => x.now || x.usual);
+  const more = x => { const by = x.usual ? x.now / x.usual : x.now ? Infinity : 1; return by >= 1.5 ? `<span class="q-more1">${by > 99 ? "far more" : `${num(by, 1)} ×`}</span>` : by <= .67 ? `<span class="help">${x.now ? `${num(100 * (1 - by))}% less` : "none"}</span>` : '<span class="help">as usual</span>' };
+  const t = rows[0], why = t.now < 1.5 * t.usual ? "It took about as long as the others." : rows.slice(1).filter(x => x.now > 1.5 * x.usual).map(x => ({ Waited: "waited longer", "Documents read": "read more documents", "Index keys read": "read more of the index", "Size of the answer": "returned more" })[x.name]).filter(Boolean).slice(0, 2).join(" and ");
+  return `<div class="q-beside"><h3>Beside the typical run</h3><p class="help">${/^It took/.test(why) ? why : why ? `It took longer, and it ${why}.` : "It took longer for the same work, so the machine was probably busy."}</p>${table(["", ">This run", ">Typical", ">"], rows.map(x => `<tr><td>${x.name}</td><td class="n"><b>${x.say(x.now)}</b></td><td class="n">${x.say(x.usual)}</td><td class="n">${more(x)}</td></tr>`), "", "wideonly")}</div>`;
+}
+/** To the same moment on other pages. */
+const runElsewhere = o => { const t = `from=${Math.round(o.t - o.y - 60000)}&to=${Math.round(o.t + 60000)}`; return `<a class="btn small" href="#metrics/?${t}">Metrics at this time</a><a class="btn small" href="#logs/?${t}">Logs at this time</a>` };
 function runHtml(g) {
   const o = g.ops[Q.run] || g.ops[0], sh = shellOf(g, o.d);
-  return `<div class="head"><h2>The run at ${whenOf(o.t)}</h2></div><div class="q-run"><div class="q-code"><pre>${paint(bigQuery(o.d))}</pre>${btn("copy", "Copy", "small", sh && whole(o.d) ? sh : bigQuery(o.d))}</div>${runFacts(o)}</div>`;
+  return `<div class="head"><h2>The run at ${whenOf(o.t)}</h2><div class="row">${runElsewhere(o)}</div></div><div class="q-run"><div class="q-code"><pre>${paint(bigQuery(o.d))}</pre>${btn("copy", "Copy", "small", sh && whole(o.d) ? sh : bigQuery(o.d))}</div>${runFacts(o)}</div>${runBeside(g, o)}`;
 }
 function queryPage(g) {
   const one = (k, b, t) => `<div><span>${k}</span><b>${b}</b><span>${t}</span></div>`, all = D.slow.reduce((n, x) => n + x.sum, 0) || 1, who = [...g.ops.reduce((m, o) => m.set(o.d.appName || "Unnamed", (m.get(o.d.appName || "Unnamed") || 0) + 1), new Map())].sort((a, b) => b[1] - a[1]);
