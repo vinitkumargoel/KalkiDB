@@ -9,6 +9,9 @@ pub struct Split {
     pub(in crate::pipeline) skip: u32,
 }
 impl Step for Split {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

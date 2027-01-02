@@ -5,6 +5,7 @@ use super::wire::MOST;
 use crate::base::report;
 use crate::base::threads::STACK;
 use crate::base::work;
+use crate::commands::admin::guesses::household;
 use crate::commands::cmd::Server;
 use crate::doors::limits::Meter;
 use crate::doors::shares::Share;
@@ -16,22 +17,24 @@ use russh::{Channel, ChannelId, ChannelStream, Disconnect, Pty};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::time::{sleep, timeout};
 
-/// Connections at a time, and those of them that have not signed in: all, and from one address.
-const MOST_ALL: usize = 512;
+/// Connections at a time that have not signed in: all, and from one address.
 const MOST_NEW: usize = 128;
 const MOST_NEW_EACH: usize = 32;
-/// Sessions of SFTP, each with a thread: all, and those of one key or user. Each takes up to half a megabyte for what comes and goes, beside
-/// what is counted, so there are fewer of them on a small machine.
+/// Those that have: all, and those of one key or user.
+const MOST_IN: usize = 384;
+const MOST_IN_EACH: usize = 96;
+/// Sessions of SFTP, each with a thread: all, and those of one key or user. Each may come to need its stack beside what is counted, so there
+/// are fewer of them on a small machine, and it doesn't matter what sets the limit there.
 const SESSIONS: usize = 256;
 const SESSIONS_EACH: usize = 64;
-const SESSION: u64 = 4 << 20;
+const SESSION: u64 = STACK as u64;
 /// `has` are there now, and there is room for the stacks of `more`. A quarter of all is left to the other doors and the database,
 /// and half of the rest to other keys.
 fn sessions(machine: u64, has: usize, more: usize) -> (usize, usize) {
@@ -58,23 +61,26 @@ pub struct Door {
     rt: Handle,
     /// What passes on connections, and has to say first on each where it comes from.
     proxies: Proxies,
-    all: AtomicUsize,
     /// Connections passed on that have not said yet where they come from.
     asked: AtomicUsize,
     /// Those that have not signed in, by their address.
     new: Mutex<HashMap<IpAddr, usize>>,
+    /// Those that have, by the id of their guest.
+    known: Mutex<HashMap<String, usize>>,
     /// Sessions, by the id of their guest.
     sessions: Mutex<HashMap<String, usize>>,
 }
 impl Door {
     pub fn new(srv: Arc<Server>, config: Config, rt: Handle, proxies: Proxies) -> Door {
-        Door { srv, config: Arc::new(config), rt, proxies, all: AtomicUsize::new(0), asked: AtomicUsize::new(0), new: Mutex::default(), sessions: Mutex::default() }
+        Door { srv, config: Arc::new(config), rt, proxies, asked: AtomicUsize::new(0), new: Mutex::default(), known: Mutex::default(), sessions: Mutex::default() }
     }
 }
-/// One more under this name, if there may be one: so many of all names, and of this one.
+/// One more under this name, if there may be one: so many of all names, and of this one. Nobody gets more than he leaves to others, so that
+/// a few who take all they can get don't keep the next one out.
 fn enter<K: std::hash::Hash + Eq>(all: &Mutex<HashMap<K, usize>>, k: K, most: usize, each: usize) -> bool {
     let mut all = lock(all);
-    if all.values().sum::<usize>() >= most || all.get(&k).is_some_and(|n| *n >= each) {
+    let left = most.saturating_sub(all.values().sum());
+    if left == 0 || all.get(&k).is_some_and(|n| *n >= each.min(left)) {
         return false;
     }
     *all.entry(k).or_default() += 1;
@@ -96,22 +102,34 @@ struct Line {
     peer: Peer,
     /// It counts among the new ones.
     new: AtomicBool,
+    /// Whose it is, once it counts as that.
+    who: OnceLock<String>,
     /// Its sessions, and when the last one ended or it signed in.
     sessions: AtomicUsize,
     idle: Mutex<Instant>,
 }
 impl Line {
-    fn known(&self) {
+    /// It isn't a new one any more.
+    fn old(&self) {
         if self.new.swap(false, AcqRel) {
-            leave(&self.door.new, &self.peer.client);
+            leave(&self.door.new, &household(self.peer.client));
         }
+    }
+    /// It is that guest's from now on. False: he has too many of them.
+    fn known(&self, who: String) -> bool {
+        self.old();
         *lock(&self.idle) = Instant::now();
+        let ok = self.who.get().is_none() && enter(&self.door.known, who.clone(), MOST_IN, MOST_IN_EACH);
+        if ok {
+            _ = self.who.set(who);
+        }
+        ok
     }
 }
 impl Drop for Line {
     fn drop(&mut self) {
-        self.known();
-        self.door.all.fetch_sub(1, AcqRel);
+        self.old();
+        self.who.get().iter().for_each(|w| leave(&self.door.known, w));
     }
 }
 
@@ -152,12 +170,11 @@ pub async fn accept(door: Arc<Door>, l: TcpListener) {
 /// Lets a connection in that comes from there, if there is room.
 fn admit(door: &Arc<Door>, sock: TcpStream, from: SocketAddr) {
     let client = from.ip().to_canonical();
-    if door.all.fetch_add(1, AcqRel) >= MOST_ALL || !enter(&door.new, client, MOST_NEW, MOST_NEW_EACH) {
-        door.all.fetch_sub(1, AcqRel);
+    if !enter(&door.new, household(client), MOST_NEW, MOST_NEW_EACH) {
         return;
     }
     let server = sock.local_addr().map_or(client, |a| a.ip().to_canonical());
-    let line = Arc::new(Line { door: door.clone(), peer: Peer { addr: from.to_string(), client, server }, new: AtomicBool::new(true), sessions: AtomicUsize::new(0), idle: Mutex::new(Instant::now()) });
+    let line = Arc::new(Line { door: door.clone(), peer: Peer { addr: from.to_string(), client, server }, new: AtomicBool::new(true), who: OnceLock::new(), sessions: AtomicUsize::new(0), idle: Mutex::new(Instant::now()) });
     tokio::spawn(serve(line, sock));
 }
 /// What a tunnel says of where a connection comes from, without a byte of what follows. Inside, None: from the tunnel itself. Outside: it
@@ -226,8 +243,7 @@ impl Handler for Visitor {
         let found = tokio::task::spawn_blocking(move || Guest::sign_in(&srv, &peer, &user, &password)).await;
         match found {
             Ok(Ok(g)) => {
-                self.guest = Some(g);
-                self.line.known();
+                self.guest = Some(g).filter(|g| self.line.known(g.id()));
                 Ok(Auth::Accept)
             }
             r => {
@@ -237,6 +253,12 @@ impl Handler for Visitor {
                 Ok(Auth::reject())
             }
         }
+    }
+    async fn auth_succeeded(&mut self, session: &mut Session) -> Result<(), russh::Error> {
+        if self.guest.is_none() {
+            session.disconnect(Disconnect::TooManyConnections, "This key or user has too many connections here already.", "en")?;
+        }
+        Ok(())
     }
     async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), russh::Error> {
         if self.guest.is_some() {
@@ -413,7 +435,7 @@ mod tests {
     #[test]
     fn sessions_by_memory() {
         let any = |machine| sessions(machine, 3, usize::MAX);
-        assert_eq!([any(0), any(512 << 20), any(1 << 30), any(u64::MAX)], [(16, 8), (128, 64), (256, 64), (256, 64)]);
+        assert_eq!([any(0), any(512 << 20), any(1 << 30), any(u64::MAX)], [(16, 8), (32, 16), (64, 32), (256, 64)]);
     }
     #[test]
     fn one_key_leaves_stacks_to_others() {
@@ -435,6 +457,12 @@ mod tests {
         assert_eq!([message(&[]), message(&[0, 0, 0]), message(&[0, 0, 0, 2, 9])], [None, None, None]);
         assert_eq!(message(&[0, 0, 0, 2, 9, 8, 7]), Some(Some(&[9u8, 8][..])));
         assert_eq!([message(&[0; 4]), message(&[255; 4])], [Some(None), Some(None)]);
+    }
+    #[test]
+    fn there_is_a_place_for_the_next_one() {
+        let all = Mutex::new(HashMap::new());
+        let got: Vec<usize> = (0..8).map(|k| (0..999).take_while(|_| enter(&all, k, MOST_IN, MOST_IN_EACH)).count()).collect();
+        assert_eq!(got, [96, 96, 96, 48, 24, 12, 6, 3]);
     }
     #[test]
     fn places_are_given_back() {

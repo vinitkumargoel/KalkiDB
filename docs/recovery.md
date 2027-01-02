@@ -46,7 +46,8 @@ With `--backupTo`, [restore on a new machine](backups.md#the-machine-is-lost): a
 
 - **Fewer than half are lost:** nothing to do but start new ones with the same names. They fill themselves, a gigabyte in 3 seconds.
 - **Most are lost:** on a survivor, `cfg = rs.conf()`, take the lost ones out of `cfg.members`, then `rs.reconfig(cfg, {force: true})`. Add new ones back one at a
-  time. Writes that a majority had confirmed are there only if this survivor had them.
+  time. Writes that a majority had confirmed are there only if this survivor had them. First make sure that the
+  lost ones are switched off: members that were only cut off choose a primary among themselves, and when they can be reached again, one of the two sides loses what it confirmed. Empty the folders of the lost ones before they come back: what they alone had is not part of the set any more.
 - **A backup from before the oplog's start** is of no use for a member: it copies everything again.
 - **What a member had to undo** after a failover is in its folder under `rollback/`, as BSON.
 

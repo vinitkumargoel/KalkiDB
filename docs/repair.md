@@ -15,6 +15,16 @@ kalkidb --dbpath ./repaired
 The damaged directory is only read, never changed, so nothing gets worse and you can look at it again later. The new directory must be empty
 and needs about as much room as the documents and the stored files take. Stop the server first. Nothing of this runs in normal use.
 
+## A single damaged document
+
+A server that runs goes on when it finds one. Queries that need the document get an error that names it, and all others work. A member of a set whose other members have the data gets it from them by itself. Where there
+is no other member, either bring it back from a backup, or settle it by hand:
+
+- **Replace or delete it by its `_id`,** as in `replaceOne({_id: 7}, {...})` or `deleteOne({_id: 7})`. Other updates and deletes don't touch it, because nobody can tell whether they mean it.
+- **If its `_id` is damaged too,** the error says so. `deleteOne({_id: 7}, {hint: {$natural: 1}})` with the `_id` that the error shows takes it away, or copy the collection with `$out` and drop the old one.
+
+`validate` lists the damaged documents of a collection.
+
 ## What it saves
 
 - The newest intact version of every document, wherever it is in the files. Each record has a checksum, and the repair goes on behind a damaged one.

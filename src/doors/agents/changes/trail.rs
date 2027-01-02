@@ -1,5 +1,5 @@
 //! Reading and writing the trail, as the server itself. Like any collections, its two are copied to the other members.
-use crate::base::clock::now_ms;
+use crate::base::clock::careful;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::commands::cmd::Server;
@@ -161,7 +161,8 @@ pub(super) fn tidy(srv: &Server) -> Res<()> {
     if srv.repl.as_ref().is_some_and(|r| !r.primary()) || srv.db.any(&format!("admin.{WRITES}"))?.is_none() {
         return Ok(());
     }
-    let now = now_ms();
+    // (what is forgotten here is gone for good, and one that is ahead for a moment must not do that)
+    let now = careful();
     let open = doc(|o| o.doc("state", &doc(|o| o.raw(ARRAY, b"$in", &V::array(["waiting", "running"].map(V::str)).b))));
     for d in list(srv, WRITES, &open, &["run", "asked", "sample"], EMPTY, 0, 10_000)? {
         let time = |k: &str| get(&d, k.as_bytes()).filter(|e| e.t == DATE).map_or(0, |e| e.millis());

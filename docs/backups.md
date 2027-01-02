@@ -31,7 +31,7 @@ isn't mounted is noticed. It can also be [a bucket](#to-s3): `--backupTo s3://my
 
 - **It needs `--replSet`,** if only as a set of one member (then `rs.initiate()` once). Without it there is no log of changes, and only the full backups are made.
 - **A full backup sends only the data files that have changed** since the last one, and everything is compressed.
-- **Give all members of a replica set the same `--backupTo`,** if they can all reach it. One of them saves, and when it is lost, another goes on after one and a half minutes. Only what a majority has is saved, so a restore never brings back what a failover had undone.
+- **Give all members of a replica set the same `--backupTo`,** if they can all reach it. One of them saves, and when it is lost, another goes on after one and a half minutes. When it comes back with an empty data folder, another that still has all changes goes on at once, and nothing is missing. Only what a majority has is saved, so a restore never brings back what a failover had undone.
 - **When the place can't be reached,** the database goes on, says so, and catches up later. An `s3://` place that falls silent is noticed within about a minute. The log holds the last `--oplogSize` megabytes of changes (990). If more are
   written meanwhile, a new full backup is made, and the moments before it are missing.
 - **An older state of the data never spoils the backup.** When you start a server on restored data with the same `--backupTo`, it begins a new line there. The old one stays until you delete its folder in `lines/`.
@@ -128,8 +128,12 @@ kalkidb restore --from s3://my-bucket/a --before 1798293900:3 --dbpath /data/a \
 - **Transactions that were being committed at that moment** are settled by the shards themselves, in a few seconds after the start. In our tests it took 8 at most. Until then you may see them on one shard only.
 - **For a cluster `--before` takes a `ts`, not a time,** as each server has a clock of its own. `backup common --before <time>` turns one into the other. When the clocks don't agree, it goes by the one in the middle and says so.
 - **Read what `backup common` warns of.** It says when a shard that the cluster had at that moment is missing from the list, when a set has lost its newest changes, and when one is so far behind that it holds up all others.
-- **A name in `--hosts` that the cluster doesn't have** is an error at the config servers. A shard knows only those it has dealt with, and mentions the others.
+  Such a set is left out of the moment only if nothing of the cluster is missing without it.
+- **A name in `--hosts` that the cluster doesn't have** is an error at the config servers. A shard knows only those it has dealt with, and mentions the others. One that is left out keeps its old address, with a warning.
 - **After one set was restored alone,** older moments of the whole cluster can still be brought back: the commands that it prints name the right line of that set. The data remembers which moments it was brought back to, so what each set saved before and after is not mixed up.
+- **A shard that is restored alone to another address** doesn't take the place of the one that the cluster has by itself: it may be a copy that somebody only wants to look at. When it is to take it, run
+  `db.adminCommand({addShard: "b/new3:27018", name: "b"})` at a router after `rs.initiate()`, and don't start the old machine's server again. Config servers that are restored alone to another address
+  aren't followed by the shards either: restore the shards with `--hosts` too.
 - **With `--auth`,** sign in to the config servers with a user from the backup, such as your administrator, before `rs.initiate()`. The shards take it without one, from the same machine. Give all servers the key file they had, or one new one.
 - **You lose up to about 25 seconds,** as a set where nothing changes says only every 10 seconds that it is up to date. While all of them were being written to it was 10 to 15.
 

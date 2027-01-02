@@ -23,7 +23,9 @@ pub(super) fn settle(db: &Db, hosts: &[String], set: Option<&str>) -> Res<Settle
     if let Some(d) = &own {
         let at = move_to(db, hosts, IDENTITY, d, "config")?;
         known.push(set_of(&at).into());
-        notes.push(format!("This is the shard {}. It will look for the config servers at {at}.", opt_str(d, "shardName").unwrap_or("")));
+        let name = opt_str(d, "shardName").unwrap_or("");
+        notes.push(format!("This is the shard {name}. It will look for the config servers at {at}."));
+        notes.push(format!("If only this shard is restored, and to another address, the cluster goes on with the one it has until you run addShard for it, with the new address and name: \"{name}\"."));
     }
     let shards = shards(db)?;
     for d in &shards {
@@ -41,6 +43,13 @@ pub(super) fn settle(db: &Db, hosts: &[String], set: Option<&str>) -> Res<Settle
             return err(INTERNAL_ERROR, format!("--hosts names {}, which this cluster does not have. It has {}", others.join(", "), known.join(", ")));
         }
         notes.push(format!("--hosts also names {}, which this shard does not know of. The config servers do, if that is right.", others.join(", ")));
+    }
+    let left: Vec<&str> = shards.iter().filter_map(|d| opt_str(d, "host")).map(set_of).filter(|s| !hosts.iter().any(|h| set_of(h) == *s)).collect();
+    if !hosts.is_empty() && !left.is_empty() {
+        notes.push(format!(
+            "WARNING: --hosts does not say where {} is from now on, so this cluster uses it where it was. If a server of the old cluster still runs there, what is written here changes the data of that one too, and if none does, a part of the data is missing. Restore all shards",
+            left.join(", ")
+        ));
     }
     notes.push("If one of them has moved, restore with --hosts.".into());
     Ok(Settled { part: Some(if own.is_some() { "shard" } else { "config" }), notes })

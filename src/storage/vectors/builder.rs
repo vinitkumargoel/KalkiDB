@@ -171,11 +171,11 @@ fn tend(db: &Db, c: &Coll, specs: &[Spec], over: &AtomicBool) -> Res<()> {
         waits = 0;
         let Ok(mut all) = d.vectors.all.write() else { return Ok(()) };
         if left > 0 {
-            follow(&mut all, &d, &db.log, step, true);
+            follow(&mut all, &d, &db.log, step, (true, false));
         }
         let fresh = all.iter_mut().map(|c| c.sort(&d, &db.log, SORTS)).max().unwrap_or(0);
         settle(&mut all, &mut d.vectors.dull.lock().unwrap(), d.ids.len());
-        if left <= step && fresh == 0 {
+        if behind(&all, &d) == 0 && fresh == 0 {
             return Ok(());
         }
         drop(all);
@@ -234,10 +234,10 @@ fn begin(db: &Db, c: &Coll, spec: &Spec, over: &AtomicBool, cold: &mut log::Want
             fetch(cold);
             continue;
         }
-        let mut new = Codes::begin(spec, &d, &db.log);
         // searches have to go without while groups are made, so others come first
         let large = n >= LARGE && d.vectors.has(spec);
         drop(d);
+        let mut new = Codes::begin(spec, c, &db.log)?;
         if large && let Some(new) = &mut new {
             match group(db, c, new, n, over, cold)? {
                 Some(g) => new.groups = Some(g),
@@ -280,7 +280,13 @@ fn group(db: &Db, c: &Coll, new: &Codes, n: usize, over: &AtomicBool, cold: &mut
             fetch(cold);
             d = c.look()?;
         }
-        for doc in rids.filter_map(|r| d.doc(&db.log, r)) {
+        let mut since = Instant::now();
+        for rid in rids {
+            if since.elapsed() > super::SHORT {
+                drop(d);
+                (d, since) = (c.look()?, Instant::now());
+            }
+            let Some(doc) = d.doc(&db.log, rid) else { continue };
             if matches!(turned(&new.spec, &new.turn, doc, &mut v, &mut x), Has::One) && x.iter().all(|x| x.abs() < 1e15) {
                 all.extend(x.iter().zip(&*new.middle).map(|(x, m)| x - m));
             }

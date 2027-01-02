@@ -114,7 +114,7 @@ fn stats(srv: &Server, db: &Db, ns: &str, (host, shard): (&str, Option<&str>), w
         if has("storageStats") {
             let mut all = vec![];
             let a = all.begin();
-            admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all);
+            admin::stats_of(c, admin::scale(opt_doc(want, "storageStats")), &mut all)?;
             all.end(a);
             let x = o.begin_el(DOC, b"storageStats");
             let away = if shard.is_some() { crate::commands::cluster::cluster()?.orphans(srv, ns)? } else { 0 };

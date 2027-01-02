@@ -153,7 +153,9 @@ fn decide(srv: &Server, sess: &mut Session, by: &str, body: &[u8], yes: bool, o:
     }
     let of = |k: &str| opt_str(d, k).unwrap_or("");
     let run = get(d, b"run").filter(|r| r.t == BIN).map_or(EMPTY, |r| &r.v[5..]);
-    let (made, ended) = make(srv, sess, &Change { id, db: of("db"), coll: of("coll"), act: of("act"), run, until: None });
+    // (the agent is there, or nobody could have approved this)
+    let step = std::time::Duration::from_secs(Agent::with_id(&*srv.db.catalog()?, of("agent")).map_or(10, |a| a.seconds()) as u64);
+    let (made, ended) = make(srv, sess, &Change { id, db: of("db"), coll: of("coll"), act: of("act"), run, until: None, step });
     o.i64("done", made.done);
     o.i64("skipped", made.skipped);
     match made.trouble(ended) {

@@ -17,17 +17,18 @@ pub use builder::Builder;
 pub use code::cost;
 pub(super) use kept::{Waiting, leave, waiting};
 
+use crate::base::err::Res;
 use crate::base::work::{self, Share};
 use crate::search::def::{MOST_DIMENSIONS, Similarity};
 use crate::search::{text, vector};
 use crate::storage::log::{Log, Want};
-use crate::storage::store::Data;
+use crate::storage::store::{Coll, Data};
 use code::{Heads, Probe, Row, SIDE, Turn};
 use groups::{Groups, Rows};
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const TINY: bool = cfg!(feature = "tiny-segments");
 /// In smaller collections all documents are compared as fast.
@@ -36,6 +37,10 @@ pub const LEAST: usize = if TINY { 8 } else { 2048 };
 const LOOKS: usize = if TINY { 8 } else { 256 };
 /// Documents to look at under one lock.
 pub const STEP: usize = if TINY { 16 } else { 256 };
+/// So long it goes on under one lock, as writes wait for it: documents can be large, and looked at for many fields.
+const SHORT: Duration = Duration::from_millis(if TINY { 1 } else { 8 });
+/// A document that has taken so long is none that the bits are for: a search looks at it itself, and keeps its time limit there.
+const TIRES: Duration = Duration::from_millis(200);
 /// Changed documents that a search looks at again, or a 32nd of all. With more it compares all documents, and leaves these to the thread.
 const BEHIND: usize = if TINY { 48 } else { 4096 };
 /// Rows that a search goes through under one lock: about a millisecond.
@@ -109,32 +114,35 @@ fn turned(spec: &Spec, turn: &Turn, doc: &[u8], v: &mut Vec<f64>, out: &mut Vec<
             seen += x.map_or(0, |x| x.v.len() / 16);
             return seen < ITEMS;
         };
-        let by = if spec.similarity == Similarity::Cosine {
-            let square = vector::dot(v, v);
-            if square == 0.0 {
-                return seen < ITEMS; // it has no direction
-            }
-            1.0 / square.sqrt()
-        } else {
-            1.0
+        let (one, by) = match spec.similarity {
+            Similarity::Cosine => match vector::direction(v) {
+                Some(d) => d,
+                None => return seen < ITEMS,
+            },
+            _ => (v[..].into(), 1.0),
         };
         if matches!(has, Has::One) {
             has = Has::More;
             return false;
         }
         has = Has::One;
-        turn.turn(v, by, out);
+        turn.turn(&one, by, out);
         seen < ITEMS
     });
     if ended { has } else { Has::More }
 }
 impl Codes {
     /// Begins with a look at some documents, spread over the collection. None: they have no vectors.
-    fn begin(spec: &Spec, d: &Data, log: &Log) -> Option<Codes> {
+    fn begin(spec: &Spec, c: &Coll, log: &Log) -> Res<Option<Codes>> {
+        let (mut d, mut since) = (c.look()?, Instant::now());
         let (n, turn) = (d.ids.len(), Turn::new(spec.dims));
         let (mut v, mut x, mut found) = (vec![], vec![], 0);
         let mut sum = vec![0.0f64; code::bits(spec.dims)];
-        for rid in Codes::looks(d) {
+        for rid in Codes::looks(&d).collect::<Vec<_>>() {
+            if since.elapsed() > SHORT {
+                drop(d);
+                (d, since) = (c.look()?, Instant::now());
+            }
             // the next one that has a vector, if that is not far
             let near = (rid..n as u32).take(n / LOOKS + 1).filter_map(|r| d.doc(log, r)).take(8);
             if near.into_iter().any(|doc| matches!(turned(spec, &turn, doc, &mut v, &mut x), Has::One) && x.iter().all(|x| x.is_finite())) {
@@ -143,10 +151,8 @@ impl Codes {
             }
         }
         let middle: Vec<f32> = sum.iter().map(|s| (s / found as f64) as f32).collect();
-        if found == 0 || !middle.iter().all(|x| x.is_finite()) {
-            return None;
-        }
-        Some(Codes::of(spec.clone(), turn, middle, n))
+        let of_use = found > 0 && middle.iter().all(|x| x.is_finite());
+        Ok(of_use.then(|| Codes::of(spec.clone(), turn, middle, n)))
     }
     /// Where it looks first. Many places may have no document, once most of them have been deleted.
     fn looks(d: &Data) -> impl Iterator<Item = u32> {
@@ -162,8 +168,8 @@ impl Codes {
         rows * (code::bits(dims) / 8 + size_of::<Row>())
     }
     /// Takes what a document has now, in the row after the last or in one that is there. `sorts`: finds its group at once, which takes
-    /// several times as long.
-    fn put(&mut self, i: usize, sorts: bool, doc: Option<&[u8]>, v: &mut Vec<f64>, x: &mut Vec<f32>) {
+    /// several times as long. `tires`: to look at this document takes too long.
+    fn put(&mut self, i: usize, (sorts, tires): (bool, bool), doc: Option<&[u8]>, v: &mut Vec<f64>, x: &mut Vec<f32>) {
         let (block, lane, size) = (i / SIDE, i % SIDE, self.size());
         if i == self.rows {
             self.rows += 1;
@@ -176,7 +182,7 @@ impl Codes {
         }
         let mut bits = [0; MOST_DIMENSIONS as usize / 64];
         let bits = &mut bits[..self.middle.len() / 64];
-        let new = match doc.map_or(Has::Nothing, |d| turned(&self.spec, &self.turn, d, v, x)) {
+        let new = match doc.map_or(Has::Nothing, |d| if tires { Has::More } else { turned(&self.spec, &self.turn, d, v, x) }) {
             Has::Nothing => Row::NONE,
             Has::One => code::encode(x, &self.middle, self.spec.similarity, bits),
             Has::More => Row::ODD,
@@ -218,7 +224,11 @@ impl Codes {
         let Some(g) = &mut self.groups else { return 0 };
         let mut rows = Rows { g, bits: &mut self.bits, heads: &mut self.heads, size };
         let fresh = rows.g.fresh();
+        let begun = Instant::now();
         for _ in 0..most.min(rows.g.lists[fresh].rows) {
+            if begun.elapsed() > SHORT {
+                break;
+            }
             let l = &rows.g.lists[fresh];
             let rid = rows.g.rids[l.blocks[l.blocks.len() - 1] as usize * SIDE + (l.rows - 1) % SIDE] as usize;
             rows.remove(rid);
@@ -320,18 +330,23 @@ fn next(all: &[Codes], d: &Data, most: usize) -> Vec<u32> {
     }
     list
 }
-/// Has all of them look at up to `most` documents that have changed or are new. `sorts`: for those in the making it finds the groups at
-/// once.
-fn follow(all: &mut Vec<Codes>, d: &Data, log: &Log, mut most: usize, sorts: bool) {
+/// Has all of them look at up to `most` documents that have changed or are new, for a short while unless nobody waits (`whole`). `sorts`: for those in
+/// the making it finds the groups at once.
+fn follow(all: &mut Vec<Codes>, d: &Data, log: &Log, mut most: usize, (sorts, whole): (bool, bool)) {
     if lost(all, d) {
         all.clear();
     }
+    let begun = Instant::now();
+    let over = || !whole && begun.elapsed() > SHORT;
     let (mut v, mut x) = (vec![], vec![]);
     while most > 0
+        && !over()
         && let Some(rid) = d.ids.vectors.take()
     {
-        let doc = d.doc(log, rid);
-        all.iter_mut().filter(|c| (rid as usize) < c.rows).for_each(|c| c.put(rid as usize, false, doc, &mut v, &mut x));
+        let (doc, since) = (d.doc(log, rid), Instant::now());
+        for c in all.iter_mut().filter(|c| (rid as usize) < c.rows) {
+            c.put(rid as usize, (false, since.elapsed() > TIRES), doc, &mut v, &mut x);
+        }
         most -= 1;
     }
     let n = d.ids.len();
@@ -354,9 +369,12 @@ fn follow(all: &mut Vec<Codes>, d: &Data, log: &Log, mut most: usize, sorts: boo
             if let Some(o) = d.ids.off((i + 4).min(n - 1) as u32) {
                 log.soon(o);
             }
-            c.put(i, sorts && !c.made, d.doc(log, i as u32), &mut v, &mut x);
+            if over() {
+                break;
+            }
+            c.put(i, (sorts && !c.made, false), d.doc(log, i as u32), &mut v, &mut x);
         }
-        most -= to - from;
+        most -= c.rows - from;
         c.tally();
     }
     d.ids.vectors.reach(all.iter().map(|c| c.rows).max().unwrap_or(0) as u32);
@@ -389,8 +407,15 @@ impl Vectors {
         if behind > 0 {
             return Ready::Soon;
         }
-        let (mut x, by) = (vec![], if spec.similarity == Similarity::Cosine { 1.0 / vector::dot(q, q).sqrt() } else { 1.0 });
-        c.turn.turn(q, by, &mut x);
+        let mut x = vec![];
+        let (q, by) = match spec.similarity {
+            Similarity::Cosine => match vector::direction(q) {
+                Some(d) => d,
+                None => return Ready::No,
+            },
+            _ => (q.into(), 1.0),
+        };
+        c.turn.turn(&q, by, &mut x);
         let order = c.groups.as_ref().map_or(vec![], |g| {
             let v: Vec<f32> = x.iter().zip(&*c.middle).map(|(x, m)| x - m).collect();
             g.order(&v, &c.middle, spec.similarity)
@@ -409,7 +434,7 @@ impl Vectors {
         if !waited && d.lacks(log, list.into_iter(), want) {
             return false;
         }
-        follow(&mut all, d, log, STEP, false);
+        follow(&mut all, d, log, STEP, (false, false));
         true
     }
     /// Goes through a part of the rows. `only`: a bit for each record that is wanted. `seen` counts the wanted ones, in groups. False: these

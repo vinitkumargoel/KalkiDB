@@ -352,14 +352,21 @@ fn beside_threads() -> u64 {
 /// How many such threads there is room for. Whoever gives out places that cost a thread goes by this too: else one who takes many has all the
 /// stacks there can be long before he has his part of the places, and nobody else gets any.
 pub fn threads_to_come() -> usize {
-    stacks(beside_threads())
+    stacks(beside_threads()).min(threads_left(threads() / 4))
 }
 /// The same for what is over soon, as an answer to a request is: with what otherwise stays free for the indexes.
 pub fn threads_at_most() -> usize {
-    stacks(0)
+    stacks(0).min(threads_left(0))
 }
 fn stacks(beside: u64) -> usize {
-    crate::base::sys::data_room().map_or(usize::MAX, |n| (n.saturating_sub(beside) / crate::base::threads::STACK as u64) as usize)
+    [sys::data_room(), sys::commit_room()].into_iter().flatten().min().map_or(usize::MAX, |n| (n.saturating_sub(beside) / crate::base::threads::STACK as u64) as usize)
+}
+/// How many more there may be by number, with so many left to others.
+fn threads_left(beside: usize) -> usize {
+    match threads() {
+        usize::MAX => usize::MAX,
+        n => n.saturating_sub(beside).saturating_sub(sys::threads().max(0) as usize),
+    }
 }
 /// Sets how much memory indexes may take before documents that need more are refused. 0: any amount.
 pub fn limit_indexes(bytes: u64) {

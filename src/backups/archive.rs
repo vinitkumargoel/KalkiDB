@@ -34,8 +34,11 @@ use std::sync::Arc;
 
 /// The newest form of an archive that this program knows.
 const FORMAT: i64 = 1;
-/// The field of a line for `Line::back`.
+/// The fields of a line for `Line::back`: the moments, and, if one of them isn't the first try, the number of each.
 pub(super) const BACK: &str = "back";
+pub(super) const TRIES: &str = "tries";
+/// The field of a list of shards for `Archive::right_until`.
+pub(super) const UNTIL: &str = "until";
 /// The field for it in the document of the writer.
 pub(super) const WHOLE: &str = "filesUpTo";
 
@@ -106,6 +109,13 @@ impl Leap {
         self.after < ms && ms <= self.before
     }
 }
+/// A moment that data was brought back to, as an optime, and how many times that had been done with this set, this time included: whoever is not
+/// content with what came after it does it again.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Back {
+    pub(super) to: u64,
+    pub(super) again: u32,
+}
 /// One history of a database.
 pub(super) struct Line {
     pub(super) id: String,
@@ -115,8 +125,10 @@ pub(super) struct Line {
     pub(super) began: i64,
     /// Lines are numbered as they begin, whatever the clocks say. 0: of an older version, which didn't.
     pub(super) number: u64,
-    /// The moments, as optimes, that its data and what that was restored from had been brought back to. None: an older version didn't say.
-    pub(super) back: Option<Vec<u64>>,
+    /// The moments that its data and what that was restored from had been brought back to. None: an older version didn't say.
+    pub(super) back: Option<Vec<Back>>,
+    /// The last change from before it. 0: an older version didn't say.
+    pub(super) first: u64,
     /// What it is in a sharded cluster: "shard" or "config". Empty: it is not in one.
     pub(super) part: String,
 }
@@ -286,13 +298,16 @@ impl Archive {
                 name: opt_str(&d, "name").unwrap_or("").into(),
                 part: opt_str(&d, "part").unwrap_or("").into(),
                 number: opt_int(&d, "number", 0) as u64,
-                back: get(&d, BACK.as_bytes()).map(|l| l.items().map(|e| rd64(e.v)).collect()),
+                back: get(&d, BACK.as_bytes()).map(|l| {
+                    let tries: Vec<u32> = get(&d, TRIES.as_bytes()).iter().flat_map(|t| t.items()).map(|e| e.as_i64().unwrap_or(1) as u32).collect();
+                    l.items().enumerate().map(|(i, e)| Back { to: rd64(e.v), again: tries.get(i).copied().unwrap_or(1) }).collect()
+                }),
+                first: get(&d, b"first").map_or(0, |e| rd64(e.v)),
                 began: get(&d, b"began").map(|e| rd64(e.v) as i64).unwrap_or(0),
                 id,
             });
         }
-        v.sort_by(|a, b| (a.number, a.began, &a.id).cmp(&(b.number, b.began, &b.id)));
-        Ok((v, bad))
+        Ok((in_order(v), bad))
     }
     /// Sees to it that the place still is what it was: somebody may have emptied it, or taken away what the rest needs.
     pub(super) fn still(&self, line: &str) -> io::Result<()> {
@@ -321,6 +336,10 @@ impl Archive {
         let mut v: Vec<(u64, String)> = self.vault.place.list(&format!("lines/{line}/shards/"))?.into_iter().filter_map(|i| Some((read_place(i.name.rsplit('/').next()?)?.ts, i.name))).collect();
         v.sort();
         Ok(v)
+    }
+    /// Up to when the list before this one was still right. None: an older version didn't say.
+    pub(super) fn right_until(&self, list: &str) -> Option<u64> {
+        get(&self.vault.get_doc(list).ok()?, UNTIL.as_bytes()).map(|e| rd64(e.v))
     }
     /// The names of the shards' sets in one of these, or in another object that says so.
     pub(super) fn shards_in(&self, name: &str) -> io::Result<BTreeSet<String>> {
@@ -386,6 +405,18 @@ impl Archive {
     pub(super) fn whole(&self, line: &str) -> Option<Stamp> {
         whole_of(&self.vault.get_doc(&writer_of(line)).ok()?)
     }
+}
+/// Lines as they began. Those of an older version, which gave no numbers and may have been started again in between, are placed among the others by
+/// their time.
+fn in_order(v: Vec<Line>) -> Vec<Line> {
+    let (mut all, mut old): (Vec<Line>, Vec<Line>) = v.into_iter().partition(|l| l.number > 0);
+    all.sort_by(|a, b| (a.number, a.began, &a.id).cmp(&(b.number, b.began, &b.id)));
+    old.sort_by(|a, b| (a.began, &a.id).cmp(&(b.began, &b.id)));
+    for l in old {
+        let at = all.iter().rposition(|x| x.began <= l.began).map_or(0, |i| i + 1);
+        all.insert(at, l);
+    }
+    all
 }
 pub(super) struct Ahead {
     archive: Arc<Archive>,

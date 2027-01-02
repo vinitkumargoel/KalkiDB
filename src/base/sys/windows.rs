@@ -536,6 +536,10 @@ pub fn own_memory() -> u64 {
 pub fn data_room() -> Option<u64> {
     None
 }
+/// What the system can still promise, where it counts that. None: it doesn't.
+pub fn commit_room() -> Option<u64> {
+    None
+}
 pub fn free_memory() -> Option<u64> {
     Some(status().ullAvailPhys)
 }

@@ -109,6 +109,8 @@ pub struct Temp {
     at: Arc<dyn Elsewhere>,
     db: String,
     name: String,
+    /// Its id. One that somebody removed comes back with the next documents, but as another one, without indexes or options.
+    uuid: Option<V<'static>>,
     /// How many documents it was given.
     n: i64,
     /// What the one it is to replace was like.
@@ -186,7 +188,8 @@ impl Temp {
                 o.doc("timeseries", s);
             }
         }))?;
-        let t = Temp { at: at.clone(), db: db.into(), name, n: 0, old: look };
+        let mut t = Temp { at: at.clone(), db: db.into(), name, uuid: None, n: 0, old: look };
+        t.uuid = t.id()?;
         let specs: Vec<V> = t.old.1.iter().filter(|d| opt_str(d, "name") != Some("_id_")).map(|d| V::own(DOC, crate::storage::index::to_copy(d))).collect();
         if old.is_some() && !specs.is_empty() {
             at.command(db, &doc(|o| {
@@ -195,6 +198,9 @@ impl Temp {
             }))?;
         }
         Ok(t)
+    }
+    fn id(&self) -> Res<Option<V<'static>>> {
+        Ok(listed(&*self.at, &self.db, &self.name)?.and_then(|d| get(opt_doc(&d, "info"), b"uuid").map(|u| V::own(u.t, u.v.to_vec()))))
     }
     pub fn add<'a>(&mut self, docs: impl Iterator<Item = &'a [u8]>) -> Res<()> {
         let concern = self.at.write_concern();
@@ -210,8 +216,9 @@ impl Temp {
     pub fn done(mut self, coll: &str) -> Res<()> {
         // a new primary drops such collections, and what came after that made a new one
         let d = self.at.command(&self.db, &doc(|o| o.str("count", &self.name)))?;
-        if opt_int(&d, "n", -1) != self.n {
-            return err(NOT_PRIMARY, "the collection being filled was dropped by a new primary");
+        let now = self.id()?;
+        if opt_int(&d, "n", -1) != self.n || now.as_ref().map(|v| &v.b) != self.uuid.as_ref().map(|v| &v.b) {
+            return err(NOT_PRIMARY, "the collection being filled was dropped meanwhile, as a new primary does, or a shard when nothing comes for a day");
         }
         if look(&*self.at, &self.db, coll)? != self.old {
             return changed(&format!("{}.{coll}", self.db));

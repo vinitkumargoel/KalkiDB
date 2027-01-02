@@ -33,7 +33,7 @@ fn change(db: &Db, c: &Coll, d: &mut Changing, r: &Rec, p: Place) {
     if *c.ns == *RANGES
         && let Some(f) = db.marked.get()
     {
-        f(if r.kind == PUT { opt_str(r.data, "nss") } else { None }, p.ts);
+        f(if r.kind == PUT { Some(r.data) } else { None }, p.ts);
     }
     let go = |d: &mut Changing| {
         let put = |_, _, _: &[u8]| Ok(p);
@@ -194,6 +194,7 @@ impl Applier {
                 }
                 for x in new {
                     c.build_index(&db.log, crate::storage::index::Def::parse(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
+                    crate::base::work::hurt().into_iter().for_each(|off| db.found_hurt(off));
                 }
             }
         }
@@ -202,6 +203,14 @@ impl Applier {
         ids.sort_unstable();
         ids.dedup();
         let old: Vec<Arc<Coll>> = ids.iter().filter_map(|&id| self.coll(db, id)).collect();
+        if let (Some((d, _)), Some(f)) = (&delta, db.leaves.get()) {
+            // The name may pass to another one at once, as after an $out: then a query finds the one or the other. A copy that resharding has
+            // made is only a part, though
+            let part = |ns: &str| old.iter().any(|c| c.ns.contains(".system.resharding.") && d.colls.get(&c.id).is_some_and(|x| x.0.ns == ns));
+            let taken = |ns: &str| d.colls.values().any(|x| x.0.ns == ns);
+            let goes = |c: &Coll| d.drop.contains(&c.id) || d.colls.get(&c.id).is_some_and(|x| x.0.ns != c.ns);
+            old.iter().filter(|c| goes(c) && (!taken(&c.ns) || part(&c.ns))).for_each(|c| f(&c.ns, &c.uuid));
+        }
         let mut data: HashMap<u32, Changing> = HashMap::new();
         for c in &old {
             data.insert(c.id, if delta.is_some() { db.take(c)? } else { db.take_docs(c)? });

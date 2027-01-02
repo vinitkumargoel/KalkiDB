@@ -242,7 +242,15 @@ impl Feed for Oplog {
         if let Some(v) = &mut self.back {
             let Some((from, to)) = v.pop() else { return Ok(Fed::End) };
             let mut r = if from <= env.db.log.floor().1 { Reader::oldest(env.db) } else { Reader::after(env.db, from)? };
-            let docs = r.some(env.db, to, usize::MAX)?;
+            let docs = match r.some(env.db, to, usize::MAX) {
+                // (what is newer than the damaged one comes first)
+                Err(e) if e.code == DAMAGED && to - from > 1 => {
+                    let middle = from + (to - from) / 2;
+                    v.extend([(from, middle), (middle, to)]);
+                    return Ok(Fed::More);
+                }
+                r => r?,
+            };
             docs.iter().rev().for_each(|d| out.extend_from_slice(d));
             return Ok(if v.is_empty() { Fed::End } else { Fed::More });
         }

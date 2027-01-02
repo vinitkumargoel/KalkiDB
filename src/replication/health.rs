@@ -66,6 +66,7 @@ impl Repl {
     /// wait until the next look.
     pub(super) fn recover<'a>(&'a self, srv: &Arc<Server>, st: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>, Duration> {
         let reigns = st.role == Role::Primary && st.election.catching.is_none();
+        srv.db.others.store(crate::commands::params::on("resyncAutomatically") && self.spared(&st), Relaxed);
         if st.health.stuck.is_some() {
             return if reigns { self.hand_over_stuck(srv, st) } else { Ok(st) };
         }

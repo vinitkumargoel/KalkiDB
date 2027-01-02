@@ -26,8 +26,8 @@ pub(super) fn index_sizes(d: &Data) -> Vec<(String, i64)> {
 fn put_num(o: &mut Vec<u8>, k: &str, n: i64, scale: i64) {
     o.int(k, n / scale.max(1));
 }
-pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
-    let d = c.read();
+pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) -> Res<()> {
+    let d = c.look()?;
     o.str("ns", &c.ns);
     put_num(o, "size", d.bytes as i64, scale);
     if c.options().series.is_some() {
@@ -59,6 +59,7 @@ pub fn stats_of(c: &Coll, scale: i64, o: &mut Vec<u8>) {
     o.end(x);
     put_num(o, "totalSize", total + disk(&d), scale);
     o.int("scaleFactor", scale);
+    Ok(())
 }
 /// The size of the oplog, which is the log that the data itself is in.
 pub fn log_stats(db: &Db, scale: i64, o: &mut Vec<u8>) {
@@ -119,10 +120,13 @@ pub(super) fn coll_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     match cx.srv.db.coll(&ns)? {
         Some(c) if crate::base::cluster_part::part() == crate::base::cluster_part::Part::Shard => {
             let away = crate::commands::cluster::cluster()?.orphans(cx.srv, &ns)?;
-            let all = doc(|x| stats_of(&c, scale, x));
+            let mut all = vec![];
+            let d = all.begin();
+            stats_of(&c, scale, &mut all)?;
+            all.end(d);
             iter(&all).for_each(|e| if e.key == b"numOrphanDocs" { o.int("numOrphanDocs", away) } else { o.el(&e) });
         }
-        Some(c) => stats_of(&c, scale, o),
+        Some(c) => stats_of(&c, scale, o)?,
         None if ns == "local.oplog.rs" && cx.srv.db.log.replicated() => {
             o.str("ns", &ns);
             log_stats(&cx.srv.db, scale, o);
@@ -155,7 +159,7 @@ pub(super) fn db_stats(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     objs += views.len() as i64;
     data += views.iter().map(|v| v.len() as i64).sum::<i64>();
     for c in colls(&cx.srv.db, cx.db)?.into_iter().filter(|c| !c.is_view()) {
-        let d = c.read();
+        let d = c.look()?;
         n += 1;
         objs += d.ids.count as i64;
         data += d.bytes as i64;

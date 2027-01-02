@@ -10,7 +10,7 @@ use crate::doors::run::{self, ask};
 use crate::types::bson::*;
 use crate::types::show;
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Documents that are read and changed together.
 const CHUNK: usize = 50;
@@ -51,6 +51,15 @@ pub(super) struct Change<'a> {
     pub run: &'a [u8],
     /// When the time of the agent is over. None: a person has approved it.
     pub until: Option<Instant>,
+    /// How long each step of it may take. An update can have expressions that go on for days, and the collection is locked meanwhile.
+    pub step: Duration,
+}
+impl Change<'_> {
+    /// Says how long a command may take.
+    fn limit(&self, o: &mut Vec<u8>) {
+        let left = self.until.map_or(self.step, |t| t.saturating_duration_since(Instant::now()).min(self.step));
+        o.i64("maxTimeMS", left.as_millis().max(1) as i64);
+    }
 }
 /// Makes a change as this session's user, keeps the documents from before and after, and writes down how it ended.
 pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<()>) {
@@ -68,8 +77,9 @@ pub(super) fn make(srv: &Server, sess: &mut Session, w: &Change) -> (Made, Res<(
         _ => {
             let body = doc(|o| {
                 iter(opt_doc(w.run, "command")).for_each(|e| o.el(&e));
-                if let Some(t) = w.until {
-                    o.i64("maxTimeMS", t.saturating_duration_since(Instant::now()).as_millis().max(1) as i64);
+                // (an index that a person has approved takes as long as it takes: others go on meanwhile)
+                if w.until.is_some() {
+                    w.limit(o);
                 }
             });
             let r = ask(srv, sess, &body);
@@ -127,6 +137,7 @@ fn insert(srv: &Server, sess: &mut Session, w: &Change, m: &mut Made) -> Res<()>
         &doc(|o| {
             o.str("insert", w.coll);
             o.raw(ARRAY, b"documents", &array(docs.iter().cloned()));
+            w.limit(o);
             same_uuid(w, o);
             o.str("$db", w.db);
         }),
@@ -195,6 +206,7 @@ impl<'a> Altering<'a> {
             o.doc("filter", &doc(|o| o.raw(ARRAY, b"$and", &array([opt_doc(self.w.run, "filter").to_vec(), these]))));
             o.i64("batchSize", CHUNK as i64);
             o.bool("singleBatch", true);
+            self.w.limit(o);
             same_uuid(self.w, o);
             o.str("$db", self.w.db);
         });
@@ -290,6 +302,7 @@ impl Change<'_> {
                 }
                 None => o.bool("remove", true),
             }
+            self.limit(o);
             o.str("$db", self.db);
         })
     }

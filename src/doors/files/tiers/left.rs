@@ -11,7 +11,7 @@
 use super::super::{locks, rules};
 use super::super::{Card, DB, Files, OBJECTS, VERSIONS};
 use super::settings::{self, Tier};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated_with_care;
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::doors::web_server::lock;
@@ -101,7 +101,7 @@ impl Files {
     pub(in crate::doors::files) fn not_needed(&mut self, names: &[&str]) {
         if !names.is_empty() {
             let unclear = self.unclear;
-            _ = change(self, names, &doc(|o| o.doc("$set", &doc(|o| o.date("gone", now_ms())))));
+            _ = change(self, names, &doc(|o| o.doc("$set", &doc(|o| o.date("gone", dated_with_care())))));
             // (this says something of the card)
             self.unclear = unclear;
         }
@@ -117,7 +117,7 @@ pub(super) fn begin(files: &mut Files, tier: &str, name: String, card: &Card) ->
         o.str("b", &card.bucket);
         o.str("k", &card.key);
         o.i64("n", card.size as i64);
-        o.date("at", now_ms());
+        o.date("at", dated_with_care());
     });
     files.write(|o| {
         o.str("insert", MOVED);
@@ -239,8 +239,25 @@ pub(super) fn hold(files: &mut Files) -> Res<()> {
 pub(super) fn take_over(files: &mut Files) -> Res<()> {
     files.delete(MOVED, &doc(|o| o.str("_id", HELD)), 1)
 }
+/// What was written down while a clock was ahead isn't from a time that has not come yet: it would stay, and cost, until then.
+fn no_later(files: &mut Files) -> Res<()> {
+    let now = dated_with_care();
+    for field in ["gone", "at"] {
+        let one = doc(|o| {
+            o.doc("q", &doc(|o| o.doc(field, &doc(|o| o.date("$gt", now + rules::day())))));
+            o.doc("u", &doc(|o| o.doc("$set", &doc(|o| o.date(field, now)))));
+            o.bool("multi", true);
+        });
+        files.write(|o| {
+            o.str("update", MOVED);
+            o.raw(ARRAY, b"updates", &V::array([V::own(DOC, one)]).b);
+        })?;
+    }
+    Ok(())
+}
 /// Marks what no card names as gone, of all objects or only of those whose move did not come to its end. `margin`: how old they have to be.
 pub(super) fn sweep(files: &mut Files, all: bool, margin: Duration) -> Res<()> {
+    no_later(files)?;
     let (before, mut last) = (locks::now() - margin.as_millis() as i64, String::new());
     loop {
         let some = files.ask(|o| {

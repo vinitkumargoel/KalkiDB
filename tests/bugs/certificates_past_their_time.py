@@ -118,6 +118,21 @@ among("a certificate that is no authority", ["ca", "person"], [], via_person=Fal
 among("two authorities of one name", ["ca", "twin one", "twin two"], ["none", "one's", "two's"], of_one=False, of_two=True, eve=True)
 among("a list from the future beside one of today", ["ca"], ["bob gone", "to come"], bob=False, eve=True)
 
+# authorities that are told apart by their keys, though they have one name
+for n in ("first root", "second root"):
+    k.make(n, [("O", "x"), ("CN", "the root")], ca=True)
+k.make("under first", [("O", "x"), ("CN", "issues")], by="first root", ca=True)
+k.make("also first", [("O", "x"), ("CN", "issues")], by="first root", ca=True)
+for name, by in (("via first", "under first"), ("gone first", "under first"), ("via also", "also first")):
+    k.make(name, [("O", "people"), ("OU", "one"), ("CN", name)], by=by, usage=(CLIENT,), chain=(by,))
+k.revoke("root's", by="first root")
+k.revoke("first's", "gone first", by="under first", start=-.5)
+k.revoke("also's", by="also first", start=-.4)
+among("one below a root whose key was replaced", ["ca", "second root", "under first"], [], via_first=False, eve=True)
+among("one below an authority without its root", ["ca", "under first"], [], via_first=False, eve=True)
+among("a list each for two authorities of one name", ["ca", "first root", "under first", "also first"], ["none", "root's", "first's", "also's"], via_first=True, gone_first=False, via_also=True, eve=True)
+among("the same the other way round", ["ca", "first root", "also first", "under first"], ["also's", "first's", "root's", "none"], via_first=True, gone_first=False, via_also=True, eve=True)
+
 # a server that starts when the only authority for clients is past its time lets in whoever needs no certificate
 s = Server("--auth", "--tlsMode", "requireTLS", "--tlsCertificateKeyFile", k.files["server"], "--tlsCAFile", k.files["old"], "--tlsAllowConnectionsWithoutCertificates", start=False)
 up = s.start()

@@ -6,6 +6,7 @@
 //! The time is one that none of them has shown to anybody yet. Who wants to read at a time for which there is a promise waits
 //! until it is known what became of it. So a transaction is there on all shards from one and the same moment on.
 use crate::base::lock::Mutex;
+use std::sync::MutexGuard;
 use crate::types::bson::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
@@ -69,9 +70,7 @@ fn put_part(o: &mut Vec<u8>, name: &str, part: &SessionPart) {
 pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let part = part_of(cx)?;
     let (by, term) = (opt_str(cx.body, "by").unwrap_or("").to_string(), opt_int(cx.body, "term", 0));
-    if !cx.srv.db.log.can_write() {
-        return err(NOT_PRIMARY, "not primary");
-    }
+    let Some(own) = cx.srv.db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
     let db = &cx.srv.db;
     let state = db.sessions.get(session(&part));
     let open = loop {
@@ -132,6 +131,10 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         s.doomed = false;
     }
     let r = match r {
+        Ok(0) if db.log.writing() != Some(own) => {
+            s.kind = Kind::Aborted;
+            err(NOT_PRIMARY, "not primary any more")
+        }
         Ok(0) => {
             s.kind = Kind::Committed(0);
             Ok(0)
@@ -373,8 +376,19 @@ pub fn reopen(srv: &Server) -> Res<()> {
     let db = &srv.db;
     // what this member once refused, another may have allowed since
     srv.cluster().shard.verdicts.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
+    // and that one had nothing to change here is known to this member alone: the others may have refused it meanwhile
+    for (_, s) in db.sessions.pick(|s| !s.busy && matches!(s.kind, Kind::Committed(0))) {
+        let mut s = s.lock().unwrap();
+        if !s.busy && matches!(s.kind, Kind::Committed(0)) {
+            s.kind = Kind::Aborted;
+        }
+    }
     if db.coll(PROMISED)?.is_none() {
         return Ok(());
+    }
+    let busy = |s: &txn::State| s.busy && matches!(s.kind, Kind::None);
+    for (_, s) in db.sessions.pick(busy) {
+        drop(idle(&s)?); // (it may be carrying out a promise, which it gives back when it is done)
     }
     put_by(db);
     let mut all: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
@@ -385,7 +399,7 @@ pub fn reopen(srv: &Server) -> Res<()> {
         let Ok(part) = SessionPart::try_from(&part[..]) else { continue };
         docs.sort_by_key(|d| opt_str(d, "_id").and_then(|s| s.rsplit('.').next()).and_then(|s| s.parse::<u32>().ok()));
         let state = db.sessions.get(session(&part));
-        let mut s = state.lock().unwrap();
+        let mut s = idle(&state)?;
         // fewer than there were: the promise was never given, or it is over already
         let whole = docs.len() as i64 == opt_int(&docs[0], "pieces", 0);
         if !whole || s.num > part_number(&part) || s.num == part_number(&part) && matches!(s.kind, Kind::Committed(_)) {
@@ -402,10 +416,33 @@ pub fn reopen(srv: &Server) -> Res<()> {
     }
     Ok(())
 }
-/// Makes the changes of a transaction once more, up to its promise.
+/// Waits until nobody has the session in hand. Nothing can be written here at this time, so that is soon.
+fn idle(state: &Mutex<txn::State>) -> Res<MutexGuard<'_, txn::State>> {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        let s = state.lock().unwrap();
+        if !s.busy {
+            return Ok(s);
+        }
+        drop(s);
+        if Instant::now() > end {
+            return err(LOCK_TIMEOUT, "a transaction that has promised to commit is still in use here");
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+/// Makes the changes of a transaction once more, up to its promise. Nothing is left of them if that fails.
 fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
+    let c = Changes::new(srv.db.sessions.id());
+    let names = redo(srv, &c, &snap, ops).inspect_err(|_| c.settle(&srv.db))?;
+    c.changed().iter().for_each(|x| x.promise());
+    let shard = &srv.cluster().shard;
+    let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
+    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), _counts: None, keeps })
+}
+/// Gives the names of the collections.
+fn redo<'a>(srv: &Server, c: &Changes, snap: &Snap, ops: &'a [u8]) -> Res<Vec<&'a str>> {
     let db = &srv.db;
-    let c = Changes::new(db.sessions.id());
     let mut names = vec![];
     for d in crate::pipeline::docs::docs(ops) {
         let ns = opt_str(d, "ns").unwrap_or("");
@@ -436,10 +473,7 @@ fn again(srv: &Server, snap: Snap, ops: &[u8]) -> Res<Open> {
             op.extras = get(d, b"extras").map_or(vec![], |e| e.v[5..].to_vec());
         }
     }
-    c.changed().iter().for_each(|x| x.promise());
-    let shard = &srv.cluster().shard;
-    let keeps = names.iter().flat_map(|n| [shard.hold(n), shard.hold(n.split('.').next().unwrap())]).map(|p| Box::new(p) as _).collect();
-    Ok(Open { view: View { snap, txn: Some(Arc::new(c)), told: false }, started: Instant::now(), level: String::new(), api: String::new(), _counts: None, keeps })
+    Ok(names)
 }
 
 // ---- the shard in charge ----
@@ -508,7 +542,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
             }
             Some(Run::Refused(_)) => {
                 drop(runs);
-                sure(srv)?;
+                refused(srv, part, term)?;
                 return gone(part);
             }
             None => {}
@@ -540,8 +574,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
                     if own {
                         runs.insert(*part, Run::Refused(Instant::now()));
                         drop(runs);
-                        sure(srv)?;
-                        carry_out(srv, part, None, i64::MAX)?;
+                        refused(srv, part, term)?;
                         return gone(part);
                     }
                     drop(runs);
@@ -552,12 +585,24 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
                 drop(s);
                 runs.insert(*part, Run::Refused(Instant::now()));
                 drop(runs);
-                sure(srv)?;
+                refused(srv, part, term)?;
                 return gone(part);
             }
         }
         runs.insert(*part, Run::Going);
         return Ok(Some(Charge { srv, part: *part, term, note }));
+    }
+}
+/// Takes back what this shard has promised of a transaction that it refused in this term, and returns once a majority knows. Nobody may
+/// hear of a refusal before: the next primary would go on with the promise.
+fn refused(srv: &Server, part: &SessionPart, term: u32) -> Res<()> {
+    sure_in(srv, term)?;
+    match carry_out(srv, part, None, term as i64) {
+        // (also when nothing was left: another thread may have taken it back just now)
+        Ok(_) => sure_in(srv, term),
+        // (a newer primary goes on with it, and has the say)
+        Err(e) if e.code == NO_SUCH_TRANSACTION => err(NOT_PRIMARY, "not primary any more"),
+        Err(e) => Err(e),
     }
 }
 /// Waits until a majority has everything that this member has, which proves that it is still the one to decide.
@@ -651,8 +696,9 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
         }
         runs.insert(*part, Run::Refused(Instant::now()));
         drop(runs);
-        sure_in(srv, term)?;
-        send(srv, shards, Duration::from_secs(5), &ask("_decide"));
+        refused(srv, part, term)?;
+        let others: Vec<String> = shards.iter().filter(|s| **s != me).cloned().collect();
+        send(srv, &others, Duration::from_secs(5), &ask("_decide"));
         return if transactions::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
     }
     if at == 0 {
@@ -692,8 +738,9 @@ fn tell(srv: &Server, part: &SessionPart, at: u64, shards: &[String]) -> bool {
     });
     // (one that has been removed from the cluster has nothing of it any more)
     let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.as_ref().err().is_none_or(|e| e.code == SHARD_NOT_FOUND));
-    if all {
-        let note = state::one(&srv.db, DECIDED, &hex(part)).ok().flatten().filter(|d| opt_bool(d, "stays", false)).map(|d| {
+    // (one that can't be read now stays: it may have to)
+    if all && let Ok(note) = state::one(&srv.db, DECIDED, &hex(part)) {
+        let note = note.filter(|d| opt_bool(d, "stays", false)).map(|d| {
             doc(|o| {
                 iter(&d).filter(|e| e.key != b"told").for_each(|e| o.el(&e));
                 o.i64("told", now_ms());
@@ -810,43 +857,30 @@ fn tend_decided(srv: &Server, d: &[u8]) -> Res<()> {
 /// Asks the shard in charge what has become of a transaction that has promised to commit here.
 fn tend_promised(srv: &Server, k: &txn::Key, state: &Mutex<txn::State>) -> Res<()> {
     let db = &srv.db;
-    {
-        let mut s = state.lock().unwrap();
+    let part = {
+        let s = state.lock().unwrap();
         if s.busy || !matches!(s.kind, Kind::Prepared(_)) {
             return Ok(());
         }
-        let part = session_part(k, s.num);
-        // until the answer is here, or lost for good, this shard promises nothing again
-        let Some((by, term)) = db.sessions.promises.by(&part) else { return Ok(()) };
-        if let Some(t) = agreed(db, &part) {
-            // (the primary before this one was about to carry it out)
-            drop(s);
-            return carry_out(srv, &part, Some(t), term).map(|_| ());
-        }
-        let kind = std::mem::take(&mut s.kind);
-        s.busy = true;
-        drop(s);
-        let b = doc(|o| {
-            put_part(o, "_outcome", &part);
-            srv.cluster().clock().put(o);
-            o.str("$db", "admin");
-        });
-        let r = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(INTERNAL_ERROR, ""));
-        let mut s = state.lock().unwrap();
-        s.kind = kind;
-        s.done();
-        drop(s);
-        db.one_ended();
-        if !db.log.can_write() {
-            put_by(db);
-            return Ok(());
-        }
-        let d = r?;
-        if opt_bool(&d, "aborted", false) {
-            carry_out(srv, &part, None, term)?;
-        } else if let Some(t) = get(&d, b"at").filter(|e| e.t == TS).map(|e| rd64(e.v)).filter(|t| *t > 0) {
-            carry_out(srv, &part, Some(t), term)?;
-        }
+        session_part(k, s.num)
+    };
+    // until the answer is here, or lost for good, this shard promises nothing again
+    let Some((by, term)) = db.sessions.promises.by(&part) else { return Ok(()) };
+    if let Some(t) = agreed(db, &part) {
+        // (the primary before this one was about to carry it out)
+        return carry_out(srv, &part, Some(t), term).map(|_| ());
+    }
+    let b = doc(|o| {
+        put_part(o, "_outcome", &part);
+        srv.cluster().clock().put(o);
+        o.str("$db", "admin");
+    });
+    // (the promise stays where it is meanwhile: this member may have to put it by, and take it up again. What is decided then still holds)
+    let d = send(srv, &[by], Duration::from_secs(5), &b).pop().unwrap_or_else(|| err(INTERNAL_ERROR, ""))?;
+    if opt_bool(&d, "aborted", false) {
+        carry_out(srv, &part, None, term)?;
+    } else if let Some(t) = get(&d, b"at").filter(|e| e.t == TS).map(|e| rd64(e.v)).filter(|t| *t > 0) {
+        carry_out(srv, &part, Some(t), term)?;
     }
     Ok(())
 }

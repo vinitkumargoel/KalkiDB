@@ -28,8 +28,14 @@ with Cluster(shards=2) as c:
         if not any(s["_id"] == "s1" for s in a.command("listShards")["shards"]):
             # (a shard that holds a database of this name is not taken: what was copied there goes first)
             s = c.servers["s1"]
-            for d in s.c.list_database_names():
-                if d not in ("admin", "config", "local"):
-                    attempt(s.c.drop_database, d)
-            check(until(lambda: not isinstance(attempt(a.command, "addShard", f"s1/127.0.0.1:{s.port}"), str), 20), "the shard can be added again")
+            why = []
+
+            def add():
+                # (what was on its way when the move was called off may come after the first look)
+                for d in s.c.list_database_names():
+                    if d not in ("admin", "config", "local"):
+                        attempt(s.c.drop_database, d)
+                why[:] = [attempt(a.command, "addShard", f"s1/127.0.0.1:{s.port}")]
+                return not isinstance(why[0], str)
+            check(until(add, 20), f"the shard can be added again: {str(why)[:200]}")
 done()

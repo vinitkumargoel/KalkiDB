@@ -3,7 +3,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{self, Cx};
 use crate::language::query::M;
-use crate::sharding::route::{Route, Table};
+use crate::sharding::route::{Route, Span, Table};
 use crate::sharding::across;
 use crate::sharding::mesh::{self, Mesh};
 use crate::types::bson::*;
@@ -14,6 +14,7 @@ use super::rehome::re_home;
 use super::search::{keeps_key, one_of};
 use super::send::{R, again, have_db, route, start};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -177,7 +178,7 @@ pub fn write(cx: &mut Cx, ns: &str, act: Act, all: &[&[u8]], from: usize, each: 
         work::look()?;
         let Some(r) = job.place()? else { break };
         let mut round = job.share_out(&r);
-        let sent = job.send(&r, &round.lots);
+        let sent = job.send(&r, &round);
         job.hear(&mut round, sent)?;
         job.search(&r, &mut round)?;
         job.give_away(&mut round)?;
@@ -206,8 +207,10 @@ struct Job<'j, 'a> {
     end: Instant,
     /// What is still to be done, each with its place in `all`.
     todo: VecDeque<(usize, Cow<'j, [u8]>)>,
-    /// Which shards have done a statement for many documents already.
-    done: HashMap<usize, Vec<String>>,
+    /// Where a statement for many documents still has to be done, if something moved after some shards had done theirs.
+    left: HashMap<usize, Left>,
+    /// How often a shard was not known.
+    unknown: Cell<u32>,
     out: Outcome,
 }
 /// What one round does. Statements are named by their place in `Job::todo`.
@@ -221,6 +224,15 @@ struct Round {
     gone: Vec<usize>,
     /// Something has to be sent again, as the place was not the right one.
     stale: bool,
+    /// Which shards have done which statement for many documents.
+    did: Vec<(usize, String)>,
+    /// Its one statement is only for documents in these ranges.
+    within: Option<Vec<Span>>,
+}
+/// What is left to do of a statement for many documents: ranges of the shard key of the collection with this epoch.
+struct Left {
+    epoch: Vec<u8>,
+    spans: Vec<Span>,
 }
 impl Round {
     fn put(&mut self, shard: String, k: usize) {
@@ -238,7 +250,7 @@ impl<'j, 'a> Job<'j, 'a> {
         let makes = act == Act::Insert || all.iter().any(|s| opt_bool(s, "upsert", false));
         // a transaction ends with it instead
         let each = each && !across::on();
-        let mut job = Job { cx, m, ns, act, all, from, each, ordered, makes, retry, end: Instant::now() + mesh::PATIENCE, todo: VecDeque::new(), done: HashMap::new(), out: Outcome::default() };
+        let mut job = Job { cx, m, ns, act, all, from, each, ordered, makes, retry, end: Instant::now() + mesh::PATIENCE, todo: VecDeque::new(), left: HashMap::new(), unknown: Cell::new(0), out: Outcome::default() };
         for (i, d) in all.iter().enumerate() {
             if act != Act::Insert || get(d, b"_id").is_some() {
                 job.todo.push_back((i, (*d).into()));
@@ -294,9 +306,21 @@ impl<'j, 'a> Job<'j, 'a> {
             Some(t) => goal(t, self.act, s, |s| self.filter(r, s)),
         }
     }
-    /// Has this shard done this statement for many documents already?
-    fn has_done(&self, i: usize, shard: &String) -> bool {
-        self.done.get(&i).is_some_and(|h| h.contains(shard))
+    /// The shards that have what is left of a statement that some have done, and the ranges. None: it is to be done as a whole.
+    fn rest(&mut self, r: &Route, i: usize) -> Res<Option<(Vec<String>, Vec<Span>)>> {
+        let Some(l) = self.left.get(&i) else { return Ok(None) };
+        let Some(t) = r.sharded().filter(|t| t.epoch == l.epoch) else {
+            self.left.remove(&i);
+            return if self.act == Act::Delete {
+                Ok(None) // (to delete what is gone does no harm)
+            } else {
+                err(QUERY_PLAN_KILLED, format!("{} got another shard key, or became another collection, during the update: a part of its documents has been updated, and it is not known which", self.ns))
+            };
+        };
+        let mut to: Vec<String> = t.spans().filter(|(_, s)| l.spans.iter().any(|x| x.meets(s))).map(|(c, _)| c.shard.to_string()).collect();
+        to.sort_unstable();
+        to.dedup();
+        Ok(Some((to, l.spans.clone())))
     }
     /// Which shard gets which statements in this round.
     fn share_out(&mut self, r: &Route) -> Round {
@@ -308,6 +332,28 @@ impl<'j, 'a> Job<'j, 'a> {
             size += d.len();
             if k > 0 && size > MOST {
                 break;
+            }
+            if self.left.contains_key(i) {
+                if k > 0 {
+                    break; // (it goes alone)
+                }
+                let i = *i;
+                match self.rest(r, i) {
+                    Ok(Some((to, spans))) => {
+                        if to.is_empty() {
+                            round.gone.push(k);
+                        }
+                        to.into_iter().for_each(|s| round.put(s, k));
+                        round.within = Some(spans);
+                        break;
+                    }
+                    Ok(None) => return self.share_out(r),
+                    Err(e) => {
+                        self.out.errors.push((self.from + i, e));
+                        round.gone.push(k);
+                        break;
+                    }
+                }
             }
             let g = self.goal(r, d);
             if self.ordered {
@@ -321,13 +367,7 @@ impl<'j, 'a> Job<'j, 'a> {
             }
             match g {
                 Goal::One(s) => round.put(s, k),
-                Goal::Each(v) => {
-                    let left: Vec<String> = v.into_iter().filter(|s| !self.has_done(*i, s)).collect();
-                    if left.is_empty() {
-                        round.gone.push(k);
-                    }
-                    left.into_iter().for_each(|s| round.put(s, k));
-                }
+                Goal::Each(v) => v.into_iter().for_each(|s| round.put(s, k)),
                 Goal::Search(v) => round.searches.push((k, v)),
                 Goal::Fail(e) => {
                     self.out.errors.push((self.from + i, e));
@@ -341,7 +381,7 @@ impl<'j, 'a> Job<'j, 'a> {
         round
     }
     /// Sends each shard its lot.
-    fn send(&self, r: &Route, lots: &[(String, Vec<usize>)]) -> Vec<Res<mesh::Sent>> {
+    fn send(&self, r: &Route, round: &Round) -> Vec<Res<mesh::Sent>> {
         let (name, list) = self.act.names();
         let (db, coll) = self.ns.split_once('.').unwrap_or((self.ns, ""));
         let one = |(shard, ks): &(String, Vec<usize>)| {
@@ -354,16 +394,21 @@ impl<'j, 'a> Job<'j, 'a> {
                     o.raw(ARRAY, b"stmtIds", &V::array(ks.iter().map(|&k| V::i32(self.cx.stmt(self.from + self.todo[k].0)))).b);
                 }
                 r.stamp(o);
+                if let Some(w) = &round.within {
+                    o.raw(ARRAY, b"_within", &V::array(w.iter().map(Span::to_v)).b);
+                }
                 permit::put_writer(self.cx, self.ns, o);
                 self.m.put_common(o, db);
             });
             start(self.m, shard, &body, &[(list, &docs)], false, lots.len() > 1)
         };
-        lots.iter().map(one).collect()
+        round.lots.iter().map(one).collect()
     }
     /// Is another round worth it after this error?
     fn once_more(&self, e: &Err) -> bool {
-        (again(e.code) || self.retry && (mesh::lost(e.code) || mesh::deposed(e.code))) && Instant::now() < self.end
+        // (a shard that is not known: one that was removed after this router last looked where things are, or added just now)
+        let unknown = e.code == SHARD_NOT_FOUND && self.unknown.replace(self.unknown.get() + 1) < 3;
+        (again(e.code) || unknown || self.retry && (mesh::lost(e.code) || mesh::deposed(e.code))) && Instant::now() < self.end
     }
     /// What the shards say to their lots.
     fn hear(&mut self, round: &mut Round, sent: Vec<Res<mesh::Sent>>) -> Res<()> {
@@ -403,7 +448,9 @@ impl<'j, 'a> Job<'j, 'a> {
             if self.ordered && first.is_some_and(|f| j > f) {
                 break;
             }
-            self.done.entry(self.todo[k].0).or_default().push(shard.into());
+            if self.many(&self.todo[k].1) {
+                round.did.push((k, shard.into()));
+            }
             round.gone.push(k);
         }
     }
@@ -437,7 +484,6 @@ impl<'j, 'a> Job<'j, 'a> {
                 Err(e) if again(e.code) && !across::on() && Instant::now() < self.end => {
                     round.stale = true;
                     round.gone.clear();
-                    self.done.clear();
                 }
                 Err(e) if ends_all(&e) || mesh::lost(e.code) || across::on() && across::transient(e.code) => return Err(labelled(e, self.retry)),
                 Err(e) => self.out.errors.push((at, e)),
@@ -455,14 +501,15 @@ impl<'j, 'a> Job<'j, 'a> {
     }
     /// Takes out what is done. False: the write ends here.
     fn settle(&mut self, r: Arc<Route>, round: Round) -> Res<bool> {
-        let Round { mut gone, stale, .. } = round;
+        let Round { mut gone, stale, did, .. } = round;
         if stale {
             self.m.forget(self.ns);
-            if across::on() && self.todo.iter().any(|(i, d)| self.many(d) && self.done.contains_key(i)) {
+            if across::on() && !did.is_empty() {
                 // what has moved to a shard that is done would be skipped, and that shard cannot tell it from what it has changed
                 return err(WRITE_CONFLICT, format!("{} moved between shards during the statement. Please retry the transaction.", self.ns));
             }
             crate::base::waits::pause(Duration::from_millis(2));
+            self.note_done(&r, &did);
         }
         gone.sort_unstable();
         gone.dedup();
@@ -470,20 +517,37 @@ impl<'j, 'a> Job<'j, 'a> {
         if !stale && gone.last().is_none_or(|k| k + 1 == gone.len()) {
             self.todo.drain(..gone.len());
         } else {
-            // a statement for many documents stays until every shard it is for has done it
-            let r = if self.each { r } else { route(self.m, self.ns)? };
-            let open: Vec<bool> = (0..self.todo.len()).map(|k| gone.binary_search(&k).is_err() || stale && self.goes_on(&r, k)).collect();
+            // a statement for many documents stays until it has been done wherever it is for
+            let open: Vec<bool> = (0..self.todo.len()).map(|k| gone.binary_search(&k).is_err() || stale && self.goes_on(k)).collect();
             let mut it = open.iter();
             self.todo.retain(|_| *it.next().unwrap());
         }
         Ok(!self.ordered || self.out.errors.is_empty())
     }
-    /// Has a statement for many documents, which some shards have done, come to concern others as well?
-    fn goes_on(&self, r: &Route, k: usize) -> bool {
-        let (i, d) = &self.todo[k];
-        let Some(t) = r.sharded().filter(|_| self.many(d)) else { return false };
-        let Goal::Each(v) = goal(t, self.act, d, |s| self.filter(r, s)) else { return false };
-        v.iter().any(|s| !self.has_done(*i, s)) && !self.out.errors.iter().any(|e| e.0 == self.from + i)
+    /// Notes of statements for many documents where they have been done: what moves from a shard that has not done one to another that has would be
+    /// passed over otherwise, and what moves the other way would be changed twice.
+    fn note_done(&mut self, r: &Route, did: &[(usize, String)]) {
+        let Some(t) = r.sharded() else { return };
+        for (k, shard) in did {
+            let i = self.todo[*k].0;
+            if !self.left.contains_key(&i) {
+                let to = match self.goal(r, &self.todo[*k].1) {
+                    Goal::Each(v) => v,
+                    Goal::One(s) => vec![s],
+                    _ => continue,
+                };
+                let spans = t.spans().filter(|(c, _)| to.iter().any(|s| **s == *c.shard)).map(|x| x.1).collect();
+                self.left.insert(i, Left { epoch: t.epoch.clone(), spans });
+            }
+            let l = self.left.get_mut(&i).unwrap();
+            let done: Vec<Span> = t.spans().filter(|(c, _)| *c.shard == **shard).map(|x| x.1).collect();
+            l.spans = Span::without(std::mem::take(&mut l.spans), &done);
+        }
+    }
+    /// Is there something left to do of a statement for many documents that some shards have done?
+    fn goes_on(&self, k: usize) -> bool {
+        let i = self.todo[k].0;
+        self.left.get(&i).is_some_and(|l| !l.spans.is_empty()) && !self.out.errors.iter().any(|e| e.0 == self.from + i)
     }
 }
 impl Outcome {

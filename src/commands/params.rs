@@ -7,7 +7,7 @@ use crate::engine::plan;
 use crate::storage::{mvcc, txn};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, Mutex, RwLock};
 
 /// The parameters in order: a name; its kind (i 32 bits, l 64 bits, d a fraction, b true or false, s text); letters for what
 /// holds of it (s and r: can be set at startup and at runtime, e: has an effect here, p: stands for a protection that there is
@@ -379,6 +379,9 @@ pub fn get_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if o.len() == mark { err(INVALID_OPTIONS, "no option found to get") } else { Ok(()) }
 }
 pub fn set_parameter(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    // (one at a time: what some may become next depends on what they are)
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let mut new = vec![];
     let mut parts = None;
     for e in iter(cx.body).skip(1).filter(|e| !generic(e.key)) {

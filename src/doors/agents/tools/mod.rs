@@ -203,11 +203,11 @@ impl<'a> Call<'a> {
     /// Has this collection an index that finds documents by this field?
     fn finds_by(&self, db: &str, coll: &str, field: &str) -> bool {
         let first = |i: &crate::storage::index::Index| i.def.partial.is_none() && !i.def.hidden && iter(&i.def.key_doc).next().is_some_and(|e| e.key == field.as_bytes());
-        field == "_id" || self.srv.db.any(&format!("{db}.{coll}")).ok().flatten().is_some_and(|c| c.read().idx.iter().any(first))
+        field == "_id" || self.srv.db.any(&format!("{db}.{coll}")).ok().flatten().is_some_and(|c| c.peek().is_some_and(|d| d.idx.iter().any(first)))
     }
-    /// Documents of this collection. None: there is none, or it is a view.
+    /// Documents of this collection. None: there is none, it is a view, or it is locked for long.
     fn size(&self, db: &str, coll: &str) -> Option<usize> {
-        self.srv.db.any(&format!("{db}.{coll}")).ok()?.filter(|c| !c.is_view()).map(|c| c.read().ids.count)
+        self.srv.db.any(&format!("{db}.{coll}")).ok()?.filter(|c| !c.is_view())?.peek().map(|d| d.ids.count)
     }
 }
 /// May the fields of this view have other names than in the collection that it reads?

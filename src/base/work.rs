@@ -241,6 +241,26 @@ pub fn intact() -> Res<()> {
         _ => err(DAMAGED, "a document that was read is damaged, so nothing is made of it"),
     }
 }
+thread_local! {
+    /// What the running change takes away was named by its _id, or is all there is, so nothing that is damaged has told to take it.
+    static NAMED: Cell<bool> = const { Cell::new(false) };
+}
+pub fn named() -> bool {
+    NAMED.get()
+}
+/// While this lives, damaged documents may go: whoever deletes or replaces them has named them by what is not damaged.
+#[must_use]
+pub struct Named(bool);
+impl Named {
+    pub fn is(yes: bool) -> Named {
+        Named(NAMED.replace(yes))
+    }
+}
+impl Drop for Named {
+    fn drop(&mut self) {
+        NAMED.set(self.0);
+    }
+}
 type Ends = (Option<Instant>, Vec<Arc<AtomicBool>>);
 
 /// Starts the account of a command. Any of the flags ends it early.

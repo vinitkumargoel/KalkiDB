@@ -34,6 +34,12 @@ pub fn matches(m: &M, doc: &[u8]) -> Res<bool> {
 pub fn check_live(c: &Coll) -> Res<()> {
     if c.is_dropped() { err(MOVED, "the collection was dropped") } else { Ok(()) }
 }
+/// Does this filter name documents by their _id, or is it for all there are? Then a damaged one is meant too, whatever can still be read of it.
+pub fn names_them(m: &M) -> bool {
+    use crate::language::query::{Cmp, P};
+    let by_id = |m: &M| matches!(m, M::Path(p, P::Cmp(Cmp::Eq, _) | P::In(..)) if p.s == "_id");
+    m.conjuncts().iter().all(|m| matches!(m, M::True)) || m.conjuncts().iter().any(by_id)
+}
 /// The one _id a filter asks for.
 pub fn single_id(m: &M) -> Option<El<'_>> {
     use crate::language::query::{Cmp, P};

@@ -7,7 +7,7 @@ use crate::backups::files;
 use crate::backups::keeper::{Keeper, Reach, Told};
 use crate::backups::snapshot;
 use crate::backups::volumes::{self, Sender};
-use crate::base::clock::now_ms;
+use crate::base::clock::{careful, now_ms};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -249,13 +249,17 @@ pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str, makin
 /// Which full backup is the oldest that has to stay, so that any moment of the last `keep` milliseconds can be brought back. `each`: how often
 /// one is made. None: all do.
 ///
-/// After a leap of the clock all seem old, and so they do when the server was off for long. So where two of them are further apart than they
-/// should be, only what should lie between them counts. Then more stays than needed, until there is enough of what is new.
-fn oldest(made: &[i64], now: i64, keep: i64, each: i64) -> Option<usize> {
-    let mut age = 0;
+/// After a leap of the clock all seem old, and so they do when the server was off for long. So a gap between two of them that is far longer than it
+/// should be counts for one interval, and time that the clock has gone through twice counts once. Then more stays than needed, until there is enough of what is new.
+/// `made`: also the time in the log, in milliseconds, which never goes back. Where it hardly went on between two of them, the clock had only been behind.
+fn oldest(made: &[(i64, i64)], now: i64, keep: i64, each: i64) -> Option<usize> {
+    let (mut age, mut first) = (0, now);
     (0..made.len()).rev().find(|&i| {
-        let gap = made.get(i + 1).unwrap_or(&now) - made[i];
-        age += if gap > 2 * each + DAY { each } else { gap.max(0) };
+        let (wall, log) = made[i];
+        let gap = (first - wall).max(0);
+        let back = made.get(i + 1).is_some_and(|n| log > 0 && n.1 - log < each / 2 && n.0 - wall > each * 3 / 2);
+        age += if back { 0 } else if gap > 2 * each { each } else { gap };
+        first = first.min(wall);
         age >= keep
     })
 }
@@ -264,7 +268,7 @@ fn oldest(made: &[i64], now: i64, keep: i64, each: i64) -> Option<usize> {
 fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res<()> {
     _ = a.vault.place.sweep(LOOSE);
     let fulls = a.fulls(line)?;
-    let Some(first) = oldest(&fulls.iter().map(|f| f.wall).collect::<Vec<_>>(), now_ms(), (k.plan.keep * DAY as f64) as i64, (k.plan.full * HOUR) as i64) else { return Ok(()) };
+    let Some(first) = oldest(&fulls.iter().map(|f| (f.wall, (f.end.ts >> 32) as i64 * 1000)).collect::<Vec<_>>(), careful(), (k.plan.keep * DAY as f64) as i64, (k.plan.full * HOUR) as i64) else { return Ok(()) };
     let mut theirs = HashSet::new();
     for f in &fulls[..first] {
         if at_once && (srv.repl.is_none() || is_writer(k, srv, line)) {
@@ -293,7 +297,7 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
         }
     }
     for i in a.vault.place.list("files/")? {
-        if !used.contains(&i.name) && (theirs.contains(&i.name) || now_ms() - i.at > LOOSE) {
+        if !used.contains(&i.name) && (theirs.contains(&i.name) || careful() - i.at > LOOSE) {
             a.vault.place.delete(&i.name)?;
         }
     }
@@ -331,7 +335,7 @@ mod tests {
     use super::*;
     #[test]
     fn what_is_old_goes_by_the_backups_themselves() {
-        let days = |d: &[i64]| d.iter().map(|d| d * DAY).collect::<Vec<_>>();
+        let days = |d: &[i64]| d.iter().map(|d| (d * DAY, 0)).collect::<Vec<_>>();
         let first = |made: &[i64], now: i64| oldest(&days(made), now * DAY, 7 * DAY, DAY);
         assert_eq!(first(&[1, 2, 3], 4), None);
         assert_eq!(first(&[1, 2, 3, 4, 5, 6, 7, 8, 9], 10), Some(2));
@@ -346,5 +350,10 @@ mod tests {
         assert_eq!(first(&[1, 2, 46, 3, 4, 5, 6, 7, 8, 9], 10), Some(3));
         assert_eq!(first(&[31, 32, 2, 33, 34], 35), None);
         assert_eq!(first(&[], 5), None);
+        // the clock was behind for a moment, again and again
+        assert_eq!(first(&[11, 12, 13, 14, 11, 14, 12, 14, 11, 14, 12, 14], 15), None);
+        let hours = |d: &[(i64, i64)]| d.iter().map(|d| (d.0 * HOUR as i64, d.1 * HOUR as i64)).collect::<Vec<_>>();
+        assert_eq!(oldest(&hours(&[(100, 100), (101, 101), (102, 102), (82, 102), (103, 103)]), 104 * HOUR as i64, 3 * HOUR as i64, HOUR as i64), None);
+        assert_eq!(oldest(&hours(&[(100, 100), (101, 101), (102, 102), (82, 102), (103, 103), (104, 104), (105, 105)]), 106 * HOUR as i64, 3 * HOUR as i64, HOUR as i64), Some(4));
     }
 }

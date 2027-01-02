@@ -8,7 +8,7 @@ fn put_shape(e: &El, find: bool, o: &mut Vec<u8>) {
     match e.t {
         DOC => {
             let at = o.begin_el(DOC, key.as_bytes());
-            iter(e.v).for_each(|x| put_shape(&x, find || matches!(x.key, b"$match" | b"$literal"), o));
+            iter(e.v).for_each(|x| put_shape(&x, find || takes_values(x.key), o));
             o.end(at);
         }
         ARRAY if e.items().next().is_some_and(|x| matches!(x.t, DOC | ARRAY)) || !find && e.items().any(|x| is_path(&x)) => {
@@ -20,6 +20,11 @@ fn put_shape(e: &El, find: bool, o: &mut Vec<u8>) {
         STR if !find && is_path(e) => o.str(&key, &e.text()),
         _ => o.str(&key, &format!("<{}>", type_name(e.t))),
     }
+}
+/// Is a text below this a value even if it begins like a field? So it is in filters, wherever a stage takes one ($geoNear, $graphLookup,
+/// $vectorSearch), in what is searched for, and where a constant has to stand.
+fn takes_values(key: &[u8]) -> bool {
+    matches!(key, b"$match" | b"$literal" | b"$documents" | b"$search" | b"$searchMeta" | b"query" | b"filter" | b"restrictSearchWithMatch" | b"default")
 }
 /// The name of a field, as expressions have it.
 fn is_path(e: &El) -> bool {
@@ -39,7 +44,7 @@ fn put_stage(s: &El, o: &mut Vec<u8>) {
         match e.key {
             b"$limit" | b"$skip" if e.is_num() => o.el(&e),
             b"$sort" if e.t == DOC => put_numbers(&e, o),
-            _ => put_shape(&e, e.key == b"$match", o),
+            _ => put_shape(&e, takes_values(e.key), o),
         }
     }
     o.end(at);
@@ -95,6 +100,19 @@ mod tests {
         let c = d(r#"{"aggregate":"users","pipeline":[{"$match":{"a":"$secret"}},{"$group":{"_id":"$city","n":{"$sum":{"$cond":[{"$eq":["$mail","secret"]},1,0]}}}},{"$limit":3}]}"#);
         let s = text(&command_shape(&c, false));
         assert!(!s.contains("secret") && s.contains("$city") && s.contains("$mail") && s.contains(r#"{"$limit":3}"#), "{s}");
+        for stage in [
+            r#"{"$geoNear":{"near":[1,2],"distanceField":"d","query":{"a":"$secret"}}}"#,
+            r#"{"$graphLookup":{"from":"x","startWith":"$a","restrictSearchWithMatch":{"a":"$secret"}}}"#,
+            r#"{"$setWindowFields":{"output":{"x":{"$shift":{"output":"$a","by":1,"default":"$secret"}}}}}"#,
+            r#"{"$bucket":{"groupBy":"$a","boundaries":[1,2],"default":"$secret"}}"#,
+            r#"{"$documents":[{"a":"$secret"}]}"#,
+            r#"{"$vectorSearch":{"path":"v","filter":{"a":"$secret"}}}"#,
+            r#"{"$search":{"text":{"query":"$secret","path":"a"}}}"#,
+            r#"{"$facet":{"f":[{"$match":{"a":"$secret"}}]}}"#,
+        ] {
+            let s = text(&command_shape(&d(&format!(r#"{{"aggregate":"users","pipeline":[{stage}]}}"#)), false));
+            assert!(!s.contains("secret") && s.contains(&stage[..8]), "{s}");
+        }
         let c = d(r#"{"update":"users","q":{"_id":7},"u":{"$set":{"mail":"secret"}},"documents":[{"x":"secret"}]}"#);
         let s = text(&command_shape(&c, false));
         assert!(!s.contains("secret") && s.contains(r#"{"$set":{"mail":"<string>"}}"#) && !s.contains('7'), "{s}");

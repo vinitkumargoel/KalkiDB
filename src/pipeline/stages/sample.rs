@@ -5,6 +5,7 @@ use crate::pipeline::{env::Env, stage::{Sink, Stage, Step}, stages::sort::Sortin
 
 /// The option with which a shard gives each document the chance it was drawn by, in the field that this names. In the order of
 /// these numbers the documents of several shards are one sample of all their documents.
+use crate::language::acc_parse::unheard;
 pub const DRAWN: &str = "$_drawn";
 
 /// Puts all documents in an order by chance, of which it gives the first ones.
@@ -19,6 +20,9 @@ pub struct Sample {
     pub(in crate::pipeline) known: Option<u64>,
 }
 impl Step for Sample {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
@@ -64,7 +68,7 @@ pub(in crate::pipeline) fn sample(e: &El) -> Res<Stage> {
             "size" if !x.is_num() => return err(28746, "size argument to $sample must be a number"),
             // fractions are cut off and what does not fit is the largest number
             "size" => size = Some(x.whole()),
-            DRAWN if x.t == STR => drawn = x.as_str().map(str::to_string),
+            DRAWN if x.t == STR && !unheard(x.key) => drawn = x.as_str().map(str::to_string),
             k => return err(28748, format!("unrecognized option to $sample: {k}")),
         }
     }

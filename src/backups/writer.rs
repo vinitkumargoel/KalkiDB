@@ -15,8 +15,14 @@ const QUICK: bool = cfg!(feature = "tiny-segments");
 /// How often the writer says that it is there, and how long another member waits without a word from it before it takes over.
 const SIGN: Duration = Duration::from_secs(if QUICK { 1 } else { 20 });
 const SILENT: Duration = Duration::from_secs(if QUICK { 4 } else { 90 });
+/// How long it waits if that one is no longer in the set: its address may have been changed, and not everybody hears of that at the same moment.
+const GONE: Duration = Duration::from_secs(if QUICK { 1 } else { 5 });
 /// Whoever takes over sees after this time whether another one has done so too. The last one has it.
 pub(super) const SURE: Duration = Duration::from_millis(if QUICK { 300 } else { 2000 });
+/// The members whose logs no longer go back to what is saved last. Whoever may still have what comes after it goes on, and they do so only when nobody
+/// else has for a while.
+const LACKS: &str = "lacks";
+const ALONE: Duration = Duration::from_secs(if QUICK { 8 } else { 180 });
 /// Stands for what can't be read.
 const DAMAGED: &str = "damaged";
 /// What this member calls itself in the archive: its address in the set, which no other member has. (Several machines may well have the
@@ -33,6 +39,8 @@ pub(super) struct Writer {
     since: Option<Instant>,
     signed: Option<Instant>,
     me: bool,
+    /// Nobody else can go on without a gap, either.
+    last: bool,
 }
 impl Writer {
     /// The one that saves the changes, if it is not this member.
@@ -64,7 +72,17 @@ impl Writer {
             (self.host, self.seen, self.since) = (host.into(), d, Some(Instant::now()));
         }
         // a secondary has more time for it, so the primary leaves it to one
-        let most = if self.seen.is_empty() { Duration::ZERO } else { SILENT } + if primary { SIGN } else { Duration::ZERO };
+        let lack = lacking(&self.seen);
+        let own = own_name(srv);
+        let waits = match () {
+            _ if self.seen.is_empty() => Duration::ZERO,
+            // (nobody saves now, and those that are asked to need not wait)
+            _ if !lack.is_empty() && self.host.is_empty() && (!lack.contains(&own) || everyone(srv).iter().all(|h| lack.contains(h))) => Duration::ZERO,
+            _ if lack.contains(&own) => ALONE,
+            _ if !self.host.is_empty() && !everyone(srv).contains(&self.host) => GONE,
+            _ => SILENT,
+        };
+        let most = waits + if primary { SIGN } else { Duration::ZERO };
         self.me = self.since.unwrap().elapsed() >= most;
         if self.me {
             // It has yet to see which files are there. All that the changes name was, unless the other one said that it was behind
@@ -78,9 +96,31 @@ impl Writer {
                 (self.host, self.seen, self.since, self.me) = (host.into(), d, Some(Instant::now()), false);
                 return Ok(false);
             }
+            self.last = lack.contains(&own);
             say('I', "BACKUP", "this member saves the changes of the replica set from now on");
         }
         Ok(self.me)
+    }
+    /// This member's log begins later than what is saved ends, as it has been emptied or was off for long. Others of its set may have all: one of them is
+    /// to go on. False: there are none, or they have said the same.
+    pub(super) fn give_up(&mut self, srv: &Server, at: &At) -> Res<bool> {
+        if std::mem::take(&mut self.last) || !srv.repl.as_ref().is_some_and(|r| r.several()) {
+            return Ok(false);
+        }
+        let mut lack = match at.archive.vault.get_doc(&writer_of(&at.line)) {
+            Ok(d) => lacking(&d),
+            _ => vec![],
+        };
+        lack.push(own_name(srv));
+        lack.sort_unstable();
+        lack.dedup();
+        if everyone(srv).iter().all(|h| lack.contains(h)) {
+            return Ok(false);
+        }
+        let d = self.put(srv, at, 0, &lack)?;
+        (self.host, self.seen, self.since, self.signed, self.me) = (String::new(), d, Some(Instant::now()), None, false);
+        say('I', "BACKUP", "the log of this member begins later than what is saved ends. It leaves it to another member to go on");
+        Ok(true)
     }
     /// Says now and then that this member is there, and up to when everything is saved.
     pub(super) fn sign(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
@@ -95,9 +135,18 @@ impl Writer {
     }
     /// Says it now. `upto` 0: as it was.
     pub(super) fn write(&mut self, srv: &Server, at: &At, upto: i64) -> Res<()> {
+        self.put(srv, at, upto, &[])?;
+        self.signed = Some(Instant::now());
+        Ok(())
+    }
+    /// `lack`: nobody saves now, and these can't without a gap.
+    fn put(&self, srv: &Server, at: &At, upto: i64, lack: &[String]) -> Res<Vec<u8>> {
         let upto = if upto == 0 { at.archive.told(&at.line) } else { upto };
         let d = doc(|o| {
-            o.str("host", &own_name(srv));
+            o.str("host", &if lack.is_empty() { own_name(srv) } else { String::new() });
+            if !lack.is_empty() {
+                o.raw(ARRAY, LACKS.as_bytes(), &V::array(lack.iter().map(|h| V::str(h))).b);
+            }
             o.date("upto", upto);
             put_stamp(o, "end", &at.done);
             if let Some(w) = &at.whole {
@@ -106,7 +155,13 @@ impl Writer {
             shards_known(o, &srv.db);
         });
         at.archive.vault.put_doc(&writer_of(&at.line), &d)?;
-        self.signed = Some(Instant::now());
-        Ok(())
+        Ok(d)
     }
+}
+fn lacking(d: &[u8]) -> Vec<String> {
+    get(d, LACKS.as_bytes()).filter(|e| e.t == ARRAY).map_or(vec![], |e| e.items().filter_map(|h| h.as_str().map(String::from)).collect())
+}
+/// The members that have the data.
+fn everyone(srv: &Server) -> Vec<String> {
+    srv.repl.as_ref().and_then(|r| r.config()).map_or(vec![], |c| c.members.into_iter().filter(|m| !m.arbiter).map(|m| m.host).collect())
 }

@@ -7,6 +7,9 @@ use crate::pipeline::{env::Env, stage::{Sink, Stage, Step}, stages::{geonear::Ge
 #[derive(Clone)]
 pub struct Asks(pub u8);
 impl Step for Asks {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }
@@ -21,6 +24,9 @@ impl Step for Asks {
 #[derive(Clone)]
 struct SortKey(SortSpec);
 impl Step for SortKey {
+    fn slow(&self) -> bool {
+        false
+    }
     fn copy(&self) -> Box<dyn Step> {
         Box::new(self.clone())
     }

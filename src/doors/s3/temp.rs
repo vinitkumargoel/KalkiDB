@@ -14,7 +14,7 @@ use super::no::{No, denied, no};
 use super::policy::Policy;
 use super::sign::mac;
 use crate::base::base64::{put_base64, read_base64};
-use crate::base::clock::now_ms;
+use crate::base::clock::{careful, now_ms};
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::base::report;
@@ -299,7 +299,8 @@ fn keep(srv: &Server, f: impl FnOnce(&mut Vec<Ended>) -> Res<()>) -> Res<()> {
         let secret = d.and_then(|d| opt_str(d, KEEPS.secret)).filter(|s| !s.is_empty()).map(String::from);
         (cat.users.iter().any(|u| u.name == KEEPER && u.db == "$external"), secret, d.map(ended).unwrap_or_default())
     };
-    all.retain(|e| e.until > now_ms() - AFTER);
+    // (by the careful clock: one that is ahead for a moment must not bring back what was ended)
+    all.retain(|e| e.until > careful() - AFTER);
     f(&mut all)?;
     let body = doc(|o| {
         o.str(if there { "updateUser" } else { "createUser" }, KEEPER);

@@ -17,6 +17,8 @@ pub trait Feed: Send {
     fn fill(&mut self, env: &mut Env, out: &mut Vec<u8>) -> Res<Fed>;
     /// So many are wanted for now. What it makes ready beyond that stays in memory until the client comes back.
     fn want(&mut self, _n: usize) {}
+    /// What it gave last took the stages behind it long.
+    fn slow(&mut self) {}
     /// Is each document followed by what `$meta` knows of it?
     fn tagged(&self) -> bool {
         false

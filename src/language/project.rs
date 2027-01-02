@@ -774,6 +774,23 @@ impl Proj {
         }
         go(&self.n, out)
     }
+    /// Does it hide fields from whoever asks? See `hide`.
+    pub fn hides(&self) -> bool {
+        self.whole
+    }
+    /// See `Ex::load`.
+    pub fn load(&self) -> usize {
+        fn go(n: &Node) -> usize {
+            n.iter().fold(0usize, |all, (_, c)| {
+                all.saturating_add(match c {
+                    Child::Expr(x) => x.load(),
+                    Child::Sub(s) => go(s),
+                    _ => 0,
+                })
+            })
+        }
+        go(&self.n)
+    }
     /// Is there JavaScript in it?
     pub fn scripts(&self) -> bool {
         fn go(n: &Node) -> bool {

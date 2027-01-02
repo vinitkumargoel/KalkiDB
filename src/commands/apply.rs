@@ -252,7 +252,8 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         (_, Some(rid)) => {
             d.sound(log, rid)?;
             let new = changed(d.doc(log, rid).unwrap(), doc)?;
-            if get(&new, b"_id").is_some_and(|x| (x.t, x.v) != (id.t, id.v)) && d.doc(log, rid).and_then(|old| get(old, b"_id")).is_some_and(|x| (x.t, x.v) == (id.t, id.v)) {
+            // (what `o2` names it by may be merely equal to what it has)
+            if get(&new, b"_id").is_some_and(|x| if d.loose { !d.leads_to(&x, rid) } else { d.find_id(log, &x) != Some(rid) }) {
                 return err(ID_MISMATCH, "in Collection::updateDocument _id mismatch");
             }
             fit(&c, &new, d.doc(log, rid), unchecked)?;

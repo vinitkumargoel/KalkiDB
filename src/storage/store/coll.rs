@@ -171,6 +171,11 @@ impl Coll {
     pub fn is_view(&self) -> bool {
         self.view
     }
+    /// For what only tells of it, and would sooner tell less than wait for long. None: somebody is changing it all the time.
+    pub fn peek(&self) -> Option<Reading<'_, Data>> {
+        const MOST: Duration = Duration::from_secs(1);
+        self.data.read(Some(MOST))
+    }
     /// Waits as long as it takes. Only for the pool and background threads.
     pub fn read(&self) -> Reading<'_, Data> {
         self.data.read(None).unwrap()

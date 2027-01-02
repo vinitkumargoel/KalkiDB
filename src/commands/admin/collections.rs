@@ -3,12 +3,13 @@ use crate::types::bson::*;
 use crate::commands::cmd::{Cx, buckets::kept};
 use crate::base::err::*;
 use crate::engine::exec::find_any;
+use super::listing::colls;
 use crate::types::show::json;
 use crate::storage::index::Def;
 use crate::storage::options::{self, Options, invalid};
 use crate::commands::rights::On;
 use crate::storage::search_defs;
-use crate::storage::store::Coll;
+use crate::storage::store::{Coll, Data};
 use crate::commands::users;
 use std::sync::Arc;
 use super::index_rules::compare;
@@ -87,6 +88,10 @@ pub(super) fn create(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     Ok(())
 }
+/// The UUID that a command names, which the collection has to have at the moment when it is changed.
+fn uuid_asked<'a>(cx: &Cx<'a>, key: &str) -> Option<&'a [u8]> {
+    get(cx.body, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..])
+}
 pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ns = cx.ns()?;
     if ns == "local.oplog.rs" && cx.srv.db.log.replicated() {
@@ -99,7 +104,10 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return err(ILLEGAL_OPERATION, "turn off profiling before dropping system.profile collection");
     }
     let view = cx.srv.db.any(&ns)?.is_some_and(|c| c.is_view());
-    if let Some(n) = cx.srv.db.drop_coll(&ns)? {
+    if !view && get(cx.body, b"_only").is_some_and(|o| o.as_str() == Some("view")) {
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no view any more"));
+    }
+    if let Some(n) = cx.srv.db.drop_one(&ns, uuid_asked(cx, "collectionUUID"))? {
         let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
         if !view {
             o.int("nIndexesWas", if own { 0 } else { n as i64 });
@@ -117,6 +125,15 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     if cx.db == "admin" {
         return err(ILLEGAL_OPERATION, "Dropping the 'admin' database is prohibited.");
+    }
+    if let Some(all) = get(cx.body, b"_only") {
+        // What was there when this was decided. It may come late: by then the name can belong to a database with other collections
+        let listed = |c: &Coll| all.items().any(|e| opt_str(e.v, "name") == Some(c.name()) && (c.is_view() || get(e.v, b"uuid").is_some_and(|u| u.v.get(5..) == Some(&c.uuid[..]))));
+        for c in colls(&cx.srv.db, cx.db)? {
+            if !c.name().starts_with("system.") && !listed(&c) {
+                return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the database {} has got the collection {} since it was to be dropped", cx.db, c.name()));
+            }
+        }
     }
     cx.srv.db.drop_db(cx.db)?;
     cx.srv.profiles.forget(cx.db);
@@ -143,7 +160,9 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.meant("collectionUUID", from)?;
     cx.meant("dropTarget", to)?;
     let over = opt_bool(cx.body, "dropTarget", false);
-    cx.srv.db.rename(from, to, over)?;
+    let (own, other) = (uuid_asked(cx, "collectionUUID"), uuid_asked(cx, "dropTarget"));
+    let fits = |c: &Coll, old: Option<(&Coll, &Data)>| own.is_none_or(|u| u == c.uuid) && other.is_none_or(|u| old.is_some_and(|o| o.0.uuid == u));
+    cx.srv.db.rename_when(from, to, over, &|c, old| if fits(c, old) { Ok(()) } else { err(COLLECTION_UUID_MISMATCH, "Collection UUID does not match that specified") })?;
     if over { search_defs::tidy(&cx.srv.db).and_then(|_| kept::tidy(&cx.srv.db)) } else { Ok(()) }
 }
 /// Refuses names that a collection cannot be renamed from or to.

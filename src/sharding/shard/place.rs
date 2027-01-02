@@ -83,6 +83,25 @@ pub fn leave() -> Vec<Pass> {
     MANY.set(false);
     NOW.take().passes
 }
+/// Where a collection's documents are, as a command knows it.
+pub type Place = Arc<Route>;
+/// What the running command goes by to tell which documents are this shard's.
+pub fn route() -> Option<Place> {
+    if ON.get() { NOW.with_borrow(|n| n.route.clone()) } else { None }
+}
+/// Refuses what was read by a place of documents that were being removed meanwhile: this member has not answered when the primary asked whether
+/// anybody reads them, so some may be missing. `first`: then the router looks again where they are.
+pub fn still(r: Option<&Route>, first: bool) -> Res<()> {
+    match r {
+        Some(r) if first && r.gone.load(Acquire) => {
+            let mut extra = vec![];
+            extra.str("ns", &r.ns);
+            Err(Err { code: STALE_CONFIG, msg: format!("{} moved to another shard while this read it", r.ns), extra })
+        }
+        Some(r) if r.gone.load(Acquire) => err(QUERY_PLAN_KILLED, format!("documents of {} that moved to another shard were removed while this read them", r.ns)),
+        _ => Ok(()),
+    }
+}
 /// Narrows a filter to the documents that are this shard's.
 pub fn narrow(m: M) -> M {
     if !ON.get() {
@@ -344,6 +363,14 @@ pub fn enter(cx: &mut Cx) -> Res<()> {
         Some(_) => Some(Piece::Own(route.clone(), me.clone(), Some((slot.clone(), came)))),
         None => None,
     };
+    // a part of the collection's other documents has been seen to already
+    let only = match (get(b, b"_within").filter(|e| e.t == ARRAY), route.sharded()) {
+        (Some(w), Some(t)) => {
+            let all = w.items().map(|x| (t.key.bound(opt_doc(x.v, "min")), t.key.below(opt_doc(x.v, "max")))).collect();
+            Some(Piece::Ranges(t.key.clone(), all, Some(Box::new(Piece::Own(route.clone(), me.clone(), None)))))
+        }
+        _ => only,
+    };
     MANY.set(false);
     NOW.set(Now { ns, route: Some(route), me, routed: true, again: get(b, b"txnNumber").is_some(), only, counts: cx.name == "count", passes, at: None });
     Ok(())
@@ -403,8 +430,9 @@ fn same_then(srv: &Server, r: &Route, me: &str, ts: u64) -> Res<()> {
 pub fn entered(cx: &mut Cx) -> Res<()> {
     let quiet = opt_bool(cx.body, "_quiet", false);
     crate::storage::oplog::hidden(quiet);
-    // A read that says so is one whose documents go to another shard, or into another collection.
-    if quiet && !cx.writes() {
+    // A read that says so is one whose documents go to another shard, or into another collection. And a write takes away by their shard keys
+    // what is somewhere else.
+    if quiet {
         work::be_careful();
     }
     if !ON.get() {

@@ -124,6 +124,10 @@ impl Reader {
                 return false;
             }
             if let Some(s) = r.stamp() {
+                if s.ts == self.after + 1 && s.flags & oplog::TXN == 0 && !r.part && group.is_empty() {
+                    // (this one is the first that is asked for, and of no group: what was before it is from before)
+                    doubt = None;
+                }
                 past |= s.ts > self.after;
                 if past && doubt.is_some() {
                     bad = doubt;
@@ -380,6 +384,10 @@ impl Stream {
             DELETE => "delete",
             _ => return Ok(()),
         };
+        if kind == DELETE && r.data.is_empty() {
+            // it was damaged when it went, and nobody could say which one it was
+            return err(DAMAGED, format!("a document of {} was deleted whose _id was damaged, so which one that was can't be told. Read the collection anew, and begin a new stream behind this", n.ns));
+        }
         self.token = t;
         let images = flags & IMAGES != 0;
         let asked = images && (self.before != Full::Default || kind == UPDATE && matches!(self.full, Full::Available | Full::Required));
@@ -622,7 +630,12 @@ impl Feed for Stream {
         Ok(if self.ended { Fed::End } else { Fed::More })
     }
     fn want(&mut self, n: usize) {
-        self.step = n.clamp(16, AHEAD);
+        // (it begins with few and finds out by itself how many are good at once)
+        self.step = self.step.min(n.max(FIRST));
+    }
+    fn slow(&mut self) {
+        // (it has just been doubled)
+        self.step = (self.step / 4).max(1);
     }
     fn rest(&mut self) {
         if self.todo.capacity() > 2 * self.todo.len() {

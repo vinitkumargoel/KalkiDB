@@ -546,11 +546,17 @@ impl Log {
         for a in [&self.ts, &self.safe_ts] {
             a.store(newest.ts, Relaxed);
         }
+        crate::base::clock::logged(newest.ts);
         let t = self.tail.get_mut().unwrap();
         (t.last, t.since, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts, newest.ts);
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);
         t.free = (0..t.next_slot).filter(|&i| !taken[i]).map(|i| i as u32).collect();
         if let Some((slot, seq, pos, file)) = last {
+            if newest.ts == 0
+                && let Ok(Ok(d)) = file.metadata().and_then(|m| m.modified()).map(|t| t.duration_since(std::time::UNIX_EPOCH))
+            {
+                crate::base::clock::been(d.as_millis() as i64);
+            }
             let room = if sys::DIRECT { pos } else { file.metadata()?.len().max(pos) }; // see own_file()
             (t.slot, t.seq, t.pos, t.alloc, t.file) = (slot, seq, pos, room, Arc::new(file));
             if old.is_none() {

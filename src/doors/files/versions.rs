@@ -19,7 +19,7 @@ use super::list::{FEW, MANY, Start, card as light, gate, range};
 use super::locks::Lock;
 use super::{BUCKETS, Card, DB, Far, Files, OBJECTS, Piece, VERSIONS, Wanted, copies, events, locks, place_if, removed, uploads};
 use crate::base::chance::random_u64;
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use crate::storage::blobs::Id;
@@ -136,7 +136,7 @@ fn as_version(card: &Card) -> Vec<u8> {
         o.str("v", &card.version);
         o.i64("o", card.order);
         // when it was put here. So it is never the same as the document in its place, and other members see it come (replication/files.rs)
-        o.date("put", now_ms());
+        o.date("put", dated());
     })
 }
 fn read(d: &[u8]) -> Res<Card> {
@@ -632,6 +632,9 @@ impl Files {
             self.settle(bucket, key, now.as_ref())?;
             if let Some(n) = now.filter(|n| v.is_none_or(|v| n.version == own(v))) {
                 let new = to(&n)?;
+                if n.lock.held && !new.lock.held {
+                    copies::freed(self, d.as_deref(), key)?;
+                }
                 if self.write_difference(&n, &new)? {
                     return Ok(Some(new));
                 }
@@ -688,7 +691,7 @@ impl Files {
             };
             // (one of the parts' checksums says nothing of a file in one part)
             let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-            let new = Card { at: now_ms(), etag: hex(&md5), sums, part_sums: vec![], pieces, far: None, lock: Lock::default(), ..old };
+            let new = Card { at: dated(), etag: hex(&md5), sums, part_sums: vec![], pieces, far: None, lock: Lock::default(), ..old };
             return match self.put(&new) {
                 Ok(()) => Ok(Some(Card { version: self.made.clone().map_or(String::new(), |v| own(&v).into()), ..new })),
                 Err(e) => {
@@ -869,7 +872,7 @@ pub(super) fn put_new(o: &mut Vec<u8>) {
 }
 /// A mark that says that this file is deleted now.
 fn mark_for(bucket: &str, key: &str) -> Card {
-    Card { bucket: bucket.into(), key: key.into(), at: now_ms(), gone: true, ..Card::default() }
+    Card { bucket: bucket.into(), key: key.into(), at: dated(), gone: true, ..Card::default() }
 }
 /// The fields of a version that is marked.
 fn marked() -> Vec<u8> {

@@ -320,6 +320,13 @@ impl<'a> Cx<'a> {
     pub fn meant(&self, key: &str, ns: &str) -> Res<()> {
         self.meant_in(self.body, key, ns)
     }
+    /// Is this collection, which has just been looked up by its name, the one that the command names by its UUID?
+    pub fn is_meant(&self, c: &Coll) -> Res<()> {
+        match get(self.body, b"collectionUUID").filter(|e| e.t == BIN && e.v.len() == 21) {
+            Some(e) if e.v[5..] != c.uuid => err(COLLECTION_UUID_MISMATCH, "Collection UUID does not match that specified"),
+            _ => Ok(()),
+        }
+    }
     /// The same for a UUID in a part of the command.
     pub fn meant_in(&self, d: &[u8], key: &str, ns: &str) -> Res<()> {
         let Some(id) = get(d, key.as_bytes()).filter(|e| e.t == BIN && e.v.len() == 21).map(|e| &e.v[5..]) else { return Ok(()) };

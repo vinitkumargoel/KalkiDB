@@ -61,6 +61,8 @@ thread_local! {
     /// Since when, and how long streams have read on this thread since then.
     static READ: Cell<(Option<Instant>, Duration)> = const { Cell::new((None, Duration::ZERO)) };
 }
+/// What a feed gives at once should not take longer than this: whoever asked may take the server for dead.
+const LONG: Duration = Duration::from_secs(4);
 /// How long a stream may read now.
 fn turn() -> Duration {
     let (since, all) = READ.get();
@@ -134,6 +136,24 @@ impl Agg {
         let mut aside = stages.iter().any(Stage::aside);
         asks |= asked(&mut stages);
         let mut q = Query { hint, asks, filter: filter(&mut stages), ..Default::default() };
+        // What takes long is asked of a copy, when the collection is no longer locked. An index may still find candidates for it.
+        let late = q.filter.without_slow();
+        if !late.is_empty() {
+            let late = M::And(late);
+            let hints = match late.clone().with_expr_hints() {
+                M::And(v) => v.into_iter().filter(|m| !m.is_slow()).collect(),
+                _ => vec![],
+            };
+            q.filter = match std::mem::replace(&mut q.filter, M::True) {
+                M::True if hints.is_empty() => M::True,
+                M::True => M::And(hints),
+                M::And(v) if v.is_empty() && hints.is_empty() => M::True,
+                M::And(v) => M::And(v.into_iter().chain(hints).collect()),
+                m => M::And([m].into_iter().chain(hints).collect()),
+            };
+            stages.insert(0, Stage::Match(late));
+            aside = true;
+        }
         if let Some(g) = stages.first_mut().and_then(Stage::step_mut::<GeoNear>) {
             let d = coll.as_ref().map(|c| c.look()).transpose()?;
             let o = coll.as_ref().map(|c| c.options());
@@ -267,8 +287,12 @@ impl Agg {
         source.want(goal.docs.saturating_sub(pipe.out.n));
         while !end && goal.wants(&pipe.out) {
             let mut part = vec![];
+            let begun = since.elapsed();
             let step = source.fill(env, &mut part)?;
             push(pipe, &part, source.tagged(), env)?;
+            if since.elapsed() - begun > LONG {
+                source.slow();
+            }
             match step {
                 Fed::More => {
                     end = pipe.closed;
@@ -434,11 +458,10 @@ fn push(pipe: &mut Pipe, docs: &[u8], tagged: bool, env: &mut Env) -> Res<()> {
     let mut e = Some(env.again());
     let mut rest = docs;
     while !rest.is_empty() && !pipe.closed {
-        let mut n = rd32(rest) as usize;
-        if tagged {
-            n += rd32(&rest[n..]) as usize;
-        }
-        let (one, more) = rest.split_at(n);
+        // (the length of a damaged document may be anything)
+        let size = |at: usize| rest.get(at..at + 4).map(|n| rd32(n) as usize).filter(|n| *n >= 5);
+        let n = size(0).and_then(|n| if tagged { size(n).map(|m| n + m) } else { Some(n) });
+        let Some((one, more)) = n.and_then(|n| rest.split_at_checked(n)) else { return err(DAMAGED, "a document has a length that can't be right: it is damaged") };
         if tagged { meta::give(one, |d| pipe.feed(d, &mut e))? } else { pipe.feed(one, &mut e)? };
         rest = more;
     }
@@ -581,6 +604,13 @@ fn order(env: &mut Env, c: &Arc<Coll>, stages: &mut Vec<Stage>, q: &mut Query) -
     if let Some(Stage::Sort(s)) = stages.first() {
         q.sort = s.clone();
         stages.remove(0);
+    }
+    // the same behind a filter that waits until the collection is unlocked, if an index has that order
+    if let [Stage::Match(_), Stage::Sort(by), ..] = &stages[..]
+        && crate::engine::exec::in_order(c, q, by, env.run)?
+    {
+        q.sort = by.clone();
+        stages.remove(1);
     }
     loop {
         match stages.first() {

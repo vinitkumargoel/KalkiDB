@@ -193,7 +193,7 @@ impl Series {
     }
     /// The last time that expires now. MongoDB deletes whole buckets, and each only when the last time it could hold has expired.
     pub fn due(&self, secs: i64) -> i64 {
-        let end = crate::base::clock::now_ms() / 1000 - secs - self.span;
+        let end = crate::base::clock::as_logged() / 1000 - secs - self.span;
         let round = self.round();
         (end.div_euclid(round) + 1) * round * 1000 - 1
     }

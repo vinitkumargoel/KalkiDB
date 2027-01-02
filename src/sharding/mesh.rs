@@ -7,19 +7,21 @@ use crate::commands::status::Stats;
 use crate::sharding::route::Route;
 use crate::storage::store::Db;
 use crate::types::bson::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 mod answer;
 mod choice;
+mod claim;
 mod clock;
 mod common;
 mod set;
 pub use answer::{deposed, good, listing, lost, safe};
 pub use crate::pipeline::elsewhere::{batch, no_write_error, stmt_error};
 pub use choice::{Choice, Want};
+pub use claim::same;
 pub use clock::{Clock, listen};
 pub use common::{Common, GivenUp};
 pub use set::{OWN, PATIENCE, Sent, Set, put_left};
@@ -30,9 +32,15 @@ pub fn meet(s: &Arc<Server>) {
     // of what was before this moment nothing is remembered
     s.cluster().shard.marked(None, s.db.log.last().ts);
     let srv = Arc::downgrade(s);
-    let _ = s.db.marked.set(Box::new(move |ns, ts| {
+    let _ = s.db.marked.set(Box::new(move |mark, ts| {
         if let Some(s) = srv.upgrade() {
-            s.cluster().shard.marked(ns, ts);
+            s.cluster().shard.marked(mark, ts);
+        }
+    }));
+    let srv = Arc::downgrade(s);
+    let _ = s.db.leaves.set(Box::new(move |ns, uuid| {
+        if let Some(s) = srv.upgrade() {
+            s.cluster().shard.leaves(ns, uuid);
         }
     }));
 }
@@ -59,6 +67,10 @@ pub struct Mesh {
     pub balancer: crate::sharding::balance::Balancer,
     /// The counters of commands that others lead to: only what a client sends counts.
     pub uncounted: Stats,
+    /// Where the members of this set are, as the other sets of the cluster were told last, when that did not reach all of them, and why.
+    told: Mutex<(String, Option<Instant>, String)>,
+    /// The last set that was not taken for one of this cluster, for which that has been said.
+    refused: Mutex<String>,
     /// Which version of the users and roles this router has. 0: none yet.
     pub rights: AtomicI64,
     /// When it last heard from the config servers that they are still so.
@@ -70,7 +82,7 @@ impl Mesh {
         be(part);
         let common = Common::new(if part == Part::Router { Clock::Own(Default::default()) } else { Clock::Log(db.clone()) });
         let config = config.map(|at| Set::new("config", at, &common).map(Arc::new)).transpose()?;
-        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default(), rights_at: RwLock::new(Instant::now()), uncounted: Default::default() })
+        Ok(Mesh { part, common, config: RwLock::new(config), sets: RwLock::default(), routes: RwLock::default(), shard: Default::default(), txns: Default::default(), holds: Default::default(), balancer: Default::default(), rights: Default::default(), rights_at: RwLock::new(Instant::now()), uncounted: Default::default(), told: Default::default(), refused: Default::default() })
     }
     pub fn clock(&self) -> &Clock {
         &self.common.clock
@@ -120,6 +132,53 @@ impl Mesh {
         }
         Ok(())
     }
+    /// Tells other sets of the cluster where the members of this one are, if that has changed since they were told. `id`: what it is to them, and
+    /// `name` the command that says so there.
+    pub fn tell_members(&self, srv: &Server, (name, id): (&str, &str), to: impl FnOnce() -> Res<Vec<Arc<Set>>>) -> Res<()> {
+        let Some((r, c)) = srv.repl.as_ref().and_then(|r| Some((r, r.config()?))) else { return Ok(()) };
+        // (hidden ones are not for others, as `hello` has it)
+        let at = format!("{}/{}", r.name, c.members.iter().filter(|m| !m.arbiter && !m.hidden).map(|m| m.host.clone()).collect::<Vec<_>>().join(","));
+        {
+            let t = self.told.lock().unwrap();
+            if t.0 == at && t.1.is_none_or(|t| t.elapsed() < Duration::from_secs(10)) {
+                return Ok(());
+            }
+        }
+        let d = doc(|o| {
+            o.str(name, id);
+            o.str("host", &at);
+            if let Some(id) = &c.id {
+                o.raw(OID, b"setId", id);
+            }
+            if r.forced() {
+                o.bool("forced", true);
+            }
+            o.str("$db", "admin");
+        });
+        let mut last = Ok(());
+        for s in to()? {
+            // (an older version does not know this, and asks for itself)
+            if let Err(e) = s.ask(&d, Duration::from_secs(2))
+                && e.code != COMMAND_NOT_FOUND
+            {
+                last = Err(e);
+            }
+        }
+        let why = last.as_ref().err().map_or(String::new(), |e| e.msg.clone());
+        let was = std::mem::replace(&mut *self.told.lock().unwrap(), (at, last.is_err().then(Instant::now), why.clone()));
+        // (the same is not said again each time)
+        if !why.is_empty() && was.2 == why { Ok(()) } else { last }
+    }
+    /// Is the set that says so at a new address? See `Set::may_be_at`.
+    pub fn moved(&self, set: &Arc<Set>, was: &str, id: Option<&[u8]>, d: &[u8]) -> Res<()> {
+        set.may_be_at(was, id, d).inspect_err(|e| {
+            let mut last = self.refused.lock().unwrap();
+            if *last != e.msg {
+                crate::base::report::say('W', "SHARDING", &e.in_log());
+                *last = e.msg.clone();
+            }
+        })
+    }
     /// Takes note of the shards there are.
     pub fn learn(&self, shards: &[(String, String)]) -> Res<()> {
         {
@@ -129,7 +188,12 @@ impl Mesh {
             }
         }
         let mut s = self.sets.write().unwrap();
+        let had = s.len();
         s.retain(|k, _| shards.iter().any(|x| x.0 == *k));
+        if s.len() < had {
+            // (what is known of places may name one that is no more)
+            self.routes.write().unwrap().clear();
+        }
         for (id, at) in shards {
             // another address is another shard that was added under the same name
             if !s.get(id).is_some_and(|x| x.told == *at) {

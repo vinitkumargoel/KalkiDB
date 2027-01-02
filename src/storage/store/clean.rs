@@ -3,9 +3,9 @@ use super::open::older_catalogs;
 use super::{Coll, Data, Db, FOR_COPIES, FOR_PAST, MARKERS, REST, SILENT, VAIN};
 use crate::base::err::*;
 use crate::base::fail;
-use crate::base::waits;
+use crate::base::{waits, work};
 use crate::storage::{gate, mvcc};
-use crate::storage::log::{DEL, Log, PATCH, PUT};
+use crate::storage::log::{DEL, Log, PATCH, PUT, Rec};
 use crate::types::bson::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -189,7 +189,7 @@ impl Db {
     pub(super) fn recent(&self) -> u64 {
         match self.hours.load(Relaxed) {
             0 => u64::MAX,
-            h => self.log.seek(((crate::base::clock::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
+            h => self.log.seek(((crate::base::clock::as_logged() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
         }
     }
     /// A member begins its first copy, or goes on with it, and will need the log from this segment on.
@@ -372,7 +372,15 @@ impl Db {
                 c.give_way();
             }
         }
+        // (after a damaged length, also of one that is not in use any more, the walk goes on at a wrong place, and passes others over)
+        if round.bad.is_some() {
+            self.move_known(slot)?;
+        }
         let mut bad = round.bad;
+        if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {
+            // (what a damaged record took up is not known, so the count was not right)
+            self.log.segs[slot].live.store(0, Release);
+        }
         let live = self.log.segs[slot].live.load(Acquire);
         // a damaged number makes a document look unused
         if bad.is_none() && live != 0 {
@@ -390,6 +398,28 @@ impl Db {
         }
         self.empty(slot, my_seq)?;
         Ok(true)
+    }
+    /// Is nothing in this segment in use any more? It is not the one that is written to, so nothing new comes to be in it.
+    fn unused(&self, slot: usize) -> bool {
+        let here = |off: u64| (off / crate::storage::log::SEG) as usize == slot;
+        self.dropped.lock().unwrap().is_empty()
+            && self.colls().iter().all(|c| {
+                let d = c.read();
+                // (one that was renamed since is with another Coll now)
+                !c.is_dropped() && !d.ids.all().filter_map(|r| d.ids.off(r)).any(here) && !d.patched.values().any(|p| here(*p))
+            })
+    }
+    /// Reads documents that tell what is to be done with others, or that are stored again: a damaged one is an error.
+    pub fn carefully<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        let _careful = work::Careful::on();
+        let before = work::hurt();
+        let r = f();
+        let Some(off) = work::hurt() else {
+            before.into_iter().for_each(work::met_hurt);
+            return r;
+        };
+        self.found_hurt(off);
+        err(DAMAGED, self.told(off))
     }
     /// Copies what is in use of the next records, as long as they are of this collection and not too many for one lock. Says if the
     /// segment goes on after them, as far as anyone can read.
@@ -411,22 +441,56 @@ impl Db {
             // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
             if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
                 round.bad.get_or_insert(off);
-            } else if live {
-                let to = self.log.keep(PUT, c.id, r.rid, d.at(&self.log, r.rid, off))?;
-                d.0.ids.moved(r.rid, to);
-                d.0.moved += 1;
-                self.log.dead(off);
-                // the copy has its small changes in it
-                d.unpatch(&self.log, r.rid, off, false);
-            } else if patch {
-                let to = self.log.keep_patch(c.id, r.rid, r.patch())?;
-                d.0.patched.insert(r.rid, to);
-                d.0.moved += 1; // what is saved of the collection has the old place
-                self.log.dead(off);
+            } else if live || patch {
+                self.move_one(c, d, off, &r)?;
             } else if r.kind == DEL && !round.oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && round.marked.insert((c.id, r.rid)) {
                 self.log.keep(DEL, c.id, r.rid, &[])?;
             }
             round.off += r.size;
+        }
+        Ok(true)
+    }
+    /// Copies what is still in use of a segment that nobody can walk through, as the length of a record can't be right. The collections know where theirs are.
+    fn move_known(&self, slot: usize) -> Res<()> {
+        let here = |off: u64| (off / crate::storage::log::SEG) as usize == slot;
+        for c in self.colls() {
+            let mut left: Vec<(u64, u32)> = {
+                let d = c.read();
+                let patched = d.patched.iter().map(|(rid, p)| (*p, *rid));
+                d.ids.all().filter_map(|r| Some((d.ids.off(r)?, r))).chain(patched).filter(|x| here(x.0)).collect()
+            };
+            left.sort_unstable();
+            for some in left.chunks(64) {
+                let mut d = c.write();
+                if c.is_dropped() {
+                    break; // (a later round finds them in the one that it is now)
+                }
+                for &(off, rid) in some {
+                    let Some(r) = self.log.step(off).filter(|r| r.coll == c.id && r.rid == rid && self.log.intact(off)) else { continue };
+                    self.move_one(&c, &mut d, off, &r)?;
+                }
+                drop(d);
+                c.give_way();
+            }
+        }
+        Ok(())
+    }
+    /// Copies a record if it is in use. Says whether it is.
+    fn move_one(&self, c: &Coll, d: &mut Data, off: u64, r: &Rec) -> Res<bool> {
+        if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
+            let to = self.log.keep(PUT, c.id, r.rid, d.at(&self.log, r.rid, off))?;
+            d.0.ids.moved(r.rid, to);
+            d.0.moved += 1;
+            self.log.dead(off);
+            // the copy has its small changes in it
+            d.unpatch(&self.log, r.rid, off, false);
+        } else if r.kind == PATCH && d.patched.get(&r.rid) == Some(&off) {
+            let to = self.log.keep_patch(c.id, r.rid, r.patch())?;
+            d.0.patched.insert(r.rid, to);
+            d.0.moved += 1; // what is saved of the collection has the old place
+            self.log.dead(off);
+        } else {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -470,7 +534,7 @@ impl Db {
         let then = if self.log.replicated() {
             "In a replica set, stop this member, empty its folder and start it again, or else save the data with --repairTo <new directory>"
         } else {
-            "Once the documents concerned are replaced or deleted, the server removes them within seconds, and this warning goes away"
+            "Once the documents concerned are replaced or deleted by their _id, or all of the collection is deleted, the server removes them within seconds, and this warning goes away"
         };
         (n > 0).then(|| format!("{n} data files have damaged records, and the server does not start again before those are gone. {then}. The log says which they are"))
     }
@@ -485,7 +549,7 @@ impl Db {
         if !known {
             let way = match live {
                 _ if self.log.replicated() => "as long as it is there. Empty this member's folder and let it copy the data from the others, or save what can be read with --repairTo <new directory>",
-                true => "until the document is replaced or deleted, after which the file is removed within seconds, or the data is repaired with --repairTo <new directory>",
+                true => "until the document is replaced or deleted by its _id, or all of the collection is deleted, after which the file is removed within seconds, or the data is repaired with --repairTo <new directory>",
                 false => "until the data is repaired with --repairTo <new directory>",
             };
             let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files {way}", self.told(off));

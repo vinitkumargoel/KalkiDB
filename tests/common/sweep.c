@@ -66,7 +66,8 @@ static int fails(const char *call, const char *path) {
     return 1;
 }
 static int fails_fd(const char *call, int fd) {
-    char link[64], path[PATH_MAX];
+    char link[64];
+    static __thread char path[PATH_MAX];   // not on the stack: a handler of a signal that ends the server has little of it, and writes its last line
     int before = errno;
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t n = syscall(SYS_readlinkat, AT_FDCWD, link, path, sizeof path - 1);

@@ -4,6 +4,7 @@
 //! can't go back by itself. It can go forward: this takes a backup from before the mistake and makes the changes after it once
 //! more (forward.rs), up to the moment asked for. Both come from an archive (from_archive.rs), or from two copies that createBackup
 //! made (from_copies.rs), and neither is changed. The result is a new data directory, which appears as a whole or not at all.
+use crate::backups::archive::Back;
 use crate::backups::cluster::{self, Settled};
 use crate::backups::files::{self, CATALOG};
 use crate::backups::moment::{Before, when};
@@ -82,7 +83,7 @@ pub(super) struct Done {
     /// What else there is to know.
     pub(super) notes: Vec<String>,
     /// The moments that this data has been brought back to, now and before.
-    pub(super) back: Vec<u64>,
+    pub(super) back: Vec<Back>,
 }
 impl Done {
     pub(super) fn new(set: Option<String>, notes: Vec<String>) -> Done {
@@ -287,22 +288,27 @@ pub const RESTORED: &str = "restored";
 pub(super) fn mark(dir: &Path) -> Res<()> {
     std::fs::write(dir.join(RESTORED), "This is a backup, or was restored from one. A server that is started here deletes this file when it has seen that.\n").or_else(|e| failed_at(dir, e))
 }
-/// In this file the data says to which moments of a cluster it has been brought back, one in each line as an optime. What the server saves from then on
+/// In this file the data says to which moments of a cluster it has been brought back, one in each line as an optime, with the number of the try behind
+/// it if that isn't the first. What the server saves from then on
 /// has to be told from what was saved before, and that of one shard from that of the others, which may not have been restored with it (common.rs).
 const BACK: &str = "brought-back";
 /// What it says. None: there is no such file.
-pub(super) fn brought_back(dir: &Path) -> Option<Vec<u64>> {
-    Some(std::fs::read_to_string(dir.join(BACK)).ok()?.lines().filter_map(|l| l.parse().ok()).collect())
+pub(super) fn brought_back(dir: &Path) -> Option<Vec<Back>> {
+    let read = |l: &str| {
+        let (to, again) = l.split_once(' ').unwrap_or((l, "1"));
+        Some(Back { to: to.parse().ok()?, again: again.parse().ok()? })
+    };
+    Some(std::fs::read_to_string(dir.join(BACK)).ok()?.lines().filter_map(read).collect())
 }
 /// Moves what has been made to its place.
-fn put_in_place(stage: &Path, to: &Path, back: &[u64]) -> Res<()> {
+fn put_in_place(stage: &Path, to: &Path, back: &[Back]) -> Res<()> {
     // the catalog comes last: without it no server takes the rest for a database
     for f in files::of(stage)?.iter().filter(|f| !files::is_named(f, CATALOG)) {
         std::fs::rename(f, to.join(f.file_name().unwrap()))?;
     }
     mark(to)?;
     if !back.is_empty() {
-        let all: String = back.iter().map(|t| format!("{t}\n")).collect();
+        let all: String = back.iter().map(|b| if b.again > 1 { format!("{} {}\n", b.to, b.again) } else { format!("{}\n", b.to) }).collect();
         crate::backups::keeper::write_own(&to.join(BACK), all.as_bytes()).or_else(|e| failed_at(to, e))?;
     }
     match std::fs::rename(stage.join(DIR), to.join(DIR)) {

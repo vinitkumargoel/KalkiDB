@@ -9,15 +9,17 @@ pub fn rows(srv: &crate::commands::cmd::Server, ns: &str, stages: Vec<crate::pip
     let (dbname, coll) = ns.split_once('.').unwrap_or((ns, ""));
     let (mut run, mut o, mut v) = (Run::default(), vec![], vec![]);
     let mut env = srv.env(&mut run, dbname);
-    crate::pipeline::agg::Agg::open(&mut env, Some(coll), stages, None, &mut |_, _| Ok(vec![]))?.all(&mut env, &mut o)?;
+    srv.db.carefully(|| crate::pipeline::agg::Agg::open(&mut env, Some(coll), stages, None, &mut |_, _| Ok(vec![]))?.all(&mut env, &mut o))?;
     crate::pipeline::docs::each_doc(&o, |_, d| v.push(d.to_vec()));
     Ok(v)
 }
 /// The document with this _id.
 pub fn one(db: &Db, ns: &str, id: &str) -> Res<Option<Vec<u8>>> {
     let Some(c) = db.coll(ns)? else { return Ok(None) };
-    let d = c.look()?;
-    Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
+    db.carefully(|| {
+        let d = c.look()?;
+        Ok(d.find_id(&db.log, &V::str(id).el()).and_then(|rid| d.doc(&db.log, rid)).map(<[u8]>::to_vec))
+    })
 }
 /// Stores the document with this _id, or takes it away.
 pub fn keep(db: &Db, ns: &str, id: &str, doc: Option<&[u8]>) -> Res<()> {

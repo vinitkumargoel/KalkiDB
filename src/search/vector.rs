@@ -240,6 +240,19 @@ impl Asked {
 }
 /// No score is larger, so that the difference of two is still a number.
 const MOST: f64 = f64::MAX / 4.0;
+/// A vector with the direction of this one, and what makes its length 1, even if the squares of its numbers are none that a number can hold. None: it
+/// has no direction.
+pub fn direction(v: &[f64]) -> Option<(std::borrow::Cow<'_, [f64]>, f64)> {
+    let square = dot(v, v);
+    if square.is_normal() {
+        return Some((v.into(), 1.0 / square.sqrt()));
+    }
+    let (v, most) = scaled(v);
+    (most > 0.0 && most.is_finite()).then(|| {
+        let by = 1.0 / dot(&v, &v).sqrt();
+        (v.into(), by)
+    })
+}
 /// A vector divided by its largest number, and that.
 fn scaled(v: &[f64]) -> (Vec<f64>, f64) {
     let m = v.iter().fold(0.0, |m: f64, x| m.max(x.abs()));

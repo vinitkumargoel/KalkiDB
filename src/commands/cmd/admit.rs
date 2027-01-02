@@ -182,6 +182,7 @@ impl<'a> Cx<'a> {
     /// pass it on in its own name.
     fn keeps_to_clients(&mut self) -> Res<()> {
         let member = matches!(cluster_part::part(), Part::Shard | Part::Config) && (self.own_server() || self.sess.acts);
+        crate::language::acc_parse::among_servers(member);
         let inner = if self.name == "explain" && self.arg.t == DOC { self.arg.v } else { EMPTY };
         if !member && let Some(e) = iter(self.body).skip(1).chain(iter(inner)).find(|e| check::of_members(e.key)) {
             return unknown(self.name, e.key);

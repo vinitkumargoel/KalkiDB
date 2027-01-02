@@ -6,7 +6,7 @@ use super::no::{No, denied, invalid, no, no_bucket, no_key, not_here};
 use super::versions::{self, Removed};
 use super::{Call, dates, lifecycle, locks, names_fit, plain, replication, tags, xml};
 use crate::base::base64::base64;
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::hash::{Md5, hex};
 use crate::doors::files::public::Public;
 use crate::doors::files::room::What;
@@ -94,7 +94,7 @@ pub fn card_of(c: &Call) -> Result<Card, No> {
         meta,
         tags: tags::of_request(c)?,
         lock: locks::of_request(c)?,
-        at: now_ms(),
+        at: dated(),
         ..Card::default()
     })
 }

@@ -238,6 +238,7 @@ impl Near<'_> {
             drop(d);
             tries += 1;
             env.run.tick(vectors::STEP as i64)?;
+            work::look()?;
         };
         let m = filter.map(query::parse_match).transpose()?;
         let only = match &m {

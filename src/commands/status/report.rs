@@ -411,7 +411,9 @@ fn put_catalog(srv: &Server, all: bool, v: &mut Values) -> Res<()> {
         if !all {
             continue;
         }
-        for i in c.read().ready() {
+        // (who watches the server wants an answer above all when something takes long)
+        let Some(d) = c.peek() else { continue };
+        for i in d.ready() {
             let d = &i.def;
             total += 1;
             let is = [false, true, d.key.len() == 1, d.key.len() > 1, d.unique, d.prepare, d.sparse, d.partial.is_some(), d.ttl.is_some()];

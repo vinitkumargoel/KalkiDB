@@ -35,6 +35,8 @@ pub enum Kind {
 }
 /// An open cursor between batches.
 pub struct Cur {
+    /// On a shard: what it goes by to tell which documents are the shard's.
+    place: Option<shard::Place>,
     pub kind: Kind,
     pub ns: String,
     pub(super) db: String,
@@ -101,6 +103,7 @@ pub fn open_cursor(cx: &mut Cx, kind: Kind, ns: String, batch: usize, single: bo
         _ => false,
     };
     let mut cur = Box::new(Cur {
+        place: crate::sharding::shard::route(),
         ns,
         db: cx.db.into(),
         owner: cx.sess.users.clone(),
@@ -480,6 +483,7 @@ fn read_on(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
+    crate::sharding::shard::still(cur.place.as_deref(), false)?;
     o.end(a);
     if let Kind::Agg(a) = &cur.kind {
         if let Some(t) = a.token() {

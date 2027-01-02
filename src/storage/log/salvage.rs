@@ -236,6 +236,7 @@ impl Salvage {
     }
     /// Lays the file into its slot. What the disk cannot read is zero there: a map of the file would end the process at it.
     fn load(&mut self, g: &Seg) -> io::Result<()> {
+        self.log.segs[g.slot].used.store(g.len as u32, Release); // (no record goes beyond this)
         let file = File::open(self.log.path(g.slot))?;
         if let Some(p) = header(&file).ok().and_then(|h| Pack::of(&file, &h).transpose()) {
             p?;

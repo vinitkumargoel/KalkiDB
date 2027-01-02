@@ -7,8 +7,9 @@ use crate::sharding::mesh::{self, Set, no_write_error};
 use crate::sharding::route::Key;
 use crate::storage::oplog;
 use crate::types::bson::*;
-use super::moved::tend_moved;
-use super::{Ends, RANGES, TOP, of, put_majority, ranges};
+use super::moved::{Notes, tend_moved};
+use super::{CLEANING, Ends, RANGES, TOP, of, put_majority, ranges};
+use crate::storage::log::in_term;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
@@ -17,7 +18,8 @@ use std::time::{Duration, Instant};
 /// Does what is left over from moves, for as long as the server runs.
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
-    let mut old = Instant::now();
+    let mut said: HashMap<String, Instant> = HashMap::new();
+    let mut old = Notes::new();
     let mut temps = Temps::default();
     while !crate::base::stop::stopped() {
         srv.db.window.go_along(&srv.db.log);
@@ -50,7 +52,13 @@ pub fn run(srv: &Arc<Server>) {
                 && !mesh::lost(e.code)
                 && !mesh::deposed(e.code)
             {
-                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.in_log()));
+                // (what lasts is said once in ten minutes)
+                let what = e.in_log().to_string();
+                said.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+                if !said.contains_key(&what) {
+                    crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {what}"));
+                    said.insert(what, Instant::now());
+                }
             }
         }
     }
@@ -65,7 +73,7 @@ struct Temps {
 }
 impl Temps {
     /// For how long nothing has come to one that nobody fills any more.
-    const IDLE: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 30 } else { 3600 });
+    const IDLE: Duration = Duration::from_secs(if cfg!(feature = "tiny-segments") { 30 } else { 24 * 3600 });
     fn tend(&mut self, srv: &Server) -> Res<()> {
         if self.looked.is_some_and(|t| t.elapsed() < Temps::IDLE / 10) {
             return Ok(());
@@ -86,15 +94,51 @@ impl Temps {
                 o.i32("limit", 1);
                 o.str("$db", "config");
             });
+            let term = term(srv);
+            let Some(one) = srv.db.any(&ns)? else { continue };
             if mesh::batch(&srv.cluster().config()?.ask(&named, mesh::PATIENCE)?).next().is_none() {
-                srv.db.drop_coll(&ns)?;
+                gone_already(in_own(srv, term, || srv.db.drop_one(&ns, Some(&one.uuid))))?;
             }
         }
         Ok(())
     }
 }
 
+/// The term that this server is primary in.
+pub fn term(srv: &Server) -> i64 {
+    srv.repl.as_ref().map_or(0, |r| r.term())
+}
+/// Does something that was worked out in a term of this server, and whose writes may count in no other.
+pub fn in_own<T>(srv: &Server, term: i64, f: impl FnOnce() -> T) -> T {
+    if srv.repl.is_some() { in_term(term as u32, f) } else { f() }
+}
+/// Another collection has the name by now, so the one that was meant is gone.
+fn gone_already<T>(r: Res<T>) -> Res<()> {
+    match r {
+        Err(e) if e.code == COLLECTION_UUID_MISMATCH => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+/// Notes that documents of a range are about to be removed, in the note of a move, `id`. Each member hears of that before they go there, and ends
+/// what still reads them. That is none but a member that did not answer when it was asked.
+pub fn begins(srv: &Server, id: &str, min: &[u8], max: &[u8]) -> Res<()> {
+    let Some(d) = state::one(&srv.db, RANGES, id)?.filter(|_| srv.repl.is_some()) else { return Ok(()) };
+    let new = doc(|o| {
+        iter(&d).filter(|e| e.key != CLEANING.as_bytes()).for_each(|e| o.el(&e));
+        o.doc(CLEANING, &doc(|o| {
+            o.doc("min", min);
+            o.doc("max", max);
+            // (each time anew, or there would be nothing to hear of)
+            o.i64("at", srv.db.log.clock() as i64);
+        }));
+    });
+    state::keep(&srv.db, RANGES, id, Some(&new))
+}
 fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
+    let term = term(srv);
+    in_own(srv, term, || clean_in(srv, term, d, since))
+}
+fn clean_in(srv: &Arc<Server>, term: i64, d: &[u8], since: &mut HashMap<String, Instant>) -> Res<()> {
     let m = srv.cluster();
     let id = opt_str(d, "_id").unwrap_or("");
     let name = || -> Res<Option<String>> { Ok(srv.db.catalog()?.colls.values().find(|c| of(d, &c.uuid)).map(|c| c.ns.to_string())) };
@@ -128,8 +172,8 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
         let home = r.table.is_none() && r.home.as_ref().is_some_and(|h| h.primary == me);
         // the collection was dropped; what is left here of it goes as well
         if !home
-            && let Some(c) = srv.db.coll(ns)?
-            && get(d, b"uuid").is_some_and(|u| u.v[5..] == c.uuid)
+            && let Some(c) = srv.db.any(ns)?
+            && of(d, &c.uuid)
         {
             // queries that began before the move may still read it
             if m.shard.in_use_anywhere(srv, ns, uuid, &[], &[])? {
@@ -137,9 +181,9 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             }
             // it lives on elsewhere, or its end has been told of
             oplog::hidden(true);
-            let r = srv.db.drop_coll(ns);
+            let r = srv.db.drop_one(ns, Some(&c.uuid));
             oplog::hidden(false);
-            r?;
+            gone_already(r)?;
         }
         return state::keep(&srv.db, RANGES, id, None);
     };
@@ -157,20 +201,22 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
             }
         }
         let own = own_set(srv)?;
+        let goal = Goal { own: &own, ns, uuid, term, key: &t.key };
         // What an earlier version moved away lacks the documents at the very top, which then are only here. They stay, and are found
         // again when the last chunk comes back
         let top = opt_bool(d, TOP, false);
         for c in foreign {
             let min = if c.lo > lo { &c.min[..] } else { opt_doc(d, "min") };
             let max = if t.key.below(&c.max) < hi { &c.max[..] } else { opt_doc(d, "max") };
+            begins(srv, id, min, max)?;
             if !top && t.key.is_top(max) {
                 let n = at_top(&own, ns, &t.key, min, max)?;
                 if n > 0 {
                     crate::base::report::say('W', "SHARDING", &format!("{n} documents of {ns} with a MaxKey as their whole shard key were not moved by an earlier version. They stay here, and are found again once moveChunk has brought the last chunk back to {me}"));
                 }
-                delete_below(&own, ns, &t.key, min, max)?;
+                gone_already(goal.delete_below(min, max))?;
             } else {
-                delete_range(&own, ns, &t.key, min, max)?;
+                gone_already(goal.delete(min, max, EMPTY))?;
             }
         }
     }
@@ -181,7 +227,7 @@ fn clean(srv: &Arc<Server>, d: &[u8], since: &mut HashMap<String, Instant>) -> R
 }
 /// Removes what moves have left here of documents with one of these _ids, which are somewhere else now and come back, perhaps with another
 /// shard key. Nothing goes that is this shard's, is on its way here, or may still be read. Says whether any went.
-pub fn clear(srv: &Server, ns: &str, ids: &[V]) -> Res<bool> {
+pub fn clear(srv: &Server, ns: &str, ids: &[V], term: i64) -> Res<bool> {
     let m = srv.cluster();
     let Some(c) = srv.db.coll(ns)? else { return Ok(false) };
     if ranges(srv, ns)?.next().is_none() {
@@ -210,7 +256,10 @@ pub fn clear(srv: &Server, ns: &str, ids: &[V]) -> Res<bool> {
         if *at.shard == *me || m.shard.in_use_anywhere(srv, ns, uuid, &at.lo, &t.key.below(&at.max))? {
             continue;
         }
-        delete_in(&own, ns, &t.key, &at.min, &at.max, &q)?;
+        for d in ranges(srv, ns)? {
+            in_own(srv, term, || begins(srv, opt_str(&d, "_id").unwrap_or(""), &at.min, &at.max))?;
+        }
+        Goal { own: &own, ns, uuid, term, key: &t.key }.delete(&at.min, &at.max, &q)?;
         any = true;
     }
     Ok(any)
@@ -218,7 +267,7 @@ pub fn clear(srv: &Server, ns: &str, ids: &[V]) -> Res<bool> {
 /// The same, for a router that brings a document here.
 pub(super) fn clear_for(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let ids: Vec<V> = get(cx.body, b"ids").iter().flat_map(|a| a.items()).map(|e| V::own(e.t, e.v.to_vec())).collect();
-    o.bool("yes", clear(cx.srv, cx.arg.as_str().unwrap_or(""), &ids)?);
+    o.bool("yes", clear(cx.srv, cx.arg.as_str().unwrap_or(""), &ids, term(cx.srv))?);
     Ok(())
 }
 /// How many documents of the collection are here that belong to other shards, whether or not they are yet to come or to go.
@@ -270,12 +319,44 @@ fn put_ranges(o: &mut Vec<u8>, key: &Key, all: &[(Vec<u8>, Vec<u8>)]) {
     o.end(a);
     o.end(r);
 }
-pub fn delete_range(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
-    delete_in(own, ns, key, min, max, EMPTY)
+/// A collection here that documents are removed from: the one with this id and no other, and only as long as this server is primary in this term.
+/// What has made up its mind may hang before it deletes, and meanwhile the name can come to belong to another one, or the range to this shard.
+pub struct Goal<'a> {
+    pub own: &'a Arc<Set>,
+    pub ns: &'a str,
+    pub uuid: &'a [u8],
+    pub term: i64,
+    pub key: &'a Key,
 }
-/// The same without the documents that have a MaxKey in each field of the key.
-pub fn delete_below(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<()> {
-    delete_in(own, ns, key, min, max, &doc(|o| o.raw(ARRAY, b"$nor", &V::array([V::own(DOC, key.at_top())]).b)))
+impl Goal<'_> {
+    /// Deletes what matches within a range but for the documents that have a MaxKey in each field of the key.
+    pub fn delete_below(&self, min: &[u8], max: &[u8]) -> Res<()> {
+        self.delete(min, max, &doc(|o| o.raw(ARRAY, b"$nor", &V::array([V::own(DOC, self.key.at_top())]).b)))
+    }
+    /// Deletes what matches within a range, without a word to change streams.
+    pub fn delete(&self, min: &[u8], max: &[u8], q: &[u8]) -> Res<()> {
+        let (db, coll) = self.ns.split_once('.').unwrap_or((self.ns, ""));
+        let body = doc(|o| {
+            o.str("delete", coll);
+            let a = o.begin_el(ARRAY, b"deletes");
+            let d = o.begin_el(DOC, b"0");
+            o.doc("q", q);
+            o.i32("limit", 0);
+            o.end(d);
+            o.end(a);
+            put_range(o, self.key, min, max);
+            self.put(o);
+            put_majority(o);
+            o.str("$db", db);
+        });
+        self.own.ask(&body, Duration::from_secs(3600)).and_then(no_write_error)
+    }
+    /// What each write to it says of that.
+    pub fn put(&self, o: &mut Vec<u8>) {
+        o.raw(BIN, b"collectionUUID", self.uuid);
+        o.i64("_term", self.term);
+        o.bool("_quiet", true);
+    }
 }
 /// How many of those there are in this range, which ends at the top.
 pub fn at_top(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Res<i64> {
@@ -287,25 +368,4 @@ pub fn at_top(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8]) -> Re
         o.str("$db", db);
     });
     Ok(opt_int(&own.ask(&body, Duration::from_secs(3600)).and_then(mesh::good)?, "n", 0))
-}
-/// Deletes those that match, without a word to change streams.
-fn delete_in(own: &Arc<Set>, ns: &str, key: &Key, min: &[u8], max: &[u8], q: &[u8]) -> Res<()> {
-    let (db, coll) = ns.split_once('.').unwrap_or((ns, ""));
-    own.ask(
-        &doc(|o| {
-            o.str("delete", coll);
-            let a = o.begin_el(ARRAY, b"deletes");
-            let d = o.begin_el(DOC, b"0");
-            o.doc("q", q);
-            o.i32("limit", 0);
-            o.end(d);
-            o.end(a);
-            put_range(o, key, min, max);
-            o.bool("_quiet", true);
-            put_majority(o);
-            o.str("$db", db);
-        }),
-        Duration::from_secs(3600),
-    )
-    .and_then(no_write_error)
 }

@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 /// How long a sign-in lasts, and how many there are at a time.
 const STAYS: Duration = Duration::from_secs(12 * 3600);
 const MAX_LOGINS: usize = 1000;
+/// How long a browser may take from the way back to the page itself.
+const COMES: Duration = Duration::from_secs(120);
 /// Those of one user.
 const EACH: usize = 50;
 /// Where another server on this machine may have put a cookie of our name, which would then come with ours, and before it. Only without TLS, see
@@ -69,6 +71,8 @@ struct Login {
     /// The secret of the second step then. One that was set later ends what was opened without it.
     second: Vec<u8>,
     since: Instant,
+    /// By this the page that the browser comes to says once that it is the one of this sign-in, when another page has sent it here.
+    came: Option<String>,
 }
 /// Wrong passwords of an address, for one user or for all.
 struct Wrong {
@@ -96,9 +100,9 @@ impl Logins {
         let all = cookies.split(';').filter_map(|c| c.trim().strip_prefix(&name[..])?.strip_prefix('='));
         all.filter_map(|t| unhex(t.as_bytes(), &mut token).ok().filter(|_| t.len() == 64).map(|_| token)).collect()
     }
-    /// The user whom these cookies belong to. If they belong to several, it is the one whom the page says it shows, as `db.name`. Nobody, if
-    /// it says nothing that helps: then it can't be told who asks.
-    pub fn who(&self, srv: &Server, cookies: &str, encrypted: bool, shown: Option<&str>) -> Option<Known> {
+    /// The user whom these cookies belong to. If they belong to several, it is the one who has just `came` in, or else the one whom the page says it
+    /// shows, as `db.name`. Nobody, if it says nothing that helps: then it can't be told who asks.
+    pub fn who(&self, srv: &Server, cookies: &str, encrypted: bool, shown: Option<&str>, came: Option<&str>) -> Option<Known> {
         let here = self.tokens(cookies, encrypted);
         if here.is_empty() {
             return None;
@@ -109,7 +113,8 @@ impl Logins {
         let ours = |l: &Login| marks.contains(&self.names.hash_one(l.token)) && here.iter().any(|t| constant_time::verify_slices_are_equal(&l.token, t).is_ok());
         let still = |l: &Login| cat.users.iter().any(|u| u.id == l.user.1 && kept(u) == l.password && holds(&l.second, &second::secret(&u.two_step)));
         let mut users: Vec<Known> = vec![];
-        all.retain(|l| {
+        let mut new = None;
+        all.retain_mut(|l| {
             let (stays, ours) = (l.since.elapsed() < STAYS, ours(l));
             if !stays || ours && !still(l) {
                 return false;
@@ -117,8 +122,15 @@ impl Logins {
             if ours && !users.contains(&l.user) {
                 users.push(l.user.clone());
             }
+            if ours && came.is_some() && l.came.as_deref() == came {
+                l.came = None;
+                new = Some(l.user.clone()).filter(|_| l.since.elapsed() < COMES);
+            }
             true
         });
+        if new.is_some() {
+            return new;
+        }
         let meant = users.iter().position(|((name, db), _)| shown.is_some_and(|s| s.strip_prefix(&db[..]).and_then(|s| s.strip_prefix('.')) == Some(name)));
         match meant {
             Some(i) => Some(users.swap_remove(i)),
@@ -128,7 +140,16 @@ impl Logins {
     }
     /// Lets this user in. The header that gives the browser its cookie.
     pub fn open(&self, u: &User, encrypted: bool) -> String {
-        let l = Login { token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), second: second::secret(&u.two_step), since: Instant::now() };
+        self.open_as(u, encrypted, None)
+    }
+    /// The same for one whom another page has sent here, and what the page that comes next has to say, see `who`.
+    pub fn open_from_afar(&self, u: &User, encrypted: bool) -> (String, String) {
+        let came = hex(&random_bytes::<16>());
+        (self.open_as(u, encrypted, Some(came.clone())), came)
+    }
+    fn open_as(&self, u: &User, encrypted: bool, came: Option<String>) -> String {
+        let l = Login {
+            came, token: random_bytes(), user: ((u.name.clone(), u.db.clone()), u.id), password: kept(u), second: second::secret(&u.two_step), since: Instant::now() };
         let secure = if encrypted { "; Secure" } else { "" };
         let header = format!("Set-Cookie: {}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{secure}\r\n", self.name(encrypted), hex(&l.token), STAYS.as_secs()) + &self.only(encrypted);
         let mut all = lock(&self.all);
@@ -146,6 +167,11 @@ impl Logins {
     pub fn proven(&self, cookies: &str, encrypted: bool, secret: &[u8]) {
         let here = self.tokens(cookies, encrypted);
         lock(&self.all).iter_mut().filter(|l| here.contains(&l.token)).for_each(|l| l.second = secret.to_vec());
+    }
+    /// Whoever has these cookies has just changed the password of this user, their own: that ends all sign-ins but this one.
+    pub fn renewed(&self, cookies: &str, encrypted: bool, u: &User) {
+        let here = self.tokens(cookies, encrypted);
+        lock(&self.all).iter_mut().filter(|l| l.user.1 == u.id && here.contains(&l.token)).for_each(|l| l.password = kept(u));
     }
     /// Signs out. The header that takes the cookie away.
     pub fn close(&self, cookies: &str, encrypted: bool) -> String {

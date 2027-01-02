@@ -537,6 +537,7 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     fn of(dir: &str, lock: std::fs::File, log: Log, blobs: Arc<crate::storage::blobs::Blobs>, cat: Catalog, past: Past, sessions: Sessions, ts: u64) -> Db {
         Db {
+            others: AtomicBool::new(false),
             dir: dir.into(),
             tidying: Mutex::default(),
             maker: Default::default(),
@@ -565,6 +566,7 @@ impl Db {
             views: Default::default(),
             started: std::time::Instant::now(),
             marked: Default::default(),
+            leaves: Default::default(),
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(ts),
             listed: Default::default(),

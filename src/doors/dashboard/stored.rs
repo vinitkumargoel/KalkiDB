@@ -157,7 +157,7 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
         "describe" => change::describe(&mut files, may, body),
         "carry" => change::carry(&mut files, may, &keys(body, "keys")?, body, o),
         "zip" => {
-            let (id, n, size) = zip::prepare(&mut files, may, by, bucket, text("base"), &keys(body, "keys")?, &keys(body, "folders")?)?;
+            let (id, n, size) = zip::prepare(&mut files, may, &zip::owner(sess), bucket, text("base"), &keys(body, "keys")?, &keys(body, "folders")?)?;
             o.str("id", &id);
             o.i32("n", n as i32);
             o.i64("size", size as i64);
@@ -209,13 +209,14 @@ fn buckets(files: &mut Files, may: &May, o: &mut Vec<u8>) -> Res<()> {
 /// A folder is what keys have in common up to a slash. `flat`: there are none, and what is in them comes too.
 /// Whoever may not see all of it sees the folders on the way to what he may.
 fn list(files: &mut Files, may: &May, bucket: &str, prefix: &str, after: &str, flat: bool, o: &mut Vec<u8>) -> Res<()> {
-    let Some(b) = files.bucket(bucket)? else { return bad("This bucket is not there any more.") };
-    put_keep(o, &b);
-    put_may(o, may, bucket, prefix);
+    // (first of all: whether there is such a bucket is for those who have something in it)
     let part = !may.lists(Act::ListBucket, bucket, prefix);
     if part && (flat || !may.reaches(bucket, prefix)) {
         may.need_list(Act::ListBucket, bucket, prefix)?;
     }
+    let Some(b) = files.bucket(bucket)? else { return bad("This bucket is not there any more.") };
+    put_keep(o, &b);
+    put_may(o, may, bucket, prefix);
     let (begun, mut after) = (Instant::now(), after.to_string());
     let l = loop {
         let mut l = files.list(bucket, &Wanted { prefix, delimiter: if flat { "" } else { "/" }, after: &after, most: PAGE })?;

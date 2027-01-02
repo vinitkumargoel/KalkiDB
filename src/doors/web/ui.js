@@ -31,8 +31,9 @@ const btn = (act, text, cls = "", arg = "") => `<button type="button" class="${c
 const table = (heads, rows, empty = "Nothing here.", cls = "") => `<div class="scroll ${cls}" tabindex="0"><table><thead><tr>${heads.map(h => h.startsWith("<th") ? h : h[0] === ">" ? `<th class="n">${h.slice(1)}</th>` : `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("") || `<tr><td colspan="${heads.length}" class="help">${empty}</td></tr>`}</tbody></table></div>`;
 /** The head of a column that sorts. `way`: 1 up, -1 down, 0 when another column does. Its button calls `act` with `by`. */
 const sortHead = (text, act, by, way = 0, n = false) => `<th class="sorts ${n ? "n" : ""}" aria-sort="${way ? way > 0 ? "ascending" : "descending" : "none"}">${btn(act, text + sign(way > 0 ? "up" : "down"), "", by)}</th>`;
-/** A text as one word for a shell, whatever is in it. What a terminal would take for a key has to be spelled out: quotes don't help against that. */
-const sh = s => /[\0-\x1f\x7f-\x9f]/.test(s) ? `$'${s.replace(/['\\]/g, "\\$&").replace(/[\0-\x1f\x7f-\x9f]/g, c => [...new TextEncoder().encode(c)].map(b => "\\x" + b.toString(16).padStart(2, "0")).join(""))}'` : `'${s.replaceAll("'", "'\\''")}'`;
+/** A text as one word for a shell, whatever is in it. What a terminal would take for a key has to be spelled out: quotes don't help against that. There a
+ *  quote is spelled out too: a shell that doesn't know $'..' takes this for plain quotes, which then end only at the end. */
+const sh = s => /[\0-\x1f\x7f-\x9f]/.test(s) ? `$'${s.replaceAll("\\", "\\\\").replace(/[\0-\x1f'\x7f-\x9f]/g, c => [...new TextEncoder().encode(c)].map(b => "\\x" + b.toString(16).padStart(2, "0")).join(""))}'` : `'${s.replaceAll("'", "'\\''")}'`;
 const copy = t => `<div class="copy"><code>${esc(t)}</code>${btn("copy", "Copy", "small", t)}</div>`;
 /** Code or a command with its title over it, a file name or a program, and a button that copies it. `html`: the same in colours, as paint() gives. */
 const codeBox = (title, text, html = esc(text)) => `<div class="code"><div><span>${title}</span>${btn("copy", sign("copy") + "Copy", "small", text)}</div><pre tabindex="0">${html}</pre></div>`;

@@ -134,8 +134,15 @@ impl Db {
         })
     }
     pub fn drop_coll(&self, ns: &str) -> Res<Option<usize>> {
+        self.drop_one(ns, None)
+    }
+    /// The same, but only if it is the one with this id: the name may belong to another one by now.
+    pub fn drop_one(&self, ns: &str, uuid: Option<&[u8]>) -> Res<Option<usize>> {
         loop {
             let Some(c) = self.catalog()?.colls.get(ns).cloned() else { return Ok(None) };
+            if uuid.is_some_and(|u| u != c.uuid) {
+                return err(COLLECTION_UUID_MISMATCH, format!("{ns} is another collection by now"));
+            }
             let d = self.take(&c)?;
             let mut cat = self.change_catalog();
             if c.is_dropped() {
@@ -192,10 +199,10 @@ impl Db {
         Ok(true)
     }
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Res<()> {
-        self.rename_when(from, to, replace, &|_| Ok(()))
+        self.rename_when(from, to, replace, &|_, _| Ok(()))
     }
-    /// The same where the collection that is replaced has to be what `may` expects. Nothing changes it meanwhile.
-    pub fn rename_when(&self, from: &str, to: &str, replace: bool, may: &dyn Fn(Option<(&Coll, &Data)>) -> Res<()>) -> Res<()> {
+    /// The same where the collection, and the one that is replaced, have to be what `may` expects. Nothing changes them meanwhile.
+    pub fn rename_when(&self, from: &str, to: &str, replace: bool, may: &dyn Fn(&Coll, Option<(&Coll, &Data)>) -> Res<()>) -> Res<()> {
         for (what, n) in [("source", from), ("target", to)] {
             if n.split_once('.').is_none_or(|(_, c)| c.is_empty() || c.starts_with('.')) {
                 return err(INVALID_NAMESPACE, format!("Invalid {what} namespace: {n}"));
@@ -234,7 +241,7 @@ impl Db {
                 drop(d);
                 self.wait()?;
             } else if !c.is_dropped() {
-                may(old.as_deref().zip(lock.as_deref()))?;
+                may(&c, old.as_deref().zip(lock.as_deref()))?;
                 match self.move_to(&c, &mut d, to, None, replace, old.as_deref().zip(lock.as_deref().map(|d| d.ids.count as i64))) {
                     Err(e) if e.code == crate::base::err::MOVED => {} // the target is another one by now
                     r => return r,

@@ -158,7 +158,8 @@ pub(super) fn changed_by(d: &Target, u: &Update, rid: u32, old: &[u8], filter: &
 /// `whole`: it was given as a whole, and then a validator sees it even when it is the same.
 pub(super) fn put(d: &mut Target, rid: u32, old: &[u8], new: &[u8], (wrote, whole): (bool, bool), by: (&str, bool)) -> Res<bool> {
     let seen = || d.c.is_choosy() && d.c.options().validates();
-    if new == old && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
+    // (the same again puts a damaged one right)
+    if new == old && d.d.sound(&d.db.log, rid).is_ok() && !(wrote && d.db.log.replicated()) && !((whole || wrote) && seen()) {
         return Ok(false);
     }
     let new = fit(d.c, new, Some(old), by.1).map_err(|e| refused(e, by.0))?;
@@ -514,6 +515,9 @@ pub fn delete_one(cx: &mut Cx, ns: &str, s: &[u8], named: (&str, &[u8]), many: b
             let coll = find_coll(db, &cx.run, ns)?;
             fits(&q.filter, coll.as_deref(), ns, false)?;
             let Some(c) = coll else { return Ok(()) };
+            if name == "delete.deletes" {
+                cx.is_meant(&c)?;
+            }
             if c.capped.is_some() && cx.run.view.as_ref().is_some_and(|v| v.txn.is_some()) {
                 return err(ILLEGAL_OPERATION, format!("Cannot remove from a capped collection in a multi-document transaction: {ns}"));
             }

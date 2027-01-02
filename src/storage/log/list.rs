@@ -3,7 +3,7 @@ use super::RESTORE;
 use crate::base::{fail, sys};
 use crate::base::err::FILE_STREAM_FAILED;
 use crate::base::sys::{FileExt, private};
-use crate::types::bson::{hash_bytes, rd64};
+use crate::types::bson::{hash_bytes, opt_bool, rd64};
 use std::io;
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -52,7 +52,19 @@ pub(super) fn read_reached(dir: &Path) -> Option<(u64, u64)> {
         }
         return None;
     }
-    (rd64(&b[16..]) == list_sum(dir)).then(|| (rd64(&b), rd64(&b[8..])))
+    (rd64(&b[16..]) == list_sum(dir) && minds_reached(dir)).then(|| (rd64(&b), rd64(&b[8..])))
+}
+/// What a member of a replica set notes in its file "replset", by which it says that it knows the file "reached". An earlier version leaves that out
+/// when it writes the file, as it does before and after it takes changes back: the log is shorter then than "reached" says, though "list" is the same.
+pub const MINDS: &str = "reached";
+/// Has nobody written this member's "replset" who doesn't know of "reached"? One that is no member takes no changes back.
+pub fn minds_reached(dir: &Path) -> bool {
+    std::fs::read(dir.join("replset")).ok().is_none_or(|b| crate::storage::store::sealed(&b).is_none_or(|d| opt_bool(d, MINDS, false)))
+}
+/// Forgets "reached" where an earlier version was at work, for good.
+pub fn forget_others(dir: &Path) -> io::Result<()> {
+    drop_reached(dir)?;
+    sys::sync_dir(dir)
 }
 /// Takes the file "reached" away: "list" says all there is to say, or the log is about to end earlier.
 pub(super) fn drop_reached(dir: &Path) -> io::Result<()> {

@@ -10,7 +10,7 @@ use super::whole::{known, whole};
 use super::xml::{all, body, fits, malformed, page, put, text};
 use super::{Call, host, plain, versions};
 use crate::base::base64::unbase64;
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::NO_MATCHING_DOCUMENT;
 use crate::base::hash::{hex, md5};
 use crate::doors::files::Card;
@@ -96,7 +96,7 @@ pub fn part(c: &mut Call) -> Result<Answer, No> {
     // (asked before the content comes, and once more when it is here)
     c.files.upload(&c.bucket, &c.key, &id)?.ok_or_else(no_upload)?;
     let s = store(c, Some((&id, n)))?;
-    let part = Part { n, size: s.piece.as_ref().map_or(0, |p| p.len), etag: hex(&s.md5), sums: s.sums, at: now_ms(), pieces: s.piece.into_iter().collect() };
+    let part = Part { n, size: s.piece.as_ref().map_or(0, |p| p.len), etag: hex(&s.md5), sums: s.sums, at: dated(), pieces: s.piece.into_iter().collect() };
     if !c.files.put_part(&c.bucket, &c.key, &id, &part)? {
         return Err(no_upload());
     }
@@ -138,7 +138,9 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
         let mut sums = kind.map(Sums::of_own);
         let mut add = |b: &[u8]| sums.iter_mut().for_each(|s| s.add(b));
         let sees: Option<&mut dyn FnMut(&[u8])> = if kind.is_some() { Some(&mut add) } else { None };
-        match c.files.copy_content(&card, a, b, sees) {
+        // (a part of what an older version has moved can't be compared with anything, unless it is asked for like this)
+        let sure = if b - a < card.size { c.files.proven(&card) } else { Ok(card.clone()) };
+        match sure.and_then(|card| c.files.copy_content(&card, a, b, sees)) {
             // (it has been replaced meanwhile: then there is a new card)
             Err(e) if e.code == NO_MATCHING_DOCUMENT => {
                 if last.as_ref() == Some(&card) {
@@ -152,7 +154,7 @@ pub fn part_copy(c: &mut Call) -> Result<Answer, No> {
             }
         }
     };
-    let part = Part { n, size, etag: hex(&sum), at: now_ms(), pieces, sums };
+    let part = Part { n, size, etag: hex(&sum), at: dated(), pieces, sums };
     if !c.files.put_part(&c.bucket, &c.key, &id, &part)? {
         return Err(no_upload());
     }
@@ -216,7 +218,7 @@ fn chosen<'a>(list: &[Named], parts: &'a [Part]) -> Result<Vec<&'a Part>, No> {
 }
 /// The card of the file that these parts make, if it is what the request says of it.
 fn made(c: &Call, up: &Upload, parts: &[&Part], etag: String) -> Result<Card, No> {
-    let mut card = Card { size: parts.iter().map(|p| p.size).sum(), etag, at: now_ms(), pieces: parts.iter().flat_map(|p| p.pieces.clone()).collect(), ..up.card.clone() };
+    let mut card = Card { size: parts.iter().map(|p| p.size).sum(), etag, at: dated(), pieces: parts.iter().flat_map(|p| p.pieces.clone()).collect(), ..up.card.clone() };
     if c.r.header("x-amz-mp-object-size").is_some_and(|n| n.parse() != Ok(card.size)) {
         return Err(bad("InvalidRequest", format!("The parts have {} bytes together, not what x-amz-mp-object-size says.", card.size)));
     }

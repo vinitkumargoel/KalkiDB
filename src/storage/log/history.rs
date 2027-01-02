@@ -129,6 +129,7 @@ impl Log {
             return err(INTERNAL_ERROR, "the log is not empty");
         }
         (t.last, t.since, t.clock, t.pushed_ts) = (s, s.ts, t.clock.max(s.ts), s.ts);
+        crate::base::clock::logged(s.ts);
         self.ts.store(s.ts, Release);
         self.safe_ts.store(s.ts, Release);
         Ok(())

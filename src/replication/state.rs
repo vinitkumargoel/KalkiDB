@@ -8,6 +8,7 @@ use crate::replication::kept::Kept;
 use crate::replication::member::Other;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
+use crate::types::bson::{get, opt_str};
 use std::time::{Duration, Instant};
 
 pub struct State {
@@ -19,6 +20,8 @@ pub struct State {
     pub(super) primary: Option<usize>,
     /// What is known of the members, by their places. This one has an entry too, which says nothing.
     pub(super) others: Vec<Other>,
+    /// Nothing more is taken for being on a majority until then, so that a new member can catch up with what is. See `take_in`.
+    pub(super) hold: Option<Instant>,
     /// A newer configuration, from another member.
     pub(super) offer: Option<Config>,
     pub(super) election: Election,
@@ -102,7 +105,7 @@ pub(super) struct Beats {
 impl State {
     /// What a member knows that has just started.
     pub(super) fn new(kept: Kept) -> State {
-        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], offer: None, election: Election::new(), moved: (0, Instant::now()), copies: Copies::default(), health: Health::default(), news: News::default(), beats: Beats::default(), tell: 0 }
+        State { kept, me: None, role: Role::Startup, primary: None, others: vec![], hold: None, offer: None, election: Election::new(), moved: (0, Instant::now()), copies: Copies::default(), health: Health::default(), news: News::default(), beats: Beats::default(), tell: 0 }
     }
     /// Whether every other member has said that it knows records which tell only what is new in a document. Not in a shard: whoever moves
     /// its documents wants them whole.
@@ -114,10 +117,30 @@ impl State {
         srv.db.log.allow_undo(all && self.rest().all(|(_, m, x)| m.arbiter || x.undo));
         srv.db.log.allow_named(self.me.is_some() && c.is_some_and(|c| c.members.len() == self.others.len()) && self.rest().all(|(_, m, x)| m.arbiter || x.named));
     }
+    /// The place of the member that says this of itself. After a change of address there are two servers for a while that go by one id: the one that
+    /// has left doesn't know it yet, and what it says holds for itself alone, not for the one that has its place now.
+    pub(super) fn sender(&self, d: &[u8]) -> Option<usize> {
+        let id = get(d, b"fromId")?.as_i64()?;
+        self.others.iter().position(|x| x.id == id && opt_str(d, "from") == Some(&x.host))
+    }
+    /// Which other member the server is that gives this answer at the address of a member: two addresses lead to one server then. It counts for its
+    /// own place alone, or it would have two votes, and a write that only it has would be on two members.
+    pub(super) fn other(&self, i: usize, d: &[u8]) -> Option<usize> {
+        self.sender(d).filter(|j| *j != i)
+    }
+    /// Another process than the one at this member's address has spoken in its name. True if the address is to be asked again.
+    pub(super) fn doubt(&mut self, i: usize, process: Option<[u8; 12]>) -> bool {
+        std::mem::replace(&mut self.others[i].doubt, process) != process
+    }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {
         let members = self.kept.config.iter().flat_map(|c| &c.members);
         members.zip(&self.others).enumerate().map(|(i, (m, x))| (i, m, x)).filter(|(i, ..)| Some(*i) != self.me)
+    }
+    /// Have all others that are there the same configuration as this member?
+    pub(super) fn all_know(&self) -> bool {
+        let (own, limit) = (self.kept.config.as_ref().map(|c| (c.version, c.term)), self.timeout());
+        self.rest().all(|(.., x)| !x.up(limit) || Some(x.config) == own)
     }
     /// Those of them that could be primary now.
     pub(super) fn heirs(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {
