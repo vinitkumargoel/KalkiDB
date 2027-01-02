@@ -102,13 +102,13 @@ function btSays(r, all, some) {
   ].filter(Boolean);
 }
 function btRuleFields(r) {
-  const tiers = BS.tiers?.map(t => t.name) || [], one = (field, text) => {
-    if (!btPlain(r[field])) return `<p class="help">${text === "files" ? "Files" : "Older versions"} move in steps that a program has set. They stay as they are.</p>`;
+  const tiers = BS.tiers?.map(t => t.name) || [], one = (field, title, when) => {
+    if (!btPlain(r[field])) return rlDo("cloud", title, `<p class="help">They move in steps that a program has set. These stay as they are.</p>`, true);
     const m = r[field]?.[0], names = [...new Set([...tiers, ...m ? [m.to] : []])];
-    return `<div class="place"><label>Move ${text} after, in days<input name="${field}Days" inputmode="numeric" value="${m ? Number(m.days) : ""}" placeholder="Never" autocomplete="off"></label><label>To<select name="${field}To">${names.map(n => `<option ${m?.to === n ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label></div>`;
+    return rlDo("cloud", title, `<div class="place"><label>${when}<input name="${field}Days" inputmode="numeric" value="${m ? Number(m.days) : ""}" placeholder="Never" autocomplete="off"></label><label>To<select name="${field}To">${names.map(n => `<option ${m?.to === n ? "selected" : ""}>${esc(n)}</option>`).join("")}</select></label></div>`);
   };
-  if (!tiers.length && !r.moves && !r.oldMoves) return ME.auth ? `<p class="help">To move old files to a service that costs less, first add it on <a href="#buckets/cheaper-storage">Cheaper storage</a>.</p>` : "";
-  return one("moves", "files") + (bsKnows("versions") ? one("oldMoves", "older versions") : "");
+  if (!tiers.length && !r.moves && !r.oldMoves) return ["", ME.auth ? rlDo("cloud", "Move files to cheaper storage", `<p class="help">First add a service that costs less on <a href="#buckets/cheaper-storage">Cheaper storage</a>.</p>`) : ""];
+  return [bsKnows("versions") ? one("oldMoves", "Move older versions", "Days after they were replaced") : "", one("moves", "Move files to cheaper storage", "Days after they were stored")];
 }
 function btRuleFrom(f) {
   const o = {};

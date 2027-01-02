@@ -147,33 +147,43 @@ ${pairPart("tag", "Tags", "Up to 10. Rules for old files can go by them.", f.tag
 
 // ---- moving, copying and deleting ----
 const samples10 = all => `<pre>${esc(all.slice(0, 10).map(plain).join("\n"))}${all.length > 10 ? `\nand ${num(all.length - 10)} more` : ""}</pre>`;
-/** The work on many files that goes on now, or its end. */
+/** The work on many files that goes on now, or its end. `of`: how many files there are, if that is known. */
 function workBar() {
   const w = F.work;
   if (!w) return "";
-  return `<section class="ups work"><div class="head"><div class="how">${w.over ? state(w.wrong ? "bad" : "ok", esc(w.text())) : `<span>${esc(w.text())}</span>`}</div>${w.over ? btn("clearwork", "Close", "small") : btn("stopwork", "Stop", "small")}</div>${w.wrong ? `<p>${esc(plain(w.wrong))}</p>` : ""}${w.stayed?.length ? `<p>${w.stayed.length === 1 ? "This one stayed, as there is a file of its name" : `${num(w.stayed.length)} stayed, as there are files of their names`} already:</p>${samples10(w.stayed)}` : ""}</section>`;
+  const n = w.stayed?.length, fails = w.wrong || n;
+  const more = w.over ? [w.back && !w.wrong ? btn("undowork", `${sign("restore")}Undo`, "small signed") : "", w.again ? btn("overwork", n === 1 ? "Replace it" : `Replace these ${num(n)}`, "small") : "", w.at && (w.files || w.n) && !(where() === "files" && F.bucket === w.at[0] && F.folder === w.at[1]) ? btn("openwork", "Open folder", "small") : ""].join("") : "";
+  return `<section class="ups work" aria-label="Work on files"><div class="head"><div class="how">${w.over ? state(w.wrong ? "bad" : n ? "warn" : "ok", esc(w.text())) : `<span>${esc(w.text())}</span>`}</div>${w.over ? btn("clearwork", "Close", "small") : btn("stopwork", "Stop", "small")}</div>${w.over ? "" : `<span class="meter all ${w.of ? "" : "unsure"}">${bar(w.of ? 100 * Math.min(1, ((w.files || 0) + (w.n || 0) + (n || 0)) / w.of) : 100)}</span>`}${fails ? `<div class="workmore">${w.wrong ? `<p>${esc(plain(w.wrong))}</p>` : ""}${n ? `<p>${n === 1 ? "This one stayed, as there is a file of its name" : `${num(n)} stayed, as there are files of their names`} already:</p>${samples10(w.stayed)}` : ""}</div>` : ""}${more ? `<div class="workends">${more}</div>` : ""}</section>`;
 }
 /** The head of the page has numbers of the bucket, and they are others now. */
 const bucketChanged = () => { if (typeof bucketAgain === "function" && where() === "files") bucketAgain().catch(() => {}) };
 /** Goes on with something in steps, each of which the server ends within some seconds. `step` gives false when nothing is left. */
-async function workOn(w, step) {
+async function workOn(w, step, done) {
   if (F.work && !F.work.over) throw Error("Something else is still going on. Wait until it has ended, or stop it.");
   F.work = w; put("work", workBar());
   try { while (!w.stop && await step()) put("work", workBar()) } catch (e) { w.wrong = e.message }
-  w.over = true;
-  F.picked.clear();
+  w.over = true; done?.();
+  F.picked.clear(); FT.stale = true;
   if (where() === "files" && F.tab === "files" && !dlg.open) await newFolder();
   put("work", workBar()); bucketChanged();
 }
-/** Takes files and folders to another place. `all`: [{ keys or prefix, base, to }]. */
-function carry(bucket, toBucket, all, moves, over) {
-  const w = { files: 0, bytes: 0, stayed: [], text: () => `${many(w.files, "file")} ${moves ? "moved" : "copied"}${w.bytes ? `, ${size(w.bytes)}` : ""}${w.over ? w.stop ? ". Stopped" : "" : " so far"}.` };
-  const todo = all.filter(t => t.prefix || t.keys.length);
+/** Takes files and folders to another place. `all`: [{ keys or prefix, base, to }]. `of`: how many files that are, if it is known. `fresh`: nothing
+ * was at the new place of the folders before, so that all that is there then can go back. */
+function carry(bucket, toBucket, all, moves, over, { of = 0, fresh = false, at = null, back = false } = {}) {
+  const w = { files: 0, bytes: 0, of, at: at && [toBucket, at], stayed: [], text: () => `${many(w.files, "file")} ${back ? "moved back" : moves ? "moved" : "copied"}${w.bytes ? `, ${size(w.bytes)}` : ""}${w.over ? w.stop ? ". Stopped" : "" : w.of ? ` of ${num(w.of)}` : " so far"}.` };
+  const todo = all.filter(t => t.prefix || t.keys.length), first = todo.map(t => ({ ...t }));
   return workOn(w, async () => {
     const t = todo[0], r = await askFiles("carry", { bucket, toBucket, base: t.base, to: t.to, moves, over, ...t.prefix ? { prefix: t.prefix, after: t.after || "" } : { keys: t.keys.slice(0, 1000) } });
     w.files += Number(r.files); w.bytes += Number(r.bytes); w.stayed.push(...r.stayed);
     if (t.prefix ? r.next : t.keys.length > r.n) { if (t.prefix) t.after = r.next; else t.keys = t.keys.slice(r.n) } else todo.shift();
     return todo.length;
+  }, () => {
+    const stayed = new Set(w.stayed), to = (t, k) => t.to + k.slice(t.base.length);
+    if (w.stop || w.wrong) return;
+    // (what was replaced can't come back, and of a folder that had files before nobody knows which ones came)
+    if (moves && !over && !back && w.files && first.every(t => !t.prefix || fresh && !stayed.size)) w.back = () => carry(toBucket, bucket, first.map(t => t.prefix ? { prefix: to(t, t.prefix), base: t.to, to: t.base } : { keys: t.keys.filter(k => !stayed.has(k)).map(k => to(t, k)), base: t.to, to: t.base }), true, false, { of: w.files, back: true });
+    const which = k => first.find(t => t.prefix ? k.startsWith(t.prefix) : t.keys.includes(k));
+    if (stayed.size) w.again = () => carry(bucket, toBucket, first.map(t => ({ keys: w.stayed.filter(k => which(k) === t), base: t.base, to: t.to })), moves, true, { of: stayed.size, at });
   });
 }
 /** A new name in the same folder. */
@@ -186,42 +196,88 @@ function askRename(key) {
     const there = folder ? await askFiles("list", { bucket, prefix: `${base}${to}/` }).then(r => r.files.length + r.folders.length) : (await askFiles("there", { bucket, keys: [base + to] })).keys.length;
     if (there) throw Error(`There is ${folder ? "a folder" : "a file"} with this name already. Choose another.`);
     closeSide();
-    carry(bucket, bucket, [folder ? { prefix: key, base: key, to: `${base}${to}/` } : { keys: [key], base: key, to: base + to }], true, false).catch(e => say(e.message));
+    carry(bucket, bucket, [folder ? { prefix: key, base: key, to: `${base}${to}/` } : { keys: [key], base: key, to: base + to }], true, false, { fresh: true }).catch(e => say(e.message));
   });
   $("[name=name]", dlg).setSelectionRange(0, stem);
 }
 /** Moves or copies to another folder or bucket. One that is copied can have another name there. */
 function askPlace(keys, folders, moves) {
-  const bucket = F.bucket, n = keys.length + folders.length, one = n === 1, key = keys[0] || folders[0], name = one ? fileName(key) : "", base = one ? key : listBase(), from = one ? key.slice(0, key.replace(/\/$/, "").length - name.length) : base;
-  const what = one ? esc(plain(name)) : folders.length ? `${num(n)} entries` : many(n, "file");
-  ask(`${moves ? "Move" : "Copy"} ${what}`, `${one ? "" : samples10([...folders, ...keys])}<label>To bucket<select name="to" data-change="placebucket">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>
-<div class="fields"><label>To folder<input name="name" value="${esc(from)}" placeholder="No folder" autocomplete="off" spellcheck="false"></label><div id="places" class="placed"></div></div>${one && !moves ? `<label>Name of the copy<input name="called" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label>` : ""}
-<p class="help" id="becomes" data-name="${esc(name)}" role="status"></p>
-<label class="check"><input type="checkbox" name="over"><span>Replace files with the same name<span class="help">If this is off, those files are skipped.</span></span></label>${moves ? `<p class="help">Links to the old ${one ? "name" : "names"} stop working.</p>` : ""}`, moves ? "Move" : "Copy", async f => {
-    const dir = asFolder(f.get("name")), toBucket = f.get("to"), over = !!f.get("over"), called = (f.get("called") ?? name).trim().replace(/^\/+|\/+$/g, "");
-    if (one && !called) throw Error("Give it a name.");
-    if (toBucket === bucket && (one ? dir + called === key.replace(/\/$/, "") : dir === base)) throw Error("This is where it is already. Choose another folder or bucket.");
-    const all = !one ? [{ keys, base, to: dir }, ...folders.map(prefix => ({ prefix, base, to: dir }))] : folders.length ? [{ prefix: key, base: key, to: `${dir}${called}/` }] : [{ keys, base: key, to: dir + called }];
+  const bucket = F.bucket, n = keys.length + folders.length, one = n === 1, key = keys[0] || folders[0], name = one ? fileName(key) : "", base = one ? key : listBase(), from = one ? key.slice(0, key.replace(/\/$/, "").length - name.length) : base, word = moves ? "Move" : "Copy";
+  const what = one ? esc(plain(name)) : folders.length ? `${num(n)} entries` : many(n, "file"), all = [...folders.map(k => [k, null]), ...keys.map(k => [k, fileOf(k) || (F.file?.key === k ? F.file : { key: k, type: "", size: 0 })])];
+  const goods = `<div class="pl-goods">${all.slice(0, 4).map(([k, f]) => `<span>${f ? fileSign({ ...f, view: F.bucket === bucket ? f.view : "" }) : FOLDER_SIGN()}<span class="cut">${esc(plain(fileName(k)))}</span></span>`).join("")}${n > 4 ? `<span class="help">and ${num(n - 4)} more</span>` : ""}</div>`;
+  ask(`${word} ${what}`, `${one ? "" : goods}<label>To bucket<select name="to" data-change="placebucket">${F.buckets.map(b => `<option ${b.name === bucket ? "selected" : ""}>${esc(b.name)}</option>`).join("")}</select></label>
+<div class="pl-pick"><div id="placepath" class="pl-path"></div><div id="places" class="placed" aria-label="Folders"></div><label class="pl-name">To folder<input name="name" value="${esc(from)}" placeholder="No folder" autocomplete="off" spellcheck="false"></label></div>${one && !moves ? `<label>Name of the copy<input name="called" value="${esc(name)}" autocomplete="off" spellcheck="false" required></label>` : ""}
+<div class="pl-sums"><p id="becomes" role="status"></p><div id="placeclash" role="status"></div><label class="check"><input type="checkbox" name="over" data-change="placeover"><span>Replace files with the same name<span class="help">If this is off, those files are skipped.</span></span></label></div>${moves ? `<p class="help">Links to the old ${one ? "name" : "names"} stop working.</p>` : ""}`, word, async f => {
+    const to = placeTo(f);
+    if (one && !to.called) throw Error("Give it a name.");
+    if (to.same) throw Error("This is where it is already. Choose another folder or bucket.");
+    const seen = PL.seen?.at === to.at ? PL.seen : null;
     closeSide();
-    carry(bucket, toBucket, all, moves, over).catch(e => say(e.message));
+    carry(bucket, to.bucket, PL.parts(to), moves, !!f.get("over"), { of: seen?.whole ? seen.n : folders.length ? 0 : keys.length, fresh: !!seen?.whole && !seen.all.length, at: to.dir }).catch(e => say(e.message));
+  }, "main", { shape: "pl-dialog" });
+  Object.assign(PL, {
+    bucket, keys, folders, name, seen: null, looks: null, later: 0, turn: null, word, sources: null,
+    same: (b, dir, called) => b === bucket && (one ? dir + called === key.replace(/\/$/, "") : dir === base),
+    parts: ({ dir, called }) => !one ? [{ keys, base, to: dir }, ...folders.map(prefix => ({ prefix, base, to: dir }))] : folders.length ? [{ prefix: key, base: key, to: `${dir}${called}/` }] : [{ keys, base: key, to: dir + called }],
   });
   showPlaces(bucket, from).catch(() => {}); showBecomes();
 }
+/** What the dialog for another place knows: what goes there, and which files were found there already, for the place `seen.at`. */
+const PL = {};
 const asFolder = t => { const p = t.trim().replace(/^\/+|\/+$/g, ""); return p && p + "/" };
-/** Says where it will be. */
-function showBecomes() {
-  const e = $("#becomes", dlg), f = e && $("form", dlg).elements;
-  if (e) e.innerHTML = `Will be in <code>${esc(plain(`s3://${f.to.value}/${asFolder(f.name.value)}${f.called ? f.called.value : e.dataset.name}`))}</code>`;
+/** Where the form leads to. */
+function placeTo(f) {
+  const bucket = f.get("to"), dir = asFolder(f.get("name")), called = (f.get("called") ?? PL.name).trim().replace(/^\/+|\/+$/g, "");
+  return { bucket, dir, called, at: JSON.stringify([bucket, dir, called]), same: PL.same(bucket, dir, called) };
 }
-document.addEventListener("input", e => { if (e.target.closest?.("dialog form")) showBecomes() });
-/** The folders to choose from, below the field: `at` is the one whose folders are shown. */
-async function showPlaces(bucket, at) {
+/** Says where it will be, and looks soon whether something is there already. */
+function showBecomes() {
+  const e = $("#becomes", dlg);
+  if (!e) return;
+  const to = placeTo(new FormData($("form", dlg)));
+  e.innerHTML = to.same ? '<span class="help">It is here now. Choose another folder or bucket.</span>' : `<span class="help">Will be in</span> <code>${esc(plain(`s3://${to.bucket}/${to.dir}${to.called}`))}</code>`;
+  if (PL.seen?.at === to.at) return;
+  clearTimeout(PL.later); PL.turn = null; put("placeclash", "");
+  if (!to.same) PL.later = setTimeout(() => lookThere(to), 250);
+}
+/** Which of the files have a file of their name at the new place. Of very many only the first are looked at: then the answer is "at least". */
+async function lookThere(to) {
+  const mine = PL.turn = {}, over = () => PL.turn !== mine || !$("#placeclash", dlg), MOST = 2000;
+  try {
+    if (!PL.sources) {
+      // (the files in the folders are asked for once)
+      const all = [...PL.keys]; let whole = true;
+      for (const prefix of PL.folders) for (let after = ""; ;) { if (all.length >= MOST) { whole = false; break } const r = await askFiles("list", { bucket: PL.bucket, prefix, flat: true, after }); all.push(...r.files.map(f => f.key)); if (over()) return; if (!r.next) break; after = r.next }
+      PL.sources = { all: all.slice(0, Math.max(MOST, PL.keys.length)), whole };
+    }
+    const { all, whole } = PL.sources, parts = PL.parts(to), there = [], goal = k => { const t = parts.find(t => t.prefix ? k.startsWith(t.prefix) : t.keys.includes(k)); return t.to + k.slice(t.base.length) }, goals = all.map(goal);
+    for (let i = 0; i < goals.length; i += 1000) { there.push(...(await askFiles("there", { bucket: to.bucket, keys: goals.slice(i, i + 1000) })).keys); if (over()) return }
+    PL.seen = { at: to.at, all: there, n: all.length, whole };
+  } catch { return } // (it is only a hint: the server looks at each file itself)
+  showClash();
+}
+function showClash() {
+  const s = PL.seen, over = $("[name=over]", dlg);
+  if (!s || !over) return;
+  const n = s.all.length, some = s.all.slice(0, 3).map(k => esc(plain(fileName(k)))).join(", ");
+  put("placeclash", !n ? "" : alert(`<b>${s.whole ? "" : "At least "}${s.n === 1 ? "A file of this name is" : `${num(n)} of ${many(s.n, "file")} ${n === 1 ? "is" : "are"}`} there already.</b> ${over.checked ? n === 1 ? "It is replaced." : "They are replaced." : n === s.n && s.whole ? `Nothing would be ${PL.word === "Move" ? "moved" : "copied"}.` : n === 1 ? "It is skipped." : "They are skipped."}${s.n > 1 ? `<br><span class="help">${some}${n > 3 ? ` and ${num(n - 3)} more` : ""}</span>` : ""}`, "warn"));
+}
+document.addEventListener("input", e => { if (e.target.closest?.("dialog form") && $("#becomes", dlg)) { showBecomes(); if (e.target.name === "name") { clearTimeout(PL.typed); PL.typed = setTimeout(() => showTyped(e.target.value), 300) } } });
+/** The list of folders follows what is typed: the folders in the last whole part of it, of which the rest is a beginning. */
+function showTyped(text) { const t = text.replace(/^\/+/, ""); if ($("#places", dlg)) showPlaces($("[name=to]", dlg).value, t.slice(0, t.lastIndexOf("/") + 1), t.slice(t.lastIndexOf("/") + 1)).catch(() => {}) }
+/** The folders to choose from: `at` is the one whose folders are shown, of those only the ones that begin with `begin`. */
+async function showPlaces(bucket, at, begin = "") {
   const box = $("#places", dlg);
   if (!box) return;
-  const turn = box.turn = {}, r = await askFiles("list", { bucket, prefix: at });
+  const turn = box.turn = {}, r = await askFiles("list", { bucket, prefix: at + begin });
   if (box.turn !== turn || !box.isConnected) return;
-  const up = at.split("/").slice(0, -2).map(p => p + "/").join(""), to = (k, t, p) => btn("placein", `${sign(k)}<span class="cut">${t}</span>`, "", JSON.stringify([bucket, p]));
-  box.innerHTML = `<div class="now">${sign("files")}<span class="cut">${esc(plain(`${bucket}/${at}`))}</span></div>${at ? to("back", "Up", up) : ""}${r.folders.map(f => to("files", esc(plain(f.slice(at.length))), f)).join("") || (at ? "" : '<p class="help">There are no folders. A new name with a slash makes one.</p>')}`;
+  const held = box.contains(document.activeElement) || $("#placepath", dlg).contains(document.activeElement), arg = p => JSON.stringify([bucket, p]), parts = at.split("/").slice(0, -1);
+  const crumbs = [[bucket, ""], ...parts.map((p, i) => [p, parts.slice(0, i + 1).map(p => p + "/").join("")])];
+  put("placepath", `${sign("buckets")}${crumbs.map(([t, p], i) => i === crumbs.length - 1 ? `<b class="cut">${esc(plain(t) || "/")}</b>` : btn("placein", esc(plain(t) || "/"), "", arg(p))).join('<span class="help" aria-hidden="true">/</span>')}`);
+  // (a folder that is moved can't go into itself)
+  const own = f => PL.word === "Move" && bucket === PL.bucket && PL.folders.some(p => f.startsWith(p)), all = r.folders.filter(f => !own(f));
+  box.innerHTML = all.map(f => btn("placein", `${FOLDER_SIGN()}<span class="cut">${esc(plain(f.slice(at.length)))}</span>${sign("next")}`, "", arg(f))).join("") + (r.next ? '<p class="help">There are more. Type how the name begins.</p>' : "") || `<p class="help">${begin ? `No folder begins with <b>${esc(plain(at + begin))}</b>. It will be made.` : at ? "No folders in here. Type a name after it to make one." : "There are no folders. Type a name to make one."}</p>`;
+  if (held && document.activeElement === document.body) ($("button", box) || $("[name=name]", dlg)).focus({ preventScroll: true });
 }
 function askDelete(keys, folders) {
   const bucket = F.bucket, all = [...folders, ...keys], text = samples10(all), kept = F.keeps === "on";
@@ -271,7 +327,9 @@ const ONE_FILE_ACTS = {
   describe: async key => { F.file = (await askFiles("card", { bucket: F.bucket, key })).file; editFile() },
   sidemenu: (key, b) => fileMenu([["edit", "Rename", "renameone", key], ["move", "Move", "movefile", key], ["copy", "Copy", "copyfile", key], ["text", "Change details", "editfile"], null, ["trash", "Delete", "delfile", key, { danger: true }]], b),
   lookas: (a, b) => { const box = b.closest(".look"); $$("[data-act=lookas]", box).forEach(x => x.setAttribute("aria-pressed", x === b)); $(".csv", box).hidden = a !== "csv"; $(".code", box).parentNode.hidden = a === "csv" },
-  placebucket: bucket => { $("[name=name]", dlg).value = ""; showBecomes(); return showPlaces(bucket, "") },
+  placebucket: bucket => { $("[name=name]", dlg).value = ""; showBecomes(); return showPlaces(bucket, "") }, placeover: () => showClash(),
+  undowork: () => F.work.back(), overwork: () => F.work.again(),
+  openwork: () => { const [bucket, folder] = F.work.at; F.work = null; put("work", ""); return openAt(bucket, folder) },
   placein: a => { const [bucket, at] = JSON.parse(a); $("[name=name]", dlg).value = at; showBecomes(); return showPlaces(bucket, at) },
   gonefile: (key, tr) => openGone(key, tr?.dataset.key ? tr : null),
   oldfile: a => { const [key, version] = JSON.parse(a); return openFile(key, null, version) },

@@ -18,7 +18,7 @@ const binary = option("binary", here("../../target/release/kalkidb")), shots = o
 if (shots) mkdirSync(shots, { recursive: true });
 const same = (got, want) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`) };
 const wait = ms => new Promise(r => setTimeout(r, ms));
-const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
+const SCREENS = ["overview", "metrics", "databases", "collections", "console", "buckets", "files", "targets", "slow-queries", "logs", "connections", "users", "reach", "agents", "api-keys", "changes", "replication", "sharding", "backups", "server"];
 
 const servers = [];
 async function serve(...options) {
@@ -1493,10 +1493,11 @@ const tests = {
     await p.selectOption("[name=place]", "shop.orders");
     same(await p.isVisible(".acts"), false);
     await p.selectOption("[name=write]", "own");
-    same(await p.locator("[name=may-drop] option").allTextContents(), ["No", "After approval"]);   // never without asking
-    await p.selectOption("[name=may-insert]", "allow");
-    await p.selectOption("[name=may-update]", "ask");
-    await p.selectOption("[name=may-delete]", "ask");
+    const mayBe = (k, t) => p.click(`[name=may-${k}] + .seg button:text-is('${t}')`);
+    same(await p.locator("[name=may-drop] + .seg button").allTextContents(), ["No", "Ask me"]);   // never without asking
+    await mayBe("insert", "Yes");
+    await mayBe("update", "Ask me");
+    await mayBe("delete", "Ask me");
     await p.shot("agents-may");
     await p.click("dialog button.main");
     await p.waitForSelector("dialog:has-text('Copy the key now')");
@@ -2054,6 +2055,115 @@ const tests = {
     await p.waitForSelector("dialog .err:has-text('changed meanwhile')");
     await ended(p);
   },
+  async "what is moved can go back, and what is there already is seen before"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "c.txt", "in/a.txt", "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k, "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "in " + k });
+    });
+    const all = () => p.evaluate(async () => { const o = {}; for (const f of (await askFiles("list", { bucket: "one", flat: true })).files) o[f.key] = await (await fetch(fileUrl(f.key))).text(); return o }), first = await all(), pick = async (...names) => { for (const n of names) await p.check(`#fblist tr[data-key='${n}'] input`) };
+    await p.screen("files");
+    await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    // the place is found folder by folder, and each file that is there is named before anything moves
+    await pick("a.txt", "b.txt"); await p.click("[data-act=movefiles]");
+    await p.waitForSelector("#becomes:has-text('It is here now')");
+    await p.click("#places button:has-text('in/')");
+    await p.waitForSelector("#placepath b:text('in')"); await p.waitForSelector("#places button:has-text('deep/')");
+    same(await p.inputValue("dialog [name=name]"), "in/");
+    await p.waitForSelector("#placeclash:has-text('1 of 2 files is there already'):has-text('It is skipped')");
+    await p.check("dialog [name=over]"); await p.waitForSelector("#placeclash:has-text('It is replaced')"); await p.uncheck("dialog [name=over]");
+    await p.click("#placepath button:text('one')"); same(await p.inputValue("dialog [name=name]"), "");
+    await p.fill("dialog [name=name]", "in/de"); await p.waitForFunction(() => document.querySelectorAll("#places button").length === 1);
+    await p.fill("dialog [name=name]", "in/"); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('1 file moved'):has-text('This one stayed')");
+    same([await p.locator("#work [data-act=undowork]").count(), (await all())["in/b.txt"]], [1, "in b.txt"]);
+    await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('1 file moved back')");
+    same(await all(), first);
+    // the one that stayed can be replaced after all, and then there is no way back
+    await pick("a.txt"); await p.click("[data-act=movefiles]"); await p.fill("dialog [name=name]", "in/"); await p.waitForSelector("#placeclash:has-text('Nothing would be moved')"); await p.click("dialog button.main");
+    await p.click("[data-act=overwork]"); await p.waitForSelector("#work:has-text('1 file moved,')");
+    same([(await all())["in/a.txt"], await p.locator("[data-act=undowork]").count()], ["in a.txt", 0]);
+    await p.click("[data-act=openwork]"); await p.waitForSelector(".f-path b:text('in')");
+    // a folder goes back as a whole where nothing was before, and is not offered itself as a place
+    await p.click(".f-path a:text('one')"); await p.waitForSelector("#fblist tr[data-key='in/']"); const before = await all();
+    await pick("in/"); await p.click("[data-act=movefiles]"); await p.waitForSelector("#places button:has-text('other/')"); same(await p.locator("#places button").count(), 1);
+    await p.fill("dialog [name=name]", "other/"); await p.waitForSelector("#becomes:has-text('s3://one/other/in')"); await wait(500); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('2 files moved')"); await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('2 files moved back')");
+    same(await all(), before);
+    await ended(p);
+  },
+  async "the folders at the side lead the way, and files that are there can be kept"() {
+    const server = await serve(), p = await open(server), evil = "<img src=x>", dir = mkdtempSync(tmpdir() + "/clash-");
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async evil => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "a (2).txt", `in/${evil}/x.txt`, "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "old" });
+    }, evil);
+    await p.screen("files");
+    const tree = () => p.evaluate(() => [...document.querySelectorAll("#fbtree [role=treeitem]")].map(a => a.textContent.trim() + (a.getAttribute("aria-current") ? "*" : ""))), at = t => `#fbtree [role=treeitem]:has-text('${t}')`;
+    await p.waitForSelector(at("other"));
+    same(await tree(), ["one*", "in", "other"]);
+    await p.click(`${at("in")} .twist`); await p.waitForSelector(at("deep"));
+    same([await tree(), await p.locator("#fbtree img").count(), await p.evaluate(() => F.folder)], [["one*", "in", evil, "deep", "other"], 0, ""]);
+    await p.click(at("deep")); await p.waitForSelector("#fblist tr[data-key='in/deep/x.txt']");
+    same(await tree(), ["one", "in", evil, "deep*", "other"]);
+    // with the keyboard: to the left up, and folded
+    await p.focus(at("deep")); await p.keyboard.press("ArrowLeft"); same(await p.evaluate(() => document.activeElement.dataset.arg), "in/");
+    await p.keyboard.press("ArrowLeft"); await p.waitForFunction(() => document.querySelectorAll("#fbtree [role=treeitem]").length === 3); await p.keyboard.press("ArrowDown"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#fblist tr[data-key='other/y.txt']");
+    // a file is dropped on a folder there
+    await p.dragAndDrop("#fblist tr[data-key='other/y.txt'] .nm", at("in")); await p.click("dialog button.main"); await p.waitForSelector("#work:has-text('1 file moved')");
+    same(await p.evaluate(async () => (await askFiles("there", { bucket: "one", keys: ["in/y.txt"] })).keys), ["in/y.txt"]);
+    await p.click("[data-act=clearwork]");
+    await p.click("[data-act=treeshow]"); same([await p.isVisible("#fbtree"), await p.evaluate(() => localStorage.getItem("files-tree-shut"))], [false, "1"]); await p.click("[data-act=treeshow]"); same(await p.isVisible("#fbtree"), true);
+    // files of names that are there: both stay, or only the new one comes, or they are replaced
+    await p.click(at("one")); await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    const files = ["a.txt", "b.txt", "c.txt"].map(n => { writeFileSync(`${dir}/${n}`, "new " + n); return `${dir}/${n}` }), all = () => p.evaluate(async () => { const o = {}; for (const k of (await askFiles("list", { bucket: "one", prefix: "" })).files.map(f => f.key)) o[k] = await (await fetch(fileUrl(k))).text(); return o });
+    const old = { "a (2).txt": "old", "a.txt": "old", "b.txt": "old" };
+    await choose(p, files); await p.waitForSelector("dialog:has-text('2 of 3 files are there already')"); await p.shot("files-clash");
+    await p.check("dialog [name=way][value=skip]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('Uploads finished')");
+    same(await all(), { ...old, "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=both]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same(await all(), { "a (2).txt": "old", "a (3).txt": "new a.txt", "a.txt": "old", "b (2).txt": "new b.txt", "b.txt": "old", "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 1)); await p.click("dialog [data-act=upboth]"); await p.waitForSelector(".up:has-text('a (4).txt')"); await p.waitForSelector("#ups:has-text('1 of 1 file stored')");
+    // those that failed go again together
+    await p.route("**/file?*", r => r.abort());
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=new]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 uploads failed')");
+    await p.unroute("**/file?*"); await p.click("[data-act=retryups]"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same([(await all())["a.txt"], (await all())["b.txt"]], ["new a.txt", "new b.txt"]);
+    p.wrong = p.wrong.filter(w => !/ERR_/.test(w));
+    await ended(p);
+  },
+  async "a rule says which files it is for now"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "photos" });
+      F.bucket = "photos";
+      for (const k of ["logs/a.txt", "logs/b.txt", "keep/c.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x".repeat(2000) });
+    });
+    await settingsTab(p);
+    await p.click("[data-act=bsrule][data-arg='']");
+    await p.waitForSelector("#rlnow:has-text('leaves files alone')");
+    await p.click("dialog [data-act=rlready]:has-text('Delete files after 30 days')");
+    same([await p.inputValue("dialog [name=id]"), await p.inputValue("dialog [name=days]")], ["Delete old files", "30"]);
+    await p.waitForSelector("#rlnow:has-text('3 files'):has-text('None yet'):has-text('The first is deleted on')");
+    await p.waitForSelector("#rlwarn:has-text(\"can't be brought back\")");
+    await p.click("dialog [data-act=rlfolder]:has-text('logs/')");
+    same(await p.inputValue("dialog [name=prefix]"), "logs/");
+    await p.waitForSelector("#rlnow:has-text('2 files')"); same(await p.innerText("#rlwarn"), "");
+    // one day that is over: all go in the next run, and are named
+    await p.fill("dialog [name=days]", ""); await p.fill("dialog [name=date]", "2020-01-01");
+    await p.waitForSelector("#rlnow .much:has-text('2 files')"); await p.waitForSelector("#rlnow:has-text('logs/a.txt')"); await p.shot("settings-rule-now");
+    await p.fill("dialog [name=over]", "1"); await p.waitForSelector("#rlnow:has-text('0 files')");
+    await p.fill("dialog [name=over]", ""); await p.fill("dialog [name=date]", ""); await p.fill("dialog [name=days]", "30");
+    await p.click("dialog button.main"); await p.toast("Rule saved");
+    await p.waitForSelector(".rl-rule:has-text('logs/') .rl-line:has-text('After 30 days')");
+    await ended(p);
+  },
   async "texts, sound and films are shown, and nothing that is stored runs"() {
     const server = await serve(), p = await open(server), { all } = await samples();
     await p.waitForSelector(".tiles");
@@ -2328,6 +2438,90 @@ const tests = {
     await click("dialog button.danger");
     await p.toast("deleted");
     same(await p.evaluate(async () => (await look("admin", { usersInfo: "clerk" })).users[0].roles), []);
+    await ended(p);
+  },
+  async "who can reach what, and what comes of rights before they are saved"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t), pwd = "another password";
+    await p.run('{ insert: "orders", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "notes", documents: [{ _id: 1 }] }', "shop"); await p.run('{ insert: "events", documents: [{ _id: 1 }] }', "analytics");
+    await p.run('{ createRole: "ordersReader", privileges: [{ resource: { db: "shop", collection: "orders" }, actions: ["find"] }], roles: [] }');
+    await p.run('{ createRole: "nested", privileges: [], roles: ["ordersReader"] }');
+    await p.run(`{ createUser: "clerk", pwd: "${pwd}", roles: ["nested"] }`);
+    await p.run(`{ createUser: "writer", pwd: "${pwd}", roles: [{ role: "readWrite", db: "shop" }, { role: "read", db: "analytics" }] }`);
+    await p.evaluate(() => own("keys", { do: "new", label: "Exporter", access: [{ db: "shop", coll: "orders", level: "write" }], limits: { seconds: 30, minute: 6000, once: 32 }, from: [] }));
+    await p.evaluate(() => own("agents", { do: "new", label: "Helper", access: [{ db: "shop", coll: "orders", hide: [], may: { insert: "ask", update: "off", delete: "off", create: "off", drop: "off" } }], limits: { seconds: 10, docs: 100, kb: 256, minute: 60, once: 2, writes: 100 }, from: [], perf: false, values: false, log: false, scans: false }));
+    // the page says what the server itself would answer
+    await p.screen("reach");
+    await p.selectOption("#reachdb", "shop");
+    const line = async who => (await p.locator(`#reach tr:has(b:text-is('${who}')) td:not(:first-child)`).allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.waitForSelector("#reach tr:has-text('Exporter')");
+    same(await line("admin"), ["Yes", "Yes", "Yes", "Yes", "root"]);
+    same(await line("writer"), ["Yes", "Yes", "Yes", "–", "readWrite"]);
+    same(await line("clerk"), ["Some", "–", "–", "–", "nested Only in orders"]);
+    same(await line("Exporter"), ["Some", "Some", "–", "–", "Its own access Only in orders"]);
+    same(await line("Helper"), ["Some", "Asks", "–", "–", "Its own access Only in orders"]);
+    await p.shot("reach");
+    await p.selectOption("#reachcoll", "orders");
+    await p.waitForFunction(() => document.querySelectorAll("#reach thead th").length === 5);
+    same(await line("clerk"), ["Yes", "–", "–", "nested"]);
+    await p.selectOption("#reachcoll", "notes");
+    await p.waitForFunction(() => !document.querySelector("#reach").innerText.includes("Exporter"));
+    same([(await line("clerk")).length, (await line("writer"))[1]], [0, "Yes"]);
+    await p.selectOption("#reachcoll", "");
+    await click("[data-act=reachcan][data-arg='2']");
+    same(await p.locator("#reach tbody .a-who b").allInnerTexts(), ["admin", "writer"]);
+    // the form of a user says what is added and what is taken away
+    const sum = async () => (await p.locator("dialog .c-sum li").allInnerTexts()).map(t => t.replace(/\s+/g, " ").trim());
+    await p.screen("users");
+    await click("tr:has-text('writer')"); await click("#side >> text=Edit access");
+    await p.waitForSelector("dialog .c-sum >> text=Nothing yet");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    same(await sum(), ["− Taken away: shop read and write", "+ Added: shop read"]);
+    await click("dialog [data-act=dropgrant] >> nth=1");
+    await p.waitForFunction(() => document.querySelectorAll("dialog .c-sum li").length === 3);
+    await p.shot("reach-user");
+    await click("dialog button.main"); await p.toast("Saved");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "writer" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a new user starts from what another may do
+    await click("text=Add user");
+    await p.fill("dialog [name=user]", "second"); await p.fill("dialog [name=pwd]", pwd);
+    await p.selectOption("dialog [name=like]", { label: "What writer can do" });
+    await p.waitForFunction(() => document.querySelector("dialog .c-sum li")?.innerText.includes("shop"));
+    await p.selectOption("dialog [name=grantrole]", "dbOwner");
+    await p.waitForSelector("dialog .c-note:has-text('give others access')");
+    await p.selectOption("dialog [name=grantrole]", "read");
+    await click("dialog button.main"); await p.toast("added");
+    same(await p.evaluate(async () => (await look("admin", { usersInfo: "second" })).users[0].roles.map(r => `${r.role} ${r.db}`)), ["read shop"]);
+    // a copy of a role, with a set of boxes at once
+    await p.screen("roles");
+    await click("tr[data-act=role]:has(td:first-child b:text-is('ordersReader'))"); await click("#side >> text=Make a copy");
+    await p.fill("dialog [name=role]", "ordersWriter");
+    await click("dialog [data-act=permset]:text-is('Read and write')");
+    await p.waitForSelector("dialog .c-sum li:has-text('insert, update, delete')");
+    same(await sum(), ["shop › orders read, insert, update, delete"]);
+    await click("dialog button.main"); await p.toast("created");
+    same(await p.evaluate(async () => (await look("admin", { rolesInfo: "ordersWriter", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, x.actions.filter(a => ["find", "insert", "update", "remove", "dropCollection"].includes(a)).sort().join()])), [["shop", "orders", "find,insert,remove,update"]]);
+    await ended(p);
+  },
+  async "the change log is narrowed, opened and downloaded"() {
+    const server = await serve("--auth"), p = await begin(server, "users"), click = t => p.click(t);
+    for (let i = 0; i < 3; i++) await p.run(`{ create: "c${i}" }`, "shop");
+    await p.run('{ createUser: "clerk", pwd: "another password", roles: [] }');
+    await p.screen("changes");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    await p.selectOption("#ckind", "build");
+    await p.waitForFunction(() => !document.querySelector("#changes").innerText.includes("Added a user"));
+    await p.waitForSelector("#changes tr:has-text('Created a collection')");
+    await click("#changes tr:has-text('Created a collection')");
+    await p.waitForSelector("#side h2:text-is('Created a collection')");
+    await p.shot("changes-one");
+    await click("#side [data-act=conly]");
+    await p.waitForSelector("#cchips >> text=admin");
+    await p.selectOption("#ckind", "access");
+    await p.waitForSelector("#changes tr:has-text('Added a user')");
+    const [file] = await Promise.all([p.waitForEvent("download"), click("[data-act=csave]")]), text = readFileSync(await file.path(), "utf8").trim().split("\r\n");
+    same([text[0], text.length > 1, text.slice(1).every(l => !l.includes("Created a collection"))], ["time,change,command,on,what,documents,by,program,address", true, true]);
+    await p.fill("#cfind", "nobody at all");
+    await p.waitForSelector("#changes >> text=No change matches");
     await ended(p);
   },
   async "rights for files are given on the page Users"() {
