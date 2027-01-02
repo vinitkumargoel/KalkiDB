@@ -29,3 +29,5 @@ main .pl>.pl-out{border-left:1px solid var(--line);gap:0;align-content:stretch}.
 @media(max-width:620px){.pl-told{visibility:hidden}}
 @media(pointer:coarse){.pl-op{height:40px}.pl-top,.pl-from{min-height:48px}.pl-add{height:46px}}
 @media(prefers-reduced-motion:reduce){#piped[aria-busy=true]::before{animation:none}}
+.pl-grip{cursor:grab;touch-action:none;user-select:none}.pl-grip:hover{background:var(--edge);color:var(--ink)}.pl-stage.dragged{opacity:.55}.dragged .pl-grip{cursor:grabbing}.pl-stage{position:relative}.drop-above::before,.drop-below::after{content:"";position:absolute;left:0;right:0;height:3px;border-radius:2px;background:var(--info)}.drop-above::before{top:-10px}.drop-below::after{bottom:-10px}
+.pl-raw[aria-pressed=true]{color:var(--ink);background:var(--panel)}.pl-stage.formed .pl-body{padding:12px 14px}.pl-stage.off .pl-body:has(.sf){opacity:.6}

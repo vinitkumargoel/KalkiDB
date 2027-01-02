@@ -139,7 +139,7 @@ function suggest(t) {
   const box = t.closest(".x-code"), word = /[$\w.]+$/.exec(t.value.slice(0, t.selectionStart))?.[0] || "";
   $(".x-hints", box)?.remove();
   if (!word || t.selectionStart !== t.selectionEnd || (t.value.slice(0, t.selectionStart).split('"').length % 2 === 0 && word[0] !== "$")) return;
-  const inPipe = t.name === "pipe" || t.name === "stage", fields = [...knownFields()].map(([k, f]) => [k, f.kind]), quoted = word[0] === "$" && inPipe ? fields.map(([k, s]) => ["$" + k, s]) : [];
+  const inPipe = t.name === "pipe" || t.name === "stage", fields = [...t.name === "stage" ? PARTS.fieldsFor(t) : knownFields()].map(([k, f]) => [k, f.kind]), quoted = word[0] === "$" && inPipe ? fields.map(([k, s]) => ["$" + k, s]) : [];
   const all = word[0] === "$" ? [...(t.name === "pipe" ? PARTS.stageNames : []).concat(OPERATORS).map(o => [o, ""]), ...quoted] : fields;
   const hits = all.filter(([k]) => k.toLowerCase().startsWith(word.toLowerCase()) && k !== word).slice(0, 7);
   if (!hits.length) return;
@@ -151,10 +151,10 @@ function takeHint(t, hint) {
 }
 
 // ---- what fields there are ----
-const knownFields = () => X.known[ns()] ||= new Map();
+const knownFields = () => X.known[ns()] ||= new Map(), knownIn = coll => X.known[`${S.db}.${coll}`] ||= new Map();
 /** Notes the fields of documents that came along, with the values they often have. */
-function learn(docs) {
-  const all = knownFields();
+function learn(docs, coll = S.coll) {
+  const all = knownIn(coll);
   for (const f of all.values()) f.values = new Map();
   const add = (d, at) => { for (const [k, v] of d) {
     if (!namable([k])) continue;
@@ -169,10 +169,12 @@ function learn(docs) {
 }
 
 // ---- filters as a list of conditions ----
-const OPS = { eq: ["is", "$eq"], ne: ["is not", "$ne"], has: ["contains", "$regex"], gt: [">", "$gt"], gte: ["≥", "$gte"], lt: ["<", "$lt"], lte: ["≤", "$lte"], in: ["is any of", "$in"], nin: ["is none of", "$nin"], yes: ["exists", "$exists"], no: ["is missing", "$exists"] };
+const OPS = { eq: ["is", "$eq"], ne: ["is not", "$ne"], has: ["contains", "$regex"], begins: ["begins with", "$regex"], gt: [">", "$gt"], gte: ["≥", "$gte"], lt: ["<", "$lt"], lte: ["≤", "$lte"], in: ["is any of", "$in"], nin: ["is none of", "$nin"], all: ["has all of", "$all"], size: ["has this many items", "$size"], yes: ["exists", "$exists"], no: ["is missing", "$exists"] };
 const DATE_WORDS = { gt: "is after", gte: "is on or after", lt: "is before", lte: "is on or before" };
-const opWord = (op, kind) => kind === "date" && DATE_WORDS[op] || OPS[op][0];
-const opsFor = kind => kind === "bool" ? ["eq", "ne", "yes", "no"] : kind === "date" || NUMBERS.includes(kind) ? ["eq", "ne", "gt", "gte", "lt", "lte", "in", "yes", "no"] : kind === "object" || kind === "array" ? ["eq", "yes", "no"] : kind === "id" ? ["eq", "ne", "in", "yes", "no"] : ["eq", "ne", "has", "in", "nin", "yes", "no"];
+/** One item of a list is enough for these. */
+const LIST_WORDS = { eq: "has the item", ne: "doesn't have", in: "has any of", nin: "has none of" };
+const opWord = (op, kind) => kind === "date" && DATE_WORDS[op] || kind === "array" && LIST_WORDS[op] || OPS[op][0];
+const opsFor = kind => kind === "bool" ? ["eq", "ne", "yes", "no"] : kind === "date" || NUMBERS.includes(kind) ? ["eq", "ne", "gt", "gte", "lt", "lte", "in", "yes", "no"] : kind === "array" ? ["eq", "ne", "in", "nin", "all", "size", "yes", "no"] : kind === "object" ? ["eq", "yes", "no"] : kind === "id" ? ["eq", "ne", "in", "yes", "no"] : ["eq", "ne", "has", "begins", "in", "nin", ...kind === "other" ? ["gt", "gte", "lt", "lte"] : [], "yes", "no"];
 const literal = s => s.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"), unliteral = s => s.replace(/\\([\\^$.*+?()[\]{}|])/g, "$1");
 /** The conditions of a filter, or null if it says more than a list of them can. */
 function conditions(filter) {
@@ -187,26 +189,27 @@ function conditions(filter) {
       if (k === "$exists") { all.push({ field, op: x === false || x === 0 ? "no" : "yes" }); return true }
       if (k === "$regex") return !v.has("$options") && x instanceof Raw && pattern(field, x);
       const op = Object.keys(OPS).find(o => OPS[o][1] === k);
-      if (!op || (op === "in" || op === "nin") && !Array.isArray(x)) return false;
+      if (!op || ["in", "nin", "all"].includes(op) && !Array.isArray(x)) return false;
       all.push({ field, op, value: x }); return true;
     });
   };
   /** Only a plain text without regard to case is what "contains" stands for. */
-  const pattern = (field, v) => { const [p, flags] = text8.decode(v.bytes).split("\0"); if (flags !== "i" || literal(unliteral(p)) !== p) return false; all.push({ field, op: "has", value: unliteral(p) }); return true };
+  const pattern = (field, v) => { const [p, flags] = text8.decode(v.bytes).split("\0"); const begins = p[0] === "^", t = begins ? p.slice(1) : p; if (flags !== "i" || literal(unliteral(t)) !== t) return false; all.push({ field, op: begins ? "begins" : "has", value: unliteral(t) }); return true };
   return [...filter].every(([k, v]) => one(k, v)) ? all : null;
 }
 function filterOf(all) {
   const out = new Map(), more = [];
   for (const { field, op, value } of all) {
-    const v = op === "eq" && !(value instanceof Map && [...value.keys()].some(k => k[0] === "$")) ? value : new Map([[OPS[op][1], op === "yes" ? true : op === "no" ? false : op === "has" ? CALLS.RegExp(literal(value), "i") : value]]), was = out.get(field);
-    if (was === undefined) out.set(field, op === "has" ? v.get("$regex") : v);
+    const v = op === "eq" && !(value instanceof Map && [...value.keys()].some(k => k[0] === "$")) ? value : new Map([[OPS[op][1], op === "yes" ? true : op === "no" ? false : op === "has" ? CALLS.RegExp(literal(value), "i") : op === "begins" ? CALLS.RegExp("^" + literal(value), "i") : value]]), was = out.get(field);
+    if (was === undefined) out.set(field, v instanceof Map && v.has("$regex") ? v.get("$regex") : v);
     else if (was instanceof Map && v instanceof Map && ![...v.keys()].some(k => was.has(k)) && [...was.keys()].every(k => k[0] === "$")) for (const [k, x] of v) was.set(k, x);
-    else more.push(new Map([[field, op === "has" ? v.get("$regex") : v]]));
+    else more.push(new Map([[field, v instanceof Map && v.has("$regex") ? v.get("$regex") : v]]));
   }
   return more.length ? new Map([["$and", [...[...out].map(e => new Map([e])), ...more]]]) : out;
 }
-const nowConditions = () => { try { return conditions(parseDoc(S.filter)) } catch { return null } };
-const setConditions = all => find(all.length ? show(filterOf(all)) : "", S.sort);
+/** The conditions of the filter, with groups of them where it has some (conditions.js). */
+const nowConditions = () => { try { return PARTS.filters.treeOfFilter(parseDoc(S.filter))?.of ?? null } catch { return null } };
+const setConditions = all => find(all.length ? show(PARTS.filters.filterOfTree({ how: "all", of: all })) : "", S.sort);
 const nowSort = () => { try { return [...parseDoc(S.sort)].map(([k, v]) => [k, Number(v) < 0 ? -1 : 1]) } catch { return [] } };
 const setSort = all => find(S.filter, all.length ? show(new Map(all)) : "");
 const addCondition = c => { const all = nowConditions(); if (!all) { X.raw = true; redraw(); return say("The filter is too special for this. Change its text instead.") } return setConditions([...all.filter(a => !(a.field === c.field && a.op === c.op)), c]) };
@@ -300,15 +303,15 @@ ${S.coll ? `<div class="tabs" role="tablist">${Object.entries(tabs).map(([k, t])
 // ---- the tab Documents ----
 const documentsTab = () => { if (!cleanDoc()) rehome(); return `<div class="x-docs"><div class="x-left"><div id="xbar">${queryBar()}</div><div id="xresults">${results()}</div><div id="xfoot">${footer()}</div></div>${docAside()}</div>`; };
 const docAside = () => `<aside id="xdoc" aria-label="Document" ${X.doc ? "" : "hidden"}>${X.doc ? docPanel() : ""}</aside>`;
-const chipValue = c => c.op === "yes" || c.op === "no" ? "" : c.op === "in" || c.op === "nin" ? c.value.slice(0, 3).map(v => textOf(v)).join(", ") + (c.value.length > 3 ? ` and ${c.value.length - 3} more` : "") : c.value instanceof Date ? c.value.toISOString().replace(/T00:00:00\.000Z$/, "").replace(/\.000Z$/, "Z") : c.value === "" ? '""' : textOf(c.value);
+const chipValue = c => c.op === "yes" || c.op === "no" ? "" : ["in", "nin", "all"].includes(c.op) ? c.value.slice(0, 3).map(v => textOf(v)).join(", ") + (c.value.length > 3 ? ` and ${c.value.length - 3} more` : "") : c.value instanceof Date ? c.value.toISOString().replace(/T00:00:00\.000Z$/, "").replace(/\.000Z$/, "Z") : c.value === "" ? '""' : textOf(c.value);
 function queryBar() {
   const all = nowConditions(), raw = X.raw || !all, sorts = nowSort(), wrong = D.wrong && X.wrongIn ? alert(esc(D.wrong)) : "";
   const tools = `<div class="x-tools">${canWrite() ? bulkButton() : ""}${raw ? "" : `<button type="button" class="x-with ${sorts.length ? "set" : ""}" data-act="xsorts" aria-haspopup="menu">${sign("sort")}<span>${sorts.length ? `${esc(plain(sorts[0][0]))}${sorts.length > 1 ? ` and ${sorts.length - 1} more` : ""}` : "Sort"}</span>${sorts.length ? sign(sorts[0][1] > 0 ? "asc" : "desc") : ""}</button>`}
 ${S.shape !== "json" ? `<button type="button" class="x-with" data-act="xcolumns" aria-haspopup="dialog">${sign("columns")}<span>Columns</span>${hiddenCount() ? `<span class="x-n">${hiddenCount()} hidden</span>` : ""}</button>` : ""}
 <div class="seg" role="group" aria-label="Show documents as">${[["table", "Table", "grid"], ["list", "List", "list"], ["json", "JSON", "object"]].map(([k, t, s]) => `<button type="button" class="x-with" data-act="xshape" data-arg="${k}" aria-pressed="${S.shape === k}" aria-label="${t}" data-tip="${t}">${sign(s)}<span>${t}</span></button>`).join("")}</div>${iconBtn("xreload", "refresh", "Refresh", "", "x-line x-again")}</div>`;
-  const ends = `${recentOf().length ? iconBtn("xrecent", "past", "Recent filters") : ""}${savedButton("filter")}<button type="button" class="x-icon ${raw ? "on" : ""}" data-act="xraw" aria-pressed="${raw}" aria-label="Write the filter as text" data-tip="Write the filter as text">${sign("code")}</button>`;
+  const ends = `${all || raw ? iconBtn("cbopen", "builder", "Build the filter: any or all, groups") : ""}${recentOf().length ? iconBtn("xrecent", "past", "Recent filters") : ""}${savedButton("filter")}<button type="button" class="x-icon ${raw ? "on" : ""}" data-act="xraw" aria-pressed="${raw}" aria-label="Write the filter as text" data-tip="Write the filter as text">${sign("code")}</button>`;
   if (raw) return `<form class="x-query raw ${X.wrongIn ? "bad1" : ""}" data-form="find"><div class="x-line1"><span class="x-word">Filter</span>${editor("filter", S.filter, { hint: '{ status: "paid", total: { $gt: 100 } }', label: "Filter" })}</div><div class="x-line1 x-order"><span class="x-word">Sort</span>${editor("sort", S.sort, { hint: "{ at: -1 }", label: "Sort" })}</div><div class="x-ends"><button class="main small">Find</button>${S.filter || S.sort ? btn("clear", "Clear", "small") : ""}${ends}</div></form>${tools}${wrong}`;
-  return `<div class="x-query"><div class="x-chips">${all.map((c, i) => `<span class="x-chip"><button type="button" data-act="xchip" data-arg="${i}" aria-haspopup="dialog"><b>${esc(plain(c.field))}</b> ${opWord(c.op, c.value instanceof Date ? "date" : "")} <span class="v">${esc(plain(chipValue(c)))}</span></button><button type="button" data-act="xunchip" data-arg="${i}" aria-label="Remove this condition">${sign("close")}</button></span>`).join("")}<button type="button" class="x-add" data-act="xaddfilter" aria-haspopup="dialog">${sign(all.length ? "plus" : "filter")}${all.length ? "Add" : "Filter documents"}</button></div><div class="x-ends">${all.length ? btn("xclear", "Clear", "link small") : ""}${ends}</div></div>${tools}${wrong}`;
+  return `<div class="x-query"><div class="x-chips">${all.map((c, i) => c.how ? `<span class="x-chip cb-chip"><button type="button" data-act="cbopen" aria-haspopup="dialog" title="${esc(plain(PARTS.filters.inShort(c)))}"><b class="cut">${esc(plain(PARTS.filters.inShort(c)))}</b></button><button type="button" data-act="xunchip" data-arg="${i}" aria-label="Remove this group">${sign("close")}</button></span>` : `<span class="x-chip"><button type="button" data-act="xchip" data-arg="${i}" aria-haspopup="dialog"><b>${esc(plain(c.field))}</b> ${opWord(c.op, c.value instanceof Date ? "date" : "")} <span class="v">${esc(plain(chipValue(c)))}</span></button><button type="button" data-act="xunchip" data-arg="${i}" aria-label="Remove this condition">${sign("close")}</button></span>`).join("")}<button type="button" class="x-add" data-act="xaddfilter" aria-haspopup="dialog">${sign(all.length ? "plus" : "filter")}${all.length ? "Add" : "Filter documents"}</button></div><div class="x-ends">${all.length ? btn("xclear", "Clear", "link small") : ""}${ends}</div></div>${tools}${wrong}`;
 }
 
 // ---- the grid ----
@@ -640,21 +643,25 @@ ${view ? `<section><h2>Pipeline</h2><pre>${paint(show(o.pipeline, true))}</pre><
 const fieldList = (act, q = "") => { const all = [...knownFields()].filter(([k]) => k.toLowerCase().includes(q.toLowerCase())).slice(0, 60); return all.map(([k, f]) => `<button type="button" class="x-pickone" data-act="${act}" data-arg="${esc(k)}">${kindSign(f.kind)}<span class="cut">${esc(plain(k))}</span></button>`).join("") + (q && !knownFields().has(q) ? `<button type="button" class="x-pickone" data-act="${act}" data-arg="${esc(q)}">${sign("plus")}<span class="cut">Use "${esc(q)}"</span></button>` : "") || '<p class="help x-pad">No fields yet. Type a name.</p>' };
 const fieldPicker = act => `<label class="with">${sign("search")}<input data-fieldq="${act}" placeholder="Find a field" aria-label="Find a field" autocomplete="off" spellcheck="false" autofocus></label><div class="x-list1" id="xfound">${fieldList(act)}</div>`;
 /** The kind that a value for this field should have. */
-const kindFor = c => c.value instanceof Date ? "date" : c.op === "has" ? "string" : knownFields().get(c.field)?.kind || (c.value !== undefined ? kindOfValue(Array.isArray(c.value) ? c.value[0] ?? "" : c.value) : "other");
+const kindFor = c => c.value instanceof Date ? "date" : c.op === "has" || c.op === "begins" ? "string" : c.op === "size" ? "array" : knownFields().get(c.field)?.kind || (c.value !== undefined ? kindOfValue(Array.isArray(c.value) ? c.value[0] ?? "" : c.value) : "other");
 function conditionForm(from) {
-  const c = X.cond, kind = kindFor(c), ops = opsFor(kind), many1 = c.op === "in" || c.op === "nin", none = c.op === "yes" || c.op === "no", known = knownFields().get(c.field);
+  const c = X.cond, kind = kindFor(c), ops = opsFor(kind), many1 = ["in", "nin", "all"].includes(c.op), none = c.op === "yes" || c.op === "no", known = knownFields().get(c.field);
   const text = c.text ?? (c.value === undefined ? "" : many1 ? (Array.isArray(c.value) ? c.value : [c.value]).map(textOf).join(", ") : textOf(Array.isArray(c.value) ? c.value[0] ?? "" : c.value));
   const often = known && !none && c.op !== "has" ? [...known.values].sort((a, b) => b[1] - a[1]).filter(([, n], i, all) => all[0][1] > 1).slice(0, 8) : [];
   float(from, `<form data-form="xcond"><div class="x-ctop">${kindSign(kind)}<b class="cut">${esc(plain(c.field))}</b></div><select name="op" aria-label="Condition" data-op>${[...new Set([...ops, c.op])].map(o => `<option value="${o}" ${o === c.op ? "selected" : ""}>${opWord(o, kind)}</option>`).join("")}</select>
 ${none ? "" : kind === "bool" && !many1 ? `<select name="value" aria-label="Value" autofocus><option ${text === "true" ? "selected" : ""}>true</option><option ${text === "false" ? "selected" : ""}>false</option></select>` : `<input name="value" value="${esc(text)}" aria-label="Value" placeholder="${many1 ? "Values, with commas between them" : kind === "date" ? "2026-12-31 or 2026-12-31T10:00" : kind === "id" ? "24 hex digits" : NUMBERS.includes(kind) ? "A number" : "Value"}" autocomplete="off" spellcheck="false" autofocus>`}
-${often.length ? `<div class="x-often">${often.map(([v]) => `<button type="button" class="x-tag" data-often="${esc(textOf(v))}">${esc(plain(String(v))) || "empty"}</button>`).join("")}</div>` : ""}<p class="err" role="alert" hidden></p><div class="end"><button class="main small">${c.at == null ? "Add filter" : "Apply"}</button></div></form>`, "x-form");
+${known && !none && c.op !== "has" && c.op !== "begins" && c.op !== "size" ? `<div class="x-often" id="xoften">${often.map(([v]) => `<button type="button" class="x-tag" data-often="${esc(textOf(v))}">${esc(plain(String(v))) || "empty"}</button>`).join("")}</div>` : ""}<p class="err" role="alert" hidden></p><div class="end"><button class="main small">${c.at == null ? "Add filter" : "Apply"}</button></div></form>`, "x-form");
+  // those of the page are there at once; the ones of many documents follow, with how frequent they are
+  if ($("#xoften")) PARTS.filters.valuesFor(c.field).then(all => { const e = $("#xoften"), sum = all?.reduce((n, v) => n + v.n, 0); if (e && all && X.cond === c) e.innerHTML = all.slice(0, 10).map(({ v, n }) => `<button type="button" class="x-tag" data-often="${esc(textOf(v))}">${esc(plain(String(v))) || "empty"} <span class="help">${num(Math.max(1, 100 * n / sum))}%</span></button>`).join("") });
 }
 function conditionFrom(f) {
   const c = X.cond, op = f.get("op"), kind = kindFor({ ...c, op }), text = f.get("value") ?? "";
   const one = t => { const k = kind; if (/^null$/.test(t.trim())) return null; if (k === "other" || k === "null" || k === "object" || k === "array") { try { return parse(t) } catch { return t } } return valueFrom(t, k) };
   if (op === "yes" || op === "no") return { field: c.field, op };
   if (op === "has") { if (!text) throw Error("Give the text to look for."); return { field: c.field, op, value: text } }
-  if (op === "in" || op === "nin") return { field: c.field, op, value: text.split(",").map(t => t.trim()).filter(Boolean).map(one) };
+  if (op === "begins") { if (!text) throw Error("Give the text it begins with."); return { field: c.field, op, value: text } }
+  if (op === "size") { if (!/^\d+$/.test(text.trim())) throw Error("This has to be a whole number."); return { field: c.field, op, value: +text } }
+  if (["in", "nin", "all"].includes(op)) return { field: c.field, op, value: text.split(",").map(t => t.trim()).filter(Boolean).map(one) };
   return { field: c.field, op, value: one(text) };
 }
 function sortForm(from) {
@@ -683,10 +690,10 @@ async function loadPage() {
 const noteAddress = (add = false) => { if (X.missing && !S.coll) return void (X.address = location.hash); const to = S.coll ? hrefTo("collections", S.db, S.coll, ...S.tab === "documents" ? [] : [S.tab]) : "#collections"; if (where() === "collections" && location.hash !== to) history[add ? "pushState" : "replaceState"](null, "", to); X.address = location.hash };
 const turnTo = (db, coll) => { select(db, coll); settle() };
 /** What pipeline.js, docsearch.js and bulk.js use of this. They add to it what is asked of them from here. */
-const PARTS = { grid, columnsOf, docCard, knownFields, learn, titleOf, factsOf, kindSign, kindOfValue, valueFrom, textOf, brief, cloneOf, getAt, changesIn, KINDS, KINDS_TO_CHOOSE, sayUndo, leave, docAside, openAt: () => X.doc?.at, closeDoc: () => { if (X.doc) { X.doc = null; showDoc() } } };
+const PARTS = { conditions, filterOf, chipValue, opWord, opsFor, NUMBERS, grid, columnsOf, docCard, knownFields, knownIn, learn, titleOf, factsOf, kindSign, kindOfValue, valueFrom, textOf, brief, cloneOf, getAt, changesIn, KINDS, KINDS_TO_CHOOSE, sayUndo, leave, docAside, openAt: () => X.doc?.at, closeDoc: () => { if (X.doc) { X.doc = null; showDoc() } } };
 /** `conditions` and `filterOf` are for the tests, which ask them directly, `editor` is for validate.js. */
 V.collections = { load: loadPage, html: () => explorer(), cls: "full", crumbs: () => S.coll ? [[S.db, hrefTo("databases", S.db)], S.coll] : [], conditions, filterOf, editor, parts: PARTS };
-Object.assign(LOAD, { documents: loadDocuments, fields: loadFields, pipeline: async () => {}, details: async () => { D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0] } });
+Object.assign(LOAD, { documents: loadDocuments, fields: loadFields, pipeline: async () => { if (S.coll && !knownFields().size) learn(await siSample()) }, details: async () => { D.info = (await list(S.db, { listCollections: 1, filter: { name: S.coll }, cursor: {} }))[0] } });
 /** The tabs that other files draw put themselves in here. */
 V.collections.tabs = T;
 Object.assign(T, { documents: () => documentsTab(), fields: () => fieldsTab(), details: c => detailsTab(c) });
@@ -723,7 +730,7 @@ Object.assign(ACT, {
     if (!f) { X.raw = true; redraw(); return $("#xbar [name=filter]").focus() }
     // what was typed goes along
     const [filter, sort] = ["filter", "sort"].map(k => f.elements[k].value.trim());
-    let all; try { all = conditions(parseDoc(filter)); parseDoc(sort) } catch { return find(filter, sort) }
+    let all; try { all = PARTS.filters.treeOfFilter(parseDoc(filter)); parseDoc(sort) } catch { return find(filter, sort) }
     if (!all) return say("This filter says more than the list of conditions can show.");
     X.raw = false;
     return filter === S.filter && sort === S.sort ? redraw() : find(filter, sort);
@@ -737,7 +744,9 @@ Object.assign(ACT, {
     PARTS.pipeTools.use(text);
     if (was !== text) sayUndo("Pipeline replaced.", () => PARTS.pipeTools.use(was));
   },
-  xaddfilter: (_, b) => float(b, fieldPicker("xpick"), "x-form"),
+  /** What the builder made goes where the filter is written now. */
+  xbuilt: text => { X.raw = false; const f = $("#xbar form"); return find(text, f ? f.elements.sort.value.trim() : S.sort) },
+  xaddfilter: (_, b) => float(b, `${fieldPicker("xpick")}<hr><button type="button" class="x-pickone" data-act="cbopen">${sign("builder")}<span>Any or all, and groups</span></button>`, "x-form"),
   xpick: a => { const k = knownFields().get(a)?.kind; X.cond = { field: a, op: k === "date" ? "gte" : k === "object" || k === "array" ? "yes" : "eq" }; conditionForm(popFrom) },
   xchip: (i, b) => { X.cond = { ...nowConditions()[i], at: +i }; conditionForm(b) },
   xunchip: i => setConditions(nowConditions().filter((_, n) => n !== +i)),
