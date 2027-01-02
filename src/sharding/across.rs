@@ -219,8 +219,9 @@ pub fn kill(cx: &mut Cx, which: &dyn Fn(&Key) -> bool, pattern: &[u8]) -> Res<()
     router::send_all(m, &to, false).into_iter().try_for_each(|r| r.and_then(mesh::good).map(|_| ()))
 }
 
-/// A command on its way to a shard as that has to get it. True: it opens the transaction there.
-pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
+/// A command on its way to a shard as that has to get it. True: it opens the transaction there. `more`: others get a part of it meanwhile, so
+/// the transaction may be open there before this shard has looked where things are.
+pub fn dress<'a>(shard: &str, body: &'a [u8], more: bool) -> (Cow<'a, [u8]>, bool) {
     let Some(t) = now().filter(|_| get(body, b"autocommit").is_some()) else { return (body.into(), false) };
     let mut t = t.lock().unwrap();
     let command = iter(body).next().and_then(|e| table::named(std::str::from_utf8(e.key).ok()?));
@@ -247,7 +248,7 @@ pub fn dress<'a>(shard: &str, body: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
         if t.began > 0 {
             o.raw(TS, b"_began", &t.began.to_le_bytes());
         }
-        if !first || t.shards.len() > 1 {
+        if more || !first || t.shards.len() > 1 {
             o.bool("_open", true);
         }
     });
