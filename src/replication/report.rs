@@ -65,7 +65,7 @@ impl Repl {
             let most = st.timeout();
             let report = to.as_ref().filter(|_| out < AHEAD).map(|to| {
                 told = st.tell;
-                positions(srv, &st, &self.process, to)
+                positions(srv, &st, to, &self.process)
             });
             drop(st);
             let r = (|| {
@@ -91,7 +91,7 @@ impl Repl {
     }
 }
 /// How far this member has got, and those it knows of, for the one at `to`.
-fn positions(srv: &Server, st: &State, process: &[u8; 12], to: &str) -> Vec<u8> {
+fn positions(srv: &Server, st: &State, to: &str, process: &[u8; 12]) -> Vec<u8> {
     let own = |i: usize| Some(i) == st.me;
     doc(|o| {
         o.i32("replSetUpdatePosition", 1);

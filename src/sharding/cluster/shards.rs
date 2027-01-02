@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{Cx, Server};
 use crate::language::args::fields;
-use crate::sharding::mesh::Set;
+use crate::sharding::mesh::{self, Set};
 use crate::sharding::shard::put_majority;
 use crate::storage::store::internal_db;
 use crate::types::bson::*;
@@ -54,7 +54,7 @@ pub(super) fn add_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             if have == id && host.split('/').next() == Some(&set1.name) {
                 // (another set of the same name would say no) Its members may all be others by now
                 be_shard()?;
-                moved_to(&boss, &id, &host, &set1.at())?;
+                moved_to(&boss, &id, &host, &set1.at(), set1.given_id())?;
                 if opt_bool(&shard_doc(&boss, &id)?, "draining", false) {
                     // whoever adds it wants it to stay
                     boss.write(&alter("shards", &with_id(&id), &doc(|o| o.doc("$unset", &doc(|o| o.i32("draining", 1))))))?;
@@ -117,28 +117,34 @@ fn same_set(boss: &Boss, set: &Set, at: &str, most: Duration) -> Res<()> {
     }
     Ok(())
 }
-/// Notes where a shard is now, if nobody else has changed that meanwhile.
-fn moved_to(boss: &Boss, id: &str, was: &str, now: &str) -> Res<()> {
-    let hosts = |at: &str| {
-        let mut h: Vec<String> = Set::read(at).map_or(vec![], |r| r.1);
-        h.sort();
-        h
-    };
-    if hosts(was) == hosts(now) || hosts(now).is_empty() {
+/// Notes where a shard is now, if nobody else has changed that meanwhile. `id`: the one that its set has, if that is known.
+fn moved_to(boss: &Boss, shard: &str, was: &str, now: &str, id: Option<Vec<u8>>) -> Res<()> {
+    let known = shard_doc(boss, shard)?;
+    let id = id.filter(|id| get(&known, b"setId").is_none_or(|e| e.v != &id[..]));
+    let stays = mesh::same(was, now) || mesh::same(now, "");
+    if stays && id.is_none() {
         return Ok(());
     }
     let q = doc(|o| {
-        o.str("_id", id);
+        o.str("_id", shard);
         o.str("host", was);
     });
-    boss.write(&alter("shards", &q, &doc(|o| o.doc("$set", &doc(|o| o.str("host", now)))))).map(|_| ())
+    let new = doc(|o| {
+        o.str("host", if stays { was } else { now });
+        if let Some(id) = &id {
+            o.raw(OID, b"setId", id);
+        }
+    });
+    boss.write(&alter("shards", &q, &doc(|o| o.doc("$set", &new)))).map(|_| ())
 }
 /// Notes where the shards are, as their members change: whoever starts later knows nothing but that.
 pub fn follow_members(srv: &Server) -> Res<()> {
     let boss = Boss::new(srv)?;
     for (id, was) in boss.shards()? {
-        if let Ok(now) = boss.m.set(&id).and_then(|s| s.renewed()) {
-            moved_to(&boss, &id, &was, &now)?;
+        if let Ok(s) = boss.m.set(&id)
+            && let Ok(now) = s.renewed()
+        {
+            moved_to(&boss, &id, &was, &now, s.given_id())?;
         }
     }
     Ok(())
@@ -148,11 +154,16 @@ pub fn follow_members(srv: &Server) -> Res<()> {
 pub(super) fn at(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (Some(id), Some(now)) = (cx.arg.as_str(), opt_str(cx.body, "host")) else { return bad("_shardAt needs a shard and where it is") };
     let boss = Boss::new(cx.srv)?;
-    let Some((_, was)) = boss.shards()?.into_iter().find(|s| s.0 == id) else { return err(SHARD_NOT_FOUND, format!("Shard {id} not found")) };
-    if Set::read(&was)?.0 != Set::read(now)?.0 {
+    let known = shard_doc(&boss, id)?;
+    let was = opt_str(&known, "host").unwrap_or("");
+    if Set::read(was)?.0 != Set::read(now)?.0 {
         return err(ILLEGAL_OPERATION, format!("the shard {id} is another replica set"));
     }
-    moved_to(&boss, id, &was, now)
+    if mesh::same(was, now) {
+        return Ok(());
+    }
+    boss.m.moved(&boss.m.set(id)?, was, get(&known, b"setId").map(|e| e.v), cx.body)?;
+    moved_to(&boss, id, was, now, None)
 }
 /// Tells the shards where the config servers are, each time that those change.
 pub fn tell_members(srv: &Server) -> Res<()> {
@@ -375,7 +386,9 @@ pub(super) fn list_shards(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if let Some(d) = get(want, b"draining") {
         all.retain(|x| opt_bool(x, "draining", false) == d.truthy());
     }
-    o.raw(ARRAY, b"shards", &V::array(all.iter().map(|d| V::new(DOC, d))).b);
+    // (the id of its replica set is for the cluster itself)
+    let shown = all.iter().map(|d| V::own(DOC, doc(|o| iter(d).filter(|e| e.key != b"setId").for_each(|e| o.el(&e)))));
+    o.raw(ARRAY, b"shards", &V::array(shown).b);
     Ok(())
 }
 pub(super) fn shard_map(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {

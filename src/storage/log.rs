@@ -24,7 +24,7 @@
 //!
 //! The file "reached" says the same after each flush, so that a start after a crash can tell a write that was cut short, which nobody
 //! was told of, from damage in what had been on disk. It is written in place and never flushed itself: an older one only knows less.
-//! It goes when the server stops in good order.
+//! It goes when the server stops in good order. A member of a replica set says in "replset" that it knows this file (list::MINDS).
 //!
 //! A backup shares the files of full segments through hard links. So a file may be written to only while it has a single name:
 //! while it is being filled. What has to change an older one, such as a rollback, puts a new file in its place.
@@ -63,6 +63,7 @@ mod strips;
 mod tests;
 mod window;
 pub use append::{Hashed, WAVERS, in_term};
+pub use list::{MINDS, forget_others, minds_reached};
 pub use history::{Point, Points, Snap};
 pub use known::sign;
 pub use map::place_of;

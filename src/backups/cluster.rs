@@ -23,7 +23,9 @@ pub(super) fn settle(db: &Db, hosts: &[String], set: Option<&str>) -> Res<Settle
     if let Some(d) = &own {
         let at = move_to(db, hosts, IDENTITY, d, "config")?;
         known.push(set_of(&at).into());
-        notes.push(format!("This is the shard {}. It will look for the config servers at {at}.", opt_str(d, "shardName").unwrap_or("")));
+        let name = opt_str(d, "shardName").unwrap_or("");
+        notes.push(format!("This is the shard {name}. It will look for the config servers at {at}."));
+        notes.push(format!("If only this shard is restored, and to another address, the cluster goes on with the one it has until you run addShard for it, with the new address and name: \"{name}\"."));
     }
     let shards = shards(db)?;
     for d in &shards {

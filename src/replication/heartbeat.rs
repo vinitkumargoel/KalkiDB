@@ -1,12 +1,11 @@
 //! Heartbeats: members tell each other that they are alive, how far each has got, and who is primary.
-use super::progress::is_another;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::{Peer, refused};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{NEVER, Other, get_stamp, order, put_stamp};
+use crate::replication::member::{NEVER, Other, get_stamp, order, process, put_stamp};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -61,6 +60,9 @@ impl Repl {
         o.bool("data", !log.empty());
         o.bool("small", true);
         o.bool("undo", true);
+        if st.kept.forced {
+            o.bool("forced", true);
+        }
         if srv.db.is_hurt() {
             o.bool("damaged", true);
         }
@@ -87,19 +89,18 @@ impl Repl {
         }
         Ok(())
     }
-    /// The place of the member that says this of itself. After a change of address there are two servers for a while that go by one id: the one that
-    /// has left doesn't know it yet, and what it says holds for itself alone, not for the one that has its place now.
-    fn sender(st: &State, d: &[u8]) -> Option<usize> {
-        let id = get(d, b"fromId")?.as_i64()?;
-        st.others.iter().position(|x| x.id == id && opt_str(d, "from") == Some(&x.host))
-    }
     /// Takes in what another member has said of itself. `asked`: it is the answer of the server at the address of this place, whatever that
     /// server takes itself for.
     fn learn(&self, srv: &Server, st: &mut State, d: &[u8], asked: Option<usize>) {
-        let place = asked.or_else(|| Repl::sender(st, d));
-        if asked.is_none() && place.is_some_and(|i| is_another(st.others[i].process.as_ref(), d)) {
-            self.beat_now(st); // it may have been started again: its answer says so
-            return;
+        let place = asked.or_else(|| st.sender(d));
+        let sure = asked.is_some() || place.is_none_or(|i| st.others[i].says(process(d)));
+        if let Some(i) = place.filter(|_| !sure) {
+            if st.doubt(i, process(d)) {
+                self.beat_now(st); // it may have been started again: its answer says so
+            }
+            if st.others[i].process.is_some() && st.others[i].silent.is_none() {
+                return; // another server answers there
+            }
         }
         if let Some(c) = get(d, b"config")
             && let Ok(c) = Config::parse(c.v)
@@ -120,6 +121,12 @@ impl Repl {
             }
         }
         let Some(i) = place else { return };
+        if opt_bool(d, "forced", false)
+            && !st.kept.forced
+            && let Err(e) = self.update(st, |k| k.forced = true)
+        {
+            eprintln!("replication: cannot note that the configuration was forced: {}", e.msg);
+        }
         st.see_term(self, srv, opt_int(d, "term", -1)); // (only of one that is in the set)
         if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
             srv.db.window.follow(&srv.db.log, &srv.db.dir);
@@ -141,6 +148,10 @@ impl Repl {
         }
         x.config = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
         (x.applied, x.durable) = (get_stamp(d, "applied"), get_stamp(d, "durable"));
+        if !sure {
+            // nobody can be found there who has what this one says: that it is alive is all that counts
+            (x.applied, x.durable, x.config) = (NEVER, NEVER, (-2, -1));
+        }
         if ends.is_some_and(|e| order(&x.applied) > order(&e)) {
             (x.applied, x.durable) = Default::default(); // see update_position
         }
@@ -228,11 +239,11 @@ impl Repl {
                     conn = Some(p);
                     if let Some(i) = i {
                         st.others[i].told = seen;
-                        let had = st.others[i].config;
+                        let had = (st.others[i].config, st.others[i].process);
                         // one that has an older config gets the newer one right away
                         hurry = self.answered(srv, &mut st, i, &d, start.elapsed()) && !hurry;
-                        if st.role == Role::Primary && st.others[i].config != had {
-                            // (what waited for a majority to have the configuration need not wait any longer)
+                        if st.role == Role::Primary && (st.others[i].config, st.others[i].process) != had {
+                            // (what waited for a majority to have the configuration need not wait any longer, and a member that was restarted counts again)
                             self.advance(srv, &st);
                             drop(st);
                             srv.wrote();
@@ -262,18 +273,35 @@ impl Repl {
     /// Takes in the answer to a heartbeat, which came after so long. Is the other's configuration an older one?
     fn answered(&self, srv: &Server, st: &mut State, i: usize, d: &[u8], took: Duration) -> bool {
         let (v, t) = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1));
+        if let Some(j) = st.other(i, d) {
+            self.elsewhere(srv, st, i, j, process(d));
+            return false;
+        }
         let x = &mut st.others[i];
         let ms = took.as_millis() as i64;
         x.ping = if x.ping == 0 { ms } else { (x.ping * 4 + ms) / 5 };
         x.silent = None;
-        (x.answered, x.heard, x.config) = (now_ms(), Some(Instant::now()), (v, t));
+        (x.answered, x.heard, x.config, x.process) = (now_ms(), Some(Instant::now()), (v, t), process(d));
         if v == -2 {
             (x.role, x.applied, x.durable) = (Role::Startup, NEVER, NEVER);
         } else {
             self.learn(srv, st, d, Some(i));
         }
-        st.note_twin(i, get(d, b"process").map(|e| e.v), &self.process);
         st.kept.config.as_ref().is_some_and(|c| v == -2 || c.newer_than(v, t))
+    }
+    /// The server at the address of a member, which is this process, is the one that has the place `j`: nobody is where the other one should be.
+    fn elsewhere(&self, srv: &Server, st: &mut State, i: usize, j: usize, process: Option<[u8; 12]>) {
+        let message = format!("the server at this address is the member {}", st.others[j].host);
+        let x = &st.others[i];
+        if x.message != message {
+            eprintln!("replication: {} and {} lead to the same server, which counts as one member, the second. If that is so for good, take the first out of the configuration", x.host, st.others[j].host);
+        }
+        let x = &mut st.others[i];
+        *x = Other { message, process, role: Role::Down, told: x.told, ..Other::new(x.id, &x.host) };
+        if st.primary == Some(i) {
+            st.primary = None;
+            self.changed(srv);
+        }
     }
     /// A heartbeat had no answer: `fresh`, on a new connection. Returns whether it was to the primary, on whose machine no server runs.
     fn no_answer(&self, srv: &Server, st: &mut State, i: usize, e: Err, fresh: bool, most: Duration) -> bool {
@@ -339,8 +367,8 @@ pub fn heartbeat(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut st = r.lock();
     r.same_set(&st, cx.body)?;
     r.learn(cx.srv, &mut st, cx.body, None);
-    let from = Repl::sender(&st, cx.body);
-    if let Some(i) = from {
+    let from = st.sender(cx.body);
+    if let Some(i) = from.filter(|i| st.others[*i].says(process(cx.body))) {
         st.others[i].called = now_ms();
     }
     let theirs = get(cx.body, b"v").map(|_| (opt_int(cx.body, "v", -2), opt_int(cx.body, "configTerm", -1)));

@@ -1,5 +1,6 @@
 //! What a member must still know after a restart: the file `replset` in its data directory.
 use crate::replication::config::Config;
+use crate::storage::log::MINDS;
 use crate::storage::store::Db;
 use crate::types::bson::*;
 use std::io;
@@ -44,6 +45,8 @@ pub struct Kept {
     /// What replSetResizeOplog has set: megabytes and hours.
     pub(super) size: Option<i64>,
     pub(super) hours: Option<f64>,
+    /// The set has had a configuration that was forced, for which no majority was asked: that is how a copy of a member begins a set of its own.
+    pub(super) forced: bool,
 }
 impl Kept {
     pub(super) fn read(path: &Path) -> io::Result<Kept> {
@@ -71,6 +74,7 @@ impl Kept {
             led: opt_bool(d, "led", false),
             unsure: opt_bool(d, "unsure", false) || has_config && Kept::copied_folder(path, d),
             strangers: get(d, b"strangers").iter().flat_map(|a| a.items()).filter_map(|h| h.as_str().map(str::to_string)).collect(),
+            forced: opt_bool(d, "forced", false),
         })
     }
     /// Was the folder put here by somebody who copied it from elsewhere, or restored it? Then it has other files than the one that this was written
@@ -125,8 +129,12 @@ impl Kept {
                 o.i64("at", crate::base::clock::now_ms());
                 o.i64("lock", id);
             }
+            if self.forced {
+                o.bool("forced", true);
+            }
             self.size.iter().for_each(|&n| o.i64("size", n));
             self.hours.iter().for_each(|&h| o.f64("hours", h));
+            o.bool(MINDS, true);
         });
         crate::storage::store::write_doc(path, &d)
     }

@@ -57,7 +57,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_beShard", be_shard, &["config"]),
     for_members("_block", block, &["id", "tell", "reads", "most"]).pooled(),
     for_members("_unblock", unblock, &["id", "v", "e"]),
-    for_members("_at", at, &["host"]),
+    for_members("_at", at, &["host", "setId", "forced"]),
     for_members("_inUse", used_here, &["uuid", "lo", "hi"]),
     for_members("_take", crate::sharding::moving::take, &["id", "op", "into", "from", "donors", "uuid", "shards", "_range"]).pooled(),
     for_members("_taken", crate::sharding::moving::taken, &["upto", "most", "stop", "into"]).pooled(),
@@ -433,28 +433,34 @@ fn at(cx: &mut crate::commands::cmd::Cx, _: &mut Vec<u8>) -> Res<()> {
     if m.config()?.name != mesh::Set::read(now)?.0 {
         return err(ILLEGAL_OPERATION, "these are not the config servers of this shard's cluster");
     }
+    let own = state::one(&cx.srv.db, OWN, "shardIdentity")?.unwrap_or_default();
+    let was = opt_str(&own, "config").unwrap_or("");
+    if mesh::same(was, now) {
+        return Ok(());
+    }
+    m.moved(&m.config()?, was, get(&own, b"setId").map(|e| e.v), cx.body)?;
     m.set_config(now)?;
-    note_config(cx.srv, now)
+    note_config(cx.srv, now, None)
 }
 /// Notes who the config servers are, as their members change: after a restart this shard knows nothing but that.
 pub fn follow_config(srv: &Server) -> Res<()> {
     let m = srv.cluster();
     m.shard.name(srv)?;
     let Ok(now) = m.config()?.renewed() else { return Ok(()) };
-    note_config(srv, &now)
+    note_config(srv, &now, m.config()?.given_id())
 }
-fn note_config(srv: &Server, now: &str) -> Res<()> {
+/// `id`: the one that their set has, if that is known.
+fn note_config(srv: &Server, now: &str, id: Option<Vec<u8>>) -> Res<()> {
     let Some(d) = state::one(&srv.db, OWN, "shardIdentity")? else { return Ok(()) };
-    let sorted = |at: &str| {
-        let mut h: Vec<String> = mesh::Set::read(at).map_or(vec![], |r| r.1);
-        h.sort();
-        h
-    };
-    if sorted(now).is_empty() || sorted(now) == sorted(opt_str(&d, "config").unwrap_or("")) {
+    let id = id.or_else(|| get(&d, b"setId").map(|e| e.v.to_vec()));
+    if mesh::same(now, "") || mesh::same(now, opt_str(&d, "config").unwrap_or("")) && get(&d, b"setId").map(|e| e.v) == id.as_deref() {
         return Ok(());
     }
     let new = doc(|o| {
-        iter(&d).for_each(|e| if e.key == b"config" { o.str("config", now) } else { o.el(&e) });
+        iter(&d).filter(|e| e.key != b"setId").for_each(|e| if e.key == b"config" { o.str("config", now) } else { o.el(&e) });
+        if let Some(id) = &id {
+            o.raw(OID, b"setId", id);
+        }
     });
     state::keep(&srv.db, OWN, "shardIdentity", Some(&new))
 }
