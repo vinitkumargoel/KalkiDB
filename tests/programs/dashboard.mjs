@@ -2246,6 +2246,7 @@ const tests = {
     await click("tr[data-act=role]:has(td:first-child b:text-is('ordersReader'))"); await click("#side >> text=Make a copy");
     await p.fill("dialog [name=role]", "ordersWriter");
     await click("dialog [data-act=permset]:text-is('Read and write')");
+    await p.waitForSelector("dialog .c-sum li:has-text('insert, update, delete')");
     same(await sum(), ["shop › orders read, insert, update, delete"]);
     await click("dialog button.main"); await p.toast("created");
     same(await p.evaluate(async () => (await look("admin", { rolesInfo: "ordersWriter", showPrivileges: true })).roles[0].privileges.map(x => [x.resource.db, x.resource.collection, x.actions.filter(a => ["find", "insert", "update", "remove", "dropCollection"].includes(a)).sort().join()])), [["shop", "orders", "find,insert,remove,update"]]);

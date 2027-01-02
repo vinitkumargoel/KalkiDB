@@ -77,3 +77,4 @@ td>.a-who>span:last-child{max-width:300px;min-width:0}td>.a-who>span:last-child>
 .a-matrix button.link.named{display:inline-flex;gap:8px;min-height:0;padding:0;color:inherit}.a-matrix button.link.named b{font-weight:500}
 .a-place .acts>div{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;font-size:13px}.a-place .acts>div+div{border-top:1px solid var(--line)}
 @media(max-width:560px){.a-place .acts>div{flex-wrap:wrap}}
+@media(min-width:561px) and (pointer:coarse){.a-place{grid-template-columns:minmax(0,1fr) minmax(0,1fr) 44px}.a-grant{grid-template-columns:2fr 3fr 44px}}
