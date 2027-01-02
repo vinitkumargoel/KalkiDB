@@ -132,6 +132,10 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **One user can't take all threads:** when others wait, users take turns, and one gets three quarters of the threads at most.
 - **Set `defaultMaxTimeMS`**, for example `db.adminCommand({setClusterParameter: {defaultMaxTimeMS: {readOperations: 60000}}})`, when users can start queries of their own. There is no limit otherwise, as in MongoDB.
 - **Sessions** take up to 1/32 of the memory (`maxSessions` sets a number). Beyond that, new ones are refused with code 261. They are forgotten after 30 minutes without use.
+- **Users and roles** are kept in memory and in one file, which each change writes anew, so changes take longer the more there are. The users and roles of one database may take
+  32 MB, `customData` included: some 50,000 ordinary users. Those of `admin` and `$external`, where keys are, have no such limit. All together may take 1 GB.
+  In a replica set the members tell each other only what has changed once all users and roles take more than 256 KB and all members run a version that knows this.
+  Older versions can't open the data after such a change: they say so and change nothing.
 - **Who shares the doors** for files, programs and agents shares what they have: one key or user can't have all the memory there, all places for queries over files, or all file jobs that wait.
   Transactions are the exception, as in MongoDB: a user can open as many as the server allows.
 - **Open cursors** have no fixed limit. Where MongoDB would keep them all, the ones that have been idle longest are ended when a command would otherwise fail for lack of memory; their clients get code 43.

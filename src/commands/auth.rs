@@ -230,12 +230,12 @@ fn stand_in<'a>(cat: &'a Catalog, db: &str, user: &str) -> Option<&'a User> {
         let x = name ^ u128::from_le_bytes(u.id);
         ((x as u64 | 1) as u128 * ((x >> 64) as u64 ^ 0x9E37_79B9_7F4A_7C15) as u128) >> 32 & u64::MAX as u128
     };
-    cat.users.iter().filter(|u| u.db != "$external").max_by_key(place)
+    cat.users.iter().map(|u| &**u).filter(|u| u.db != "$external").max_by_key(place)
 }
 /// The user with this name who has a password, and for one that nobody has who stands in for it. It takes the same time for every name.
 fn look_up<'a>(cat: &'a Catalog, db: &str, user: &str) -> (Option<&'a User>, Option<&'a User>) {
     let like = stand_in(cat, db, user);
-    (cat.users.iter().filter(|u| u.db == db && u.name == user && db != "$external").last(), like)
+    (cat.users.iter().map(|u| &**u).filter(|u| u.db == db && u.name == user && db != "$external").last(), like)
 }
 fn made_up(cat: &Catalog, db: &str, user: &str, mech: Mech, like: Option<&User>) -> Cred {
     let fake = Mech::Sha256.hmac(&cat.secret(), format!("{}.{db}.{user}", mech.name()).as_bytes());

@@ -12,31 +12,52 @@ use crate::storage::people::User;
 use crate::storage::store::Catalog;
 use crate::types::bson::*;
 use aws_lc_rs::{constant_time, digest};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering::*};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::time::Duration;
 
 /// Keys that are being changed. Each change reads the key and writes all of it, so two at once could undo each other: a key that was
 /// stopped would be open again. Static, because the command has no way to the doors; ids are random, so databases that share a process don't
 /// get into each other's way.
-static CHANGING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static CHANGING: Mutex<BTreeMap<String, VecDeque<Turn>>> = Mutex::new(BTreeMap::new());
 static CHANGED: Condvar = Condvar::new();
-pub struct Changing(String);
+/// Somebody who changes a key or waits for it, in the order in which they came: nobody waits for those who came later. `along`: what they do
+/// gets on with others who do the same.
+struct Turn {
+    n: u64,
+    along: bool,
+}
+pub struct Changing(String, u64);
 impl Changing {
     pub fn begin(id: &str) -> Res<Changing> {
-        let all = lock(&CHANGING);
-        let (mut all, late) = CHANGED.wait_timeout_while(all, Duration::from_secs(10), |a| a.contains(id)).unwrap_or_else(|e| e.into_inner());
-        if late.timed_out() {
-            return bad("Another change of this key is still under way. Try again.");
-        }
-        all.insert(id.into());
-        Ok(Changing(id.into()))
+        Changing::wait(id, false)
+    }
+    /// For those who change something else, and need this to stay as it is meanwhile. Any number of them can be at it.
+    pub fn beside(id: &str) -> Res<Changing> {
+        Changing::wait(id, true)
+    }
+    fn wait(id: &str, along: bool) -> Res<Changing> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let me = Changing(id.into(), NEXT.fetch_add(1, Relaxed));
+        let mut all = lock(&CHANGING);
+        all.entry(id.into()).or_default().push_back(Turn { n: me.1, along });
+        let waits = |a: &mut BTreeMap<String, VecDeque<Turn>>| a[id].iter().take_while(|t| t.n != me.1).any(|t| !(along && t.along));
+        let (all, late) = CHANGED.wait_timeout_while(all, Duration::from_secs(10), waits).unwrap_or_else(|e| e.into_inner());
+        drop(all); // (if it is too late, the turn goes with `me`)
+        if late.timed_out() { err(LOCK_BUSY, "Another change of this key is still under way. Try again.") } else { Ok(me) }
     }
 }
 impl Drop for Changing {
     fn drop(&mut self) {
-        lock(&CHANGING).remove(&self.0);
+        let mut all = lock(&CHANGING);
+        if let Some(q) = all.get_mut(&self.0) {
+            q.retain(|t| t.n != self.1);
+            if q.is_empty() {
+                all.remove(&self.0);
+            }
+        }
         CHANGED.notify_all();
     }
 }
@@ -93,7 +114,7 @@ impl Kind {
         if let Some(u) = at.and_then(|i| cat.users.get(i)).filter(|u| is(u)) {
             return Ok(u);
         }
-        let Some(i) = cat.users.iter().position(is) else { return err(USER_NOT_FOUND, self.gone) };
+        let Some(i) = cat.users.iter().position(|u| is(u)) else { return err(USER_NOT_FOUND, self.gone) };
         let mut all = lock(&FOUND_AT);
         if all.len() >= MOST_FOUND {
             all.clear();
@@ -328,6 +349,34 @@ pub fn can_open(coll: &str) -> bool {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    /// Those who only need a thing to stay as it is get on together, and nobody overtakes one who wants it alone.
+    #[test]
+    fn changes_take_turns() {
+        use std::thread::{scope, sleep};
+        let (id, order) = ("turns of a test", Mutex::new(vec![]));
+        let a = Changing::beside(id).unwrap();
+        drop(Changing::beside(id).unwrap());
+        scope(|s| {
+            s.spawn(|| {
+                let _b = Changing::begin(id).unwrap();
+                lock(&order).push("alone");
+            });
+            while lock(&CHANGING)[id].len() < 2 {
+                sleep(Duration::from_millis(1));
+            }
+            s.spawn(|| {
+                let _c = Changing::beside(id).unwrap();
+                lock(&order).push("beside");
+            });
+            while lock(&CHANGING)[id].len() < 3 {
+                sleep(Duration::from_millis(1));
+            }
+            assert!(lock(&order).is_empty());
+            drop(a);
+        });
+        assert_eq!(*lock(&order), ["alone", "beside"]);
+        assert!(!lock(&CHANGING).contains_key(id));
+    }
     /// A key with nothing secret in it.
     pub fn some(kind: &'static Kind) -> Key {
         Key { kind, id: "a".into(), user: [3; 16], label: "A".into(), owner: "o".into(), sum: vec![7; 32], created: 5, expires: Some(6), stopped: false }

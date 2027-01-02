@@ -106,6 +106,7 @@ Kills, power cuts, failing disks, damaged files, and data of other versions.
 | `tests/disk/smallset.py` | the same changes in a replica set whose members are killed, frozen, emptied and elected: all members, a change stream, with pre- and post-images or without, and snapshots must show the right documents, also after changes that never reached a majority are undone |
 | `tests/disk/mixedimages.py` | pre- and post-images in a set that has a member of a version from before December 30, 2026 (it takes both binaries): all are right, that member gets whole documents, and it refuses data files that it can't read |
 | `tests/disk/mixedset.py` | a member of an older version, which doesn't know records of small changes, in a set of newer ones |
+| `tests/disk/mixedusers.py` | the same for changes of users and roles that bring only what has changed |
 | `tests/disk/saved.py` | what a start takes from disk (`*.idx`, `start`) must say what indexes built from the documents say, also with damaged, old and swapped files, a disk that returns other bytes, and backups made under load |
 | `tests/disk/stall.py` | the disk stands still for a while (`stall.c`): clients that read must go on, and every confirmed write must be there |
 | `tests/disk/disk.py` | full disk, failing system calls (`fail.c`), damaged and missing files, too little memory, a cold start with more data than memory |

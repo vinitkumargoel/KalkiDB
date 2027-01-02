@@ -19,7 +19,8 @@ const STALE: Duration = Duration::from_secs(4);
 const DEAF: Duration = Duration::from_secs(20);
 /// An answer that has begun goes on within this time.
 const BROKEN: Duration = Duration::from_secs(30);
-/// The largest answer taken from another member.
+/// The largest answer taken from a program that has yet to show that it is another member, or is none. Members may send more: all users come in
+/// one answer, to a new member and to routers.
 const MOST: usize = 128 << 20;
 
 pub struct Peer {
@@ -28,6 +29,8 @@ pub struct Peer {
     pub more: bool,
     /// An answer that has begun may take as long as it likes, so long as more of it comes: it can be large, and the line slow.
     pub patient: bool,
+    /// The largest answer that is taken.
+    largest: usize,
     /// When something last came over it.
     used: Instant,
 }
@@ -127,9 +130,10 @@ impl Peer {
                         Ok(t) => Line::Tls(Box::new(t)),
                         Err(sock) => Line::Plain(sock),
                     };
-                    let mut p = Peer { line, more: false, patient: false, used: Instant::now() };
+                    let mut p = Peer { line, more: false, patient: false, largest: MOST, used: Instant::now() };
                     let own = if let Line::Tls(t) = &mut p.line { Some(crate::network::tls::bound_out(t).or_else(lost)?) } else { None };
                     crate::commands::auth::join(own, &mut |b| p.call(b, most))?;
+                    p.largest = i32::MAX as usize;
                     return Ok(p);
                 }
                 // one address may refuse because the server listens on another, so any other error says more
@@ -146,7 +150,7 @@ impl Peer {
             Some((c, host)) => Line::Tls(Box::new(crate::network::tls::line(c, host, sock).or_else(|e| err(HOST_UNREACHABLE, e))?)),
             None => Line::Plain(sock),
         };
-        Ok(Peer { line, more: false, patient: false, used: Instant::now() })
+        Ok(Peer { line, more: false, patient: false, largest: MOST, used: Instant::now() })
     }
     /// Sends a command and waits for its answer. After an error other than the command's own, the connection is of no more use.
     pub fn call(&mut self, body: &[u8], most: Duration) -> Res<Vec<u8>> {
@@ -204,7 +208,7 @@ impl Peer {
         self.fill(&mut head, end, go, None)?;
         let end = if self.patient { end.max(Instant::now() + SILENT) } else { end };
         let len = rd32(&head) as usize;
-        if !(26..=MOST).contains(&len) || rd32(&head[12..]) != 2013 {
+        if !(26..=self.largest).contains(&len) || rd32(&head[12..]) != 2013 {
             return err(HOST_UNREACHABLE, "the other side answered something else than a message");
         }
         self.more = rd32(&head[16..]) & MORE_TO_COME != 0;

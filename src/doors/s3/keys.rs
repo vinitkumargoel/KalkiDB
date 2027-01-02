@@ -349,7 +349,7 @@ fn create(srv: &Server, sess: &mut Session, by: &str, body: &[u8], o: &mut Vec<u
     let mut k = S3Key::new(by);
     k.set(body)?;
     // (nobody may delete what it is about to get)
-    let _alone = Changing::begin(people::KEEPER)?;
+    let _kept = Changing::beside(people::KEEPER)?;
     people::there(&*srv.db.catalog()?, &k.policies, &k.groups)?;
     k.save(srv, sess, true, Some(&sources(body)))?;
     tell(&k, "made", by);
@@ -369,7 +369,7 @@ fn completed(k: &S3Key, cat: &Catalog, body: &[u8]) -> Vec<u8> {
 fn change(srv: &Server, sess: &mut Session, what: &str, by: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let id = opt_str(body, "id").unwrap_or("");
     let _alone = Changing::begin(id)?;
-    let _kept = (what == "update").then(|| Changing::begin(people::KEEPER)).transpose()?;
+    let _kept = (what == "update").then(|| Changing::beside(people::KEEPER)).transpose()?;
     // (the commands that change it need the catalog)
     let (mut k, all) = {
         let cat = srv.db.catalog()?;

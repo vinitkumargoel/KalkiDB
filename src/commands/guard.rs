@@ -14,7 +14,7 @@ pub fn act_as(cx: &mut Cx) -> Res<()> {
     let who: Vec<&[u8]> = get(a.v, b"users").iter().flat_map(|u| u.items()).map(|u| u.v).collect();
     // (a router of an older version says no id)
     let is = |w: &[u8], u: &User| (opt_str(w, "user"), opt_str(w, "db")) == (Some(&u.name), Some(&u.db)) && get(w, b"id").is_none_or(|id| uuid_in(&id) == Some(u.id));
-    let mine: Vec<&User> = cat.users.iter().filter(|u| who.iter().any(|w| is(w, u))).collect();
+    let mine: Vec<&User> = cat.users.iter().map(|u| &**u).filter(|u| who.iter().any(|w| is(w, u))).collect();
     let s = &mut *cx.sess;
     s.acts = true;
     s.users = mine.iter().map(|u| (u.name.clone(), u.db.clone())).collect();

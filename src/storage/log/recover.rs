@@ -17,6 +17,7 @@ use super::{CHUNK, FEATURES, FORMAT, Log, MAGIC, MAGIC_1, MARK, SEG, SHDR, SLOTS
 use super::history::{Point, Points};
 use super::list::{UNSURE, drop_reached, list_sum, read_list, read_reached, slot_of};
 use super::memory::{COLD, PIECE};
+use super::append::NAMING;
 use super::patch::{RESIZED, UNDOING};
 use super::record::{NEVER, Rec, Stamp, chained, sum_before};
 use std::sync::atomic::Ordering::*;
@@ -580,7 +581,7 @@ impl Log {
             unsafe { std::ptr::copy_nonoverlapping(have.as_ptr(), self.addr(slot as u64 * SEG + from), have.len()) };
             let t = self.tail.get_mut().unwrap();
             (t.window, t.pushed, t.old) = (SEG.min(from + CHUNK), pos, old);
-            (t.patched, t.undoing.0) = (features & RESIZED != 0, features & UNDOING != 0);
+            (t.patched, t.undoing.0, t.naming.0) = (features & RESIZED != 0, features & UNDOING != 0, features & NAMING != 0);
             self.segs.iter().enumerate().filter(|(i, s)| *i != slot && s.seq.load(Relaxed) != 0).for_each(|(_, s)| s.shown.store(true, Relaxed));
         }
         Ok(())
