@@ -76,14 +76,20 @@ static LOGGED: AtomicI64 = AtomicI64::new(0);
 pub fn logged(ts: u64) {
     LOGGED.fetch_max((ts >> 32) as i64 * 1000, Relaxed);
 }
-/// The time for the date of something new, from which its age will be counted: a clock that is behind for a moment must not make it old. The log
-/// knows that it is not earlier than its last change.
+/// The latest time that it has been as far as careful() knows, for a server whose log has no times because nobody follows it.
+static BEEN: AtomicI64 = AtomicI64::new(0);
+/// It has been this time already, in milliseconds.
+pub fn been(ms: i64) {
+    BEEN.fetch_max(ms, Relaxed);
+}
+/// The time for the date of something new, from which its age will be counted: a clock that is behind for a moment must not make it old. It is
+/// not earlier than the last change in the log.
 pub fn dated() -> i64 {
-    now_ms().max(LOGGED.load(Relaxed))
+    now_ms().max(LOGGED.load(Relaxed)).max(BEEN.load(Relaxed))
 }
 /// The same, where a clock that is ahead must not make it younger for long, either.
 pub fn dated_with_care() -> i64 {
-    careful().max(LOGGED.load(Relaxed))
+    careful().max(LOGGED.load(Relaxed)).max(BEEN.load(Relaxed))
 }
 /// The time for what ends something for good, or throws it away: a clock that is ahead ends nothing for a day, in which somebody can see it.
 /// It is ahead if it is by so many milliseconds.
@@ -119,7 +125,9 @@ pub fn careful() -> i64 {
     static CLOCK: Mutex<Option<Careful>> = Mutex::new(None);
     let (at, wall) = (Instant::now(), now_ms());
     let waits = if hurries() { Duration::from_secs(8) } else { WAITS };
-    CLOCK.lock().unwrap().get_or_insert_with(|| Careful::new(at, wall)).tell(at, wall, LOGGED.load(Relaxed), waits)
+    let now = CLOCK.lock().unwrap().get_or_insert_with(|| Careful::new(at, wall)).tell(at, wall, LOGGED.load(Relaxed), waits);
+    been(now);
+    now
 }
 /// Only for tests: what takes days takes seconds.
 pub fn hurries() -> bool {
