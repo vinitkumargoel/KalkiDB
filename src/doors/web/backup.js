@@ -89,7 +89,7 @@ V.backups = {
   html: () => D.router ? head("Backups", "Bring data back after a mistake or a broken disk.") + blank("backups", "This server is a router", "It keeps no data. Each shard and the config servers back up their own part, all the time, and a restore brings them to the same moment.", "", [
     ["Start the config servers with a place for their backup", "On another disk, machine or S3 bucket.", "--backupTo s3://my-bucket/config"], ["Do the same for each shard", "Each with a place of its own.", "--backupTo s3://my-bucket/a"], ["Look after them there", "Each of these servers shows this page for its part, if it is started with a dashboard.", ""]]) + toolsCard()
     : head("Backups", "Bring data back after a mistake or a broken disk.", `<span class="row" id="backuphead">${backupHead()}</span>`)
-    + `<div id="rst-state">${RESTORE.state()}</div>`
+    + `<div id="rst-state">${RESTORE.state()}</div><div id="rst-compare">${RESTORE.compare()}</div>`
     + (!D.maySave ? alert(explained({ code: 13 }), "info") : D.saved ? `<div id="saving">${savingCard()}</div>` : setupCard())
     + `<div id="folders">${foldersCard()}</div>` + toolsCard(),
   tick: () => D.router ? [] : backupTick(),
