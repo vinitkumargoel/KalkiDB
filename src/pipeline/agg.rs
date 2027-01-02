@@ -448,11 +448,10 @@ fn push(pipe: &mut Pipe, docs: &[u8], tagged: bool, env: &mut Env) -> Res<()> {
     let mut e = Some(env.again());
     let mut rest = docs;
     while !rest.is_empty() && !pipe.closed {
-        let mut n = rd32(rest) as usize;
-        if tagged {
-            n += rd32(&rest[n..]) as usize;
-        }
-        let (one, more) = rest.split_at(n);
+        // (the length of a damaged document may be anything)
+        let size = |at: usize| rest.get(at..at + 4).map(|n| rd32(n) as usize).filter(|n| *n >= 5);
+        let n = size(0).and_then(|n| if tagged { size(n).map(|m| n + m) } else { Some(n) });
+        let Some((one, more)) = n.and_then(|n| rest.split_at_checked(n)) else { return err(DAMAGED, "a document has a length that can't be right: it is damaged") };
         if tagged { meta::give(one, |d| pipe.feed(d, &mut e))? } else { pipe.feed(one, &mut e)? };
         rest = more;
     }

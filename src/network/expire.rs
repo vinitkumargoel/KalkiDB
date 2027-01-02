@@ -113,6 +113,11 @@ impl Job {
                 match t.remove(rid, doc) {
                     // A transaction has it, perhaps for long. The next pass looks again.
                     Err(e) if e.code == WAIT => continue,
+                    // the date may be what is damaged
+                    Err(e) if e.code == DAMAGED => {
+                        work::hurt().into_iter().for_each(|off| db.found_hurt(off));
+                        continue;
+                    }
                     r => r?,
                 }
                 events::note(Event::TtlDeleted, 1);

@@ -3,7 +3,7 @@ use super::open::older_catalogs;
 use super::{Coll, Data, Db, FOR_COPIES, FOR_PAST, MARKERS, REST, SILENT, VAIN};
 use crate::base::err::*;
 use crate::base::fail;
-use crate::base::waits;
+use crate::base::{waits, work};
 use crate::storage::{gate, mvcc};
 use crate::storage::log::{DEL, Log, PATCH, PUT};
 use crate::types::bson::*;
@@ -373,6 +373,10 @@ impl Db {
             }
         }
         let mut bad = round.bad;
+        if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {
+            // (what a damaged record took up is not known, so the count was not right)
+            self.log.segs[slot].live.store(0, Release);
+        }
         let live = self.log.segs[slot].live.load(Acquire);
         // a damaged number makes a document look unused
         if bad.is_none() && live != 0 {
@@ -390,6 +394,28 @@ impl Db {
         }
         self.empty(slot, my_seq)?;
         Ok(true)
+    }
+    /// Is nothing in this segment in use any more? It is not the one that is written to, so nothing new comes to be in it.
+    fn unused(&self, slot: usize) -> bool {
+        let here = |off: u64| (off / crate::storage::log::SEG) as usize == slot;
+        self.dropped.lock().unwrap().is_empty()
+            && self.colls().iter().all(|c| {
+                let d = c.read();
+                // (one that was renamed since is with another Coll now)
+                !c.is_dropped() && !d.ids.all().filter_map(|r| d.ids.off(r)).any(here) && !d.patched.values().any(|p| here(*p))
+            })
+    }
+    /// Reads documents that tell what is to be done with others, or that are stored again: a damaged one is an error.
+    pub fn carefully<T>(&self, f: impl FnOnce() -> Res<T>) -> Res<T> {
+        let _careful = work::Careful::on();
+        let before = work::hurt();
+        let r = f();
+        let Some(off) = work::hurt() else {
+            before.into_iter().for_each(work::met_hurt);
+            return r;
+        };
+        self.found_hurt(off);
+        err(DAMAGED, self.told(off))
     }
     /// Copies what is in use of the next records, as long as they are of this collection and not too many for one lock. Says if the
     /// segment goes on after them, as far as anyone can read.
@@ -470,7 +496,7 @@ impl Db {
         let then = if self.log.replicated() {
             "In a replica set, stop this member, empty its folder and start it again, or else save the data with --repairTo <new directory>"
         } else {
-            "Once the documents concerned are replaced or deleted, the server removes them within seconds, and this warning goes away"
+            "Once the documents concerned are replaced or deleted by their _id, or all of the collection is deleted, the server removes them within seconds, and this warning goes away"
         };
         (n > 0).then(|| format!("{n} data files have damaged records, and the server does not start again before those are gone. {then}. The log says which they are"))
     }
@@ -485,7 +511,7 @@ impl Db {
         if !known {
             let way = match live {
                 _ if self.log.replicated() => "as long as it is there. Empty this member's folder and let it copy the data from the others, or save what can be read with --repairTo <new directory>",
-                true => "until the document is replaced or deleted, after which the file is removed within seconds, or the data is repaired with --repairTo <new directory>",
+                true => "until the document is replaced or deleted by its _id, or all of the collection is deleted, after which the file is removed within seconds, or the data is repaired with --repairTo <new directory>",
                 false => "until the data is repaired with --repairTo <new directory>",
             };
             let msg = format!("{} The cleaner leaves the file as it is. The server will not start again from these files {way}", self.told(off));

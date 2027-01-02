@@ -202,14 +202,23 @@ impl Log {
         }
         self.rec(off).data
     }
-    /// The record at off. One in a file that nobody has checked since the start is empty when its length can't be right.
+    /// The record at off. It is empty when its length can't be right, which may come to be at any time: what follows belongs to others.
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
-        if self.info(off).unsure.load(Relaxed) && !self.ends_in_time(off) {
+        self.fitting(off).unwrap_or_else(|| {
             work::met_hurt(off);
-            return Rec { kind: PUT, coll: 0, rid: 0, data: &[5, 0, 0, 0, 0], size: RHDR as u64, tail: &[], part: false };
+            Rec { kind: PUT, coll: 0, rid: 0, data: &[5, 0, 0, 0, 0], size: RHDR as u64, tail: &[], part: false }
+        })
+    }
+    /// The record at off, if its length agrees with that of the document in it.
+    #[inline]
+    pub(super) fn fitting(&self, off: u64) -> Option<Rec<'_>> {
+        if !self.ends_in_time(off) {
+            return None;
         }
-        self.rec_as_is(off)
+        let r = self.rec_as_is(off);
+        // (behind the document of one that is replicated comes the rest, and its stamp at least)
+        (r.kind != PUT || r.data.len() >= 5 && rd32(r.data) as usize == r.data.len() && (r.tail.is_empty() || r.tail.len() >= STAMP)).then_some(r)
     }
     /// Does the record at off end before the segment does, and does it hold something, if it is one of a document?
     fn ends_in_time(&self, off: u64) -> bool {

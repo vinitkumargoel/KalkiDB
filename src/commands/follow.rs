@@ -373,6 +373,10 @@ impl Stream {
             DELETE => "delete",
             _ => return Ok(()),
         };
+        if kind == DELETE && r.data.is_empty() {
+            // it was damaged when it went, and nobody could say which one it was
+            return err(DAMAGED, format!("a document of {} was deleted whose _id was damaged, so which one that was can't be told. Read the collection anew, and begin a new stream behind this", n.ns));
+        }
         self.token = t;
         let images = flags & IMAGES != 0;
         let asked = images && (self.before != Full::Default || kind == UPDATE && matches!(self.full, Full::Available | Full::Required));

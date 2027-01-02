@@ -545,12 +545,15 @@ fn db_check(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 /// Looks at every document and every key. Returns how many keys each index has, as in `specs`, and what is wrong.
 pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     let log = &cx.srv.db.log;
-    let mut errors = vec![];
+    let (mut errors, mut bad) = (vec![], std::collections::HashMap::new());
     for rid in d.ids.all() {
         let Some(doc) = d.doc(log, rid) else { continue };
         cx.run.tick(1)?;
         let hurt = d.ids.off(rid).filter(|o| !log.intact(*o));
-        hurt.iter().for_each(|o| cx.srv.db.found_hurt(*o));
+        if let Some(off) = hurt {
+            cx.srv.db.found_hurt(off);
+            bad.insert(rid, doc);
+        }
         let ok = hurt.is_none() && validate(doc).is_ok_and(|v| v.len() == doc.len()) && get(doc, b"_id").is_some_and(|id| if d.loose { d.leads_to(&id, rid) } else { d.find_id(log, &id) == Some(rid) });
         if !ok {
             errors.push(format!("record {rid} is damaged or cannot be found by its _id"));
@@ -559,8 +562,9 @@ pub fn check(cx: &mut Cx, d: &Data) -> Res<(Vec<usize>, Vec<String>)> {
     let mut keys = if d.clustered.is_none() && !d.loose { vec![d.ids.count] } else { vec![] };
     for i in d.ready() {
         // every key an index should have, and no others
-        let (mut n, mut b) = (0, vec![]);
-        for rid in d.ids.all() {
+        // (which keys a damaged document should have can't be told)
+        let (mut n, mut b) = (i.keys_of_hurt(&bad).values().map(Vec::len).sum(), vec![]);
+        for rid in d.ids.all().filter(|r| !bad.contains_key(r)) {
             let Some(doc) = d.doc(log, rid) else { continue };
             cx.run.tick(1)?;
             for mut k in i.keys(doc)?.v {

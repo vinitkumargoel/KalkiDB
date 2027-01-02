@@ -398,9 +398,10 @@ impl Log {
             reading: RwLock::new(()),
         })
     }
-    /// Marks the record at off as superseded.
+    /// Marks the record at off as superseded. One whose length can't be right counts for next to nothing, or others would seem to be gone with it:
+    /// the cleaner looks whether anything is left, see Db::unused().
     pub fn dead(&self, off: u64) {
-        self.dead_by(off, self.rec(off).size);
+        self.dead_by(off, self.fitting(off).map_or(RHDR as u64, |r| r.size));
     }
     /// The same for whoever knows its size.
     pub fn dead_by(&self, off: u64, size: u64) {

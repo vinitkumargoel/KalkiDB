@@ -107,6 +107,8 @@ pub struct Db {
     pub started: std::time::Instant,
     /// Hears of such a note (`RANGES`) before what another member wrote after it is there: the note, or none if it went, and its optime.
     pub marked: std::sync::OnceLock<Box<dyn Fn(Option<&[u8]>, u64) + Send + Sync>>,
+    /// Could other members of the set do without this one, which then gets its data from them when its own is damaged?
+    pub others: AtomicBool,
     pub(in crate::storage) cleaned: AtomicU64,
     /// The optime the catalog's file has everything up to, and whether the log has newer changes that could not be written there.
     filed: AtomicU64,

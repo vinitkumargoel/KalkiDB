@@ -186,6 +186,7 @@ impl Applier {
                 }
                 for x in new {
                     c.build_index(&db.log, crate::storage::index::Def::parse(x)?, |a, b| Ok(a.name == b.name), &mut || Ok(()))?;
+                    crate::base::work::hurt().into_iter().for_each(|off| db.found_hurt(off));
                 }
             }
         }

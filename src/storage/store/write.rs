@@ -11,6 +11,7 @@ use crate::storage::mvcc::{Extra, id_key_of, only_id, unique_key};
 use crate::storage::oplog;
 use crate::storage::spec::Kind;
 use crate::types::bson::*;
+use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::*;
 
@@ -479,7 +480,8 @@ impl Data {
         let old = self.doc(log, rid).unwrap();
         // (what is damaged is no image of what there was)
         oplog::describe(c, Some(old), None, c.images() && self.sound(log, rid).is_ok(), &[]);
-        self.remove_by(log, rid, &only_id(&Self::id_in(old)), |k, r, d| log.put(k, c.id, r, d))
+        let what = self.told_as(log, rid, old);
+        self.remove_by(log, rid, &what, |k, r, d| log.put(k, c.id, r, d))
     }
     /// `what` goes into the log: {_id: ...} where others need to know, or nothing.
     pub fn remove_by(&mut self, log: &Log, rid: u32, what: &[u8], mut put: impl FnMut(u32, u32, &[u8]) -> Res<Place>) -> Res<()> {
@@ -494,14 +496,18 @@ impl Data {
     pub fn remove_together(&mut self, log: &Log, c: &Coll, rids: &[u32]) -> Res<()> {
         let mut all = Vec::with_capacity(rids.len());
         let mut size = 0;
+        // (one look at all keys for the damaged ones together)
+        let hurt: HashMap<u32, &[u8]> = rids.iter().filter(|r| self.ids.off(**r).is_some_and(|off| !log.intact(off))).filter_map(|r| Some((*r, self.doc(log, *r)?))).collect();
+        let mut found: Vec<_> = if hurt.is_empty() { vec![] } else { self.trees(0).map(|i| (i.upto, i.keys_of_hurt(&hurt))).collect() };
         for (n, &rid) in rids.iter().enumerate() {
             self.claimed(rid, 0)?;
             let Some(old) = self.doc(log, rid).filter(|_| !rids[..n].contains(&rid)) else { continue };
-            let what = only_id(&Self::id_in(old));
+            let what = self.told_as(log, rid, old);
             oplog::describe(c, Some(old), None, false, &[]);
             let (flags, extras) = oplog::noted(DEL, |f, e| (f, e.to_vec()));
             size += rec_size(what.len() + extras.len() + 24);
-            all.push((rid, what, flags, extras, self.keys_of(log, rid)?));
+            let keys = if hurt.contains_key(&rid) { found.iter_mut().filter(|f| rid < f.0).map(|f| Keys::of(f.1.remove(&rid).unwrap_or_default())).collect() } else { self.keys_of(log, rid)? };
+            all.push((rid, what, flags, extras, keys));
         }
         work::check()?;
         work::change()?;
@@ -518,6 +524,15 @@ impl Data {
         let old = self.doc(log, rid).unwrap();
         let good = self.sound(log, rid).is_ok();
         self.trees(rid).map(|i| if good { i.keys(old) } else { Ok(i.keys_under(rid, old)) }).collect()
+    }
+    /// What the log says of a document that goes: its _id. Nothing, if it can't be read any more: then others know only that something has gone.
+    fn told_as(&self, log: &Log, rid: u32, old: &[u8]) -> Vec<u8> {
+        let id = Self::id_in(old);
+        let good = self.sound_id(log, rid, &id);
+        if good { only_id(&id) } else { vec![] }
+    }
+    fn sound_id(&self, log: &Log, rid: u32, id: &El) -> bool {
+        self.ids.off(rid).is_some_and(|off| log.intact(off)) || if self.loose { self.leads_to(id, rid) } else { self.find_id(log, id) == Some(rid) }
     }
     /// The _id of a document, which may be too damaged to have one.
     fn id_in(d: &[u8]) -> El<'_> {

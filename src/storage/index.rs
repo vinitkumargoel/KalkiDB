@@ -12,6 +12,7 @@ use crate::language::query::{Cmp, M, P, Path};
 pub use crate::types::key::{KEPT, MAX_KEY, cut_key, too_large};
 use crate::storage::sorted::Run;
 use crate::storage::spec::{self, Kind};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
 pub const NO_RID: u32 = u32::MAX;
@@ -228,6 +229,10 @@ pub struct Keys {
 }
 
 impl Keys {
+    /// These keys, and nothing to say about types and shape.
+    pub fn of(v: Vec<Vec<u8>>) -> Keys {
+        Keys { v, ..Keys::default() }
+    }
     /// Takes over what another says about types and shape, not its keys.
     pub fn merge(&mut self, k: Keys) {
         self.multikey |= k.multikey;
@@ -442,23 +447,41 @@ impl Index {
     /// The keys that this record has here, found by a look at all of them: its document `d` is damaged, so nobody can tell from that which they are.
     #[cold]
     pub fn keys_under(&self, rid: u32, d: &[u8]) -> Keys {
-        let own = |k: &[u8]| k.ends_with(&rid.to_be_bytes());
+        Keys::of(self.keys_of_hurt(&HashMap::from([(rid, d)])).remove(&rid).unwrap_or_default())
+    }
+    /// The same for several: one look at all keys does for all of them.
+    #[cold]
+    pub fn keys_of_hurt(&self, some: &HashMap<u32, &[u8]>) -> HashMap<u32, Vec<Vec<u8>>> {
+        let mut all: HashMap<u32, Vec<Vec<u8>>> = some.keys().map(|rid| (*rid, vec![])).collect();
+        if some.is_empty() {
+            return all;
+        }
         let bare = |k: &[u8]| k[..k.len() - 4].to_vec();
-        let (mut all, mut b, mut p) = (vec![], vec![], self.tree.seek(&[]));
+        let (mut b, mut p) = (vec![], self.tree.seek(&[]));
         while p != crate::storage::btree::Pos::END {
-            if self.tree.rid_at(p) == rid && self.tree.read(p, &mut b) {
-                all.push(bare(&b));
+            if let Some(v) = all.get_mut(&self.tree.rid_at(p))
+                && self.tree.read(p, &mut b)
+            {
+                v.push(bare(&b));
             }
             p = self.tree.next(p);
         }
         if let Some(l) = &self.late {
-            // (what was gathered of it before may not be in the tree yet)
-            all.extend(self.keys(d).unwrap_or_default().v);
-            all.extend(l.iter().filter(|(_, k)| own(k)).map(|(_, k)| bare(k)));
+            // (what was gathered of them before may not be in the tree yet)
+            for (rid, d) in some {
+                all.get_mut(rid).unwrap().extend(self.keys(d).unwrap_or_default().v);
+            }
+            for (_, k) in l {
+                if let Some(v) = all.get_mut(&u32::from_be_bytes(k[k.len() - 4..].try_into().unwrap())) {
+                    v.push(bare(k));
+                }
+            }
         }
-        all.sort();
-        all.dedup();
-        Keys { v: all, ..Keys::default() }
+        all.values_mut().for_each(|v| {
+            v.sort();
+            v.dedup();
+        });
+        all
     }
     /// Folds in what a document's keys said about types and shape.
     pub fn note(&mut self, k: &Keys) {

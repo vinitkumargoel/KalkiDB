@@ -45,6 +45,7 @@ use crate::base::chance::random_u64;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::hash::Md5;
+use crate::base::work;
 use crate::commands::auth;
 use crate::commands::cmd::{Server, Session};
 use crate::doors::{run, s3};
@@ -498,6 +499,9 @@ fn ask(srv: &Server, sess: &mut Session, f: impl FnOnce(&mut Vec<u8>)) -> Res<Ve
         o.doc("$readPreference", &doc(|o| o.str("mode", "primaryPreferred")));
         o.str("$db", DB);
     });
+    // What a card says is stored again when it changes, and tells which content is still in use. One that is damaged can be replaced or deleted
+    // all the same: it was asked for by its name.
+    let _how = (work::Careful::on(), work::Named::is(true));
     run::ask(srv, sess, &body)
 }
 /// A write with this is on disk on a majority of the members when its reply comes, or the reply says that they haven't confirmed it.

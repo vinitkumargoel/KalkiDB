@@ -398,8 +398,9 @@ pub fn go_on(cx: &mut Cx, to: u64) -> Res<()> {
 pub fn entered(cx: &mut Cx) -> Res<()> {
     let quiet = opt_bool(cx.body, "_quiet", false);
     crate::storage::oplog::hidden(quiet);
-    // A read that says so is one whose documents go to another shard, or into another collection.
-    if quiet && !cx.writes() {
+    // A read that says so is one whose documents go to another shard, or into another collection. And a write takes away by their shard keys
+    // what is somewhere else.
+    if quiet {
         work::be_careful();
     }
     if !ON.get() {

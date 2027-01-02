@@ -133,7 +133,7 @@ impl Gathering<'_> {
                 }
                 let rid = d.ids.at(p as i64);
                 p += 1;
-                if let Some(doc) = d.doc(log, rid) {
+                if let Some(doc) = d.to_index(log, rid).map_err(|e| (p, e))? {
                     g.add(doc, rid).map_err(|e| (p, e))?;
                     if step.over(doc.len()) {
                         break;
@@ -151,6 +151,16 @@ fn dropped(name: &str) -> Err {
 }
 
 impl Data {
+    /// A document for an index that is made. Damaged values in one would pass for what is stored, and be stored elsewhere by whoever reads the index
+    /// alone. A member that carries out what another has decided can't refuse: it only takes note, and then gets its data anew.
+    fn to_index<'a>(&self, log: &'a Log, rid: u32) -> Res<Option<&'a [u8]>> {
+        if chooses(log) {
+            self.sound(log, rid)?;
+        } else if let Some(off) = self.ids.off(rid).filter(|off| !log.intact(*off)) {
+            work::met_hurt(off);
+        }
+        Ok(self.doc(log, rid))
+    }
     /// All indexes, also those that are not finished.
     pub fn indexes(&self) -> impl Iterator<Item = &Index> {
         self.idx.iter().chain(self.by_id.as_deref())
@@ -172,7 +182,8 @@ impl Data {
                 }
                 let Some(off) = self.ids.off(rid) else { continue };
                 asked.ask(log, off);
-                g.add(self.at(log, rid, off), rid)?;
+                let Some(doc) = self.to_index(log, rid)? else { continue };
+                g.add(doc, rid)?;
             }
             Ok::<(), Err>(())
         })?;
@@ -307,7 +318,14 @@ impl Coll {
                 if let Some(off) = d.ids.off(rid + 8) {
                     log.soon(off);
                 }
-                let Some(doc) = d.doc(log, rid) else { continue };
+                let doc = match d.to_index(log, rid) {
+                    Ok(Some(doc)) => doc,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                };
                 match def.keys(doc) {
                     Ok(k) => {
                         many += k.v.len();

@@ -2,7 +2,7 @@
 use crate::base::err::*;
 use crate::base::work;
 use crate::engine::exec::cursor::Cursor;
-use crate::engine::exec::find::{check_live, matches, single_id};
+use crate::engine::exec::find::{check_live, matches, names_them, single_id};
 use crate::engine::exec::planning::{aim, plan_again, used};
 use crate::engine::exec::query::Query;
 use crate::engine::exec::rules::allowed;
@@ -20,6 +20,7 @@ use crate::types::bson::*;
 use crate::types::collation;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 
 /// Transactions can't write to capped collections.
@@ -70,6 +71,7 @@ impl<'a> Target<'a> {
     }
     pub fn replace(&mut self, rid: u32, old: &[u8], doc: &[u8]) -> Res<()> {
         self.open()?;
+        may_go(self.db, self.d, rid)?;
         match self.view {
             None => self.d.replace(&self.db.log, self.c, rid, doc),
             Some(v) => v.txn.as_ref().unwrap().replace(self.d, &self.db.log, self.c, v.snap.ts, rid, old, doc),
@@ -100,16 +102,34 @@ impl<'a> Target<'a> {
     }
     pub fn remove(&mut self, rid: u32, old: &[u8]) -> Res<()> {
         self.open()?;
+        sure()?;
+        may_go(self.db, self.d, rid)?;
         match self.view {
             None => self.d.remove(&self.db.log, self.c, rid),
             Some(v) => v.txn.as_ref().unwrap().remove(self.d, &self.db.log, self.c, v.snap.ts, rid, old),
         }
     }
 }
+/// May this document be deleted, or another put in its place? A damaged one may have been chosen by what is damaged. The other members of a set
+/// have it whole, and one of them takes over. Alone, whoever names it by its _id can do away with it.
+fn may_go(db: &Db, d: &Data, rid: u32) -> Res<()> {
+    let Some(off) = d.ids.off(rid).filter(|off| !db.log.intact(*off)) else { return Ok(()) };
+    if work::named() && !db.others.load(Relaxed) {
+        return Ok(());
+    }
+    work::met_hurt(off);
+    let way = if db.log.replicated() && db.others.load(Relaxed) { "Another member, which has it whole, takes over from this one: try again" } else { "Nobody can tell whether it is meant by this filter. Name it by its _id to replace or delete it" };
+    err(DAMAGED, format!("{} {way}", db.told(off)))
+}
+/// For whoever is careful and doesn't name what it means: what has been met that is damaged may be what was asked for, or may not.
+fn sure() -> Res<()> {
+    if work::careful() && !work::named() { work::intact() } else { Ok(()) }
+}
 /// Finds the first match in order and changes it, all under one write lock.
 /// `f` gets the locked data, the record and its document.
 pub fn change_one<T>(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<T>) -> Res<Option<T>> {
     may_change(c, run)?;
+    let _named = work::Named::is(work::named() || names_them(&q.filter));
     if q.filter.has_text() && !q.filter.aimed() {
         let mut filter = q.filter.clone();
         aim(c, &mut filter)?;
@@ -345,6 +365,7 @@ impl Passed {
 /// Changes every match, a group of records per lock. `few`: how many of them a network thread may change in a large collection.
 pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usize, f: &mut dyn FnMut(&mut Target, u32, &[u8]) -> Res<()>) -> Res<()> {
     may_change(c, run)?;
+    let _named = work::Named::is(work::named() || names_them(&q.filter));
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     // the full list first, so that documents an update moves in an index are not met again
@@ -400,7 +421,7 @@ pub fn change_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, few: usi
             c.give_way();
         }
     }
-    Ok(())
+    sure()
 }
 /// Each record once: one that was changed meanwhile can come up a second time, further on in the index that is read.
 fn once(rids: &mut Vec<u32>) {
@@ -450,6 +471,7 @@ fn list_passed(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, passed: &mut Pa
 }
 /// Removes every match, on a member of a replica set. The oplog shows ten at a time as one entry, the last of them first, as in MongoDB.
 pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut i64) -> Res<()> {
+    let _named = work::Named::is(work::named() || names_them(&q.filter));
     aim(c, &mut q.filter)?;
     let filter = q.filter.clone();
     let mut passed = Passed::of(&filter);
@@ -477,6 +499,8 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             }
             if !some.is_empty() {
                 run.free(&c.ns)?;
+                sure()?;
+                some.iter().try_for_each(|rid| may_go(db, &d, *rid))?;
                 some.reverse();
                 match d.remove_together(&db.log, c, &some) {
                     Err(e) if e.code == WAIT => {
@@ -503,7 +527,7 @@ pub fn remove_many(db: &Db, c: &Arc<Coll>, mut q: Query, run: &mut Run, n: &mut 
             c.give_way();
         }
     }
-    Ok(())
+    sure()
 }
 /// Is there a match? Asked with the write lock held, before an upsert inserts.
 pub fn exists_locked(db: &Db, c: &Coll, d: &Data, q: &Query, run: &mut Run) -> Res<bool> {
