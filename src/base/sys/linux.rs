@@ -430,6 +430,14 @@ pub fn data_room() -> Option<u64> {
     #[allow(clippy::unnecessary_cast)] // not everywhere of 64 bits
     Some((r.rlim_cur as u64).saturating_sub(pages * page_size()))
 }
+/// What the system can still promise to anybody, where it promises no more than it has (vm.overcommit_memory=2). Stacks count there in full, too.
+pub fn commit_room() -> Option<u64> {
+    if std::fs::read_to_string("/proc/sys/vm/overcommit_memory").ok()?.trim() != "2" {
+        return None;
+    }
+    let of = |what| proc_kb("/proc/meminfo", what).max(0) as u64;
+    Some(of("CommitLimit:").saturating_sub(of("Committed_AS:")) << 10)
+}
 /// Memory that the system can hand out now, in bytes. None: it doesn't say.
 pub fn free_memory() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
