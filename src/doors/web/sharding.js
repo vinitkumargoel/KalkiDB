@@ -223,7 +223,8 @@ function seeRate() {
 document.addEventListener("input", e => { if (e.target.name === "key" && $("#sh-rate", dlg)) { KEY.text = e.target.value; seeRate() } if (e.target.name === "unique" && $("#sh-rate", dlg)) KEY.unique = e.target.checked });
 /** The collections that could be sharded, for the list of the first step. */
 async function unsharded() {
-  const dbs = (D.sh.sizes || []).map(d => d.name).slice(0, 30), all = await Promise.all(dbs.map(async db => (await may(list(db, { listCollections: 1, nameOnly: true, cursor: { batchSize: 1000 } })) || []).filter(c => c.type === "collection" && !c.name.startsWith("system.")).map(c => `${db}.${c.name}`)));
+  await may(loadNames());
+  const dbs = D.dbs.filter(d => !HIDDEN.has(d)).slice(0, 30), all = await Promise.all(dbs.map(async db => (await may(list(db, { listCollections: 1, nameOnly: true, cursor: { batchSize: 1000 } })) || []).filter(c => c.type === "collection" && !c.name.startsWith("system.")).map(c => `${db}.${c.name}`)));
   return all.flat().filter(ns => !D.sh.colls.some(c => c.ns === ns)).sort();
 }
 function shardGuide() {

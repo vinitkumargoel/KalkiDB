@@ -74,6 +74,8 @@ async function begin(server, screen) {
   if (screen) await p.screen(screen);
   return p;
 }
+/** Goes on in a dialog that asks in steps, or does what it asked at its end. */
+const next = async (p, times = 1) => { for (let i = 0; i < times; i++) await p.click("dialog .end button:last-child") };
 /** The page for another user, who is signed in. */
 async function openAs(server, user, pwd) {
   const p = await open(server);
@@ -309,17 +311,66 @@ const tests = {
     same(/^\d{4}-\d\d-\d\dT/.test(await p.inputValue("dialog [name=before]")), true);
     await p.click("dialog [data-act=rstago][data-arg='']");
     same(await p.inputValue("dialog [name=before]"), "");
+    await next(p);
     await p.check("dialog [name=what][value=coll]");
-    await p.click("dialog button:text-is('Restore')");
+    await next(p);
     await p.waitForSelector("dialog .err:has-text('Name the database')");
     await p.fill("dialog [name=database]", "shop");
     await p.fill("dialog [name=collection]", "birds");
+    await next(p);
     await p.fill("dialog [name=suffix]", "_then");
     same((await p.textContent("#rst-name")).includes("shop_then"), true);
-    await p.click("dialog button:text-is('Restore')");
+    await next(p);
+    await p.waitForSelector("dialog :text('shop_then.birds')");
+    await next(p);
     await p.waitForSelector("#rst-state :text('1 document')", { timeout: 20000 });
     same(await p.evaluate(async () => (await list("shop_then", { find: "birds" })).length), 1);
     await ended(p);
+  },
+  async "a mistake is undone: just before it, compared with today, and put back"() {
+    const home = mkdtempSync(tmpdir() + "/backup-"), server = await serve("--replSet", "r", "--backupTo", home, "--backupEvery", "1"), p = await open(server), at = `127.0.0.1:${server.port}`;
+    await p.waitForSelector("main h1");
+    p.refused = true;
+    await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "${at}" }] } }`);
+    await until(p, async () => (await look("admin", { hello: 1 })).isWritablePrimary);
+    await p.reload(); // (the page learns the name of the set from its start)
+    const docs = Array.from({ length: 80 }, (_, i) => `{ _id: ${i} }`).join();
+    for (const c of ["birds", "trees"]) await p.run(`{ insert: "${c}", documents: [${docs}] }`, "shop");
+    await p.run('{ createIndexes: "trees", indexes: [{ key: { a: 1 }, name: "a_1" }] }', "shop");
+    await until(p, async () => { const b = (await look("admin", { serverStatus: 1, none: true, kalkidb: 1 })).kalkidb.backup; return b.state === "ok" && b.lastFullBackup }, 30000);
+    await p.run("{ delete: 'birds', deletes: [{ q: { _id: { $lt: 60 } }, limit: 0 }] }", "shop");
+    await wait(50);
+    await p.run("{ drop: 'trees' }", "shop");
+    await p.run("{ insert: 'birds', documents: [{ _id: 1000 }] }", "shop");
+    await wait(2500);
+    await p.screen("backups");
+    await p.click("main .head [data-act=restore]");
+    await p.waitForSelector("[data-act=rstevent]:has-text('60 documents deleted')");
+    await p.waitForSelector("[data-act=rstevent]:has-text('shop.trees deleted')");
+    await p.click("[data-act=rstevent]:has-text('60 documents deleted')");
+    await p.shot("restore-moment");
+    await next(p);
+    same(await p.inputValue("dialog [name=collection]"), "birds");
+    await p.check("dialog [name=what][value=db]");
+    await next(p);
+    await p.fill("dialog [name=suffix]", "_then");
+    await next(p, 2);
+    await p.waitForSelector(".y-compare tr:has-text('shop.trees'):has-text('Not there today')", { timeout: 20000 });
+    await p.waitForSelector(".y-compare tr:has-text('shop.birds'):has-text('59 documents fewer today')");
+    await p.shot("restore-compare");
+    await p.click(".y-compare tr:has-text('shop.birds') [data-act=rstback]");
+    await next(p);
+    await p.toast("60 documents put back");
+    await p.click(".y-compare tr:has-text('shop.trees') [data-act=rstback]");
+    await next(p);
+    await p.toast("shop.trees is back");
+    same(await p.evaluate(async () => [(await look("shop", { count: "birds" })).n, (await look("shop", { count: "trees" })).n, (await list("shop", { listIndexes: "trees" })).length].map(Number)), [81, 80, 2]);
+    await p.click("[data-act=rstdrop]");
+    await p.fill("dialog [name=name]", "shop_then");
+    await p.click("dialog button.danger");
+    await p.toast("The copy is deleted");
+    await ended(p);
+    rmSync(home, { recursive: true, force: true });
   },
   async "a backup is restored from its row, and the change log knows of it and of the console and the alerts"() {
     const server = await serve("--auth"), p = await begin(server);
@@ -330,9 +381,10 @@ const tests = {
     await p.toast("Copy made");
     await p.run("{ delete: 'birds', deletes: [{ q: {}, limit: 0 }] }", "shop");
     await p.click("[data-act=restorecopy]");
+    await next(p, 2);
     await p.fill("dialog [name=suffix]", "_back");
     await p.shot("restore");
-    await p.click("dialog button:text-is('Restore')");
+    await next(p, 2);
     await p.waitForSelector("#rst-state :text('2 documents')");
     same(await p.evaluate(async () => (await list("shop_back", { find: "birds" })).length), 2);
     await p.shot("restored");
@@ -677,14 +729,28 @@ const tests = {
     await p.waitForSelector("text=Data folder");   // one who changes their own password stays signed in
     await click("[role=tab]:text('Settings')");
     await click("[role=switch][name=notablescan]");
-    await p.toast("on");
-    await click("[data-act=tune][data-arg=cursorTimeoutMillis]");
-    await p.fill("dialog [name=n]", "90");
+    await p.fill("main [name=cursorTimeoutMillis]", "90");
+    await p.waitForSelector(".p-keep:has-text('2 changes not saved')");
+    await click(".p-keep button.main");
+    await p.waitForSelector("dialog ins:has-text('cursorTimeoutMillis: 90 seconds')");
     await click("dialog button.main");
-    await p.waitForSelector("text=90 seconds");
+    await p.toast("2 changes saved");
     same(await p.evaluate(async () => { const r = await look("admin", { getParameter: 1, notablescan: 1, cursorTimeoutMillis: 1 }); return [r.notablescan, Number(r.cursorTimeoutMillis)] }), [true, 90000]);
-    await click("[role=switch][name=notablescan]");
-    await p.toast("off");
+    await click("[data-act=unkeep][data-arg=notablescan]");
+    await p.toast("back to what the server started with");
+    // another start command: nothing changes, and the one to copy has all that was there
+    await click("main [data-act=srvplan]");
+    await p.check("dialog [name=reach][value=all]");
+    await next(p);
+    await p.check("dialog [name=tls][value=requireTLS]");
+    await next(p);
+    await p.waitForSelector("dialog .err:has-text('Give the file with the certificate')");
+    await p.fill("dialog [name=cert]", "/etc/my keys/server.pem");
+    await next(p, 3);
+    const command = await p.innerText("dialog .code pre");
+    for (const t of ["--dbpath ", "--auth", "--bind_ip 0.0.0.0", "--tlsMode requireTLS", "--tlsCertificateKeyFile '/etc/my keys/server.pem'"]) same([t, command.includes(t)], [t, true]);
+    await p.shot("server-command");
+    await next(p);
     for (const t of ["Security", "Network", "General"]) { await click(`[role=tab]:text('${t}')`); same([t, /undefined|NaN|\[object/.test(await p.innerText("main"))], [t, false]) }
     same(p.wrong, []);
     p.refused = true;   // from here on some answers are refusals, which browsers note in the console
@@ -3685,10 +3751,29 @@ const tests = {
     await p.fill("dialog [name=host]", at(first));
     await p.click("dialog button.main");
     await p.click("[data-act=rsadd]", { timeout: 20000 });
+    await p.fill("dialog [name=host]", at(first));
+    await next(p);
+    await p.waitForSelector("dialog .err:has-text('is in the set already')");
     await p.fill("dialog [name=host]", at(second));
-    await p.click("dialog button.main");
+    await next(p, 2);
+    await p.waitForSelector("dialog :text('2 votes are no safer than 1')");
+    await next(p);
     await p.waitForSelector(`.y-node:has-text("${at(second)}"):has-text("Secondary")`, { timeout: 30000 });
     await p.shot("replica-set-two");
+    // a failure is only tried out, and the settings say what they would do
+    await p.click(`[data-act=rsfail][data-arg="${at(second)}"]`);
+    await p.waitForSelector(".y-outcome:has-text('Writes stop')");
+    await p.click("[data-act=rsfailnone]");
+    await p.click(`[aria-label="Actions for ${at(second)}"]`);
+    await p.click("#pop >> text=Settings");
+    await p.click("dialog [name=votes]");
+    await p.waitForSelector("#rs-effects:has-text('needs priority 0')");
+    await p.fill("dialog [name=priority]", "0");
+    await p.fill("dialog [name=tags]", "region: eu");
+    await p.waitForSelector("#rs-effects ins:has-text('tags.region: eu')");
+    await p.click("dialog button.main");
+    await p.toast("Saved.");
+    same(await p.evaluate(async () => { const m = (await look("admin", { replSetGetConfig: 1 })).config.members[1]; return [Number(m.votes), Number(m.priority), m.tags.region] }), [0, 0, "eu"]);
     await p.click(`[data-act=rsmember][data-arg="${at(second)}"]`);
     await p.waitForSelector("#side h3:text('Role in the set')");
     await p.click("#side [aria-label=Close]");
@@ -3718,19 +3803,33 @@ const tests = {
     await p.fill("dialog [name=at]", `a/127.0.0.1:${shard.port}`);
     await p.click("dialog button.main");
     await p.toast("Shard a added");
+    await p.run(`{ insert: "orders", documents: [${Array.from({ length: 60 }, (_, i) => `{ _id: ${i}, customer: ${i}, status: "${i % 3}" }`).join()}] }`, "shop");
     await p.click("[data-act=shshard]");
-    await p.fill("dialog [name=ns]", "shop.orders");
-    await p.fill("dialog [name=key]", "{ customer: 1 }");
-    await p.click("dialog button.main");
+    await p.click("[data-act=shpickns][data-arg='shop.orders']");
+    await next(p);
+    await p.fill("dialog [name=key]", "{ status: 1 }");
+    await p.waitForSelector("#sh-rate:has-text('Only 3 different values')");
+    await p.click("dialog [data-act=shkey][data-arg='{ customer: 1 }']");
+    await p.shot("sharding-key");
+    await next(p);
+    await p.waitForSelector("dialog :text('An index on the key is made first')");
+    await next(p);
     await p.toast("shop.orders is sharded");
     await p.click("tr[data-act=shcoll]");
-    await p.click("#side [aria-label='Actions for this chunk']");
+    await p.click("[aria-label='Actions for this chunk']");
     await p.click("#pop >> text=Split");
     await p.fill("dialog [name=at]", "{ customer: 10 }");
     await p.click("dialog button.main");
-    await p.waitForSelector("#side h3:text('2 chunks')");
+    await p.waitForSelector("h2:text('2 chunks')");
+    await p.locator("[data-chunk='0']").dispatchEvent("click");
+    await p.waitForSelector("#sh-on:has-text('From the beginning to 10')");
     await p.shot("sharding-chunks");
-    await p.click("#side [aria-label=Close]");
+    await p.click("#sh-on [data-act=shmerge]");
+    await p.click("dialog button.main");
+    await p.waitForSelector("h2:text('1 chunk')");
+    await p.screen("sharding/shop.none");
+    await p.waitForSelector("text=shop.none isn't sharded");
+    await p.screen("sharding");
     await p.click("[role=switch][name=balancer]");
     await p.toast("Balancer off");
     await p.shot("sharding");
