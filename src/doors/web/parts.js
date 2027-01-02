@@ -61,7 +61,7 @@ for (const t of ["input", "change"]) document.addEventListener(t, e => { const f
 /** Two parts beside each other, with a line between them that one drags, or moves with the arrow keys. `key` is the name under which this browser keeps
  * the width. `side`: which of the two has that width, "start" or "end". In a window of up to 1080 px they stand one above the other; with `fold` the one
  * with the width is left out there. */
-const panes = (key, a, b, { side: end = "start", size: w = 280, least = 180, most = 560, name = "Width", fold = false } = {}) => `<div class="p-panes ${end} ${fold ? "fold" : ""}" data-panes="${key}" data-first="${w}" data-least="${least}" data-most="${most}"><div>${a}</div><div class="p-line" role="separator" tabindex="0" aria-orientation="vertical" aria-label="${name}" aria-valuemin="${least}" aria-valuemax="${most}"></div><div>${b}</div></div>`;
+const panes = (key, a, b, { side: end = "start", size: w = 280, least = 180, most = 560, name = "Width", fold = false } = {}) => `<div class="p-panes ${end} ${fold ? "p-solo" : ""}" data-panes="${key}" data-first="${w}" data-least="${least}" data-most="${most}"><div>${a}</div><div class="p-line" role="separator" tabindex="0" aria-orientation="vertical" aria-label="${name}" aria-valuemin="${least}" aria-valuemax="${most}"></div><div>${b}</div></div>`;
 function setPane(e, to) {
   const { panes: key, first, least, most } = e.dataset, room = e.clientWidth ? e.clientWidth - 320 : most, w = Math.round(Math.max(least, Math.min(most, Math.max(least, room), to ?? (+kept("pane-" + key) || first))));
   e.style.setProperty("--at", w + "px"); $(":scope>.p-line", e).setAttribute("aria-valuenow", w);

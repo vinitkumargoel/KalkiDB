@@ -22,7 +22,7 @@ const pic = k => `<i class="a-pic" aria-hidden="true">${sign(k)}</i>`;
 const oneOf = (name, all, now) => `<div class="a-seg">${all.map(([v, t]) => `<label><input type="radio" name="${name}" value="${v}" ${v === now ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>`;
 const formPart = (title, help, body, cls = "") => `<fieldset class="a-block ${cls}"><legend>${title}</legend>${help ? `<p class="help">${help}</p>` : ""}${body}</fieldset>`;
 /** A long form: it opens at the side, over the whole height. */
-const askLong = (title, body, yes, done) => ask(title, `<div class="a-sheet">${body}</div>`, yes, done, "main", { shape: "sheet" });
+const askLong = (title, body, yes, done, sum) => { ask(title, `<div class="a-sheet">${body}</div>${sum ? sumBox : ""}`, yes, done, "main", { shape: "sheet" }); if (sum) startSum(sum) };
 const tabsFor = (act, all, now) => `<div class="tabs" role="tablist">${all.map(([k, t]) => `<button type="button" role="tab" data-act="${act}" data-arg="${k}" aria-selected="${k === now}">${t}</button>`).join("")}</div>`;
 /** When a key ends, from today on. */
 const ends = d => { if (!d) return '<span class="help">Never</span>'; const left = Math.ceil((d - Date.now()) / 86400000); return `<span title="${day(d)}">${left <= 0 ? state("warn", "Ended") : left <= 14 ? state("warn", `In ${many(left, "day")}`) : `In ${many(left, "day")}`}</span>` };
@@ -179,6 +179,15 @@ ${formPart("Bucket access", "To the files in all buckets, on this dashboard. For
 ${html}
 ${formPart("Server", "", tick("monitor", s.monitor, "Can view monitoring", "Metrics, connections, slow queries and the log. These can include values from other users' queries."))}
 ${other.length ? formPart("Other roles", "Granted with mongosh or by another program. Untick one to remove it.", other.map(r => `<label class="check"><input type="checkbox" name="other" value="${s.other.indexOf(r)}" checked><span><span class="mono">${esc(r.role)}</span> on ${esc(r.db)}</span></label>`).join("")) : ""}</div>` };
+/** The same rights as lines of what a form comes to. */
+function rightLines(roles) {
+  const s = rolesIn(roles);
+  if (s.full) return [["Everything", "full access, including users and settings"]];
+  return [...grantsOf({ ...s, other: [] }), ...s.files ? [["Files in all buckets", s.files === "read" ? "view" : "view and edit"]] : [], ...s.other.map(r => [`Role ${r.role}${r.db === "admin" ? "" : ` on ${r.db}`}`, ""])];
+}
+/** What one may not expect of it. */
+const rightNotes = lines => lines.flatMap(([place, what]) => place === "Everything" ? [] : place === "All databases" ? ["All databases also means those that are made later."] : /owner/.test(what) ? [`An owner of ${place} can also give others access to it.`] : []);
+const rightSum = (s, before) => ({ title: "What this user can do", none: "Nothing yet. Choose a database above.", before, read: f => rightLines(rightsFrom(f, s())), notes: rightNotes });
 function rightsFrom(f, s) {
   if (f.get("preset") === "full") return [{ role: "root", db: "admin" }];
   const role = f.getAll("grantrole"), o = [], add = (role, db) => { if (!o.some(r => r.role === role && r.db === db)) o.push({ role, db }) };
@@ -194,22 +203,12 @@ function rightsFrom(f, s) {
   for (const r of pickedRoles(f)) add(r.role, r.db);
   return o;
 }
-/** What the server really lets a user do, in each database. */
-const DOES = [["Read", ["find"]], ["Write", ["insert", "update", "remove"]], ["Manage", ["createIndex", "dropCollection"]], ["Users", ["createUser", "grantRole"]]];
-function reach(privileges, db) {
-  return DOES.map(([, needs]) => {
-    const fits = p => p.resource.anyResource || (p.resource.db === "" || p.resource.db === db), whole = p => p.resource.anyResource || p.resource.collection === "";
-    const of = all => needs.every(a => all.some(p => p.actions.includes(a))), mine = privileges.filter(p => fits(p) && (p.resource.db != null || p.resource.anyResource));
-    return of(mine.filter(whole)) ? "all" : needs.some(a => mine.some(p => p.actions.includes(a) && p.resource.collection && !/^system\./.test(p.resource.collection))) ? "some" : "";
-  });
-}
-const REACHED = () => ({ all: `<span class="ok">${icon("ok")}<span class="hidden">Yes</span></span>`, some: '<span class="help">Some</span>', "": '<span class="help" aria-label="No">–</span>' });
 async function openUser(i, tr) {
   const u = D.users[i], r = await may(look(u.db, { usersInfo: { user: u.user, db: u.db }, showPrivileges: true })), rights = r?.users[0]?.inheritedPrivileges, dbs = [...new Set([...D.dbs, ...u.has.grants.map(g => g.db)])].filter(d => d !== "*" && !HIDDEN.has(d)).slice(0, 30);
   const old = ME.user;
   openSide(esc(u.user), `<div class="a-id">${face(u.user)}<div>${u.has.full ? fullTag : "<b>Limited access</b>"}<p class="help">${isMe(u) ? "This is you." : u.db === "admin" ? "User of the whole server" : u.db === "$external" ? "Without a password on this server" : `User of ${esc(u.db)}`}</p></div></div>
 ${manageRow(btn("rights", "Edit access", "", i), u.db === "$external" ? "" : btn("password", "Change password", "", i), ME.auth ? btn("gruser", "Bucket access", "", JSON.stringify([u.db, u.user])) : "", hasTwo(u) ? btn(isMe(u) ? "twostep" : "twostepreset", isMe(u) ? "Two-step sign-in" : "Turn off two-step", "", isMe(u) ? "" : i) : "", isMe(u) ? "" : btn("deluser", "Delete", "danger", i))}
-${rights && dbs.length ? `<section><h3>Effective access</h3><p class="help">What all roles come to, as the server sees it.</p>${table(["Database", ...DOES.map(d => d[0])], dbs.map(d => `<tr><td><span class="named">${sign("databases")}<b>${esc(d)}</b></span></td>${reach(rights, d).map(k => `<td>${REACHED()[k]}</td>`).join("")}</tr>`), "", "wideonly a-matrix")}</section>` : ""}
+${rights && dbs.length ? `<section><h3>Effective access</h3><p class="help">What all roles come to, as the server sees it. Choose a database to see who else can reach it.</p>${reachTable(rights, dbs)}</section>` : ""}
 <section><h3>Roles</h3><div class="row">${u.roles.map(r => `<span class="tag mono" title="${esc(r.role)} on ${esc(r.db)}">${esc(r.role)}<span class="help"> on ${esc(r.db)}</span></span>`).join("") || '<span class="help">None, so this user can sign in and do nothing.</span>'}</div></section>
 <section><h3>Sign-in</h3>${facts([["With", signsIn(u)], ["Database", `<span class="mono">${esc(u.db)}</span>`], ["Buckets", bucketsOf(u)], u.db !== "$external" && u.mechanisms?.length && ["Password kept as", esc(u.mechanisms.join(", "))]])}</section>
 ${ME.auth && u.db !== "$external" ? `<section><h3>Connection string</h3>${copy(uri("<password>").replace(`//${encodeURIComponent(old)}:`, `//${encodeURIComponent(u.user)}:`).replace(/authSource=[^&]*/, `authSource=${encodeURIComponent(u.db)}`))}<p class="help">Replace &lt;password&gt; with the password of this user.</p></section>` : ""}`, tr.closest("tr"));
@@ -251,6 +250,9 @@ const keyForm = k => `${nameBlock(k.label, "Checkout worker")}
 ${formPart("Access", "", `<div class="places">${(k.access || [{}]).map(keyRow).join("")}<div>${btn("addkeyplace", "Add another", "small")}</div></div><details><summary>A database that doesn't exist yet</summary><label>Its name<input name="newdb" autocomplete="off" spellcheck="false" placeholder="shop"><span class="help">The key gets the permission of the first line above.</span></label></details>`)}
 ${expiryBlock(k.expires)}
 <details class="a-more"><summary>Limits and addresses</summary>${limitFields(KEY_LIMITS, k.limits)}<label>Only from these addresses<input name="from" value="${esc((k.from || []).join(", "))}" placeholder="10.1.2.0/24, 192.168.1.7" autocomplete="off"><span class="help">Leave it empty for any address. Behind a tunnel or another web server, this needs <code>--httpProxy</code>.</span></label></details>`;
+/** The same as lines of what the form comes to. */
+const endLines = o => [["Works until", o.expires ? day(o.expires) : "it is paused or deleted"], ...o.from?.length ? [["Only from", o.from.join(", ")]] : []];
+const keyLines = o => [...o.access.map(a => [keyPlace(a), KEY_SHORT[a.level]]), ...endLines(o)];
 function limitsFrom(f, all, digits) { const o = {}; for (const [k, t] of all) { if (!RegExp(`^\\d{1,${digits}}$`).test(f.get(k).trim())) throw Error(`${t}: give a whole number.`); o[k] = +f.get(k) } return o }
 function endFrom(f, o) { if (f.get("expires")) { o.expires = new Date(f.get("expires") + "T23:59:59Z"); if (o.expires <= Date.now()) throw Error("The key has to end on a later day.") } return o }
 function keyFrom(f) {
@@ -353,7 +355,7 @@ const urlOf = (at = "::1", port, path) => { const host = /^(127\.|::1$)/.test(at
 const agentsUrl = () => urlOf(ME.agentsAt, ME.agentsPort || ME.port + 2000, "/mcp");
 const agentState = a => a.stopped ? '<span class="tag">Paused</span>' : a.expires && a.expires <= Date.now() ? state("warn", "Expired") : ME.agentsPort ? state("ok", "Active") : '<span class="help">Can\'t connect</span>';
 const ACTS = [["insert", "Add documents"], ["update", "Change documents"], ["delete", "Delete documents"], ["create", "Create collections and indexes"], ["drop", "Drop collections and indexes"]];
-const MODES = { off: "No", ask: "After approval", allow: "Yes" };
+const MODES = { off: "No", ask: "Ask me", allow: "Yes" };
 const modes = a => ACTS.map(([k]) => a.may?.[k] || "off"), writesOf = a => a.access.flatMap(modes);
 const ABLE = { insert: "add", update: "change", delete: "delete", create: "create", drop: "drop" };
 /** What an agent may do in one place. */
@@ -393,7 +395,7 @@ function agents() {
 const placeRow = (a = {}) => {
   const mode = modes(a), kind = mode.every(m => m === "off") ? "off" : mode.every(m => m === "ask") ? "ask" : "own";
   return `<div class="place a-place agent"><label>Collection<select name="place">${placeOptions(nowOf(a), c => c === "system.profile")}</select></label><label>Changes<select name="write" data-write><option value="off" ${kind === "off" ? "selected" : ""}>Read only</option><option value="ask" ${kind === "ask" ? "selected" : ""}>Ask me before every change</option><option value="own" ${kind === "own" ? "selected" : ""}>Choose for each kind</option></select></label>${removeRow}
-<div class="acts" ${kind === "own" ? "" : "hidden"}>${ACTS.map(([k, t], i) => `<label><span>${t}</span><select name="may-${k}">${Object.entries(MODES).filter(([m]) => k !== "drop" || m !== "allow").map(([m, w]) => `<option value="${m}" ${mode[i] === m ? "selected" : ""}>${w}</option>`).join("")}</select></label>`).join("")}</div>
+<div class="acts" ${kind === "own" ? "" : "hidden"}>${ACTS.map(([k, t], i) => `<div><span>${t}</span><input type="hidden" name="may-${k}" value="${mode[i]}"><div class="seg" role="group" aria-label="${t}">${Object.entries(MODES).filter(([m]) => k !== "drop" || m !== "allow").map(([m, w]) => `<button type="button" data-act="maypick" data-arg="${m}" aria-pressed="${mode[i] === m}">${w}</button>`).join("")}</div></div>`).join("")}</div>
 <label class="a-hide">Hidden fields<input name="hide" value="${esc((a.hide || []).join(", "))}" placeholder="email, card.number" spellcheck="false" autocomplete="off"></label></div>`;
 };
 const LIMITS = [["seconds", "Seconds for a call", 10], ["docs", "Documents in an answer", 100], ["kb", "Kilobytes in an answer", 256], ["minute", "Calls in a minute", 60], ["once", "Calls at a time", 2], ["writes", "Documents changed by a call", 100]];
@@ -413,6 +415,7 @@ function agentFrom(f) {
   if (!access.length && !o.perf && !o.log) throw Error("Choose a collection, or something else that this agent may see.");
   return endFrom(f, o);
 }
+const agentLines = a => [...a.access.map(x => [keyPlace(x), shortMay(x).replace(/^R/, "r")]), ...a.perf ? [["How the server performs", a.values ? "with values of queries" : "without values"]] : [], ...a.log ? [["The server's log", "read"]] : [], ...endLines(a)];
 function showKey(title, key) {
   const url = agentsUrl(), auth = `Authorization: Bearer ${key}`;
   showSecret(title, key, [["Claude Code", "Run in a terminal", `claude mcp add --transport http kalkidb ${url} --header "${auth}"`],
@@ -450,32 +453,33 @@ Object.assign(ACT, {
   user: openUser,
   addgrant: (_, b) => { $(".a-grants", b.closest("fieldset")).insertAdjacentHTML("beforeend", grantRow()); $$("[name=grantdb]", dlg).at(-1).focus() },
   dropgrant: (_, b) => b.closest(".a-grant").remove(),
-  adduser: () => { const s = rolesIn([]); askLong("Add user", `<label>Username<input name="user" autocomplete="off" autocapitalize="none" spellcheck="false" required></label><div class="fields">${secretField(true)}</div>${rightsForm(s)}`, "Add user", async f => {
-    const user = f.get("user").trim(), roles = rightsFrom(f, s);
+  maypick: (m, b) => { $("input", b.parentNode.parentNode).value = m; $$("button", b.parentNode).forEach(x => x.setAttribute("aria-pressed", x === b)) },
+  adduser: () => { const none = rolesIn([]), rights = () => $("form", dlg).rights || none, like = D.users.map((u, i) => [u, i]).filter(([u]) => !u.has.full && u.roles.length); askLong("Add user", `<label>Username<input name="user" autocomplete="off" autocapitalize="none" spellcheck="false" required></label><div class="fields">${secretField(true)}</div>${like.length ? `<label>Start from<select name="like"><option value="">Nothing</option>${like.map(([u, i]) => `<option value="${i}">What ${esc(u.user)} can do</option>`).join("")}</select></label>` : ""}<div class="a-sheet a-rightsform">${rightsForm(none)}</div>`, "Add user", async f => {
+    const user = f.get("user").trim(), roles = rightsFrom(f, rights());
     if (!roles.length) throw Error("Choose a database, or something else that this user can access.");
     await cmd("admin", { createUser: user, pwd: f.get("pwd"), roles }); await again(); say(`User ${user} added.`);
-  }) },
+  }, rightSum(rights)) },
   rights: i => { const u = D.users[i], s = u.has; askLong(`Edit access of ${esc(u.user)}`, rightsForm(s), "Save access", async f => {
     const roles = rightsFrom(f, s);
     if (isMe(u) && s.full && f.get("preset") !== "full") throw Error("You can't take full access from yourself. Another user who has it can.");
     await cmd(u.db, { updateUser: u.user, roles }); await again(); say("Saved. It holds at once.");
-  }) },
+  }, rightSum(() => s, rightLines(u.roles))) },
   password: a => newPassword(D.users[a]),
   twostepreset: i => { const u = D.users[i]; twoStepOff(u.user, u.db, again) },
   deluser: a => { const u = D.users[a]; sure(`Delete user ${esc(u.user)}?`, "Programs that sign in as this user lose access at once.", u.user, "Delete user", async () => { await cmd(u.db, { dropUser: u.user }); await again(); say("User deleted.") }) },
 
-  newkey: async () => { await formNames(); askLong("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }) },
+  newkey: async () => { await formNames(); askLong("New API key", keyForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create key", async f => { const o = keyFrom(f), r = await askKeys("new", o); await again(); showApiKey("Key created", r.key, o.access) }, { title: "What this key can do", none: "Nothing yet. Choose a database or a collection above.", read: f => keyLines(keyFrom(f)) }) },
   apikey: openKey,
-  editkey: async i => { const k = keyOf(i); await formNames(); askLong(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }) },
+  editkey: async i => { const k = keyOf(i); await formNames(); askLong(`Edit ${esc(k.label)}`, keyForm(k), "Save", async f => { await askKeys("change", { id: k.id, ...keyFrom(f) }); await again(); say("Saved. It holds from the next command.") }, { before: keyLines(k), none: "Fill in the form to see it.", read: f => keyLines(keyFrom(f)) }) },
   stopkey: async a => { const [id, stop] = a.split(" "), k = keyOf(id); await askKeys("stop", { id: k.id, stopped: !!stop }); await again(); say(!stop ? "Resumed. The key works again." : "Paused. The next command is refused.") },
   renewkey: i => { const k = keyOf(i); ask("Replace the key?", `<p>The key that ${esc(k.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askKeys("key", { id: k.id }); await again(); showApiKey(`New key of ${esc(k.label)}`, r.key, k.access) }) },
   delkey: i => { const k = keyOf(i); sure(`Delete key ${esc(k.label)}?`, "Programs that use it are refused at once.", k.label, "Delete key", async () => { await askKeys("delete", { id: k.id }); await again(); say("Key deleted.") }) },
   addkeyplace: (a, b) => b.parentNode.insertAdjacentHTML("beforebegin", keyRow()),
 
   agenttab: k => { S.agenttab = k; draw(); $(`[data-act=agenttab][data-arg=${k}]`)?.focus() },
-  newagent: async () => { await formNames(); askLong("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }) },
+  newagent: async () => { await formNames(); askLong("New agent", agentForm({ expires: new Date(Date.now() + 90 * 86400000) }), "Create agent", async f => { const r = await askAgents("new", agentFrom(f)); await again(); showKey("Agent created", r.key) }, { title: "What this agent can do", none: "Nothing yet. Choose a collection above.", read: f => agentLines(agentFrom(f)) }) },
   agent: openAgent,
-  editagent: async i => { const a = agentOf(i); await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }) },
+  editagent: async i => { const a = agentOf(i); await formNames(); askLong(`Edit ${esc(a.label)}`, agentForm(a), "Save", async f => { await askAgents("change", { id: a.id, ...agentFrom(f) }); await again(); say("Saved. It holds from the agent's next call.") }, { before: agentLines(a), none: "Fill in the form to see it.", read: f => agentLines(agentFrom(f)) }) },
   stopagent: async arg => { const [id, stop] = arg.split(" "), a = agentOf(id); await askAgents("stop", { id: a.id, stopped: !!stop }); await again(); say(!stop ? "Resumed. The agent can call again." : "Paused. Its next call is refused.") },
   stopagents: () => ask("Pause all agents?", "<p>Their next calls are refused. You can resume each one, with the key that it has.</p>", "Pause all", async () => { await askAgents("stopAll"); await again(); say("All agents are paused.") }),
   rekey: i => { const a = agentOf(i); ask("Replace the key?", `<p>The key that ${esc(a.label)} has now stops working immediately. Its access stays the same.</p>`, "Replace key", async () => { const r = await askAgents("key", { id: a.id }); await again(); showKey(`New key of ${esc(a.label)}`, r.key) }) },
@@ -511,6 +515,8 @@ ${r.changes?.length ? `<section><div class="row"><h3>Before and after</h3>${btn(
 const showExpiry = e => $$("[data-act=expiry]", e.closest("form")).forEach(b => b.setAttribute("aria-pressed", inDays(+b.dataset.arg) === e.value));
 
 document.addEventListener("input", e => { if (e.target.id === "userq") { S.userq = e.target.value; put("users", userRows()) } if (e.target.id === "keyq") { S.keyq = e.target.value; put("keys", keyTable()) } if (e.target.matches(".a-code") && e.target.dataset.code === "app" && /^\d{6}$/.test(e.target.value.trim()) && !$("button.main", e.target.form).disabled) e.target.form.requestSubmit(); if (e.target.matches("[data-strength]")) showStrength(e.target); if (e.target.name === "expires") showExpiry(e.target) });
+/** A new user may start from what another may do. */
+document.addEventListener("change", e => { if (e.target.name !== "like" || !dlg.contains(e.target)) return; const s = e.target.value ? D.users[+e.target.value].has : rolesIn([]); e.target.form.rights = s; $(".a-rightsform", dlg).innerHTML = rightsForm(s); dlg.dispatchEvent(new Event("change")) });
 document.addEventListener("keyup", e => { if (e.target.name === "pwd") { const c = $(".a-caps", e.target.closest("form")); if (c) c.hidden = !e.getModifierState?.("CapsLock") } });
 
 return { agentsUrl, askAgents, askKeys, blank, door, here, newPassword, numberRow, plain, pollWaiting, pretty, urlOf, words };
