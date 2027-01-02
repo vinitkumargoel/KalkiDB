@@ -177,7 +177,7 @@ impl Known {
 }
 impl Spot {
     /// Bytes of the whole record.
-    fn size(&self) -> u64 {
+    pub(super) fn size(&self) -> u64 {
         record_size(self.stored as usize)
     }
 }

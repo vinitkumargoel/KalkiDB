@@ -40,7 +40,7 @@ KALKIDB_DRIVES=4 python3 tests/files/run.py target/debug/kalkidb             # t
 | `stream.py` | speed limits for slow lines, refusals while the sender still sends, connections that are kept |
 | `open.py` | starts after stops, kills and damage, and `--repairTo` |
 | `backup.py`, `backup_members.py` | `--backupTo` sends each byte once, also when killed, with a set and without. The part with S3 needs versitygw |
-| `backup_takeover.py` | another member goes on with a backup: little is sent twice, changes are saved within seconds, nothing needed is deleted. `KALKIDB_BEFORE` names an older version to mix it with |
+| `backup_takeover.py` | another member goes on with a backup: little is sent twice, changes are saved within seconds, nothing needed is deleted. All members are lost while files are on their way, and small disks don't fill with what was replaced (as root). `KALKIDB_BEFORE` names an older version to mix it with |
 | `restore.py` | files come back as they were at any moment, from damaged backups too, and from copies by `createBackup` |
 | `apart.py` | members that don't have the newest: replaced content goes on all of them, and one without a primary gives nothing out |
 | `members.py` | three members, the primary killed again and again: every confirmed file is whole on each |

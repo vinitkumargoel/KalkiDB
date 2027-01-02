@@ -422,9 +422,9 @@ impl Files {
         // where changes are backed up, a member that was away still has to fetch what they name: the sweep takes these later
         if self.blobs().is_heir() && self.srv.repl.as_ref().is_some_and(|r| r.several()) {
             others::waiting::add(&self.srv, ids);
-            return;
+        } else {
+            self.blobs().remove(ids);
         }
-        self.blobs().remove(ids);
         others::dropped(&self.srv, ids);
     }
     /// The bytes from..to of a file. None: a part of it is not here. That happens when the file was replaced or deleted after its card

@@ -262,6 +262,33 @@ fn volumes_in_files() {
 }
 /// A volume that could not be flushed ends, and a power cut may have left of it heads without their contents. Such a piece must not take the
 /// place of the one that it is a copy of.
+/// A backup that ends within the last piece of a file: opening it makes the volume longer, and then the piece seems to be there.
+#[test]
+fn what_a_copy_lacks_is_told_from_damage() {
+    let d = Dir::new("lacks");
+    let b = Blobs::open(&d.0).unwrap();
+    let blobs = some(&b);
+    let (long, last) = (put(&b, &vec![7; PIECE + 50]), blobs[4].2.clone());
+    let vol = b.known(|k| k.blobs[&long].spots[0].vol);
+    drop(b);
+    let (path, whole) = (only(&d), std::fs::read(only(&d)).unwrap());
+    let ends = |n: usize| std::collections::HashMap::from([(vol, n as u64)]);
+    with(&path, "lacks-some", &whole[..last.start + HEAD + 9], |d, _| {
+        let b = Blobs::open(&d.0).unwrap();
+        assert!(b.len(&blobs[4].0) == Some(100) && b.is_cut_off(&blobs[4].0, &ends(last.start + HEAD + 9)));
+        // had all of it come, it would be damaged
+        assert!(!b.is_cut_off(&blobs[4].0, &ends(last.end)) && !b.is_cut_off(&blobs[2].0, &ends(last.end)));
+    });
+    // the same for one of two pieces, and then the first of them is damaged too
+    let mut cut = whole[..whole.len() - 20].to_vec();
+    for hurt in [false, true] {
+        cut[last.end + HEAD + 1] ^= hurt as u8;
+        with(&path, "lacks-end", &cut, |d, _| {
+            let b = Blobs::open(&d.0).unwrap();
+            assert!(b.len(&long) == Some(PIECE as u64 + 50) && b.is_cut_off(&long, &ends(cut.len())) != hurt);
+        });
+    }
+}
 #[test]
 fn what_never_got_to_the_disk_replaces_nothing() {
     let d = Dir::new("unflushed");

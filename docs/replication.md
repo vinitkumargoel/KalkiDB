@@ -78,7 +78,7 @@ what it was written. `local.oplog.rs` is a view that turns these records into Mo
   primary with writes to undo reports before it has heard that its records differ, and would take them for committed.
 - **A primary that has ended** is told from a silent one: its machine refuses connections. After half a second of that the others need not wait for
   the election timeout. A member that can still reach the primary refuses its vote in the dry run, so a firewall between two members deposes nobody.
-- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush. After the election timeout a primary hands over to
+- **A disk that hangs** gives no error. The log notes since when it has been at the same write or flush, and so does the store of files, which may be all that is written to. After the election timeout a primary hands over to
   the member that has got furthest and ends all connections. Nothing that takes the lock on the set's state writes to such a disk: a vote is refused, a
   newer configuration waits. If the disk hangs while the log gets more room or the set's state is saved, those locks are taken already. Then the thread "watch", which takes
   none, ends the process after 10 seconds or the election timeout, whichever is longer, provided that the others can go on. It closes the port first: the process itself stays until the disk answers.

@@ -33,7 +33,7 @@ impl Repl {
     }
     /// Notes whether the disk answers. A member whose disk does not is no good for reads or as primary, though it still talks to others.
     pub(super) fn see_disk(&self, srv: &Server, st: &mut State, limit: Duration) {
-        let (now, slow) = (Instant::now(), srv.db.log.stuck());
+        let (now, slow) = (Instant::now(), srv.db.stuck());
         match (st.health.full, srv.db.log.tight()) {
             (None, true) => {
                 st.health.full = Some(now);

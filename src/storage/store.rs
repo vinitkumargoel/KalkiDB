@@ -134,6 +134,10 @@ pub fn uuid(id: &[u8; 16]) -> Vec<u8> {
 }
 
 impl Db {
+    /// For how long the disk has been at the same write or flush, of the log or of the files beside it. One that is gone without an error never ends it.
+    pub fn stuck(&self) -> std::time::Duration {
+        self.log.stuck().max(self.blobs.stuck())
+    }
     /// Everything up to this optime is on a majority of the members: no rollback goes back further.
     pub fn committed(&self) -> u64 {
         self.committed.load(SeqCst)
