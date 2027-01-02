@@ -29,7 +29,7 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
                 r.stamp(o);
                 m.put_common(o, db);
             });
-            let d = start(m, to, &b, &[(list, d)], false)?.answer(LONG).and_then(mesh::good)?;
+            let d = start(m, to, &b, &[(list, d)], false, false)?.answer(LONG).and_then(mesh::good)?;
             mesh::no_write_error(d.clone()).map(|_| d)
         };
         let gone = doc(|o| {

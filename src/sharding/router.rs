@@ -92,6 +92,11 @@ pub fn run(cx: &mut Cx, local: Handler, o: &mut Vec<u8>) -> Res<()> {
     if r.is_ok() && get(cx.body, b"autocommit").is_some() {
         across::put_token(o);
     }
+    if matches!(&r, Err(e) if e.code == MIGRATION_CONFLICT) {
+        // the next try has nothing open yet, so it may wait for the new place, which it does when it has to ask
+        cx.named_ns().iter().for_each(|n| cx.srv.cluster().forget(n));
+        cx.arg.as_str().iter().for_each(|c| cx.srv.cluster().forget(&format!("{}.{c}", cx.db)));
+    }
     across::leave(cx, matches!(&r, Err(e) if !matches!(e.code, OFFLOAD | LATER)) || cx.write.failed);
     r
 }
