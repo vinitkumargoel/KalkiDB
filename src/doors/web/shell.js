@@ -60,7 +60,7 @@ function draw(keep = true) {
   put("light", signBtn("theme", themeNow() === "dark" ? "sun" : "moon", "Change between light and dark", "", "ghost"));
   const main = $("main", app);
   main.className = D.shown === w && V[w].cls || "";
-  main.innerHTML = D.fail ? head(NAV[w]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w], "Loading.") + soon();
+  main.innerHTML = D.fail ? head(NAV[w] || NAV[homeOf(w)]) + alert(explained(D.fail)) + (D.fail.code === "gone" ? `<div>${btn("reload", "Try again")}</div>` : "") : D.shown === w ? V[w].html() : head(NAV[w] || NAV[homeOf(w)], "Loading.") + soon();
   finish(main); linksEdge(); if (!keep) $(".links a[aria-current]")?.scrollIntoView({ block: "nearest" });
   scrollTo(0, keep ? y : 0);
 }
