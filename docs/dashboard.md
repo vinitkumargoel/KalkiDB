@@ -191,16 +191,19 @@ The pages work with or without `--s3`. Only links need that option, and programs
 - **In a replica set** the numbers and requests are those of the member that you look at. What the others lack, it asks them.
 - **Looking around.** A bucket shows its folders and files as a list or as tiles. Select a file for a preview and its details beside the list (the large view has the files around it in a strip), or press
   `Space` for a large view, with the arrow keys leading to the next file. A right click, or the three dots, has all that can be done with a file.
+  In a wide window the folders are also a tree at the side, which you can hide. Files can be dropped on a folder there.
   The address in the browser names the bucket and the folder, so it can be kept or sent to someone who may see them.
 - **Finding.** By a part of the name, kind, size and time, in the whole bucket or in one folder, and sorted by name, size or time. "Include
   subfolders" lists all files below a folder; without it, a folder with many pages is sorted by size or time one page at a time. In the order of
   names, a search in a bucket with very many files stops after some seconds and goes on when you ask. In the order of size or time all files are
   looked at for every page, and after 10 seconds it says so and ends.
 - **Changing.** Files and folders can be renamed, moved and copied, also to another bucket, or dragged onto a folder. Files that are there
-  already stay, unless you say otherwise. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
+  already stay, unless you say otherwise, and the page says which ones before you begin. "Undo" takes a move back if nothing was replaced, until you
+  close its note. A folder is moved file by file, so one that is stopped halfway is in both places, and no file is lost. "Change details" is for the
   type, the headers, your own words and tags.
 - **New folder** stores an empty file whose name ends with a slash, as the console of S3 does. The page doesn't list it, but programs see it.
-- **Uploading** takes three files at a time, also whole folders that are dropped on the page. Before files are replaced, the page asks. It goes on
+- **Uploading** takes three files at a time, also whole folders that are dropped on the page. If files of the same names are there, you
+  replace them, skip them or keep both, and the page says so if the files need more room than the bucket's limit leaves. It goes on
   while you look at other pages, but ends when the tab is closed. Files over 32 MB are sent in parts: when the line breaks, the page tries again,
   and later choosing the same file again goes on where it stopped. So a file can be much larger than 5 GB.
 - **Downloading** several files or folders gives one zip, of up to 50,000 files. It is not made smaller, and is written while it is sent.
@@ -220,7 +223,8 @@ The pages work with or without `--s3`. Only links need that option, and programs
   delete old files or move them, a limit, tags, webhooks, queues and databases that are told of changes, copies on other servers with how far each is, and the button that deletes the bucket. Making a bucket public asks for its name, and
   takes a user who may manage `kalkidb_files`.
 - **Incomplete uploads** are listed there with the key that began them, and can be aborted. The server does that by itself after 7 days if
-  no rule says otherwise.
+  no rule says otherwise. A rule is shown as what happens to a file and after how many days. While you write one, the page
+  says how many files it is for now and which of them go in its next run. Tags are not looked at in that count.
 
 ## Roles of your own
 

@@ -1979,6 +1979,115 @@ const tests = {
     await p.waitForSelector("dialog .err:has-text('changed meanwhile')");
     await ended(p);
   },
+  async "what is moved can go back, and what is there already is seen before"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "c.txt", "in/a.txt", "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k, "&type=text/plain"), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "in " + k });
+    });
+    const all = () => p.evaluate(async () => { const o = {}; for (const f of (await askFiles("list", { bucket: "one", flat: true })).files) o[f.key] = await (await fetch(fileUrl(f.key))).text(); return o }), first = await all(), pick = async (...names) => { for (const n of names) await p.check(`#fblist tr[data-key='${n}'] input`) };
+    await p.screen("files");
+    await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    // the place is found folder by folder, and each file that is there is named before anything moves
+    await pick("a.txt", "b.txt"); await p.click("[data-act=movefiles]");
+    await p.waitForSelector("#becomes:has-text('It is here now')");
+    await p.click("#places button:has-text('in/')");
+    await p.waitForSelector("#placepath b:text('in')"); await p.waitForSelector("#places button:has-text('deep/')");
+    same(await p.inputValue("dialog [name=name]"), "in/");
+    await p.waitForSelector("#placeclash:has-text('1 of 2 files is there already'):has-text('It is skipped')");
+    await p.check("dialog [name=over]"); await p.waitForSelector("#placeclash:has-text('It is replaced')"); await p.uncheck("dialog [name=over]");
+    await p.click("#placepath button:text('one')"); same(await p.inputValue("dialog [name=name]"), "");
+    await p.fill("dialog [name=name]", "in/de"); await p.waitForFunction(() => document.querySelectorAll("#places button").length === 1);
+    await p.fill("dialog [name=name]", "in/"); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('1 file moved'):has-text('This one stayed')");
+    same([await p.locator("#work [data-act=undowork]").count(), (await all())["in/b.txt"]], [1, "in b.txt"]);
+    await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('1 file moved back')");
+    same(await all(), first);
+    // the one that stayed can be replaced after all, and then there is no way back
+    await pick("a.txt"); await p.click("[data-act=movefiles]"); await p.fill("dialog [name=name]", "in/"); await p.waitForSelector("#placeclash:has-text('Nothing would be moved')"); await p.click("dialog button.main");
+    await p.click("[data-act=overwork]"); await p.waitForSelector("#work:has-text('1 file moved,')");
+    same([(await all())["in/a.txt"], await p.locator("[data-act=undowork]").count()], ["in a.txt", 0]);
+    await p.click("[data-act=openwork]"); await p.waitForSelector(".f-path b:text('in')");
+    // a folder goes back as a whole where nothing was before, and is not offered itself as a place
+    await p.click(".f-path a:text('one')"); await p.waitForSelector("#fblist tr[data-key='in/']"); const before = await all();
+    await pick("in/"); await p.click("[data-act=movefiles]"); await p.waitForSelector("#places button:has-text('other/')"); same(await p.locator("#places button").count(), 1);
+    await p.fill("dialog [name=name]", "other/"); await p.waitForSelector("#becomes:has-text('s3://one/other/in')"); await wait(500); await p.click("dialog button.main");
+    await p.waitForSelector("#work:has-text('2 files moved')"); await p.click("[data-act=undowork]"); await p.waitForSelector("#work:has-text('2 files moved back')");
+    same(await all(), before);
+    await ended(p);
+  },
+  async "the folders at the side lead the way, and files that are there can be kept"() {
+    const server = await serve(), p = await open(server), evil = "<img src=x>", dir = mkdtempSync(tmpdir() + "/clash-");
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async evil => {
+      await askFiles("make", { bucket: "one" });
+      F.bucket = "one";
+      for (const k of ["a.txt", "b.txt", "a (2).txt", `in/${evil}/x.txt`, "in/deep/x.txt", "other/y.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "old" });
+    }, evil);
+    await p.screen("files");
+    const tree = () => p.evaluate(() => [...document.querySelectorAll("#fbtree [role=treeitem]")].map(a => a.textContent.trim() + (a.getAttribute("aria-current") ? "*" : ""))), at = t => `#fbtree [role=treeitem]:has-text('${t}')`;
+    await p.waitForSelector(at("other"));
+    same(await tree(), ["one*", "in", "other"]);
+    await p.click(`${at("in")} .twist`); await p.waitForSelector(at("deep"));
+    same([await tree(), await p.locator("#fbtree img").count(), await p.evaluate(() => F.folder)], [["one*", "in", evil, "deep", "other"], 0, ""]);
+    await p.click(at("deep")); await p.waitForSelector("#fblist tr[data-key='in/deep/x.txt']");
+    same(await tree(), ["one", "in", evil, "deep*", "other"]);
+    // with the keyboard: to the left up, and folded
+    await p.focus(at("deep")); await p.keyboard.press("ArrowLeft"); same(await p.evaluate(() => document.activeElement.dataset.arg), "in/");
+    await p.keyboard.press("ArrowLeft"); await p.waitForFunction(() => document.querySelectorAll("#fbtree [role=treeitem]").length === 3); await p.keyboard.press("ArrowDown"); await p.keyboard.press("Enter");
+    await p.waitForSelector("#fblist tr[data-key='other/y.txt']");
+    // a file is dropped on a folder there
+    await p.dragAndDrop("#fblist tr[data-key='other/y.txt'] .nm", at("in")); await p.click("dialog button.main"); await p.waitForSelector("#work:has-text('1 file moved')");
+    same(await p.evaluate(async () => (await askFiles("there", { bucket: "one", keys: ["in/y.txt"] })).keys), ["in/y.txt"]);
+    await p.click("[data-act=clearwork]");
+    await p.click("[data-act=treeshow]"); same([await p.isVisible("#fbtree"), await p.evaluate(() => localStorage.getItem("files-tree-shut"))], [false, "1"]); await p.click("[data-act=treeshow]"); same(await p.isVisible("#fbtree"), true);
+    // files of names that are there: both stay, or only the new one comes, or they are replaced
+    await p.click(at("one")); await p.waitForSelector("#fblist tr[data-key='a.txt']");
+    const files = ["a.txt", "b.txt", "c.txt"].map(n => { writeFileSync(`${dir}/${n}`, "new " + n); return `${dir}/${n}` }), all = () => p.evaluate(async () => { const o = {}; for (const k of (await askFiles("list", { bucket: "one", prefix: "" })).files.map(f => f.key)) o[k] = await (await fetch(fileUrl(k))).text(); return o });
+    const old = { "a (2).txt": "old", "a.txt": "old", "b.txt": "old" };
+    await choose(p, files); await p.waitForSelector("dialog:has-text('2 of 3 files are there already')"); await p.shot("files-clash");
+    await p.check("dialog [name=way][value=skip]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('Uploads finished')");
+    same(await all(), { ...old, "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=both]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same(await all(), { "a (2).txt": "old", "a (3).txt": "new a.txt", "a.txt": "old", "b (2).txt": "new b.txt", "b.txt": "old", "c.txt": "new c.txt" });
+    await choose(p, files.slice(0, 1)); await p.click("dialog [data-act=upboth]"); await p.waitForSelector(".up:has-text('a (4).txt')"); await p.waitForSelector("#ups:has-text('1 of 1 file stored')");
+    // those that failed go again together
+    await p.route("**/file?*", r => r.abort());
+    await choose(p, files.slice(0, 2)); await p.check("dialog [name=way][value=new]"); await p.click("dialog button.main"); await p.waitForSelector("#ups:has-text('2 uploads failed')");
+    await p.unroute("**/file?*"); await p.click("[data-act=retryups]"); await p.waitForSelector("#ups:has-text('2 of 2 files stored')");
+    same([(await all())["a.txt"], (await all())["b.txt"]], ["new a.txt", "new b.txt"]);
+    p.wrong = p.wrong.filter(w => !/ERR_/.test(w));
+    await ended(p);
+  },
+  async "a rule says which files it is for now"() {
+    const server = await serve(), p = await open(server);
+    await p.waitForSelector(".tiles");
+    await p.evaluate(async () => {
+      await askFiles("make", { bucket: "photos" });
+      F.bucket = "photos";
+      for (const k of ["logs/a.txt", "logs/b.txt", "keep/c.txt"]) await fetch(fileUrl(k), { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: "x".repeat(2000) });
+    });
+    await settingsTab(p);
+    await p.click("[data-act=bsrule][data-arg='']");
+    await p.waitForSelector("#rlnow:has-text('leaves files alone')");
+    await p.click("dialog [data-act=rlready]:has-text('Delete files after 30 days')");
+    same([await p.inputValue("dialog [name=id]"), await p.inputValue("dialog [name=days]")], ["Delete old files", "30"]);
+    await p.waitForSelector("#rlnow:has-text('3 files'):has-text('None yet'):has-text('The first is deleted on')");
+    await p.waitForSelector("#rlwarn:has-text(\"can't be brought back\")");
+    await p.click("dialog [data-act=rlfolder]:has-text('logs/')");
+    same(await p.inputValue("dialog [name=prefix]"), "logs/");
+    await p.waitForSelector("#rlnow:has-text('2 files')"); same(await p.innerText("#rlwarn"), "");
+    // one day that is over: all go in the next run, and are named
+    await p.fill("dialog [name=days]", ""); await p.fill("dialog [name=date]", "2020-01-01");
+    await p.waitForSelector("#rlnow .much:has-text('2 files')"); await p.waitForSelector("#rlnow:has-text('logs/a.txt')"); await p.shot("settings-rule-now");
+    await p.fill("dialog [name=over]", "1"); await p.waitForSelector("#rlnow:has-text('0 files')");
+    await p.fill("dialog [name=over]", ""); await p.fill("dialog [name=date]", ""); await p.fill("dialog [name=days]", "30");
+    await p.click("dialog button.main"); await p.toast("Rule saved");
+    await p.waitForSelector(".rl-rule:has-text('logs/') .rl-line:has-text('After 30 days')");
+    await ended(p);
+  },
   async "texts, sound and films are shown, and nothing that is stored runs"() {
     const server = await serve(), p = await open(server), { all } = await samples();
     await p.waitForSelector(".tiles");
