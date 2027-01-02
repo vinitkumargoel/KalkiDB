@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 /// How long a loop looks out for the next message before it sleeps: a client such as Node.js, which reads many answers and then sends
 /// as many commands, takes about that long between them.
 const LINGER: Duration = Duration::from_micros(200);
+/// For how long, and up to how many bytes, a client that asks once for many replies gets them all at once.
+const MANY: Duration = Duration::from_millis(5);
+const MANY_BYTES: usize = 1 << 20;
 /// What handling a connection's input led to.
 pub(super) enum Next {
     Go,
@@ -403,10 +406,12 @@ impl Loop {
         let lent = risky && self.lend();
         let mut r = handle(&self.srv, sess, &self.stats, m, false, None, &mut out);
         work::paid(matches!(r, Outcome::Offload));
-        let mut more = None;
+        let (mut more, mut began) = (None, None);
         while let (Outcome::Done(_), Some(m)) = (&r, sess.next.take()) {
             mark = before + out.len();
-            r = handle(&self.srv, sess, &self.stats, &m, false, None, &mut out);
+            // (each is small, but there may be no end to them: the pool sends them one by one, and the others here have their turn)
+            let long = began.get_or_insert_with(Instant::now).elapsed() > MANY || out.len() > MANY_BYTES;
+            r = if long { Outcome::Offload } else { handle(&self.srv, sess, &self.stats, &m, false, None, &mut out) };
             more = Some(m);
         }
         drop(packs);

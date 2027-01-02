@@ -300,6 +300,9 @@ impl Roots {
             }
             r.ends.push((format!("the certificate of an authority in {path}"), o.about.start, o.about.end));
             if own {
+                if !o.about.signs {
+                    r.odd.push(format!("{path}: {} is not marked as an authority (CA:TRUE, and keyCertSign if it has a key usage), so nobody gets in with a certificate that it has signed. Make it anew with these, with the same key and name", o.about.name()));
+                }
                 all.add(o.cert.clone()).map_err(|e| format!("{path}: {e}"))?;
                 r.each.push(o.clone());
                 continue;

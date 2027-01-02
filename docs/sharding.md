@@ -105,6 +105,7 @@ and evens out sizes. `balancerStart`, `balancerStop`, the active window and the 
 
 Config servers first, then the shards, then the routers: a new router asks shards for sums and samples in a form that older ones don't know. In each shard update the secondaries, step down, and update the last one.
 Stop the balancer before (`sh.stopBalancer()`), and start it again once all is done. Programs that change several shards in one transaction had better pause until the primary of each shard is a new one.
+Don't move chunks, collections or databases by hand in the meantime either. With TLS, look at the [files of authorities](security.md) first.
 
 ## What must always hold
 

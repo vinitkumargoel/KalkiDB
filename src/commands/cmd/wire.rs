@@ -263,11 +263,13 @@ fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
     let safe = crate::replication::serve::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
     let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
-    let seen = if more { El::MISSING } else { seen.or(safe)? };
+    let seen = if more { None } else { Some(seen.or(safe)?) };
     let mut m = [&[0; 4], &reply[4..8], &[0; 4], &2013u32.to_le_bytes(), &EXHAUST.to_le_bytes()].concat();
     m.push(0);
     let d = m.begin();
-    iter(body).for_each(|e| m.el(if e.key == seen.key { &seen } else { &e }));
+    iter(body).filter(|e| seen.is_none_or(|s| s.key != e.key)).for_each(|e| m.el(&e));
+    // (also where the last message did not have it: it would get the same answer for ever)
+    seen.iter().for_each(|s| m.el(s));
     m.end(d);
     let n = m.len() as u32;
     m[..4].copy_from_slice(&n.to_le_bytes());
