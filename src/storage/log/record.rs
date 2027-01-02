@@ -202,13 +202,22 @@ impl Log {
         }
         self.rec(off).data
     }
-    /// The record at off. It is empty when its length can't be right, which may come to be at any time: what follows belongs to others.
+    /// The record at off. It is empty, or only what can still be read of its document, when its length can't be right, which may come to be at any time: what follows belongs to others.
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
         self.fitting(off).unwrap_or_else(|| {
             work::met_hurt(off);
-            Rec { kind: PUT, coll: 0, rid: 0, data: &[5, 0, 0, 0, 0], size: RHDR as u64, tail: &[], part: false }
+            Rec { kind: PUT, coll: 0, rid: 0, data: self.readable(off).unwrap_or(&[5, 0, 0, 0, 0]), size: RHDR as u64, tail: &[], part: false }
         })
+    }
+    /// The document of a record whose own length can't be right, by the length that the document says it has. Good enough to find it by its _id.
+    #[cold]
+    fn readable(&self, off: u64) -> Option<&[u8]> {
+        let (slot, pos) = ((off / SEG) as usize, off % SEG + RHDR as u64);
+        let end = self.segs[slot].used.load(Acquire) as u64;
+        let n = if pos + 4 <= end { rd32(self.bytes(slot, pos, pos + 4)) as u64 } else { return None };
+        let d = if n >= 5 && pos + n <= end { self.bytes(slot, pos, pos + n) } else { return None };
+        crate::types::bson::validate(d).ok().filter(|v| v.len() == d.len())
     }
     /// The record at off, if its length agrees with that of the document in it.
     #[inline]

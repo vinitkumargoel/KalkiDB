@@ -372,8 +372,9 @@ impl Db {
                 c.give_way();
             }
         }
-        if round.off < round.end && round.bad.is_some() {
-            self.move_known(slot, round.off)?;
+        // (after a damaged length the walk may go on at a wrong place, and pass others over)
+        if let Some(off) = round.bad {
+            self.move_known(slot, off)?;
         }
         let mut bad = round.bad;
         if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 /// Does what is left over from moves, for as long as the server runs.
 pub fn run(srv: &Arc<Server>) {
     let mut since: HashMap<String, Instant> = HashMap::new();
+    let mut said: HashMap<String, Instant> = HashMap::new();
     let mut old = Instant::now();
     let mut temps = Temps::default();
     while !crate::base::stop::stopped() {
@@ -51,7 +52,13 @@ pub fn run(srv: &Arc<Server>) {
                 && !mesh::lost(e.code)
                 && !mesh::deposed(e.code)
             {
-                crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {}", e.in_log()));
+                // (what lasts is said once in ten minutes)
+                let what = e.in_log().to_string();
+                said.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+                if !said.contains_key(&what) {
+                    crate::base::report::say('W', "SHARDING", &format!("cleaning up after a move: {what}"));
+                    said.insert(what, Instant::now());
+                }
             }
         }
     }
