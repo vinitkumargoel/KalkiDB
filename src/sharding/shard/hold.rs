@@ -39,21 +39,19 @@ pub(super) fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
 /// Tells of a change of place that begins. Then holds back the writes to a namespace, and at last its reads, until _unblock.
 pub(super) fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (Some(ns), Some(id)) = (cx.arg.as_str(), opt_str(cx.body, "id")) else { return bad("_block needs a namespace and an id") };
-    if !cx.srv.db.log.can_write() {
-        return err(NOT_PRIMARY, "not primary");
-    }
+    let Some(term) = cx.srv.db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
     let reads = opt_bool(cx.body, "reads", false);
     let slot = cx.srv.cluster().shard.slot(ns);
     let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 5000) as u64);
     let mut s = slot.st.lock().unwrap();
     if opt_bool(cx.body, "tell", false) {
-        (s.told, s.block) = (Some(id.into()), None);
+        (s.told, s.told_in, s.block) = (Some(id.into()), term, None);
         s.news += 1;
         slot.cv.notify_all();
         o.i64("term", cx.srv.repl.as_ref().map_or(0, |r| r.term()));
         return Ok(());
     }
-    if s.told.as_deref() != Some(id) {
+    if s.told.as_deref() != Some(id) || s.told_in != term {
         return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server has not been told of the change {id} of {ns}, or it has been given up"));
     }
     if let Some(b) = s.block.as_ref().filter(|b| b.id != id) {
@@ -78,6 +76,11 @@ pub(super) fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         drop(slot.cv.wait_timeout(s, Duration::from_millis(20)).unwrap());
         over = work::look().is_err() || Instant::now() >= end;
         s = slot.st.lock().unwrap();
+    }
+    drop(s);
+    // (writes that ended because this member was replaced go on at the next primary)
+    if cx.srv.db.log.writing() != Some(term) {
+        return err(NOT_PRIMARY, "not primary any more");
     }
     Ok(())
 }

@@ -86,9 +86,14 @@ pub fn route() -> Option<Arc<Route>> {
     if ON.get() { NOW.with_borrow(|n| n.route.clone()) } else { None }
 }
 /// Refuses what was read by a place of documents that were being removed meanwhile: this member has not answered when the primary asked whether
-/// anybody reads them, so some may be missing.
-pub fn still(r: Option<&Route>) -> Res<()> {
+/// anybody reads them, so some may be missing. `first`: then the router looks again where they are.
+pub fn still(r: Option<&Route>, first: bool) -> Res<()> {
     match r {
+        Some(r) if first && r.gone.load(Acquire) => {
+            let mut extra = vec![];
+            extra.str("ns", &r.ns);
+            Err(Err { code: STALE_CONFIG, msg: format!("{} moved to another shard while this read it", r.ns), extra })
+        }
         Some(r) if r.gone.load(Acquire) => err(QUERY_PLAN_KILLED, format!("documents of {} that moved to another shard were removed while this read them", r.ns)),
         _ => Ok(()),
     }

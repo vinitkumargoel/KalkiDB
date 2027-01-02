@@ -35,6 +35,12 @@ pub fn meet(s: &Arc<Server>) {
             s.cluster().shard.marked(mark, ts);
         }
     }));
+    let srv = Arc::downgrade(s);
+    let _ = s.db.leaves.set(Box::new(move |ns, uuid| {
+        if let Some(s) = srv.upgrade() {
+            s.cluster().shard.leaves(ns, uuid);
+        }
+    }));
 }
 impl Server {
     /// What it knows about its cluster. Only for what runs nowhere else.

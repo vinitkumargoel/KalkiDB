@@ -483,7 +483,7 @@ fn read_on(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let c = o.begin_el(DOC, b"cursor");
     let a = o.begin_el(ARRAY, b"nextBatch");
     let more = cur.fill(cx, batch, wait.map(|w| w.as_millis() as i64), o)?;
-    crate::sharding::shard::still(cur.place.as_deref())?;
+    crate::sharding::shard::still(cur.place.as_deref(), false)?;
     o.end(a);
     if let Kind::Agg(a) = &cur.kind {
         if let Some(t) = a.token() {

@@ -103,6 +103,8 @@ struct State {
     /// The change this shard has been told of. Until then the primary's questions end it, as it may be one that the primary of
     /// an earlier term had agreed to.
     told: Option<String>,
+    /// The term of the replica set in which that was. In another one it does not count: what this member knows may be old.
+    told_in: u32,
     /// Counts the changes this shard has heard of.
     news: u64,
     writers: usize,
@@ -203,12 +205,23 @@ impl Shard {
     pub fn known(&self, srv: &Server, ns: &str) -> Res<Arc<Route>> {
         let term = srv.repl.as_ref().map_or(0, |r| r.term());
         let slot = self.slot(ns);
+        // (each time something has changed while this asked. In the end what was heard has to do)
+        for _ in 0..5 {
+            let (r, sure) = self.learnt(srv, ns, &slot, term)?;
+            if sure || srv.db.log.can_write() {
+                return Ok(r);
+            }
+        }
+        self.learnt(srv, ns, &slot, term).map(|r| r.0)
+    }
+    /// The same, and whether nothing has changed since it was asked for.
+    fn learnt(&self, srv: &Server, ns: &str, slot: &Slot, term: i64) -> Res<(Arc<Route>, bool)> {
         let (known, news) = {
             let s = slot.st.lock().unwrap();
             if let Some(r) = s.route.as_ref().filter(|_| s.term == term) {
-                return Ok(r.clone());
+                return Ok((r.clone(), true));
             }
-            (s.told.clone(), s.news)
+            (s.told.clone().filter(|_| srv.db.log.writing() == Some(s.told_in)), s.news)
         };
         work::pool()?;
         let r = Arc::new(self.ask(srv, ns, known.as_deref(), Ends::Unknown)?.0);
@@ -225,7 +238,7 @@ impl Shard {
         if s.news == news {
             (s.route, s.term) = (Some(r.clone()), term);
         }
-        Ok(r)
+        Ok((r, s.news == news))
     }
     /// For a transaction from before this member was primary, whose place nothing can have changed.
     pub fn hold(&self, ns: &str) -> Pass {
@@ -295,6 +308,17 @@ impl Shard {
         {
             let all = self.users(ns, u.v, &me, &|k| (k.bound(opt_doc(c.v, "min")), k.below(opt_doc(c.v, "max"))));
             all.iter().for_each(|r| r.gone.store(true, Release));
+        }
+    }
+    /// A collection is about to go from this member, which follows another one: it was dropped or renamed, or it is on other shards now. Who still
+    /// takes it to be here would find nothing, or what came in its place.
+    pub fn leaves(&self, ns: &str, uuid: &[u8; 16]) {
+        let Some(me) = self.me.read().unwrap().clone() else { return };
+        let uuid = binary(4, uuid);
+        // (a question that is under way may be answered with what was true before)
+        self.stale(ns);
+        for r in self.users(ns, &uuid, &me, &|k| (k.bound(&k.end(false)), k.below(&k.end(true)))) {
+            r.gone.store(true, Release);
         }
     }
     /// Documents that are not yet this shard's are about to come in.

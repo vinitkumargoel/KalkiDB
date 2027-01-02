@@ -565,6 +565,7 @@ impl Db {
             views: Default::default(),
             started: std::time::Instant::now(),
             marked: Default::default(),
+            leaves: Default::default(),
             cleaned: AtomicU64::new(0),
             filed: AtomicU64::new(ts),
             behind: AtomicBool::new(false),

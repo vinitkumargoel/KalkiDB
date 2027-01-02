@@ -70,9 +70,7 @@ fn put_part(o: &mut Vec<u8>, name: &str, part: &SessionPart) {
 pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let part = part_of(cx)?;
     let (by, term) = (opt_str(cx.body, "by").unwrap_or("").to_string(), opt_int(cx.body, "term", 0));
-    if !cx.srv.db.log.can_write() {
-        return err(NOT_PRIMARY, "not primary");
-    }
+    let Some(own) = cx.srv.db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
     let db = &cx.srv.db;
     let state = db.sessions.get(session(&part));
     let open = loop {
@@ -133,6 +131,10 @@ pub fn prepare(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         s.doomed = false;
     }
     let r = match r {
+        Ok(0) if db.log.writing() != Some(own) => {
+            s.kind = Kind::Aborted;
+            err(NOT_PRIMARY, "not primary any more")
+        }
         Ok(0) => {
             s.kind = Kind::Committed(0);
             Ok(0)
@@ -374,6 +376,13 @@ pub fn reopen(srv: &Server) -> Res<()> {
     let db = &srv.db;
     // what this member once refused, another may have allowed since
     srv.cluster().shard.verdicts.runs.lock().unwrap().retain(|_, r| matches!(r, Run::Going));
+    // and that one had nothing to change here is known to this member alone: the others may have refused it meanwhile
+    for (_, s) in db.sessions.pick(|s| !s.busy && matches!(s.kind, Kind::Committed(0))) {
+        let mut s = s.lock().unwrap();
+        if !s.busy && matches!(s.kind, Kind::Committed(0)) {
+            s.kind = Kind::Aborted;
+        }
+    }
     if db.coll(PROMISED)?.is_none() {
         return Ok(());
     }
@@ -533,7 +542,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
             }
             Some(Run::Refused(_)) => {
                 drop(runs);
-                sure(srv)?;
+                refused(srv, part, term)?;
                 return gone(part);
             }
             None => {}
@@ -565,8 +574,7 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
                     if own {
                         runs.insert(*part, Run::Refused(Instant::now()));
                         drop(runs);
-                        sure(srv)?;
-                        carry_out(srv, part, None, i64::MAX)?;
+                        refused(srv, part, term)?;
                         return gone(part);
                     }
                     drop(runs);
@@ -577,12 +585,24 @@ fn begin<'a>(srv: &'a Server, part: &SessionPart, refuse: bool) -> Res<Option<Ch
                 drop(s);
                 runs.insert(*part, Run::Refused(Instant::now()));
                 drop(runs);
-                sure(srv)?;
+                refused(srv, part, term)?;
                 return gone(part);
             }
         }
         runs.insert(*part, Run::Going);
         return Ok(Some(Charge { srv, part: *part, term, note }));
+    }
+}
+/// Takes back what this shard has promised of a transaction that it refused in this term, and returns once a majority knows. Nobody may
+/// hear of a refusal before: the next primary would go on with the promise.
+fn refused(srv: &Server, part: &SessionPart, term: u32) -> Res<()> {
+    sure_in(srv, term)?;
+    match carry_out(srv, part, None, term as i64) {
+        // (also when nothing was left: another thread may have taken it back just now)
+        Ok(_) => sure_in(srv, term),
+        // (a newer primary goes on with it, and has the say)
+        Err(e) if e.code == NO_SUCH_TRANSACTION => err(NOT_PRIMARY, "not primary any more"),
+        Err(e) => Err(e),
     }
 }
 /// Waits until a majority has everything that this member has, which proves that it is still the one to decide.
@@ -676,8 +696,9 @@ fn vote(srv: &Server, run: &Charge, shards: &[String]) -> Res<u64> {
         }
         runs.insert(*part, Run::Refused(Instant::now()));
         drop(runs);
-        sure_in(srv, term)?;
-        send(srv, shards, Duration::from_secs(5), &ask("_decide"));
+        refused(srv, part, term)?;
+        let others: Vec<String> = shards.iter().filter(|s| **s != me).cloned().collect();
+        send(srv, &others, Duration::from_secs(5), &ask("_decide"));
         return if transactions::transient(e.code) { Err(e) } else { err(NO_SUCH_TRANSACTION, format!("Transaction was aborted :: caused by :: {}", e.msg)) };
     }
     if at == 0 {

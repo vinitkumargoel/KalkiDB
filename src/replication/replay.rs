@@ -195,6 +195,14 @@ impl Applier {
         ids.sort_unstable();
         ids.dedup();
         let old: Vec<Arc<Coll>> = ids.iter().filter_map(|&id| self.coll(db, id)).collect();
+        if let (Some((d, _)), Some(f)) = (&delta, db.leaves.get()) {
+            // The name may pass to another one at once, as after an $out: then a query finds the one or the other. A copy that resharding has
+            // made is only a part, though
+            let part = |ns: &str| old.iter().any(|c| c.ns.contains(".system.resharding.") && d.colls.get(&c.id).is_some_and(|x| x.0.ns == ns));
+            let taken = |ns: &str| d.colls.values().any(|x| x.0.ns == ns);
+            let goes = |c: &Coll| d.drop.contains(&c.id) || d.colls.get(&c.id).is_some_and(|x| x.0.ns != c.ns);
+            old.iter().filter(|c| goes(c) && (!taken(&c.ns) || part(&c.ns))).for_each(|c| f(&c.ns, &c.uuid));
+        }
         let mut data: HashMap<u32, Changing> = HashMap::new();
         for c in &old {
             data.insert(c.id, if delta.is_some() { db.take(c)? } else { db.take_docs(c)? });

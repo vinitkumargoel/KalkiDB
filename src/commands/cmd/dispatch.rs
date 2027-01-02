@@ -366,7 +366,9 @@ impl<'a> Turn<'a> {
         let r = r.and_then(|_| work::check());
         work::end();
         let r = if self.part == Part::Shard {
-            let r = r.and_then(|_| shard::still(shard::route().as_deref()));
+            // (nothing of it has been told yet, and a member that only follows has changed nothing: the router may ask again)
+            let first = cx.name != "getMore" && !cx.srv.db.log.can_write();
+            let r = r.and_then(|_| shard::still(shard::route().as_deref(), first));
             drop(shard::leave());
             r.map_err(|e| shard::explained(cx, e))
         } else {
