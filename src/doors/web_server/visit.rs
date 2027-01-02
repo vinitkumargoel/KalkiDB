@@ -550,7 +550,7 @@ impl Visit {
                 break i;
             }
             if end.is_some() || self.input.len() > MAX_HEAD {
-                return Ok(Err(refuse("431 Request Header Fields Too Large", "The request has too long a head.")));
+                return Ok(Err(refuse("431 Request Header Fields Too Large", "The request has too long a head. If this is a page in a browser, other servers with this name may have left it too many cookies: delete the cookies of this site, and load the page again.")));
             }
             self.more(until)?;
         };

@@ -121,7 +121,8 @@ impl Service for Dashboard {
         if !r.from_own_page() || r.kind != BSON {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
-        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref());
+        let came = sso::part(&r.query, "came").filter(|_| r.path == "/api/state");
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref(), came.as_deref());
         if let Some(a) = another(r, user.as_ref()).filter(|_| r.path != "/api/state") {
             return Ok(a);
         }
@@ -176,7 +177,7 @@ impl Dashboard {
             return Ok(refuse("403 Forbidden", "Only the dashboard's own pages can ask for this."));
         }
         let srv = v.server().clone();
-        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref());
+        let user = self.logins.who(&srv, &r.cookie, self.safe(v, r), sso::part(&r.query, "as").as_deref(), None);
         if srv.auth && user.is_none() {
             return Ok(refuse("401 Unauthorized", "Sign in first."));
         }
@@ -222,7 +223,9 @@ impl Dashboard {
             refused::note(&name, &self.peer(v, r).client.to_string(), "single sign-on", "there is no such user");
             return sso::no(&format!("There is no user {name} in this database. Ask your administrator to create one."));
         };
-        sso::go("/", self.logins.open(&u, encrypted) + &sso.done(encrypted))
+        // (the page can't know by itself who that was, and the browser may bring cookies of others too)
+        let (cookies, came) = self.logins.open_from_afar(&u, encrypted);
+        sso::go(&format!("/?came={came}"), cookies + &sso.done(encrypted))
     }
 }
 
@@ -599,6 +602,14 @@ impl Ask<'_> {
         let wanted = || !self.visit.gone() && !self.srv.quit.load(Acquire);
         let go = |stats: &status::Stats| run::command_while(self.srv, &mut self.session(), stats, self.body, &wanted);
         let o = if counted { run::counted(self.srv, |s| go(s)) } else { go(&Default::default()) };
+        if let (Some(((name, db), id)), Some("updateUser"), true) = (&self.user, self.name(), opt_str(self.body, "pwd").is_some())
+            && opt_str(self.body, "updateUser") == Some(name)
+            && opt_str(self.body, "$db") == Some(db)
+            && o.as_ref().is_some_and(|o| get(o, b"ok").is_some_and(|k| k.as_f64() == 1.0))
+            && let Some(u) = self.srv.db.catalog().ok().and_then(|c| c.users.iter().find(|u| u.id == *id).cloned())
+        {
+            self.board.logins.renewed(&self.r.cookie, self.safe, &u);
+        }
         o.map_or_else(|| refuse("400 Bad Request", "The server can't read this command."), |o| answer(BSON, o))
     }
     /// What is no command: something that only the dashboard shows, for whoever has this right on the whole server.

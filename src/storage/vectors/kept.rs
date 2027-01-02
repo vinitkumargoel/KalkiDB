@@ -82,7 +82,7 @@ pub(in crate::storage) fn leave(c: &Coll, d: &Data, log: &Log, dir: &Path, stamp
         return;
     }
     while behind(&all, d) > 0 {
-        follow(&mut all, d, log, BEHIND, false);
+        follow(&mut all, d, log, BEHIND, (false, true));
     }
     if log.tight_for(all.iter().map(|c| c.held as u64).sum()) {
         return;

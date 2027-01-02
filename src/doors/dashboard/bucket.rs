@@ -214,21 +214,24 @@ fn uploads(files: &mut Files, bucket: &str, body: &[u8], o: &mut Vec<u8>) -> Res
     o.date("now", now);
     Ok(())
 }
-/// Gives up those that had begun when the person looked (`body.until`), some at a time. `more`: there are others.
+/// Gives up those that had begun when the person looked (`body.until`), some at a time, and passes over those that are none of theirs. `more`:
+/// there are others.
 fn give_up_all(files: &mut Files, may: &May, bucket: &str, body: &[u8], o: &mut Vec<u8>) -> Res<()> {
     let Some(until) = get(body, b"until").filter(|e| e.t == DATE).map(|e| e.millis()) else { return bad("Until when can't be read.") };
+    if !may.might(Act::AbortMultipartUpload, bucket, "") {
+        may.need(Act::AbortMultipartUpload, bucket, "")?;
+    }
     let (mut from, mut n) = (From::Key(String::new()), 0);
     loop {
         let all = files.uploads(bucket, &from, PAGE)?;
         let Some(last) = all.last() else { break };
         from = From::Upload(last.card.key.clone(), last.id);
-        for u in all.iter().filter(|u| u.card.at <= until) {
+        for u in all.iter().filter(|u| u.card.at <= until && may.does(Act::AbortMultipartUpload, bucket, &u.card.key)) {
             if n == AT_ONCE {
                 o.i32("n", n as i32);
                 o.bool("more", true);
                 return Ok(());
             }
-            may.need(Act::AbortMultipartUpload, bucket, &u.card.key)?;
             n += files.abort_upload(bucket, &u.card.key, &u.id)? as usize;
         }
     }

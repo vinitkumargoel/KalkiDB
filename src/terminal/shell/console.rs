@@ -322,6 +322,10 @@ fn command(js: &mut Js, _: Val, a: &Args) -> R<Val> {
     }
     // a loop of commands does little work of its own, so the clock is looked at here
     work::look()?;
+    // (nor may a line go on with data where the page may not begin one)
+    if AT.with_borrow(|at| at.as_ref().is_some_and(|at| at.srv.auth && crate::replication::files::too_old(&at.srv))) {
+        return js.throw(Class::Error, "This member of the replica set has not had the newest data for a while. Ask another one.");
+    }
     let body = doc(|o| {
         iter(&c.b).filter(|e| e.key != b"$db").for_each(|e| o.el(&e));
         o.str("$db", &db);

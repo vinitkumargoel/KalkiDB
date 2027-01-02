@@ -100,7 +100,7 @@ pub fn send(v: &mut Visit, r: &Request, sess: &mut Session) -> Answer {
     let srv = v.server().clone();
     if let Some(q) = Query::read(&r.query).filter(|q| q.has("zip")) {
         return match May::of(&srv, sess) {
-            Ok(may) => zip::send(v, &srv, may, sess.users.first().map_or("", |u| &u.0), q.get("zip").unwrap_or("")),
+            Ok(may) => zip::send(v, &srv, may, &zip::owner(sess), q.get("zip").unwrap_or("")),
             Err(e) => refused(&e),
         };
     }

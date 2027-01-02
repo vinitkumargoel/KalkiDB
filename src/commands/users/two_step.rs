@@ -9,10 +9,33 @@ use crate::types::bson::*;
 
 /// The steps of half a minute by which the code of a phone may be off, and its server's clock since.
 const NEAR: i64 = 4;
-/// Can the code of this step count after the one of `last`? A last one that lies ahead comes from a clock that was wrong: the codes up to then
-/// must not all be lost.
-pub fn may_follow(step: i64, last: i64) -> bool {
-    step > last || last > step.saturating_add(NEAR)
+/// The steps whose codes were used last and are known, the latest one last: each counts once, whatever a clock says since.
+const KNOWN: usize = 20;
+/// Those in what is kept with a user. (An older version notes only the last one.)
+pub fn used_steps(kept: &[u8]) -> Vec<i64> {
+    let mut all: Vec<i64> = if kept.is_empty() { vec![] } else { get(kept, b"steps").iter().flat_map(|l| l.items()).filter_map(|s| s.as_i64()).collect() };
+    if let Some(s) = opt_i64(kept, "step").filter(|s| all.last() != Some(s)) {
+        all.push(s);
+    }
+    all
+}
+/// Notes that the code of this step was used.
+pub fn note_step(used: &mut Vec<i64>, step: i64) {
+    used.retain(|s| *s != step);
+    used.push(step);
+    used.drain(..used.len().saturating_sub(KNOWN));
+}
+/// Writes them as they are kept with a user.
+pub fn put_steps(o: &mut Vec<u8>, used: &[i64]) {
+    if let Some(s) = used.last() {
+        o.i64("step", *s);
+        o.raw(ARRAY, b"steps", &V::array(used.iter().map(|s| V::i64(*s))).b);
+    }
+}
+/// Can the code of this step count after these? If the last one lies far ahead, a clock was wrong then or is now: the codes up to then must not all be
+/// lost.
+pub fn may_follow(step: i64, used: &[i64]) -> bool {
+    !used.contains(&step) && used.last().is_none_or(|last| step > *last || *last > step.saturating_add(NEAR))
 }
 
 pub(super) fn run(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -40,7 +63,17 @@ pub(super) fn run(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     accounts(cx, |cat| {
         let Some(u) = cat.users.iter_mut().find(|u| u.db == cx.db && u.name == name) else { return no_such(&name, cx.db) };
-        u.two_step = new;
+        // (new spare codes don't make the codes of the app count again)
+        let used = used_steps(&u.two_step);
+        let same = !new.is_empty() && !u.two_step.is_empty() && get(&new, b"secret").map(|s| s.v) == get(&u.two_step, b"secret").map(|s| s.v);
+        u.two_step = if same && !used.is_empty() {
+            doc(|o| {
+                iter(&new).filter(|e| !matches!(e.key, b"step" | b"steps")).for_each(|e| o.el(&e));
+                put_steps(o, &used);
+            })
+        } else {
+            new
+        };
         Ok(())
     })
 }
@@ -54,10 +87,10 @@ fn used(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
             return gone();
         }
         let (step, spare) = (opt_i64(d, "step"), opt_str(d, "spare"));
-        let last = opt_i64(&now, "step");
+        let mut steps = used_steps(&now);
         let mut left: Vec<&str> = get(&now, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str()).collect();
         let fits = match (step, spare) {
-            (Some(s), None) => last.is_none_or(|l| may_follow(s, l)),
+            (Some(s), None) => may_follow(s, &steps),
             (None, Some(c)) => left.iter().position(|x| *x == c).map(|i| left.remove(i)).is_some(),
             _ => false,
         };
@@ -67,9 +100,10 @@ fn used(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
         u.two_step = doc(|o| {
             get(&now, b"secret").iter().for_each(|s| o.raw(s.t, b"secret", s.v));
             o.raw(ARRAY, b"spare", &V::array(left.iter().map(|c| V::str(c))).b);
-            if let Some(s) = step.or(last) {
-                o.i64("step", s);
+            if let Some(s) = step {
+                note_step(&mut steps, s);
             }
+            put_steps(o, &steps);
         });
         Ok(())
     })
@@ -95,5 +129,8 @@ fn back(cx: &mut Cx, name: &str, d: &[u8]) -> Res<()> {
     })
 }
 fn opt_i64(d: &[u8], k: &str) -> Option<i64> {
+    if d.is_empty() {
+        return None;
+    }
     get(d, k.as_bytes())?.as_i64()
 }

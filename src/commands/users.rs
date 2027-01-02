@@ -22,7 +22,7 @@ mod views;
 pub use listing::listed;
 pub use said::flag;
 pub use system::{SYSTEM, stages, system, system_index, system_names, write};
-pub use two_step::may_follow;
+pub use two_step::{may_follow, note_step, put_steps, used_steps};
 pub use user::may;
 pub use views::{may_create, may_show, views};
 use listing::{roles_info, users_info};

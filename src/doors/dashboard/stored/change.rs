@@ -170,6 +170,11 @@ pub(super) fn carry(files: &mut Files, may: &May, keys: &[&str], body: &[u8], o:
     let text = |k| opt_str(body, k).unwrap_or("");
     let (prefix, begun) = (text("prefix"), Instant::now());
     let way = Way { may, bucket: text("bucket"), base: text("base"), to_bucket: text("toBucket"), to: text("to"), moves: opt_bool(body, "moves", false), over: opt_bool(body, "over", false) };
+    for (act, bucket) in [(Act::GetObject, way.bucket), (Act::PutObject, way.to_bucket)] {
+        if !may.might(act, bucket, "") {
+            may.need(act, bucket, "")?;
+        }
+    }
     if [way.bucket, way.to_bucket].iter().any(|b| !matches!(files.bucket(b), Ok(Some(_)))) {
         return bad("This bucket is not there any more.");
     }

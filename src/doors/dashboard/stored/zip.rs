@@ -144,6 +144,10 @@ pub(super) fn prepare(files: &mut Files, may: &May, by: &str, bucket: &str, base
     make_room(&mut plans);
     Ok((id, n, len))
 }
+/// Whose zips they are: two databases may have users of the same name.
+pub(super) fn owner(sess: &crate::commands::cmd::Session) -> String {
+    sess.users.first().map_or(String::new(), |u| format!("{}.{}", u.1, u.0))
+}
 /// Lets go of the oldest zip of this user that waits. False: there is none.
 fn drop_oldest(by: &str) -> bool {
     let mut plans = lock(&PLANS);

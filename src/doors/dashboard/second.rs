@@ -2,7 +2,7 @@
 //! stand in for it once each. It is for the dashboard: drivers and the shell have no way to ask for a code.
 use crate::base::hash::{hex, sha256};
 use crate::commands::cmd::Server;
-use crate::commands::users::may_follow;
+use crate::commands::users::{may_follow, note_step, put_steps, used_steps};
 use crate::doors::run::{self, Known};
 use crate::doors::web_server::{Peer, lock};
 use crate::storage::people::User;
@@ -78,8 +78,8 @@ pub(super) struct TwoStep {
     secret: Vec<u8>,
     /// The SHA-256 of each spare code that has not been used.
     spare: Vec<String>,
-    /// The step of the last code that was used, here or at another member.
-    last: Option<u64>,
+    /// The steps of the last codes that were used, here or at another member.
+    used: Vec<i64>,
 }
 impl TwoStep {
     pub fn of(u: &User) -> Option<TwoStep> {
@@ -87,7 +87,7 @@ impl TwoStep {
         if d.is_empty() {
             return None;
         }
-        Some(TwoStep { secret: secret(d), spare: get(d, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str().map(String::from)).collect(), last: get(d, b"step").and_then(|s| s.as_i64()).map(|s| s as u64) })
+        Some(TwoStep { secret: secret(d), spare: get(d, b"spare").iter().flat_map(|l| l.items()).filter_map(|c| c.as_str().map(String::from)).collect(), used: used_steps(d) })
     }
     pub fn spare_left(&self) -> usize {
         self.spare.len()
@@ -98,6 +98,7 @@ impl TwoStep {
             o.bin("secret", 0, &self.secret);
             o.raw(ARRAY, b"spare", &V::array(self.spare.iter().map(|c| V::str(c))).b);
             o.str("told", told);
+            put_steps(o, &self.used);
         })
     }
     /// Takes new spare codes, which are shown this once.
@@ -122,8 +123,8 @@ pub(super) enum Checked {
 pub(super) struct Second {
     /// Secrets that have not seen their first code, by the id of their user.
     waiting: Mutex<HashMap<[u8; 16], (Vec<u8>, Instant)>>,
-    /// The step of each user's last code, which nobody may use again.
-    used: Mutex<HashMap<[u8; 16], u64>>,
+    /// The steps of each user's last codes, which nobody may use again.
+    used: Mutex<HashMap<[u8; 16], Vec<i64>>>,
     wrong: Mutex<HashMap<[u8; 16], (u32, Instant)>>,
 }
 impl Second {
@@ -141,11 +142,12 @@ impl Second {
         }
         let typed = plain(typed);
         let right = if let Some(step) = step_of(&two.secret, &typed, now()) {
-            let mut used = lock(&self.used);
+            let mut all = lock(&self.used);
+            let here = all.entry(user).or_default();
             // (whichever of them has heard of the other's)
-            let fresh = [used.get(&user).copied(), two.last].into_iter().flatten().all(|last| may_follow(step as i64, last as i64));
+            let fresh = [&here[..], &two.used].iter().all(|used| may_follow(step as i64, used));
             if fresh {
-                used.insert(user, step);
+                note_step(here, step as i64);
             }
             fresh.then_some(Checked::Right(step))
         } else {
@@ -175,9 +177,9 @@ impl Second {
     pub fn confirm(&self, user: [u8; 16], typed: &str) -> Result<(Vec<u8>, Vec<String>), &'static str> {
         let secret = lock(&self.waiting).get(&user).filter(|w| w.1.elapsed() < WAITS).map(|w| w.0.clone()).ok_or("That took too long. Start again.")?;
         let step = step_of(&secret, &plain(typed), now()).ok_or("That code is wrong. Check the clock of your phone, and type the newest code.")?;
-        lock(&self.used).insert(user, step);
+        lock(&self.used).insert(user, vec![step as i64]);
         lock(&self.waiting).remove(&user);
-        let mut two = TwoStep { secret, spare: vec![], last: None };
+        let mut two = TwoStep { secret, spare: vec![], used: vec![step as i64] };
         let spare = two.new_spare();
         Ok((two.doc("turned on"), spare))
     }
@@ -290,7 +292,7 @@ mod tests {
     #[test]
     fn a_code_counts_once_and_guesses_have_an_end() {
         let s = Second::default();
-        let mut two = TwoStep { secret: b"12345678901234567890".to_vec(), spare: vec![], last: None };
+        let mut two = TwoStep { secret: b"12345678901234567890".to_vec(), spare: vec![], used: vec![] };
         let spare = two.new_spare();
         let right = format!("{:06}", code(&two.secret, now() / STEP));
         assert!(matches!(s.check([1; 16], &two, &right), Checked::Right(_)));

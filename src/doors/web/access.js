@@ -116,7 +116,6 @@ const GRANTS = { read: "Read", readWrite: "Read and write", dbAdmin: "Manage onl
 /** `u`: { user, db }. Someone who changes their own stays signed in. */
 const newPassword = u => ask(isMe(u) ? "Change your password" : `New password for ${esc(u.user)}`, `${secretField(true, "New password")}<p class="help">Programs that sign in as ${isMe(u) ? "you" : "this user"} need the new password for their next connection.</p>`, "Change password", async f => {
   await cmd(u.db, { updateUser: u.user, pwd: f.get("pwd") });
-  if (isMe(u)) await api("signin", { user: u.user, db: u.db, pwd: f.get("pwd") }); // the change has ended this sign-in
   say("Password changed.");
 });
 const isMe = u => u.user === ME.user && u.db === ME.db;
