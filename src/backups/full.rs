@@ -249,8 +249,8 @@ pub(super) fn make_room(k: &Keeper, srv: &Server, a: &Archive, line: &str, makin
 /// Which full backup is the oldest that has to stay, so that any moment of the last `keep` milliseconds can be brought back. `each`: how often
 /// one is made. None: all do.
 ///
-/// After a leap of the clock all seem old, and so they do when the server was off for long. So no gap between two of them counts for more than there
-/// should be, and time that the clock has gone through twice counts once. Then more stays than needed, until there is enough of what is new.
+/// After a leap of the clock all seem old, and so they do when the server was off for long. So a gap between two of them that is far longer than it
+/// should be counts for one interval, and time that the clock has gone through twice counts once. Then more stays than needed, until there is enough of what is new.
 /// `made`: also the time in the log, in milliseconds, which never goes back. Where it hardly went on between two of them, the clock had only been behind.
 fn oldest(made: &[(i64, i64)], now: i64, keep: i64, each: i64) -> Option<usize> {
     let (mut age, mut first) = (0, now);
@@ -258,7 +258,7 @@ fn oldest(made: &[(i64, i64)], now: i64, keep: i64, each: i64) -> Option<usize> 
         let (wall, log) = made[i];
         let gap = (first - wall).max(0);
         let back = made.get(i + 1).is_some_and(|n| log > 0 && n.1 - log < each / 2 && n.0 - wall > each * 3 / 2);
-        age += if back { 0 } else { gap.min(each) };
+        age += if back { 0 } else if gap > 2 * each { each } else { gap };
         first = first.min(wall);
         age >= keep
     })

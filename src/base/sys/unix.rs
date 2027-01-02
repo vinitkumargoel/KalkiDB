@@ -94,8 +94,17 @@ pub fn is_read_only(m: &std::fs::Metadata) -> bool {
 }
 /// Runs a program in the place of this one. Returns only if that fails.
 pub fn again(program: std::path::PathBuf, name: std::ffi::OsString, args: std::env::ArgsOs) -> io::Error {
-    use std::os::unix::process::CommandExt;
-    std::process::Command::new(program).arg0(name).args(args).exec()
+    use std::os::unix::ffi::OsStringExt;
+    let text = |s: std::ffi::OsString| std::ffi::CString::new(s.into_vec()).map_err(io::Error::from);
+    let (program, args) = match (text(program.into()), std::iter::once(name).chain(args).map(text).collect::<io::Result<Vec<_>>>()) {
+        (Ok(p), Ok(a)) => (p, a),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    let all: Vec<*const libc::c_char> = args.iter().map(|a| a.as_ptr()).chain([std::ptr::null()]).collect();
+    // (the exec() of the standard library has closed connections end the process again first, and others may still write to one)
+    // SAFETY: both are strings that end with a 0, and so does the list end.
+    unsafe { libc::execv(program.as_ptr(), all.as_ptr()) };
+    io::Error::last_os_error()
 }
 
 /// Creates or empties a file only this user can read.
