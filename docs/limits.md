@@ -137,7 +137,7 @@ What a 4-core machine with 16 GB does when far more is asked of it than it can d
 - **Open cursors** have no fixed limit. Where MongoDB would keep them all, the ones that have been idle longest are ended when a command would otherwise fail for lack of memory; their clients get code 43.
 - **Transactions:** `maxConcurrentMultiDocumentTransactions` is obeyed. One more is refused with an error that drivers try again.
 - **Wrong passwords:** after 10 for one name from one address within a minute, each further one for that name waits 1 to 2 seconds before it is looked at, a right one too. After 30 from the
-  address for any names, 2 for a name are enough. After 100, all names that have not signed in there within a day share 10 tries a second. Who has signed in there waits
+  address for any names, 2 for a name are enough. All names that have not signed in there within a day then share 10 tries a second, and after 100 they share 4. Who has signed in there waits
   less than a second, and only for wrong ones of the same name. Other addresses notice nothing of it. Behind a proxy or NAT all have one address, so give what must always get in one of its own, or [name the proxy](tunnels.md).
 - **A limit on a process's memory** (`ulimit -v`, `RLIMIT_DATA`) is a poor fit: each running command reserves a stack of 16 MB and uses little of it. Use a control group, as containers do.
   The server counts them, so large queries go to disk earlier there, or end with code 292 when many run at once.

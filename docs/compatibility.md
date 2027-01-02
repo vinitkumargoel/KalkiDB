@@ -61,7 +61,12 @@ wildcard indexes and covered queries.
 MongoDB stores up to 1,000 readings of a time series together, in a bucket. KalkiDB stores each reading by itself and compresses the data files instead ([how](compression.md#time-series)). Clients notice this only here:
 
 - **`mongodump` and `mongorestore`** copy buckets (`rawData: true`). KalkiDB makes them for whoever reads that way, and takes them apart when they are written, so backups go from MongoDB to KalkiDB, from KalkiDB to MongoDB and back
-  with all readings. `find`, `aggregate`, `count`, `distinct` and `insert` know `rawData`. To change, delete or explain buckets is refused with code 72, as is `listIndexes` with `rawData`.
+  with all readings. `find`, `aggregate`, `count`, `distinct`, `insert` and `createIndexes` know `rawData`, and `update` and `delete` for one bucket by its `_id`. To change
+  or delete buckets in any other way, or to explain that, is refused with code 72, as is `listIndexes` with `rawData`.
+- **Continuous sync from MongoDB 9**, and `mongorestore --oplogReplay`, send what changes in a bucket, not the readings. To follow that, KalkiDB keeps each bucket it was given beside the readings, in
+  `config.seriesBuckets.<UUID of the time series>`. It costs about as much disk as the buckets have in MongoDB, and goes when the time series is dropped. When the sync is over and nothing will be replayed
+  any more, the collection can be dropped. A time series that an older version of KalkiDB restored has no such buckets, and a change to one of them is refused: restore it again before the sync begins.
+- **From KalkiDB to MongoDB** a time series goes with `mongodump` without `--oplog`. The oplog of KalkiDB tells of single readings, which MongoDB does not take for a time series.
 - **Changing the metadata of very many readings** (`updateMany` on the `metaField`) takes as long as in an ordinary collection, about 3 seconds for a million readings, and deleting half of them 0.7. MongoDB changes whole buckets, in 0.1 and 0.2 seconds.
 - **`collStats`** has no numbers about buckets, such as `bucketCount`.
 

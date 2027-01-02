@@ -59,7 +59,14 @@ pub(super) fn manage(srv: &Arc<Server>, sess: &mut Session, by: &str, body: &[u8
     let mut files = Files::new(srv);
     match what {
         "buckets" => {
-            buckets(&mut files, may, o)
+            buckets(&mut files, may, o)?;
+            // how much is stored in all is for those who see all of it
+            if may_read(srv, sess, body).is_ok() {
+                let u = files.blobs().usage();
+                o.i64("live", u.live as i64);
+                o.i64("used", u.used as i64);
+            }
+            Ok(())
         }
         "list" => list(&mut files, may, bucket, text("prefix"), text("after"), opt_bool(body, "flat", false), o),
         "find" => {
@@ -197,9 +204,6 @@ fn buckets(files: &mut Files, may: &May, o: &mut Vec<u8>) -> Res<()> {
     let makes = may.does(Act::CreateBucket, "", "");
     o.bool("writes", makes);
     o.bool("opens", makes && may.opens(""));
-    let u = files.blobs().usage();
-    o.i64("live", u.live as i64);
-    o.i64("used", u.used as i64);
     Ok(())
 }
 /// A folder is what keys have in common up to a slash. `flat`: there are none, and what is in them comes too.

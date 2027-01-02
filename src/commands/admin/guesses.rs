@@ -1,8 +1,8 @@
 //! Wrong passwords by address and name. Whoever sends many has to wait before the next one is even looked at: if only the refusal came late,
 //! many connections at a time would get round the wait, and a quick answer would tell which password was right. Each name has a turn of its own,
 //! whether there is such a user or not, so that those who guess at one name, or at thousands that don't exist, take no turn from anyone else at
-//! the same address. What they do together: a name there has fewer tries that cost nothing, and once there were very many, all names that have
-//! not signed in there lately share turns. Those are short, or one password could be tried on every user at full speed. Nobody elsewhere notices.
+//! the same address. What they do together: a name there has fewer tries that cost nothing, and all names that have not signed in there lately
+//! share turns, or one password could be tried on every user at full speed. Nobody elsewhere notices.
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::net::IpAddr;
@@ -15,9 +15,11 @@ const FREE: u32 = 10;
 const FREE_THERE: u32 = 2;
 const MANY: u32 = 30;
 const WHILE: Duration = Duration::from_secs(60);
-/// After so many, the names that are not known there have this pause between two of all of them.
+/// After MANY, the names that are not known there have this pause between two of all of them, and after so many a longer one. Not much longer:
+/// someone else there who signs in for the first time has to get a turn among those who guess before PATIENCE ends.
 const VERY_MANY: u32 = 100;
 const SHARED: Duration = Duration::from_millis(100);
+const SHARED_LONG: Duration = Duration::from_millis(250);
 /// The longest pause between two in milliseconds, for most names and for a user who has signed in from there within LATELY. Not more: someone at
 /// the same address may send wrong ones for this very name, and who has the right one waits with them.
 const LONGEST: u64 = 2000;
@@ -71,7 +73,12 @@ impl All {
         let known = self.good.get(&key).is_some_and(|t| t.elapsed() < LATELY);
         let there = self.of_late(&every).map_or(0, |w| w.n);
         let of_name = self.of_late(&key).filter(|_| own).map_or(Duration::ZERO, |w| pause(w.n, known, there >= MANY));
-        let shared = if known || there < VERY_MANY { Duration::ZERO } else { SHARED };
+        let shared = match there {
+            _ if known => Duration::ZERO,
+            0..MANY => Duration::ZERO,
+            MANY..VERY_MANY => SHARED,
+            _ => SHARED_LONG,
+        };
         let waits = [(key, of_name), (every, shared)];
         let now = Instant::now();
         let left = waits.iter().filter(|w| !w.1.is_zero()).map(|(k, p)| (self.wrong[k].turn + *p).saturating_duration_since(now)).max().unwrap_or_default();
@@ -194,17 +201,20 @@ mod tests {
         assert_eq!((arrives(other, "bob@admin"), arrives(at, "ann@admin")), (Ok(()), Ok(())));
         // thousands of names that nobody has leave others there short turns, and a few mistakes are enough then
         judged(at, "eve@admin", true);
-        (0..5000).for_each(|i| judged(at, &format!("x{i}@admin"), false));
+        (0..MANY - 16).for_each(|i| judged(at, &format!("x{i}@admin"), false));
         assert!(arrives(at, "ann@admin").unwrap_err() <= SHARED);
+        (0..5000).for_each(|i| judged(at, &format!("x{i}@admin"), false));
+        let wait = arrives(at, "ann@admin").unwrap_err();
+        assert!(wait > SHARED && wait <= SHARED_LONG);
         let begun = Instant::now();
         (0..FREE_THERE).for_each(|_| {
             assert_eq!(here(at, "ann@admin", true), Ok(()));
             judged(at, "ann@admin", false);
         });
         assert_eq!(here(at, "ann@admin", true), Ok(()));
-        assert!(begun.elapsed() >= 3 * SHARED);
+        assert!(begun.elapsed() >= 3 * SHARED_LONG);
         judged(at, "ann@admin", false);
-        assert!(arrives(at, "ann@admin").unwrap_err() > SHARED);
+        assert!(arrives(at, "ann@admin").unwrap_err() > SHARED_LONG);
         judged(at, "ann@admin", true);
         assert!(arrives(at, "ann@admin").is_ok());
         // who has signed in there has no part in those turns

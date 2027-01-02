@@ -50,7 +50,7 @@ n = len(looked) - a
 known, late = [sign_in("boss") for _ in range(3)], sign_in("late")
 over.set()
 [t.join() for t in all_]
-check(n <= 70, f"one address gets {n} tries in 5 s, each for another user")
+check(n <= 30, f"one address gets {n} tries in 5 s, each for another user")
 check(all(isinstance(k, float) and k < 2 for k in known), f"who has signed in there lately waits for nothing: {known}")
 check(isinstance(late, float), f"who has not gets in too: {late}")
 t = time.time()
