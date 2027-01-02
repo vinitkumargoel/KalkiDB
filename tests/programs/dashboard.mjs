@@ -3842,6 +3842,26 @@ const tests = {
     await ended(p);
   },
 
+  async "a secondary shows its documents and offers no changes"() {
+    const first = await serve("--replSet", "r"), second = await serve("--replSet", "r"), p = await open(first), at = s => `127.0.0.1:${s.port}`;
+    await p.waitForSelector("main .head h1");
+    p.refused = true;   // the set has no members yet
+    await p.run(`{ replSetInitiate: { _id: "r", members: [{ _id: 0, host: "${at(first)}" }] } }`);
+    await p.waitForFunction(async () => (await look("admin", { hello: 1 })).isWritablePrimary, null, { timeout: 20000 });
+    await p.run(`{ replSetReconfig: { _id: "r", version: 2, members: [{ _id: 0, host: "${at(first)}" }, { _id: 1, host: "${at(second)}", priority: 0 }] } }`);
+    await p.run('{ insert: "orders", documents: [{ _id: 1, status: "paid" }, { _id: 2, status: "open" }], writeConcern: { w: 2, wtimeout: 30000 } }', "shop");
+    const q = await open(second);
+    await q.waitForSelector("main .head h1");
+    for (const tab of ["", "/search", "/pipeline", "/fields", "/indexes", "/details"]) {
+      await q.screen("collections/shop/orders" + tab);
+      await q.waitForSelector(".x-head :text('Read only')");
+      same([tab, await q.locator("main .say.bad:visible").count(), await q.locator("main button:visible").evaluateAll(all => all.map(b => b.innerText.trim()).filter(t => /^(Add document|New index|New search index|Add rules|Delete)/.test(t)))], [tab, 0, []]);
+    }
+    await q.screen("collections/shop/orders");
+    same(await q.locator("tr[data-row]").count(), 2);
+    await ended(q); await ended(p);
+  },
+
   async "a sharded cluster from its router"() {
     const config = await serve("--configsvr", "--replSet", "config"), shard = await serve("--shardsvr", "--replSet", "a");
     const router = await serve("--configdb", `config/127.0.0.1:${config.port}`);
