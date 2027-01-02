@@ -154,7 +154,7 @@ const act = async (name, arg, b) => { try { await ACT[name](arg, b) } catch (e) 
 const HARMLESS = new Set(["copy", "search", "connect", "account", "aboutserver", "fold", "menu", "cancel"]);
 document.addEventListener("click", e => {
   const b = e.target.closest('[data-act],a[href^="#"],button:not([type=button])');
-  if (!b || b.disabled || HARMLESS.has(b.dataset.act) || b.closest("#side,#dlg") || pop.contains(b) && side.contains(popFrom) || !unsaved()) return;
+  if (!b || b.disabled || HARMLESS.has(b.dataset.act) || b.closest("#side,#dlg") || pop.contains(b) && side.contains(popFrom) || !unsaved() && !(keptForm() && (b.hash || b.closest(".tabs,.top")))) return;
   e.preventDefault(); e.stopPropagation();
   leaveSide(() => b.dataset.act ? act(b.dataset.act, b.dataset.arg, b) : b.hash ? location.hash = b.hash : b.form?.requestSubmit());
 }, true);
@@ -172,12 +172,12 @@ document.addEventListener("input", e => { if (e.target.id === "treeq") sift(e.ta
 for (const t of ["pointermove", "pointerdown"]) document.addEventListener(t, e => point(e.target, e.clientX, e.clientY));
 document.addEventListener("click", e => { if (e.target.matches(".shell.open")) closeNav(true); if (e.target.id === "shade") leaveSide(); if (e.target === dlg && dlg.className) dlg.close() });
 addEventListener("hashchange", e => {
-  if (!unsaved()) return go();
+  if (!unsaved() && !keptForm()) return go();
   const to = location.hash; // Back, or an address typed by hand: it waits for the answer
   history.pushState(null, "", e.oldURL);
   leaveSide(() => { location.hash = to });
 });
-addEventListener("beforeunload", e => { if (unsaved()) e.preventDefault() });
+addEventListener("beforeunload", e => { if (unsaved() || keptForm()) e.preventDefault() });
 let wide = innerWidth;
 addEventListener("resize", () => { if (wide !== innerWidth) { wide = innerWidth; $$(".chart").forEach(chart) } });
 
