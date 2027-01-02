@@ -738,8 +738,9 @@ fn tell(srv: &Server, part: &SessionPart, at: u64, shards: &[String]) -> bool {
     });
     // (one that has been removed from the cluster has nothing of it any more)
     let all = send(srv, shards, Duration::from_secs(10), &b).iter().all(|r| r.as_ref().err().is_none_or(|e| e.code == SHARD_NOT_FOUND));
-    if all {
-        let note = state::one(&srv.db, DECIDED, &hex(part)).ok().flatten().filter(|d| opt_bool(d, "stays", false)).map(|d| {
+    // (one that can't be read now stays: it may have to)
+    if all && let Ok(note) = state::one(&srv.db, DECIDED, &hex(part)) {
+        let note = note.filter(|d| opt_bool(d, "stays", false)).map(|d| {
             doc(|o| {
                 iter(&d).filter(|e| e.key != b"told").for_each(|e| o.el(&e));
                 o.i64("told", now_ms());

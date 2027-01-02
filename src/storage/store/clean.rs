@@ -5,7 +5,7 @@ use crate::base::err::*;
 use crate::base::fail;
 use crate::base::{waits, work};
 use crate::storage::{gate, mvcc};
-use crate::storage::log::{DEL, Log, PATCH, PUT};
+use crate::storage::log::{DEL, Log, PATCH, PUT, Rec};
 use crate::types::bson::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -372,6 +372,9 @@ impl Db {
                 c.give_way();
             }
         }
+        if round.off < round.end && round.bad.is_some() {
+            self.move_known(slot, round.off)?;
+        }
         let mut bad = round.bad;
         if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {
             // (what a damaged record took up is not known, so the count was not right)
@@ -437,22 +440,56 @@ impl Db {
             // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
             if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
                 round.bad.get_or_insert(off);
-            } else if live {
-                let to = self.log.keep(PUT, c.id, r.rid, d.at(&self.log, r.rid, off))?;
-                d.0.ids.moved(r.rid, to);
-                d.0.moved += 1;
-                self.log.dead(off);
-                // the copy has its small changes in it
-                d.unpatch(&self.log, r.rid, off, false);
-            } else if patch {
-                let to = self.log.keep_patch(c.id, r.rid, r.patch())?;
-                d.0.patched.insert(r.rid, to);
-                d.0.moved += 1; // what is saved of the collection has the old place
-                self.log.dead(off);
+            } else if live || patch {
+                self.move_one(c, d, off, &r)?;
             } else if r.kind == DEL && !round.oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && round.marked.insert((c.id, r.rid)) {
                 self.log.keep(DEL, c.id, r.rid, &[])?;
             }
             round.off += r.size;
+        }
+        Ok(true)
+    }
+    /// Copies what is in use behind a record whose length can't be right. Nobody can go on from there, but the collections know where theirs are.
+    fn move_known(&self, slot: usize, from: u64) -> Res<()> {
+        let here = |off: u64| off >= from && (off / crate::storage::log::SEG) as usize == slot;
+        for c in self.colls() {
+            let mut left: Vec<(u64, u32)> = {
+                let d = c.read();
+                let patched = d.patched.iter().map(|(rid, p)| (*p, *rid));
+                d.ids.all().filter_map(|r| Some((d.ids.off(r)?, r))).chain(patched).filter(|x| here(x.0)).collect()
+            };
+            left.sort_unstable();
+            for some in left.chunks(64) {
+                let mut d = c.write();
+                if c.is_dropped() {
+                    break; // (a later round finds them in the one that it is now)
+                }
+                for &(off, rid) in some {
+                    let Some(r) = self.log.step(off).filter(|r| r.coll == c.id && r.rid == rid && self.log.intact(off)) else { continue };
+                    self.move_one(&c, &mut d, off, &r)?;
+                }
+                drop(d);
+                c.give_way();
+            }
+        }
+        Ok(())
+    }
+    /// Copies a record if it is in use. Says whether it is.
+    fn move_one(&self, c: &Coll, d: &mut Data, off: u64, r: &Rec) -> Res<bool> {
+        if r.kind == PUT && d.ids.off(r.rid) == Some(off) {
+            let to = self.log.keep(PUT, c.id, r.rid, d.at(&self.log, r.rid, off))?;
+            d.0.ids.moved(r.rid, to);
+            d.0.moved += 1;
+            self.log.dead(off);
+            // the copy has its small changes in it
+            d.unpatch(&self.log, r.rid, off, false);
+        } else if r.kind == PATCH && d.patched.get(&r.rid) == Some(&off) {
+            let to = self.log.keep_patch(c.id, r.rid, r.patch())?;
+            d.0.patched.insert(r.rid, to);
+            d.0.moved += 1; // what is saved of the collection has the old place
+            self.log.dead(off);
+        } else {
+            return Ok(false);
         }
         Ok(true)
     }

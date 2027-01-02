@@ -258,7 +258,10 @@ impl<'a> Boss<'a> {
         shard_hosts(self.srv)
     }
     pub fn route(&self, ns: &str) -> Res<Route> {
-        Route::read(ns, &doc(|o| put_routing(self.srv, ns, o).unwrap_or(())))
+        // (what can't be read is no collection without a shard key)
+        let mut read = Ok(());
+        let d = doc(|o| read = put_routing(self.srv, ns, o));
+        read.and_then(|_| Route::read(ns, &d))
     }
     pub fn sharded(&self, ns: &str) -> Res<Table> {
         self.route(ns)?.table.filter(|t| !t.whole).map_or_else(|| err(NAMESPACE_NOT_SHARDED, format!("Command not supported on unsharded collection {ns}")), Ok)
