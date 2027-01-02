@@ -372,9 +372,9 @@ impl Db {
                 c.give_way();
             }
         }
-        // (after a damaged length the walk may go on at a wrong place, and pass others over)
-        if let Some(off) = round.bad {
-            self.move_known(slot, off)?;
+        // (after a damaged length, also of one that is not in use any more, the walk goes on at a wrong place, and passes others over)
+        if round.bad.is_some() {
+            self.move_known(slot)?;
         }
         let mut bad = round.bad;
         if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {
@@ -450,9 +450,9 @@ impl Db {
         }
         Ok(true)
     }
-    /// Copies what is in use behind a record whose length can't be right. Nobody can go on from there, but the collections know where theirs are.
-    fn move_known(&self, slot: usize, from: u64) -> Res<()> {
-        let here = |off: u64| off >= from && (off / crate::storage::log::SEG) as usize == slot;
+    /// Copies what is still in use of a segment that nobody can walk through, as the length of a record can't be right. The collections know where theirs are.
+    fn move_known(&self, slot: usize) -> Res<()> {
+        let here = |off: u64| (off / crate::storage::log::SEG) as usize == slot;
         for c in self.colls() {
             let mut left: Vec<(u64, u32)> = {
                 let d = c.read();
