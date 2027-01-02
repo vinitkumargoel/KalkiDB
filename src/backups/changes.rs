@@ -474,7 +474,7 @@ impl Finding<'_> {
         // (asked for first: what another member begins from now on has the number that this one would take)
         let vault = &self.archive.vault;
         let name = format!("{}-", crate::base::hash::hex(&own));
-        let mut last = 0;
+        let (mut last, mut there) = (0, vec![]);
         for g in vault.place.groups("lines/")? {
             let Some(n) = g.strip_prefix(&name).and_then(|n| n.parse::<u64>().ok()) else { continue };
             // In a directory a line is there a moment before what it is about. Whoever takes the next number then begins another one beside it. With the same
@@ -482,9 +482,15 @@ impl Finding<'_> {
             let none = |e: io::Error| e.kind() == io::ErrorKind::NotFound;
             if !vault.place.get(&format!("lines/{g}/about")).is_err_and(none) || !vault.place.groups(&format!("lines/{g}/"))?.is_empty() {
                 last = last.max(n);
+                there.push(g);
             }
         }
-        let lines = self.archive.lines()?;
+        let mut lines = self.archive.lines()?;
+        if self.srv.repl.as_ref().is_some_and(|r| r.several()) && there.iter().any(|g| !lines.iter().any(|l| l.id == *g)) {
+            // (another member may be about to write what says whose it is)
+            std::thread::sleep(crate::backups::writer::SURE);
+            lines = self.archive.lines()?;
+        }
         let mine: Vec<&Line> = lines.iter().filter(|l| l.set == own).collect();
         if let Some(l) = mine.last() {
             if set.is_none() {
