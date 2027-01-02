@@ -11,6 +11,8 @@ const CAN = [
   ["manage", "Manage indexes", ["createIndex", "dropIndex", "createCollection", "collMod"]],
   ["drop", "Drop collections", ["dropCollection"]],
 ];
+/** Boxes that one often wants together. */
+const SETS = [["Read only", ["read"]], ["Add only", ["insert"]], ["Read and write", ["read", "insert", "update", "remove"]], ["Everything", CAN.map(c => c[0])]];
 /** The same for the narrow heads of the panel. */
 const SHORT = { read: "Read", insert: "Insert", update: "Update", remove: "Delete", manage: "Indexes", drop: "Drop" };
 /** These make sense for a whole database only. */
@@ -39,11 +41,11 @@ async function loadRoles() {
 const holders = r => (D.users || []).filter(u => u.roles.some(x => same(x, r)));
 
 // ---- the page ----
-const roleTabs = now => `<div class="tabs" role="tablist">${[["users", "Users"], ["roles", "Roles"]].map(([k, t]) => `<button type="button" role="tab" data-act="usertab" data-arg="${k}" aria-selected="${k === now}">${t}</button>`).join("")}</div>`;
+const roleTabs = now => `<div class="tabs" role="tablist">${[["users", "Users"], ["roles", "Roles"], ["reach", "Who can reach what"]].map(([k, t]) => `<button type="button" role="tab" data-act="usertab" data-arg="${k}" aria-selected="${k === now}">${t}</button>`).join("")}</div>`;
 /** What a role allows, a line for each place: where, and what there. */
 const lines = (r, most = 3) => { const all = [...r.privileges.map(p => [p.resource.collection ? "collections" : p.resource.cluster ? "server" : "databases", placeName(p.resource), words(p), p.actions.join(", ")]), ...r.roles.map(x => ["shield", named(x), "All that this role allows", ""])]; return all.length ? `<ul class="r-lines">${all.slice(0, most).map(([k, place, can, title]) => `<li>${sign(k)}<b>${esc(place)}</b><span class="help" title="${esc(title)}">${esc(can)}</span></li>`).join("")}${all.length > most ? `<li class="help">and ${num(all.length - most)} more</li>` : ""}</ul>` : '<span class="help">None</span>' };
 const faces = all => all.length ? `<span class="r-faces" title="${esc(all.map(u => u.user).join(", "))}">${all.slice(0, 3).map(u => face(u.user)).join("")}<span>${many(all.length, "user")}</span></span>` : '<span class="help">Nobody</span>';
-const does = i => [{ text: "Edit", act: "editrole", arg: i, sign: "edit" }, "-", { text: "Delete role", act: "delrole", arg: i, sign: "trash", danger: true }];
+const does = i => [{ text: "Edit", act: "editrole", arg: i, sign: "edit" }, { text: "Make a copy", act: "copyrole", arg: i, sign: "copy" }, "-", { text: "Delete role", act: "delrole", arg: i, sign: "trash", danger: true }];
 const what = r => [...r.privileges.map(p => `${placeName(p.resource)}: ${words(p).toLowerCase()}`), ...r.roles.map(x => `Includes ${named(x)}`)];
 function rolesPage() {
   const all = D.roles;
@@ -57,7 +59,7 @@ V.roles = { under: "users", load: () => V.users.load(), html: rolesPage };
 function openRole(i, tr) {
   const r = D.roles[i], users = holders(r);
   openSide(esc(r.role), `<p class="help">Defined on the database ${esc(r.db)}.</p>
-<div class="row r-manage">${btn("editrole", "Edit", "", i)}${btn("delrole", "Delete", "danger", i)}</div>
+<div class="row r-manage">${btn("editrole", "Edit", "", i)}${btn("copyrole", "Make a copy", "", i)}${btn("delrole", "Delete", "danger", i)}</div>
 <section><h3>Allows</h3>${r.privileges.some(editable) ? table(["Where", ...CAN.map(c => SHORT[c[0]])], r.privileges.filter(editable).map(p => `<tr><td><b>${esc(placeName(p.resource))}</b></td>${CAN.map(([, , a]) => `<td>${p.actions.includes(a[0]) ? `<span class="ok">${icon("ok")}<span class="hidden">Yes</span></span>` : '<span class="help">–</span>'}</td>`).join("")}</tr>`), "", "wideonly a-matrix") : ""}${r.privileges.filter(p => !editable(p) || /other/.test(words(p))).map(p => `<div class="r-line">${sign(p.resource.cluster ? "server" : "databases")}<b>${esc(placeName(p.resource))}</b><span class="help mono">${esc(p.actions.join(", "))}</span></div>`).join("")}${r.privileges.length ? "" : '<p class="help">Nothing of its own.</p>'}</section>
 ${r.roles.length ? `<section><h3>Includes</h3><div class="row">${r.roles.map(x => `<span class="tag mono">${esc(named(x))}</span>`).join("")}</div></section>` : ""}
 <section><h3>Users</h3>${users.length ? `<div class="r-users">${users.map(u => `<span class="named">${face(u.user)}<b>${esc(u.user)}</b></span>`).join("")}</div>` : `<p class="help">Nobody yet. Give it to someone with “Edit access” on the Users tab.</p>`}</section>`, tr.closest("tr"));
@@ -71,14 +73,16 @@ function permission(p, db) {
   const n = ++rows, has = new Set(p?.actions || ["find"]), on = CAN.filter(([, , a]) => has.has(a[0])), claimed = new Set(on.flatMap(c => c[2])), extra = p ? p.actions.filter(a => !claimed.has(a)) : [];
   const own = db !== "admin", at = own ? db : p ? p.resource.db || EVERY_DB : "", coll = p?.resource.collection || "";
   return `<div class="r-priv" data-had="${esc(JSON.stringify(p?.actions || []))}"><div class="r-place"><label>Database<input name="pdb" list="r-dbs" value="${esc(at)}" placeholder="Name" autocomplete="off" spellcheck="false" ${own ? "readonly" : ""}></label><label>Collection<input name="pcoll" list="r-colls${n}" value="${esc(coll)}" placeholder="All collections" autocomplete="off" spellcheck="false"></label><button type="button" class="only" data-act="dropperm" aria-label="Remove this permission">${sign("close")}</button><datalist id="r-colls${n}">${collOptions(at)}</datalist></div>
+<div class="r-sets"><span class="help">Quick sets</span><div class="seg" role="group" aria-label="Quick sets">${SETS.map(([t, all]) => `<button type="button" data-act="permset" data-arg="${all.join()}" aria-pressed="${all.join() === on.map(c => c[0]).join()}">${t}</button>`).join("")}</div></div>
 <div class="r-can" role="group" aria-label="What may be done">${CAN.map(([k, t]) => `<label class="check"><input type="checkbox" name="can-${k}" ${on.some(c => c[0] === k) ? "checked" : ""}><span>${t}</span></label>`).join("")}</div>
 ${extra.length ? `<label class="check"><input type="checkbox" name="pextra" value="${esc(JSON.stringify(extra))}" checked><span>Keep ${many(extra.length, "other action")}<span class="help mono">${esc(extra.join(", "))}</span></span></label>` : ""}</div>`;
 }
-function roleForm(r) {
+/** `copy`: the same, for a new role that starts as this one is. */
+function roleForm(r, copy) {
   const db = r?.db || "admin", mine = r?.privileges.filter(editable) || [], rest = r?.privileges.filter(p => !editable(p)) || [];
-  const others = D.roles.filter(x => !(r && same(x, r)) && (db === "admin" || x.db === db)), unknown = (r?.roles || []).filter(x => !others.some(o => same(o, x)));
+  const others = D.roles.filter(x => !(r && !copy && same(x, r)) && (db === "admin" || x.db === db)), unknown = (r?.roles || []).filter(x => !others.some(o => same(o, x)));
   const include = [...others, ...unknown];
-  return `<div class="a-sheet">${r ? "" : '<label>Name<input name="role" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100" placeholder="ordersReader" required></label>'}
+  return `<div class="a-sheet">${r && !copy ? "" : `<label>Name<input name="role" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="100" placeholder="ordersReader" value="${copy ? esc(`${r.role.slice(0, 95)}Copy`) : ""}" required></label>`}
 <fieldset class="a-block"><legend>Permissions</legend><p class="help">Leave the collection empty for every collection of the database. A database or collection doesn't have to exist yet.</p><div class="r-privs">${(mine.length ? mine : r ? [] : [null]).map(p => permission(p, db)).join("")}</div><div>${btn("addperm", "Add permission", "small", db)}</div>
 <datalist id="r-dbs"><option value="${EVERY_DB}"></option>${D.dbs.filter(d => !HIDDEN.has(d)).map(d => `<option value="${esc(d)}"></option>`).join("")}</datalist></fieldset>
 ${rest.length ? `<fieldset class="a-block"><legend>Other permissions</legend><p class="help">Made with mongosh or by another program. Untick one to remove it.</p>${rest.map(p => `<label class="check"><input type="checkbox" name="rest" value="${esc(JSON.stringify(p))}" checked><span>${esc(placeName(p.resource))}<span class="help mono">${esc(p.actions.join(", "))}</span></span></label>`).join("")}</fieldset>` : ""}
@@ -108,7 +112,13 @@ function roleFrom(form) {
   if (!privileges.length && !roles.length) throw Error("Add a permission, or include another role.");
   return { privileges, roles };
 }
-const sheet = (title, r, yes, done) => ask(title, roleForm(r), yes, () => done($("form", dlg)), "main", { shape: "sheet" });
+/** A role as lines of what it comes to. */
+const roleLines = r => [...r.privileges.map(p => [placeName(p.resource), words(p).toLowerCase()]), ...r.roles.map(x => [`Role ${named(x)}`, "all that it allows"])];
+function sheet(title, r, yes, done, copy) {
+  ask(title, roleForm(r, copy) + sumBox, yes, () => done($("form", dlg)), "main", { shape: "sheet" });
+  startSum({ title: "What this role allows", none: r && !copy ? "Fill in the form to see it." : "Nothing yet. Choose a database above.", before: r && !copy ? roleLines(r) : null, read: (_, form) => roleLines(roleFrom(form)), notes: all => all.some(([p]) => p.startsWith(EVERY_DB)) ? ["All databases also means those that are made later."] : [] });
+}
+const markSets = box => { const on = CAN.filter(([k]) => $(`[name=can-${k}]`, box).checked).map(c => c[0]).join(); $$("[data-act=permset]", box).forEach(b => b.setAttribute("aria-pressed", b.dataset.arg === on)) };
 
 // ---- the part of the form of a user ----
 /** `s`: the roles of the user as rolesIn() sorts them. Those of one's own get a box here and leave s.other. */
@@ -136,6 +146,16 @@ Object.assign(ACT, {
     await formNames();
     sheet(`Edit ${esc(r.role)}`, r, "Save role", async form => { await cmd(r.db, { updateRole: r.role, ...roleFrom(form) }); closeSide(); await again(); say("Saved. It holds at once.") });
   },
+  copyrole: async i => {
+    const r = D.roles[i];
+    await formNames();
+    sheet(`Copy of ${esc(r.role)}`, r, "Create role", async form => {
+      const role = $("[name=role]", form).value.trim();
+      await cmd(r.db, { createRole: role, ...roleFrom(form) }); closeSide(); await again(); say(`Role ${role} created.`);
+    }, true);
+    $("[name=role]", dlg).select();
+  },
+  permset: (all, b) => { const box = b.closest(".r-priv"); for (const [k] of CAN) $(`[name=can-${k}]`, box).checked = all.split(",").includes(k); markSets(box) },
   delrole: i => {
     const r = D.roles[i], n = holders(r).length;
     sure(`Delete role ${esc(r.role)}?`, n ? `${many(n, "user")} ${n === 1 ? "loses" : "lose"} what it allows at once.` : "No user has it.", r.role, "Delete role", async () => { await cmd(r.db, { dropRole: r.role }); closeSide(); await again(); say("Role deleted.") });
@@ -143,7 +163,7 @@ Object.assign(ACT, {
   addperm: (db, b) => { const all = $(".r-privs", b.closest("fieldset")); all.insertAdjacentHTML("beforeend", permission(null, db)); $("[name=pdb]", all.lastElementChild).focus() },
   dropperm: (_, b) => b.closest(".r-priv").remove(),
 });
-document.addEventListener("input", e => { if (e.target.name === "pdb") $("datalist", e.target.closest(".r-priv")).innerHTML = collOptions(e.target.value.trim()) });
+document.addEventListener("input", e => { if (e.target.name?.startsWith("can-") && e.target.closest(".r-priv")) markSets(e.target.closest(".r-priv")); if (e.target.name === "pdb") $("datalist", e.target.closest(".r-priv")).innerHTML = collOptions(e.target.value.trim()) });
 
 return { roleTabs, loadRoles, customRoles, pickedRoles };
 })();
