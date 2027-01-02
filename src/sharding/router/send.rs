@@ -167,18 +167,19 @@ pub(super) fn answers(sent: Asked) -> Vec<Res<Vec<u8>>> {
 /// The members of all these shards are asked at once which of them may be read from.
 pub(super) fn start_all(m: &Mesh, to: &[(&str, Vec<u8>)], reads: bool) -> Asked {
     let all: Vec<Res<Choice>> = to.iter().map(|(s, b)| choose(m, s, b, reads)).collect();
-    all.into_iter().zip(to).map(|(c, (s, b))| start_at(c?, s, b, &[])).collect()
+    all.into_iter().zip(to).map(|(c, (s, b))| start_at(c?, s, b, &[], to.len() > 1)).collect()
 }
 fn choose(m: &Mesh, shard: &str, body: &[u8], reads: bool) -> Res<Choice> {
     Ok(m.set(shard)?.choose(if reads && get(body, b"autocommit").is_none() { Want::of(body) } else { Want::PRIMARY }))
 }
-pub(super) fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool) -> Res<mesh::Sent> {
-    start_at(choose(m, shard, body, reads)?, shard, body, seqs)
+/// `more`: others get a part of the same command meanwhile.
+pub(super) fn start(m: &Mesh, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], reads: bool, more: bool) -> Res<mesh::Sent> {
+    start_at(choose(m, shard, body, reads)?, shard, body, seqs, more)
 }
-fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])]) -> Res<mesh::Sent> {
+fn start_at(c: Choice, shard: &str, body: &[u8], seqs: &[(&str, &[u8])], more: bool) -> Res<mesh::Sent> {
     let set = c.set.clone();
     let host = c.member(Instant::now() + mesh::PATIENCE)?;
-    let (body, first) = across::dress(shard, body);
+    let (body, first) = across::dress(shard, body, more);
     let mut s = set.send(&host, &body, seqs)?;
     s.first = first;
     Ok(s)

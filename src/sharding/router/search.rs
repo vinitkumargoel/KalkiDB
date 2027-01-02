@@ -52,7 +52,7 @@ pub(super) fn did_before(cx: &Cx, m: &Mesh, shards: &[&str], stmt: i32, meanwhil
         }
         m.put_common(o, "admin");
     });
-    let sent: Asked = shards.iter().map(|s| start(m, s, &b, &[], false)).collect();
+    let sent: Asked = shards.iter().map(|s| start(m, s, &b, &[], false, shards.len() > 1)).collect();
     // a shard that cannot be reached is not waited for twice
     if sent.iter().all(Res::is_ok) {
         meanwhile();
@@ -100,7 +100,7 @@ fn seek_at(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], 
         r.stamp(o);
         m.put_common(o, db);
     });
-    shards.iter().map(|s| start(m, s, &b, &[], false)).collect()
+    shards.iter().map(|s| start(m, s, &b, &[], false, shards.len() > 1)).collect()
 }
 /// The first of the documents they found, and its shard. None: there is none.
 pub(super) fn found(shards: &[String], how: &[u8], sent: Asked) -> Res<Option<(String, Vec<u8>)>> {
@@ -133,7 +133,7 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
             r.stamp(o);
             m.put_common(o, db);
         });
-        let d = start(m, to, &b, &[(list, stmt)], false)?.answer(LONG).and_then(mesh::good)?;
+        let d = start(m, to, &b, &[(list, stmt)], false, false)?.answer(LONG).and_then(mesh::good)?;
         match get(&d, b"writeErrors").and_then(|a| a.items().next()) {
             Some(e) => Err(mesh::stmt_error(&e)),
             None => Ok(d),
