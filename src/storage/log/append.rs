@@ -366,6 +366,7 @@ impl Log {
             t.since = s.ts;
         }
         t.last = s;
+        crate::base::clock::logged(s.ts);
         self.ts.store(s.ts, Release);
         Ok(Place { off, ts: s.ts, keep: self.oldest.load(Relaxed) < s.ts })
     }

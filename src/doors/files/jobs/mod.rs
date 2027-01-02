@@ -11,7 +11,7 @@ pub use run::{bucket_of, start};
 pub use who::Who;
 
 use super::{Card, Files, tags};
-use crate::base::clock::now_ms;
+use crate::base::clock::{dated, now_ms};
 use crate::base::cluster_part::{Part, part};
 use crate::base::err::*;
 use crate::base::hash::hex;
@@ -149,7 +149,7 @@ impl Job {
             state: State::Waits,
             why: String::new(),
             priority: 0,
-            at: now_ms(),
+            at: dated(),
             ended: 0,
             counts: Counts { all: -1, all_bytes: -1, ..Counts::default() },
             after: String::new(),

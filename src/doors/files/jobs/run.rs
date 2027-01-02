@@ -8,7 +8,7 @@ use super::super::list::Start;
 use super::super::tend::hurries;
 use super::super::{Card, Copied, Files};
 use super::{FAILED, JOBS, Job, KEPT, MOST_NAMED, State, all, find, forget, in_states, set};
-use crate::base::clock::now_ms;
+use crate::base::clock::{careful, now_ms};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -101,7 +101,7 @@ fn look_for_jobs(srv: &Arc<Server>) {
 }
 fn forget_old(srv: &Arc<Server>) -> Res<()> {
     let mut files = Files::lasting(srv);
-    for job in all(&mut files, &[State::Asks])?.iter().filter(|j| j.at < now_ms() - super::ASKS * super::DAY) {
+    for job in all(&mut files, &[State::Asks])?.iter().filter(|j| j.at < careful() - super::ASKS * super::DAY) {
         set(&mut files, &job.id, &[State::Asks], |o| {
             o.str("state", State::Stopped.word());
             o.str("why", "Nobody has said in time that it may begin.");
@@ -110,7 +110,7 @@ fn forget_old(srv: &Arc<Server>) -> Res<()> {
     }
     let old = doc(|o| {
         iter(&in_states(&[State::Done, State::Failed, State::Stopped])).for_each(|e| o.el(&e));
-        o.doc("ended", &doc(|o| o.date("$lt", now_ms() - KEPT * super::DAY)));
+        o.doc("ended", &doc(|o| o.date("$lt", careful() - KEPT * super::DAY)));
     });
     for d in find(&mut files, JOBS, &old, &[("_id", 1)], 100)? {
         forget(&mut files, opt_str(&d, "_id").unwrap_or(""))?;

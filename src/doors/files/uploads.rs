@@ -8,7 +8,7 @@ use super::room::{self, What};
 use super::which::Which;
 use super::list::gate;
 use super::{Card, Files, PARTS, locks, Piece, UPLOADS, place};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::base::hash::sha256;
 use crate::replication::files as others;
@@ -164,7 +164,7 @@ impl Drop for Held {
 /// The id of a new upload. It begins with the time, so that those of one key are in the order in which they began, and tells nothing else of
 /// the server, as it goes to whoever began it.
 fn new_id() -> Id {
-    let (now, mut id) = (now_ms(), random_bytes::<12>());
+    let (now, mut id) = (dated(), random_bytes::<12>());
     id[..4].copy_from_slice(&((now / 1000) as u32).to_be_bytes());
     id[4..6].copy_from_slice(&((now % 1000) as u16).to_be_bytes());
     id

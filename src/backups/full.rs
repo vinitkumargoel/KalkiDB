@@ -7,7 +7,7 @@ use crate::backups::files;
 use crate::backups::keeper::{Keeper, Reach, Told};
 use crate::backups::snapshot;
 use crate::backups::volumes::{self, Sender};
-use crate::base::clock::now_ms;
+use crate::base::clock::{careful, now_ms};
 use crate::base::err::*;
 use crate::base::report::say;
 use crate::commands::cmd::Server;
@@ -293,7 +293,7 @@ fn trim(k: &Keeper, srv: &Server, a: &Archive, line: &str, at_once: bool) -> Res
         }
     }
     for i in a.vault.place.list("files/")? {
-        if !used.contains(&i.name) && (theirs.contains(&i.name) || now_ms() - i.at > LOOSE) {
+        if !used.contains(&i.name) && (theirs.contains(&i.name) || careful() - i.at > LOOSE) {
             a.vault.place.delete(&i.name)?;
         }
     }

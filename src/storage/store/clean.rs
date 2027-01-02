@@ -189,7 +189,7 @@ impl Db {
     pub(super) fn recent(&self) -> u64 {
         match self.hours.load(Relaxed) {
             0 => u64::MAX,
-            h => self.log.seek(((crate::base::clock::now_ms() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
+            h => self.log.seek(((crate::base::clock::as_logged() / 1000).max(0) as u64).saturating_sub(h) << 32).0.saturating_sub(1),
         }
     }
     /// A member begins its first copy, or goes on with it, and will need the log from this segment on.

@@ -1,6 +1,6 @@
 //! Changes what is known of a file and leaves its content where it is: its type, headers, own words and tags.
 use super::{Card, Files, OBJECTS, locks, place_if, tags};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::types::bson::*;
 
@@ -46,7 +46,7 @@ pub(super) fn changed(old: &Card, change: &mut impl FnMut(&mut Card)) -> Res<Car
     if (&new.kind, &new.headers, &new.meta) != (&old.kind, &old.headers, &old.meta) {
         // (its tags are no part of what a lock keeps, as in S3)
         locks::check(old, false)?;
-        new.at = now_ms();
+        new.at = dated();
     }
     Ok(new)
 }

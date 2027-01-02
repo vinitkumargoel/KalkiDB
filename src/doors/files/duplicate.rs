@@ -1,7 +1,7 @@
 //! Copies of files, with a content of their own, for the dashboard and for jobs.
 use super::locks::Lock;
 use super::{Card, Files, room};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::*;
 use crate::base::hash::hex;
 use std::ops::ControlFlow;
@@ -43,7 +43,7 @@ impl Files {
         drop(room);
         // (a checksum of the parts says nothing of a file in one part)
         let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-        let new = Card { bucket: bucket.into(), key: key.into(), etag: hex(&md5), at: now_ms(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, far: None, lock: Lock::default(), ..old.clone() };
+        let new = Card { bucket: bucket.into(), key: key.into(), etag: hex(&md5), at: dated(), version: String::new(), order: 0, sums, part_sums: vec![], pieces, far: None, lock: Lock::default(), ..old.clone() };
         let put = if over { self.put(&new).map(|_| true) } else { self.put_new(&new) };
         if !matches!(put, Ok(true)) {
             self.let_go_unless_unclear(&new);

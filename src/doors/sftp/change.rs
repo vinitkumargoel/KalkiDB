@@ -4,7 +4,7 @@ use super::look::anything;
 use super::path::{self, Place};
 use super::talk::Talk;
 use super::wire::{Did, denied, failure, missing};
-use crate::base::clock::now_ms;
+use crate::base::clock::dated;
 use crate::base::err::{NO_MATCHING_DOCUMENT, WRITE_CONFLICT};
 use crate::base::hash::hex;
 use crate::base::report;
@@ -72,7 +72,7 @@ impl Talk {
                         return failure("There is a file or a folder of this name already.");
                     }
                     let empty = hex(&crate::base::hash::Md5::new().done());
-                    let card = Card { bucket: b.clone(), key: key.clone(), etag: empty, kind: FOLDER.into(), at: now_ms(), ..Card::default() };
+                    let card = Card { bucket: b.clone(), key: key.clone(), etag: empty, kind: FOLDER.into(), at: dated(), ..Card::default() };
                     if files.put_new(&card)? { Ok(()) } else { failure("There is a folder of this name already.") }
                 })
             }
@@ -279,7 +279,7 @@ fn copy(files: &mut Files, old: &Card, (bucket, key): At, over: bool) -> Did<boo
     drop(room);
     // (the checksum of an upload in parts is one of those parts)
     let sums = old.sums.iter().filter(|s| !s.1.contains('-')).cloned().collect();
-    let new = Card { bucket: bucket.into(), key: key.into(), pieces, etag: hex(&md5), sums, part_sums: vec![], version: String::new(), order: 0, at: now_ms(), far: None, ..old.clone() };
+    let new = Card { bucket: bucket.into(), key: key.into(), pieces, etag: hex(&md5), sums, part_sums: vec![], version: String::new(), order: 0, at: dated(), far: None, ..old.clone() };
     let done = if over { files.put(&new).map(|()| true) } else { files.put_new(&new) };
     if !matches!(done, Ok(true)) {
         files.let_go_unless_unclear(&new);

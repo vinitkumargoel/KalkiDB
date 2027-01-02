@@ -50,9 +50,7 @@ pub(super) struct Times {
     look: Duration,
 }
 /// For tests: all of it within seconds.
-pub(super) fn hurries() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
-}
+pub(super) use crate::base::clock::hurries;
 impl Times {
     pub(super) fn new() -> Times {
         let s = Duration::from_secs;

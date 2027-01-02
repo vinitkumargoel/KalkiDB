@@ -6,14 +6,12 @@
 //! file that is replaced or deleted stays as an old version, with its lock.
 use super::list::gate;
 use super::{Card, Files, Keep};
-use crate::base::clock::{Steady, civil, now_ms};
+use crate::base::clock::{self, civil};
 use crate::base::err::*;
-use crate::doors::web_server::lock;
 use crate::types::bson::*;
 use crate::types::date::{DAY, days};
 use std::borrow::Cow;
-use std::sync::{Mutex, PoisonError, RwLockReadGuard};
-use std::time::{Duration, Instant};
+use std::sync::{PoisonError, RwLockReadGuard};
 
 /// The code of the error that a version is locked.
 pub const LOCKED: i32 = 8003;
@@ -242,7 +240,7 @@ impl Files {
         let usual = Locks::of(&b)?.and_then(|l| l.usual).filter(|_| card.lock.until.is_none());
         Ok((held, keep, match usual {
             // (if the clock was set, the later of both times counts)
-            Some((mode, span)) => Cow::Owned(Card { lock: Lock { until: Some((mode, span.after(now_ms().max(now())))), ..card.lock }, ..card.clone() }),
+            Some((mode, span)) => Cow::Owned(Card { lock: Lock { until: Some((mode, span.after(clock::dated().max(now())))), ..card.lock }, ..card.clone() }),
             None => Cow::Borrowed(card),
         }))
     }
@@ -266,21 +264,18 @@ impl Files {
 
 // ---- the time ----
 
-/// A clock that is set ahead ends no lock for a day, in which somebody can see it. It is ahead if it is by so many milliseconds.
-const JUMP: i64 = 60_000;
-const WAITS: Duration = Duration::from_secs(86_400);
-static CLOCK: Mutex<Option<Steady>> = Mutex::new(None);
-/// The time that ends locks. Asked for every second by tend.rs, so that it knows of a jump soon.
+/// The time that ends locks.
 pub(super) fn now() -> i64 {
-    let (at, wall) = (Instant::now(), now_ms());
-    let waits = if super::tend::hurries() { Duration::from_secs(8) } else { WAITS };
-    lock(&CLOCK).get_or_insert(Steady::new(at, wall, JUMP)).tell(at, wall, waits)
+    clock::careful()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::base::clock::{JUMP, Steady};
     use Mode::*;
+    use std::time::{Duration, Instant};
+    const WAITS: Duration = Duration::from_secs(86_400);
     const T: i64 = 20_000 * DAY;
     fn until(mode: Mode, t: i64) -> Lock {
         Lock { until: Some((mode, t)), held: false }

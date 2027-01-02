@@ -545,6 +545,7 @@ impl Log {
         for a in [&self.ts, &self.safe_ts] {
             a.store(newest.ts, Relaxed);
         }
+        crate::base::clock::logged(newest.ts);
         let t = self.tail.get_mut().unwrap();
         (t.last, t.since, t.clock, t.pushed_ts) = (newest, newest.ts, newest.ts, newest.ts);
         t.next_slot = taken.iter().rposition(|&x| x).map_or(0, |i| i + 1);

@@ -1,5 +1,6 @@
 //! What time it is, and the date of a day.
 use crate::base::lock::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering::*};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Milliseconds since 1970.
@@ -59,6 +60,65 @@ impl Steady {
         *self = Steady::new(at, wall, self.jump);
         wall
     }
+}
+/// The time of the newest change in the log, in milliseconds. In a replica set it is the primary's.
+static LOGGED: AtomicI64 = AtomicI64::new(0);
+/// The log has a change with this cluster time.
+pub fn logged(ts: u64) {
+    LOGGED.fetch_max((ts >> 32) as i64 * 1000, Relaxed);
+}
+/// The time for the date of something new, from which its age will be counted: a clock that is behind for a moment must not make it old. The log
+/// knows that it is not earlier than its last change.
+pub fn dated() -> i64 {
+    now_ms().max(LOGGED.load(Relaxed))
+}
+/// The same, where a clock that is ahead must not make it younger for long, either.
+pub fn dated_with_care() -> i64 {
+    careful().max(LOGGED.load(Relaxed))
+}
+/// The time for what ends something for good, or throws it away: a clock that is ahead ends nothing for a day, in which somebody can see it.
+/// It is ahead if it is by so many milliseconds.
+pub const JUMP: i64 = 60_000;
+const WAITS: Duration = Duration::from_secs(86_400);
+/// The clock for that, when it was asked last, and the newest change in the log that it knows.
+struct Careful {
+    clock: Steady,
+    at: Instant,
+    seen: i64,
+}
+impl Careful {
+    fn new(at: Instant, wall: i64) -> Careful {
+        Careful { clock: Steady::new(at, wall, JUMP), at, seen: 0 }
+    }
+    /// A change that is new in the log says what time it was since the last look, or at the start of the server, that it isn't much later now.
+    /// That may be the word of a primary whose clock is right, where this one's has been wrong since it was started.
+    fn tell(&mut self, at: Instant, wall: i64, logged: i64, waits: Duration) -> i64 {
+        if logged > self.seen {
+            let since = if self.seen == 0 { Duration::ZERO } else { at.saturating_duration_since(self.at) };
+            let latest = logged + since.as_millis() as i64;
+            if wall - latest > JUMP {
+                self.clock = Steady::new(at, latest, JUMP);
+            }
+            self.seen = logged;
+        }
+        self.at = at;
+        self.clock.tell(at, wall, waits)
+    }
+}
+/// It is asked for every second by doors/files/tend.rs, so that it knows of a jump soon.
+pub fn careful() -> i64 {
+    static CLOCK: Mutex<Option<Careful>> = Mutex::new(None);
+    let (at, wall) = (Instant::now(), now_ms());
+    let waits = if hurries() { Duration::from_secs(8) } else { WAITS };
+    CLOCK.lock().unwrap().get_or_insert_with(|| Careful::new(at, wall)).tell(at, wall, LOGGED.load(Relaxed), waits)
+}
+/// Only for tests: what takes days takes seconds.
+pub fn hurries() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("KALKIDB_FILES_HURRY").is_some()
+}
+/// The time as the log takes it, for what ends by itself as somebody has asked for, and is gone then.
+pub fn as_logged() -> i64 {
+    for_log(LOGGED.load(Relaxed))
 }
 /// The time for the next change in the log, whose last one is from `last`. Once there, a time stays in the log for good, and the other servers of
 /// a cluster take it over. A clock that is wrong right after the machine has started, or for a moment, must not do that. So while the server runs,
@@ -121,5 +181,30 @@ mod tests {
         // less than a day is believed at once
         let day = t + all.as_millis() as i64 + DAY - 1000;
         assert_eq!(c.tell(at + all, day, LOG_WAITS), day);
+    }
+    /// A member whose clock has been wrong since its start hears from the log what time it is, and ends nothing when it becomes primary.
+    #[test]
+    fn the_log_knows_better_than_a_clock_that_is_ahead() {
+        let (at, t) = (Instant::now(), 1_800_000_000_000);
+        let s = Duration::from_secs;
+        let mut c = Careful::new(at, t + 40 * DAY);
+        assert_eq!(c.tell(at, t + 40 * DAY, t, WAITS), t);
+        assert_eq!(c.tell(at + s(100), t + 40 * DAY + 100_000, t, WAITS), t + 100_000);
+        // it is told again, later than a day after the start
+        let late = WAITS + s(3600);
+        let ms = late.as_millis() as i64;
+        assert_eq!(c.tell(at + late, t + 40 * DAY + ms, t + ms - 2000, WAITS), t + ms - 2000 + ms - 100_000);
+        assert_eq!(c.tell(at + late + s(1), t + 40 * DAY + ms + 1000, t + ms, WAITS), t + ms + 1000);
+        // one that has nothing to copy yet
+        let mut c = Careful::new(at, t + 40 * DAY);
+        assert_eq!(c.tell(at, t + 40 * DAY, 0, WAITS), t + 40 * DAY);
+        assert_eq!(c.tell(at + s(9), t + 40 * DAY + 9000, t + 9000, WAITS), t + 9000);
+        // where all is well, a quiet hour changes nothing
+        let mut c = Careful::new(at, t);
+        assert_eq!(c.tell(at, t, t - 1000, WAITS), t);
+        for n in 1..=3600 {
+            assert_eq!(c.tell(at + s(n), t + n as i64 * 1000, t - 1000, WAITS), t + n as i64 * 1000);
+        }
+        assert_eq!(c.tell(at + s(3601), t + 3_601_000, t + 3_600_000, WAITS), t + 3_601_000);
     }
 }

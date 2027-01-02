@@ -2,7 +2,7 @@
 //! waiting: not the cleaning of the log, not the end of transactions and cursors that took too long, and not the server's end.
 use crate::base::events;
 use crate::base::events::Event;
-use crate::base::clock::now_ms;
+use crate::base::clock::as_logged;
 use crate::types::bson::*;
 use crate::types::collation::{self, Rule};
 use crate::base::err::*;
@@ -53,7 +53,7 @@ impl Job {
     fn new(c: &Arc<Coll>, index: Option<Vec<u8>>, field: &str, secs: i64, mut filter: Vec<M>, rule: Rule) -> Job {
         let due = match &c.options().series {
             Some(s) if s.time == field => s.due(secs),
-            _ => now_ms() - secs * 1000,
+            _ => as_logged() - secs * 1000,
         };
         filter.push(M::Path(Path::new(field), P::Cmp(Cmp::Lte, V::date(due))));
         Job { c: c.clone(), index, secs, filter: M::And(filter), rule, found: None, at: 0 }
@@ -133,7 +133,7 @@ impl Job {
 fn pass(db: &Db, over: &Arc<AtomicBool>) {
     events::note(Event::TtlPass, 1);
     let _work = waits::work(waits::Work::Expire);
-    crate::language::expr::set_now(now_ms());
+    crate::language::expr::set_now(as_logged());
     let Ok(cat) = db.catalog() else { return };
     let all: Vec<Arc<Coll>> = cat.colls.values().cloned().collect();
     drop(cat);
