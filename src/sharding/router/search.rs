@@ -69,14 +69,24 @@ pub(super) fn seek(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q:
     seek_at(cx, m, r, ns, shards, q, how, None)
 }
 /// Is there really no such document? One that goes from one shard to another while they are asked may be missed on both, but not when all of them
-/// tell what there was at the same moment.
-pub(super) fn missed(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> bool {
-    let now = m.clock().now();
-    if shards.len() < 2 || now == 0 || get(cx.body, b"autocommit").is_some() {
-        return false;
+/// tell what there was at the same moment. An error where nobody can tell: "there is none" would be a guess, and an upsert would make a second one.
+pub(super) fn missed(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8]) -> Res<bool> {
+    let mut tries = 0;
+    loop {
+        let now = m.clock().now();
+        if shards.len() < 2 || now == 0 || get(cx.body, b"autocommit").is_some() {
+            return Ok(false);
+        }
+        match found(shards, how, seek_at(cx, m, r, ns, shards, q, how, Some(now))) {
+            // (a shard can't tell of that moment, but any newer one will do as well)
+            Err(e) if matches!(e.code, SNAPSHOT_TOO_OLD | SNAPSHOT_UNAVAILABLE) && tries < 20 => {
+                work::look()?;
+                crate::base::waits::pause(std::time::Duration::from_millis(tries));
+                tries += 1;
+            }
+            r => return Ok(r?.is_some()),
+        }
     }
-    // where a shard can't tell that any more, the first answer stands
-    found(shards, how, seek_at(cx, m, r, ns, shards, q, how, Some(now))).is_ok_and(|f| f.is_some())
 }
 #[allow(clippy::too_many_arguments)]
 fn seek_at(cx: &Cx, m: &Mesh, r: &Route, ns: &str, shards: &[String], q: &[u8], how: &[u8], at: Option<u64>) -> Asked {
@@ -160,7 +170,7 @@ pub(super) fn one_of(cx: &Cx, m: &Mesh, ns: &str, act: Act, s: &[u8], i: usize, 
     loop {
         work::look()?;
         let Some((at, d)) = found(shards, s, early.take().unwrap_or_else(search))? else {
-            if missed(cx, m, r, ns, shards, q, s) {
+            if missed(cx, m, r, ns, shards, q, s)? {
                 continue;
             }
             if !up {

@@ -32,6 +32,8 @@ pub(super) enum Did {
     Deleted,
     /// It was right already.
     Nothing,
+    /// There is no mark any more.
+    Gone,
 }
 /// One file, on its way to one place.
 pub(super) struct Sync<'a> {
@@ -42,6 +44,10 @@ pub(super) struct Sync<'a> {
     pub(super) key: &'a str,
     /// May it go on?
     pub(super) goes_on: &'a dyn Fn() -> bool,
+    /// Is this still the one who copies here? If not, not even what has been begun is sent to its end.
+    pub(super) ours: &'a dyn Fn() -> bool,
+    /// The other side is right now. May the mark go, or can an older request still change that? It gets the mark.
+    pub(super) settled: &'a dyn Fn(&[u8]) -> bool,
     /// The hold of the file was taken off here since it was last right there.
     pub(super) freed: bool,
     /// How many bytes are over, of how many.
@@ -84,7 +90,7 @@ impl Sync<'_> {
     pub(super) fn run(&mut self) -> Result<Did, Wrong> {
         let mut did = Did::Nothing;
         loop {
-            let Some(mark) = self.files.find_one(COPIES, &doc(|o| o.str("_id", &id_of(&self.to.id, self.key)))).map_err(here)? else { return Ok(did) };
+            let Some(mark) = self.files.find_one(COPIES, &doc(|o| o.str("_id", &id_of(&self.to.id, self.key)))).map_err(here)? else { return Ok(if did == Did::Nothing { Did::Gone } else { did }) };
             if !(self.goes_on)() || !self.free() {
                 return Err(Wrong::Later);
             }
@@ -92,6 +98,9 @@ impl Sync<'_> {
             self.freed = opt_bool(&mark, FREED, false);
             if let d @ (Did::Sent(_) | Did::Deleted) = self.bring(card.as_ref(), &mark)? {
                 did = d;
+            }
+            if !(self.settled)(&mark) {
+                return Ok(did);
             }
             let one = doc(|o| {
                 o.doc(
@@ -156,27 +165,29 @@ impl Sync<'_> {
         }
         let Some(rule) = self.to.rule_for(self.key, card.map(|c| &c.tags[..])) else { return Ok(Did::Nothing) };
         let Some(c) = card else {
-            if !rule.deletes || matches!(self.there.look(self.key)?, Look::None) {
+            if !rule.deletes {
                 return Ok(Did::Nothing);
             }
-            return self.there.delete(self.key).map(|()| Did::Deleted);
+            let was = self.there.look(self.key)?;
+            return if matches!(was, Look::None) { Ok(Did::Nothing) } else { self.there.delete(self.key, &was).map(|()| Did::Deleted) };
         };
-        if let Look::There(t) = self.there.look(self.key)?
+        let was = self.there.look(self.key)?;
+        if let Look::There(t) = &was
             && same_content(c, t.size, &t.etag)
-            && let Some(did) = self.describe(c, &t)?
+            && let Some(did) = self.describe(c, t, &was)?
         {
             return Ok(did);
         }
         match cuts(c) {
             None => {
                 (self.progress)(0, c.size);
-                self.there.put(c, &Body { len: c.size, open: &|| self.part_of(c, 0, c.size) })?;
+                self.there.put(c, &was, &Body { len: c.size, open: &|| self.part_of(c, 0, c.size) })?;
             }
             Some(ends) => {
                 // (what an older version has moved is read in parts here, and none of those could be compared)
                 let c = &self.files.proven(c).map_err(|e| if e.code == NO_MATCHING_DOCUMENT { Wrong::Later } else { Wrong::File(e.msg.to_string()) })?;
                 let begun = opt_str(mark, "up").filter(|u| begun.is_none() && !u.is_empty());
-                self.in_parts(c, &ends, begun)?;
+                self.in_parts(c, &was, &ends, begun)?;
                 // The upload was begun with the tags and the lock that the file had then. What is there now is what was sent, whatever ETag it has
                 // (some have one of their own). If nobody can say how it is, the mark stays.
                 if begun.is_some() {
@@ -190,12 +201,12 @@ impl Sync<'_> {
         Ok(Did::Sent(c.size))
     }
     /// The content is right there: is all else? None: the file has to be sent once more.
-    fn describe(&self, c: &Card, t: &There) -> Result<Option<Did>, Wrong> {
+    fn describe(&self, c: &Card, t: &There, was: &Look) -> Result<Option<Did>, Wrong> {
         if about(c) == t.about {
             return Ok(Some(if self.tags_and_lock(c, t)? { Did::Sent(0) } else { Did::Nothing }));
         } else if c.size > SMALL && c.size <= MOST_IN_ONE && !c.etag.contains('-') {
             // (a file in parts would get another ETag by that)
-            self.there.describe(c)?;
+            self.there.describe(c, was)?;
         } else {
             return Ok(None);
         }
@@ -231,8 +242,8 @@ impl Sync<'_> {
         }
         Ok(missing.is_some() || hold)
     }
-    fn part_of(&self, c: &Card, from: u64, to: u64) -> Option<Box<dyn Read>> {
-        if from == to { Some(Box::new(std::io::empty())) } else { self.files.read(c, from, to).map(|r| r as Box<dyn Read>) }
+    fn part_of(&self, c: &Card, from: u64, to: u64) -> Option<Box<dyn Read + '_>> {
+        if from == to { Some(Box::new(std::io::empty())) } else { Some(Box::new(Ours { from: self.files.read(c, from, to)?, ours: self.ours })) }
     }
     /// Notes the upload that was begun, so that it goes on where it was after the other side was away or this server was started anew.
     fn begun(&mut self, id: &str, of: &str) -> Result<(), Wrong> {
@@ -250,7 +261,7 @@ impl Sync<'_> {
         });
         r.map(|_| ()).map_err(here)
     }
-    fn in_parts(&mut self, c: &Card, ends: &[u64], begun: Option<&str>) -> Result<(), Wrong> {
+    fn in_parts(&mut self, c: &Card, was: &Look, ends: &[u64], begun: Option<&str>) -> Result<(), Wrong> {
         let there = match begun {
             Some(id) => self.there.parts(self.key, id, self.goes_on)?.map(|all| (id.to_string(), all)),
             None => None,
@@ -302,12 +313,22 @@ impl Sync<'_> {
             // (then all parts are sent in one go, and what they are is known for sure)
             return Err(if old { Wrong::Later } else { Wrong::File("What was sent is not what was stored here. It is sent anew when the file changes, or when all files are compared.".into()) });
         }
-        self.there.finish(self.key, &id, &etags)
+        self.there.finish(self.key, was, &id, &etags)
+    }
+}
+/// A file that ends early when somebody else copies here now: half a request changes nothing at the other side.
+struct Ours<'a, R> {
+    from: R,
+    ours: &'a dyn Fn() -> bool,
+}
+impl<R: Read> Read for Ours<'_, R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if (self.ours)() { self.from.read(b) } else { Ok(0) }
     }
 }
 /// Reckons the MD5 of a part while it is read, and tells it once all has come.
 struct Summed<'a> {
-    from: Box<dyn Read>,
+    from: Box<dyn Read + 'a>,
     left: u64,
     md5: Md5,
     sum: &'a Cell<Option<[u8; 16]>>,

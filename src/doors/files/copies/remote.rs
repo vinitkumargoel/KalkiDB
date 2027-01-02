@@ -14,7 +14,9 @@ use crate::doors::s3::time_of_lock;
 use crate::doors::web_server::lock;
 use crate::types::convert_bin::unhex;
 use std::collections::HashMap;
+use std::cell::Cell;
 use std::io::{self, ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -65,6 +67,14 @@ pub(super) enum Look {
     None,
     /// The other side doesn't say.
     Unknown,
+}
+thread_local! {
+    /// This thread has sent something that may change a file there, and has got no answer: it may still be carried out, whenever that is.
+    static OPEN: Cell<bool> = const { Cell::new(false) };
+}
+/// Has that happened since this was asked last?
+pub(super) fn left_open() -> bool {
+    OPEN.take()
 }
 /// The headers with which a file is stored that say what it is, by their names.
 pub(super) fn about(card: &Card) -> Vec<(String, String)> {
@@ -121,6 +131,8 @@ pub(super) struct Remote {
     keys: Keys,
     idle: Mutex<Vec<(Conn, Instant)>>,
     patience: Option<Duration>,
+    /// It doesn't know requests that are only for a file as it was seen, and refuses them or takes them for something else.
+    plain: AtomicBool,
 }
 impl Remote {
     pub(super) fn new(url: &str, bucket: &str, region: &str, keys: Keys) -> Result<Remote, String> {
@@ -128,7 +140,7 @@ impl Remote {
         if path.contains(['?', '%']) {
             return Err("The address of a server looks like https://files.example.com. The bucket has a field of its own.".into());
         }
-        Ok(Remote { root: format!("{}/{bucket}", path.trim_end_matches('/')), bucket: bucket.into(), host, region: region.into(), keys, idle: Mutex::default(), patience: None })
+        Ok(Remote { root: format!("{}/{bucket}", path.trim_end_matches('/')), bucket: bucket.into(), host, region: region.into(), keys, idle: Mutex::default(), patience: None, plain: AtomicBool::new(false) })
     }
     fn connect(&self) -> io::Result<Conn> {
         let other = |why: String| io::Error::other(why);
@@ -181,7 +193,7 @@ impl Remote {
                 return None;
             }
             // one that the other end has just closed says nothing about a new one
-            if r.is_err() && was_old {
+            if was_old && r.as_ref().is_err_and(|e| !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)) {
                 continue;
             }
             return Some(r);
@@ -207,10 +219,16 @@ impl Remote {
             }
         }
         let hash = hex(sum.finish().as_ref());
+        // (a part changes nothing before the last request of its upload)
+        let changes = !matches!(method, "GET" | "HEAD") && !query.starts_with("partNumber=") && query != "uploads=";
         let mut n = 0;
         loop {
             n += 1;
             let r = self.once(method, key, query, headers, body, &hash).ok_or(Wrong::Later)?;
+            // (a 503 says that nothing was done. Others may come from something in between that has lost patience)
+            if changes && r.as_ref().map_or_else(|e| e.kind() != ErrorKind::ConnectionRefused, |a| matches!(a.code, 500 | 502 | 504..=599)) {
+                OPEN.set(true);
+            }
             if again(&r, n, if self.patience.is_some() { 1 } else { TRIES }) {
                 std::thread::sleep(Duration::from_millis(100 << n));
                 continue;
@@ -254,6 +272,8 @@ impl Remote {
             ("PermanentRedirect" | "AuthorizationHeaderMalformed" | "IllegalLocationConstraintException", _) => format!("The bucket {} is in another region than {}. {why}", self.bucket, self.region),
             ("RequestTimeTooSkewed", _) => format!("The clocks of this server and {at} differ too much."),
             (_, 300..=399 | 401 | 429 | 500 | 502..=599) | ("ExpiredToken" | "InvalidToken" | "AccountProblem" | "QuotaExceeded" | "XMinioStorageFull", _) => format!("{at} answers {code} {word}. {why}"),
+            // (what is there now is not what was seen: it is looked at once more)
+            ("PreconditionFailed" | "ConditionalRequestConflict", _) | (_, 412) => return Wrong::Later,
             _ => return Wrong::File(format!("{at} answers {code} {word}. {why}").trim_end().into()),
         };
         Wrong::Down(whole.trim_end().into())
@@ -328,7 +348,32 @@ impl Remote {
         h.push((REPLICA.into(), "1".into()));
         h
     }
-    pub(super) fn put(&self, card: &Card, body: &Body) -> Done<()> {
+    /// Sends a request only for the file as it was seen, so that one which comes late does no harm to a newer file: `how` gets the header that
+    /// says so, if there is one. Servers that don't know this heed it not, or refuse it: then it goes without.
+    fn only(&self, key: &str, was: &Look, name: Option<&'static str>, how: &dyn Fn(Option<(&'static str, String)>) -> Done<()>) -> Done<()> {
+        let only = match was {
+            Look::There(t) if !t.etag.is_empty() => Some((name.unwrap_or("if-match"), format!("\"{}\"", t.etag))),
+            Look::None if name.is_none() => Some(("if-none-match", "*".to_string())),
+            _ => None,
+        };
+        let only = only.filter(|_| !self.plain.load(Relaxed));
+        let asked = only.is_some();
+        let r = how(only);
+        let same = || match (self.look(key), was) {
+            (Ok(Look::There(a)), Look::There(b)) => a.etag == b.etag && a.size == b.size,
+            (Ok(Look::None), Look::None) => true,
+            _ => false,
+        };
+        match r {
+            Err(Wrong::File(why)) if asked && (why.contains(" answers 400 ") || why.contains(" answers 501 ")) => {}
+            Err(Wrong::Later) if asked && same() => {}
+            r => return r,
+        }
+        how(None)?;
+        self.plain.store(true, Relaxed);
+        Ok(())
+    }
+    pub(super) fn put(&self, card: &Card, was: &Look, body: &Body) -> Done<()> {
         let mut h = Remote::headers(card);
         // (S3 wants it with a lock)
         let mut sum = [0; 16];
@@ -339,23 +384,30 @@ impl Remote {
         if let Some((k, v)) = card.sums.iter().find(|s| ["crc32", "crc32c", "sha1", "sha256"].contains(&&s.0[..]) && !s.1.contains('-')) {
             h.push((format!("x-amz-checksum-{k}"), v.clone()));
         }
-        let h: Vec<_> = h.iter().map(|(k, v)| (&k[..], v.clone())).collect();
-        self.good(self.send("PUT", &card.key, "", &h, body)?).map(|_| ())
+        self.only(&card.key, was, None, &|only| {
+            let h: Vec<_> = h.iter().map(|(k, v)| (&k[..], v.clone())).chain(only).collect();
+            self.good(self.send("PUT", &card.key, "", &h, body)?).map(|_| ())
+        })
     }
     /// Gives a file that has the right content new headers and tags.
-    pub(super) fn describe(&self, card: &Card) -> Done<()> {
+    pub(super) fn describe(&self, card: &Card, was: &Look) -> Done<()> {
         let mut h = Remote::headers(card);
         h.push(("x-amz-copy-source".into(), format!("/{}/{}", self.bucket, escape(&card.key, true))));
         h.extend(["x-amz-metadata-directive", "x-amz-tagging-directive"].map(|k| (k.to_string(), "REPLACE".to_string())));
-        let h: Vec<_> = h.iter().map(|(k, v)| (&k[..], v.clone())).collect();
-        self.good(self.small("PUT", &card.key, "", &h, b"")?).map(|_| ())
+        self.only(&card.key, was, Some("x-amz-copy-source-if-match"), &|only| {
+            let h: Vec<_> = h.iter().map(|(k, v)| (&k[..], v.clone())).chain(only).collect();
+            self.good(self.small("PUT", &card.key, "", &h, b"")?).map(|_| ())
+        })
     }
-    pub(super) fn delete(&self, key: &str) -> Done<()> {
-        match self.good(self.small("DELETE", key, "", &[(REPLICA, "1".into())], b"")?) {
-            Ok(_) => Ok(()),
-            Err(Wrong::File(s)) if s.contains("NoSuchKey") => Ok(()),
-            Err(e) => Err(e),
-        }
+    pub(super) fn delete(&self, key: &str, was: &Look) -> Done<()> {
+        self.only(key, was, None, &|only| {
+            let h: Vec<_> = [(REPLICA, "1".into())].into_iter().chain(only).collect();
+            match self.good(self.small("DELETE", key, "", &h, b"")?) {
+                Ok(_) => Ok(()),
+                Err(Wrong::File(s)) if s.contains("NoSuchKey") => Ok(()),
+                Err(e) => Err(e),
+            }
+        })
     }
 
     // ---- files in parts ----
@@ -403,10 +455,13 @@ impl Remote {
         self.good(a)?;
         Ok(etag)
     }
-    pub(super) fn finish(&self, key: &str, id: &str, etags: &[String]) -> Done<()> {
+    pub(super) fn finish(&self, key: &str, was: &Look, id: &str, etags: &[String]) -> Done<()> {
         let all: String = etags.iter().enumerate().map(|(i, e)| format!("<Part><PartNumber>{}</PartNumber><ETag>{}</ETag></Part>", i + 1, xml(e))).collect();
         let b = format!("<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">{all}</CompleteMultipartUpload>");
-        self.good(self.small("POST", key, &format!("uploadId={}", escape(id, false)), &[(REPLICA, "1".into())], b.as_bytes())?).map(|_| ())
+        self.only(key, was, None, &|only| {
+            let h: Vec<_> = [(REPLICA, "1".into())].into_iter().chain(only).collect();
+            self.good(self.small("POST", key, &format!("uploadId={}", escape(id, false)), &h, b.as_bytes())?).map(|_| ())
+        })
     }
     /// (If this fails, the other side gives the upload up by itself some day.)
     pub(super) fn abort(&self, key: &str, id: &str) {

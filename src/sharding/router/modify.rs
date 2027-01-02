@@ -50,7 +50,7 @@ impl<'a> R<'a, '_> {
         loop {
             work::look()?;
             let Some((at, d)) = found(to, b, early.take().unwrap_or_else(search))? else {
-                if missed(self.cx, self.m, r, ns, to, q, b) {
+                if missed(self.cx, self.m, r, ns, to, q, b)? {
                     continue;
                 }
                 return if opt_bool(b, "upsert", false) { self.modify_new(r, t) } else { self.modify_none(r, &to[0]) };

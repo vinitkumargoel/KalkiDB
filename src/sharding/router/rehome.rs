@@ -60,7 +60,14 @@ pub(super) fn re_home(cx: &mut Cx, m: &Mesh, ns: &str, stmt: Option<i32>, name: 
                 o.raw(ARRAY, b"ids", &V::array([V::new(id.t, id.v)]).b);
                 o.str("$db", "admin");
             });
-            if m.set(to)?.ask(&clear, mesh::PATIENCE).is_ok_and(|d| opt_bool(&d, "yes", false)) {
+            let r = m.set(to)?.ask(&clear, mesh::PATIENCE);
+            if let Err(away) = &r
+                && mesh::lost(away.code)
+            {
+                // (nobody knows whether such a document is there or only what was left behind)
+                return Err(away.clone());
+            }
+            if r.is_ok_and(|d| opt_bool(&d, "yes", false)) {
                 return err(WRITE_CONFLICT, "what the document had left on its new shard was in the way. Please retry the transaction.");
             }
             return Err(e.inside("Failed to update document's shard key value"));

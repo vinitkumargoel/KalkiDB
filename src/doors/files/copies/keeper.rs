@@ -2,10 +2,10 @@
 //!
 //! When the other side can't be reached, all of its files wait, and one of them is tried now and then until it works again. When it
 //! refuses a single file, only that one waits.
-use super::remote::{Remote, Wrong};
+use super::remote::{Remote, Wrong, left_open};
 use super::settings::{CHANGES, Target, everywhere, forget_secrets};
 use super::sync::{Did, Sync};
-use super::{COPIES, NEWS, STATE, events, mark, term, whole};
+use super::{COPIES, NEWS, SINCE, STATE, events, mark, term, whole};
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::base::report::say;
@@ -34,6 +34,9 @@ const REFUSED: u64 = 900;
 const IN_A_ROW: u32 = 20;
 /// Refused files that are remembered. If there are more, no others are tried until some of them work.
 const MOST_HURT: usize = 50_000;
+/// When a request may still be under way that nobody waits for any more, the file is looked at again after so many seconds each time, before
+/// its mark goes. They count from when the other side is there again.
+const AGAIN: [u64; 4] = [1, 3, 8, 20];
 /// The settings are read anew after this time, for buckets that were deleted.
 const LOOK: Duration = Duration::from_secs(30);
 
@@ -45,6 +48,8 @@ pub(super) struct Lane {
     pub(super) there: Result<Remote, String>,
     /// Its settings were changed, or it is gone: another lane has taken its place.
     pub(super) over: AtomicBool,
+    /// Marks that were there with this number or a smaller one when this term began: somebody else may have begun to copy their files.
+    from: i64,
     known: Mutex<Known>,
 }
 #[derive(Default)]
@@ -55,6 +60,9 @@ struct Known {
     /// Files that are being copied: how many bytes are over, and of how many.
     busy: HashMap<String, (u64, u64)>,
     hurt: HashMap<String, Hurt>,
+    /// Files that an older request may still change at the other side: how often they were right since, and when to look at them next.
+    /// None: when they are right again.
+    doubts: HashMap<String, (usize, Option<Instant>)>,
     copiers: usize,
     comparing: bool,
     /// All files have been compared, or nobody wants that.
@@ -181,6 +189,7 @@ impl Keeper {
         let all = everywhere(&mut self.files)?;
         let ids: HashSet<String> = all.iter().map(|(_, t)| t.id.clone()).collect();
         let first = self.looked.is_none_or(|(t, _)| t != now);
+        let newest = lock(&STATE).settled(&mut self.files)?;
         let mut lanes = lock(&LANES);
         let gone: Vec<String> = lanes.keys().filter(|id| !ids.contains(*id)).cloned().collect();
         for (bucket, to) in all {
@@ -189,13 +198,19 @@ impl Keeper {
                 continue;
             }
             let mut known = Known { news: true, after: i64::MIN, ..Known::default() };
+            let mut from = newest;
             if let Some(l) = was {
                 l.over.store(true, Release);
-                known.shared = lock(&l.known).shared.clone();
+                let k = lock(&l.known);
+                known.shared = k.shared.clone();
+                if l.term == now {
+                    from = l.from;
+                    known.doubts = k.busy.keys().chain(k.doubts.keys()).map(|key| (key.clone(), (0, None))).collect();
+                }
             }
             let there = to.remote(&self.srv);
             let id = to.id.clone();
-            lanes.insert(id, Arc::new(Lane { term: now, bucket, there, to, over: AtomicBool::new(false), known: Mutex::new(known) }));
+            lanes.insert(id, Arc::new(Lane { term: now, bucket, there, to, over: AtomicBool::new(false), from, known: Mutex::new(known) }));
         }
         gone.iter().filter_map(|id| lanes.remove(id)).for_each(|l| l.over.store(true, Release));
         drop(lanes);
@@ -245,7 +260,26 @@ impl Keeper {
 impl Lane {
     /// May whoever works for it go on?
     pub(super) fn goes_on(&self, srv: &Server) -> bool {
-        !self.over.load(Acquire) && !srv.quit.load(Acquire) && !gate::shut() && term(srv) == Some(self.term)
+        !gate::shut() && self.is_ours(srv)
+    }
+    /// Is it still this lane that copies there?
+    fn is_ours(&self, srv: &Server) -> bool {
+        !self.over.load(Acquire) && !srv.quit.load(Acquire) && term(srv) == Some(self.term)
+    }
+    /// A file is right at the other side. May its mark go? Not while a request can be under way that says something else.
+    fn settled(&self, key: &str, mark: &[u8]) -> bool {
+        let mut k = lock(&self.known);
+        if left_open() {
+            k.doubts.insert(key.into(), (0, None));
+        } else if opt_int(mark, SINCE, i64::MIN) <= self.from {
+            k.doubts.entry(key.into()).or_default();
+        }
+        let Some((times, due)) = k.doubts.get_mut(key) else { return true };
+        if *times < AGAIN.len() && due.is_none_or(|t| t <= Instant::now()) {
+            *times += usize::from(due.is_some());
+            *due = AGAIN.get(*times).map(|s| Instant::now() + Duration::from_secs(*s));
+        }
+        *times >= AGAIN.len()
     }
     /// When a copier has something to do. None: not before something new comes.
     fn due(&self) -> Option<Instant> {
@@ -348,13 +382,23 @@ impl Lane {
         let mut news = None;
         let mut k = lock(&self.known);
         k.busy.remove(key);
+        if left_open() || r.is_err() && k.doubts.contains_key(key) {
+            k.doubts.insert(key.into(), (0, None));
+        }
         match r {
             Ok(did) => {
                 k.row = 0;
+                match k.doubts.get(key) {
+                    Some((times, due)) if *times < AGAIN.len() && did != Did::Gone => {
+                        let due = due.unwrap_or_else(Instant::now);
+                        k.hurt.insert(key.into(), Hurt { tries: 0, due, why: None });
+                    }
+                    _ => _ = k.doubts.remove(key),
+                }
                 match did {
                     Did::Sent(n) => (k.shared.files, k.shared.bytes) = (k.shared.files + 1, k.shared.bytes + n as i64),
                     Did::Deleted => k.shared.deleted += 1,
-                    Did::Nothing => {}
+                    Did::Nothing | Did::Gone => {}
                 }
                 k.shared.last = Some(now_ms());
                 if k.down.take().is_some() {
@@ -513,7 +557,7 @@ fn copy(srv: &Arc<Server>, l: &Arc<Lane>) {
                 *b = (n, of);
             }
         };
-        busy.3 = Some(Sync { files: &mut files, to: &l.to, there, bucket: &l.bucket, key: &key, goes_on: &|| l.goes_on(srv), freed: false, progress: &progress }.run());
+        busy.3 = Some(Sync { files: &mut files, to: &l.to, there, bucket: &l.bucket, key: &key, goes_on: &|| l.goes_on(srv), ours: &|| l.is_ours(srv), settled: &|mark| l.settled(&key, mark), freed: false, progress: &progress }.run());
     }
 }
 
@@ -592,7 +636,7 @@ pub(super) fn about(id: &str, o: &mut Vec<u8>) {
 mod tests {
     use super::*;
     fn lane() -> Lane {
-        Lane { term: 0, bucket: "b".into(), to: Target::default(), there: Err(String::new()), over: AtomicBool::new(false), known: Mutex::default() }
+        Lane { term: 0, bucket: "b".into(), to: Target::default(), there: Err(String::new()), over: AtomicBool::new(false), from: 0, known: Mutex::default() }
     }
     #[test]
     fn who_is_away_is_tried_less_and_less() {

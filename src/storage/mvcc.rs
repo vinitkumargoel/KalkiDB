@@ -561,8 +561,11 @@ impl Changes {
     pub fn insert(&self, d: &mut Data, log: &Log, c: &Coll, ts: u64, doc: &[u8]) -> Res<u32> {
         let rid = FIRST_NEW + self.over(c.id).map_or(0, |o| o.made);
         let (add, _) = self.check(d, log, c, ts, rid, None, doc)?;
-        let own = self.over(c.id);
-        d.is_free(log, &get(doc, b"_id").unwrap(), |r| own.as_ref().is_some_and(|o| o.docs.contains_key(&r)))?;
+        {
+            // (let go before the change below: that would copy the whole overlay for somebody else who holds it)
+            let own = self.over(c.id);
+            d.is_free(log, &get(doc, b"_id").unwrap(), |r| own.as_ref().is_some_and(|o| o.docs.contains_key(&r)))?;
+        }
         Data::storable(doc)?;
         crate::base::work::pin();
         self.hold(doc.len() * 2, &[&add])?;

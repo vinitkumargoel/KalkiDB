@@ -13,6 +13,10 @@
 //! 3. A copier sends the file, and takes the mark away if it still has the number that it had before the file was read. Each change
 //!    gives the mark a new one.
 //!
+//! A request that nobody has answered may still be carried out long after it was given up: the other side hung, or it was sent by a member that
+//! is not primary any more. So each one says what it expects to find there, for those servers that heed this (remote.rs), and a mark that may
+//! have had such a request stays for a while, in which the file there is looked at again and again (keeper.rs).
+//!
 //! A full disk takes no marks, but it still deletes files. Those marks wait in memory until there is room.
 //!
 //! Two servers can copy to each other. What comes from a copier says so in a header (REPLICA), and is not marked: so nothing goes in circles.
@@ -68,6 +72,8 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 static FREE: Condvar = Condvar::new();
 /// The field of a mark that says that the file is held no longer here, so that it is let go there too.
 const FREED: &str = "f";
+/// The number that a mark had when it was made. It stays when the mark gets newer numbers: so long there has been one.
+const SINCE: &str = "a";
 /// There is something for the keeper.
 static NEWS: Condvar = Condvar::new();
 /// So many marks wait in memory at most.
@@ -154,7 +160,11 @@ fn mark(files: &mut Files, all: &[(String, String)], cares: bool) -> Res<()> {
             });
             doc(|o| {
                 o.doc("q", &doc(|o| o.str("_id", &id_of(to, key))));
-                o.doc("u", &doc(|o| o.doc("$set", &set)));
+                let u = doc(|o| {
+                    o.doc("$set", &set);
+                    o.doc("$setOnInsert", &doc(|o| o.i64(SINCE, n)));
+                });
+                o.doc("u", &u);
                 o.bool("upsert", true);
             })
         };

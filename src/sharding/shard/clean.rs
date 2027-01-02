@@ -239,10 +239,8 @@ fn clean_in(srv: &Arc<Server>, term: i64, d: &[u8], since: &mut HashMap<String, 
 pub fn clear(srv: &Server, ns: &str, ids: &[V], term: i64) -> Res<bool> {
     let m = srv.cluster();
     let Some(c) = srv.db.coll(ns)? else { return Ok(false) };
-    if ranges(srv, ns)?.next().is_none() {
-        return Ok(false);
-    }
-    let _one = m.shard.cleaning.lock().unwrap();
+    let some = ranges(srv, ns)?.next().is_some();
+    let _one = some.then(|| m.shard.cleaning.lock().unwrap());
     let (r, me) = (m.shard.ask(srv, ns, None, Ends::Nothing)?.0, m.shard.name(srv)?);
     let Some(t) = r.sharded() else { return Ok(false) };
     let uuid = &binary(4, &c.uuid)[..];
@@ -260,6 +258,14 @@ pub fn clear(srv: &Server, ns: &str, ids: &[V], term: i64) -> Res<bool> {
             }),
             Duration::from_secs(60),
         )?;
+        if mesh::batch(&d).next().is_none() {
+            // it has gone since: whoever found it was looking at an earlier moment
+            any = true;
+            continue;
+        }
+        if !some {
+            continue;
+        }
         let Some(k) = mesh::batch(&d).next().filter(|d| !coming.iter().any(|t| t.brings(d))).and_then(|d| t.key.of(d).ok()) else { continue };
         let at = t.at(&k);
         if *at.shard == *me || m.shard.in_use_anywhere(srv, ns, uuid, &at.lo, &t.key.below(&at.max))? {

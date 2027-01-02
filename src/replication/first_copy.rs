@@ -58,7 +58,13 @@ impl Repl {
             }
         };
         db.log.sync();
-        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.tries, k.led, k.unsure) = (Copying::No, Some(end.ts), 0, false, true))?;
+        // Whoever is primary had all that this member can have confirmed before it lost its data, and has said so with its first entry of the term:
+        // a copy that goes up to there has it all. So has one that has as much as all others. Otherwise a primary has to show it first.
+        let whole = {
+            let st = self.lock();
+            st.vouched(&end) || st.primary_up() && st.primary.is_some_and(|p| st.others[p].host == src.host) && i64::from(end.term) == st.kept.term
+        };
+        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.tries, k.led, k.unsure) = (Copying::No, Some(end.ts), 0, false, !whole))?;
         start_over(srv, &format!("copied {} documents", copy.documents))
     }
     /// Waits before another copy, which costs the others as much as this one did, and tells the set why.
