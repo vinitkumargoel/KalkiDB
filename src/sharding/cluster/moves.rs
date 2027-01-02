@@ -9,7 +9,7 @@ use crate::sharding::shard::put_majority;
 use crate::storage::store::internal_db;
 use crate::types::bson::*;
 use crate::types::show::json;
-use super::collections::{Zone, between, check_collation, check_key, check_ns, check_unique, chunk, collection, filled, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, seated, serves, usable};
+use super::collections::{Zone, between, check_collation, check_key, check_ns, check_unique, chunk, collection, filled, hashed_parts, index_name, indexes, listed, listed_uuid, put_chunk, same_still, seated, serves, usable};
 use super::shards::database;
 use super::zones::zone_doc;
 use super::{Boss, Edit, Fetch, Hold, LONG, Op, SHORT, alter, each_by, may_take, now_ts, of_uuid, range, set, unset, with_id};
@@ -31,29 +31,36 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     let id_at = |s: &str, ns: &str| -> Res<Vec<u8>> { Ok(listed(boss, s, ns)?.map_or(vec![], |d| listed_uuid(&d))) };
     let quiet = |s: &str, o: &mut Vec<u8>| o.bool("_quiet", s != text("shown"));
     // Each of these says which collection is meant. It may come late, when somebody else has carried out the decision and the name belongs to a new one
-    let drop = |s: &str, ns: &str, uuid: &[u8]| drop_at(boss, s, ns, Some(uuid), s != text("shown"), SHORT);
-    let drop_view = |s: &str, ns: &str| drop_at(boss, s, ns, None, s != text("shown"), SHORT);
+    let id = text("_id");
+    let drop = |s: &str, ns: &str, uuid: &[u8]| drop_at(boss, id, s, ns, Some(uuid), s != text("shown"), SHORT);
+    let drop_view = |s: &str, ns: &str| drop_at(boss, id, s, ns, None, s != text("shown"), SHORT);
     let rename = |s: &str, from: &str, to: &str, over: &[u8]| {
         let same = from.split('.').next() == to.split('.').next();
-        boss.ask(
-            s,
-            &doc(|o| {
+        let body = |sure: bool| {
+            doc(|o| {
                 o.str("renameCollection", from);
                 o.str("to", to);
                 match over {
-                    _ if !same => o.bool("dropTarget", true),
+                    // (a shard of an earlier version takes no ids across databases)
+                    _ if !same && !sure => o.bool("dropTarget", true),
                     [] => o.bool("dropTarget", false),
                     u => o.raw(BIN, b"dropTarget", u),
                 }
-                if same {
+                if same || sure {
                     o.raw(BIN, b"collectionUUID", &uuid);
+                }
+                if sure {
+                    o.str("_op", id);
                 }
                 quiet(s, o);
                 put_majority(o);
                 o.str("$db", "admin");
-            }),
-            SHORT,
-        )
+            })
+        };
+        match boss.ask(s, &body(true), SHORT) {
+            Err(e) if e.code == IDL_UNKNOWN_FIELD => boss.ask(s, &body(false), SHORT),
+            r => r,
+        }
     };
     let copy = text("do") == "drop" && text("ns").contains(".system.resharding.");
     let here = |s: &str| -> Res<bool> { Ok(boss.one("shards", s)?.is_some()) };
@@ -127,7 +134,7 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
                     put_majority(o);
                     o.str("$db", db);
                 };
-                boss.ask_with(s, body, |o| o.raw(ARRAY, b"_only", &V::array(all.iter().map(|v| V::of(v.el()))).b), SHORT)?;
+                boss.order(id, s, body, |o| o.raw(ARRAY, b"_only", &V::array(all.iter().map(|v| V::of(v.el()))).b), SHORT)?;
             }
             _ => {}
         }
@@ -156,8 +163,8 @@ pub(super) fn carry_out(boss: &Boss, d: &[u8]) -> Res<()> {
     }
     boss.commit(None, &w)
 }
-/// Has a shard drop a collection with this id, or a view.
-fn drop_at(boss: &Boss, s: &str, ns: &str, uuid: Option<&[u8]>, quiet: bool, most: Duration) -> Res<Vec<u8>> {
+/// Has a shard drop a collection with this id, or a view, as a part of the change `op`.
+fn drop_at(boss: &Boss, op: &str, s: &str, ns: &str, uuid: Option<&[u8]>, quiet: bool, most: Duration) -> Res<Vec<u8>> {
     let (db, coll) = ns.split_once('.').unwrap();
     let body = |o: &mut Vec<u8>| {
         o.str("drop", coll);
@@ -166,7 +173,7 @@ fn drop_at(boss: &Boss, s: &str, ns: &str, uuid: Option<&[u8]>, quiet: bool, mos
         put_majority(o);
         o.str("$db", db);
     };
-    boss.ask_with(s, body, |o| if uuid.is_none() { o.str("_only", "view") }, most)
+    boss.order(op, s, body, |o| if uuid.is_none() { o.str("_only", "view") }, most)
 }
 /// A decision, for `carry_out`. `wait`: who asks where this is waits until all is done. `shown`: the shard whose change is the one
 /// that change streams tell of.
@@ -212,6 +219,10 @@ pub(super) fn drop_collection(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(cx.srv, ns)?;
     let Some(t) = boss.route(ns)?.table else { return err(STALE_CONFIG, format!("{ns} is not sharded")) };
+    if get(cx.body, b"uuid").is_some_and(|u| u.v != t.uuid) {
+        // the router knows an old one, or this has come late
+        return err(STALE_CONFIG, format!("{ns} is another collection by now"));
+    }
     let op = boss.begin(ns, t.owners().iter().map(|s| s.to_string()).collect())?;
     let d = decision(&op.id, "drop", ns, "", &t.uuid, &all_shards(&boss)?, &[ns], t.owners()[0]);
     decide(op, &boss, forget(&t, ns), d)
@@ -221,6 +232,9 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(cx.srv, name)?;
     let Some(db) = boss.one("databases", name)? else { return Ok(()) };
+    if get(cx.body, b"uuid").is_some_and(|u| !u.v.is_empty() && get(opt_doc(&db, "version"), b"uuid").is_some_and(|x| x.v != u.v)) {
+        return err(STALE_CONFIG, format!("{name} is another database by now"));
+    }
     let pre = format!("{name}.");
     for c in boss.rows("collections", EMPTY)? {
         let ns = opt_str(&c, "_id").unwrap_or("").to_string();
@@ -267,7 +281,8 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
         return err(COMMAND_NOT_SUPPORTED_ON_VIEW, format!("Namespace {from} is a view, not a collection"));
     }
     let uuid = listed_uuid(&have);
-    if (rt.table.is_some() || rt.home.is_some() && listed(&boss, rt.seat(), to)?.is_some()) && !opt_bool(cx.body, "dropTarget", false) {
+    let taken = || -> Res<bool> { Ok(!opt_bool(cx.body, "dropTarget", false) && (rt.table.is_some() || rt.home.is_some() && listed(&boss, rt.seat(), to)?.is_some())) };
+    if taken()? {
         return err(NAMESPACE_EXISTS, format!("Target collection {to} exists"));
     }
     let owners = |r: &Route| r.table.as_ref().map_or_else(|| vec![r.seat().to_string()], |t| t.owners().iter().map(|s| s.to_string()).collect());
@@ -275,6 +290,12 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     target.stop_writes()?;
     target.tell(|o| o.bool("reads", true))?;
     let op = boss.begin(from, owners(&rf))?;
+    op.stop_writes()?;
+    // what was read of the two before they were held may be past
+    same_still(&boss, &seat, from, &uuid)?;
+    if taken()? {
+        return err(NAMESPACE_EXISTS, format!("Target collection {to} exists"));
+    }
     let mut w = vec![];
     match &rt.table {
         Some(t) => w.extend(forget(t, to)),
@@ -310,8 +331,11 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     if from == to {
         return Ok(());
     }
-    swept(&boss, name, &from, to)?;
+    let old = swept(&boss, name, &from, to)?;
     let op = boss.begin(name, vec![from.clone()])?;
+    for v in old {
+        drop_at(&boss, &op.id, to, &format!("{name}.{v}"), None, true, SHORT)?;
+    }
     let (mut moved, mut views) = (vec![], vec![]);
     if let Err(e) = bring(&op, &boss, name, &from, to, &mut moved, &mut views).and_then(|_| op.still()) {
         // in a thread of its own, as this command may have been ended, and then nothing it asks is sent
@@ -345,8 +369,8 @@ pub(super) fn move_primary(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     Ok(())
 }
 /// What an earlier move has left of the database at the shard that it goes to now would be taken for a part of it there, also what
-/// was dropped since. So this waits until the shard has cleaned up, and removes the views, which are no use there.
-fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
+/// was dropped since. So this waits until the shard has cleaned up. Gives the views there, which are no use and have to go.
+fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<Vec<String>> {
     let end = Instant::now() + SHORT;
     loop {
         let q = doc(|o| {
@@ -372,13 +396,11 @@ fn swept(boss: &Boss, db: &str, from: &str, to: &str) -> Res<()> {
         crate::base::waits::pause(Duration::from_millis(100));
     }
     let (here, mut there) = (entries(boss, from, db)?, entries(boss, to, db)?);
-    for v in there.iter().filter(|e| e.kind == "view") {
-        drop_at(boss, to, &format!("{db}.{}", v.name), None, true, SHORT)?;
-    }
+    let views = there.iter().filter(|e| e.kind == "view").map(|v| v.name.clone()).collect();
     there.retain(|e| e.kind != "view" && !e.name.starts_with("system.") && !here.iter().any(|h| h.uuid == e.uuid));
     match there.first() {
         Some(e) => err(NAMESPACE_EXISTS, format!("the shard {to} has a collection {db}.{} of its own, which is not part of the database in this cluster. Rename or drop it there first", e.name)),
-        None => Ok(()),
+        None => Ok(views),
     }
 }
 /// A collection or view that goes with its database: what it is called, what it is, which one, how and with which indexes, so
@@ -439,16 +461,13 @@ pub(super) fn bring(op: &Op, boss: &Boss, db: &str, from: &str, to: &str, moved:
         for e in &new {
             if e.kind == "view" {
                 views.push(e.name.clone()); // before: one whose answer does not come may have been made
-                boss.ask(
-                    to,
-                    &doc(|o| {
-                        o.str("create", &e.name);
-                        iter(&e.options).for_each(|e| o.el(&e));
-                        put_majority(o);
-                        o.str("$db", db);
-                    }),
-                    SHORT,
-                )?;
+                let body = |o: &mut Vec<u8>| {
+                    o.str("create", &e.name);
+                    iter(&e.options).for_each(|e| o.el(&e));
+                    put_majority(o);
+                    o.str("$db", db);
+                };
+                boss.order(&op.id, to, body, |_| (), SHORT)?;
                 continue;
             }
             if e.kind == "timeseries" {
@@ -496,7 +515,7 @@ pub(super) fn leave(op: &Op, boss: &Boss, db: &str, to: &str, moved: &[Entry], v
     let end = Instant::now() + LEAVING;
     let left = || end.saturating_duration_since(Instant::now());
     let drop = |coll: &str, uuid: Option<&[u8]>| {
-        if let Err(e) = drop_at(boss, to, &format!("{db}.{coll}"), uuid, true, left()) {
+        if let Err(e) = drop_at(boss, &op.id, to, &format!("{db}.{coll}"), uuid, true, left()) {
             crate::base::report::say('W', "SHARDING", &format!("removing what was copied of {db}.{coll} from {to}: {}", e.in_log()));
         }
     };

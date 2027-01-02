@@ -1,4 +1,5 @@
 //! Which configuration is in force, and how it changes: a set is started, members come and go.
+use crate::base::cluster_part;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
@@ -54,6 +55,13 @@ impl Repl {
     /// Takes over a configuration in which this member has the given place, or none.
     pub(super) fn adopt(&self, srv: &Server, st: &mut State, c: Config, me: Option<usize>) -> Res<()> {
         let mut next = st.kept.clone();
+        if let Some(old) = &st.kept.config {
+            let new = |h: &String| c.members.iter().any(|m| m.host == *h);
+            next.strangers.retain(new);
+            let added = c.members.iter().enumerate().filter(|(i, m)| Some(*i) != me && !next.strangers.contains(&m.host) && !old.members.iter().any(|o| o.host == m.host || o.id == m.id));
+            let added: Vec<String> = added.map(|(_, m)| m.host.clone()).collect();
+            next.strangers.extend(added);
+        }
         next.config = Some(c);
         self.keep(&next)?;
         // (whether it has data can't change but by taking it out and adding it again, of which it may not have heard)
@@ -204,6 +212,7 @@ impl Repl {
             o.str("$db", "admin");
         });
         let new = c.members.iter().filter(|m| !old.members.iter().any(|x| x.host == m.host));
+        let mut apart = vec![];
         let (bad, rest): (Vec<_>, Vec<_>) = std::thread::scope(|s| {
             let all: Vec<_> = new.map(|m| (m, s.spawn(|| Peer::dial(&m.host, MOST).and_then(|mut p| p.call(&ask, MOST))))).collect();
             let other = |r: &Res<Vec<u8>>| match r {
@@ -212,6 +221,19 @@ impl Repl {
             };
             all.into_iter().filter_map(|(m, t)| Some((m.host.clone(), t.join().ok()?))).partition(|(_, r)| other(r))
         });
+        // all others would take over what it has, in which they may not even be
+        for (host, r) in &rest {
+            if let Ok(d) = r
+                && let (v, t) = (opt_int(d, "v", -2), opt_int(d, "configTerm", -1))
+                && v != -2
+                && !c.newer_than(v, t)
+            {
+                apart.push(format!("{host} (version {v})"));
+            }
+        }
+        if bad.is_empty() && !apart.is_empty() {
+            return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} has been used apart from this set and has a configuration that is newer than this one (version {}). Empty its data directory first: it gets the data from the others", apart.join(", "), c.version));
+        }
         let names = |v: Vec<(String, Res<Vec<u8>>)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
         if bad.is_empty() { Ok(names(rest.into_iter().filter(|x| x.1.is_ok()).collect())) } else { err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("{} belongs to another replica set. Its data would be replaced: empty its data directory first if that is what you want", names(bad).join(", "))) }
     }
@@ -340,6 +362,7 @@ pub fn initiate(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let mut c = if cx.arg.t == DOC && !is_empty(cx.arg.v) {
         let c = Config::parse(cx.arg.v)?;
+        c.suits(cluster_part::part())?;
         if c.name != r.name {
             return err(INVALID_REPLICA_SET_CONFIG, format!("Rejecting initiate with a set name that differs from command line set name, initiate set name: {}, command line set name: {}", c.name, r.name));
         }
@@ -418,6 +441,7 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let mut c = Config::read(cx.arg.v)?;
     c.check().map_err(|e| Err { code: NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, ..e })?;
+    c.suits(cluster_part::part())?;
     if c.name != r.name {
         return err(INVALID_REPLICA_SET_CONFIG, format!("Rejecting reconfig where new config set name differs from command line set name, new config set name: {}, old config set name: {}", c.name, r.name));
     }
@@ -445,6 +469,9 @@ pub fn reconfig(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     }
     let able = c.members[me].electable();
     r.change(cx.srv, &mut st, c.clone(), me, &others, &met)?;
+    if force && st.kept.unsure {
+        r.update(&mut st, |k| k.unsure = false)?; // whoever forces it says that what is here has to do
+    }
     if st.role == Role::Primary {
         cx.reply.lsn = cx.srv.db.log.written();
         if !able {

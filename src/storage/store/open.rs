@@ -15,7 +15,8 @@ use crate::storage::log::{DEL, LEAST, LOCAL, Log, NOTE, PATCH, PUT, RESTORE, Rec
 use crate::storage::mvcc::{HISTORY_READ, kept_before};
 use crate::storage::people::{Role, User};
 use crate::storage::rebuild;
-use crate::storage::txn::Sessions;
+use crate::storage::oplog::{self, SessionPart};
+use crate::storage::txn::{PROMISED, Sessions};
 use crate::types::bson::*;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write as _};
@@ -53,7 +54,7 @@ impl Fast {
             }
             d.patch_again(&self.log, None).ok()??; // (its size is known already)
             let (d, mut to) = (d.0, c.write());
-            (to.0.ids, to.0.patched, to.0.grown, to.0.idx, to.0.bytes, to.0.by_id, to.0.kept) = (d.ids, d.patched, d.grown, d.idx, d.bytes, d.by_id, d.kept);
+            (to.0.ids, to.0.patched, to.0.grown, to.0.idx, to.0.bytes, to.0.largest, to.0.by_id, to.0.kept) = (d.ids, d.patched, d.grown, d.idx, d.bytes, d.largest, d.by_id, d.kept);
             to.0.vectors = d.vectors;
             c.note(&to);
             drop(to);
@@ -78,12 +79,34 @@ struct History {
     list: VecDeque<Was>,
     /// So many at the end belong to a group whose last record has not come yet.
     open: usize,
+    /// The collection with what this shard has promised of transactions over several shards, and when those are there by what all have agreed on.
+    promised: Option<u32>,
+    agreed: HashMap<SessionPart, u64>,
 }
 impl History {
     /// What a record has replaced, and what came.
     fn note(&mut self, r: &Rec, old: (u64, u64), new: (u64, u64)) {
-        if let Some(s) = r.stamp().filter(|_| self.from != u64::MAX) {
-            self.add(Was { coll: r.coll, rid: r.rid, until: s.ts, old, new }, r.part);
+        if let Some(s) = r.stamp().filter(|_| self.wanted()) {
+            self.add(Was { coll: r.coll, rid: r.rid, until: self.time(r).unwrap_or(s.ts), old, new }, r.part);
+        }
+    }
+    fn wanted(&self) -> bool {
+        self.from != u64::MAX
+    }
+    /// When a transaction over several shards is there, which is earlier than its record. See agreed_for(), which tells a running member.
+    fn time(&self, r: &Rec) -> Option<u64> {
+        let flags = r.stamp()?.flags;
+        if self.agreed.is_empty() || flags & (oplog::TXN | oplog::SESSION) != oplog::TXN | oplog::SESSION {
+            return None;
+        }
+        self.agreed.get(oplog::parts(flags, r.extras()).session?.first_chunk::<56>()?).copied()
+    }
+    /// Takes note of what a document of that collection says.
+    fn promise(&mut self, d: &[u8]) {
+        if let Some(at) = get(d, b"at").filter(|e| e.t == TS)
+            && let Some(part) = get(d, b"txn").and_then(|e| SessionPart::try_from(e.v.get(5..)?).ok())
+        {
+            self.agreed.insert(part, rd64(at.v));
         }
     }
     fn add(&mut self, w: Was, part: bool) {
@@ -291,6 +314,8 @@ struct Found {
     ids: Ids,
     /// Size of all documents.
     bytes: u64,
+    /// See Parts::largest.
+    largest: usize,
     sizes: Sizes,
     /// See Parts::patched.
     patched: HashMap<u32, u64>,
@@ -316,6 +341,9 @@ impl Replay {
                     log.dead(old);
                 }
                 f.ids.recover(r.rid, Some(at)); // it has changed
+                if self.history.promised == Some(r.coll) {
+                    self.history.promise(&log.version(at, off));
+                }
                 self.history.note(r, (at, old.unwrap_or(0)), (at, off));
             }
             return;
@@ -330,7 +358,11 @@ impl Replay {
         }
         let at = match r.kind {
             PUT => {
+                if self.history.promised == Some(r.coll) {
+                    self.history.promise(r.data);
+                }
                 f.bytes += r.data.len() as u64;
+                f.largest = f.largest.max(r.data.len());
                 f.ids.note(r.rid, &get(r.data, b"_id").unwrap_or(El::MISSING));
                 log.info(off).live.fetch_add(r.size as u32, Relaxed);
                 Some(off)
@@ -379,7 +411,7 @@ impl Replay {
             }
             let f = self.colls.remove(&c.id).unwrap_or_default();
             let mut d = c.write();
-            (d.0.ids, d.0.bytes, d.0.patched) = (f.ids, f.bytes, f.patched);
+            (d.0.ids, d.0.bytes, d.0.largest, d.0.patched) = (f.ids, f.bytes, f.largest, f.patched);
             let Some(grown) = d.patch_again(log, Some(c.id))? else {
                 return Err(io::Error::other(format!("a change to a document of {} does not fit the document. {RESTORE}", c.ns)));
             };
@@ -412,6 +444,8 @@ fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessio
     let base = stored.base();
     let from = kept.iter().map(|k| k.1).min().unwrap_or(u64::MAX);
     let mut replay = Replay { colls: HashMap::new(), room: SizePages::default(), history: History { from, ..Default::default() }, patches: false };
+    let promised = |s: &Stored| s.colls.iter().find(|c| opt_str(c.1, "ns") == Some(PROMISED)).map(|c| *c.0).filter(|_| from != u64::MAX);
+    replay.history.promised = promised(stored);
     let (mut lost, mut past) = (Lost::new(dir), Past::new());
     let (saved, mut points) = crate::storage::saved::find(Path::new(dir))?;
     // the newest end of a collection or its name
@@ -428,6 +462,7 @@ fn read_log(dir: &str, repl: bool, cut: Option<u64>, stored: &mut Stored, sessio
                 if s.ts > base {
                     stored.apply(r.data);
                     stored.ts = s.ts;
+                    replay.history.promised = promised(stored);
                 }
             }
             None if r.kind == NOTE => sessions.take_in(r.data),

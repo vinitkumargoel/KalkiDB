@@ -139,9 +139,9 @@ pub(super) fn series(c: &Coll, name: &str, m: &M, u: Option<&El>, multi: bool, u
     }
     Ok(())
 }
-/// Target::tweak(), where a change can't move a document to another shard.
-pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update) -> Res<Option<bool>> {
-    if shard::on() { Ok(None) } else { d.tweak(rid, old, u) }
+/// Target::tweak(), where a change can't move a document to another shard, nor takes long.
+pub(super) fn tweak(d: &mut Target, rid: u32, old: &[u8], u: &Update, ahead: &dyn exec::Ahead) -> Res<Option<bool>> {
+    if shard::on() || ahead.long(old) { Ok(None) } else { d.tweak(rid, old, u) }
 }
 /// The document after the update, which `make` gives, and whether that counts as a change even if it is the same. The oplog is told what
 /// the update did.
@@ -175,9 +175,7 @@ impl<'a, T> Ahead<'a, T> {
 }
 impl<T> exec::Ahead for Ahead<'_, T> {
     fn long(&self, doc: &[u8]) -> bool {
-        // (some expressions go through all of a document without being slow for a small one)
-        const ALL: usize = 4 << 20;
-        self.load >= expr::MUCH || self.load.saturating_mul(doc.len()) >= ALL
+        expr::is_long(self.load, doc.len())
     }
     fn has(&self, rid: u32, doc: &[u8]) -> bool {
         self.made.borrow().get(&rid).is_some_and(|m| m.0 == doc)
@@ -238,7 +236,7 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query, given: &[(Str
         {
             let mut d = c.change()?;
             new = fit(&c, &new, None, free).map_err(|e| refused(e, by))?.into_owned();
-            if q.hint.is_some() && !q.filter.is_slow() {
+            if q.hint.is_some() && !q.filter.is_long(d.largest) {
                 exec::exists_locked(db, &c, &d, q, &mut cx.run)?; // which looks for the index
             }
             Target::new(&mut d, db, &c, view.as_ref()).insert(&new).map_err(|e| refused(e, by))?;
@@ -258,7 +256,7 @@ pub(super) fn upsert(cx: &mut Cx, ns: &str, u: &Update, q: &Query, given: &[(Str
         }
         // (nobody waits for a filter that may take long with each document: as in MongoDB, two at once may both insert then, unless an index
         // forbids it)
-        let there = !q.filter.is_slow() && exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
+        let there = !q.filter.is_long(d.largest) && exec::exists_locked(db, &c, &d, q, &mut cx.run)?;
         (cx.run.count.keys, cx.run.count.docs) = looked; // this second look is our own
         if there {
             oplog::marks(was); // it will be changed instead
@@ -420,7 +418,7 @@ impl Change {
                     // these may take long for each document
                     let few = if self.slow { 1 } else { exec::FEW };
                     exec::change_many(db, &c, q2, &mut cx.run, few, &ahead, &mut |d, rid, old| {
-                        if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
+                        if let Some(did) = tweak(d, rid, old, u, &ahead).map_err(|e| refused(e, by.0))? {
                             changed += did as i64;
                             hits += 1;
                             return Ok(());
@@ -433,7 +431,7 @@ impl Change {
                     .map_err(|e| refused(e, by.0))?;
                     modified = changed;
                 } else if let Some(x) = exec::change_one(db, &c, q, &mut cx.run, &ahead, &mut |d, rid, old| {
-                    if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
+                    if let Some(did) = tweak(d, rid, old, u, &ahead).map_err(|e| refused(e, by.0))? {
                         return Ok(did);
                     }
                     let (new, wrote) = changed_by(d, u, rid, old, || ahead.take(rid, old)).map_err(|e| refused(e, by.0))?;

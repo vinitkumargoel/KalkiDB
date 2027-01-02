@@ -72,6 +72,12 @@ impl Stmts {
         let at = front.partition_point(|d| d.stmt < stmt);
         front.get(at).into_iter().chain(rest).find(|d| stmt >= 0 && d.stmt == stmt).copied()
     }
+    /// Is this very record known? A statement has several where its collection was made anew under another id.
+    fn has(&self, d: Done) -> bool {
+        let (front, rest) = self.list.split_at(self.sorted as usize);
+        let at = front.partition_point(|x| x.stmt < d.stmt);
+        front[at..].iter().take_while(|x| x.stmt == d.stmt).chain(rest).any(|x| (x.stmt, x.ts) == (d.stmt, d.ts) && d.stmt >= 0)
+    }
 }
 #[derive(Default)]
 pub enum Kind {
@@ -97,7 +103,7 @@ impl Kind {
     }
     /// The same, unless it is known already.
     fn add_new(&mut self, d: Done) {
-        if self.find(d.stmt).is_none_or(|old| old.ts != d.ts) {
+        if !matches!(self, Kind::Writes(v) if v.has(d)) {
             self.add(d);
         }
     }
@@ -333,7 +339,8 @@ impl Sessions {
         o.sort_unstable_by_key(|x| x.0);
         o
     }
-    /// Takes over the record of a statement that another shard carried out, so that a repeated command finds it here.
+    /// Takes over the record of a statement that another shard carried out, so that a repeated command finds it here. The caller knows that there
+    /// is none yet for this collection. One for the collection that it is made from does not count: who copies this one next asks for its own.
     pub fn bring(&self, db: &Db, part: &SessionPart, stmt: i32, flags: u32, extras: &[u8], data: &[u8]) -> Res<()> {
         let st = self.get(part.first_chunk().unwrap());
         let num = oplog::part_number(part);
@@ -353,7 +360,7 @@ impl Sessions {
                 (s.num, s.kind) = (num, Kind::None);
                 s.done();
             }
-            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) || s.kind.find(stmt).is_some() {
+            if !matches!(&s.kind, Kind::None | Kind::Writes(_)) {
                 return Ok(());
             }
             let d = Done { stmt, ts: db.log.put_as(data, flags, extras)?.ts, flags };
@@ -573,11 +580,16 @@ pub fn reach(log: &Log, t: u64, what: &str) -> Res<()> {
     if t <= log.last().ts {
         return Ok(());
     }
+    not_ahead(log, t, what)?;
+    log.put(NOTE, 0, 0, &oplog::notice("noop write for a read at a later cluster time")).map(|_| ())
+}
+/// Refuses a time that the cluster has not reached yet.
+pub fn not_ahead(log: &Log, t: u64, what: &str) -> Res<()> {
     if t > log.clock() {
         let show = |t: u64| format!("{{ ts: Timestamp({}, {}) }}", t >> 32, t as u32);
         return err(INVALID_OPTIONS, format!("readConcern {what} value must not be greater than the current clusterTime. Requested clusterTime: {}; current clusterTime: {}", show(t), show(log.clock())));
     }
-    log.put(NOTE, 0, 0, &oplog::notice("noop write for a read at a later cluster time")).map(|_| ())
+    Ok(())
 }
 
 

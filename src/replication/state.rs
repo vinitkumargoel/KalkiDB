@@ -1,11 +1,13 @@
 //! What a member knows at the moment, all of it behind one lock: who the others are, which state it is in, whom it follows.
 //! What belongs to one task has a type of its own: `Kept` is also on disk, `Election` says when to stand, `Copies` whom to copy from.
+use std::collections::VecDeque;
 use crate::base::cluster_part;
 use crate::commands::cmd::Server;
 use crate::replication::config::{Config, MOST_TERM, Member};
 use crate::replication::election::Election;
 use crate::replication::kept::Kept;
-use crate::replication::member::Other;
+use crate::replication::member::{Other, order};
+use crate::storage::log::Stamp;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use std::time::{Duration, Instant};
@@ -55,6 +57,8 @@ pub(super) struct Copies {
     pub(super) apart: bool,
     /// Why its first copy failed, while it waits to begin another.
     pub(super) failed: Option<String>,
+    /// What a member with a delay waits for, where that is not what one would expect.
+    pub(super) waits: Option<String>,
 }
 /// What keeps this member from its work.
 #[derive(Default)]
@@ -75,6 +79,10 @@ pub(super) struct News {
     all: Option<Instant>,
     /// How far the primary was, and when: this member doesn't have all of that yet.
     next: Option<((u32, u64), Instant)>,
+    /// How far the primary was at some times, for a member with a delay.
+    marks: VecDeque<(Instant, (u32, u64))>,
+    /// How far the primary of this term was when it was first heard.
+    goal: Option<(i64, (u32, u64))>,
 }
 impl News {
     /// The primary is so far now, and this member so far.
@@ -89,9 +97,35 @@ impl News {
             self.all = Some(now);
         }
     }
+    /// The same for a member that is to stay so far behind.
+    pub(super) fn mark(&mut self, primary: (u32, u64), delay: Duration) {
+        if delay.is_zero() {
+            self.marks.clear();
+            return;
+        }
+        let now = Instant::now();
+        if self.marks.back().is_none_or(|m| m.1 != primary && now - m.0 > delay / 200) {
+            self.marks.push_back((now, primary));
+        }
+        while self.marks.get(1).is_some_and(|m| now - m.0 >= delay) {
+            self.marks.pop_front();
+        }
+    }
+    /// Has the primary had this for so long? It knows no clock but this member's own.
+    pub(super) fn is_old(&self, at: (u32, u64), delay: Duration) -> bool {
+        self.marks.iter().take_while(|m| m.0.elapsed() >= delay).any(|m| at <= m.1)
+    }
+    /// The primary of this term is so far, and this member's disk so far. Has it all by now that the primary had when it was first heard? That is
+    /// everything this member can ever have said that it had.
+    pub(super) fn sure(&mut self, term: i64, primary: (u32, u64), own: (u32, u64)) -> bool {
+        if self.goal.is_none_or(|g| g.0 != term) {
+            self.goal = Some((term, primary));
+        }
+        self.goal.is_some_and(|g| own >= g.1)
+    }
     /// This member was the primary until now.
     pub(super) fn was_primary(&mut self) {
-        *self = News { all: Some(Instant::now()), next: None };
+        *self = News { all: Some(Instant::now()), ..News::default() };
     }
 }
 #[derive(Default)]
@@ -128,6 +162,20 @@ impl State {
             eprintln!("replication: {} and {o} are the same server, which counts as two members. Take one of them out of the configuration", x.host);
         }
         (x.process, x.twin) = (process, other.is_some());
+    }
+    /// May this configuration be taken from the member at this place? One that has been added and has not taken over this set's own yet may have been
+    /// used apart, and bring what somebody has forced on it there: the others would follow it and be no members any more.
+    pub(super) fn believes(&self, place: Option<usize>, c: &Config) -> bool {
+        let (Some(own), Some(me)) = (&self.kept.config, self.me) else { return true };
+        let known = place.is_some_and(|i| Some(i) == self.me || !self.kept.strangers.contains(&self.others[i].host));
+        let me = &own.members[me];
+        known || c.term != -1 && c.members.iter().any(|m| m.id == me.id || m.host == me.host)
+    }
+    /// May a member that has lost what it had speak for one whose log ends there? Yes if all others that have data are there, and none has more.
+    /// Else one that is away may have what this member once confirmed.
+    pub(super) fn vouched(&self, last: &Stamp) -> bool {
+        let limit = self.timeout();
+        self.rest().filter(|(_, m, _)| m.vote() && !m.arbiter).all(|(_, _, x)| x.up(limit) && order(&x.applied) <= order(last))
     }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {

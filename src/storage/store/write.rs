@@ -113,6 +113,15 @@ impl Data {
         }
         Ok(rid)
     }
+    /// An error, if a document may have this _id that is damaged, so that nobody can tell. `but`: records that don't count.
+    pub fn is_free(&self, log: &Log, id: &El, but: impl Fn(u32) -> bool) -> Res<()> {
+        if self.loose {
+            return Ok(());
+        }
+        let mut bad = None;
+        self.by_rule(|| self.ids.among(id, id.hash(), |rid, off| bad = bad.or((!log.intact(off) && !but(rid)).then_some(off))));
+        bad.map_or(Ok(()), Self::hurt)
+    }
     /// What a new document needs to get in: its record id, the hash of its _id and its keys. An error: it cannot.
     pub(super) fn look(&mut self, log: &Log, c: &Coll, doc: &[u8], me: u64, at: Option<u32>) -> Res<(u32, u64, Vec<Keys>)> {
         let id = get(doc, b"_id").unwrap();
@@ -122,10 +131,8 @@ impl Data {
         };
         let (hash, there) = self.by_rule(find);
         // (nor can anyone tell whose _id it is that a damaged document had)
-        if there.is_none() && !self.loose && at.is_none() {
-            let mut bad = None;
-            self.by_rule(|| self.ids.among(&id, hash, |_, off| bad = bad.or((!log.intact(off)).then_some(off))));
-            bad.map_or(Ok(()), Self::hurt)?;
+        if there.is_none() && at.is_none() {
+            self.is_free(log, &id, |_| false)?;
         }
         // Whoever has the _id now keeps it as far as others are told, whatever an open transaction does with it: nobody waits to hear that
         if there.is_some() {
@@ -176,6 +183,7 @@ impl Data {
         }
         self.0.busy = false;
         self.0.bytes += doc.len() as u64;
+        self.0.largest = self.largest.max(doc.len());
         self.0.ver += 1;
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, (0, 0), false));
@@ -295,7 +303,9 @@ impl Data {
         let old = self.place(rid, self.ids.off(rid).unwrap());
         self.part_with(rid, self.doc(log, rid).unwrap());
         let Some(p) = self.patch(log, c, rid, edits, tells)? else { return Ok(false) };
-        self.0.bytes = self.bytes.wrapping_add_signed(edits.iter().map(Edit::grows).sum());
+        let grown: i64 = edits.iter().map(Edit::grows).sum();
+        self.0.bytes = self.bytes.wrapping_add_signed(grown);
+        self.0.largest = self.largest.max(self.doc(log, rid).map_or(0, <[u8]>::len));
         self.0.ver += 1;
         if p.keep {
             self.remember(log, |x| x.replaced(rid, p.ts, old, false));
@@ -459,6 +469,7 @@ impl Data {
         }
         self.0.busy = false;
         self.0.bytes = (self.bytes + doc.len() as u64).saturating_sub(had as u64);
+        self.0.largest = self.largest.max(doc.len());
         self.0.ver += 1;
         if !patched {
             log.dead(old_off);

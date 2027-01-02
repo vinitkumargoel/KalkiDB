@@ -158,8 +158,15 @@ impl Repl {
     /// Stands for election. True: this member is primary now, though it may have to catch up before it takes writes.
     pub(super) fn stand(&self, srv: &Server, dry: bool, why: &str) -> bool {
         let need = |st: &State| st.kept.config.as_ref().map_or(usize::MAX, |c| c.majority());
-        let fit = |st: &State| st.role == Role::Secondary && !st.resting() && st.me.is_some_and(|me| st.kept.config.as_ref().unwrap().members[me].electable());
-        let term = self.lock().kept.term;
+        let fit = |st: &State| st.role == Role::Secondary && !st.resting() && st.me.is_some_and(|me| st.kept.config.as_ref().unwrap().members[me].electable()) && (!st.kept.unsure || st.vouched(&srv.db.log.last()));
+        let by = |st: &State| st.kept.config.as_ref().map(|c| (c.version, c.term));
+        let (term, asked) = {
+            let st = self.lock();
+            if !fit(&st) {
+                return false;
+            }
+            (st.kept.term, by(&st))
+        };
         if dry && self.ask(srv, term, true).granted < need(&self.lock()) {
             return false;
         }
@@ -186,7 +193,8 @@ impl Repl {
         eprintln!("replication: standing for election in term {}: {why}", term + 1);
         let votes = self.ask(srv, term + 1, false);
         let mut st = self.lock();
-        if votes.granted < need(&st) || !fit(&st) || st.kept.term != term + 1 {
+        // (a newer configuration may need fewer votes than the one that these were asked for with, and another primary may have been chosen by it)
+        if votes.granted < need(&st) || by(&st) != asked || !fit(&st) || st.kept.term != term + 1 {
             return false;
         }
         (st.role, st.primary, st.election.frozen) = (Role::Primary, st.me, None);
@@ -328,6 +336,9 @@ impl Candidate<'_> {
         }
         if let Some(v) = st.kept.vote.filter(|v| !self.dry && self.term == st.kept.term && *v != self.id) {
             return Some(format!("already voted for another candidate ({v}) this term ({})", self.term));
+        }
+        if st.kept.unsure && !c.members[me].arbiter && !st.vouched(&self.last) {
+            return Some("this member has lost what it had, and no primary has shown yet that it has everything again".into());
         }
         if stuck > UNHEARD {
             return Some("this member's disk does not answer, so it cannot note its vote".into());

@@ -107,6 +107,9 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     if !view && get(cx.body, b"_only").is_some_and(|o| o.as_str() == Some("view")) {
         return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no view any more"));
     }
+    if get(cx.body, b"_only").is_some_and(|o| o.as_str() == Some("none")) && cx.srv.db.any(&ns)?.is_some() {
+        return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is there again"));
+    }
     if let Some(n) = cx.srv.db.drop_one(&ns, uuid_asked(cx, "collectionUUID"))? {
         let own = cx.arg.as_str() == Some("system.profile"); // MongoDB gives this one no index
         if !view {
@@ -152,7 +155,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     renamable(from, to)?;
     may_rename(cx)?;
     let of = |n: &str| n.split_once('.').map_or("", |x| x.0).to_string();
-    if of(from) != of(to) && (over.is_some_and(|e| e.t == BIN) || get(cx.body, b"collectionUUID").is_some_and(|e| e.t == BIN)) {
+    if of(from) != of(to) && get(cx.body, b"_op").is_none() && (over.is_some_and(|e| e.t == BIN) || get(cx.body, b"collectionUUID").is_some_and(|e| e.t == BIN)) {
         return invalid("Cannot provide an expected collection UUID when renaming across databases");
     }
     cx.meant("collectionUUID", from)?;

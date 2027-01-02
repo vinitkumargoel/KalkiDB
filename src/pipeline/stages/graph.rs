@@ -153,7 +153,7 @@ impl Graph {
         if some && matches!(cu.plan.access, Access::Scan { .. }) {
             return Ok(false);
         }
-        if self.only.is_slow() {
+        if self.only.is_long(c.look()?.largest) {
             cu.used_slowly();
         }
         // the query finds documents without the field for null
@@ -185,7 +185,7 @@ impl Graph {
         let view = env.run.view.clone();
         let over = view.as_ref().and_then(|v| v.txn.as_ref()?.over(c.id));
         // (nobody who writes there waits for what takes long)
-        let slow = self.only.is_slow();
+        let slow = self.only.is_long(c.look()?.largest);
         for v in links {
             let mut later = vec![];
             let v = v.el();

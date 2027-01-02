@@ -1,4 +1,6 @@
 //! Which shards and databases there are.
+use crate::base::hash::hex;
+use std::collections::BTreeMap;
 use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{Cx, Server};
@@ -9,7 +11,7 @@ use crate::storage::store::internal_db;
 use crate::types::bson::*;
 use crate::types::show::json;
 use super::collections::usable;
-use super::{Boss, Hold, SHORT, alter, arrival, may_take, now_ts, rows, set, shard_doc, unset, with_id};
+use super::{Boss, Hold, LONG, SHORT, alter, arrival, may_take, now_ts, rows, set, shard_doc, unset, with_id};
 use std::time::{Duration, Instant};
 
 // ---- shards ----
@@ -159,7 +161,7 @@ pub fn tell_members(srv: &Server) -> Res<()> {
 }
 /// Do other shards still need this one, or this one the others, for transactions that are decided, or about to be? Says what is missing.
 /// `lost`: whoever asks says that the shard will never answer again, so what it knows is not waited for.
-fn needed(boss: &Boss, id: &str, lost: bool) -> Res<Option<String>> {
+fn needed(boss: &Boss, id: &str, lost: Lost) -> Res<Option<String>> {
     let any = |at: &str, coll: &str, q: &[u8]| -> Res<bool> {
         let d = doc(|o| {
             o.str("find", coll);
@@ -170,8 +172,17 @@ fn needed(boss: &Boss, id: &str, lost: bool) -> Res<Option<String>> {
         boss.ask(at, &d, SHORT / 4).map(|d| crate::sharding::mesh::batch(&d).next().is_some())
     };
     let untold = |o: &mut Vec<u8>| o.doc("told", &doc(|o| o.bool("$exists", false)));
-    for (s, _) in boss.shards()? {
-        let r = if s == id { any(&s, "decidedTransactions", &doc(untold)).and_then(|a| Ok(a || any(&s, "promisedTransactions", EMPTY)?)) } else {
+    let all = boss.shards()?;
+    let own = any(id, "decidedTransactions", &doc(untold)).and_then(|a| Ok(a || any(id, "promisedTransactions", EMPTY)?));
+    let gone = lost != Lost::No && own.is_err();
+    if gone && let Some(why) = orphans(boss, id, &all, lost)? {
+        return Ok(Some(why));
+    }
+    for (s, _) in all {
+        let r = if s == id { own.clone() } else if gone {
+            // (what another shard has decided, the lost one can't hear any more)
+            any(&s, "promisedTransactions", &doc(|o| o.str("by", id)))
+        } else {
             any(&s, "promisedTransactions", &doc(|o| o.str("by", id))).and_then(|a| Ok(a || any(&s, "decidedTransactions", &doc(|o| {
                 untold(o);
                 o.str("shards", id);
@@ -180,15 +191,88 @@ fn needed(boss: &Boss, id: &str, lost: bool) -> Res<Option<String>> {
         match r {
             Ok(false) => {}
             Ok(true) => return Ok(Some(format!("transactions that wrote on several shards have yet to be carried out on all of them, and {s} has part in some"))),
-            Err(_) if lost && s == id => {}
+            Err(_) if gone && s == id => {}
             Err(e) if s == id => return Ok(Some(format!("the shard {id} does not say whether it still has part in transactions of several shards: {}. If all its members are gone for good, removeShard with lost: true goes on without it", e.msg))),
             Err(e) => return Ok(Some(format!("the shard {s} does not say whether a transaction there still needs {id}: {}. If that one is gone for good, remove it first", e.msg))),
         }
     }
     Ok(None)
 }
+/// What whoever removes a shard says of it.
+#[derive(Clone, Copy, PartialEq)]
+enum Lost {
+    No,
+    /// It is gone for good.
+    Yes,
+    /// The same, and what it was to decide is committed, or taken back.
+    Commit,
+    Abort,
+}
+impl Lost {
+    fn read(b: &[u8]) -> Res<Lost> {
+        let Some(e) = get(b, b"lost") else { return Ok(Lost::No) };
+        match (e.as_str(), e.t == STR) {
+            (Some("commit"), _) => Ok(Lost::Commit),
+            (Some("abort"), _) => Ok(Lost::Abort),
+            (_, true) => bad("lost has to be true, \"commit\" or \"abort\""),
+            _ => Ok(if opt_bool(b, "lost", false) { Lost::Yes } else { Lost::No }),
+        }
+    }
+}
+/// Transactions that other shards have promised to commit, and of which only the lost shard knew what became. Carries out what the operator has
+/// decided about them, or says which they are.
+fn orphans(boss: &Boss, id: &str, all: &[(String, String)], lost: Lost) -> Res<Option<String>> {
+    // each with the shards that wait, and the earliest time that suits all of them
+    let mut open: BTreeMap<Vec<u8>, (u64, Vec<String>)> = BTreeMap::new();
+    for (s, _) in all.iter().filter(|s| s.0 != id) {
+        let d = doc(|o| {
+            o.str("find", "promisedTransactions");
+            o.doc("filter", &doc(|o| o.str("by", id)));
+            o.doc("projection", &doc(|o| ["txn", "from"].iter().for_each(|k| o.i32(k, 1))));
+            o.i32("batchSize", 10_000);
+            o.bool("singleBatch", true);
+            o.str("$db", "config");
+        });
+        let Ok(d) = boss.ask(s, &d, SHORT) else { continue }; // (the caller asks it again, and says so)
+        for x in crate::sharding::mesh::batch(&d) {
+            let Some(part) = get(x, b"txn").and_then(|e| e.v.get(5..)) else { continue };
+            let t = open.entry(part.to_vec()).or_default();
+            t.0 = t.0.max(get(x, b"from").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v)));
+            if !t.1.contains(s) {
+                t.1.push(s.clone());
+            }
+        }
+    }
+    if open.is_empty() {
+        return Ok(None);
+    }
+    if lost == Lost::Yes {
+        let list: Vec<String> = open.iter().take(10).map(|(p, t)| format!("{} at {}", hex(p), t.1.join(", "))).collect();
+        return Ok(Some(format!(
+            "{} transactions over several shards wait for {id}, which alone knew whether they were committed: {}. What they changed is locked until somebody decides: removeShard with lost: \"commit\" makes those changes, with lost: \"abort\" it drops them. A client may have been told that they were committed",
+            open.len(),
+            list.join("; ")
+        )));
+    }
+    for (part, (at, shards)) in &open {
+        let d = doc(|o| {
+            o.bin("_decide", 0, part);
+            if lost == Lost::Commit {
+                o.raw(TS, b"at", &at.to_le_bytes());
+            }
+            put_majority(o);
+            o.str("$db", "admin");
+        });
+        for s in shards {
+            boss.ask(s, &d, LONG)?;
+            crate::base::report::say('W', "SHARDING", &format!("a transaction that {s} had promised and only the lost shard {id} knew about was {} by removeShard: {}", if lost == Lost::Commit { "committed" } else { "taken back" }, hex(part)));
+        }
+    }
+    Ok(None)
+}
 pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let Some(id) = cx.arg.as_str() else { return err(TYPE, "removeShard needs the name of a shard") };
+    let lost = Lost::read(cx.body)?;
     let boss = Boss::new(cx.srv)?;
     let _one = Hold::new(cx.srv, "config.shards")?;
     let d = shard_doc(&boss, id);
@@ -208,7 +292,7 @@ pub(super) fn remove_shard(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (mut chunks, mut dbs) = count()?;
     let (mut over, mut waits) = (false, None);
     if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() {
-        waits = needed(&boss, id, opt_bool(cx.body, "lost", false))?;
+        waits = needed(&boss, id, lost)?;
     }
     if opt_bool(&d, "draining", false) && chunks == 0 && dbs.is_empty() && waits.is_none() {
         // change streams that resume from before this moment would lack what happened there (sharding/flow.rs)

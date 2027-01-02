@@ -19,7 +19,7 @@ pub fn absent<T>(at: &str) -> Res<T> {
 /// Options with which servers of a cluster tell each other how to carry out a command. They change what it does or in whose name, so they
 /// count from members alone: `Cx::common` refuses them from everybody else, whatever the command. A new one belongs here.
 pub fn of_members(k: &[u8]) -> bool {
-    matches!(k, b"_range" | b"_within" | b"_key" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open" | b"_for" | b"_roles" | b"_term" | b"_only" | b"$as")
+    matches!(k, b"_range" | b"_within" | b"_key" | b"_quiet" | b"_uuid" | b"_there" | b"_moved" | b"_asks" | b"_began" | b"_open" | b"_for" | b"_roles" | b"_term" | b"_op" | b"_only" | b"$as")
 }
 /// Options that clients have no use for, because members of a cluster send them to each other.
 pub fn internal(k: &[u8]) -> bool {

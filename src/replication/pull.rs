@@ -261,16 +261,22 @@ impl Repl {
     }
     /// How many of these records this member may have by now. Whole groups only.
     fn due(&self, recs: &[Rec]) -> usize {
-        let st = self.lock();
+        let mut st = self.lock();
         let delay = match (&st.kept.config, st.me) {
             (Some(c), Some(me)) => c.members[me].delay,
             _ => 0,
         };
         if delay == 0 {
+            st.copies.waits = None;
             return recs.len();
         }
-        let upto = now_ms() - delay * 1000;
-        let n = recs.iter().position(|r| r.stamp().is_some_and(|s| s.wall > upto)).unwrap_or(recs.len());
+        // By the clocks, or if one of them is wrong by how long the primary has had it
+        let (now, long) = (now_ms(), Duration::from_secs(delay as u64));
+        let young = |r: &Rec| r.stamp().filter(|s| s.wall > now - delay * 1000 && !st.news.is_old(order(s), long));
+        let n = recs.iter().position(|r| young(r).is_some()).unwrap_or(recs.len());
+        st.copies.waits = recs.get(n).and_then(young).filter(|s| s.wall > now + 1000).map(|s| {
+            format!("the next change is dated {} s ahead of this server's clock. It is taken over when the primary has had it for {delay} s", (s.wall - now) / 1000)
+        });
         recs[..n].iter().rposition(|r| !r.part).map_or(0, |i| i + 1)
     }
     /// New records are in the log: has them put on disk, and tells everyone who waits.

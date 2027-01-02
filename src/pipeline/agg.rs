@@ -168,7 +168,8 @@ impl Agg {
         }
         let moved = order(env, &c, &mut stages, &mut q)?;
         reads(&stages, &mut q, moved);
-        aside |= sorts(&stages);
+        let largest = c.look()?.largest;
+        aside |= sorts(&stages) || stages.iter().any(|s| s.is_long(largest));
         // what `$meta` knows belongs to the document as it was read
         let few = if q.asks == 0 { crate::pipeline::optimize::few(&stages) } else { None };
         let mut a = Agg { aside, moved, ..Agg::new(stages) };

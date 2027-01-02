@@ -55,6 +55,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_users", super::permit::users_of),
     for_members("_shardAt", at).options(&["host"]),
     for_members("_routing", routing),
+    for_members("_going", going).pooled(),
     for_members("_createDatabase", create_database).pooled(),
     for_members("_drop", drop_collection).pooled(),
     for_members("_dropDatabase", drop_database).pooled(),
@@ -280,6 +281,14 @@ impl<'a> Boss<'a> {
     /// Asks a shard's primary.
     pub fn ask(&self, id: &str, body: &[u8], most: Duration) -> Res<Vec<u8>> {
         self.m.set(id)?.ask(body, most)
+    }
+    /// Asks a shard's primary to do its part of a change, or of a decision. It does so only as long as that still stands.
+    pub fn order(&self, op: &str, id: &str, body: impl Fn(&mut Vec<u8>), more: impl Fn(&mut Vec<u8>), most: Duration) -> Res<Vec<u8>> {
+        let more = |o: &mut Vec<u8>| {
+            o.str("_op", op);
+            more(o);
+        };
+        self.ask_with(id, body, more, most)
     }
     /// Notes a change and tells the shards that have the data.
     fn begin(&'a self, ns: &str, from: Vec<String>) -> Res<Op<'a>> {
@@ -795,6 +804,24 @@ fn routing(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     }
     put_routing(srv, ns, o)?;
     put_shards(o, &shard_hosts(srv)?);
+    Ok(())
+}
+/// Tells a shard whether a change that it is asked to have a part in is still going on, or has been decided and is being carried out.
+fn going(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
+    let srv = cx.srv;
+    let id = cx.arg.as_str().unwrap_or("");
+    if !srv.db.log.can_write() {
+        return err(NOT_PRIMARY, "not primary");
+    }
+    // (that this reaches a majority proves that no other primary has decided something else)
+    srv.db.log.put(crate::storage::log::NOTE, 0, 0, &oplog::notice("who carries out a change has to know whether it still stands"))?;
+    let q = doc(|o| {
+        o.str("id", id);
+        o.i64("term", term_of(srv));
+        o.bool("ok", true);
+    });
+    let yes = !rows(srv, "pending", &q)?.is_empty() || state::one(&srv.db, "config.ddl", id)?.is_some();
+    o.bool("going", yes);
     Ok(())
 }
 fn shard_doc(boss: &Boss, id: &str) -> Res<Vec<u8>> {

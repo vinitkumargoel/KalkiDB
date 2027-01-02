@@ -369,6 +369,17 @@ impl Config {
         }
         Ok(())
     }
+    /// Refuses members that config servers can't have: what a cluster knows has to be on each of them as soon as on the others. Only for a new
+    /// configuration, as one that is in force has to be readable.
+    pub fn suits(&self, part: Part) -> Res<()> {
+        for m in self.members.iter().filter(|_| part == Part::Config) {
+            let what = [(m.arbiter, "an arbiter"), (m.delay > 0, "a member with secondaryDelaySecs"), (!m.build_indexes, "a member with buildIndexes: false")];
+            if let Some((_, what)) = what.iter().find(|w| w.0) {
+                return err(NEW_REPLICA_SET_CONFIGURATION_INCOMPATIBLE, format!("config servers can't have {what}, as {} would be", m.host));
+            }
+        }
+        Ok(())
+    }
     /// Could one of these members be primary, as things are? `up`: is the one at this place there? For a change that is about to be made.
     pub fn can_lead(&self, up: impl Fn(usize, &Member) -> bool) -> Res<()> {
         let led = self.members.iter().enumerate().filter(|(_, m)| m.electable());

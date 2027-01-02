@@ -58,7 +58,7 @@ impl Repl {
             }
         };
         db.log.sync();
-        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.tries, k.led) = (Copying::No, Some(end.ts), 0, false))?;
+        self.update(&mut self.lock(), |k| (k.copying, k.copied, k.tries, k.led, k.unsure) = (Copying::No, Some(end.ts), 0, false, true))?;
         start_over(srv, &format!("copied {} documents", copy.documents))
     }
     /// Waits before another copy, which costs the others as much as this one did, and tells the set why.

@@ -110,6 +110,7 @@ impl Tables {
     fn into_data(mut self, c: &Coll, defs: &[Def]) -> Option<Data> {
         let mut d = Data::default();
         d.0.bytes = self.bytes;
+        d.0.largest = self.bytes.min(1 << 24) as usize; // (the table doesn't say it)
         let by_id = if self.ordered { self.idx.pop() } else { None };
         if self.idx.len() != defs.len() {
             return None;

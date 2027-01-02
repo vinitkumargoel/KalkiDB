@@ -5,6 +5,8 @@ use crate::types::bson::{get, hash_bytes, rd32, rd64, validate};
 use super::{DEL, Log, OP, PART, PATCH, PUT, RHDR, SEG, STAMP, SegInfo, splice};
 use std::sync::atomic::Ordering::*;
 
+/// An empty document, in place of one that can't be read.
+const NOTHING: &[u8] = &[5, 0, 0, 0, 0];
 pub struct Rec<'a> {
     pub kind: u32,
     pub coll: u32,
@@ -174,6 +176,12 @@ impl Log {
         let slot = (off / SEG) as usize;
         self.shaped(slot, off % SEG, self.segs[slot].used.load(Acquire) as u64)
     }
+    /// Does the next record, or the end of what was written, come right behind this one, and is none in between? Then the length of a damaged
+    /// one is right.
+    pub fn goes_on(&self, off: u64, r: &Rec) -> bool {
+        let (next, end) = (off + r.size, self.end((off / SEG) as usize));
+        (next == end || next < end && self.intact(next)) && !self.hides((off / SEG) as usize, off % SEG, off % SEG + r.size, self.segs[(off / SEG) as usize].used.load(Acquire) as u64)
+    }
     /// The first damaged record of a segment.
     pub fn damage(&self, slot: usize) -> Option<u64> {
         let (mut off, end) = (Log::first(slot), self.end(slot));
@@ -200,14 +208,25 @@ impl Log {
         } else if self.info(off).unsure.load(Relaxed) {
             self.info(off).asked.store(true, Relaxed);
         }
-        self.rec(off).data
+        self.only_doc(off)
+    }
+    /// The same for one that is known to be worth reading.
+    #[inline]
+    pub(super) fn only_doc(&self, off: u64) -> &[u8] {
+        let r = self.rec(off);
+        if r.kind == PUT {
+            return r.data;
+        }
+        // (the length beside a damaged kind is none to go by)
+        work::met_hurt(off);
+        self.readable(off).unwrap_or(NOTHING)
     }
     /// The record at off. It is empty, or only what can still be read of its document, when its length can't be right, which may come to be at any time: what follows belongs to others.
     #[inline]
     pub fn rec(&self, off: u64) -> Rec<'_> {
         self.fitting(off).unwrap_or_else(|| {
             work::met_hurt(off);
-            Rec { kind: PUT, coll: 0, rid: 0, data: self.readable(off).unwrap_or(&[5, 0, 0, 0, 0]), size: RHDR as u64, tail: &[], part: false }
+            Rec { kind: PUT, coll: 0, rid: 0, data: self.readable(off).unwrap_or(NOTHING), size: RHDR as u64, tail: &[], part: false }
         })
     }
     /// The document of a record whose own length can't be right, by the length that the document says it has. Good enough to find it by its _id.

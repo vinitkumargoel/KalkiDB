@@ -495,6 +495,11 @@ impl M {
             all.get() >= MUCH
         })
     }
+    /// The same for a document of this size.
+    pub fn is_long(&self, size: usize) -> bool {
+        const FEW: usize = 8;
+        self.is_slow() || size >= 64 << 10 && Some(self.weight()).filter(|w| *w >= FEW).is_some_and(|w| w.saturating_mul(size) >= 4 << 20)
+    }
     /// Takes out those of the conditions that can take long.
     pub fn without_slow(&mut self) -> Vec<M> {
         match self {
@@ -632,6 +637,7 @@ impl M {
         match self {
             M::And(v) | M::Or(v) | M::Xor(v) => v.iter().fold(1, |n, m| m.weight().saturating_add(n)),
             M::Not(m) => m.weight(),
+            M::Expr(e) => e.load(),
             M::Schema(s) => s.weight(),
             M::Where(_) => 100,
             M::Path(_, P::Elem(m)) => m.weight().saturating_mul(4),

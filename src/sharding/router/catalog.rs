@@ -3,6 +3,7 @@ use crate::base::err::*;
 use crate::base::work;
 use crate::commands::cmd::{self, Cx, Kind};
 use crate::commands::rights;
+use crate::sharding::cluster::listed_uuid;
 use crate::sharding::permit;
 use crate::language::query::M;
 use crate::sharding::route::{Route, Table};
@@ -278,12 +279,31 @@ impl<'a> R<'a, '_> {
             if r.home.is_none() {
                 return Ok(EMPTY.to_vec());
             }
-            if r.table.is_some() {
-                self.config(|o| o.str("_drop", &ns))?;
+            // which one is meant goes with it, as this may be on its way for so long that the name belongs to another one
+            if let Some(t) = &r.table {
+                self.config(|o| {
+                    o.str("_drop", &ns);
+                    o.raw(BIN, b"uuid", &t.uuid);
+                })?;
                 self.m.forget(&ns);
                 return Ok(EMPTY.to_vec());
             }
-            self.one(r.seat(), self.body(&r, &[], |_| ()), false)
+            let asked = get(self.cx.body, b"collectionUUID").is_some();
+            for n in 1.. {
+                let there = mesh::listing(&self.m.set(r.seat())?, &ns, mesh::PATIENCE)?;
+                let which = |o: &mut Vec<u8>| match &there {
+                    _ if asked => {}
+                    None => o.str("_only", "none"),
+                    Some(d) if opt_str(d, "type") == Some("view") => o.str("_only", "view"),
+                    Some(d) => o.raw(BIN, b"collectionUUID", &listed_uuid(d)),
+                };
+                match self.one(r.seat(), self.body(&r, &[], which), false) {
+                    // somebody else has dropped it or made it anew just now
+                    Err(e) if !asked && n < 10 && matches!(e.code, COLLECTION_UUID_MISMATCH | CONFLICTING_OPERATION_IN_PROGRESS) => {}
+                    r => return r,
+                }
+            }
+            unreachable!()
         })?;
         pass_on(&d, o);
         Ok(())
@@ -294,7 +314,14 @@ impl<'a> R<'a, '_> {
             return err(ILLEGAL_OPERATION, format!("Cannot drop '{}' database", self.cx.db));
         }
         let db = self.cx.db.to_string();
-        self.config(|o| o.str("_dropDatabase", &db))?;
+        repeat(self.m, &[&db], false, || {
+            let r = self.route(&db)?;
+            let Some(h) = &r.home else { return Ok(vec![]) };
+            self.config(|o| {
+                o.str("_dropDatabase", &db);
+                o.raw(BIN, b"uuid", &h.uuid);
+            })
+        })?;
         let pre = format!("{db}.");
         self.m.routes.write().unwrap().retain(|k, _| *k != db && !k.starts_with(&pre));
         Ok(())

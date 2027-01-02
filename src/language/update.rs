@@ -214,9 +214,21 @@ impl Update {
             p.iter_mut().for_each(|r| r.bind(vars));
         }
     }
-    /// How much it may make of one document, see `Ex::load`. Operators don't count: each goes through it once.
+    /// How much it may make of one document, see `Ex::load`. Of the operators only those count that look at each item of an array.
     pub fn load(&self) -> usize {
-        if let Update::Pipe(p) = self { p.iter().fold(0, |n, r| n.saturating_add(r.load())) } else { 0 }
+        match self {
+            Update::Pipe(p) => p.iter().fold(0, |n, r| n.saturating_add(r.load())),
+            Update::Ops { items, filters, .. } => {
+                let each = |i: &Item| match &i.op {
+                    Op::Pull(m, _) => m.weight().saturating_add(2),
+                    Op::AddToSet(_) | Op::PullAll(_) | Op::Push { sort: Some(_), .. } => 4,
+                    _ => 0,
+                };
+                let all = |s: &Segs| s.iter().filter_map(|s| filter_of(s)).fold(0usize, |n, f| n.saturating_add(filters.iter().find(|x| x.0.as_bytes() == f).map_or(2, |x| x.1.weight().saturating_add(2))));
+                items.iter().fold(0, |n, i| n.saturating_add(each(i)).saturating_add(all(&i.segs)))
+            }
+            Update::Replace(..) => 0,
+        }
     }
     /// Reads an update that is no pipeline.
     pub fn parse(u: &El, filters: Option<El>) -> Res<Update> {

@@ -213,7 +213,7 @@ impl Shown<'_> {
         let from = if own { self.st.copies.source.as_deref().unwrap_or("") } else { &x.source };
         o.str("syncSourceHost", from);
         o.i32("syncSourceId", id_of(c, from));
-        o.str("infoMessage", if own { self.st.copies.failed.as_deref().unwrap_or("") } else if up { &x.info } else { "" });
+        o.str("infoMessage", if own { self.st.copies.failed.as_deref().or(self.st.copies.waits.as_deref()).unwrap_or("") } else if up { &x.info } else { "" });
         let elected = if own { self.st.election.won } else { x.elected.filter(|_| x.role == Role::Primary) };
         if let Some((ts, at)) = elected {
             o.raw(TS, b"electionTime", &ts.to_le_bytes());

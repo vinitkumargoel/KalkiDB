@@ -8,7 +8,7 @@ use crate::commands::{admin, mapreduce, state, table, users};
 use crate::engine::exec::{Cursor, Limits, Query, Run, find_any};
 use crate::engine::plan::{Access, Plan};
 use crate::engine::{distinct, search};
-use crate::language::expr::MUCH;
+use crate::language::expr::is_long;
 use crate::language::geo::Near;
 use crate::language::meta;
 use crate::language::project::Proj;
@@ -289,8 +289,9 @@ impl<'a> Subject<'a> {
     fn run_query(&mut self, cx: &Cx, c: &Arc<Coll>, r: &mut Run, run: bool) -> Res<()> {
         let db = &cx.srv.db;
         let filter = self.query.filter.clone();
+        let largest = c.look()?.largest;
         let mut cu = Cursor::open(db, c.clone(), std::mem::take(&mut self.query), r)?;
-        if self.proj.as_ref().is_some_and(|p| p.load() >= MUCH) {
+        if self.proj.as_ref().is_some_and(|p| is_long(p.load(), largest)) {
             cu.used_slowly();
         }
         let leap = if self.name == "distinct" && !cu.is_late() { distinct::leap(db, c, &cu.plan, (&cu.q.filter, cu.q.hint.is_some()), is_empty(&self.filter), opt_str(self.body, "key").unwrap_or(""), r)? } else { None };

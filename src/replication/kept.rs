@@ -36,6 +36,11 @@ pub struct Kept {
     pub(super) tries: i64,
     /// It has been primary since then, so what it has may be nowhere else.
     pub led: bool,
+    /// The data here was lost and copied anew, or is an older copy of the folder, so that this member may have confirmed what it doesn't have. It
+    /// gives no vote on its own word until a primary has shown that it has everything.
+    pub unsure: bool,
+    /// Members that were added and have not taken over the set's configuration yet.
+    pub strangers: Vec<String>,
     /// What replSetResizeOplog has set: megabytes and hours.
     pub(super) size: Option<i64>,
     pub(super) hours: Option<f64>,
@@ -51,6 +56,7 @@ impl Kept {
             Some(c) => Some(Config::stored(c.v).map_err(|e| io::Error::other(format!("replset: {}", e.msg)))?),
             None => None,
         };
+        let has_config = config.as_ref().is_some_and(|c| c.members.len() > 1);
         Ok(Kept {
             config,
             term: opt_int(d, "term", 0),
@@ -63,7 +69,19 @@ impl Kept {
             copied: get(d, b"copied").and_then(|v| v.as_i64()).map(|c| c as u64),
             tries: opt_int(d, "tries", 0),
             led: opt_bool(d, "led", false),
+            unsure: opt_bool(d, "unsure", false) || has_config && Kept::copied_folder(path, d),
+            strangers: get(d, b"strangers").iter().flat_map(|a| a.items()).filter_map(|h| h.as_str().map(str::to_string)).collect(),
         })
+    }
+    /// Was the folder put here by somebody who copied it from elsewhere, or restored it? Then it has other files than the one that this was written
+    /// in, and they are younger.
+    fn copied_folder(path: &Path, d: &[u8]) -> bool {
+        let (Some(at), Some(was)) = (get(d, b"at").and_then(|v| v.as_i64()), get(d, b"lock").and_then(|v| v.as_i64())) else { return false };
+        let copied = file_id(&path.with_file_name("lock")).is_some_and(|now| now.0 != was) && file_id(path).is_some_and(|f| f.1 > at + 2000);
+        if copied {
+            eprintln!("replication: this folder was copied here. The member gives no vote of its own until it has all that the primary has, as it may be older than what the member once confirmed");
+        }
+        copied
     }
     /// Has the next start begin with a new copy of everything. What is here is moved aside if somebody may miss it.
     pub(super) fn copy_again(&mut self, keep: bool) {
@@ -97,9 +115,29 @@ impl Kept {
             if self.tries != 0 {
                 o.i64("tries", self.tries);
             }
+            if self.unsure {
+                o.bool("unsure", true);
+            }
+            if !self.strangers.is_empty() {
+                o.raw(ARRAY, b"strangers", &V::array(self.strangers.iter().map(|h| V::str(h))).b);
+            }
+            if let Some((id, _)) = file_id(&path.with_file_name("lock")) {
+                o.i64("at", crate::base::clock::now_ms());
+                o.i64("lock", id);
+            }
             self.size.iter().for_each(|&n| o.i64("size", n));
             self.hours.iter().for_each(|&h| o.f64("hours", h));
         });
         crate::storage::store::write_doc(path, &d)
     }
+}
+/// The number of a file, which a copy of it does not have, and when it was put there, in milliseconds.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.ino() as i64, m.ctime() * 1000 + m.ctime_nsec() / 1_000_000))
+}
+#[cfg(not(unix))]
+fn file_id(_: &Path) -> Option<(i64, i64)> {
+    None
 }

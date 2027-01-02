@@ -40,6 +40,9 @@ impl Db {
     /// The same for a server that stops, if it has damage: once nothing uses that any more it can go, and else would keep the server
     /// from starting again.
     pub fn mend(&self) -> Res<()> {
+        for c in self.colls() {
+            self.mend_changes(&c)?;
+        }
         if self.hurt.lock().unwrap().is_empty() { Ok(()) } else { self.tidy() }
     }
     /// What a dropped collection had is no longer of use.
@@ -167,19 +170,34 @@ impl Db {
             if c.is_dropped() || d.patched.get(&rid) != Some(&p) {
                 continue;
             }
-            let off = d.ids.off(rid).unwrap();
-            if !self.log.intact(off) {
-                continue; // the copy would pass for intact
-            }
-            let to = self.log.keep(PUT, c.id, rid, d.at(&self.log, rid, off))?;
-            d.0.ids.moved(rid, to);
-            d.0.moved += 1;
-            self.log.dead(off);
-            d.unpatch(&self.log, rid, off, false);
+            self.write_whole(c, &mut d, rid)?;
             drop(d);
             c.give_way();
         }
         Ok(())
+    }
+    /// Writes a document whole that the log has in two parts.
+    fn write_whole(&self, c: &Coll, d: &mut Data, rid: u32) -> Res<()> {
+        let Some(off) = d.ids.off(rid).filter(|off| self.log.intact(*off)) else { return Ok(()) }; // else the copy would pass for intact
+        let to = self.log.keep(PUT, c.id, rid, d.at(&self.log, rid, off))?;
+        d.0.ids.moved(rid, to);
+        d.0.moved += 1;
+        self.log.dead(off);
+        d.unpatch(&self.log, rid, off, false);
+        Ok(())
+    }
+    /// Damage in what the log has of a small change does no harm as long as the server runs, as the document is right in memory. The next start
+    /// would be without it: so the document is written whole. Gives where such damage was.
+    pub fn mend_changes(&self, c: &Coll) -> Res<Vec<u64>> {
+        let bad: Vec<(u32, u64)> = c.read().patched.iter().map(|(rid, p)| (*rid, *p)).filter(|x| !self.log.intact(x.1)).collect();
+        for (rid, p) in &bad {
+            self.found_hurt(*p); // (before, as its file may go once this is no longer in use)
+            let mut d = c.write();
+            if !c.is_dropped() && d.patched.get(rid) == Some(p) {
+                self.write_whole(c, &mut d, *rid)?;
+            }
+        }
+        Ok(bad.into_iter().map(|x| x.1).collect())
     }
     /// The optime up to which nobody needs what the log has: no rollback goes there, and the catalog's file has it.
     pub(super) fn settled_to(&self) -> u64 {
@@ -339,7 +357,7 @@ impl Db {
                 round.bad.get_or_insert(round.off);
                 break;
             };
-            if dead && matches!(r.kind, PUT | PATCH) && r.data.len() >= 5 {
+            if dead && matches!(r.kind, PUT | PATCH) && r.data.len() >= 5 && self.log.intact(round.off) {
                 round.off += r.size;
                 continue;
             }
@@ -376,16 +394,14 @@ impl Db {
         if round.bad.is_some() {
             self.move_known(slot)?;
         }
-        let mut bad = round.bad;
-        if bad.is_some() && self.log.segs[slot].live.load(Acquire) != 0 && self.unused(slot) {
+        let live = || self.log.segs[slot].live.load(Acquire);
+        // a damaged number makes a document look unused
+        let bad = round.bad.or_else(|| if live() != 0 { self.log.damage(slot) } else { None });
+        if bad.is_some() && live() != 0 && self.unused(slot) {
             // (what a damaged record took up is not known, so the count was not right)
             self.log.segs[slot].live.store(0, Release);
         }
-        let live = self.log.segs[slot].live.load(Acquire);
-        // a damaged number makes a document look unused
-        if bad.is_none() && live != 0 {
-            bad = self.log.damage(slot);
-        }
+        let live = live();
         // in the oldest segment nothing but documents counts
         if let Some(off) = bad.filter(|_| live != 0 || !oldest) {
             self.keep_hurt(off, Hurt { seq: my_seq, live, oldest });
@@ -438,12 +454,18 @@ impl Db {
             let off = round.off;
             let live = r.kind == PUT && d.ids.off(r.rid) == Some(off);
             let patch = r.kind == PATCH && d.patched.get(&r.rid) == Some(&off);
-            // a document that has been replaced may be damaged; what looks like one must not be a deletion, which has none
-            if (live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5) && !self.log.intact(off) {
-                round.bad.get_or_insert(off);
+            let gone = || !round.oldest && d.ids.off(r.rid).is_none() && !c.is_dropped();
+            if !self.log.intact(off) {
+                // A document that has been replaced may be damaged, as long as it doesn't hide what comes after it. What looks like one may
+                // have been a deletion, so that is written again.
+                if live || patch || !matches!(r.kind, PUT | PATCH) || r.data.len() < 5 || !self.log.goes_on(off, &r) {
+                    round.bad.get_or_insert(off);
+                } else if gone() && round.marked.insert((c.id, r.rid)) {
+                    self.log.keep(DEL, c.id, r.rid, &[])?;
+                }
             } else if live || patch {
                 self.move_one(c, d, off, &r)?;
-            } else if r.kind == DEL && !round.oldest && d.ids.off(r.rid).is_none() && !c.is_dropped() && round.marked.insert((c.id, r.rid)) {
+            } else if r.kind == DEL && gone() && round.marked.insert((c.id, r.rid)) {
                 self.log.keep(DEL, c.id, r.rid, &[])?;
             }
             round.off += r.size;

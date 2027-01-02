@@ -297,6 +297,8 @@ impl Log {
         }
         let was = match was {
             None => None,
+            // (what is made of a damaged one would pass for intact, while the document as it is in memory is right)
+            Some(p) if !self.intact(p) => return None,
             Some(p) => Some(Patch::read(self.rec(p).patch())?),
         };
         let new = merged(self.sum(off), self.rec(off).data.len(), now, was.as_ref(), edits);
@@ -501,7 +503,8 @@ impl Log {
         self.dead(patch);
         let slot = (off / SEG) as usize;
         let doc = off % SEG + RHDR as u64;
-        let Some(this) = Patch::read(self.rec(patch).patch()) else { return };
+        // (of a damaged one nobody can tell which pages it is about: they stay as they are until the slot shows something else)
+        let Some(this) = Patch::read(self.rec(patch).patch()).filter(|_| self.intact(patch)) else { return };
         let mut slots = self.patches.slots.lock().unwrap();
         let Some(own) = slots.get_mut(&slot) else { return };
         own.take(doc, &this);
@@ -532,13 +535,13 @@ impl Log {
     }
     /// The same with the patch itself.
     pub fn patched_by(&self, off: u64, patch: &[u8]) -> Option<Vec<u8>> {
-        Patch::read(patch)?.over(self.rec(off).data, self.sum(off))
+        Patch::read(patch)?.over(self.only_doc(off), self.sum(off))
     }
     /// A version of a document: what was at `off`, with a patch if that is not 0.
     pub fn version(&self, off: u64, patch: u64) -> Cow<'_, [u8]> {
         let new = (patch != 0).then(|| self.patched(off, patch));
         debug_assert!(!matches!(new, Some(None)));
-        new.flatten().map_or(self.rec(off).data.into(), |d| d.into())
+        new.flatten().map_or(self.only_doc(off).into(), |d| d.into())
     }
     /// The whole document that a record was written for. None: the record tells only what was new in it, and the rest is gone. Hold `reading`.
     /// Not either, if what is there is damaged.

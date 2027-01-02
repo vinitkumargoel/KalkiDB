@@ -225,7 +225,8 @@ impl Sum {
         if wider(o.kind) > wider(self.kind) {
             self.kind = o.kind;
         }
-        self.n += o.n;
+        // (what another server says of its part may be anything)
+        self.n = self.n.saturating_add(o.n);
     }
     fn dec(&self) -> Dec {
         self.dec.as_deref().copied().unwrap_or(Dec::int(0)).add(if self.wide { self.all.dec() } else { Dec::int(self.int) })

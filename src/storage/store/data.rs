@@ -38,6 +38,8 @@ pub struct Parts {
     pub idx: Vec<Index>,
     /// Size of all documents.
     pub bytes: u64,
+    /// No document is larger than this.
+    pub largest: usize,
     /// Ordered _id index, built the first time a query wants _id order or a range of _ids.
     pub by_id: Option<Box<Index>>,
     /// How _ids compare.
@@ -155,6 +157,7 @@ impl Data {
                 }
             }
             log.holds_more(doc.capacity() as i64);
+            self.0.largest = self.largest.max(doc.len());
             self.0.grown.insert(rid, doc);
         }
         Ok(Some(more))

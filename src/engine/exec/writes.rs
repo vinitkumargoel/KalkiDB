@@ -160,17 +160,15 @@ struct Before<'a> {
     filter: &'a M,
     ahead: &'a dyn Ahead,
     passed: Passed,
-    /// The filter can take long.
-    slow: bool,
     tries: usize,
 }
 impl<'a> Before<'a> {
     fn of(filter: &'a M, ahead: &'a dyn Ahead) -> Before<'a> {
-        Before { filter, ahead, passed: Passed::of(filter), slow: filter.is_slow(), tries: 0 }
+        Before { filter, ahead, passed: Passed::of(filter), tries: 0 }
     }
     /// Is there something to do for this document that must not be done under the lock?
     fn lacks(&self, rid: u32, doc: &[u8]) -> bool {
-        self.tries < ANEW && (self.slow && !self.passed.knows(rid, doc) || self.ahead.long(doc) && !self.ahead.has(rid, doc))
+        self.tries < ANEW && (self.filter.is_long(doc.len()) && !self.passed.knows(rid, doc) || self.ahead.long(doc) && !self.ahead.has(rid, doc))
     }
     /// Does it, with nothing locked. None: the document does not match.
     fn ready(&mut self, rid: u32, doc: Vec<u8>, run: &mut Run) -> Res<Option<usize>> {
@@ -178,7 +176,7 @@ impl<'a> Before<'a> {
         if doc.len() >= HEAVY {
             run.heavy()?;
         }
-        if self.slow && !self.passed.knows(rid, &doc) {
+        if self.filter.is_long(doc.len()) && !self.passed.knows(rid, &doc) {
             if !matches(self.filter, &doc)? {
                 return Ok(None);
             }
@@ -417,7 +415,7 @@ fn find_many(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passe
 }
 /// The records that match, if an index or their _ids lead to them soon and they are few.
 fn find_few(db: &Db, c: &Arc<Coll>, q: &Query, run: &mut Run, few: usize, passed: &mut Passed) -> Res<Option<Vec<u32>>> {
-    if q.filter.has_text() || q.filter.near().is_some() || q.filter.is_slow() {
+    if q.filter.has_text() || q.filter.near().is_some() || q.filter.is_long(c.look()?.largest) {
         return Ok(None);
     }
     let few = {
@@ -465,7 +463,7 @@ struct Passed(Option<HashMap<u32, u64>>);
 impl Passed {
     fn of(m: &M) -> Passed {
         // (no saying what a script draws)
-        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if e.draws()) || m.is_slow()).then(HashMap::new))
+        Passed(m.any(&|m| matches!(m, M::Sample(_) | M::Where(_)) || matches!(m, M::Expr(e) if e.draws()) || m.is_long(usize::MAX)).then(HashMap::new))
     }
     /// Has it been found to match as it is now?
     fn knows(&self, rid: u32, doc: &[u8]) -> bool {

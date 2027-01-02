@@ -7,7 +7,8 @@ use crate::storage::log::{Log, NOTE, rec_size};
 use crate::storage::mvcc::{Change, Changes, Op};
 use crate::storage::oplog;
 use crate::storage::store::{Catalog, Changing, Coll, Data, Db};
-use std::collections::HashMap;
+use crate::types::bson::{El, get};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::{Duration, Instant};
@@ -27,6 +28,14 @@ fn stop_builds(log: &Log, c: &Coll, d: &mut Data, ops: &[Op]) {
 /// nothing that they may have missed, such as an index that came in the meantime, must get that far.
 fn rehearse(log: &Log, c: &Coll, d: &Data, ops: &[Op], ts: u64) -> Res<()> {
     let refuse = || err(WRITE_CONFLICT, format!("Caused by :: an index of {} does not take what the transaction has written :: Please retry your operation or multi-document transaction.", c.ns));
+    // what was damaged since the statement: the commit could not go on once it meets that
+    let mut changed = HashSet::new();
+    for op in ops.iter().filter(|op| op.coll == c.id) {
+        if let Change::Insert(doc) = &op.kind {
+            d.is_free(log, &get(doc, b"_id").unwrap_or(El::MISSING), |r| changed.contains(&r))?;
+        }
+        changed.insert(op.rid);
+    }
     for i in d.idx.iter().filter(|i| i.done() && (i.def.refuses_equals() || i.made >= ts)) {
         if !takes(log, c, d, i, ops)? {
             return refuse();

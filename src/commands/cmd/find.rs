@@ -184,9 +184,10 @@ pub(super) fn find(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let rids = opt_bool(b, "showRecordId", false) && !q.keys && !get(opt_doc(b, "projection"), b"$recordId").is_some_and(|e| !e.truthy());
     let light = matches!(q.filter, M::True) && q.sort.is_empty() && proj.is_none() && !q.keys && q.asks == 0;
     cx.run.on_disk = opt_bool(b, "allowDiskUse", params::on("allowDiskUseByDefault"));
+    let largest = coll.look()?.largest;
     let mut cu = Cursor::open(&srv.db, coll, q, &mut cx.run).map_err(|e| e.sorting("find", &ns))?;
     cu.rids = rids;
-    if proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH) {
+    if proj.as_ref().is_some_and(|p| expr::is_long(p.load(), largest)) {
         cu.used_slowly();
     }
     if tail {
@@ -251,7 +252,7 @@ fn find_by_id(cx: &mut Cx, id: &El, coll: Option<Arc<Coll>>, ns: &str, o: &mut V
             let mut doc = d.doc(log, rid).unwrap();
             crate::base::spare::room(o, doc.len() + 64);
             let copy;
-            if proj.as_ref().is_some_and(|p| p.load() >= expr::MUCH) {
+            if proj.as_ref().is_some_and(|p| expr::is_long(p.load(), doc.len())) {
                 copy = doc.to_vec();
                 drop(d);
                 doc = &copy;
@@ -321,7 +322,7 @@ pub(super) fn count(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let q = Query { filter, skip: opt_int(cx.body, "skip", 0), limit: opt_int(cx.body, "limit", 0).abs(), hint: hint(cx.body)?, unordered: true, ..Default::default() };
     fits(&q.filter, coll.as_deref(), &ns, false)?;
     let n = match coll {
-        Some(c) if c.is_view() || c.series && cx.raw() || q.filter.is_slow() => {
+        Some(c) if c.is_view() || c.series && cx.raw() || q.filter.is_long(c.look()?.largest) => {
             let (mut n, most) = (-q.skip, if q.limit > 0 { q.limit } else { i64::MAX });
             through(cx, &c, q.filter, &mut |_| {
                 n += 1;
@@ -382,7 +383,8 @@ pub(super) fn distinct(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         fits()
     };
     let (view, series) = coll.as_ref().map_or((false, false), |c| (c.is_view() || c.series && cx.raw(), c.series));
-    if let Some(c) = coll.as_ref().filter(|_| view || q.filter.is_slow()) {
+    let long = coll.as_ref().map_or(Ok(false), |c| c.look().map(|d| q.filter.is_long(d.largest)))?;
+    if let Some(c) = coll.as_ref().filter(|_| view || long) {
         through(cx, c, q.filter, &mut |d| take(&El { t: DOC, key: b"", v: d }, &path.segs))?;
     } else if let Some(c) = coll {
         let mut cu = Cursor::open(&cx.srv.db, c.clone(), q, &mut cx.run)?;

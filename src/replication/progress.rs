@@ -170,12 +170,18 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         return Ok(()); // it was in an older term, whose places prove nothing in this one
     }
     let (first, end) = (st.role == Role::Primary && cx.srv.db.log.can_write(), cx.srv.db.log.last());
+    let mut strange = false;
     for d in get(cx.body, b"at").iter().flat_map(|a| a.items()) {
         let id = opt_int(d.v, "id", -1);
         let Some(i) = st.others.iter().position(|x| x.id == id).filter(|i| Some(*i) != st.me) else { continue };
         // the one that had this id before may be meant, by somebody who doesn't know yet that it has gone. (Older versions don't name the address:
         // they are believed once all that are there know who the members are)
         if !opt_str(d.v, "host").map_or_else(|| st.all_know(), |h| h == st.others[i].host) {
+            continue;
+        }
+        // what another process says of itself is no word about the one that answers at this address
+        if is_another(st.others[i].process.as_ref(), d.v) {
+            strange = true;
             continue;
         }
         let x = &mut st.others[i];
@@ -186,11 +192,18 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             }
         }
     }
+    if strange {
+        r.beat_now(&mut st); // it may have been started again: its answer says so
+    }
     r.advance(cx.srv, &st);
     r.tell(&mut st);
     drop(st);
     cx.srv.wrote();
     Ok(())
+}
+/// Does this message come from another process than the one that is known at the address? One of an older version says nothing of it.
+pub(super) fn is_another(known: Option<&[u8; 12]>, d: &[u8]) -> bool {
+    known.is_some_and(|k| get(d, b"process").is_some_and(|p| p.v != k))
 }
 
 #[cfg(test)]

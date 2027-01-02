@@ -108,7 +108,8 @@ impl Cursor {
     /// The query of a $lookup, which may know already where to look in place of a scan.
     pub fn joined(db: &Db, c: Arc<Coll>, mut q: Query, run: &mut Run, join: Option<&mut Join>) -> Res<Cursor> {
         aim(&c, &mut q.filter)?;
-        let later = Later::of(&mut q);
+        let mut all = false;
+        let later = Later::of(&mut q, &c, &mut all)?;
         let mut plan = make_plan(db, &c, &q, run)?;
         let only = join.map(|j| j.pick(db, &c, &q, &plan, run)).transpose()?.flatten();
         let mut scan = Scan::new(plan.access.clone(), &q);
@@ -124,6 +125,7 @@ impl Cursor {
             m.quick_first();
             Box::new(m)
         });
+        let quick = if all { Some(Box::new(M::True)) } else { quick };
         let (skip, left) = (q.skip, if q.limit > 0 { q.limit } else { -1 });
         let mut cu = Cursor { quick, skip, left, later, ..Cursor::new(c, q, plan, scan) };
         if let Some(other) = cu.plan.other.take() {

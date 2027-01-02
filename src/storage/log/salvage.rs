@@ -310,6 +310,18 @@ impl Log {
             (5..=n).contains(&d) && (d == n || a & OP != 0) && data[d - 1] == 0
         })
     }
+    /// Are there intact records within a damaged one that seems to go on up to `to`? A length that is too large would hide all that it reaches
+    /// over, and may well lead to where another record begins. Only without a trailer a document's own length bears it out; with one, what may
+    /// lie hidden begins behind the document.
+    pub(super) fn hides(&self, slot: usize, pos: u64, to: u64, len: u64) -> bool {
+        let (a, likely) = (rd32(self.bytes(slot, pos, pos + 4)) >> 28, self.likely(slot, pos, len));
+        if likely && a & OP == 0 {
+            return false;
+        }
+        let data = pos + RHDR as u64;
+        let from = if likely { (data + rd32(self.bytes(slot, data, data + 4)) as u64).next_multiple_of(8) } else { pos + 8 };
+        (from..to).step_by(8).any(|p| self.likely(slot, p, len) && self.valid(slot, p, len).is_some())
+    }
     /// For a place without an intact record: where to go on, what seems to have been here, and whether intact records follow.
     fn behind(&self, slot: usize, pos: u64, stop: u64, len: u64) -> (u64, Option<Rec<'_>>, bool) {
         let off = slot as u64 * SEG + pos;
@@ -317,7 +329,8 @@ impl Log {
         if pos + RHDR as u64 <= stop {
             let a = rd32(self.bytes(slot, pos, pos + 4));
             let to = pos + rec_size((a & 0xFFF_FFFF) as usize);
-            if a >> 28 & 3 != 0 && to <= stop && (self.likely(slot, pos, stop) || to == stop || good(to)) {
+            let likely = self.likely(slot, pos, stop);
+            if a >> 28 & 3 != 0 && to <= stop && (likely || to == stop || good(to)) && !self.hides(slot, pos, to, len) {
                 // rec() takes the first four bytes of a record with a trailer for the document's length: there have to be four
                 let readable = a >> 28 & OP == 0 || a & 0xFFF_FFFF >= 4;
                 return (to, readable.then(|| self.rec(off)), good(to));

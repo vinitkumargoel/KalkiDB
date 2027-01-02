@@ -260,7 +260,9 @@ const REQUIRED: u32 = 0xFFFF;
 /// records goes on waiting when all it got is a newer commit point: a write that comes next then finds it here.
 fn once_more(body: &[u8], reply: &[u8]) -> Option<Vec<u8>> {
     let more = iter(body).next().is_some_and(|e| e.key == b"getMore") && get_path(&reply[21..], b"cursor.id").is_some_and(|e| e.as_i64() != Some(0));
-    let seen = get(&reply[21..], b"topologyVersion").filter(|_| opt_int(body, "maxAwaitTimeMS", 0) > 0);
+    // (an error can have one too, and whatever failed would only do so again, for ever)
+    let asks = iter(body).next().is_some_and(|e| matches!(e.key, b"hello" | b"isMaster" | b"ismaster"));
+    let seen = get(&reply[21..], b"topologyVersion").filter(|_| asks && opt_int(body, "maxAwaitTimeMS", 0) > 0 && get(&reply[21..], b"ok").is_some_and(|k| k.truthy()));
     let safe = crate::replication::serve::only_news(body, &reply[21..]).map(|s| V::i64(s as i64));
     let safe = safe.as_ref().map(|v| El { key: b"known", ..v.el() });
     let seen = if more { None } else { Some(seen.or(safe)?) };

@@ -1,6 +1,6 @@
 //! The stages of a pipeline, as they are written: what each reads, writes and needs.
 use crate::base::{cluster_part::{self, Part}, err::*, work::Mem};
-use crate::language::{acc::AccDef, expr::{self, Ex, MUCH, SortSpec}, meta, project::Proj, query::M};
+use crate::language::{acc::AccDef, expr::{self, Ex, SortSpec}, meta, project::Proj, query::M};
 use crate::types::bson::*;
 use std::any::Any;
 use crate::pipeline::{elsewhere::Given, env::Env, groups::Key, memo::Memo, parse::At, stages::lookup::Lookup, stages::unwind::Unwind};
@@ -230,11 +230,16 @@ impl Stage {
     }
     /// Can its expressions take long for one document?
     fn slow(&self) -> bool {
+        self.is_long(0)
+    }
+    /// The same for a document of this size.
+    pub(super) fn is_long(&self, size: usize) -> bool {
+        let long = |load| expr::is_long(load, size);
         match self {
-            Stage::Match(m) => m.is_slow(),
-            Stage::Project(p) => p.load() >= MUCH,
-            Stage::Root(e, _) => e.load() >= MUCH,
-            Stage::Group(k, a) => a.iter().fold(k.ex().load(), |n, a| n.saturating_add(a.arg.load())) >= MUCH,
+            Stage::Match(m) => m.is_long(size),
+            Stage::Project(p) => long(p.load()),
+            Stage::Root(e, _) => long(e.load()),
+            Stage::Group(k, a) => long(a.iter().fold(k.ex().load(), |n, a| n.saturating_add(a.arg.load()))),
             Stage::Step(s) => s.slow(),
             _ => false,
         }

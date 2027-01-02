@@ -348,6 +348,16 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let uuid = listed_uuid(&now);
     let shards = usable(&boss)?;
     let op = boss.begin(ns, vec![home.clone()])?;
+    // from here on nobody can drop it or make it anew. Somebody may have until now
+    op.stop_writes()?;
+    same_still(&boss, &home, ns, &uuid)?;
+    if !wish.by_id() {
+        let ix = indexes(&boss, &home, ns)?;
+        check_unique(ns, &ix, wish.k)?;
+        if !ix.iter().any(|i| serves(i, wish.k)) {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the index of {ns} for the shard key was dropped meanwhile"));
+        }
+    }
     let parts = if empty && !ranges.is_empty() && !shards.is_empty() {
         // each zone has its own from the start
         let parts = between(key, &mut ranges);
@@ -359,7 +369,6 @@ pub(super) fn shard_collection(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     };
     let mut marks = vec![];
     if parts.iter().any(|p| p.2 != home) {
-        op.stop_writes()?;
         // it was empty a moment ago
         if !wish.is_empty(&boss, &home)? {
             return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} is no longer empty"));
@@ -386,6 +395,10 @@ pub(super) fn filled(key: &Key, d: &[u8]) -> Vec<u8> {
         iter(d).for_each(|e| o.el(&e));
         key.fields.iter().skip(iter(d).count()).for_each(|(p, _)| o.raw(MINKEY, p.s.as_bytes(), b""));
     })
+}
+/// Refuses to go on if the collection at this shard is not the one of this id any more. Only of use once the shard holds back whoever could change that.
+pub(super) fn same_still(boss: &Boss, at: &str, ns: &str, uuid: &[u8]) -> Res<()> {
+    if listed(boss, at, ns)?.is_some_and(|d| listed_uuid(&d) == uuid) { Ok(()) } else { err(CONFLICTING_OPERATION_IN_PROGRESS, format!("{ns} was dropped or made anew meanwhile")) }
 }
 /// What the index that is made for a shard key is called.
 pub(super) fn index_name(key: &[u8]) -> String {

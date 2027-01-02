@@ -43,6 +43,42 @@ pub fn note_moved(cx: &mut Cx) -> Res<()> {
     })?;
     bad
 }
+/// The notes of statements that took documents of some ranges (`ours`) to another shard, for the shard that is about to get those ranges: it is the
+/// one that a repeat asks from then on. `after`: only those noted since. `rid`: those from there on, so many bytes of them.
+pub fn notes_of_moved(srv: &Server, after: u64, rid: usize, most: usize, ours: &dyn Fn(&[u8]) -> bool, o: &mut Vec<u8>) -> Res<()> {
+    let db = &srv.db;
+    let from = o.len();
+    let a = o.begin_el(ARRAY, b"notes");
+    let (mut n, mut next) = (0, None);
+    if let Some(c) = db.coll(MOVED_ON)? {
+        db.carefully(|| {
+            let d = c.look()?;
+            for r in d.ids.all().skip_while(|r| (*r as usize) < rid) {
+                if o.len() - from > most {
+                    next = Some(r);
+                    break;
+                }
+                let Some(off) = d.ids.off(r) else { continue };
+                let Some(x) = d.doc(&db.log, r) else { continue };
+                // (one that says nothing of the document may be about any)
+                if db.log.rec(off).stamp().is_none_or(|s| s.ts > after) && get(x, b"pre").filter(|p| p.t == DOC).is_none_or(|p| ours(p.v)) {
+                    o.doc(&n.to_string(), x);
+                    n += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    o.end(a);
+    o.bool("more", next.is_some());
+    o.i64("last", next.unwrap_or(0) as i64);
+    Ok(())
+}
+/// Takes over such a note.
+pub fn bring_note(srv: &Server, d: &[u8]) -> Res<()> {
+    let Some(id) = opt_str(d, "_id") else { return Ok(()) };
+    if state::one(&srv.db, MOVED_ON, id)?.is_some() { Ok(()) } else { state::keep(&srv.db, MOVED_ON, id, Some(d)) }
+}
 /// Has a statement of a retryable write been carried out here?
 pub(super) fn carried_out(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let yes = match (get(cx.body, b"session").filter(|s| s.t == DOC), cx.arg.as_i64()) {

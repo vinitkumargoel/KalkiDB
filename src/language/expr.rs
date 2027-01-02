@@ -45,6 +45,10 @@ pub enum Ex {
 }
 /// Expressions with a load like this are not worked out while a collection is locked: one document could hold up its writers for very long.
 pub const MUCH: usize = 64;
+/// The same for a document of this size: something short that goes through all of a large one many times takes long as well.
+pub fn is_long(load: usize, size: usize) -> bool {
+    load >= MUCH || load.saturating_mul(size) >= 4 << 20
+}
 /// Sort keys: path, descending. An empty path sorts whole values.
 pub type SortSpec = Vec<(crate::language::query::Path, bool)>;
 

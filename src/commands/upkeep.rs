@@ -642,6 +642,7 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
             None => none(cx)?,
         },
     };
+    let mended = if meta { vec![] } else { cx.srv.db.mend_changes(&c)? };
     let (mut keys, mut errors) = if meta { (vec![0; specs(&c, &c.read()).len()], vec![]) } else { check(cx, &c.read())? };
     let broken = !errors.is_empty();
     if repair && broken {
@@ -667,7 +668,8 @@ pub fn validate_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         "Detected one or more documents not compliant with the collection's schema with '{}' validation action. Check logs for log id 5363500.",
         kept.action.unwrap_or(Action::Error).name()
     );
-    let warnings = (misfits > 0).then_some(warning).into_iter().chain(cx.srv.db.still_hurt()).collect();
+    let mended = (!mended.is_empty()).then(|| format!("What the data files had of the last changes to {} documents was damaged. The documents are right in memory and have been written again as a whole, so nothing is lost", mended.len()));
+    let warnings = (misfits > 0).then_some(warning).into_iter().chain(mended).chain(cx.srv.db.still_hurt()).collect();
     let mode = if repair { "FixErrors" } else if multikey { "AdjustMultikey" } else { "" };
     Checked { ns, meta, mode, uuid: Some(c.uuid), broken, errors, warnings, misfits, keys, names, records: d.ids.count as usize }.tell(o)
 }

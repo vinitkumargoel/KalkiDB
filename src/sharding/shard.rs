@@ -23,11 +23,12 @@ mod place;
 pub use clean::{Goal, at_top, begins, clear, in_own, orphans, own_set, put_range, term};
 #[cfg(not(feature = "embed"))]
 pub use clean::run;
-pub use moved::{moved_on, note_moved};
+pub use moved::{bring_note, moved_on, note_moved, notes_of_moved};
 use place::open_elsewhere;
 pub use place::{Place, go_on, all_here, enter, entered, explained, leave, many, narrow, narrowed, on, reads, route, stays, still, tell_rule};
 
 use clean::clear_for;
+pub use hold::going;
 use hold::{be_shard, block, sharding_state, unblock};
 use moved::carried_out;
 
@@ -63,7 +64,7 @@ pub const COMMANDS: &[Command] = &[
     for_members("_clear", clear_for, &["ids"]).pooled(),
     for_members("_carriedOut", carried_out, &["session", "number"]),
     row("_pace", crate::commands::follow::pace, Need::Cluster("internal")).with(WRITES).only_at(SHARD | CONFIG),
-    for_members("_records", crate::sharding::moving::records, &["after", "ranges", "key"]),
+    for_members("_records", crate::sharding::moving::records, &["after", "notes", "ranges", "key"]),
     for_members("_commit", crate::sharding::prepare::commit, &["session", "shards"]).pooled(),
     for_members("_prepare", crate::sharding::prepare::prepare, &["by", "term"]).pooled(),
     for_members("_decide", crate::sharding::prepare::decide, &["at", "term"]).pooled(),
@@ -76,6 +77,8 @@ pub struct Shard {
     me: RwLock<Option<String>>,
     slots: RwLock<HashMap<String, Arc<Slot>>>,
     pub takes: Mutex<HashMap<String, Arc<crate::sharding::moving::Take>>>,
+    /// The last ones that were begun.
+    pub had: Mutex<std::collections::VecDeque<String>>,
     /// Held while ranges are cleaned, or a new one begins to come in.
     pub cleaning: Mutex<()>,
     pub verdicts: crate::sharding::prepare::Verdicts,

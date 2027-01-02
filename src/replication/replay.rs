@@ -61,7 +61,7 @@ fn follow(db: &Db, c: &Coll, d: &mut Data, r: &Rec) -> Res<()> {
         let id = crate::types::show::json(&get(r.doc(), b"_id").unwrap_or(El::MISSING));
         return err(
             INTERNAL_ERROR,
-            format!("a change to the document of {} with _id {id} does not fit the document that is here. This member's data differs from the others': empty its folder, and it copies the data again", c.ns),
+            format!("a change to the document of {} with _id {id} does not fit the document that is here, so this member's data differs from that of the member it follows. If the other members agree with each other, empty this one's folder, and it copies the data again. If they agree with this one, it is the primary that has to copy it: nobody should be emptied before that is known", c.ns),
         );
     };
     d.follow(&db.log, c, r, &steps.edits)

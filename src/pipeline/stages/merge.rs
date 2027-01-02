@@ -241,7 +241,7 @@ impl Apart {
             return made;
         }
         let load = u.load();
-        if (load < expr::MUCH && load.saturating_mul(old.len()) < 4 << 20) || self.tries >= 20 {
+        if !expr::is_long(load, old.len()) || self.tries >= 20 {
             self.tries = 0;
             return u.change(old, &M::True, tells);
         }

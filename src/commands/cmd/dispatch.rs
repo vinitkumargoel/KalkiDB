@@ -309,6 +309,12 @@ impl<'a> Turn<'a> {
         if term.is_some_and(|t| cx.srv.repl.as_ref().is_some_and(|r| r.term() != t)) {
             return err(NOT_PRIMARY, "this was decided in another term");
         }
+        // It may have been on its way for long, and what was decided instead is not to be undone
+        if self.part == Part::Shard
+            && let Some(op) = opt_str(cx.body, "_op")
+        {
+            shard::going(cx.srv, op)?;
+        }
         // What these read they store again. (an update asks of each document that it changes)
         if cx.writes() && matches!(cx.name, "aggregate" | "mapReduce" | "cloneCollectionAsCapped" | "convertToCapped") {
             work::be_careful();

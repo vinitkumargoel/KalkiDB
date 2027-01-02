@@ -1,11 +1,12 @@
 //! Heartbeats: members tell each other that they are alive, how far each has got, and who is primary.
+use super::progress::is_another;
 use crate::base::clock::now_ms;
 use crate::base::err::*;
 use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::{Peer, refused};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{NEVER, get_stamp, order, put_stamp};
+use crate::replication::member::{NEVER, Other, get_stamp, order, put_stamp};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -48,7 +49,7 @@ impl Repl {
         if let Some(s) = &st.copies.source {
             o.str("syncSource", s);
         }
-        if let Some(why) = &st.copies.failed {
+        if let Some(why) = st.copies.failed.as_ref().or(st.copies.waits.as_ref()) {
             o.str("info", why);
         }
         o.raw(OID, b"process", &self.process);
@@ -90,15 +91,30 @@ impl Repl {
     /// Takes in what another member has said of itself. `asked`: it is the answer of the server at the address of this place, whatever that
     /// server takes itself for.
     fn learn(&self, srv: &Server, st: &mut State, d: &[u8], asked: Option<usize>) {
+        let place = asked.or_else(|| Repl::sender(st, d));
+        if asked.is_none() && place.is_some_and(|i| is_another(st.others[i].process.as_ref(), d)) {
+            self.beat_now(st); // it may have been started again: its answer says so
+            return;
+        }
         if let Some(c) = get(d, b"config")
             && let Ok(c) = Config::parse(c.v)
             && c.name == self.name
             && st.kept.config.as_ref().is_none_or(|old| c.newer(old))
         {
-            st.offer = Some(c);
-            self.news.notify_all();
+            if st.believes(place, &c) {
+                st.offer = Some(c);
+                self.news.notify_all();
+            } else if let Some(i) = place {
+                let x = &mut st.others[i];
+                let why = "it has a configuration of its own, which was forced while it was apart from this set. Take it out, empty its data directory, and add it again";
+                if x.message != why {
+                    eprintln!("replication: {} is not heard: {why}", x.host);
+                }
+                *x = Other { message: why.into(), process: x.process, ..Other::new(x.id, &x.host) };
+                return;
+            }
         }
-        let Some(i) = asked.or_else(|| Repl::sender(st, d)) else { return };
+        let Some(i) = place else { return };
         st.see_term(self, srv, opt_int(d, "term", -1)); // (only of one that is in the set)
         if opt_bool(d, "snapshots", false) && !srv.db.log.empty() {
             srv.db.window.follow(&srv.db.log, &srv.db.dir);
@@ -128,6 +144,14 @@ impl Repl {
         x.info = opt_str(d, "info").unwrap_or("").into();
         (x.small, x.undo) = (opt_bool(d, "small", false), opt_bool(d, "undo", false));
         let (role, theirs, far) = (x.role, x.term, order(&x.applied));
+        if st.kept.config.as_ref().is_some_and(|c| (c.version, c.term) == st.others[i].config) && st.kept.strangers.contains(&st.others[i].host) {
+            let host = st.others[i].host.clone();
+            _ = self.update(st, |k| k.strangers.retain(|h| *h != host)); // (else once more, next time)
+        }
+        if role == Role::Primary && theirs == term && Some(i) != st.me && st.role == Role::Primary && get(d, b"process").is_none_or(|p| p.v != self.process) {
+            eprintln!("replication: {} is primary in term {term} as well, which cannot be right. Both make way for an election", st.others[i].host);
+            self.step_down(srv, st);
+        }
         if role == Role::Primary && theirs == term && Some(i) != st.me {
             if st.primary != Some(i) {
                 st.primary = Some(i);
@@ -138,6 +162,11 @@ impl Repl {
             // (0: it has not said how far it is)
             if far.1 > 0 {
                 st.news.note(far, order(&srv.db.log.last()));
+                let delay = st.me.zip(st.kept.config.as_ref()).map_or(0, |(me, c)| c.members[me].delay);
+                st.news.mark(far, Duration::from_secs(delay.max(0) as u64));
+                if st.kept.unsure && st.news.sure(theirs, far, order(&srv.db.log.durable())) {
+                    _ = self.update(st, |k| k.unsure = false);
+                }
             }
         } else if role != Role::Primary && st.primary == Some(i) {
             st.primary = None;

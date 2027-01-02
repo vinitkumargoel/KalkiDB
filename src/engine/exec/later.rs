@@ -9,7 +9,7 @@ use crate::engine::exec::query::Query;
 use crate::engine::exec::run::Run;
 use crate::language::meta;
 use crate::language::query::M;
-use crate::storage::store::Db;
+use crate::storage::store::{Coll, Db};
 use std::collections::VecDeque;
 
 /// So many documents are copied each time the collection is locked, or so many bytes of them.
@@ -36,15 +36,20 @@ pub struct Later {
 impl Later {
     /// Takes out of a query what can take long for a single document. None: there is no such thing. What is left of the query gives whole
     /// documents, and all of them, as they are counted once they are known to match.
-    pub(super) fn of(q: &mut Query) -> Option<Box<Later>> {
-        if !q.filter.is_slow() {
-            return None;
-        }
+    /// A filter that is long only because the collection has large documents stays with the query, for the indexes that it leads to: then
+    /// `all` is set, and nothing is to be tested under the lock.
+    pub(super) fn of(q: &mut Query, c: &Coll, all: &mut bool) -> Res<Option<Box<Later>>> {
         let filter = q.filter.clone();
-        let slow = q.filter.take_slow()?;
+        let slow = if filter.is_slow() {
+            q.filter.take_slow()
+        } else {
+            *all = filter.is_long(c.look()?.largest) && filter.near().is_none() && !filter.has_text();
+            all.then(|| filter.clone())
+        };
+        let Some(slow) = slow else { return Ok(None) };
         let (limit, skip) = (std::mem::take(&mut q.limit), std::mem::take(&mut q.skip));
         q.fields = None;
-        Some(Box::new(Later { slow, filter, keys: std::mem::take(&mut q.keys), skip, left: if limit > 0 { limit } else { -1 }, held: VecDeque::new(), mem: Mem::default(), dry: false }))
+        Ok(Some(Box::new(Later { slow, filter, keys: std::mem::take(&mut q.keys), skip, left: if limit > 0 { limit } else { -1 }, held: VecDeque::new(), mem: Mem::default(), dry: false })))
     }
     /// For whoever takes long with the documents that it is given.
     fn using(q: &Query) -> Box<Later> {

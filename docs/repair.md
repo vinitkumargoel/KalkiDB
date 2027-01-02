@@ -21,7 +21,12 @@ A server that runs goes on when it finds one. Queries that need the document get
 is no other member, either bring it back from a backup, or settle it by hand:
 
 - **Replace or delete it by its `_id`,** as in `replaceOne({_id: 7}, {...})` or `deleteOne({_id: 7})`. Other updates and deletes don't touch it, because nobody can tell whether they mean it.
-- **If its `_id` is damaged too,** the error says so. `deleteOne({_id: 7}, {hint: {$natural: 1}})` with the `_id` that the error shows takes it away, or copy the collection with `$out` and drop the old one.
+- **If its `_id` is damaged too,** the error shows what is left of it. `deleteOne({_id: 7}, {hint: {$natural: 1}})` with the `_id` that the error shows takes it away.
+- **If the error shows no `_id`,** nothing of the document can be read. `deleteOne({_id: null}, {hint: {$natural: 1}})` takes it away, unless another document has `null` as its `_id`. Repeat it for each such document.
+
+`$out` and `$merge` refuse to copy from a collection with a damaged document until that is settled.
+
+Damage in what a file has of the last small change to a large document harms nothing, because the document is right in memory. `validate` says so, and writes it again as a whole.
 
 `validate` lists the damaged documents of a collection.
 

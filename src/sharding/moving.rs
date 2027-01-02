@@ -6,16 +6,22 @@ use crate::sharding::cluster::listed_uuid;
 use crate::commands::cmd::{Cx, Server};
 use crate::base::err::*;
 use crate::sharding::mesh::{self, Set};
+use crate::storage::log::Rec;
 use crate::storage::oplog::{self, SessionPart};
+use crate::storage::store::{Coll, Db};
+use crate::storage::txn::Done;
 use crate::sharding::route::Key;
 use crate::sharding::shard::{self, Goal, RANGES, TOP, put_majority};
 use crate::{commands::state, base::work};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const LONG: Duration = Duration::from_secs(600);
+/// So many moves are remembered, so that none is begun again.
+const HAD: usize = 10_000;
 /// Bytes of documents in one batch of the copy.
 const BATCH: usize = 8 << 20;
 
@@ -92,9 +98,22 @@ pub fn take(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let own = shard::own_set(cx.srv)?;
     let Some(srv) = m.server() else { return err(NOT_YET_INITIALIZED, "this server is still starting") };
     let mut all = m.shard.takes.lock().unwrap();
-    all.retain(|_, t| {
-        let s = t.st.lock().unwrap();
-        !s.done && s.failed.is_none()
+    if all.contains_key(&t.id) {
+        return Ok(()); // it has been told twice, and is at it
+    }
+    {
+        let mut had = m.shard.had.lock().unwrap();
+        if had.contains(&t.id) {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the move {} has been carried out here already", t.id));
+        }
+        had.push_back(t.id.clone());
+        if had.len() > HAD {
+            had.pop_front();
+        }
+    }
+    all.retain(|_, x| {
+        let s = x.st.lock().unwrap();
+        x.op == t.op || !s.done && s.failed.is_none()
     });
     if let Some(x) = all.values().find(|x| x.into == t.into && x.op == t.op) {
         t.turn = x.turn.clone();
@@ -185,6 +204,9 @@ impl Take {
     }
     fn run(&self, srv: &Server, own: Arc<Set>) -> Res<()> {
         let shard = &srv.cluster().shard;
+        // This may have been on its way for long, and the range may be this shard's own by now. (Another change that comes later stops this one
+        // and waits for it, see below.)
+        shard::going(srv, &self.op)?;
         // one that was given up could still write what is no longer so
         let others: Vec<Arc<Take>> = shard.takes.lock().unwrap().values().filter(|t| t.into == self.into && t.op != self.op).cloned().collect();
         while others.iter().any(|t| !t.over()) {
@@ -205,7 +227,7 @@ impl Take {
             }
         }
         let host = self.from.primary(Instant::now() + mesh::PATIENCE)?;
-        Copy { t: self, srv, own, host, late: RefCell::default() }.run()
+        Copy { t: self, srv, own, host, late: RefCell::default(), brought: RefCell::default(), noted: Cell::new(0) }.run()
     }
     /// The range that a chunk has.
     fn bounds(&self) -> Res<(&[u8], &[u8])> {
@@ -214,6 +236,9 @@ impl Take {
     /// Notes that the documents of the range are nobody's yet. Says whether some at the very top are to stay.
     fn mark(&self, srv: &Server, own: &Arc<Set>) -> Res<bool> {
         let (min, max) = self.bounds()?;
+        if state::one(&srv.db, RANGES, &self.id)?.is_some() {
+            return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the move {} was begun here before", self.id));
+        }
         let key = Key::parse(opt_doc(&self.range, "key"));
         // Documents at the very top that no note tells of were left here alone by a move of an earlier version: they are not cleared away
         let known = || -> Res<bool> { Ok(shard::ranges(srv, &self.ns)?.any(|d| opt_bool(&d, TOP, false) && key.is_top(opt_doc(&d, "max")))) };
@@ -287,6 +312,10 @@ struct Copy<'a> {
     /// Documents that wait until another one here has given up its value of a unique index: what is here of that one is old, and
     /// its change is still to come. With what stood in the way.
     late: RefCell<(Vec<V<'static>>, String)>,
+    /// The statements that there is a record of here, for this collection.
+    brought: RefCell<HashSet<(SessionPart, i32)>>,
+    /// Up to when the notes of documents that went to other shards are here.
+    noted: Cell<u64>,
 }
 impl Copy<'_> {
     fn ask(&self, body: &[u8]) -> Res<Vec<u8>> {
@@ -304,6 +333,7 @@ impl Copy<'_> {
         if self.t.series.load(Relaxed) {
             self.copy()?;
             self.records(0)?;
+            self.notes()?;
             loop {
                 self.t.stopped()?;
                 let mut s = self.t.st.lock().unwrap();
@@ -325,9 +355,12 @@ impl Copy<'_> {
         let stream = opt_int(opt_doc(&first, "cursor"), "id", 0);
         self.copy()?;
         // those that are being written right now come with the rest, later
+        self.known()?;
         let known = self.records(0)?.saturating_sub(10 << 32);
+        self.notes()?;
         self.follow(stream, first)?;
         self.records(known)?;
+        self.notes()?;
         if self.t.into != self.t.ns {
             // (a change of indexes goes to all shards, and so to a copy of the same name: see everywhere() in the router)
             self.unchanged()?;
@@ -448,6 +481,54 @@ impl Copy<'_> {
             self.renew(&twice)
         })
     }
+    /// Notes which statements this shard has a record of already, for this very collection.
+    fn known(&self) -> Res<()> {
+        let db = &self.srv.db;
+        let Some(c) = db.coll(&self.t.into)? else { return Ok(()) };
+        if c.uuid[..] != self.t.uuid[5..] {
+            return Ok(());
+        }
+        let list = db.sessions.written(0);
+        let mut i = 0;
+        let mut all = self.brought.borrow_mut();
+        while i < list.len() {
+            each_written(db, &list, &mut i, &mut |_, r, (_, part, was)| {
+                if is_of(r, &c) {
+                    all.insert((*part, oplog::parts(r.stamp().map_or(0, |s| s.flags), r.extras()).stmt.unwrap_or(was.stmt)));
+                }
+                true
+            })?;
+            self.t.stopped()?;
+        }
+        Ok(())
+    }
+    /// Brings over the notes of statements that took a document of these ranges to another shard. Each comes once.
+    fn notes(&self) -> Res<()> {
+        let (name, coll) = self.there();
+        let mut after = 0;
+        loop {
+            self.t.stopped()?;
+            let d = match self.ask(&doc(|o| {
+                o.str("_records", coll);
+                o.i64("notes", after);
+                o.i64("after", self.noted.get() as i64);
+                iter(&self.t.range_here).for_each(|e| o.el(&e));
+                o.str("$db", name);
+            })) {
+                Err(e) if e.code == IDL_UNKNOWN_FIELD => return Ok(()), // a shard of an older version
+                d => d?,
+            };
+            let Some(list) = get(&d, b"notes") else { return Ok(()) };
+            for n in list.items() {
+                shard::bring_note(self.srv, n.v)?;
+            }
+            after = opt_int(&d, "last", 0);
+            if !opt_bool(&d, "more", false) {
+                self.noted.set((opt_int(&d, "now", 0) as u64).saturating_sub(10 << 32));
+                return Ok(());
+            }
+        }
+    }
     /// Brings over what the other side knows of retryable writes to these documents, which may be repeated here from now on.
     /// Gives the time up to which that is.
     fn records(&self, mut after: u64) -> Res<u64> {
@@ -472,6 +553,9 @@ impl Copy<'_> {
                         flags |= bit;
                         extras.extend_from_slice(x.v);
                     }
+                }
+                if !self.brought.borrow_mut().insert((part, stmt)) {
+                    continue;
                 }
                 let data = doc(|o| {
                     o.doc("n", &doc(|o| o.i32("$sessionMigrateInfo", 1)));
@@ -660,42 +744,28 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let db = &cx.srv.db;
     let Some(c) = db.coll(&format!("{}.{}", cx.db, cx.arg.as_str().unwrap_or("")))? else { return Ok(()) };
     let ours = in_ranges(cx.body);
+    let after = opt_int(cx.body, "after", 0) as u64;
     o.i64("now", db.log.last().ts as i64);
+    if let Some(rid) = get(cx.body, b"notes").and_then(|n| n.as_i64()) {
+        return shard::notes_of_moved(cx.srv, after, rid as usize, BATCH, &ours, o);
+    }
     o.bool(TOP, true);
-    let list = db.sessions.written(opt_int(cx.body, "after", 0) as u64);
+    let list = db.sessions.written(after);
     let (mut i, mut n, mut last) = (0, 0, 0);
     let from = o.len();
     let a = o.begin_el(ARRAY, b"records");
-    let _still = db.log.reading.read().unwrap();
     while i < list.len() && o.len() - from < BATCH {
-        let mut at = db.log.seek(list[i].0 - 1);
-        let first = i;
-        db.log.walk(&mut at, &mut |off, r| {
+        each_written(db, &list, &mut i, &mut |_, r, (ts, part, was)| {
             let Some(s) = r.stamp() else { return true };
-            // some may be gone from the log
-            while i < list.len() && list[i].0 < s.ts {
-                i += 1;
-            }
-            let Some((ts, part, was)) = list.get(i) else { return false };
-            if *ts != s.ts {
-                // the next may be far away
-                return i == first || db.log.seek(ts - 1).0 == at_seg(&db.log, s.ts);
-            }
-            i += 1;
             last = *ts;
-            if !db.log.intact(off) {
-                crate::base::work::met_hurt(off);
-                return false;
-            }
             let p = oplog::parts(s.flags, r.extras());
-            let here = if r.kind == crate::storage::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v[5..] == c.uuid) } else { r.coll == c.id };
             // Of a small change from before this set became a shard the record may still say how to find the rest of the document. If it does
             // not, nobody can tell whose it is, and it does no harm to have too many.
             let whole = if r.kind == crate::storage::log::PATCH { db.log.whole(r) } else { None };
             let unsure = r.kind == crate::storage::log::PATCH && whole.is_none();
             let d = whole.as_deref().unwrap_or(oplog::kept(r));
             let before = p.was(Some(d));
-            if here && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, before.as_deref()].into_iter().flatten().any(&ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
+            if is_of(r, &c) && (unsure || [Some(d).filter(|_| s.flags as u8 != oplog::DELETE), p.key, before.as_deref()].into_iter().flatten().any(&ours) || p.key.is_none() && s.flags as u8 == oplog::DELETE) {
                 let x = o.begin_el(DOC, &idx(n));
                 n += 1;
                 o.bin("s", 0, part);
@@ -712,16 +782,43 @@ pub fn records(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 o.end(x);
             }
             o.len() - from < BATCH
-        });
-        if i == first {
-            i += 1; // it is no longer in the log
-        }
-        crate::base::work::intact()?;
+        })?;
     }
     o.end(a);
     o.i64("after", last as i64);
     o.bool("more", i < list.len());
     Ok(())
+}
+/// Is this the record of a write to the collection, or a note that it was made on another shard?
+fn is_of(r: &Rec, c: &Coll) -> bool {
+    if r.kind == crate::storage::log::NOTE { get(r.data, b"u").is_some_and(|u| u.v.get(5..) == Some(&c.uuid[..])) } else { r.coll == c.id }
+}
+/// Goes through the records of these statements from number `i` on, until `f` has enough or the next ones are far away. Some may be gone from the log.
+fn each_written(db: &Db, list: &[(u64, SessionPart, Done)], i: &mut usize, f: &mut dyn FnMut(u64, &Rec, &(u64, SessionPart, Done)) -> bool) -> Res<()> {
+    let _still = db.log.reading.read().unwrap();
+    let mut at = db.log.seek(list[*i].0 - 1);
+    let first = *i;
+    db.log.walk(&mut at, &mut |off, r| {
+        let Some(s) = r.stamp() else { return true };
+        while *i < list.len() && list[*i].0 < s.ts {
+            *i += 1;
+        }
+        let Some(one) = list.get(*i) else { return false };
+        if one.0 != s.ts {
+            // the next may be far away
+            return *i == first || db.log.seek(one.0 - 1).0 == at_seg(&db.log, s.ts);
+        }
+        *i += 1;
+        if !db.log.intact(off) {
+            crate::base::work::met_hurt(off);
+            return false;
+        }
+        f(off, r, one)
+    });
+    if *i == first {
+        *i += 1; // it is no longer in the log
+    }
+    crate::base::work::intact()
 }
 /// The segment to look in for what was written at this time.
 fn at_seg(log: &crate::storage::log::Log, ts: u64) -> u64 {

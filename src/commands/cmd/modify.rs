@@ -97,13 +97,13 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 };
                 // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
                 // refuse the command has to come before the change.
-                if largest.is_none() && (!new || proj.is_none()) && !(proj.is_some() && exec::Ahead::long(&ahead, old)) {
+                if largest.is_none() && (!new || proj.is_none()) {
                     let at = o.len();
                     if !new {
                         o.raw(DOC, b"value", &[]);
                         exec::emit(old, &proj, &q.filter, o)?;
                     }
-                    if let Some(did) = tweak(d, rid, old, u).map_err(|e| refused(e, by.0))? {
+                    if let Some(did) = tweak(d, rid, old, u, &ahead).map_err(|e| refused(e, by.0))? {
                         changed.set(did);
                         if new {
                             o.raw(DOC, b"value", d.d.doc(&db.log, rid).unwrap());

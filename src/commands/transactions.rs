@@ -154,6 +154,9 @@ fn allowed(cx: &Cx, start: bool) -> Res<()> {
 /// What a new transaction will read, and how it calls that.
 fn at_start(cx: &mut Cx) -> Res<(Snap, String)> {
     let (ts, level) = snapshot_of(cx)?;
+    if let Some(t) = ts {
+        txn::reach(&cx.srv.db.log, t, "atClusterTime")?;
+    }
     let snap = txn::snapshot(&cx.srv.db, ts)?;
     if ts.is_some() {
         cx.keep(&snap);
@@ -166,7 +169,8 @@ pub fn snapshot_of(cx: &Cx) -> Res<(Option<u64>, String)> {
     let level = opt_str(rc, "level").unwrap_or("").to_string();
     let at = get(rc, b"atClusterTime").filter(|e| e.t == TS).map(|e| rd64(e.v));
     if let Some(t) = at {
-        txn::reach(&cx.srv.db.log, t, "atClusterTime")?;
+        // (a member that only copies can't write to get there: its primary is asked to)
+        if cx.srv.repl.is_none() || cx.srv.db.log.can_write() { txn::reach(&cx.srv.db.log, t, "atClusterTime")? } else { txn::not_ahead(&cx.srv.db.log, t, "atClusterTime")? }
     }
     Ok((at, level))
 }

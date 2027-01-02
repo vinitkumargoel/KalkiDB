@@ -1,11 +1,11 @@
 //! What the config servers ask of a shard: to belong to the cluster, and to hold commands back while a place changes.
 use crate::base::err::*;
 use crate::base::work;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, Server};
 use crate::commands::state;
-use crate::sharding::mesh::Set;
+use crate::sharding::mesh::{self, Set};
 use crate::types::bson::*;
-use super::{Block, OWN, SEEN};
+use super::{Block, OWN, SEEN, put_majority};
 use std::time::{Duration, Instant};
 
 pub(super) fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -36,21 +36,49 @@ pub(super) fn be_shard(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     )?;
     m.shard.name(cx.srv).map(|_| ())
 }
+/// Is this change of the cluster still going on, or decided and yet to be carried out? An order that was on its way for long may come when it
+/// has long been given up, or done by somebody else, and when others have gone on since: it is refused then. Only a majority of the config
+/// servers can tell.
+pub fn going(srv: &Server, id: &str) -> Res<()> {
+    work::pool()?;
+    let ask = doc(|o| {
+        o.str("_going", id);
+        put_majority(o);
+        o.str("$db", "admin");
+    });
+    match srv.cluster().config()?.ask(&ask, mesh::PATIENCE) {
+        Ok(d) if opt_bool(&d, "going", false) => Ok(()),
+        Ok(_) => err(CONFLICTING_OPERATION_IN_PROGRESS, format!("the change {id} that this belongs to is over")),
+        // (config servers of an earlier version)
+        Err(e) if e.code == COMMAND_NOT_FOUND => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 /// Tells of a change of place that begins. Then holds back the writes to a namespace, and at last its reads, until _unblock.
 pub(super) fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let (Some(ns), Some(id)) = (cx.arg.as_str(), opt_str(cx.body, "id")) else { return bad("_block needs a namespace and an id") };
     let Some(term) = cx.srv.db.log.writing() else { return err(NOT_PRIMARY, "not primary") };
     let reads = opt_bool(cx.body, "reads", false);
     let slot = cx.srv.cluster().shard.slot(ns);
-    let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 5000) as u64);
-    let mut s = slot.st.lock().unwrap();
     if opt_bool(cx.body, "tell", false) {
-        (s.told, s.told_in, s.block) = (Some(id.into()), term, None);
-        s.news += 1;
-        slot.cv.notify_all();
+        // word of a change that is over must not take the place of what is going on now
+        loop {
+            let news = slot.st.lock().unwrap().news;
+            going(cx.srv, id)?;
+            let mut s = slot.st.lock().unwrap();
+            if s.news != news {
+                continue; // that may have been another change
+            }
+            (s.told, s.told_in, s.block) = (Some(id.into()), term, None);
+            s.news += 1;
+            slot.cv.notify_all();
+            break;
+        }
         o.i64("term", cx.srv.repl.as_ref().map_or(0, |r| r.term()));
         return Ok(());
     }
+    let end = Instant::now() + Duration::from_millis(opt_int(cx.body, "most", 5000) as u64);
+    let mut s = slot.st.lock().unwrap();
     if s.told.as_deref() != Some(id) || s.told_in != term {
         return err(CONFLICTING_OPERATION_IN_PROGRESS, format!("this server has not been told of the change {id} of {ns}, or it has been given up"));
     }
@@ -86,7 +114,11 @@ pub(super) fn block(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
 }
 pub(super) fn unblock(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     let (Some(ns), Some(id)) = (cx.arg.as_str(), opt_str(cx.body, "id")) else { return bad("_unblock needs a namespace and an id") };
-    if let Some(v) = get(cx.body, b"v").and_then(|v| v.as_i64()) {
+    // (one that comes late must not take back what a later move has noted)
+    let later = |v: i64| -> Res<bool> { Ok(state::one(&cx.srv.db, SEEN, ns)?.is_some_and(|d| get(&d, b"e").map(|e| e.v) == get(cx.body, b"e").map(|e| e.v) && opt_int(&d, "v", 0) > v)) };
+    if let Some(v) = get(cx.body, b"v").and_then(|v| v.as_i64())
+        && !later(v)?
+    {
         state::keep(
             &cx.srv.db,
             SEEN,
