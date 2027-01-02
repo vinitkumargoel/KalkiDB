@@ -1,6 +1,6 @@
 //! Collections as a whole: create, drop, dropDatabase and renameCollection.
 use crate::types::bson::*;
-use crate::commands::cmd::Cx;
+use crate::commands::cmd::{Cx, buckets::kept};
 use crate::base::err::*;
 use crate::engine::exec::find_any;
 use crate::types::show::json;
@@ -106,6 +106,7 @@ pub(super) fn drop_coll(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         }
         o.str("ns", &ns);
         search_defs::tidy(&cx.srv.db)?;
+        kept::tidy(&cx.srv.db)?;
     }
     Ok(())
 }
@@ -120,6 +121,7 @@ pub(super) fn drop_database(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.srv.db.drop_db(cx.db)?;
     cx.srv.profiles.forget(cx.db);
     search_defs::tidy(&cx.srv.db)?;
+    kept::tidy(&cx.srv.db)?;
     Ok(())
 }
 pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
@@ -142,7 +144,7 @@ pub(super) fn rename(cx: &mut Cx, _: &mut Vec<u8>) -> Res<()> {
     cx.meant("dropTarget", to)?;
     let over = opt_bool(cx.body, "dropTarget", false);
     cx.srv.db.rename(from, to, over)?;
-    if over { search_defs::tidy(&cx.srv.db) } else { Ok(()) }
+    if over { search_defs::tidy(&cx.srv.db).and_then(|_| kept::tidy(&cx.srv.db)) } else { Ok(()) }
 }
 /// Refuses names that a collection cannot be renamed from or to.
 fn renamable(from: &str, to: &str) -> Res<()> {

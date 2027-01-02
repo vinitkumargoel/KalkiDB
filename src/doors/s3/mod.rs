@@ -345,8 +345,8 @@ impl Door {
         }
         let (work, act, asks) = work(&c)?;
         let mut needs = needs(&c, act);
-        if !needs.iter().all(|n| c.signed.key.rights.has(n, &c.facts)) {
-            return Err(allow::refusal(act));
+        if let Some(n) = needs.iter().find(|n| !c.signed.key.rights.has(n, &c.facts)) {
+            return Err(allow::refusal(n.act));
         }
         // (before its body is read, which would be in vain)
         if asks.is_some()

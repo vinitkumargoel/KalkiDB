@@ -1,7 +1,9 @@
 //! applyOps: runs the entries of a replication log, which mongorestore uses to give collections back their UUIDs.
 use crate::commands::table::{self, Command, Need, OnSecondary, row, WRITES};
 use crate::types::bson::*;
+use crate::commands::cmd::buckets::{kept::{self, To}, unknown};
 use crate::commands::cmd::{Cx, fit, ready};
+use crate::commands::users;
 use crate::storage::admit::How;
 use crate::base::err::*;
 use crate::types::show::json;
@@ -188,6 +190,9 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     if op == "c" {
         return structure(cx, db, doc, ui);
     }
+    if let Some(r) = people(cx, op, ns, doc, e) {
+        return r;
+    }
     let trouble = || err(UNKNOWN_ERROR, "applyOps had one or more errors applying ops");
     let c = match ui {
         Some(id) => with_uuid(cx, &id)?,
@@ -199,6 +204,9 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
         None if ui.is_some() => return trouble(),
         None => return err(NS_NOT_FOUND, format!("cannot apply insert or update operation on a non-existent namespace {ns}: {}", json(&El { t: DOC, key: b"", v: e }))),
     };
+    if c.series && let Some(r) = bucket(cx, &c, op, doc, e) {
+        return r;
+    }
     let (what, holder) = match op {
         "i" => ("insert", doc),
         "d" => ("delete", doc),
@@ -264,6 +272,74 @@ fn one(cx: &mut Cx, e: &[u8]) -> Res<()> {
     cx.run.writes.changes += 1;
     Ok(())
 }
+/// An entry for a user or a role, which the catalog has and no collection. None: it is for something else. By its name, whatever UUID the
+/// collection has where it comes from: who is taken out there may not stay here.
+fn people(cx: &mut Cx, op: &str, ns: &str, doc: &[u8], e: &[u8]) -> Option<Res<()>> {
+    let name = ns.strip_prefix("admin.").filter(|n| matches!(*n, "system.users" | "system.roles"))?;
+    Some(person(cx, op, name, doc, e))
+}
+fn person(cx: &mut Cx, op: &str, name: &str, doc: &[u8], e: &[u8]) -> Res<()> {
+    let holder = if op == "u" { opt_doc(e, "o2") } else { doc };
+    let Some(id) = get(holder, b"_id") else { return err(NO_SUCH_KEY, "Failed to apply an entry for a user or a role due to missing _id") };
+    let all = cx.within("admin", "find", El::MISSING, EMPTY, |x| users::system(x, name))?.unwrap_or_default();
+    let mut old = None;
+    crate::pipeline::docs::each_doc(&all, |_, d| if get(d, b"_id").is_some_and(|x| (x.t, x.v) == (id.t, id.v)) { old = Some(d.to_vec()) });
+    let new = match (op, &old) {
+        ("d", None) => return Ok(()),
+        ("d", _) => None,
+        ("i", _) => Some(doc.to_vec()),
+        (_, Some(old)) => Some(changed(old, doc)?),
+        (_, None) if opt_bool(e, "b", false) && get(doc, b"_id").is_some() => Some(doc.to_vec()),
+        (_, None) => return err(UNKNOWN_ERROR, "applyOps had one or more errors applying ops"),
+    };
+    let q = crate::types::bson::doc(|o| o.el(&El { key: b"_id", ..id }));
+    let (command, list, one) = match (&new, old.is_some()) {
+        (None, _) => ("delete", "deletes", crate::types::bson::doc(|o| {
+            o.doc("q", &q);
+            o.i32("limit", 1);
+        })),
+        (Some(new), true) => ("update", "updates", crate::types::bson::doc(|o| {
+            o.doc("q", &q);
+            o.doc("u", new);
+        })),
+        (Some(new), false) => ("insert", "documents", new.clone()),
+    };
+    let body = crate::types::bson::doc(|o| {
+        o.str(command, name);
+        o.raw(ARRAY, list.as_bytes(), &V::array([V::own(DOC, one)]).b);
+        o.str("$db", "admin");
+    });
+    let arg = iter(&body).next().unwrap();
+    cx.within("admin", command, arg, &body, |x| users::write(x, &mut vec![]).unwrap_or(Ok(())))?;
+    cx.run.writes.changes += 1;
+    Ok(())
+}
+/// An entry for a bucket, in which MongoDB keeps many readings of a time series. None: it is for a reading, as this server writes them.
+fn bucket(cx: &mut Cx, c: &Arc<Coll>, op: &str, doc: &[u8], e: &[u8]) -> Option<Res<()>> {
+    let series = c.options().series.clone()?;
+    let id = get(if op == "u" { opt_doc(e, "o2") } else { doc }, b"_id").filter(|i| i.t == OID)?;
+    let whole = op != "d" && kept::is_bucket(&series, doc);
+    // (a log that was copied may have lost the word for it)
+    let meant = whole || op != "i" && (opt_bool(e, "isTimeseries", false) || match kept::find(cx, c, &id) {
+        Ok(b) => b.is_some(),
+        Err(e) => return Some(Err(e)),
+    });
+    if !meant {
+        return None;
+    }
+    let change = |cx: &mut Cx, old: Option<&[u8]>| match (op, old) {
+        _ if whole => Ok(To::New(doc.to_vec())),
+        ("d", Some(_)) => Ok(To::Gone),
+        ("d", None) if kept::unknown(cx, c)? => Ok(To::Same),
+        (_, Some(old)) => changed(old, doc).map(To::New),
+        // it came late, for what is deleted here already
+        ("u", None) if kept::is_over(c, &id) => Ok(To::Same),
+        _ => err(UNKNOWN_ERROR, unknown(c)),
+    };
+    let done = cx.run.free(&c.ns).and_then(|_| kept::change(cx, c, &id, !whole, change));
+    cx.run.writes.changes += done.is_ok() as u64;
+    Some(done)
+}
 fn with_uuid(cx: &mut Cx, id: &[u8; 16]) -> Res<Option<Arc<Coll>>> {
     let c = cx.srv.db.catalog()?.colls.values().find(|c| c.uuid == *id).cloned();
     // (the rights that were asked for are those on the name in the entry, which may be another one)
@@ -296,7 +372,7 @@ fn changed(old: &[u8], u: &[u8]) -> Res<Vec<u8>> {
     Ok(Update::parse(&El { t: DOC, key: b"", v: &x }, None)?.apply(old, &M::True, false)?.0)
 }
 /// Writes the fields of `old` as a difference changes them: d takes fields away, u changes them, i adds them at the end, and s
-/// followed by a name goes into a field. `room`: how many bytes the arrays in it may still grow by.
+/// followed by a name goes into a field. b changes binary data from some byte on, as MongoDB does with the buckets of time series. `room`: how many bytes the arrays in it may still grow by.
 fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res<()> {
     let part = |k: &str| opt_doc(diff, k);
     let (gone, new, set) = (part("d"), part("i"), part("u"));
@@ -317,11 +393,26 @@ fn differ(old: &[u8], diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res<()>
                 differ(e.v, s.v, o, room)?;
                 o.end(x);
             }
-            _ => o.el(&e),
+            _ => match get(part("b"), e.key).filter(|_| e.t == BIN) {
+                Some(b) => o.raw(BIN, e.key, &patched(e.v, b.v, room)?),
+                None => o.el(&e),
+            },
         }
     }
     iter(set).filter(|e| get(old, e.key).is_none()).chain(iter(new)).for_each(|e| o.el(&e));
     Ok(())
+}
+/// Binary data with other bytes from a place on, {o: where, d: bytes}. Where there is less before that, zeros take the place of what is not
+/// known: a log that is gone through again can begin with changes to what was longer, and a later one says what is right.
+fn patched(old: &[u8], by: &[u8], room: &mut usize) -> Res<Vec<u8>> {
+    let (at, new) = (opt_int(by, "o", 0), get(by, b"d").filter(|d| d.t == BIN && d.v.len() >= 5));
+    let (Some(new), Ok(at)) = (new, usize::try_from(at)) else { return err(PARSE, "a difference in binary data has no place or no bytes") };
+    let (sub, mut b) = (old[4], old[5..].to_vec());
+    let Some(left) = room.checked_sub(at.saturating_sub(b.len())) else { return err(BSON_OBJECT_TOO_LARGE, format!("Resulting document after update is larger than {MAX_DOC}")) };
+    *room = left;
+    b.resize(at, 0);
+    b.extend_from_slice(&new.v[5..]);
+    Ok(binary(sub, &b))
 }
 /// The same for an array: l is its new length, and u or s with a number change one item.
 fn differ_items(old: &El, diff: &[u8], o: &mut Vec<u8>, room: &mut usize) -> Res<()> {
@@ -400,6 +491,8 @@ fn structure(cx: &mut Cx, db: &str, doc: &[u8], ui: Option<[u8; 16]>) -> Res<()>
         match name {
             _ if i == 0 && first.t == STR => body.str(name, &target),
             "create" if e.key == b"temp" => {}
+            // (how MongoDB orders the buckets of a time series)
+            "create" if e.key == b"clusteredIndex" && get(doc, b"timeseries").is_some() => {}
             "renameCollection" if e.key == b"dropTarget" => body.bool("dropTarget", e.truthy()),
             _ => body.el(&e),
         }
