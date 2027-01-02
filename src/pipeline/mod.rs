@@ -4,6 +4,7 @@ pub mod buckets;
 pub mod columns;
 pub mod docs;
 pub mod elsewhere;
+mod ends;
 pub mod env;
 pub mod feed;
 pub mod gather;

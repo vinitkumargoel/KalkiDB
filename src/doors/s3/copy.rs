@@ -144,7 +144,10 @@ fn with_content(c: &mut Call, old: &Card, new: &mut Card) -> Result<bool, No> {
     }
     let room = c.files.coming(&new.bucket, What::File(&new.key), old.size)?;
     let mut sum = new_sum(c, old)?.map(Sums::of_own);
-    let (pieces, md5) = match c.files.copy_content(old, 0, old.size, |b| sum.iter_mut().for_each(|s| s.add(b))) {
+    let wanted = sum.is_some();
+    let mut add = |b: &[u8]| sum.iter_mut().for_each(|s| s.add(b));
+    let sees: Option<&mut dyn FnMut(&[u8])> = if wanted { Some(&mut add) } else { None };
+    let (pieces, md5) = match c.files.copy_content(old, 0, old.size, sees) {
         Err(e) if e.code == NO_MATCHING_DOCUMENT => return Ok(false),
         r => r?,
     };

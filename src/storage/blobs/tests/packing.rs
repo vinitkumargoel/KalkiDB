@@ -188,6 +188,10 @@ fn what_files_share_is_stored_once() {
     let used = b.usage().used;
     files.push((put(&b, &more), more));
     assert!(b.usage().used < used + 12_000);
+    // nor does a copy take more
+    let (used, (from, c)) = (b.usage().used, files.last().unwrap().clone());
+    files.push((b.copy(&from).unwrap().unwrap().0, c));
+    assert!(b.usage().used < used + 12_000);
     // a volume that is written anew takes its dictionary along
     let gone: Vec<Id> = files.iter().take(90).map(|f| f.0).collect();
     b.remove(&gone);

@@ -51,6 +51,9 @@ impl List {
         let n = if self.len[i] == UNKNOWN { 0 } else { self.len[i] as usize };
         self.first[i] as usize..self.first[i] as usize + n
     }
+    pub(super) fn places(&self) -> usize {
+        self.next
+    }
     /// Notes how many items a row has, None if that can't be told, and gives the places it had.
     fn put(&mut self, i: usize, n: Option<usize>) -> std::ops::Range<usize> {
         let new = i == self.rows;

@@ -3,7 +3,7 @@ use crate::base::{err::*, hash::Hash64, work};
 use crate::language::expr::Ex;
 use crate::pipeline::gather::{BATCH, MANY, NEW, Rows, SPACE, named};
 use crate::storage::cols::{Field, Table};
-use crate::types::bson::*;
+use crate::types::{bson::*, zone::{LATE, Zone, gcd}};
 use std::collections::HashMap;
 
 type Fast<K> = HashMap<K, u32, std::hash::BuildHasherDefault<Hash64>>;
@@ -31,7 +31,7 @@ impl Numbers {
 }
 
 /// Milliseconds that a date operator makes no difference between, given that it only gets this field and what is always the same:
-/// a day of UTC lies in one week, month and year, and time zones change at full minutes. None: it can't be told.
+/// a day of UTC lies in one week, month and year, and a time zone has a grain of its own. None: it can't be told.
 pub(super) fn grain(c: &crate::language::ops::Call) -> Option<(i64, &Ex)> {
     const DAY: i64 = 24 * HOUR;
     const HOUR: i64 = 3_600_000;
@@ -67,7 +67,12 @@ pub(super) fn grain(c: &crate::language::ops::Call) -> Option<(i64, &Ex)> {
     };
     let date = c.args.first().filter(|a| matches!(a, Ex::Path(None, _)))?;
     let same = c.args[1..].iter().all(|a| a.constant().is_some());
-    same.then_some((if c.has(zone) { MINUTE } else { step }, date))
+    if !same || !c.has(zone) {
+        return same.then_some((step, date));
+    }
+    // (without a zone of that name there is nothing to tell apart)
+    let zone = text(zone).and_then(|z| Zone::get(&z).ok()).map_or(MINUTE, |z| z.grain() * 1000);
+    Some((gcd(step, zone), date))
 }
 /// The grains of fields that an expression only uses in such operators. 0 for the other fields.
 fn grains(e: &Ex, out: &mut HashMap<String, i64>) {
@@ -188,7 +193,7 @@ pub(super) struct Memo {
     vals: Vec<V<'static>>,
     bytes: usize,
     met: usize,
-    nulls: bool,
+    pub(super) nulls: bool,
 }
 impl Memo {
     pub(super) fn new(nulls: bool) -> Memo {
@@ -211,7 +216,7 @@ impl<'a> Kinds<'a> {
                 let first = lo.div_euclid(*g) * g;
                 let (span, times) = (hi.checked_sub(first)? as u64, u64::MAX / *g as u64 + 1);
                 // zones were kept to the second long ago
-                (*g < 1 << 27 && span < u64::MAX / *g as u64 && lo > 100_000_000_000).then_some((Steps(v, first as u64, times), span / *g as u64 + 1))
+                (*g < 1 << 27 && span < u64::MAX / *g as u64 && lo > LATE * 1000).then_some((Steps(v, first as u64, times), span / *g as u64 + 1))
             });
             let bands = bounds.and_then(|b| Bands::new(&field, b));
             let near = field.wholes().zip(field.range()).filter(|(_, (lo, hi))| hi.checked_sub(*lo).is_some_and(|n| n < (SPACE.min(4 * s.rows())) as i64));

@@ -1,6 +1,7 @@
 //! Groups documents without making those that the stages in front of a $group would give. One look through a document finds
 //! every field that is read, and what $set, $project and $unset compute stays in memory, to be read as often as needed.
-use crate::language::{acc::{self, AccDef}, expr::{Ctx, Ex, FIELD, Held}, project::{Proj, Top}};
+//! A $match between them looks at what is held there, too.
+use crate::language::{acc::{self, AccDef}, expr::{Ctx, Ex, FIELD, Held}, project::{Proj, Top}, query::{M, P, Path}};
 use crate::pipeline::{groups::Key, stage::Stage, whole::{Given, Whole}};
 use crate::types::bson::*;
 use crate::base::{err::*, work};
@@ -12,19 +13,93 @@ const FEW: usize = 16;
 /// Larger computed values also go the usual way, which has limits for them.
 const LARGE: usize = 1 << 20;
 
-/// Projections, if there are any, and the $group after them or those that begin the pipelines of a $facet, reading what is held instead of documents.
+/// Projections and filters between them, if there are any, and the $group after them or those that begin the pipelines of a $facet, reading what is held instead of documents.
 pub struct Fast {
     /// The names of the document's fields that are read.
     names: Vec<Box<[u8]>>,
     /// What the projections compute: first what needs only the document, then what also needs that, and so on. A thousand of them that
     /// set one field after the other make a single step.
     steps: Vec<Vec<Ex>>,
+    /// What a document has to meet once so many steps were made. None: there are no filters.
+    tests: Vec<(usize, Test)>,
     pub groups: Vec<(Key, Vec<AccDef>)>,
     /// The same for documents where whole numbers are enough.
     whole: Option<Whole>,
 }
 
 type Taker<'f> = dyn FnMut(usize, V, &Ctx) -> Res<()> + 'f;
+
+/// A filter for values that are held.
+enum Test {
+    All(Vec<Test>),
+    Any(Vec<Test>),
+    Not(Box<Test>),
+    /// What gives the value of the path's first field, and what is asked of what the path reaches.
+    Field(Ex, Path, P),
+    Expr(Ex),
+}
+impl Test {
+    /// None: it asks for more than some fields.
+    fn new(m: &M, names: &mut Names, step: usize) -> Option<Test> {
+        let mut each = |v: &[M]| v.iter().map(|m| Test::new(m, names, step)).collect::<Option<Vec<_>>>();
+        Some(match m {
+            M::True => Test::All(vec![]),
+            M::False => Test::Any(vec![]),
+            M::And(v) => Test::All(each(v)?),
+            M::Or(v) => Test::Any(each(v)?),
+            M::Not(m) => Test::Not(Box::new(Test::new(m, names, step)?)),
+            M::Path(p, what) => {
+                let mut e = Ex::Path(None, vec![p.segs.first()?.clone()]);
+                names.change(&mut e, step)?;
+                Test::Field(e, p.clone(), what.clone())
+            }
+            M::Expr(e) => {
+                let mut e = (**e).clone();
+                names.change(&mut e, step)?;
+                Test::Expr(e)
+            }
+            _ => return None,
+        })
+    }
+    fn holds(&self, c: &Ctx) -> Res<bool> {
+        Ok(match self {
+            Test::All(v) => {
+                for t in v {
+                    if !t.holds(c)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            Test::Any(v) => {
+                for t in v {
+                    if t.holds(c)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Test::Not(t) => !t.holds(c)?,
+            Test::Field(e, p, what) => p.passes(&e.eval(c)?.el(), what),
+            Test::Expr(e) => e.eval(c)?.el().truthy(),
+        })
+    }
+}
+/// Is this a filter that new() may take? It is asked before anything is copied.
+fn takes(m: &M) -> bool {
+    match m {
+        M::True | M::False | M::Path(..) | M::Expr(_) => true,
+        M::And(v) | M::Or(v) => v.iter().all(takes),
+        M::Not(m) => takes(m),
+        _ => false,
+    }
+}
+/// How many projections and filters stand before the $group or $facet that ends them, if nothing else does. Filters that come first are left to
+/// those who have the document.
+fn before(stages: &[Stage]) -> Option<usize> {
+    let n = stages.iter().position(|s| !matches!(s, Stage::Project(_)) && !matches!(s, Stage::Match(m) if takes(m)))?;
+    (matches!(stages[n], Stage::Group(..) | Stage::Facet(_)) && !matches!(stages[0], Stage::Match(_))).then_some(n)
+}
 
 /// Where the value of a field is.
 #[derive(Clone, Copy)]
@@ -43,6 +118,8 @@ struct Names {
     read: Vec<Box<[u8]>>,
     /// How many places read them.
     reads: usize,
+    /// What comes behind a filter is only worked out for what passes it: not before this step.
+    from: usize,
 }
 impl Names {
     fn at(&self, name: &[u8]) -> At {
@@ -84,7 +161,7 @@ impl Names {
                 Top::Drop => At::Nowhere,
                 Top::Compute(e) => {
                     let mut e = e.clone();
-                    let step = self.step(&e)?;
+                    let step = self.step(&e)?.max(self.from);
                     self.change(&mut e, step)?;
                     if step == steps.len() {
                         steps.push(vec![]);
@@ -107,17 +184,23 @@ impl Names {
 impl Fast {
     /// For stages that begin with a $group or a $facet of them, or with projections and that after them.
     pub fn new(stages: &[Stage]) -> Option<Fast> {
-        let n = stages.iter().position(|s| !matches!(s, Stage::Project(_)))?;
+        let n = before(stages)?;
         let group = |s: &Stage| if let Stage::Group(k, a) = s { Some((k.clone(), a.clone())) } else { None };
         let mut groups = match &stages[n] {
             Stage::Facet(f) => f.iter().map(|x| group(x.1.first()?)).collect::<Option<Vec<_>>>()?,
             s => vec![group(s)?],
         };
-        let mut names = Names { known: vec![], open: true, read: vec![], reads: 0 };
-        let mut steps = vec![];
+        let mut names = Names { known: vec![], open: true, read: vec![], reads: 0, from: 0 };
+        let (mut steps, mut tests) = (vec![], vec![]);
         for s in &stages[..n] {
-            let Stage::Project(p) = s else { return None };
-            names.project(p, &mut steps)?;
+            match s {
+                Stage::Project(p) => names.project(p, &mut steps)?,
+                Stage::Match(m) => {
+                    tests.push((steps.len(), Test::new(m, &mut names, steps.len())?));
+                    names.from = steps.len();
+                }
+                _ => return None,
+            }
         }
         let last = steps.len();
         for (key, accs) in &mut groups {
@@ -131,9 +214,9 @@ impl Fast {
             }
         }
         // without documents to save, looking for a field twice is as fast as holding it
-        let whole = Whole::new(names.read.len(), &steps, &groups);
+        let whole = if tests.is_empty() { Whole::new(names.read.len(), &steps, &groups) } else { None };
         let saves = n > 0 || names.reads > 2 * names.read.len() || whole.as_ref().is_some_and(Whole::works);
-        (saves && names.read.len() <= MOST).then_some(Fast { names: names.read, steps, groups, whole })
+        (saves && names.read.len() <= MOST).then_some(Fast { names: names.read, steps, tests, groups, whole })
     }
     /// Gives the number of each group stage, the key and what the accumulators read to `f`. False: this document has to go
     /// the usual way, which also finds the error if there is one, as `f` has not been called then.
@@ -164,9 +247,18 @@ impl Fast {
         {
             return Ok(true);
         }
-        self.step(&self.steps, &Ctx::holding(&Held { first: found, v: &[], up: None }), f)
+        self.step((&self.steps, &self.tests), &Ctx::holding(&Held { first: found, v: &[], up: None }), f)
     }
-    fn step<'a>(&'a self, steps: &'a [Vec<Ex>], c: &Ctx<'a>, f: &mut Taker) -> Res<bool> {
+    fn step<'a>(&'a self, (steps, mut tests): (&'a [Vec<Ex>], &'a [(usize, Test)]), c: &Ctx<'a>, f: &mut Taker) -> Res<bool> {
+        while let Some(((n, t), rest)) = tests.split_first()
+            && *n == self.steps.len() - steps.len()
+        {
+            match t.holds(c) {
+                Ok(true) => tests = rest,
+                Ok(false) => return work::check().map(|_| true),
+                Err(_) => return Ok(false),
+            }
+        }
         let Some((step, rest)) = steps.split_first() else {
             for (i, (key, _)) in self.groups.iter().enumerate() {
                 match key.of(c) {
@@ -178,12 +270,17 @@ impl Fast {
             return Ok(true);
         };
         let Some(up) = c.held() else { return Ok(false) };
-        if step.len() > FEW {
-            let mut made = vec![V::missing(); step.len()];
-            return Ok(make(step, c, &mut made)? && self.step(rest, &Ctx::holding(&Held { first: up.first, v: &made, up: Some(up) }), f)?);
+        // pipelines with filters have many steps of a single value
+        match step.len() {
+            0 | 1 => self.onward((step, rest, tests), c, up, &mut [V::missing()], f),
+            2..=FEW => self.onward((step, rest, tests), c, up, &mut [const { V::missing() }; FEW], f),
+            n => self.onward((step, rest, tests), c, up, &mut vec![V::missing(); n], f),
         }
-        let mut made = [const { V::missing() }; FEW];
-        Ok(make(step, c, &mut made)? && self.step(rest, &Ctx::holding(&Held { first: up.first, v: &made, up: Some(up) }), f)?)
+    }
+    /// Makes one step and then the others. `made`: room for its values.
+    #[inline(always)]
+    fn onward<'a>(&'a self, (step, rest, tests): (&'a [Ex], &'a [Vec<Ex>], &'a [(usize, Test)]), c: &Ctx<'a>, up: &'a Held<'a>, made: &mut [V<'a>], f: &mut Taker) -> Res<bool> {
+        Ok(make(step, c, made)? && self.step((rest, tests), &Ctx::holding(&Held { first: up.first, v: made, up: Some(up) }), f)?)
     }
 }
 /// Works out the values of a step. False: the document has to go the usual way.

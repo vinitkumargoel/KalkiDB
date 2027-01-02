@@ -624,7 +624,7 @@ fn put_back(cx: &mut Cx, id: i64, mut cur: Box<Cur>, wait: Option<Duration>, tur
         cur.used = news::look(cx.wait.until.unwrap_or(cur.used + wait.unwrap_or(Duration::from_secs(1))));
     }
     let place = match &cur.kind {
-        Kind::Agg(a) => a.watches().map(|(s, seen)| Place::Scope(s.into(), seen)),
+        Kind::Agg(a) => a.watches().map(|(s, seen, wish)| Place::Scope(s.into(), seen, wish.cloned())),
         _ => stands.map(|(c, ver)| Place::Tail(c, ver)),
     };
     cx.wait.again = matches!(&cur.kind, Kind::Agg(a) if a.more).then(Instant::now);

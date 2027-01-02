@@ -105,6 +105,7 @@ What `{$meta: ...}` can tell behind each stage (the score of a text search, a di
 | An open query, which holds no lock between batches | `exec/cursor.rs`; what a sort has left to it is its `Order` |
 | Reading on from where the last batch ended | `exec/scan.rs`, with a function for each `Access`: `scan/index.rs`, `scan/collection.rs`, `scan/columns.rs`, `scan/snapshot.rs` |
 | Sorting | `exec/sort.rs` finds a way that spares reading, `exec/sorter.rs` keeps the keys, `exec/ranks.rs` gives the documents in the order found, as they were then |
+| The first and last document of each group, such as every sensor's last reading, from the ends of an index | `pipeline/ends.rs` asks for the order, `exec/scan.rs` leaps from group to group |
 | Finding what to change, and changing it under the write lock | `exec/writes.rs` |
 
 `Run` in `exec/run.rs` goes along with a command from start to end. Each of its parts has one owner: `limits` is set where the command begins, `count` by

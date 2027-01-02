@@ -36,7 +36,7 @@ impl Files {
             return Ok(ControlFlow::Break(Copied::Stays));
         }
         let room = self.coming(bucket, room::What::File(key), old.size)?;
-        let (pieces, md5) = match self.copy_content(&old, 0, old.size, |_| {}) {
+        let (pieces, md5) = match self.copy_content(&old, 0, old.size, None) {
             Err(e) if e.code == NO_MATCHING_DOCUMENT => return Ok(ControlFlow::Continue(())), // replaced meanwhile
             r => r?,
         };

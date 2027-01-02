@@ -682,7 +682,7 @@ impl Files {
     pub fn bring_back(&mut self, bucket: &str, key: &str, v: &str) -> Res<Option<Card>> {
         for _ in 0..5 {
             let Some(old) = self.version(bucket, key, v)?.filter(|c| !c.gone) else { return Ok(None) };
-            let (pieces, md5) = match self.copy_content(&old, 0, old.size, |_| {}) {
+            let (pieces, md5) = match self.copy_content(&old, 0, old.size, None) {
                 Err(e) if e.code == NO_MATCHING_DOCUMENT => continue, // it has just been deleted
                 r => r?,
             };

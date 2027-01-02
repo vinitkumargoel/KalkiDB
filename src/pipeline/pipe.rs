@@ -66,7 +66,7 @@ impl Pipe {
     pub(super) fn new(stages: Vec<Stage>) -> Pipe {
         let mut ops: Vec<Op> = vec![];
         let mut it = stages.into_iter();
-        let mut fast = Fast::new(it.as_slice());
+        let (mut fast, mut past) = (Fast::new(it.as_slice()), false);
         while let Some(mut s) = it.next() {
             if let Stage::Match(m) = &mut s {
                 m.quick_first();
@@ -82,7 +82,12 @@ impl Pipe {
                 Stage::Unwind(_) => few(it.as_slice()).map_or(Work::None, |v| Work::Few(Few::new(v))),
                 _ => Work::None,
             };
-            let next = if matches!(s, Stage::Project(_)) { None } else { Fast::new(it.as_slice()) };
+            // one that stands before projections and filters takes documents past all of them
+            past = match &s {
+                Stage::Project(_) | Stage::Match(_) => past || fast.is_some(),
+                _ => false,
+            };
+            let next = if past || matches!(s, Stage::Project(_)) { None } else { Fast::new(it.as_slice()) };
             let fast = std::mem::replace(&mut fast, next).map(Box::new);
             ops.push(Op { s, w, buf: vec![], mem: Mem::default(), fast });
         }
@@ -256,12 +261,12 @@ pub(super) fn settle(g: &mut Groups, mem: &mut Mem, env: &mut Option<Env>) -> Re
     g.spill(mem, e)?;
     Ok(false)
 }
-/// Takes a document through the projections and the $group or $facet that come first. False: that has to be done one by one.
+/// Takes a document through the projections and filters and the $group or $facet that come first. False: that has to be done one by one.
 pub(super) fn fed(ops: &mut [Op], doc: &[u8], out: &mut Out, env: &mut Option<Env>) -> Res<bool> {
     let Some(f) = ops[0].fast.take() else { return Ok(false) };
     work::spend(1)?;
     let full = std::cell::Cell::new(false);
-    let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_))) {
+    let done = match ops.iter_mut().find(|o| !matches!(o.s, Stage::Project(_) | Stage::Match(_))) {
         Some(Op { w: Work::Part(p, all), .. }) => {
             let p = std::cell::RefCell::new(p);
             let first = |p: &Part| p.begun() && matches!(f.groups[0].0, Key::Ex(Ex::Const(_)));

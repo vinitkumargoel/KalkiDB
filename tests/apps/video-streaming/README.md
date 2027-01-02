@@ -45,7 +45,8 @@ The numbers are those of `repro.py`. Nothing here loses a confirmed write. 1 to 
 
 - **8. An `$or` with a sort reads and sorts every match**, even if an index gives each branch in the order of the sort. This is how a queue with leases takes its next job:
   `{$or: [{state: "queued"}, {state: "running", lease: {$lt: now}}]}`, sorted by `{prio: -1, _id: 1}`, with an index on `{state: 1, prio: -1, _id: 1}`. MongoDB merges the branches (`SORT_MERGE`) and reads 1 document,
-  KalkiDB all: 100,000 in 14 ms, 200,000 in 33 ms. It grows with the queue, and workers that disturb each other do it again. In the benchmark, with 200,000 jobs waiting, one worker takes 29 jobs a second instead of 516.
+  KalkiDB all: 100,000 in 14 ms, 200,000 in 33 ms. It grows with the queue, and workers that disturb each other do it again. In the benchmark, with 200,000 jobs waiting, one worker takes 29 jobs a second instead of 516. *Fixed since:* of the branches with that order only the first
+  ones are read, and the other, which has few, is read whole. Eight workers take about 6,000 jobs a second.
   `$in` on two states is fast on both.
 - **9. A condition on an array that every branch of an `$or` shares** is not used when a wider one stands beside it: `{"buf.ms": {$gt: 10}, $or: [{"buf.ms": {$gt: 9900}, dev: 1}, {"buf.ms": {$gt: 9900}, s: 2}]}` reads 99,890
   documents instead of 990. A rare way to write it.

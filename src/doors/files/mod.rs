@@ -456,7 +456,15 @@ impl Files {
     /// Copies the bytes from..to of a file into a blob of its own, since a blob belongs to one file. Its MD5, too. Nothing to copy: no
     /// blob. An error with the code NO_MATCHING_DOCUMENT: the file was replaced or deleted meanwhile, so read its card once more.
     /// `sees` gets all bytes on their way, for a checksum.
-    pub fn copy_content(&self, card: &Card, from: u64, to: u64, mut sees: impl FnMut(&[u8])) -> Res<(Vec<Piece>, [u8; 16])> {
+    pub fn copy_content(&self, card: &Card, from: u64, to: u64, mut sees: Option<&mut dyn FnMut(&[u8])>) -> Res<(Vec<Piece>, [u8; 16])> {
+        // that of a whole file is known, and it takes longer to reckon than all else
+        let known = card.md5().filter(|_| (from, to) == (0, card.size));
+        if let (Some(md5), None, None, [p]) = (known, &sees, &card.far, &card.pieces[..])
+            && p.len == card.size
+            && let Some((id, len)) = self.blobs().copy(&p.id)?
+        {
+            return Ok((vec![Piece { id, len }], md5));
+        }
         let mut source = self.open(card, from, to)?.ok_or_else(|| fault(NO_MATCHING_DOCUMENT, "the content of this file is not here"))?;
         let (mut blob, mut md5, mut b) = (self.blobs().begin(), Md5::new(), vec![0; COPIED.min((to - from) as usize)]);
         let mut left = to - from;
@@ -466,13 +474,17 @@ impl Files {
             if n == 0 {
                 return err(DAMAGED, "the content of this file is shorter than its card says");
             }
-            md5.add(&b[..n]);
-            sees(&b[..n]);
+            if known.is_none() {
+                md5.add(&b[..n]);
+            }
+            if let Some(f) = &mut sees {
+                f(&b[..n]);
+            }
             blob.add(&b[..n])?;
             left -= n as u64;
         }
         let pieces = if to == from { vec![] } else { vec![blob.finish().map(|(id, len)| Piece { id, len })?] };
-        Ok((pieces, md5.done()))
+        Ok((pieces, known.unwrap_or_else(|| md5.done())))
     }
 }
 /// For tests: a server that is told to dies after one of so many writes, so that all changes that take several are cut off everywhere.

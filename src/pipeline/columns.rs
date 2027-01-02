@@ -59,8 +59,8 @@ struct Intake<'a> {
     accs: &'a [AccDef],
     /// Another $group that counts the groups of the first.
     then: Option<(&'a Key, &'a [AccDef])>,
-    /// The list whose items are to be taken in place of the documents.
-    list: Option<&'a str>,
+    /// The list whose items are to be taken in place of the documents, and the fields beside it that are asked for.
+    list: Option<(&'a str, Vec<String>)>,
     g: &'a mut Groups,
     mem: &'a mut Mem,
     way: gather::Way,
@@ -68,7 +68,8 @@ struct Intake<'a> {
 }
 impl<'a> Intake<'a> {
     fn new(cu: &Cursor, (key, accs): (&'a Key, &'a [AccDef]), then: Option<(&'a Key, &'a [AccDef])>, list: Option<&'a str>, g: &'a mut Groups, mem: &'a mut Mem) -> Intake<'a> {
-        Intake { key, accs, then, list, g, mem, way: gather::Way::new(cu.fills()), pairs: gather::Pairs::default() }
+        let others = |l: &str| gather::fields(key, accs).unwrap_or_default().into_iter().filter(|n| cols::beside(l, n)).collect();
+        Intake { key, accs, then, list: list.map(|l| (l, others(l))), g, mem, way: gather::Way::new(cu.fills()), pairs: gather::Pairs::default() }
     }
     /// All rows have come.
     fn end(self) -> Res<()> {
@@ -91,33 +92,48 @@ impl Takes for Intake<'_> {
         if let Some(then) = self.then {
             return self.pairs.take(s.all(), key, accs, then, self.g, self.mem, feed);
         }
-        let Some(list) = self.list else { return gather::group(s.all(), key, accs, self.g, &mut self.way, self.mem, feed) };
+        let Some((list, others)) = &self.list else { return gather::group(s.all(), key, accs, self.g, &mut self.way, self.mem, feed) };
         let Some(t) = s.unwound(list) else { return Ok(false) };
-        let mut at = Vec::with_capacity(2 * BATCH);
-        gather::group(t, key, accs, self.g, &mut self.way, self.mem, &mut |f| {
-            feed(&mut |rows| {
-                if let Rows::Span(from, n) = rows
-                    && let Some((from, n)) = t.span(from, n)
-                {
-                    return (from..from + n).step_by(BATCH).try_for_each(|i| f(Rows::Span(i, BATCH.min(from + n - i))));
-                }
-                at.clear();
-                let mut one = |row: usize| -> Res<()> {
-                    at.extend(t.items(row));
-                    if at.len() >= BATCH {
-                        at.chunks(BATCH).try_for_each(|l| f(Rows::List(l)))?;
-                        at.clear();
-                    }
-                    Ok(())
-                };
-                match rows {
-                    Rows::Span(from, n) => (from..from + n).try_for_each(&mut one)?,
-                    Rows::List(l) => l.iter().try_for_each(|r| one(*r as usize))?,
-                }
-                f(Rows::List(&at))
-            })
-        })
+        if others.is_empty() {
+            return gather::group(t, key, accs, self.g, &mut self.way, self.mem, &mut |f| feed(&mut |rows| items(&t, rows, f)));
+        }
+        let (mut all, mut n) = (vec![], 0);
+        feed(&mut |rows| {
+            rows.each(|r| {
+                n += t.items(r).len();
+                all.push(r as u32);
+            });
+            Ok(())
+        })?;
+        let Some(wide) = cols::Wide::new(&t, others, &all) else { return Ok(false) };
+        let held = (wide.held(n) + all.capacity() * 4) as isize;
+        self.mem.grow(held)?;
+        let done = gather::group(t.with(&wide), key, accs, self.g, &mut self.way, self.mem, &mut |f| all.chunks(BATCH).try_for_each(|l| items(&t, Rows::List(l), f)));
+        self.mem.grow(-held)?;
+        done
     }
+}
+/// Gives the items that these rows have in their lists, some at a time.
+fn items(t: &cols::Table, rows: Rows, f: &mut dyn FnMut(Rows) -> Res<()>) -> Res<()> {
+    if let Rows::Span(from, n) = rows
+        && let Some((from, n)) = t.span(from, n)
+    {
+        return (from..from + n).step_by(BATCH).try_for_each(|i| f(Rows::Span(i, BATCH.min(from + n - i))));
+    }
+    let mut at = Vec::with_capacity(2 * BATCH);
+    let mut one = |row: usize| -> Res<()> {
+        at.extend(t.items(row));
+        if at.len() >= BATCH {
+            at.chunks(BATCH).try_for_each(|l| f(Rows::List(l)))?;
+            at.clear();
+        }
+        Ok(())
+    };
+    match rows {
+        Rows::Span(from, n) => (from..from + n).try_for_each(&mut one)?,
+        Rows::List(l) => l.iter().try_for_each(|r| one(*r as usize))?,
+    }
+    f(Rows::List(&at))
 }
 /// What is to be read from columns.
 #[derive(Default)]
@@ -140,7 +156,7 @@ fn wants(cu: &Cursor, (key, accs): (&Key, &[AccDef]), list: Option<&str>) -> Opt
     let mut names = gather::fields(key, accs)?;
     if let Some(l) = list {
         // (an index that has the items has none of what they belong together with)
-        names = names.iter().map(|n| cols::in_list(l, n)).collect::<Option<Vec<_>>>().filter(|_| !cu.fills())?;
+        names = names.iter().map(|n| cols::in_list(l, n).or_else(|| cols::beside(l, n).then(|| n.clone()))).collect::<Option<Vec<_>>>().filter(|_| !cu.fills())?;
     }
     // A field in a document that is missing in it as a whole would need more care, but to add up or compare such fields as they are does
     // not: null and nothing count alike there.

@@ -6,6 +6,7 @@ use crate::base::err::*;
 use crate::storage::log::{Log, NOTE, Rec};
 use crate::storage::oplog::{self, *};
 use crate::language::query::M;
+use crate::language::wish::Wish;
 use crate::storage::store::{Db, Named};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::*};
@@ -219,7 +220,7 @@ enum Full {
     Required,
 }
 /// How far the log is known to have nothing about a place, for who has seen it up to an optime: where to go on, and what is seen then.
-pub type Past = Arc<dyn Fn(&Db, &str, u64) -> Option<((u64, u64), u64)> + Send + Sync>;
+pub type Past = Arc<dyn Fn(&Db, &str, Option<&Wish>, u64) -> Option<((u64, u64), u64)> + Send + Sync>;
 pub struct Stream {
     r: Reader,
     db: Option<String>,
@@ -234,6 +235,8 @@ pub struct Stream {
     /// Updates are described as in the oplog.
     raw: bool,
     filter: Option<M>,
+    /// What that filter asks of one field of the documents: who wants none else need not look at the others.
+    wish: Option<Arc<Wish>>,
     /// Events up to here have been given, or are not wanted.
     from: Token,
     /// `from` is an event that this stream has not come to yet. It has to be one of its own.
@@ -289,7 +292,7 @@ impl Stream {
         let r = Reader::after(db, start.ts.saturating_sub(1))?;
         let db = if all { None } else { Some(dbname.into()) };
         let scope = if all { String::new() } else { coll.map_or(dbname.into(), |c| format!("{dbname}.{c}")) };
-        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), step: FIRST, count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
+        Ok(Stream { r, db, coll: coll.map(Into::into), full, same, before, expanded, system, raw, filter: None, wish: None, from: start, sought: start.event && !start.end && start.at == at, todo: VecDeque::new(), step: FIRST, count: (0, 0), token: start, ended: false, at, told: start.ts, scope, seen: 0, past })
     }
     /// Drops the event begun at `d` when the filter behind the stream doesn't let it through anyway.
     fn passed_over(&self, out: &mut Vec<u8>, d: usize) -> bool {
@@ -304,6 +307,10 @@ impl Stream {
         if let Some(Stage::Match(m)) = first {
             let v: Vec<M> = m.conjuncts().iter().filter_map(|m| m.renamed(&|p| (!p.starts_with("fullDocument")).then(|| p.into()))).collect();
             self.filter = (!v.is_empty()).then_some(M::And(v));
+            // (an image that is missing has to be told of, whatever the document is)
+            if self.coll.is_some() && self.before != Full::Required && self.full != Full::Required {
+                self.wish = Wish::of(m, self.full != Full::Default).map(Arc::new);
+            }
         }
         self
     }
@@ -542,7 +549,7 @@ impl Feed for Stream {
             // what is known to be about other places need not be read again for each stream
             if self.seen > 0
                 && !self.sought
-                && let Some((at, seen)) = (self.past)(env.db, &self.scope, self.seen)
+                && let Some((at, seen)) = (self.past)(env.db, &self.scope, self.wish.as_deref(), self.seen)
             {
                 self.r.skip(at, seen);
                 self.seen = seen;
@@ -638,8 +645,8 @@ impl Feed for Stream {
         self.at > 0 // the router does, which has the whole pipeline
     }
     /// What it waits for once it has given everything. None: any news, as a router may want to know how far this shard is.
-    fn watches(&self) -> Option<(&str, u64)> {
-        (self.at == 0 && !self.ended && self.todo.is_empty() && self.seen > 0).then_some((&self.scope[..], self.seen))
+    fn watches(&self) -> Option<(&str, u64, Option<&Arc<Wish>>)> {
+        (self.at == 0 && !self.ended && self.todo.is_empty() && self.seen > 0).then(|| (&self.scope[..], self.seen, self.wish.as_ref().filter(|_| !self.sought)))
     }
     /// Must a router hear that this shard is past the time it asked about, though there is no event?
     fn tells(&mut self, sent: bool) -> bool {

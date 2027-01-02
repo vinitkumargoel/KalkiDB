@@ -75,7 +75,12 @@ impl Task<'_> {
         if !early || !(1..=TRY).contains(&w.limit) {
             return None;
         }
-        let legs: usize = all_legs(d, v, w.sort).map(|_| v.iter().map(|a| if let Access::Index { ranges, .. } = a { ranges.len() } else { 0 }).sum())?;
+        // of a branch that has another order all is read
+        let few = |(a, back): (&Access, Option<bool>)| match a {
+            Access::Index { ranges, .. } if back.is_some() => ranges.len(),
+            a => reads(d, a),
+        };
+        let legs: usize = all_legs(d, v, w.sort).map(|b| v.iter().zip(b).map(few).sum())?;
         let n = reads(d, a);
         let hits = best.filter(|b| b.bound > 0).map_or(n, |b| size(b.i, &b.ranges).min(n));
         (n / 4 <= hits).then(|| n.min(legs + 4 * w.limit as usize * (n / hits.max(1)).max(1)))
@@ -84,7 +89,7 @@ impl Task<'_> {
     fn branches(&self, m: &M, v: &[M]) -> Res<Option<Choice>> {
         let (d, w, all, text) = (self.d, self.w, self.all, self.text);
         // where each may give the order, that counts when it chooses
-        let mut sorts = self.sorts && !text && !self.near && (1..=TRY).contains(&w.limit);
+        let sorts = self.sorts && !text && !self.near && (1..=TRY).contains(&w.limit);
         let mut subs = vec![];
         let size = |a: &Access| match a {
             Access::Index { ranges, .. } => ranges.len().min(MAX_RANGES), // more come from one list
@@ -114,7 +119,8 @@ impl Task<'_> {
                     _ => false,
                 });
                 if !fits {
-                    (sorts, choice) = (false, plan(false)?);
+                    // all that it finds is read, and no more than the first ones of the others all the same
+                    choice = plan(false)?;
                 }
             }
             match choice {

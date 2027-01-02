@@ -347,6 +347,15 @@ impl Volume {
     }
     /// The same for a reader, who knows where all of it is: into `b`, whose memory is used again. Returns where in it the piece begins.
     pub(super) fn piece_into(&self, s: &Spot, id: &Id, b: &mut Vec<u8>) -> io::Result<usize> {
+        let h = self.record_into(s, id, b)?;
+        if h.raw > 0 {
+            *b = self.unpack(&b[HEAD..], h.raw as usize).ok_or_else(|| self.damaged(s.off as u64))?;
+            return Ok(0);
+        }
+        Ok(HEAD)
+    }
+    /// The record there as it is stored, with its head, both compared with their checksums.
+    pub(super) fn record_into(&self, s: &Spot, id: &Id, b: &mut Vec<u8>) -> io::Result<Head> {
         let (off, all) = (s.off as u64, HEAD + s.stored as usize);
         let damaged = || self.damaged(off);
         // (what is there already is written over)
@@ -356,14 +365,7 @@ impl Volume {
             r => r?,
         }
         let h = Head::read(b[..HEAD].try_into().unwrap(), self.born, off).filter(|h| h.id == *id && h.len == s.stored).ok_or_else(damaged)?;
-        if sum(&b[HEAD..]) != h.sum {
-            return Err(damaged());
-        }
-        if h.raw > 0 {
-            *b = self.unpack(&b[HEAD..], h.raw as usize).ok_or_else(damaged)?;
-            return Ok(0);
-        }
-        Ok(HEAD)
+        if sum(&b[HEAD..]) == h.sum { Ok(h) } else { Err(damaged()) }
     }
     /// The head of the record at `off` and the bytes in it, which have been compared with its checksum. The same error.
     pub(super) fn stored(&self, off: u64, id: &Id) -> io::Result<(Head, Vec<u8>)> {

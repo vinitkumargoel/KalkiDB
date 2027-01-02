@@ -10,6 +10,7 @@ use crate::commands::rights::On;
 use crate::engine::exec::find_any;
 use crate::language::query::M;
 use crate::language::args::fields;
+use crate::language::wish::Wish;
 use crate::pipeline::{agg::Agg, buckets::Buckets, parse::{self, At}, stage::{Need, Stage}, stages::told as asked};
 use crate::sharding::shard;
 use crate::storage::store::{Coll, Db};
@@ -240,7 +241,7 @@ pub fn open_agg(cx: &mut Cx, body: &[u8]) -> Res<(Agg, String)> {
             return err(INVALID_OPTIONS, format!("Command aggregate does not support {{ readConcern: {{ level: \"{l}\", provenance: \"clientSupplied\" }} }} :: caused by :: Aggregation stage $changeStream cannot run with a readConcern other than 'majority'. Current readConcern: {l}"));
         }
         let news = srv.news.clone();
-        let s = Stream::open(&srv.db, Arc::new(move |db: &Db, scope: &str, seen| news.past(db, scope, seen)), cx.db, from, &get(e, b"").unwrap())?;
+        let s = Stream::open(&srv.db, Arc::new(move |db: &Db, scope: &str, wish: Option<&Wish>, seen| news.past(db, scope, wish, seen)), cx.db, from, &get(e, b"").unwrap())?;
         follow::check_stages(&p)?;
         stages.remove(0);
         return Ok((Agg::follow(Box::new(s.filtered(stages.first())), stages)?, ns));

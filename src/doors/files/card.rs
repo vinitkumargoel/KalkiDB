@@ -2,6 +2,7 @@
 use super::locks::{self, Lock};
 use crate::storage::blobs::Id;
 use crate::types::bson::*;
+use crate::types::convert_bin::unhex;
 
 /// A part of a file's content: a whole blob.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,6 +89,11 @@ pub struct Card {
     pub far: Option<Far>,
 }
 impl Card {
+    /// The MD5 of its content, if the card says it.
+    pub fn md5(&self) -> Option<[u8; 16]> {
+        let mut o = [0; 16];
+        (self.etag.len() == 32 && unhex(self.etag.as_bytes(), &mut o).is_ok()).then_some(o)
+    }
     pub fn ids(&self) -> Vec<Id> {
         self.pieces.iter().map(|p| p.id).collect()
     }

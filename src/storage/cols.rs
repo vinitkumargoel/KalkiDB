@@ -5,6 +5,7 @@
 //! A write only marks its record (`Marks`). The next query looks at the marked documents again before it uses the columns, all
 //! under the collection's lock, so what it finds is what the documents say. Where a column can't tell (an array on the way to
 //! the field, say), the document is asked.
+mod beside;
 mod caller;
 mod column;
 mod dict;
@@ -28,6 +29,7 @@ pub use column::hash32;
 pub use dict::Order;
 pub use filter::Told;
 pub use group::{Field, Moments, Table};
+pub use beside::{Wide, beside};
 pub use lists::in_list;
 pub use maker::{Maker, SEEDED, keep};
 pub use marks::{Marks, Touched};

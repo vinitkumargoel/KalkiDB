@@ -49,6 +49,10 @@ pub const PAGE: usize = 4096;
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 compile_error!("KalkiDB needs Linux, macOS or Windows. On other systems it runs in a container: see docs/docker.md");
 
+/// See linux.rs. Elsewhere the space goes when the file is closed.
+#[cfg(not(target_os = "linux"))]
+pub fn let_go_slowly(_: std::fs::File) {}
+
 /// The names of the programs that run on this machine, or in this container, as far as the system tells. On Linux they are cut after 15 bytes.
 /// None: it doesn't show those of other users, or nothing at all.
 pub fn programs() -> Option<Vec<String>> {
