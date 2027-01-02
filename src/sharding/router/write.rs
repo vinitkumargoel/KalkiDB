@@ -400,7 +400,7 @@ impl<'j, 'a> Job<'j, 'a> {
                 permit::put_writer(self.cx, self.ns, o);
                 self.m.put_common(o, db);
             });
-            start(self.m, shard, &body, &[(list, &docs)], false, lots.len() > 1)
+            start(self.m, shard, &body, &[(list, &docs)], false, round.lots.len() > 1)
         };
         round.lots.iter().map(one).collect()
     }
