@@ -14,10 +14,10 @@ for n in ("good", "gone"):
 K.make("gone_there", [("O", "Org"), ("CN", "gone_there")], "ca", more=[place])
 K.make("good_there", [("O", "Org"), ("CN", "good_there")], "ca", more=[place])
 # one that may only speak for a part of the names
-part = x509.NameConstraints(None, [x509.DirectoryName(subject(("O", "Org")))])
+part = x509.NameConstraints([x509.DNSName("guests.test")], None)
 K.make("guests", [("O", "Guests"), ("CN", "guests")], "ca", ca=True, more=[(part, True)])
-K.make("guest", [("O", "Guests"), ("CN", "g")], "guests", hosts=())
-K.make("posing", [("O", "Org"), ("CN", "boss")], "guests", hosts=())
+K.make("guest", [("O", "Guests"), ("CN", "one.guests.test")], "guests", hosts=())
+K.make("posing", [("O", "Org"), ("CN", "boss.org.test")], "guests", hosts=())
 read = lambda n: open(K.files[n], "rb").read()
 K.revoke("none", start=-3)
 K.revoke("full", "gone", "gone_there", start=-2)

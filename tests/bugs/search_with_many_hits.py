@@ -4,7 +4,7 @@ from door_lab import check, done
 
 s = Server()
 c = s.c.t.c
-c.insert_one({"_id": "big", "t": ["aa"] * 200000})
+c.insert_many([{"_id": f"big{i}", "t": ["aa"] * 30000} for i in range(6)])
 c.insert_many([{"_id": i, "t": f"word{i % 7} aa"} for i in range(300)])
 c.create_search_index({"name": "default", "definition": {"mappings": {"dynamic": True}}})
 until(lambda: next(iter(c.list_search_indexes()), {}).get("queryable"), 30) or setup("no search index")

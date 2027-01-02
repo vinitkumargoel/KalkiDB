@@ -97,7 +97,7 @@ pub(super) fn find_and_modify(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
                 };
                 // changed in place, if that can be done. What the answer shows of the old document has to be copied first, and what may
                 // refuse the command has to come before the change.
-                if largest.is_none() && (!new || proj.is_none()) {
+                if largest.is_none() && (!new || proj.is_none()) && !exec::Ahead::long(&ahead, old) {
                     let at = o.len();
                     if !new {
                         o.raw(DOC, b"value", &[]);

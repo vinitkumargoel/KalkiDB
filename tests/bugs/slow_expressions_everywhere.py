@@ -80,8 +80,8 @@ held_up("$merge", lambda: (list(db.c.aggregate([{"$match": {"_id": {"$lt": 3}}},
 held_up("$graphLookup", lambda: [len(d["r"]) for d in db.c.aggregate([{"$match": {"_id": 0}}, {"$graphLookup": {"from": "c", "startWith": "$k", "connectFromField": "none", "connectToField": "k", "as": "r", "restrictSearchWithMatch": TRUE}}])], [1])
 
 # large documents, and operators that each go through all of one
-big = list(range(300_000, 0, -1))
-sorts = {f"s{i}": {"$sortArray": {"input": "$a", "sortBy": 1 if i % 2 else -1}} for i in range(40)}
+big = list(range(40_000, 0, -1))
+sorts = {f"s{i}": {"$sortArray": {"input": "$a", "sortBy": 1 if i % 2 else -1}} for i in range(200)}
 def large(f):
     def g():
         db.c.insert_one({"_id": 5, "a": big})
