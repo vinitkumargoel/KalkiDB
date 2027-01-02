@@ -5,7 +5,7 @@ use crate::commands::cmd::{Cx, Server};
 use crate::network::peer::Peer;
 use crate::replication::commands::repl;
 use crate::replication::config::{Config, MOST_TERM};
-use crate::replication::member::{get_stamp, order, put_stamp, random_ms};
+use crate::replication::member::{get_stamp, order, process, put_stamp, random_ms};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
@@ -106,6 +106,7 @@ impl Repl {
             o.i64("configVersion", c.version);
             o.i64("configTerm", c.term);
             c.put_id(o);
+            o.raw(OID, b"process", &self.process);
             put_stamp(o, "lastApplied", &srv.db.log.last());
             o.str("$db", "admin");
         })
@@ -123,6 +124,7 @@ impl Repl {
         let last = Instant::now() + most;
         let mut enough = None;
         let mut votes = Votes { granted: own as usize, best: None };
+        let mut voters = vec![self.process];
         while !open.is_empty() {
             let now = Instant::now();
             let end = if votes.granted >= need {
@@ -139,6 +141,11 @@ impl Repl {
             let Ok((i, counts, r)) = answers.recv_timeout(end.min(last).saturating_duration_since(Instant::now())) else { break };
             open.retain(|x| *x != i);
             let Ok(d) = r else { continue };
+            // (each server has one vote, however many addresses lead to it)
+            if self.lock().other(i, &d).is_some() || process(&d).is_some_and(|p| voters.contains(&p)) {
+                continue;
+            }
+            voters.extend(process(&d));
             votes.granted += (counts && opt_bool(&d, "voteGranted", false)) as usize;
             let far = get_stamp(&d, "applied");
             if votes.best.is_none_or(|b| order(&far) > order(&b.1)) {
@@ -286,6 +293,7 @@ struct Candidate<'a> {
     dry: bool,
     /// It has given up on the primary early, as no server runs there any more.
     primary_ended: bool,
+    process: Option<[u8; 12]>,
 }
 impl Candidate<'_> {
     fn read(b: &[u8]) -> Candidate<'_> {
@@ -299,6 +307,7 @@ impl Candidate<'_> {
             priority: get(b, b"priority").map_or(0.0, |p| p.as_f64()),
             dry: opt_bool(b, "dryRun", false),
             primary_ended: opt_bool(b, "primaryEnded", false),
+            process: process(b),
         }
     }
     /// Why it does not get this member's vote, whose log ends at `mine` and whose disk has been at the same write for so long. None: it does.
@@ -326,8 +335,9 @@ impl Candidate<'_> {
         if st.role != Role::Arbiter && order(&self.last) < order(mine) {
             return Some("candidate's data is staler than mine".into());
         }
-        if let Some(v) = st.kept.vote.filter(|v| !self.dry && self.term == st.kept.term && *v != self.id) {
-            return Some(format!("already voted for another candidate ({v}) this term ({})", self.term));
+        // (nobody asks twice in a term: another server may go by the same id)
+        if let Some(v) = st.kept.vote.filter(|_| !self.dry && self.term == st.kept.term) {
+            return Some(format!("already voted for a candidate ({v}) this term ({})", self.term));
         }
         if stuck > UNHEARD {
             return Some("this member's disk does not answer, so it cannot note its vote".into());
@@ -348,12 +358,21 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     let mut st = r.lock();
     let log = &cx.srv.db.log;
     let mine = log.last();
+    let place = st.others.iter().position(|x| x.id == who.id);
+    // it may have been that member once. Whoever is at the address now would vote, and be primary, beside it
+    let stranger = place.filter(|&i| Some(i) != st.me && !st.others[i].says(who.process) && st.others[i].process.is_some() && st.others[i].silent.is_none());
     let mut refusal = who.refusal(&r.name, &st, &mine, log.stuck());
+    if let Some(i) = stranger {
+        refusal = Some("another server answers at the address of that member".into());
+        if st.doubt(i, who.process) {
+            r.beat_now(&mut st);
+        }
+    }
     if who.primary_ended {
         r.beat_now(&mut st); // to see for itself, before it is asked again
     }
     if !who.dry {
-        if st.others.iter().any(|x| x.id == who.id) {
+        if place.is_some() && stranger.is_none() {
             st.see_term(r, cx.srv, who.term);
         }
         // (a term that it does not take over is too far off for a vote)
@@ -366,6 +385,11 @@ pub fn request_votes(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
     o.i64("term", st.kept.term);
     o.bool("voteGranted", refusal.is_none());
     o.str("reason", refusal.as_deref().unwrap_or(""));
+    o.raw(OID, b"process", &r.process);
+    if let Some(me) = st.me {
+        o.i64("fromId", st.others[me].id);
+        o.str("from", &st.others[me].host);
+    }
     // (whoever wins need not wait for what a dead disk holds)
     if st.role.whole() && log.stuck() <= UNHEARD {
         put_stamp(o, "applied", &mine);

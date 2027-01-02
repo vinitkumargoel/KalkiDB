@@ -5,10 +5,11 @@ use crate::commands::owed::Owed;
 use crate::commands::session::{Concern, W};
 use crate::replication::commands::repl;
 use crate::replication::config::Config;
-use crate::replication::member::{Other, get_stamp, order};
+use crate::replication::member::{Other, get_stamp, order, process};
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
 use crate::replication::state::State;
+use crate::storage::log::Stamp;
 use crate::types::bson::*;
 use std::sync::atomic::Ordering::*;
 use std::time::Instant;
@@ -55,7 +56,10 @@ impl Repl {
         };
         // nobody has more of the primary's log than the primary itself: such a place proves nothing either
         let end = srv.db.log.last().ts;
-        Reached(st.others.iter().enumerate().map(at).map(|s| if s.term == term && (first..=end).contains(&s.ts) { s.ts } else { 0 }).collect())
+        // (and a server that two addresses lead to has it once)
+        let again = |i: usize, x: &Other| Some(i) != st.me && x.process.is_some_and(|p| p == self.process || st.others[..i].iter().any(|o| o.process == Some(p)));
+        let counts = |i: usize, s: &Stamp| s.term == term && (first..=end).contains(&s.ts) && !again(i, &st.others[i]);
+        Reached(st.others.iter().enumerate().map(at).enumerate().map(|(i, s)| if counts(i, &s) { s.ts } else { 0 }).collect())
     }
     /// Has a majority of those who vote now got all that was once confirmed as being on a majority? When members went, those that are left need
     /// not have it, and then another change could make them enough to choose a primary without it.
@@ -176,6 +180,13 @@ pub fn update_position(cx: &mut Cx, o: &mut Vec<u8>) -> Res<()> {
         // the one that had this id before may be meant, by somebody who doesn't know yet that it has gone. (Older versions don't name the address:
         // they are believed once all that are there know who the members are)
         if !opt_str(d.v, "host").map_or_else(|| st.all_know(), |h| h == st.others[i].host) {
+            continue;
+        }
+        if !st.others[i].says(process(d.v)) {
+            // (what the server at the address has, it tells in its answer)
+            if st.doubt(i, process(d.v)) {
+                r.beat_now(&mut st);
+            }
             continue;
         }
         let x = &mut st.others[i];

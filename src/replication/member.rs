@@ -44,9 +44,11 @@ pub struct Other {
     pub silent: Option<Instant>,
     /// It says that it cannot reach this member, from which it hears. So its clients won't either.
     pub cut: bool,
-    /// The server there is a member a second time, under another address: for whom this has been said already.
-    pub twin: bool,
+    /// The process that answers at this address. What another one says in this member's name doesn't count: it may have been the member until the
+    /// address was given to a new server, and nobody would find there what it has.
     pub process: Option<[u8; 12]>,
+    /// The last other one that did, for which the address has been asked again. The member may have been restarted.
+    pub doubt: Option<[u8; 12]>,
     /// Its data files are damaged.
     pub damaged: bool,
     /// Its disk has no room for new writes.
@@ -78,11 +80,15 @@ impl Other {
             refused: None,
             silent: None,
             cut: false,
-            twin: false,
             process: None,
+            doubt: None,
             damaged: false,
             full: false,
         }
+    }
+    /// Does this come from the server at its address? (Older versions don't say who they are, and are believed)
+    pub fn says(&self, process: Option<[u8; 12]>) -> bool {
+        process.is_none() || process == self.process
     }
     pub fn up(&self, within: Duration) -> bool {
         self.heard.is_some_and(|t| t.elapsed() < within)
@@ -103,6 +109,10 @@ pub fn get_stamp(d: &[u8], key: &str) -> Stamp {
     let d = opt_doc(d, key);
     let ts = get(d, b"ts").filter(|e| e.t == TS).map_or(0, |e| rd64(e.v));
     Stamp { ts, term: opt_int(d, "t", 0) as u32, wall: get(d, b"w").filter(|e| e.t == DATE).map_or(0, |e| rd64(e.v) as i64), flags: 0 }
+}
+/// Which process says this.
+pub fn process(d: &[u8]) -> Option<[u8; 12]> {
+    get(d, b"process").and_then(|e| e.v.try_into().ok())
 }
 pub fn random_ms(most: i64) -> Duration {
     Duration::from_millis(rd32(&random_bytes::<4>()) as u64 % most.max(1) as u64)

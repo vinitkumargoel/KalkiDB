@@ -478,9 +478,14 @@ impl<V: ?Sized> Each<V> {
             if last.about.is(&me.issuer, &me.by) {
                 // (the nearest first)
                 let between: Vec<CertificateDer> = way.iter().rev().map(|&i| all[i].cert.clone()).collect();
-                match self.holds(&me, false, last, now).and_then(|_| f(&root.1, &between)) {
-                    Err(e) => but(e),
-                    r => return r,
+                // (the library goes its own way through these, which may end at a key whose lists nobody has asked. It can't if this one has signed)
+                match last.about.has_signed(c, &self.known) {
+                    Some(true) => match self.holds(&me, false, last, now).and_then(|_| f(&root.1, &between)) {
+                        Err(e) => but(e),
+                        r => return r,
+                    },
+                    Some(false) => but(Error::InvalidCertificate(CertificateError::UnknownIssuer)),
+                    None => but(f(&root.1, &between).err().unwrap_or(Error::InvalidCertificate(CertificateError::UnknownIssuer))),
                 }
             }
             // (those that have an authority's own name don't count as standing under it)

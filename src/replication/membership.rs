@@ -54,6 +54,7 @@ impl Repl {
     /// Takes over a configuration in which this member has the given place, or none.
     pub(super) fn adopt(&self, srv: &Server, st: &mut State, c: Config, me: Option<usize>) -> Res<()> {
         let mut next = st.kept.clone();
+        next.forced |= c.term == -1;
         next.config = Some(c);
         self.keep(&next)?;
         // (whether it has data can't change but by taking it out and adding it again, of which it may not have heard)
@@ -254,26 +255,29 @@ impl Repl {
     }
     /// Lets a new member's vote count, now that it has the data. One at a time, each once the change before is on a majority. It has to have said
     /// itself that it knows the configuration and has all that was ever confirmed: where an arbiter votes, which compares nothing, it could be
-    /// chosen at once. One that is close behind gets there while the commit point waits for it, as it would never do on a busy server. Gives how
-    /// soon to look again.
+    /// chosen at once. One that is close behind gets there while the commit point waits for it, as it would never do on a busy server. One with a
+    /// delay can't be chosen, and never has the newest: it is enough that it is no further behind than it should be. Gives how soon to look again.
     pub(super) fn take_in(&self, srv: &Server, st: &mut State) -> Option<Duration> {
         const HOLD: Duration = Duration::from_secs(1);
         const REST: Duration = Duration::from_secs(5);
+        /// Seconds that one with a delay may take to fetch and to tell, besides.
+        const LATE: i64 = 2;
         let (Some(c), Some(me)) = (&st.kept.config, st.me) else { return None };
         let limit = st.timeout();
         let sees = |x: &Other| x.up(limit) && x.role == Role::Secondary && x.config == (c.version, c.term) && x.applied.term as i64 == st.kept.term;
-        let close = |x: &Other| x.applied.ts.max(1) >> 32 >= (srv.db.committed() >> 32).saturating_sub(1);
+        // (so many seconds after it, and one for those that are not whole)
+        let within = |x: &Other, s: i64| (x.applied.ts.max(1) >> 32) as i64 + s + 1 >= (srv.db.committed() >> 32) as i64;
         let fresh = |i: &usize| c.members[*i].fresh && sees(&st.others[*i]);
         let places = || (0..c.members.len()).filter(fresh);
         if c.version >= i32::MAX as i64 || places().next().is_none() || !self.spread(st) || !self.has_all(srv, st) {
             return None;
         }
-        let Some(i) = places().find(|&i| self.has_committed(srv, st, i)) else {
+        let Some(i) = places().find(|&i| self.has_committed(srv, st, i) || c.members[i].delay > 0 && within(&st.others[i], c.members[i].delay + LATE)) else {
             let now = Instant::now();
             return match st.hold {
                 Some(t) if t > now => Some(Duration::from_millis(5)),
                 Some(t) if t + REST > now => None,
-                _ if places().any(|i| close(&st.others[i])) => {
+                _ if places().any(|i| c.members[i].delay == 0 && within(&st.others[i], 0)) => {
                     st.hold = Some(now + HOLD);
                     Some(Duration::from_millis(5))
                 }

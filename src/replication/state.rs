@@ -8,6 +8,7 @@ use crate::replication::kept::Kept;
 use crate::replication::member::Other;
 use crate::replication::repl::Repl;
 use crate::replication::role::Role;
+use crate::types::bson::{get, opt_str};
 use std::time::{Duration, Instant};
 
 pub struct State {
@@ -115,19 +116,20 @@ impl State {
         srv.db.log.allow_small(all);
         srv.db.log.allow_undo(all && self.rest().all(|(_, m, x)| m.arbiter || x.undo));
     }
-    /// Which process answers at the address of a member? One that has two places has two votes, and gives each of them: whoever runs the set should
-    /// know. (When the configuration was made, this address may have been silent)
-    pub(super) fn note_twin(&mut self, i: usize, process: Option<&[u8]>, own: &[u8; 12]) {
-        let process: Option<[u8; 12]> = process.and_then(|p| p.try_into().ok());
-        let other = process.filter(|_| Some(i) != self.me).and_then(|p| {
-            let place = if p == *own { self.me } else { self.others.iter().enumerate().position(|(n, x)| n != i && Some(n) != self.me && x.process == Some(p)) };
-            Some(self.others[place?].host.clone())
-        });
-        let x = &mut self.others[i];
-        if let (Some(o), false) = (&other, x.twin) {
-            eprintln!("replication: {} and {o} are the same server, which counts as two members. Take one of them out of the configuration", x.host);
-        }
-        (x.process, x.twin) = (process, other.is_some());
+    /// The place of the member that says this of itself. After a change of address there are two servers for a while that go by one id: the one that
+    /// has left doesn't know it yet, and what it says holds for itself alone, not for the one that has its place now.
+    pub(super) fn sender(&self, d: &[u8]) -> Option<usize> {
+        let id = get(d, b"fromId")?.as_i64()?;
+        self.others.iter().position(|x| x.id == id && opt_str(d, "from") == Some(&x.host))
+    }
+    /// Which other member the server is that gives this answer at the address of a member: two addresses lead to one server then. It counts for its
+    /// own place alone, or it would have two votes, and a write that only it has would be on two members.
+    pub(super) fn other(&self, i: usize, d: &[u8]) -> Option<usize> {
+        self.sender(d).filter(|j| *j != i)
+    }
+    /// Another process than the one at this member's address has spoken in its name. True if the address is to be asked again.
+    pub(super) fn doubt(&mut self, i: usize, process: Option<[u8; 12]>) -> bool {
+        std::mem::replace(&mut self.others[i].doubt, process) != process
     }
     /// The other members: the place of each, what the configuration says of it, and what is known of it.
     pub(super) fn rest(&self) -> impl Iterator<Item = (usize, &Member, &Other)> {

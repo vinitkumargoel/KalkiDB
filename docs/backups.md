@@ -131,6 +131,9 @@ kalkidb restore --from s3://my-bucket/a --before 1798293900:3 --dbpath /data/a \
   Such a set is left out of the moment only if nothing of the cluster is missing without it.
 - **A name in `--hosts` that the cluster doesn't have** is an error at the config servers. A shard knows only those it has dealt with, and mentions the others. One that is left out keeps its old address, with a warning.
 - **After one set was restored alone,** older moments of the whole cluster can still be brought back: the commands that it prints name the right line of that set. The data remembers which moments it was brought back to, so what each set saved before and after is not mixed up.
+- **A shard that is restored alone to another address** doesn't take the place of the one that the cluster has by itself: it may be a copy that somebody only wants to look at. When it is to take it, run
+  `db.adminCommand({addShard: "b/new3:27018", name: "b"})` at a router after `rs.initiate()`, and don't start the old machine's server again. Config servers that are restored alone to another address
+  aren't followed by the shards either: restore the shards with `--hosts` too.
 - **With `--auth`,** sign in to the config servers with a user from the backup, such as your administrator, before `rs.initiate()`. The shards take it without one, from the same machine. Give all servers the key file they had, or one new one.
 - **You lose up to about 25 seconds,** as a set where nothing changes says only every 10 seconds that it is up to date. While all of them were being written to it was 10 to 15.
 

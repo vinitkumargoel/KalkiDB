@@ -80,6 +80,10 @@ impl Repl {
         if kept.copying != Copying::No {
             make_way(Path::new(dir), kept.copying)?;
         }
+        if !crate::storage::log::minds_reached(Path::new(dir)) {
+            crate::storage::log::forget_others(Path::new(dir))?;
+            kept.write(&path)?;
+        }
         let cut = kept.cut;
         // from the start: what is on this disk alone says nothing about a majority
         let several = kept.config.as_ref().is_some_and(|c| c.members.len() > 1);
@@ -123,6 +127,10 @@ impl Repl {
     }
     pub fn config(&self) -> Option<Config> {
         self.lock().kept.config.clone()
+    }
+    /// Has it been set by force once, without a majority? So it may be a copy's.
+    pub fn forced(&self) -> bool {
+        self.lock().kept.forced
     }
     /// The address of this member in the configuration.
     pub fn own_host(&self) -> Option<String> {
@@ -178,7 +186,7 @@ impl Repl {
     /// earlier one. It knows no other members, so replSetInitiate can make it the first member of a new set.
     pub fn alone_from_here(from: &Path, to: &Path, term: u32) -> io::Result<()> {
         let k = Kept::read(&from.join("replset"))?;
-        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: Copying::No, copied: None, tries: 0, led: false, ..k }.write(&to.join("replset"))
+        Kept { config: None, term: k.term.max(term as i64), vote: None, cut: None, copying: Copying::No, copied: None, tries: 0, led: false, forced: false, ..k }.write(&to.join("replset"))
     }
     /// The optime behind which everything has to go when the data in a directory is opened.
     pub fn to_cut(dir: &Path) -> io::Result<Option<u64>> {
@@ -244,6 +252,7 @@ mod tests {
             for (k, v) in [("term", 3), ("vote", 1), ("rollbacks", 2), ("cut", 7), ("size", 990)] {
                 o.i64(k, v);
             }
+            o.bool("reached", true);
         });
         let by_hand = [&hash_bytes(7, &d).to_le_bytes()[..], &d].concat();
         assert_eq!(std::fs::read(&path).unwrap(), by_hand);
